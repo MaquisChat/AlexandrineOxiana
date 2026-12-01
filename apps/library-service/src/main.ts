@@ -46,12 +46,15 @@
  * new requests, pauses running imports (left `paused`, resumable), closes the library (releasing
  * its lock), stops watchers and the media worker, and exits 0. If that takes longer than
  * FORCE_EXIT_MS (longer than the worst-case close: an import reaching a safe point, 60 s, plus the
- * rest) it exits 1. The end of standard input starts the same shutdown.
+ * rest) it exits 1. The end of standard input starts the same shutdown. While a read of a source file that was let go
+ * is still stuck in a file thread (FR-780), `process.exit` would not return, so the service then ends itself by SIGKILL
+ * instead, after the same clean close (end-process.ts).
  */
 import { openLibrary, useSecretsFromEnv, useZoteroApiOriginFromEnv } from "@ao/library";
 import { listenOnRememberedPort } from "./port-memory.js";
 import { createService } from "./server.js";
 import { downloadFreeBytesFromEnv } from "./downloads.js";
+import { endService } from "./end-process.js";
 import { FolderGrants } from "./folder-grants.js";
 import { inputLineHandler } from "./file-grants.js";
 import { libraryFileHandler } from "./routes/your-library.js";
@@ -82,11 +85,13 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     svc.app.log.info({ signal }, "shutting down");
-    const force = setTimeout(() => process.exit(1), FORCE_EXIT_MS);
+    // FR-780 (R715 ruling 6): with a read let go and still stuck in a file thread, `process.exit` would not return;
+    // `endService` then ends the process by SIGKILL (after the close, once its output is out; at the forced exit, at once).
+    const force = setTimeout(() => endService(1, { now: true }), FORCE_EXIT_MS);
     force.unref();
     svc.close().then(
-      () => process.exit(0),
-      () => process.exit(1),
+      () => endService(0),
+      () => endService(1),
     );
   };
   process.on("SIGTERM", () => stop("SIGTERM"));
