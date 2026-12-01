@@ -35,7 +35,9 @@ export async function listProjectEntries(root: string): Promise<ProjectEntry[]> 
     try {
       raw = await fsp.readFile(join(root, rel, "project.json"), "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // not a project folder
+      // Not a project folder; R778 M5: nor is an entry that is not a folder (the Finder's `Icon\r`, a note dropped there).
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
       out.push({ rel, error: (err as Error).message });
       continue;
     }

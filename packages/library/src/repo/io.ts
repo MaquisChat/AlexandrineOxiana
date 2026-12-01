@@ -40,6 +40,15 @@ export function maySourceFolder(name: string): boolean {
  * `Sources/` is not a folder (the Finder's `.DS_Store`): it is not a source folder (FR-792).
  */
 export async function readSourceRecord(path: string): Promise<Buffer | null> {
+  return readEntryRecord(path);
+}
+
+/**
+ * R778 M5: the record of an entry of a folder (`<entry>/<record>`); null when there is none, also when the entry is not
+ * a folder: a file directly in `Projects/` (the Finder's `Icon\r`, a note dropped there) is not a project, as one in
+ * `Sources/` is not a source.
+ */
+export async function readEntryRecord(path: string): Promise<Buffer | null> {
   try {
     return await readMaybe(path);
   } catch (err) {

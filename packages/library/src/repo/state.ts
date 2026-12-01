@@ -20,7 +20,7 @@ import { SourceWaitStoppedError, sourceWaitTracker, type SilentRead, type Source
 import { closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
 import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning } from "./audit-store.js";
 import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
-import { absPath, maySourceFolder, readMaybe, readSourceRecord } from "./io.js";
+import { absPath, maySourceFolder, readEntryRecord, readMaybe, readSourceRecord } from "./io.js";
 import type { InternalOptions } from "./seams.js";
 import type { UndoCause } from "./txn.js";
 import type { ReviewItemRow } from "./review.js";
@@ -569,7 +569,8 @@ export async function loadProjectFolder(
   beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
 ): Promise<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] } | null> {
   const projectsDir = join(core.root, "Projects");
-  const raw = await readMaybe(join(projectsDir, name, "project.json"));
+  // R778 M5: an entry of Projects/ that is not a folder holds no project: skipped, silently.
+  const raw = await readEntryRecord(join(projectsDir, name, "project.json"));
   if (!raw) return null;
   const data = parseProjectJson(JSON.parse(raw.toString("utf8")));
   const rel = `Projects/${name}`;
