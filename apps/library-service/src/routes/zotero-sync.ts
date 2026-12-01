@@ -180,7 +180,8 @@ export class ZoteroSyncHolder {
 
   /**
    * Runs `links` one after another, never two at once, in the background. The caller has checked that none runs now.
-   * A run that stops, a refused key and a back-off now in force end the rest (they would only be refused).
+   * A run that stops, a refused key and a back-off now in force end the rest (they would only be refused); a run that
+   * its own project's lock stopped does not (R708 I2).
    * `trigger` is the record's: "automatic" for the scheduler's runs (Z10), which come through this same door.
    * Settles, once every link has ended, with the record of the link that ended last.
    */
@@ -277,7 +278,9 @@ export class ZoteroSyncHolder {
         cur.last = shown;
         linkEnded = true;
         publish({ ref: link.ref, projectId: link.projectId, state: "finished", run: shown });
-        if (shown.outcome === "stopped" || shown.reason === "key-refused" || this.backoffInForce(now()) !== undefined) break;
+        // R708 I2 (a): a link its own project's lock ended does not end the links of other projects (a stop by the person
+        // or a close ends the loop at its top).
+        if ((shown.outcome === "stopped" && shown.reason !== "project-locked") || shown.reason === "key-refused" || this.backoffInForce(now()) !== undefined) break;
       }
     };
     state.track(

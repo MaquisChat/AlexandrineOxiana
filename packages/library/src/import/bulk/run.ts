@@ -654,6 +654,9 @@ async function preflightSpace(repo: Repo, projectId: string, adapter: ImportSour
   return reserve;
 }
 
+/** The refusal of a batch, or of a dry run, for a project that is locked. */
+const LOCKED_REFUSAL = "The project is locked. Unlock it, then try again.";
+
 /** Policy and option checks a batch must pass before it starts (or resumes). */
 async function preflight(repo: Repo, projectId: string, kind: ImportBatch["source"]["kind"], options: ImportOptions): Promise<GovernanceNote[]> {
   repo.getProject(projectId); // NotFoundError for an unknown project
@@ -671,7 +674,7 @@ async function preflight(repo: Repo, projectId: string, kind: ImportBatch["sourc
     );
   } catch (err) {
     if (err instanceof PolicyDeniedError) throw new BatchRefusedError(err.reason, true);
-    if (err instanceof ProjectLockedError) throw new BatchRefusedError("The project is locked. Unlock it, then try again.", false, "locked");
+    if (err instanceof ProjectLockedError) throw new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
     throw err;
   }
   return notes;
@@ -971,7 +974,10 @@ class Run {
       this.dedupe = dedupe;
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
-      this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: this.repo.lockStopOf(this.projectId) };
+      const lockStop = this.repo.lockStopOf(this.projectId);
+      this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: lockStop };
+      // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
+      const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
       if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
@@ -990,7 +996,7 @@ class Run {
       // (a resume); never guessed. One that proves too small grows with `done`.
       let total: number | undefined = this.rec.total;
       try {
-        const counted = await this.adapter.count?.(this.abort.signal);
+        const counted = await this.adapter.count?.(scanStop);
         if (counted) total = counted;
       } catch {
         // no count: the total stays as it was
@@ -1009,7 +1015,7 @@ class Run {
       // item's, so the screen says "Starting…" meanwhile. A batch that is not a resume opens with this event.
       if (this.latest.size === 0) this.feed.emit(progress());
       let knownIds: ReadonlySet<string> | undefined;
-      const scan = this.adapter.scan(this.abort.signal, {
+      const scan = this.adapter.scan(scanStop, {
         workDir: () => this.ensureWorkDir(),
         reserveBytes: this.reserve,
         note: (t) => this.note(t),
@@ -2770,6 +2776,11 @@ export async function dryRun(
 ): Promise<ScanSummary> {
   const repo = deps.repo;
   repo.getProject(projectId);
+  // R708 I1: a project that is locked is refused before anything is asked of the source; one locked while the scan runs
+  // ends it there (the project's lock stop, FR-769) and gets the same refusal, never a summary.
+  const lockStop = repo.lockStopOf(projectId);
+  const locked = () => new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
+  if (lockStop.aborted) throw locked();
   await refuseLibrarySource(repo, adapter);
   await dryRunPolicy(repo, projectId, adapter.kind);
   const dedupe = new BatchDedupe(deps.index.db, projectId, (id) => hasSource(repo, projectId, id));
@@ -2791,7 +2802,7 @@ export async function dryRun(
   };
   const ac = new AbortController();
   try {
-    const scan = adapter.scan(ac.signal, {
+    const scan = adapter.scan(AbortSignal.any([ac.signal, lockStop]), {
       workDir: async () => {
         if (!made) {
           activeTemp.add(name);
@@ -2902,6 +2913,10 @@ export async function dryRun(
     // when an item would come in again (not before a first import).
     if ((adapter.kind === "zotero-local" || adapter.kind === "zotero-web") && (await anyImportedBefore(repo, projectId, adapter.kind, versionIds))) summary.notes.push(ZOTERO_NOTES.removalsKept(adapter.kind));
     await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside);
+    if (lockStop.aborted) throw locked();
+  } catch (err) {
+    if (lockStop.aborted) throw locked();
+    throw err;
   } finally {
     if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     activeTemp.delete(name);
