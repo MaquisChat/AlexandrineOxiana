@@ -557,6 +557,26 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
     .catch(() => undefined);
 
 /**
+ * The backup-named files in the library's Backups folder at `root` (read only), each with the project it belongs to: its
+ * manifest entry's, or, where the manifest does not list it, the state's `owners` (undefined where neither tells). A
+ * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
+ */
+async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
+  const { isBackupFileName, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const dir = join(root, "Backups");
+  const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
+  const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
+  const listed = isRecord(manifest) && manifest.formatVersion === 1 && Array.isArray(manifest.backups) ? (manifest.backups as unknown[]).filter(isRecord) : undefined;
+  const state = await readJsonMaybe(join(dir, BACKUPS_STATE));
+  const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
+  const ownerOf = (n: string) => {
+    const entry = listed?.find((e) => e.file === n);
+    return typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : undefined;
+  };
+  return { dir, names, ownerOf, manifest, ...(listed ? { listed } : {}), state };
+}
+
+/**
  * FR-682 (R409 c): the moved projects' backups. A backup is one project's (one file per project and time, spec 9): it
  * goes with its project when the Backups manifest names that project as its owner, or, where the manifest does not list
  * it, the backups' state file does (as the look into an old copy tells a backup's project, retention.ts). A backup that
@@ -568,18 +588,12 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
  * removes the moved backups there, each only while it is what was verified.
  */
 async function backupsSplit(root: string, movedProjectIds: readonly string[], extras: SplitExtras): Promise<void> {
-  const { isBackupFileName, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
-  const dir = join(root, "Backups");
-  const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
-  const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
-  const listed = isRecord(manifest) && manifest.formatVersion === 1 && Array.isArray(manifest.backups) ? (manifest.backups as unknown[]).filter(isRecord) : undefined;
-  const state = await readJsonMaybe(join(dir, BACKUPS_STATE));
-  const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
+  const { BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const { dir, names, ownerOf, manifest, listed, state } = await backupOwnersAt(root);
   const moved = new Set(movedProjectIds);
   const moving = new Set<string>();
   for (const n of names) {
-    const entry = listed?.find((e) => e.file === n);
-    const owner = typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : undefined;
+    const owner = ownerOf(n);
     if (owner === undefined || !moved.has(owner)) continue;
     const st = await fsp.lstat(join(dir, n)).catch(() => null);
     if (!st?.isFile()) continue;
@@ -1762,6 +1776,18 @@ export async function deleteOldCopy(
     // Remove folders that are now empty, deepest first; rmdir never removes content or follows a link.
     const dirs = [...hashes.dirs.filter(inScope), ...(rec.split ? [] : [".tmp"])].sort((a, b) => b.split("/").length - a.split("/").length);
     for (const d of dirs) await fsp.rmdir(abs(root, d)).catch(() => {});
+    // R772 M4: a backup in the old place's Backups that cannot be matched to a project (no manifest entry, no owner on
+    // record) was neither moved nor deleted: said, never touched.
+    if (rec.split) {
+      const at = await backupOwnersAt(root);
+      let unmatched = 0;
+      for (const n of at.names) {
+        if (at.ownerOf(n) !== undefined) continue;
+        if ((await fsp.lstat(join(at.dir, n)).catch(() => null))?.isFile()) unmatched++;
+      }
+      if (unmatched === 1) warnings.push("1 backup in the old library's Backups folder could not be matched to a project and was left where it is.");
+      else if (unmatched > 1) warnings.push(`${unmatched} backups in the old library's Backups folder could not be matched to a project and were left where they are.`);
+    }
   } finally {
     if (acquired) await releaseLock(root, deps).catch(() => {});
   }

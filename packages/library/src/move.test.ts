@@ -2404,6 +2404,39 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     expect(await backupsOf(f.lib.root)).toContain(stray);
   });
 
+  const UNMATCHED_ONE = "1 backup in the old library's Backups folder could not be matched to a project and was left where it is.";
+  const unmatchedMany = (n: number) => `${n} backups in the old library's Backups folder could not be matched to a project and were left where they are.`;
+
+  it("R772 M4: 'Delete the old copy' says that one backup it could not match to a project was left where it is, and never deletes it", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const stray = "Unknown - backup - modified 2026-11-09 1200.zip";
+    await writeFile(join(f.lib.root, "Backups", stray), "whose?");
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.warnings.filter((w) => w.includes("could not be matched"))).toEqual([UNMATCHED_ONE]);
+    expect(await readFile(join(f.lib.root, "Backups", stray), "utf8")).toBe("whose?");
+  });
+
+  it("R772 M4: with every backup matched, 'Delete the old copy' says nothing of it", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect((await deleteOldCopy(f.lib.root, res.confirmToken)).warnings.filter((w) => w.includes("could not be matched"))).toEqual([]);
+  });
+
+  it("R772 M4: two such backups are said in the plural form, with the count in digits, and both stay", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const strays = ["Unknown - backup - modified 2026-11-09 1200.zip", "Other - backup - modified 2026-11-09 1300.zip.enc"];
+    for (const s of strays) await writeFile(join(f.lib.root, "Backups", s), `whose? ${s}`);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.warnings.filter((w) => w.includes("could not be matched"))).toEqual([unmatchedMany(2)]);
+    expect(await backupsOf(f.lib.root)).toEqual([...strays, ...made.b!].sort());
+    for (const s of strays) expect(await readFile(join(f.lib.root, "Backups", s), "utf8")).toBe(`whose? ${s}`);
+  });
+
   it("governance: a project whose rules refuse the new place is refused there with its backups; excluded, its backups stay and only the other's go", async () => {
     const f = await fixture(HIPAA_GOV, true);
     const made = await withBackups(f);
