@@ -699,7 +699,7 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
  * those folders, never the library; a folder that resolves outside the library is left alone. Best effort (R743): a
  * leftover that cannot be looked at or removed (the look seam, R47, reaches it by its library-relative path) stays.
  */
-async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promise<void> {
+export async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promise<void> {
   const dests = new Set(entries.flatMap((e) => (e.kind === "created" || e.kind === "replaced" ? [e.path] : [])));
   let realRoot: string | undefined;
   for (const rel of dests) {
@@ -710,6 +710,8 @@ async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promi
         if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
         throw err;
       });
+      // Defence in depth: the open refuses a marker whose folder resolves elsewhere before any undo (invalid-txn-marker);
+      // a named folder replaced by a link out of the library after that is still never read here.
       if (dir === null || !dir.startsWith(realRoot + sep)) continue;
       const inRoot = realRoot;
       await removeTempFilesOf(join(dir, rel.slice(rel.lastIndexOf("/") + 1)), {
