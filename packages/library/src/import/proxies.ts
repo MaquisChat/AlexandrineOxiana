@@ -31,7 +31,7 @@ import { addProxyAsset, currentProjectLocationMode, editPendingProxies, projectD
 import { isClosed, outsideClosingScope, type Library } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
-import { LOCATION_REASON, type LocationMode } from "./common.js";
+import type { LocationMode } from "./common.js";
 import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./resolve.js";
 
 export type ProxyJobType = PendingProxy["type"];
@@ -203,11 +203,6 @@ export class ProxyQueue {
   /** Whether proxy jobs can be run now (a media worker is configured). */
   get available(): boolean {
     return this.worker !== null;
-  }
-
-  /** The note for an item whose proxies stay pending because no worker is configured. */
-  get pendingNote(): string | undefined {
-    return this.available ? undefined : LOCATION_REASON;
   }
 
   /** A worker became available (or went away). Call `resumePending` for each open project afterwards. */
