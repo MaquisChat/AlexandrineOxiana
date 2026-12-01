@@ -68,7 +68,7 @@ import {
   type Provenance,
   type SourceDraft,
 } from "@ao/core";
-import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { decryptBytes, foldName, namesIn, readMaybe, sealLine } from "../repo/io.js";
 import type { MutateRequest } from "../repo/mutate.js";
 import {
@@ -1116,7 +1116,15 @@ export function createProfileCapture(core: CaptureCore) {
       .sort((a, b) => (a.metadata?.capturedAt ?? "").localeCompare(b.metadata?.capturedAt ?? ""));
     const latest = metas.at(-1);
     if (!latest) return "unchanged";
-    const stored = await core.readJson(join(root, ...latest.path.split("/")), latest.encrypted, projectId);
+    let stored: unknown;
+    try {
+      stored = await core.readJson(join(root, ...latest.path.split("/")), latest.encrypted, projectId);
+    } catch (err) {
+      // R778 M2: a lock is let through (FR-700); any other failure to read the stored snapshot (a damaged sealed file, a
+      // permission, an evicted cloud file) leaves this possible edit not checked, and the run goes on.
+      if (isLockedRefusal(err)) throw err;
+      return "not-checked";
+    }
     if (!isRecord(stored)) return "unchanged";
     const differs = (a: unknown, b: unknown) => typeof a === "string" && typeof b === "string" && norm(a) !== norm(b);
     const flat = stripSnapshot(e.raw, { localPrefixes: [root] });

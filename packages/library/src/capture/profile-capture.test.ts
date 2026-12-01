@@ -3,7 +3,7 @@
  * (tests/fixtures/fake-tools, FAKE_PROFILE_FILE), changed between runs.
  */
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { toCslItem, type AuditEvent, type SourceDraft, type SourceFile } from "@ao/core";
@@ -381,6 +381,21 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     expect(text).toContain("- 1 possible edit could not be checked. Capture the profile again later to check it.\n");
     const runs = (await auditEvents(p.folder)).filter((e) => e.action === "capture.profile");
     expect(runs.at(-1)!.details).toMatchObject({ edited: 0, editsNotChecked: 1 });
+  });
+
+  it("R778 M2: a stored snapshot that cannot be read (not missing, not locked) leaves its possible edit not checked; the run goes on and completes", async () => {
+    const p = await project();
+    await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    const target = ttId(6);
+    const stored = (await byPost(p.id, target)).assets.find((a) => a.kind === "platform-metadata")!;
+    // Unreadable as a file (EISDIR here; a damaged sealed file, a permission or an evicted cloud file on a Mac).
+    await rm(join(lib.root, stored.path));
+    await mkdir(join(lib.root, stored.path));
+    const prof = synthetic();
+    await setProfile({ ...prof, items: prof.items.map((it) => (it.id === target ? { ...it, caption: "Evening dance at the old market (edited)\n#dance" } : it)) });
+    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ status: "completed", edited: 0, editsNotChecked: 1 });
+    expect((await byPost(p.id, target)).assets.filter((a) => a.kind === "platform-metadata")).toHaveLength(1);
   });
 
   // Task 63 item 3: the run's title edit is read, merged and written in one governed change, so an
