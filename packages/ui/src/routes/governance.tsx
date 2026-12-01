@@ -4,7 +4,7 @@
  * a link names it. Links and the project picker use the shared pushState navigation (navigation.tsx).
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
+import { STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../api/firstRead";
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { governanceApi, type GovernanceApi, type ProjectSummary } from "../api/governance";
@@ -45,7 +45,7 @@ export const isGovernancePath = (path: string): boolean => governanceRoutes.some
 export const governanceHref = (path: string, projectId?: string): string => (projectId ? `${path}?project=${encodeURIComponent(projectId)}` : path);
 
 /** R641 D1: the pause before the event stream, lost or not opened in time, is opened again. */
-const LISTEN_AGAIN_MS = 2_000;
+const LISTEN_AGAIN_MS = STREAM_LISTEN_AGAIN_MS;
 
 /**
  * `firstReadMs` (FR-756, R579): how long the list of projects, and each screen's own first reads, are waited for before

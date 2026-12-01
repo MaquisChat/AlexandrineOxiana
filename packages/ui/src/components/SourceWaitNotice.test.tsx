@@ -6,11 +6,12 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import type { SourceWaitView } from "@ao/shared";
-import { STREAM_LISTEN_AGAIN_MS } from "../api/client";
-import { server, testClient, url, useMockService } from "../test/service";
-import { N3_TEXT, n1Text, n2Text, SourceWaitNotice, STOP_WAITING, stopWaitingName, STOPPING } from "./SourceWaitNotice";
+import { ApiClientError, SERVICE_UNREACHABLE, STREAM_LISTEN_AGAIN_MS, type ApiClient } from "../api/client";
+import { errorText } from "../api/library";
+import { server, serviceError, testClient, url, useMockService } from "../test/service";
+import { N3_TEXT, n1Text, n2Text, SourceWaitNotice, STOP_FAILED_FALLBACK, STOP_WAITING, stopWaitingName, STOPPING } from "./SourceWaitNotice";
 
 useMockService();
 
@@ -306,5 +307,231 @@ describe("no library open (the chooser)", () => {
     expect(seen[1]! - seen[0]!).toBeGreaterThanOrEqual(STREAM_LISTEN_AGAIN_MS - 100);
     expect(STREAM_LISTEN_AGAIN_MS).toBe(2_000);
     expect(region().textContent).toBe("");
+  });
+});
+
+/** POST /libraries/source-wait/stop held per request until the test answers it (each answer given in order). */
+function heldStops() {
+  const asks: Array<{ id: string; answer: (r: Response) => void }> = [];
+  const pending = new Set<() => void>();
+  onTestFinishedRelease(pending);
+  return {
+    handler: http.post(url("/libraries/source-wait/stop"), async ({ request }) => {
+      const { id } = (await request.json()) as { id: string };
+      return new Promise<Response>((resolve) => {
+        const answer = (r: Response) => {
+          pending.delete(fallback);
+          resolve(r);
+        };
+        const fallback = () => resolve(HttpResponse.json({ stopped: false }));
+        pending.add(fallback);
+        asks.push({ id, answer });
+      });
+    }),
+    asks,
+  };
+}
+function onTestFinishedRelease(pending: Set<() => void>) {
+  onTestFinished(() => {
+    for (const f of pending) f();
+  });
+}
+
+const tick = (ms = 30) => act(() => new Promise<void>((r) => setTimeout(r, ms)));
+
+describe("focus when the button leaves (R744 I1)", () => {
+  type Way = "N3" | "answered" | "closed" | "lost";
+  const leave = async (way: Way, ev: ReturnType<typeof eventsService>) => {
+    if (way === "N3") {
+      act(() => ev.say({ ...WAIT, stopping: true }));
+      act(() => ev.say(null, "given-up"));
+      await waitFor(() => expect(said()).toBe(N3_TEXT));
+    } else {
+      if (way === "answered") act(() => ev.say(null));
+      if (way === "closed") act(() => ev.push("library.state", { open: false }));
+      if (way === "lost") act(() => ev.drop());
+      await waitFor(() => expect(region().textContent).toBe(""));
+    }
+  };
+  const ways: Way[] = ["N3", "answered", "closed", "lost"];
+  const cases = ways.flatMap((way) => (["the button", "another control", "the body"] as const).map((on) => [way, on] as const));
+
+  it.each(cases)("%s, with focus on %s", async (way, on) => {
+    const ev = eventsService({ wait: WAIT });
+    const stop = stopRoute();
+    server.use(ev.handler, stop.handler);
+    const user = userEvent.setup();
+    render(
+      <>
+        <button type="button">Elsewhere</button>
+        <SourceWaitNotice client={testClient()} loc={ABOUT} listenAgainMs={60_000} />
+        <nav aria-label="Library">
+          <a href="/">Back to library</a>
+        </nav>
+      </>,
+    );
+    const button = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
+    await user.click(button);
+    await waitFor(() => expect(stop.bodies).toHaveLength(1));
+    const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+    if (on === "another control") elsewhere.focus();
+    if (on === "the body") (document.activeElement as HTMLElement).blur();
+    const before = document.activeElement;
+    expect(before).toBe(on === "the button" ? button : on === "another control" ? elsewhere : document.body);
+    await leave(way, ev);
+    if (on === "the button") expect(document.activeElement).toBe(screen.getByRole("link", { name: "Back to library" }));
+    else expect(document.activeElement).toBe(before);
+    expect(region().contains(document.activeElement)).toBe(false);
+  });
+
+  it("with nothing focusable after the notice, focus goes to the screen's main heading, made focusable", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler);
+    render(
+      <>
+        <SourceWaitNotice client={testClient()} loc={ABOUT} />
+        <main>
+          <h1>About</h1>
+          <p>Words only.</p>
+        </main>
+      </>,
+    );
+    const button = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
+    button.focus();
+    act(() => ev.say(null));
+    await waitFor(() => expect(region().textContent).toBe(""));
+    const heading = screen.getByRole("heading", { name: "About" });
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getAttribute("tabindex")).toBe("-1");
+  });
+});
+
+describe("a stop that fails is said (R744 I2)", () => {
+  const failedText = () => region().querySelector(".ao-source-wait__failed")?.textContent ?? "";
+
+  it("the service's own sentence, through errorText; the button is offered again", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler, http.post(url("/libraries/source-wait/stop"), () => serviceError(503, "UNAVAILABLE", "The service is busy.")));
+    const user = userEvent.setup();
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    const button = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
+    await user.click(button);
+    const expected = errorText(new ApiClientError(503, { code: "UNAVAILABLE", message: "The service is busy." }), STOP_FAILED_FALLBACK);
+    await waitFor(() => expect(failedText()).toBe(expected));
+    expect(expected).toContain("The service is busy.");
+    expect(region().querySelector(".ao-source-wait__failed [dir='auto']")?.textContent).toBe(expected);
+    expect(button.textContent).toBe(STOP_WAITING);
+    // After the button, inside the notice.
+    expect(button.compareDocumentPosition(region().querySelector(".ao-source-wait__failed")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("not reached: 'The library service could not be reached.'", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler, http.post(url("/libraries/source-wait/stop"), () => HttpResponse.error()));
+    const user = userEvent.setup();
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await user.click(await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") }));
+    await waitFor(() => expect(failedText()).toBe(SERVICE_UNREACHABLE));
+  });
+
+  it("any other failure: the fallback 'Waiting could not be stopped.'", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler);
+    const base = testClient();
+    const client: ApiClient = { ...base, request: () => Promise.reject(new Error("broken")) };
+    const user = userEvent.setup();
+    render(<SourceWaitNotice client={client} loc={ABOUT} />);
+    await user.click(await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") }));
+    await waitFor(() => expect(failedText()).toBe(STOP_FAILED_FALLBACK));
+    expect(STOP_FAILED_FALLBACK).toBe("Waiting could not be stopped.");
+  });
+
+  type Clear = "another wait" | "stopping changes" | "the wait ends" | "the stream is lost" | "pressed again";
+  it.each<Clear>(["another wait", "stopping changes", "the wait ends", "the stream is lost", "pressed again"])("cleared when %s", async (how) => {
+    const ev = eventsService({ wait: WAIT });
+    let n = 0;
+    server.use(
+      ev.handler,
+      http.post(url("/libraries/source-wait/stop"), () => (++n === 1 ? serviceError(503, "UNAVAILABLE", "The service is busy.") : HttpResponse.json({ stopped: true }))),
+    );
+    const user = userEvent.setup();
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} listenAgainMs={200} />);
+    const button = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
+    await user.click(button);
+    await waitFor(() => expect(failedText()).toContain("The service is busy."));
+    if (how === "another wait") act(() => ev.say({ ...WAIT, id: "w-2" }));
+    if (how === "stopping changes") act(() => ev.say({ ...WAIT, stopping: true }));
+    if (how === "the wait ends") act(() => ev.say(null));
+    if (how === "the stream is lost") act(() => ev.drop());
+    if (how === "pressed again") {
+      // The second press is answered { stopped: true }, which says nothing: only the press can have cleared it.
+      await user.click(button);
+      await waitFor(() => expect(n).toBe(2));
+    }
+    await waitFor(() => expect(failedText()).toBe(""));
+    if (how === "the stream is lost") {
+      // The reopened stream brings the wait back, without the old failure.
+      await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+      expect(failedText()).toBe("");
+    }
+  });
+
+  it("a late failure of wait A shows nothing over wait B", async () => {
+    const ev = eventsService({ wait: WAIT });
+    const stops = heldStops();
+    server.use(ev.handler, stops.handler);
+    const user = userEvent.setup();
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await user.click(await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") }));
+    await waitFor(() => expect(stops.asks).toHaveLength(1));
+    act(() => ev.say({ ...WAIT, id: "w-2", project: "Dissertation", projectId: "p1" }));
+    await screen.findByRole("button", { name: stopWaitingName("Dissertation") });
+    stops.asks[0]!.answer(serviceError(503, "UNAVAILABLE", "The service is busy."));
+    await tick(50);
+    expect(failedText()).toBe("");
+    expect(screen.getByRole("button", { name: stopWaitingName("Dissertation") }).textContent).toBe(STOP_WAITING);
+  });
+});
+
+describe("answers that come late (R744 M2)", () => {
+  it.each(["a failure", "{ stopped: false }"])("A pressed, replaced by B, B pressed; A's late %s leaves B Stopping… and sends no second request for B", async (late) => {
+    const ev = eventsService({ wait: WAIT });
+    const stops = heldStops();
+    server.use(ev.handler, stops.handler);
+    const user = userEvent.setup();
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await user.click(await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") }));
+    await waitFor(() => expect(stops.asks).toHaveLength(1));
+    act(() => ev.say({ ...WAIT, id: "w-2", project: "Dissertation", projectId: "p1" }));
+    const b = await screen.findByRole("button", { name: stopWaitingName("Dissertation") });
+    await user.click(b);
+    await waitFor(() => expect(stops.asks.map((a) => a.id)).toEqual(["w-1", "w-2"]));
+    expect(b.textContent).toBe(STOPPING);
+    stops.asks[0]!.answer(late === "a failure" ? serviceError(503, "UNAVAILABLE", "The service is busy.") : HttpResponse.json({ stopped: false }));
+    await tick(50);
+    expect(b.textContent).toBe(STOPPING);
+    expect(b.getAttribute("aria-disabled")).toBe("true");
+    await user.click(b);
+    await tick(50);
+    expect(stops.asks.map((a) => a.id)).toEqual(["w-1", "w-2"]);
+    expect(failedText2()).toBe("");
+  });
+  const failedText2 = () => region().querySelector(".ao-source-wait__failed")?.textContent ?? "";
+});
+
+describe("the quiet limit (R744 M3)", () => {
+  it("a stream open and silent past the limit is given up: the notice cleared, the stream opened again after the pause, the wait back", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} streamQuietMs={300} listenAgainMs={400} />);
+    await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+    const shown = performance.now();
+    await waitFor(() => expect(region().textContent).toBe(""), { timeout: 3000 });
+    const cleared = performance.now();
+    expect(cleared - shown).toBeGreaterThanOrEqual(250);
+    expect(ev.attempts()).toBe(1);
+    await waitFor(() => expect(ev.attempts()).toBe(2), { timeout: 3000 });
+    expect(performance.now() - cleared).toBeGreaterThanOrEqual(300);
+    await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
   });
 });

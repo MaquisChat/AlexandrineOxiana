@@ -259,12 +259,15 @@ describe("the notice that saving waits on a silent file (FR-783)", () => {
     );
     at(`${PATHS.about}?project=p1`);
     render(<App service={service} />);
+    // The person is on "Back to library" when the notice appears: it keeps focus (R744 M1).
+    const back = screen.getByRole("link", { name: "Back to library" });
+    back.focus();
+    expect(document.activeElement).toBe(back);
     const stop = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
     const notice = stop.closest('[role="status"]')!;
     expect(notice.firstElementChild?.textContent).toBe(n1Text("Clinic interviews"));
     // At the top of the screen, above "Back to library".
-    const back = screen.getByRole("link", { name: "Back to library" });
     expect(notice.compareDocumentPosition(back) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).toBe(back);
   });
 });

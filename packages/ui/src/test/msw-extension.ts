@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll } from "vitest";
 import { createClient } from "../api/client";
 import type { PairingCodeIssued, PairingCodeStatus } from "@ao/shared";
 import { extensionApi, type PairedBrowser } from "../api/extension";
+import { openSilentEvents } from "./service";
 
 export const BASE = "http://127.0.0.1:4318";
 export const TOKEN = "t".repeat(40) + "-task34e";
@@ -16,26 +17,9 @@ export const url = (path: string) => `${BASE}${path}`;
 
 /**
  * FR-783 (R735 ruling 4 i): the app's screens all listen to GET /events (the App-level notice): by default the stream
- * opens and stays open and silent until the page lets it go.
+ * opens and stays open and silent until the page lets it go (the one helper, from ./service).
  */
-export const server = setupServer(
-  http.get(url("/events"), ({ request }) => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        const end = () => {
-          try {
-            c.close();
-          } catch {
-            // already cancelled by the reader
-          }
-        };
-        if (request.signal.aborted) end();
-        else request.signal.addEventListener("abort", end, { once: true });
-      },
-    });
-    return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
-  }),
-);
+export const server = setupServer(http.get(url("/events"), ({ request }) => openSilentEvents(request)));
 
 export function useMsw(): void {
   beforeAll(() => server.listen({ onUnhandledRequest: "error" }));

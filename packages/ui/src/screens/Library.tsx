@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { AttachOutcome, Collection, CurrentLibrary, LibraryApi, LibraryState, ProfileId, IndexStatus, ProjectSummary, SourcePage, Tag } from "../api/library";
 import { errorText, isProjectLocked, knownProfiles } from "../api/library";
-import { ApiClientError, SERVICE_NO_ANSWER, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS } from "../api/client";
+import { ApiClientError, SERVICE_NO_ANSWER, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { CollectionTree } from "../components/CollectionTree";
 import { DropZone } from "../components/DropZone";
@@ -421,7 +421,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
       } catch {
         // the stream dropped, did not open in time (FR-756 C) or fell silent (R641 D2): listen again shortly (a fresh state arrives first)
       }
-      if (!ac.signal.aborted) retry = setTimeout(() => void listen(), 2000);
+      if (!ac.signal.aborted) retry = setTimeout(() => void listen(), STREAM_LISTEN_AGAIN_MS);
     };
     void listen();
     return () => {

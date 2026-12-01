@@ -29,7 +29,7 @@
  */
 import { matchAnnotations } from "@ao/core/annotations/match";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
+import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { allOrCancel, FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { libraryApi, type Asset, type LibraryState, type ProjectSummary, type SourceAvailability } from "../api/library";
 import { readerApi, type AnnotationRecord } from "../api/reader";
@@ -78,7 +78,7 @@ export const QUESTION_TIMEOUT_MS = 5_000;
 /** The pause before a failed or unanswered question is asked again (A10). */
 export const QUESTION_RETRY_MS = 2_000;
 /** The pause before listening again to a lost event stream. */
-const LISTEN_AGAIN_MS = 2_000;
+const LISTEN_AGAIN_MS = STREAM_LISTEN_AGAIN_MS;
 
 /** How long the question "which file holds it?" may go unanswered before the first file opens (Task R12). */
 export const LOCATE_TIMEOUT_MS = 10_000;
