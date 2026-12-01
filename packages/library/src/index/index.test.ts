@@ -793,6 +793,17 @@ describe("fix round 2", () => {
     expect(reads).toBe(1);
   });
 
+  it("R778 M1 (FR-792): an unlocked encrypted project's source folder whose name begins with a dot is loaded by indexUnlockedProject; a file in Sources/ is neither a source nor an error", async () => {
+    const { pid, sf } = await encProject("E1", "Dotted Wolfsbane");
+    const sources = join(lib.root, sf.source.folder, "..");
+    await rename(join(lib.root, sf.source.folder), join(sources, ".hand-made"));
+    await writeFile(join(sources, ".DS_Store"), "the Finder's own file\n");
+    purgeProject(handle.db, pid);
+    expect(search(handle.db, { text: "wolfsbane" }).total).toBe(0);
+    expect(await indexUnlockedProject(handle.db, lib.root, ring, pid)).toMatchObject({ indexed: 1, errors: [] });
+    expect(search(handle.db, { text: "wolfsbane" }).items).toEqual([expect.objectContaining({ id: sf.source.id, locked: false })]);
+  });
+
   it("3: purge removes the project's tags whatever their scope, and other rows keyed by it", async () => {
     const pid = newId();
     const other = newId();
