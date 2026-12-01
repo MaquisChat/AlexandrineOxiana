@@ -2416,6 +2416,38 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     expect(await backupsOf(f.lib.root)).toEqual([...made.a!, ...made.b!].sort());
   });
 
+  /** R772 I1: the split move of A with one of the old place's two Backups files torn; then "Delete the old copy". */
+  async function tornSplit(torn: "backups-manifest.json" | "backups-state.json") {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await writeFile(join(f.lib.root, "Backups", torn), "{ torn");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    // A's backups, told through the file that can still be read, went with A.
+    expect(await backupsOf(dest)).toEqual([...made.a!].sort());
+    const atDest = await readdir(join(dest, "Backups"));
+    const moved = await openLibrary(dest, mkDeps());
+    open.push(moved);
+    const r = await openTestRepo(moved, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    expect((await listBackups(r, f.a.id)).map((b) => b.file).sort()).toEqual([...made.a!].sort());
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: r });
+    expect(out.kept).toEqual([]);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    return { atDest };
+  }
+
+  it("R772 I1: a torn Backups manifest at the old place does not stop the split: A's backups go through the state's owners, no manifest is written at the new place (its library makes its own), and delete removes A's and keeps B's", async () => {
+    const { atDest } = await tornSplit("backups-manifest.json");
+    expect(atDest).not.toContain("backups-manifest.json");
+    expect(atDest).toContain("backups-state.json");
+  });
+
+  it("R772 I1: a torn Backups state file at the old place does not stop the split: A's backups go through the manifest, no state is written at the new place, and delete removes A's and keeps B's", async () => {
+    const { atDest } = await tornSplit("backups-state.json");
+    expect(atDest).toContain("backups-manifest.json");
+    expect(atDest).not.toContain("backups-state.json");
+  });
+
   it("a whole move is unchanged: every backup and the manifest and state go as they are", async () => {
     const f = await fixture();
     await withBackups(f);

@@ -549,7 +549,12 @@ interface SplitExtras {
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const readJsonMaybe = (p: string): Promise<unknown> => fsp.readFile(p, "utf8").then((t) => JSON.parse(t) as unknown, () => undefined);
+/** A file that cannot be read or parsed is as one that is absent (R772 I1: a torn Backups manifest or state never stops a split). */
+const readJsonMaybe = (p: string): Promise<unknown> =>
+  fsp
+    .readFile(p, "utf8")
+    .then((t) => JSON.parse(t) as unknown)
+    .catch(() => undefined);
 
 /**
  * FR-682 (R409 c): the moved projects' backups. A backup is one project's (one file per project and time, spec 9): it
