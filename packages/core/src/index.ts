@@ -70,7 +70,7 @@ export type { EffectivePolicy, Violation } from "./governance/merge.js";
 export { LOCATION_NEEDS_ENCRYPTION, evaluate } from "./governance/engine.js";
 export type { Condition, PolicyAction, PolicyDecision, PolicyRequest } from "./governance/engine.js";
 
-export { DOC_TEXT_LIMIT, groundedIn, normalizeTitle, titleSimilarity } from "./verify/evidence.js";
+export { DOC_TEXT_LIMIT, TITLE_AGREE, groundedIn, normalizeTitle, titleNumbers, titleSimilarity, titlesAgree } from "./verify/evidence.js";
 export type { LookupEvidence } from "./verify/evidence.js";
 export { REQUIRED_FIELDS, ZOTERO_CONFLICT_CHECK, applyVerification, currentClaims, recheckSourceFile, verifyDraft } from "./verify/recheck.js";
 export { sourceName as evidenceSourceName } from "./verify/checks.js";

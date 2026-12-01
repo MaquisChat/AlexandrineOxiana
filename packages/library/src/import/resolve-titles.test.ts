@@ -6,10 +6,12 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { primary, type SourceDraft } from "@ao/core";
+import { MockAgent } from "undici";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_GOVERNANCE, primary, type SourceDraft } from "@ao/core";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { shutdownExtractors } from "../extract/index.js";
+import { HttpClient, type LookupContext } from "../lookup/index.js";
 import { AUTO_ACCEPT_THRESHOLD, resolveItem } from "./resolve.js";
 
 const ZOTERO_TITLE = "Subsistence and persistence: agriculture in the Central Plains of China through the Neolithic to Bronze Age transition";
@@ -152,5 +154,55 @@ describe("R394 with no reference record", () => {
     expect(r.evidence).toMatchObject({ method: "embedded", hasTitle: true, hasCreator: true });
     expect(titleEvidence(r)[0]).toMatchObject({ value: "Rivers and Memory in Upland Villages", source: { kind: "embedded" } });
     expect(r.draft.creators).toEqual([{ given: "Maria", family: "Lopez", role: "author" }]);
+  });
+});
+
+describe("FR-695 (R425): a title whose numbers differ does not agree, however similar the rest", () => {
+  const B = "The Social History of Labour and Migration in the Northern Provinces";
+  let agent: MockAgent;
+  beforeEach(() => {
+    agent = new MockAgent();
+    agent.disableNetConnect();
+  });
+  afterEach(async () => {
+    await agent.close();
+  });
+  const lookupCtx = (): LookupContext => ({
+    http: new HttpClient({ libraryRoot: join(tmp, `Lib-${Math.random().toString(36).slice(2)}`), dispatcher: agent, sleep: async () => {}, maxRetries: 0 }),
+    policy: { ...DEFAULT_GOVERNANCE, processing: { ...DEFAULT_GOVERNANCE.processing, metadata_lookup: ["openalex"] } },
+    projectId: "p",
+    actor: "tester",
+    sensitive: false,
+    titleSearchAllowed: true,
+  });
+  const searchAnswers = (title: string) =>
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (p: string) => p.startsWith("/works?"), method: "GET" })
+      .reply(200, JSON.stringify({ results: [{ id: "https://openalex.org/W9", doi: null, title, publication_year: 2001, type: "book", authorships: [], primary_location: null }] }), { headers: { "content-type": "application/json" } })
+      .persist();
+
+  it("a title search answering with the next volume is not taken: the file's own title stays", async () => {
+    searchAnswers(`${B}, Volume 2`);
+    const path = await pdf(`${Math.random().toString(36).slice(2)}.pdf`, { title: `${B}, Volume 1` });
+    const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup: lookupCtx() });
+    expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
+    expect(r.fieldEvidence.some((e) => e.source.kind === "lookup")).toBe(false);
+  });
+
+  it("the same title with another dash and case is still taken from the search", async () => {
+    searchAnswers(`${B.toUpperCase()} – volume 1`);
+    const path = await pdf(`${Math.random().toString(36).slice(2)}.pdf`, { title: `${B}, Volume 1` });
+    const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup: lookupCtx() });
+    expect(r.fieldEvidence.some((e) => e.field === "/title" && e.source.kind === "lookup")).toBe(true);
+  });
+
+  it("an embedded title with another volume than the reference manager's is a conflict, not the same title", async () => {
+    const r = await withZotero(`${B}, Volume 2`, `${B}, Volume 1`);
+    expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
+    expect(r.verification.fields["/title"]?.status).toBe("conflict");
+    expect(r.verification.overall).toBe("needs-review");
+    const cut = await withZotero(B, `${B}, Volume 1`);
+    expect(cut.verification.fields["/title"]?.status).toBe("conflict");
   });
 });

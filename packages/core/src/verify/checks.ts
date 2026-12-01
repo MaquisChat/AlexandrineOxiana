@@ -1,7 +1,7 @@
 import type { FieldEvidence, FieldVerification, SourceType } from "../model/index.js";
 import {
   clip, datesEqual, getByPointer, datePrecision, groundedIn, handleKey, longEnough, hasTokens, isRecord, NO_SPACE_SCRIPT, normalizeTitle,
-  parseEdtf, quoteStatesDate, snapshotDates, sourceKey, textOf, textVariants, titleSimilarity, TRUSTED_KINDS,
+  parseEdtf, quoteStatesDate, snapshotDates, sourceKey, textOf, textVariants, titleSimilarity, titlesAgree, TITLE_AGREE, TRUSTED_KINDS,
 } from "./evidence.js";
 import type { LookupEvidence } from "./evidence.js";
 
@@ -170,7 +170,7 @@ const canon = (field: string, v: unknown): string => {
  */
 export function agree(field: string, a: unknown, b: unknown, type?: string): boolean {
   if (field === "/title" || field === "/container") {
-    return textVariants(a).some((x) => textVariants(b).some((y) => titleSimilarity(x, y) >= 0.9));
+    return textVariants(a).some((x) => textVariants(b).some((y) => similarEnough(field, x, y)));
   }
   if (field === "/issued") {
     const x = parseEdtf(a), y = parseEdtf(b);
@@ -188,6 +188,9 @@ export function agree(field: string, a: unknown, b: unknown, type?: string): boo
 }
 
 export type Match = "exact" | "near" | "differ";
+
+/** Two texts of a title (titlesAgree: the numbers must match too, FR-695) or a container agree, at the threshold. */
+const similarEnough = (field: string, x: string, y: string) => (field === "/title" ? titlesAgree(x, y) : titleSimilarity(x, y) >= TITLE_AGREE);
 const sameText = (x: string, among: string[]) => normalizeTitle(x) !== "" && among.some((y) => normalizeTitle(x) === normalizeTitle(y));
 
 /**
@@ -215,7 +218,7 @@ export function matchDraft(field: string, evValue: unknown, draftValue: unknown,
     const ev = textVariants(evValue);
     if (everyRequired(draftValue, (x) => sameText(x, ev))) return "exact";
     const dv = requiredTexts(draftValue).length > 0 ? requiredTexts(draftValue) : textVariants(draftValue);
-    return dv.some((x) => ev.some((y) => titleSimilarity(x, y) >= 0.9)) ? "near" : "differ";
+    return dv.some((x) => ev.some((y) => similarEnough(field, x, y))) ? "near" : "differ";
   }
   if (field === "/issued") {
     const d = parseEdtf(draftValue), e = parseEdtf(evValue);
@@ -346,10 +349,10 @@ export function checkIdentifier(field: string, c: CheckCtx): FieldVerification |
     const hit = c.lookups.find((l) => typeof l.matchedIdentifier === "string" && normDoi(l.matchedIdentifier) === normDoi(doi) && typeof l.title === "string");
     if (!hit) return undefined;
     const titles = textVariants(c.draft.title);
-    let sim = Math.max(0, ...titles.map((t) => titleSimilarity(t, hit.title!)));
+    const sim = Math.max(0, ...titles.map((t) => titleSimilarity(t, hit.title!)));
     const lt = normalizeTitle(hit.title!);
-    if (lt && groundedIn(c.docNorm, lt, "title")) sim = Math.max(sim, 1);
-    if (sim >= 0.9) return result("verified", ["doi-lookup"]);
+    // FR-695: a title that agrees only in similarity, with other numbers, is not the work's (titlesAgree).
+    if (titles.some((t) => titlesAgree(t, hit.title!)) || (lt && groundedIn(c.docNorm, lt, "title"))) return result("verified", ["doi-lookup"]);
     if (sim < 0.6) return result("conflict", ["doi-lookup"], `The DOI resolves to a different work ("${clip(hit.title)}") than the title recorded here.`);
     return result("unverified", ["doi-lookup"], `The DOI resolves to a work whose title only partly matches ("${clip(hit.title)}").`);
   }

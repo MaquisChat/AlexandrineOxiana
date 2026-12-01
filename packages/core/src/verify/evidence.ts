@@ -66,6 +66,62 @@ export function titleSimilarity(a: string, b: string): number {
   return (2 * common) / (A.size + B.size);
 }
 
+/** The similarity at or above which two titles agree (the import's and the checks' threshold), when their numbers match (titlesAgree). */
+export const TITLE_AGREE = 0.9;
+
+/** Words after which a roman numeral or a spelled-out number is a number of the title (FR-695, R425). */
+const VOLUME_WORDS = new Set(["volume", "vol", "part", "pt", "book", "number", "no", "issue", "edition", "band", "teil", "tome", "tomo", "parte"]);
+const SPELLED: ReadonlyMap<string, number> = new Map(
+  [
+    ["one", "first"], ["two", "second"], ["three", "third"], ["four", "fourth"], ["five", "fifth"], ["six", "sixth"],
+    ["seven", "seventh"], ["eight", "eighth"], ["nine", "ninth"], ["ten", "tenth"], ["eleven", "eleventh"], ["twelve", "twelfth"],
+  ].flatMap(([a, b], i) => [[a!, i + 1] as const, [b!, i + 1] as const]),
+);
+const ROMAN = /^m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/u;
+const ROMAN_VALUE: Readonly<Record<string, number>> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+
+function romanValue(w: string): number | undefined {
+  if (!w || !ROMAN.test(w)) return undefined;
+  let total = 0;
+  for (let k = 0; k < w.length; k++) {
+    const v = ROMAN_VALUE[w[k]!]!;
+    const next = k + 1 < w.length ? ROMAN_VALUE[w[k + 1]!]! : 0;
+    total += v < next ? -v : v;
+  }
+  return total;
+}
+
+/**
+ * The numbers of a title, in order (FR-695, R425), after normalizeTitle: every run of digits anywhere ("2019",
+ * "2nd" is 2, "covid19" is 19; leading zeros dropped), and a roman numeral or a spelled-out number (one to twelve,
+ * first to twelfth) only where it directly follows a volume word (volume, vol, part, pt, book, number, no, issue,
+ * edition, band, teil, tome, tomo, parte). "Elizabeth II" has none.
+ */
+export function titleNumbers(title: string): string[] {
+  const out: string[] = [];
+  const words = normalizeTitle(title).split(" ");
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    for (const m of w.matchAll(/\d+/gu)) out.push(m[0].replace(/^0+(?=\d)/u, ""));
+    if (i > 0 && VOLUME_WORDS.has(words[i - 1]!) && !/\d/u.test(w)) {
+      const v = SPELLED.get(w) ?? romanValue(w);
+      if (v !== undefined) out.push(String(v));
+    }
+  }
+  return out;
+}
+
+/**
+ * Two titles agree (FR-695, R425): similar at or above TITLE_AGREE, and with the same numbers in the same order
+ * (titleNumbers) — two titles whose numbers differ, or of which only one has a number, do not agree, however similar
+ * the rest. The one rule of the import's resolution and of the checks' title corroboration.
+ */
+export function titlesAgree(a: string, b: string): boolean {
+  if (titleSimilarity(a, b) < TITLE_AGREE) return false;
+  const x = titleNumbers(a), y = titleNumbers(b);
+  return x.length === y.length && x.every((n, i) => n === y[i]);
+}
+
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
