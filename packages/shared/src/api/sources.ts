@@ -146,6 +146,13 @@ export const ATTACH_CLOSED_TEXT = {
 } as const;
 
 /**
+ * A6, FR-780 (R715; R722 M5: one home): a folder that did not answer — the service's answer to a watched folder's call
+ * that did not answer, and attach's reason (`ATTACH_REASONS.notAnswering`) for a file whose read (or another read of its
+ * folder) was let go before it answered.
+ */
+export const FOLDER_NOT_ANSWERING_TEXT = "The folder did not answer. Try again when it is reachable.";
+
+/**
  * R551 M5 (word for word): a watched folder's act ("Bring in the new version…", "Keep the library's copy as it is")
  * cut by a close, another library's opening or the library going offline; nothing was changed.
  */
