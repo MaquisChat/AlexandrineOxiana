@@ -24,4 +24,5 @@ export interface LibraryFolderRoomResponse {
 }
 
 /** FR-707: what "Choose a library" says under the box when the folder in it is kept in step by a cloud service. */
-export const LIBRARY_CLOUD_FOLDER_TEXT = "That folder is kept in step by a cloud service. A library does not belong in such a folder: choose one on this computer's disk or on an external drive.";
+export const LIBRARY_CLOUD_FOLDER_TEXT =
+  "That folder is cloud-synced: what is kept in it is copied to the cloud service. By default, a project's rules do not allow its data in such a place, and its backups there would be refused. Choose a folder on this computer's disk or on an external drive instead.";
