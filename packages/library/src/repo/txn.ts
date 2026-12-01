@@ -464,6 +464,9 @@ function knowsBytes(entries: MarkerEntry[], i: number): boolean {
  * change wrote at that path, or over bytes it kept aside there (put back already). Otherwise the file stays as it is,
  * the path is "blocked": no earlier line at, under or above it is undone either (each would remove or overwrite it),
  * and the roll-back is incomplete with the cause and the path. Moved away by the researcher, the next run completes.
+ * One exception by name (FR-784, R743): a regular file named `<destination>.tmp-<16 lowercase hex>` beside a destination
+ * the change names (a "created" or "replaced" line) is taken as the app's own leftover of a write killed before its
+ * rename, and removed (best effort; `removeTempFilesNamed`).
  */
 export async function undoEntries(root: string, entries: MarkerEntry[]): Promise<UndoResult> {
   let ok = true;
