@@ -48,6 +48,11 @@ const faults = vi.hoisted(() => ({
   unpack: 0,
   /** Any other error from unpacking an archive (a damaged archive). */
   unpackOther: 0,
+  /**
+   * R781: a REAL unpacking meets the full disk at the archive layer's own writer (below its wrap): the next file written
+   * into an unpacking folder (`…/zip-N/…`) takes its bytes, then fails with this code as it is finished.
+   */
+  unpackWrite: 0,
   /** Copying the Zotero database (R436 a), after its own check of the room passed. */
   dbCopy: 0,
   error(code?: string): NodeJS.ErrnoException {
@@ -55,6 +60,21 @@ const faults = vi.hoisted(() => ({
     return Object.assign(new Error(`${c}: no space left on device, write '/Users/jane/Library/x.json'`), { code: c, syscall: "write" });
   },
 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const m = await importOriginal<typeof import("node:fs")>();
+  const { Writable } = await import("node:stream");
+  const createWriteStream = ((p: unknown, ...rest: unknown[]) => {
+    const real = (m.createWriteStream as (...a: unknown[]) => import("node:fs").WriteStream)(p, ...rest);
+    if (!(faults.unpackWrite > 0 && /[\\/]zip-\d+[\\/]/u.test(String(p)))) return real;
+    faults.unpackWrite--;
+    return new Writable({
+      write: (chunk, enc, cb) => void real.write(chunk, enc, cb),
+      final: (cb) => void real.end(() => cb(faults.error())),
+    });
+  }) as typeof m.createWriteStream;
+  return { ...m, default: { ...m, createWriteStream }, createWriteStream };
+});
 
 vi.mock("./batch.js", async (importOriginal) => {
   const m = await importOriginal<typeof import("./batch.js")>();
@@ -265,7 +285,7 @@ beforeEach(async () => {
   agent = new MockAgent();
   agent.disableNetConnect();
   notes = [];
-  Object.assign(faults, { code: "ENOSPC", journal: 0, record: 0, group: 0, single: 0, groupOther: 0, singleOther: 0, singleInside: 0, unpack: 0, unpackOther: 0, dbCopy: 0 });
+  Object.assign(faults, { code: "ENOSPC", journal: 0, record: 0, group: 0, single: 0, groupOther: 0, singleOther: 0, singleInside: 0, unpack: 0, unpackOther: 0, unpackWrite: 0, dbCopy: 0 });
   await open(await createLibrary(join(tmp, "Lib"), "Lib", deps()));
 });
 
@@ -482,6 +502,26 @@ describe("a full disk during the scan stops the batch too (R436 a)", () => {
     expect(await journal(p)).toEqual([]);
     expect((await record(p)).stopCause).toBe("ENOSPC");
     expect(await leftInTmp()).toEqual([]);
+    const h2 = await bulk.resumeBatch(p.id, h.batchId);
+    expect((await h2.done).state).toBe("finished");
+    const lines = await journal(p);
+    expect(lines.map((e) => e.key).sort()).toEqual([...keys].sort());
+    expect(lines.filter((e) => e.outcome === "created" || e.outcome === "needs-review").length).toBe(3);
+    expect(repo.listSourceIds(p.id).length).toBe(3);
+  });
+
+  it("R781: a REAL unpacking that meets the full disk in its writer (below the archive layer's wrap): stopped with the sentence, no failed line, nothing left unpacked; a resume imports its files once", async () => {
+    const p = await project();
+    const { src, keys } = await archiveFolder();
+    faults.unpackWrite = 1;
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await stoppedFull(p, h);
+    expect(faults.unpackWrite).toBe(0); // the archive layer's own write was made, and failed
+    expect(await journal(p)).toEqual([]);
+    expect((await record(p)).stopCause).toBe("ENOSPC");
+    // The half-unpacked folder is removed by the scan (`zipItems`' own clean-up), not left in the library's `.tmp`.
+    expect(await leftInTmp()).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
     const h2 = await bulk.resumeBatch(p.id, h.batchId);
     expect((await h2.done).state).toBe("finished");
     const lines = await journal(p);

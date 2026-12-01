@@ -13,6 +13,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import yauzl from "yauzl";
+import { isDiskFull } from "../fs/disk-full.js";
 import { UnsafeFileError } from "./errors.js";
 
 export const ZIP_LIMITS = {
@@ -216,7 +217,9 @@ const SIZE_MISMATCH_REASON = "A file inside the archive is larger than it says i
  * Unpacks `zipPath` into `destDir` (created 0700; files 0600). Every entry is checked before
  * anything is written: a traversal, absolute or symbolic-link name, or a limit exceeded refuses the
  * whole archive with UnsafeFileError (what was written so far is the caller's to remove: it lives
- * in the caller's private work folder). `limits` is a test seam.
+ * in the caller's private work folder). R781: a full disk (or a quota) is never an unsafe archive:
+ * its error (ENOSPC, EDQUOT) leaves as it is, and what was written is the caller's to remove too.
+ * `limits` is a test seam.
  */
 export async function extractArchive(
   zipPath: ZipSource,
@@ -314,6 +317,8 @@ export async function extractArchive(
         await pipeline(stream, counter, sparse ?? createWriteStream(target, { flags: "wx", mode: 0o600 }));
       } catch (err) {
         if (err instanceof UnsafeFileError) throw err;
+        // R781: a full disk (or a quota) while the entry is written is not an unsafe archive: it leaves as it is.
+        if (isDiskFull(err)) throw err;
         // yauzl checks inflated sizes against the declared ones: more bytes than declared is a bomb.
         if (/too many bytes/iu.test(err instanceof Error ? err.message : String(err))) throw new UnsafeFileError("zip-entry-too-large", SIZE_MISMATCH_REASON);
         throw new UnsafeFileError("zip-invalid", "A file inside the archive could not be read");
@@ -325,6 +330,7 @@ export async function extractArchive(
     if (e instanceof HookError) throw e.inner; // the caller's own refusal, as it was thrown
     if (e instanceof UnsafeFileError) throw e;
     if ((e as Error)?.name === "AbortError") throw e;
+    if (isDiskFull(e)) throw e; // R781: a full disk (creating a folder, opening a file) is the caller's condition too
     const msg = e instanceof Error ? e.message : String(e);
     if (/relative path|absolute path|invalid characters/iu.test(msg)) throw new UnsafeFileError("zip-path", PATH_REASON);
     throw new UnsafeFileError("zip-invalid", "The archive could not be read");
