@@ -391,6 +391,10 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
 
     const [type, id] = link.ref.split(":") as ["user" | "group", string];
     const seams = { ...(deps.dispatcher ? { dispatcher: deps.dispatcher } : {}), ...(deps.sleep ? { sleep: deps.sleep } : {}) };
+    // FR-771: the project's lock stop (FR-769) ends the sync's own questions to Zotero too; its batch carries it itself.
+    // A question cut by it ends the run as a lock before its batch does (failed, project-locked).
+    const lockStop = deps.repo.lockStopOf(link.projectId);
+    const callStop = AbortSignal.any([o.signal, lockStop]);
     /**
      * Zotero refused a request for a GROUP: the key is asked about once more; a key Zotero still accepts makes it this
      * group gone (`library-gone`, this link paused), not the key (`key-refused`, every link paused).
@@ -398,9 +402,10 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     const refusedFor = async (): Promise<ZoteroSyncReason> => {
       if (type !== "group") return "key-refused";
       try {
-        await checkZoteroKey({ signal: o.signal, ...seams });
+        await checkZoteroKey({ signal: callStop, ...seams });
         return "library-gone";
       } catch (err) {
+        if (lockStop.aborted) throw new Ending("failed", "project-locked");
         if (isAbort(err, o.signal)) throw new Ending("stopped", stopReason(o.signal));
         return err instanceof ZoteroAccountError && err.reason === "key-refused" ? "key-refused" : "library-gone";
       }
@@ -409,6 +414,7 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
       try {
         return await fn();
       } catch (err) {
+        if (lockStop.aborted) throw new Ending("failed", "project-locked");
         if (isAbort(err, o.signal)) throw new Ending("stopped", stopReason(o.signal));
         if (!(err instanceof ZoteroAccountError)) throw err;
         ask(err.backoffUntil);
@@ -483,13 +489,13 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
       // 4. The cheap question, when there is a version to ask about and a full run has been done.
       const since = zoteroWebSince(deps.repo, link.projectId, link.ref);
       if (current.fullDone && since !== undefined) {
-        const u = await accountCall(() => zoteroLibraryUnchanged({ ref: link.ref, since, signal: o.signal, ...seams }));
+        const u = await accountCall(() => zoteroLibraryUnchanged({ ref: link.ref, since, signal: callStop, ...seams }));
         ask(u.backoffUntil);
         if (u.unchanged) throw new Ending("up-to-date");
       }
       checkStop();
       // 5. What the key may read, then the batch.
-      const access = await accountCall(() => checkZoteroKey({ signal: o.signal, ...seams }));
+      const access = await accountCall(() => checkZoteroKey({ signal: callStop, ...seams }));
       ask(access.backoffUntil);
       const readable = type === "user" ? access.userId === id && access.personal.library : access.groups.some((g) => g.ref === link.ref);
       if (!readable) throw new Ending("failed", "library-gone");

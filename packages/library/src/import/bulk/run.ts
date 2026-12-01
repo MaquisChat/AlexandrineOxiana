@@ -971,7 +971,10 @@ class Run {
       this.dedupe = dedupe;
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
-      this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: this.repo.lockStopOf(this.projectId) };
+      const lockStop = this.repo.lockStopOf(this.projectId);
+      this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: lockStop };
+      // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
+      const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
       if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
@@ -990,7 +993,7 @@ class Run {
       // (a resume); never guessed. One that proves too small grows with `done`.
       let total: number | undefined = this.rec.total;
       try {
-        const counted = await this.adapter.count?.(this.abort.signal);
+        const counted = await this.adapter.count?.(scanStop);
         if (counted) total = counted;
       } catch {
         // no count: the total stays as it was
@@ -1009,7 +1012,7 @@ class Run {
       // item's, so the screen says "Starting…" meanwhile. A batch that is not a resume opens with this event.
       if (this.latest.size === 0) this.feed.emit(progress());
       let knownIds: ReadonlySet<string> | undefined;
-      const scan = this.adapter.scan(this.abort.signal, {
+      const scan = this.adapter.scan(scanStop, {
         workDir: () => this.ensureWorkDir(),
         reserveBytes: this.reserve,
         note: (t) => this.note(t),
