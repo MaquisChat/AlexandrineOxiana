@@ -18,18 +18,43 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { FOLDER_NOT_ANSWERING_TEXT, LIBRARY_CLOSED_TEXT, attachClosedSentence } from "@ao/shared";
 import { KeyRing, deviceDeps, openLibrary, openRepo, type Deps } from "@ao/library";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
+import { batchDirs, readJournal } from "../../../packages/library/src/import/bulk/batch.js";
 import { projectDataKey } from "../../../packages/library/src/repo/repo.js";
 import { pendingMarkers } from "../../../packages/library/src/repo/txn.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { FolderGrants } from "./folder-grants.js";
 import { createService, type LibraryService } from "./server.js";
+
+/**
+ * The real file-system calls of this process (the service's and the library's own modules; a dependency that opens a
+ * file itself is not seen), recorded while `fsCalls.on`; every call passes through unchanged (bulk-abandon.test.ts's).
+ */
+const fsCalls = vi.hoisted(() => ({ on: false, made: [] as string[] }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const out: Record<string, unknown> = { ...real };
+  for (const name of ["access", "lstat", "open", "opendir", "readFile", "readdir", "realpath", "stat"] as const) {
+    const fn = real[name] as (...a: unknown[]) => unknown;
+    out[name] = (...a: unknown[]) => {
+      if (fsCalls.on) fsCalls.made.push(`${name} ${String(a[0])}`);
+      return fn(...a);
+    };
+  }
+  return { ...out, default: out };
+});
+/** The recorded calls on `dir` or under it. */
+const callsUnder = (dir: string) =>
+  fsCalls.made.filter((c) => {
+    const at = c.slice(c.indexOf(" ") + 1);
+    return at === dir || at.startsWith(`${dir}${sep}`);
+  });
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -56,6 +81,8 @@ captureMethods: [manual_upload]
 `;
 const PASS = "correct horse battery";
 const LOCKED = "The project is locked. Unlock it, then try again.";
+/** Ruling 5's sentence: a batch stopped because a folder it imports from has a read outstanding. */
+const FOLDER_SENTENCE = "The import stopped because a folder it imports from did not answer; wait until that folder can be reached, then resume the batch to continue.";
 
 let tmp: string;
 let deps: Deps;
@@ -237,6 +264,37 @@ async function cleanForANewService(path: string): Promise<LibraryService> {
   return next;
 }
 
+/** A folder of three PDFs (alpha, beta, gamma in name order); returns the folder and the files. */
+async function pdfFolder(name = "Papers"): Promise<{ dir: string; files: string[] }> {
+  const dir = join(tmp, name);
+  const titles = ["Harbour ledgers of the northern coast", "Salt works and their keepers", "Nets, boats and the tide-line"];
+  const files: string[] = [];
+  for (const [i, t] of titles.entries()) files.push(await pdf(`${String(i).padStart(3, "0")}-${["alpha", "beta", "gamma"][i]}.pdf`, t, name));
+  return { dir, files };
+}
+
+/** The keys of the journal lines of a project's (only) batch. */
+async function journalKeys(on: LibraryService, pid: string): Promise<string[]> {
+  const repo = on.state.session!.repo;
+  const [d] = await batchDirs(repo, pid);
+  return d ? (await readJournal(repo, pid, `imports/${d.name}`)).map((l) => l.key) : [];
+}
+
+/** A batch as the service lists it. */
+async function batchOf(on: LibraryService, pid: string, batchId: string): Promise<{ state: string; counts: Record<string, number> } | undefined> {
+  const r = await call({ url: `/projects/${pid}/imports` }, on);
+  expect(r.status, r.body).toBe(200);
+  return (r.json.batches as Array<{ batchId: string; state: string; counts: Record<string, number> }>).find((b) => b.batchId === batchId);
+}
+
+/** Starts a folder batch through the route and returns its id and its running handle. */
+async function startImport(pid: string, dir: string, on: LibraryService = svc!) {
+  const r = await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } }, on);
+  expect(r.status, r.body).toBe(200);
+  const batchId = r.json.batchId as string;
+  return { batchId, handle: on.state.session!.batches.get(batchId)!.handle };
+}
+
 describe("a lock while a dropped file's copy is held (FR-780, R715 3)", () => {
   it("POST /projects/:id/lock while a dropped file's copy is held: the key is wiped once the clock fires, before release; the attach answers failed 'The project is locked. Unlock it, then try again.'", async () => {
     const path = await newLibrary();
@@ -357,7 +415,55 @@ describe("the service's close while source reads are held (FR-780, R715; R247 d)
     expect(next.state.session!.repo.listSourceIds(pid)).toEqual([]);
   }, 60_000);
 
-  it.todo("the service's close with a Bulk Import held in a hash: the batch is cancelled after the injected suspendTimeoutMs and the close returns before release (owed: needs T3)");
+  it("the service's close with a Bulk Import held in a hash: the batch is cancelled after the injected suspendTimeoutMs and the close returns before release", async () => {
+    // A service whose suspend of a running batch waits a short limit (injected) instead of SUSPEND_TIMEOUT_MS.
+    await svc!.close();
+    const SUSPEND_MS = 1_000;
+    svc = await createService({ token: TOKEN, deps, worker: null, logLevel: "silent", folderGrants: grants, watchStabilityMs: 50, suspendTimeoutMs: SUSPEND_MS });
+    const path = await newLibrary();
+    const { pid, folder } = await newProject({ name: "Imported" });
+    const { dir, files } = await pdfFolder();
+    const hold = holdAt("hash", files[0]!);
+    const { batchId, handle } = await startImport(pid, dir);
+    await within(hold.reached, 30_000, "the batch's hash to reach the seam");
+    let ended: { state: string } | undefined;
+    void handle.done.then((r) => (ended = r));
+
+    const t0 = Date.now();
+    await within(svc!.close(), 20_000, "the service's close");
+    const ms = Date.now() - t0;
+    svc = undefined;
+    // The suspend was waited for, up to its limit: a read before the change is not let go by a suspend.
+    expect(ms).toBeGreaterThanOrEqual(SUSPEND_MS - 20);
+    // Then the cancel let go of the read under way at once: the run had ended, cancelled, when the close returned, and
+    // the held read has still not answered.
+    expect(ended?.state).toBe("cancelled");
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(stored(await snapshot(join(path, folder)))).toEqual([]);
+
+    const next = await cleanForANewService(path);
+    const b = await batchOf(next, pid, batchId);
+    expect(b?.state).toBe("cancelled");
+    expect(b?.counts).toMatchObject({ created: 0, needsReview: 0, failed: 0 });
+    expect(await journalKeys(next, pid)).not.toContain("000-alpha.pdf");
+    expect(next.state.session!.repo.listSourceIds(pid)).toEqual([]);
+
+    // Once the read has answered, a resume imports each file once.
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 20_000, "the held read to settle");
+    const resumed = await call({ method: "POST", url: `/imports/${batchId}/resume` }, next);
+    expect(resumed.status, resumed.body).toBe(200);
+    const r = await within(next.state.session!.batches.get(batchId)!.handle.done, 60_000, "the resumed batch");
+    expect(r.state).toBe("finished");
+    expect(r.counts.failed).toBe(0);
+    expect(r.counts.created + r.counts.needsReview).toBe(3);
+    expect(next.state.session!.repo.listSourceIds(pid)).toHaveLength(3);
+    const keys = await journalKeys(next, pid);
+    expect(keys.filter((k) => k === "000-alpha.pdf")).toHaveLength(1);
+    expect([...new Set(keys)].sort()).toEqual(["000-alpha.pdf", "001-beta.pdf", "002-gamma.pdf"]);
+    expect(keys).toHaveLength(new Set(keys).size); // nothing imported twice
+  }, 90_000);
 
   it("ruling 13: the service's close while a consent document's hash is held returns before the read is released; nothing stored; the request answers with the closed-library answer", async () => {
     const path = await newLibrary();
@@ -418,6 +524,78 @@ describe("a consent form from a folder with an outstanding read (FR-780, R715)",
     const again = await call({ method: "POST", url: `/projects/${pid}/consents/${consent.id}/document`, body: { path: form } });
     expect(again.status, again.body).toBe(200);
   }, 60_000);
+});
+
+/**
+ * T3 refuses a Bulk Import of a folder with a read outstanding (R724 I2, R727); T5 answers SourceFolderNotAnsweringError
+ * with 503. Together, through the routes: nothing is read under the folder (counted on the real file-system calls).
+ */
+describe("the bulk import's routes with a folder whose read is outstanding (FR-780, R724, R727)", () => {
+  it("a new import of the folder, its dry run and a resume of its batch: 503 with the folder sentence for the first two, the batch stopped with ruling 5's sentence for the resume; nothing read under the folder, no batch made, no journal written", async () => {
+    await newLibrary();
+    const p = await newProject({ name: "First" });
+    const q = await newProject({ name: "Second" });
+    const { dir, files } = await pdfFolder();
+    // A batch of the folder, cancelled while alpha's hash is held: that read stays outstanding until it is released.
+    const hold = holdAt("hash", files[0]!);
+    const { batchId, handle } = await startImport(p.pid, dir);
+    await within(hold.reached, 30_000, "the batch's hash to reach the seam");
+    expect((await call({ method: "POST", url: `/imports/${batchId}/cancel` })).status).toBe(200);
+    expect((await within(handle.done, 20_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceReadsOutstandingUnder(dir)).toBeDefined();
+    const journalBefore = await journalKeys(svc!, p.pid);
+    const seenBefore = seen.length;
+    const answer = { code: "UNAVAILABLE", message: "The folder did not answer. Try again when it is reachable." };
+
+    const recorded = async <T>(f: () => Promise<T>): Promise<T> => {
+      fsCalls.made = [];
+      fsCalls.on = true;
+      try {
+        return await f();
+      } finally {
+        fsCalls.on = false;
+      }
+    };
+    // (a) a new import of the folder, into another project
+    const started = await recorded(() => call({ method: "POST", url: `/projects/${q.pid}/import`, body: { adapter: { kind: "folder", path: dir } } }));
+    expect(started.status, started.body).toBe(503);
+    expect(started.json.error).toEqual(answer);
+    expect(callsUnder(dir)).toEqual([]);
+    expect((await call({ url: `/projects/${q.pid}/imports` })).json.batches).toEqual([]);
+    expect(await batchDirs(svc!.state.session!.repo, q.pid)).toEqual([]);
+    // (b) its preview (the dry run)
+    const preview = await recorded(() => call({ method: "POST", url: `/projects/${q.pid}/import/dry-run`, body: { adapter: { kind: "folder", path: dir } } }));
+    expect(preview.status, preview.body).toBe(503);
+    expect(preview.json.error).toEqual(answer);
+    expect(callsUnder(dir)).toEqual([]);
+    // (c) a resume of the batch: the route starts it (200), and the run stops at once, resumable, with ruling 5's sentence
+    const stopped = await recorded(async () => {
+      const r = await call({ method: "POST", url: `/imports/${batchId}/resume` });
+      expect(r.status, r.body).toBe(200);
+      expect(r.json).toEqual({ batchId, action: "resume" });
+      return within(svc!.state.session!.batches.get(batchId)!.handle.done, 20_000, "the resumed batch to stop");
+    });
+    expect(callsUnder(dir)).toEqual([]);
+    expect(stopped.state).toBe("failed");
+    expect(stopped.counts.failed).toBe(0);
+    expect((await batchOf(svc!, p.pid, batchId))?.state).toBe("failed");
+    const report = await call({ url: `/imports/${batchId}/report` });
+    expect(report.status, report.body).toBe(200);
+    expect(report.json.notes).toContain(FOLDER_SENTENCE);
+
+    expect(seen.slice(seenBefore).filter(([, at]) => at.startsWith(`${dir}${sep}`))).toEqual([]); // nor a read at the seam
+    expect(await journalKeys(svc!, p.pid)).toEqual(journalBefore);
+    expect(hold.released()).toBe(false);
+    expect(svc!.state.session!.repo.listSourceIds(p.pid)).toEqual([]);
+    expect(svc!.state.session!.repo.listSourceIds(q.pid)).toEqual([]);
+
+    // Once the read has answered, the same preview reads the folder: the instrument sees those calls.
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 20_000, "the held read to settle");
+    const later = await recorded(() => call({ method: "POST", url: `/projects/${q.pid}/import/dry-run`, body: { adapter: { kind: "folder", path: dir } } }));
+    expect(later.status, later.body).toBe(200);
+    expect(callsUnder(dir).length).toBeGreaterThan(0);
+  }, 90_000);
 });
 
 /**
