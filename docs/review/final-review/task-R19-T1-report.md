@@ -73,3 +73,38 @@ None.
 - `pnpm --filter @ao/library typecheck` — clean (no output after `tsc -p tsconfig.json`)
 
 minor (deferred): `repo/sources.ts:960` (re-checking a linked file in the reconnect change) still hashes without a stop; not in the plan's list.
+
+## Fix round (Ruling R717) — head 6a23a7c
+
+One commit on `r19-t1-engine`: `fix(library): arm the stall rule only for a lock with a key; pin the per-chunk re-arm (FR-780, R717)`.
+
+- **I1: the per-chunk re-arm is now pinned.** No product change. Two new tests in `fs/atomic-abandon.test.ts`. Both use a virtual clock whose `advance(ms)` runs the timers that are due; a source that answers every 20 s therefore never runs out a 30 s limit unless the limit is not re-armed.
+  - (a) "copyFileAtomic through the encryption stream: a source that keeps answering in small chunks after the stop finishes whole, though nothing is written for many limits (R379, R247 d)". A real FIFO, the stop already asked, `encryptStream` as the transform, ten 20 KB chunks with 20 s of virtual time between them (200 s in all, far under the 1 MiB hold-back). The copy finishes. Its sha256, byte count and storedSha256 are right. The stored file decrypts with the real key to the written bytes.
+  - (b) "sha256File when-stalled: a hash whose source keeps answering after the stop finishes, every chunk re-arming the limit". Six chunks, 20 s apart. The hash is right.
+  - **Mutations run (each restored):**
+    - Hasher's `watch.progress()` removed (atomic.ts, Transform): (a) FAILS, the copy is cut. The other 9 pass.
+    - `hashStream`'s `watch.progress()` removed: (b) FAILS. The other 9 pass.
+  - (a) works at the `copyFileAtomic` level with the real encryption stream and the real key, as the review offered. It does not go through `Tx.copyFile`.
+- **Minor 1: a lock without a key arms nothing.** `repo/projects.ts` `lockAtOnce` computes `hasKey = keyId !== undefined && core.encrypted(st) && core.keyRing.has(keyId)`. It does so BEFORE `markLocking` (which hides the key) and calls `askRunningTurnToEnd` only `if (hasKey)`. Nothing else changes. An unencrypted project's lock still waits for the running turn and settles after it, as before. The route is untouched.
+  - Test (copy-abandon): "a lock asked of a project that is NOT encrypted arms nothing: the change holding its copy goes on waiting, and the lock settles as before, after it". No timer is armed. A `fire()` cuts nothing. The lock is unsettled until the hold is released. The change then resolves and the lock settles.
+  - It FAILED first ("expected 1 to be +0").
+- **Minor 4.** In the "lock B while A holds its copy" test, A is now encrypted too. The test asserts that after B's lock A's key has the same bytes. A's next `addSource` is stored `.enc` and opens with that key (`plainOf`).
+  - This guard was already right. It FAILS under the mutation "the lock wipes every key" (`keyRing.clear()` in place of `remove(keyId)`), which was restored.
+- **Minor 5.** `repo/sources.ts` ≈960 runs INSIDE the governed change: it is in `relinkLinkedAsset`'s `runMutation(..., async (tx) => …)`. It now hashes with `{ stop: tx.sourceStop(), rule: "when-stalled" }`.
+  - Test (copy-abandon): "re-checking a linked file inside the relink change is given up under a stop once it stops answering". The hash is held at the seam and project B (encrypted) is locked. One limit is armed. After `fire()` the relink rejects SourceAbandonedError (step "hash"), the project folder is unchanged and there is no marker.
+  - It FAILED first: the hash never reached the seam.
+- **Minors 2 and 3.** Accepted. One comment line each: `repo/state.ts` `askRunningTurnToEnd` (the first reason is kept) and `fs/source-stop.ts` `abandonable` (a read held by the test seam starts `op` after its release; test only).
+
+Researcher-visible sentences: none. Existing tests changed: only this task's own `copy-abandon.test.ts` (the B/A test strengthened as ruled).
+
+Runs (single files, `nice -n 10`):
+- copy-abandon 9/9
+- atomic-abandon 10/10
+- source-stop 11/11
+- atomic 23/23
+- key-lock-race 11/11
+- lock-stop 5/5
+- attach-closing 5/5
+- txn-completion 9/9
+- service close-during-attach 14/14
+- `@ao/library` typecheck clean

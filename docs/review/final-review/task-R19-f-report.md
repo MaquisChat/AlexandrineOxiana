@@ -64,3 +64,65 @@ None.
 - `pnpm --filter @ao/ui typecheck`: no errors; `tsc -p e2e/tsconfig.json`: no errors
 - `pnpm e2e -- --app-only e2e/capture.spec.ts --trace off -g FR-775`, both engines: 4 passed (1.6m)
 - The same, WebKit only, on 605215c's player: 1 failed, 1 passed
+
+## Fix round (R716)
+One commit: `d6ed8ac` fix(ui): the ticket request has the app's limit, a load keeps its words until ready, the sentence is a tab stop only while it scrolls (FR-782, R716). Not pushed. `git status --short` is empty.
+
+### I1: the ticket request has a limit
+- `api/transcripts.ts:65`: `ticket` takes `o: { signal?: AbortSignal } = {}`.
+- `MediaTicketPlayer.tsx:308`: `readWithin((signal) => api.ticket(…, { signal }), FIRST_READ_TIMEOUT_MS, asking.signal)`.
+  - `asking` is an AbortController for each effect (`:241`). It is aborted in the cleanup (`:482`), which covers a close and a change of source.
+  - When the limit passes, readWithin aborts the request and rejects with "did not answer in time". That goes down the existing `catch`: `halt` with the alert and "Try the recording again". This is the same path as a refused ticket, which gives up at once with no strikes, as it did before.
+- `refusal()` (`:160`) handles `isNoAnswerInTime(err)` itself, with `SERVICE_NO_ANSWER` taken directly. **It does not go through `errorText`.** Neither `errorText` nor `api/library.ts` was edited.
+- The sentences, word for word. They are the existing lead plus the existing sentence, so there is no new sentence:
+  - first load, or after "Try the recording again": "The recording could not be opened. The library service did not answer in time."
+  - a renewal: "The recording stopped and could not be started again. The library service did not answer in time."
+  - I kept the existing lead ("could not be opened" / "stopped and could not be started again") before the sentence; the ruling's "alone" I read as "never 'could not be reached' before it". If "alone" means without the lead too, it is a one-line change at `:160`.
+- Tests (`TranscriptViewer.test.tsx`, `openHeld` at `:1029`):
+  - The clock is faked before the viewer opens.
+  - Every request is kept, so its `request.signal.aborted` can be read.
+  - A held request settles as a failure when it is cancelled, as a browser's does.
+  - Held answers are let go in `onTestFinished`.
+  - The three tests:
+    1. `:1054`, first load and after the press: "Opening…" at LIMIT−1, not aborted; at LIMIT the exact alert, the button, and the request aborted.
+    2. `:1075`, a renewal's request never answers: "Reconnecting…" at LIMIT−1; at LIMIT the exact renewal text and aborted.
+    3. `:1096`, a change of source aborts the old request, and closing aborts the new one; nothing more is asked for.
+  - **All failed first**: the words stayed, and `aborted` was false.
+
+### M1: words while a load is not ready
+- `attach` no longer sets "ready". `onReady` (`:274`) does, on `loadedmetadata`, `loadeddata` or `canplay`, and in the limit's `readyState ≥ 1` branch. It only moves "loading" or "renewing" to "ready", so it never removes an alert.
+- No layout changed: the words are the existing ones, in their existing box.
+- Existing tests changed:
+  - (a) `stallThrough` (formerly :820 `not.toBe("given up")`) now asserts the exact words at each step. They are "Opening the recording…" for the first load and after a press, and "Reconnecting the recording…" for a renewal, checked after src is set, after the stall and at LIMIT−1.
+  - (b) The slow-load test (formerly :874 `toBe("nothing")`) now asserts "Opening the recording…".
+  - (c) The READY tests now also assert that the words go.
+  - (d) The R467 M4 revoke test (`:709`) used to expect "Reconnecting…" to be gone once the src was set. Now it expects the words still there, fires `loadedmetadata`, then expects them gone.
+  - These **failed first** (null where the words were expected).
+- Browser scenario (`e2e/capture.spec.ts`, in `phases`): the frame sampler also counts frames in which `.ao-tx__player-note` has no text. Each phase, the press included, must have `silent: 0`, and the Edit must not move. It passes in both engines. I did not run it on the old player, to keep to one browser run. The reviewer's 52.9 s of silence in WebKit is the evidence it would fail there.
+
+### M2
+`:1010`: `readyState` is defined as 1 and no ready event is fired. There is no renewal, no alert, the words go, and the src is kept. It passed before the change, as a guard. With the guard mutated to `false &&` it failed. The file was restored.
+
+### M3
+`GivenUpSentence` (`MediaTicketPlayer.tsx:171`, 17 lines, no dependency):
+- It measures `scrollHeight > clientHeight` when it is shown and from a `ResizeObserver` on the sentence and on its parent row.
+- It sets `tabIndex={0}` only while the sentence overflows.
+- The existing Minor-1 test was replaced (`:973`). It stubs ResizeObserver and the two heights. A sentence that fits has no tabindex; when it overflows it has 0; when it fits again it has none. **It failed first**: it had tabindex while it fitted.
+
+### M4
+I added one line to the head comment: a `progress` does not move the buffered mark, so a load is cut at most one more limit after its last `progress` plus the limit.
+
+### Worst case from the press to the alert now
+- A ticket request that never answers: 20 s.
+- Loads that only stall: 3 × 20 s, plus up to 2 × (revoke 10 s + ticket just under 20 s), which is **about 120 s at worst**. It is 60 s with a prompt service.
+- A load that keeps showing signs of life is not cut, by design.
+
+### Found
+- On a fake clock, closing the viewer leaves its event stream's quiet timer running (`client.ts` ~:469). The aborted stream's body read does not settle in MSW. This is outside the player and harmless (it fires and changes nothing). So the I1 cancel test checks behaviour, not the timer count.
+- The testing library's `vi.waitFor` moves the fake clock while fake timers are on. The FR-782 tests now wait with `until` (setImmediate between tries), so each limit is exact.
+
+### Runs (fix round)
+- `vitest run src/screens/TranscriptViewer.test.tsx`: Tests 79 passed (79)
+- `pnpm --filter @ao/ui typecheck` and `pnpm --filter @ao/e2e typecheck`: no errors
+- `pnpm e2e -- --app-only e2e/capture.spec.ts --trace off`: 12 passed (3.2m)
+- No CSS was touched, so the lints were not needed.
