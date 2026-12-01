@@ -123,7 +123,11 @@ jobs:
           echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
           machine=$(uname -m); want=${{ matrix.arch }}; [ "$want" = x64 ] && want=x86_64
           [ "$machine" = "$want" ] || { echo "::error::${{ matrix.runner }} is $machine, expected $want"; exit 1; }
-          echo "macOS $(sw_vers -productVersion) on $machine; runner image ${ImageOS:-?} ${ImageVersion:-?}; Xcode $(xcodebuild -version 2>/dev/null | head -1)"
+          # All of xcodebuild's output is read before its first line is taken: a pipe into `head -1`
+          # closed early, and Apple's tool then sometimes aborted and left a crash report (R701, FR-777).
+          xcode=$(xcodebuild -version 2>/dev/null) || xcode=""
+          xcode=${xcode%%$'\n'*}
+          echo "macOS $(sw_vers -productVersion) on $machine; runner image ${ImageOS:-?} ${ImageVersion:-?}; Xcode ${xcode:-?}"
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         timeout-minutes: 5
