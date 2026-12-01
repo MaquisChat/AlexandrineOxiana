@@ -105,3 +105,62 @@ Files: `MediaTicketPlayer.tsx:386-418` (the phase words are wrapped in `.ao-tx__
 - `lint:css`: clean; `lint:colours`: ok: no hard-coded colours in src/**/*.ts(x)
 - e2e `capture.spec.ts -g FR-775` before the mend: 2 failed (chromium, webkit); after it: 2 passed
 - e2e `capture.spec.ts` (whole file, after all three): 10 passed (3.0m)
+
+## Fix round (R707)
+
+Three more commits on `t18-a-ui`, head `4f7de2e`; not pushed; `git status --short` empty.
+- `b435e78` fix(ui): a connection that stayed open its quiet limit proved itself (FR-772)
+- `6fb2f50` fix(ui): the keep-awake refusal and its reset offer are one alert (FR-774)
+- `4f7de2e` fix(ui): the player's words stay in the recording's box, its button in view (FR-775)
+
+### FR-772: what proves a connection
+**Built.** `Capture.tsx:676-717` and `import/StepRun.tsx:87-126`. Each connection notes `openedAt = Date.now()` in `onOpen`. After it ends, `if (opened && Date.now() - openedAt >= streamQuietMs) proved = true` (Capture `:717`, StepRun `:126`). The other proofs are kept: an event of this project (Capture) or of this batch (StepRun), and the quiet-limit branch. Each screen uses its own existing limit (`streamQuietMs`, default 60 s). No new number and no sentence changed.
+
+**Test helper.** `test/captureService.ts:108,284` adds `keepAlive()`, which writes `: keep-alive` on every open stream, as the service does every 25 s.
+
+**Tests** (fake clock with `shouldAdvanceTime`, the default 60 s limit, a keep-alive every 25 s):
+- `Capture.test.tsx:675`: five connections, each held 75 s with keep-alives and then dropped. The notice never comes, and a sixth stream is open. **Failed first** (the 4th `/events` never came: 3).
+- `Capture.test.tsx:692`: three connections that carry `library.state` and one keep-alive, then drop at 50 s. The notice comes, there are exactly 3 opens, and no stream is open. Passed before the mend, as a guard.
+- The first implementer's test (`library.state` plus another project's event, closed at once) is kept unchanged.
+- `ImportWizard.firstReads.test.tsx:361` and `:379`: the same pair for the run step, through a local `/events` handler (`kept()`, :301) that opens with `library.state`. The first **failed first** (3 connections, expected 4). The second passed before the mend.
+
+**Existing test changed: M4** (`Capture.test.tsx:625`). Build 17's body was `setup()` and then, four times, `closeStreams()` followed by waiting for one stream again. The new body:
+- turns on the fake clock (`vi.useFakeTimers({ shouldAdvanceTime: true })`, restored at the test's end);
+- before each of the four closes, keeps the stream open for 60 s (the limit) with a keep-alive at 25 s and at 50 s (`keptOpen`, :613);
+- drops the first implementer's `capture.progress` before each close.
+
+Its assertions are build 17's. It **failed first** on d110303's code.
+
+### FR-774
+- **Minor 1:** `ToolsSetup.test.tsx:698`, an `it.each` of three cases: unreachable (`HttpResponse.error()`), a 503 with reason `appearance`, and a 503 with no reason. Each shows one alert with its own words, no offer and no "Reset…" button. It guards correct code. With the mutation "any `UNAVAILABLE`" applied, all 3 failed. The file was restored.
+- **Minor 2:** the reset test now presses "Reset the setting" with two `fireEvent.click` in one `act` (:671-675) instead of `userEvent.dblClick`. With the guard removed, it failed with 2 requests. The file was restored.
+- **Minor 3:** `SavedSwitch.tsx:42,139-149` adds the optional prop `errorMore`, which is rendered inside the failed save's alert after its sentence (the `id` stays on the sentence). `ToolsSetup.tsx:170-196` passes the offer and its button there. It no longer has an alert of its own. Another refusal clears the offer (`:132-136`), because the offer belongs to the refusal it sits in. The first FR-774 test now expects ONE alert (:645-648). **It failed first** (2 alerts). Governance passes no `errorMore`, so it is unchanged.
+- **The one alert, word for word:** "The setting for keeping this Mac awake could not be read, so it was not changed." "The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it." [button] "Reset the setting for keeping this Mac awake…". No sentence changed.
+
+### FR-775
+**CSS** (`TranscriptViewer.css:15-75`, tokens only). The player's words are a flex column with `box-sizing: border-box`. The reviewer's extra 18 px came from padding and border added on top of `max-height`. The given-up `.ao-row` becomes a column: the sentence scrolls (`min-height: 0; overflow-y: auto`) and the button is `flex: none`, so it is always in view under the sentence. The video overlay keeps its inset and `max-height`, and the audio strip stays at `7rem`. Nothing is `overflow: hidden`, so the focus ring is not clipped.
+
+**Browser scenario** (`e2e/capture.spec.ts:396`): one helper, `recordingHoldsStill(kind)`, used by the video test (its old name) and a new audio test (:556). The audio player is reached by rewriting, through `page.route`, the source's recording to `kind: "audio"`, `mime: "audio/mp4"` (the player picks its element by that alone). Steps:
+1. At the default window, the phases are measured as before.
+2. Given up, `givenUpProblems` (:496) checks, after scrolling only the page: the words stay inside the box; the button is inside the box and inside the words' box; `elementFromPoint` at the button's centre is the button; and the button takes focus. The box is the `<video>`, or for audio the player.
+3. At 420 px and `--text-scale: 1.5` (root 24 px), the same checks.
+4. Back to the library, the transcript opened again at that size: the phases are measured again (the Edit never moves, at any frame), then the same checks.
+
+**Failed first** with d110303's CSS in both browsers, for both kinds. For example, video: "the button 261-311 is outside the box 8-219"; at its centre was `DIV.ao-tx__toolbar`.
+
+### NEEDS A RULING
+- None on the items.
+- To note (found, not built): in the e2e WebKit (Linux), after "Try the recording again", the element did not report a second failure. The player stayed silent in its "ready" state, with no words and no button, and asked for no further ticket. Chromium went on. The scenario therefore opens the transcript again rather than pressing the button. Whether a Mac shows this is unknown. I recommend listing it as an FR to check.
+
+### Runs (last line of each)
+- `Capture.test.tsx`: 114 passed
+- `Capture.firstReads.test.tsx`: 15 passed
+- `ImportWizard.firstReads.test.tsx`: 20 passed
+- `ImportWizard.test.tsx`: 56 passed
+- `ToolsSetup.test.tsx`: 48 passed
+- `GovernanceSettings.test.tsx`: 79 passed
+- `TranscriptViewer.test.tsx`: 66 passed
+- `@ao/ui` and `@ao/e2e` typecheck: clean
+- `lint:css`: clean; `lint:colours`: ok
+- e2e `capture.spec.ts -g FR-775`, before the CSS: 4 failed; after: 4 passed
+- e2e `capture.spec.ts`, whole file: 12 passed (2.9m)
