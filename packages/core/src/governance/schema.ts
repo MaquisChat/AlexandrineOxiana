@@ -316,7 +316,8 @@ function leafPaths(o: unknown, prefix = ""): string[] {
  * FR-636: a warning as a code and the rules file's key it is about, so a screen can say it in its own words.
  * "legal-basis-old-name": a legal basis under the old key `manual_upload`, read as `manual-upload`;
  * "legal-basis-old-name-ignored": the same, not used because `manual-upload` is set too;
- * "exception-unknown-control": an exception naming a control path that is not known, which waives nothing.
+ * "exception-unknown-control": an exception naming a control path that is not known, which waives nothing (every rule
+ * applies as if it were not there: with a profile selected, the profile's minimum).
  */
 export interface GovernanceWarning {
   code: "legal-basis-old-name" | "legal-basis-old-name-ignored" | "exception-unknown-control";

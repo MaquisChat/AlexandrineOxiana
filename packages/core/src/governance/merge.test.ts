@@ -185,6 +185,21 @@ describe("effectivePolicy: exception scope", () => {
       expect(r.policy.encryption.atRest).toBe("required");
     }
   });
+  it("FR-636 (R770): with a profile selected, an exception naming a misspelt rule waives nothing: the profile's value applies, as if the exception were not there", () => {
+    const yaml = "profiles: [hipaa]\nencryption: { atRest: off }\n";
+    const misspelt = parseGovernanceWithWarnings(yaml + exc("encryption.atrest", "off"));
+    expect(misspelt.notes).toEqual([{ code: "exception-unknown-control", key: "exceptions.0.control" }]);
+    const r = effectivePolicy(misspelt.config);
+    // Not the "off" the file says: the profile's minimum.
+    expect(r.policy.encryption.atRest).toBe("required");
+    expect(r.violations.map((v) => v.control).sort()).toEqual(["encryption.atRest", "sharing.locationMetadata"]);
+    const without = effectivePolicy(cfg(yaml));
+    // Every rule as without the exception (the policy still lists the exception itself, as the file has it).
+    expect({ ...r.policy, exceptions: [] }).toEqual({ ...without.policy, exceptions: [] });
+    expect(r.violations).toEqual(without.violations);
+    // Spelt correctly, the exception approves the line as written.
+    expect(effectivePolicy(cfg(yaml + exc("encryption.atRest", "off"))).policy.encryption.atRest).toBe("off");
+  });
   it("an exception on processing.translation keeps the non-BAA vendor", () => {
     const r = effectivePolicy(
       cfg(

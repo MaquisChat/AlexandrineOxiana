@@ -54,7 +54,7 @@ export const GOVERNANCE_NOTE_LINES: Record<GovernanceNoteCode, string> = {
   "legal-basis-old-name-ignored":
     "This project's rules file gives a legal basis under the old name “manual_upload” as well as under “manual-upload”. The app does not use the one under the old name: it uses the one under “manual-upload”.",
   "exception-unknown-control":
-    "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and the rules apply as written. The exception is at:",
+    "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and every rule applies as if the exception were not there. The exception is at:",
 };
 /** FR-636: the sentence for a note the screen does not know, followed by its key. */
 export const GOVERNANCE_NOTE_UNKNOWN_TEXT = "A line of this project's rules file is not used by this version of the app:";

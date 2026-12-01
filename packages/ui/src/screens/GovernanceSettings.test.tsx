@@ -1401,6 +1401,10 @@ describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
         `${GOVERNANCE_NOTE_LINES["exception-unknown-control"]} exceptions.0.control.`,
         `${GOVERNANCE_NOTE_UNKNOWN_TEXT} <b>later</b>.key.`,
       ]);
+      // R770: word for word; true with a profile selected too (core's merge.test pins what the engine does).
+      expect(within(note).getAllByRole("listitem")[1]!.textContent).toBe(
+        "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and every rule applies as if the exception were not there. The exception is at: exceptions.0.control.",
+      );
       expect(document.querySelector("b")).toBeNull();
       expect(screen.getAllByText("The rules were read, with these notes:")).toHaveLength(1);
       for (const w of W) expect(screen.queryByText(w)).toBeNull();
