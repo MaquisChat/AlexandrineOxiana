@@ -148,3 +148,103 @@ The `-ee` read scans at most the first **20 MB** of `mdat` for embedded GPS (`Qu
 - `pnpm --filter @ao/library typecheck`: tsc -p tsconfig.json (no errors)
 
 The known-gaps round's "never destroys a file that is not its own" tests (`rollback-hand-put`, `rollback-own-writes`, `rollback-rerun`, `rollback-words`, `txn-completion`) pass unchanged. No permission check refused anything.
+
+---
+
+## Second part (the rulings of R736)
+
+Same worktree and branch (`r20-a-engine`). Four commits on af22421, head **677779c**: f5ec3e5 (piece 1), bd34260 (piece 2), bffd48f (piece 3), 677779c (piece 5). Piece 4 is **not built** (NEEDS A RULING below). Not pushed. Every new test was run and seen failing for the right reason before its mend.
+
+### 1. The library root's fixed names (built, f5ec3e5)
+
+**Who can be writing them when the sweep runs.** The open's sweep (`repo/repo.ts:543`, `sweep`) runs only in a writable open, inside `openRepo`, after `recoverTransactions` and before the Repo exists. Every caller makes a fresh `openLibrary` right before `openRepo` (service `apps/library-service/src/state.ts:930`, `reconnect.ts:793`, `move.ts:1049/1415`). One process cannot hold two read-write handles of one root (`openRoots`, `library.ts:336`).
+- `library.json`: written by `createLibrary` (`library.ts:220`) and by the writable open itself (`library.ts:357`), both finished before `openRepo` starts. The only other writer is a move's split, which writes the OLD copy's `library.json` under that copy's lock (`move.ts:1236-1281`, R247 c). Nothing is writing it while we hold the lock.
+- `tags.json` (`repo/collections.ts:336, 342, 422`) and `recovery-warnings.json` (`repo/kept-warnings.ts:112`): written only through a Repo. While the sweep runs no Repo exists for this handle, and another process cannot hold the library. `keepRecoveryWarnings` is called by the open itself after the sweep (`repo.ts:696`), in sequence.
+- **`.lock`: not swept.** The heartbeat starts in `openLibrary` BEFORE `openRepo` (`library.ts:349`). Each 30 s tick writes `.lock` with `writeFileAtomic` (`lock.ts:162`), so a tick can have `.lock.tmp-<hex>` in flight while the sweep runs. Another process in `acquireLock` (`lock.ts:95`; it writes before it settles and re-reads, "last writer wins") or a stale holder that wakes up can also be writing it. A leftover of `.lock` can therefore belong to a live writer. A sweep that removed it would make that tick's rename fail (`ENOENT`, caught and retried; the lock is lost after 120 s without a refresh).
+
+**Built.** `repo/repo.ts:564`: after the existing entries, `removeTempFilesOf(<root>/<name>)` for `ROOT_FILES_SWEPT = ["tags.json", "recovery-warnings.json", "library.json"]` (`repo.ts:568`). These are fixed names in one folder, so there is no walk. A read-only open does not sweep (the sweep is in the writable branch only). **A failure** is handled as the sweep's other entries are (`.catch(() => {})`, as `clear` does): the open goes on, nothing is said, and the next writable open tries again. The test seam is a new helper `failLookIn(root)` (`repo/seams.ts:63`, NODE_ENV test only, R47). It is the same `seams.failLook` (a library-relative path) that the roll-back's look uses.
+
+**Tests** (`repo/txn-temp-sweep.test.ts:293`, all 3 failed first with `expected [...] to not include 'tags.json.tmp-0000000000000000'` and similar):
+- :303 a writable open removes the three leftovers. `.lock.tmp-<16hex>`, an 8-hex look-alike and another name's leftover stay. No warning.
+- :312 a read-only open removes nothing (the root is unchanged); the next writable open removes them.
+- :325 a leftover that cannot be removed: the open succeeds, the others go, no warning, and the next open removes it.
+
+### 2. `job-journal.ts`'s pattern (built, bd34260)
+`COMPACTION_TEMP` is deleted. `sweepCompactionTemps` now tests `isTempNameOf(n, basename(JOBS_FILE))` (`job-journal.ts:362`), and its behaviour is unchanged. **Test** `src/job-journal-temp.test.ts` (new): it mocks the shared predicate so that it also accepts `journal.jsonl.tmp-notours`, and asserts that the compaction's sweep removes it. This shows the sweep follows the writer's predicate. It failed first (the old regex kept the file). The existing N-4 test (`job-journal.test.ts:665`) passes unchanged.
+
+### 3. The key files (built, bffd48f)
+
+**Every writer of a key file** (the key files are `keys/project-key.json` and the staged `keys/project-key.next.json`, both holding wrapped keys):
+| Act | Write (file:line) | What it does now |
+|---|---|---|
+| New recovery code, `issueRecoveryCode` | staged file `tx.writeFile`, `repo/projects.ts:392` (in a marker) | **before:** `removeKeyFileTemps` in the write queue's turn, inside the governed change, before anything is written (`projects.ts:389`). It runs after the "key file unchanged" check |
+| its activation, `activateStaged` (after the commit, same queue turn) | `projects.ts:432` (was 417) | **after:** `projects.ts:442`, after the staged file is removed |
+| Activation completed at a writable open, `completeRecoveryActivation` (R141 b) | `UNSHOWN_FILE` `projects.ts:487`, key file `:488` (were 467–468) | **before:** `projects.ts:486`, only when it will write (the staged file is the committed one). **after:** `projects.ts:496` |
+| New project, `createProject` | `projects.ts:157`, into `Projects/.creating-<new id>/keys/` | none needed: a folder the act has just made under a fresh id cannot hold a leftover. After a kill, the whole staging folder goes with the open's existing sweep (`repo.ts:554`) |
+| Restore | the restored project is built in its own staging folder (`repo/restore.ts`) | the same as a new project |
+| Move | copies the key file to the new place (`move.ts`) | its own journal and resume (the first report's table) |
+
+There is **no** act that changes the passphrase and **no** act that encrypts an existing project (`wrapKey` is called only at `projects.ts:153`). `keys/pseudonyms.json.enc` is encrypted WITH the project key, so it is not a wrapped key, and it is written in a marker. `recovery-code-unshown.json` holds no key.
+
+**Why these sweeps cannot hit a live writer:** a new recovery code and its activation run in the library's write queue (one turn), and the open's completion runs before any Repo exists. Two codes asked at once are serialised by the queue, and the loser is a `KeyFileChangedError` before its sweep.
+
+**A leftover that cannot be removed.** In the new-code act, the sweep throws inside the governed change before its first write. `runMutation` undoes an empty change and rethrows that error as it is (`repo/mutate.ts:558-588`), which is exactly what the act does with a file it cannot write today. In the service that is the existing EACCES/EPERM answer "That file or folder cannot be written to." (`apps/library-service/src/errors.ts:225`). Nothing is staged or audited, and the marker goes. At the open's completion, the throw is caught where a failed write of the key file was already caught (`repo.ts:807-815`). That marks the project as refusing changes until the next open, under the existing `audit-append-failed-at-open` warning. **No new sentence.** The "after" sweeps are best effort (`.catch`). The new file is in place either way. The only file there that this act could have left is its own temporary file, and `writeFileAtomic` removes that on its own failure.
+
+**Tests** (`repo/recovery-code.test.ts:494`; all 4 failed first, for the right reason):
+- :509 a new code: leftovers beside both key files are gone, and the 8-hex look-alike stays. The test first proves the exposure: the planted leftover's recovery wrapping unwraps the project key with the code that the act then revokes.
+- :523 a leftover that cannot be removed: the act rejects (the seam's error). The key file is byte-identical, there is no staged file, no audit event, and no marker. The leftover is still there. Once it can be removed, the act goes through.
+- :544 crash at `recovery-before-activate`, leftovers planted, then a writable open: the activation completes and the leftovers are gone.
+- :557 the same with a leftover that cannot be removed: the only warning of the project is `audit-append-failed-at-open`. The key file and the staged file are unchanged, there is no unshown mark and no audit event, and unlocking is refused until the next open. The next open completes the activation and removes the leftover.
+R141's crash-point tests (`:239–:345`) pass unchanged.
+
+**Does a leftover really open the project after a later change? Yes, outside the app, for the recovery code.** The project key never changes. A new code only re-wraps the same key (`issueRecoveryCode`: `{ keyId, passphrase: file.passphrase, recovery: next.file }`, `projects.ts:372`). A `project-key.json.tmp-<hex>` left by a kill during an activation holds that time's recovery wrapping. After a later new code, `unwrapWithRecovery(leftover.recovery, <revoked code>)` still yields the project key, and with it every encrypted file of the project. The app itself never reads the leftover, so the app's own unlock refuses the revoked code. Someone with the folder and the revoked code needs only the documented wrap format. Two limits: there is no passphrase change in the product, so the passphrase case does not arise today. And a backup made before a new code also opens with the old code, by design (R91, R92; `recovery-code.test.ts:470`).
+
+### 4. Relink's staged copy (NOT built: NEEDS A RULING)
+**Nothing serialises relink.** `relinkMissing` (`reconnect.ts:1019`) does not take the write queue and holds no lock or guard of its own. The route `POST /libraries/relink` (`apps/library-service/src/routes/libraries.ts:617-628`) calls it directly. Two relink requests at the same time both find the same file missing and both run `copyBack` on the same target (`reconnect.ts:1279`). If the second one first removed `<target>.tmp-*`, it would remove the first one's staged copy while that copy is being verified or linked. Something else can therefore be writing that target at that moment, so per the brief I did not build it. Also seen: the staged name is made by its own `randomBytes(8)` (`reconnect.ts:1290`), not by the shared `tempPathFor`. And a kill in the middle of its `copyFileAtomic` leaves `<target>.tmp-<16hex>.tmp-<16hex>`, which `removeTempFilesOf(target)` does not match.
+**Options:** (a) serialise relink (one at a time per library: a flag in the service, or a turn of the write queue per file around `copyBack`), then sweep the target's leftovers, including the nested name, in that turn. (b) Leave it listed. **Recommendation:** (a) with a one-at-a-time guard in `relinkMissing` itself (a module-level promise per library root), because a sweep in the write queue's turn would still race a relink of the same file from a second request.
+
+### 5. FR-785: exiftool's limit (built, 677779c)
+`extract/exif.ts:16-18`: `export const EXIFTOOL_TASK_TIMEOUT_MS = 120_000`, with the two-line reason. It is given to the pool at `exif.ts:23`. It is exported from the module only, not from the package index. **Test** `src/extract/exif-limit.test.ts` (new; it mocks `exiftool-vendored` and captures the pool's options; it failed first with `expected undefined to be 120000`).
+**What names or depends on exiftool's 30 s:** nothing else. Every other "30 s" in `packages/library/src`, `apps/library-service/src` and `packages/ui/src` is another limit: the folder gate `SOURCE_STALL_MS` and the watch's `WATCH_FS_TIMEOUT_MS` (`watch.ts:153`), the lock's heartbeat, `fetch-file`'s header limit, the file-lock age, and the transcription list's retry. No test uses fake timers against exiftool's limit. The tests that make their own `ExifTool` (`attach.test.ts:705`, `watch.test.ts:1325`, `attach-closing.test.ts:217`) set no limit. The service's exit path (`apps/library-service/src/end-process.ts:17`) does not wait for exiftool: batch-cluster's exit listener SIGKILLs the children.
+**A finding on the comment's last sentence.** "A stop still lets go of the read at once" holds for every read of a SOURCE file: attach `import/attach.ts:320` and the watch through it, bulk import through `this.read` → `abandonable` (`import/bulk/run.ts:1331, 1747`), device import `scanRead` (`import/device.ts:220`), and consent forms `consent-docs.ts:132`. It does not hold for the reads of the library's own copies: the viewing copy's check (`import/proxies.ts:343`), the export's location check (`export/project-export.ts:610`) and the file check (`find/file-check.ts:470`) are not under `abandonable`, so a stuck read there now holds for up to 120 s instead of 30. These are files on the library's own disk.
+
+### Existing tests changed
+None changed or loosened. `recovery-code.test.ts`'s `afterEach` also clears `seams.failLook` (one added line).
+
+### Researcher-visible sentences
+None new and none changed.
+
+### NEEDS A RULING
+1. **Relink's leftovers (piece 4):** not built, because nothing serialises relink. See the options above.
+2. **The library-side exiftool reads that a stop does not let go of** (piece 5 finding): whether the 120 s should be paired with a stop for the viewing copy's check and the export's check. Recommendation: list it, do not widen this item.
+
+### Runs (last summary line of each, single files at `nice -n 10`)
+- `src/repo/txn-temp-sweep.test.ts`: Tests 10 passed (10)
+- `src/fs/atomic.test.ts`: Tests 25 passed (25)
+- `src/repo/rollback-own-writes.test.ts`: Tests 14 passed (14)
+- `src/repo/rollback-hand-put.test.ts`: Tests 42 passed (42)
+- `src/repo/rollback-rerun.test.ts`: Tests 30 passed (30)
+- `src/repo/rollback-words.test.ts`: Tests 20 passed (20)
+- `src/repo/txn-completion.test.ts`: Tests 9 passed (9)
+- `src/repo/pending-writes.test.ts`: Tests 22 passed (22)
+- `src/repo/pending-writes-close.test.ts`: Tests 14 passed (14)
+- `src/repo/copy-abandon.test.ts`: Tests 9 passed (9)
+- `src/fs/atomic-abandon.test.ts`: Tests 10 passed (10)
+- `src/repo/sources-read-race.test.ts`: Tests 13 passed (13)
+- `src/repo/close-inside-change.test.ts`: Tests 3 passed (3)
+- `src/repo/recovery-code.test.ts`: Tests 31 passed (31)
+- `src/repo/repo.test.ts`: Tests 61 passed (61)
+- `src/repo/kept-warnings.test.ts`: Tests 13 passed (13)
+- `src/repo/lock-guards.test.ts`: Tests 7 passed (7)
+- `src/library.test.ts`: Tests 35 passed (35)
+- `src/job-journal.test.ts`: Tests 28 passed (28)
+- `src/job-journal-temp.test.ts`: Tests 1 passed (1)
+- `src/job-journal-paths.test.ts`: Tests 25 passed (25)
+- `src/extract/exif-limit.test.ts`: Tests 1 passed (1)
+- `src/extract/extract.test.ts`: Tests 43 passed | 2 skipped (45)
+- `src/import/device.test.ts`: Tests 28 passed (28)
+- `src/import/attach.test.ts`: Tests 69 passed (69)
+- `src/import/attach-closing.test.ts`: Tests 5 passed (5)
+- `pnpm --filter @ao/library typecheck`: tsc -p tsconfig.json (no errors)
+
+Not run (too large for this shared machine, one at a time): `import/watch.test.ts` and `import/bulk/bulk.test.ts`, which make their own exiftool or call `extractMetadata`. Nothing in them names exiftool's limit. No permission check refused anything. `git status --short` is empty.
