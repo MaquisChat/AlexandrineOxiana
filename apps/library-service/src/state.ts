@@ -2344,7 +2344,7 @@ export class ServiceState {
         const kept = this.pendingResume?.root === root ? this.pendingResume.batches : [];
         this.pendingResume = { root, batches: [...kept, ...paused] };
       },
-      (err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "stopping the work when the library's folder went"),
+      (err: unknown) => this.opts.log.warn(errorLogFields(err), "stopping the work when the library's folder went"),
     );
     // 5. Said once, with every key that applies: by now the handle is offline, the keys are locked (each from the moment
     //    it was asked, R386 b) and the download runs cut (the stop's first, synchronous steps). The screens' read-only
@@ -2426,7 +2426,7 @@ export class ServiceState {
         if (dropped()) return; // superseded meanwhile: nothing to report
         this.goneReopen = undefined;
         this.notFound = { libraryId, name };
-        this.opts.log.warn({ err: this.describe(err) }, "the library could not be opened again when its folder was back");
+        this.opts.log.warn(errorLogFields(err), "the library could not be opened again when its folder was back");
         this.publishLibraryFolder();
         this.publishState();
       } finally {
