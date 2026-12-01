@@ -168,6 +168,25 @@ describe("FR-698: the folder-name list carries the exact choice to separate name
     const byPenya = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Peña" }, code: "P-001" }]);
     expect(pseudonymize("Peña y Pena hablan", byPenya, ["P-001"])).toBe("P-001 y P-001 hablan");
   });
+
+  it("R783: a lone word spelled exactly as another participant's WHOLE name is that participant's code, even in the source's own participant's source (as before R773)", () => {
+    const list = (map: ReadonlyMap<string, string>, creator: Creator) => participantNames(map, [], [{ creator, code: "P-002" }]);
+    const maria: Creator = { role: "interviewee", given: "María", family: "Santos" };
+    const santos = list(new Map([["Santos", "P-001"], ["María Santos", "P-002"]]), maria);
+    expect(pseudonymize("La familia Santos", santos, ["P-002"])).toBe("La familia P-001");
+    expect(pseudonymize("LA FAMILIA SANTOS", santos, ["P-002"])).toBe("LA FAMILIA P-001");
+    expect(pseudonymize("La familia Santós", list(new Map([["Santós", "P-001"], ["María Santos", "P-002"]]), maria), ["P-002"])).toBe("La familia P-001");
+    const pena = list(new Map([["Ana Pena", "P-002"], ["Peña", "P-001"]]), { role: "interviewee", given: "Ana", family: "Pena" });
+    expect(pseudonymize("La familia Peña", pena, ["P-002"])).toBe("La familia P-001");
+    const penya = list(new Map([["Pena", "P-001"], ["Ana Peña", "P-002"]]), { role: "interviewee", given: "Ana", family: "Peña" });
+    expect(pseudonymize("La familia Pena", penya, ["P-002"])).toBe("La familia P-001");
+    const rosaMaria = list(new Map([["Rosa", "P-001"], ["Rosa María Pérez", "P-002"]]), { role: "interviewee", given: "Rosa María", family: "Pérez" });
+    expect(pseudonymize("Rosa habla", rosaMaria, ["P-002"])).toBe("P-001 habla");
+    const rosa = list(new Map([["Rosa", "P-001"], ["Rosa Pérez", "P-002"]]), { role: "interviewee", given: "Rosa", family: "Pérez" });
+    expect(pseudonymize("Rosa habla", rosa, ["P-002"])).toBe("P-001 habla");
+    const cocinera = list(new Map([["Cocinera", "P-001"], ["@cocinera", "P-002"]]), { role: "uploader", literal: "@cocinera", handle: "@cocinera" });
+    expect(pseudonymize("La Cocinera y la cocinera", cocinera, ["P-002"])).toBe("La P-001 y la P-001");
+  });
 });
 
 describe("R773 I2: a folder name gives a lone name the code of the participant the source belongs to", () => {

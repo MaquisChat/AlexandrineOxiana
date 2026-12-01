@@ -1291,6 +1291,24 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     const words = new Map([["Ana Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
     expect(story("La familia Peña; Pena", [{ role: "interviewee", given: "Wei", family: "Chen" }], words, { participantIds: [PARTICIPANT.id] }).title).toBe("La familia P-001; P-002");
   });
+
+  it("R783: a lone word spelled exactly as another participant's WHOLE name is that participant's code, even in the source's own participant's source (as before R773)", () => {
+    const own = { participantIds: [PARTICIPANT.id] };
+    const maria = [{ role: "interviewee" as const, given: "María", family: "Santos" }];
+    const santos = new Map([["Santos", "P-001"], ["María Santos", "P-002"]]);
+    expect(story("La familia Santos", maria, santos, own).title).toBe("La familia P-001");
+    expect(story("LA FAMILIA SANTOS", maria, santos, own).title).toBe("LA FAMILIA P-001");
+    expect(story("La familia Santós", maria, new Map([["Santós", "P-001"], ["María Santos", "P-002"]]), own).title).toBe("La familia P-001");
+    const pena = [{ role: "interviewee" as const, given: "Ana", family: "Pena" }];
+    expect(story("La familia Peña", pena, new Map([["Ana Pena", "P-002"], ["Peña", "P-001"]]), own).title).toBe("La familia P-001");
+    const penya = [{ role: "interviewee" as const, given: "Ana", family: "Peña" }];
+    expect(story("La familia Pena", penya, new Map([["Pena", "P-001"], ["Ana Peña", "P-002"]]), own).title).toBe("La familia P-001");
+    expect(story("Rosa habla", [{ role: "interviewee", given: "Rosa María", family: "Pérez" }], new Map([["Rosa", "P-001"], ["Rosa María Pérez", "P-002"]]), own).title).toBe("P-001 habla");
+    expect(story("Rosa habla", [{ role: "interviewee", given: "Rosa", family: "Pérez" }], new Map([["Rosa", "P-001"], ["Rosa Pérez", "P-002"]]), own).title).toBe("P-001 habla");
+    const cocinera = new Map([["Cocinera", "P-001"], ["@cocinera", "P-002"]]);
+    const handle = [{ role: "uploader" as const, literal: "@cocinera", handle: "@cocinera" }];
+    expect(story("La Cocinera y la cocinera", handle, cocinera, own).title).toBe("La P-001 y la P-001");
+  });
 });
 
 describe("FR-699 (a): the citation codes a Turkish name in capitals as the participant it spells", () => {

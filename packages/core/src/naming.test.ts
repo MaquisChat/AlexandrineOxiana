@@ -860,7 +860,7 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     // Two separate details, each exact to one: the spelling decides between the two others.
     const two = new Map([["Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
     expect(pseudonymize("Peña y Pena", two, ["P-003"])).toBe("P-001 y P-002");
-    expect(pseudonymize("Peña y Pena", two, ["P-002"])).toBe("P-002 y P-002");
+    expect(pseudonymize("Peña y Pena", two, ["P-002"])).toBe("P-001 y P-002");
   });
 
   it("R773 I1: a span of two words is given only to a participant whose ONE-WORD names hold its words, never pooled across several names", () => {

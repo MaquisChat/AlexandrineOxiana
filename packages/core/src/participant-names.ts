@@ -616,12 +616,14 @@ function ownCode(text: string, p: Pattern, start: number, end: number, indexes: 
 }
 
 /**
- * The code a match gives (R416, R427 a, FR-698, R773 I2): for a lone word, the source's own
- * participant first; then the exact candidate; else the exact words' participant; else the folded match.
+ * The code a match gives (R416, R427 a, FR-698, R773 I2, R783): the exact candidate; else, for a lone
+ * word, the source's own participant; else the exact words' participant; else the folded match.
  */
 function chooseCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[], own?: ReadonlySet<string>): string {
+  const exact = exactCode(text, p, start, end);
+  if (exact !== undefined) return exact;
   const mine = own && own.size > 0 ? ownCode(text, p, start, end, indexes, own) : undefined;
-  return mine ?? exactCode(text, p, start, end) ?? codeByWords(text.slice(start, end), p, indexes) ?? p.code;
+  return mine ?? codeByWords(text.slice(start, end), p, indexes) ?? p.code;
 }
 
 /** The original-text index where the first `n` folded characters of a token starting at `start` end. */
