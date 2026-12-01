@@ -931,6 +931,13 @@ describe("FR-677: participants whose names fold alike are said as likely pairs; 
     expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-001"]])).toEqual([]);
   });
 
+  it("R773 (Minor 2): a handle written joined meets the name written apart: '@mariacocina' and 'Maria Cocina'", () => {
+    expect(likelyPairs([["@mariacocina", "P-003"], ["Maria Cocina", "P-004"]])).toEqual([["P-003", "P-004"]]);
+    expect(likelyPairs([["Maria Cocina", "P-004"], ["@mariacocina", "P-003"]])).toEqual([["P-004", "P-003"]]);
+    // The other direction: another name is not paired.
+    expect(likelyPairs([["@mariacocina", "P-003"], ["Maria Cocinas", "P-004"]])).toEqual([]);
+  });
+
   it("R773 I3: a pair carries the two codes only, never a name", () => {
     const out = likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"], ["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"]]);
     expect(out).toEqual([["P-001", "P-002"], ["P-003", "P-004"]]);
