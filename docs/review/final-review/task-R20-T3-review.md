@@ -1,0 +1,61 @@
+# R20 T3 — "the notice on every screen" (FR-783): review
+
+Worktree `.claude/worktrees/kg-4`, branch `r20-t3-notice`, range `ed9d4b6..daa912b`. Reviewer did not build it.
+
+## Verdict: READY WITH FIXES
+
+## Important
+
+**I1. Focus is dropped to the page when the button the person is on goes away.** `packages/ui/src/components/SourceWaitNotice.tsx:155-185`. The button is unmounted whenever the notice changes to N3 (`given-up` after this window's press), to nothing (the file answered, `library.state` `open: false`, a lost stream, line 115), and `document.activeElement` becomes `document.body`. Probe (written and removed): focus on "Stop waiting", then `source.wait { wait: null }` → `activeElement` BODY; press "Stop waiting" (focus stays on it, "Stopping…"), then `{ wait: null, ended: "given-up" }` → N3 shown, `activeElement` BODY. This is the commonest path: the person presses, waits, and the button they pressed vanishes under them. No test covers it (the "N3" test checks only that the button is gone). Smallest fix: before the button leaves (a `useLayoutEffect` on `wait`/`stoppedOn`, or keep a ref and check `document.activeElement === buttonRef.current` before `show()`), if it held focus, move focus to the next focusable thing after the region (the "Back to library" link where the route has one, otherwise the screen's first heading/landmark with `tabIndex={-1}`); never to the live region. Pin it with `document.activeElement` in the N3 test and in "wait null…".
+
+**I2. A stop request that fails is silent (the coordinator's ruling: it must not be).** `SourceWaitNotice.tsx:142-148`. Today a rejected `api.stop` (a 503 with the service's own sentence, a network failure) calls `offerAgain`: the button reads "Stop waiting" again and nothing is said. Probe: `POST /libraries/source-wait/stop` → 503 `{ error: { message: "The service is busy." } }`; the region afterwards holds only N1 + "Stop waiting". Smallest change: a state `failed?: { id: string; text: string }`; in the rejection handler, if `askedRef.current === w.id`, set `{ id: w.id, text: (err instanceof ApiClientError && err.message from the service's `error.message`) || "Waiting could not be stopped." }` (the service's own sentence, not `errorText`, which prefixes a lead, FR-779); render it inside the region after the button, the service's sentence through `UserText`; clear it in `show()` when the next view is absent or has another id or another `stopping`, when the stream is lost, and at the start of `press()`. Tests: the service's sentence shown, the fallback for a network failure, cleared on a new wait / end / press, and a late failure of wait A shows nothing over wait B.
+
+## Minor
+
+- **M1. The App test's focus assertion is empty.** `packages/ui/src/App.test.tsx:268` `expect(document.activeElement).toBe(document.body)` with nothing ever focused: it cannot fail. Focus a control first (as the component test does with "Elsewhere").
+- **M2. `offerAgain`'s id check is untested.** `SourceWaitNotice.tsx:138`. It matters when A is pressed, replaced by B, B pressed, and A's late failure/`stopped: false` then clears B's "asked" (B's button offered again while B's stop is in flight: a second request). The test "a stale stop answer…" does not reach it (mutation below). Add that sequence as a test.
+- **M3. The quiet-limit branch has no test in this file.** No test gives `streamQuietMs`; a stream that stays open and silent past the limit is given up, the notice cleared and the stream reopened after the pause (probe: `streamQuietMs=300`, `listenAgainMs=400`: cleared, reopened 400 ms later, the wait back), but nothing pins it.
+- **M4. A third copy of the two-second pause.** `api/client.ts:139` `STREAM_LISTEN_AGAIN_MS` is new, while `routes/governance.tsx:48`, `routes/reader.tsx:81` and `Library.tsx:425` keep their own `2_000`/`2000`. Same value, same helpers (`client.events` with `STREAM_OPEN_TIMEOUT_MS`/`STREAM_QUIET_TIMEOUT_MS`), so not a second set of rules in behaviour, but ruling 4's "no second set" is met by coincidence. Fix: the three screens import the constant (one line each) when Library.tsx is free.
+- **M5. The harness copies `openSilentEvents` into `test/msw-extension.ts:22-37`** instead of sharing it. Harmless; one helper would do.
+- **M6. On the library screen the shown notice makes the page taller than the window.** `.ao-library { min-height: 100vh }` (`components/library.css:170`) sits under the notice, so a page that fitted now scrolls by the notice's height; and `.ao-banner` has no side margin, so the notice runs edge to edge above the library's padded header. Cosmetic; only a real window shows how it looks.
+
+## Checked and holding
+
+- **Stream rules (1).** The loop is governance.tsx:83-115's (same `client.events` options, same pause shape with its listener removed when the timer fires). A lost stream clears (mutation M3 below); the reopened `library.state` brings it back. The client counts the 25 s keep-alive against the quiet limit (`api/client.ts` R641 D2), so an open healthy stream is never given up; R659/R707's "what proves a connection" governs a screen's "updates unavailable" sentence, which the notice never shows. **No library open:** the service answers 200 + `library.state { open: false }` then keeps the stream open (`apps/library-service/src/routes/libraries.ts:646-662`, `state.ts:1980-1982`, read). Both chooser tests fail when broken (mutations M4, M5b).
+- **Out of order (2).** Probes: A pressed, replaced by B (other id, other project), A's late `true` → B's button "Stop waiting", B's later `given-up` → no N3; A's late failure → B untouched; pressed, stream lost, reconnect still carrying A → "Stopping…" back, then `given-up` → N3 (correct: this window asked); a double `given-up` → N3 stays, nothing else.
+- **N3 only where true (3).** Probe: pressed, the file answered by itself (`wait: null`), then a `given-up` → nothing said. A give-up this window did not ask for → nothing (tested; mutation M1). Gone after a navigation (tested).
+- **Words (5).** N1, N2, N3, the accessible name and "Stopping…" compared by script with section 6 ruling 7: identical. Project and folder through `UserText`. Folder only when `?project=` equals the wait's `projectId` (mutation M6; probe: `?project=P2` vs `p2` → N1); the library route keeps the project in its address (`routes/library.tsx:196`), so N2 shows there.
+- **One request (6).** Probe with the requests kept: Enter held (8 repeats), Space twice, then a double click, with the answer held → 1 request, body `{ id: "w-1" }`. `stopping: true` sends none (tested).
+- **Harness (7).** `onUnhandledRequest: "error"` never failed a test here: `App.test.tsx` and `routes/tools.test.tsx` pass today with 5 and 8 unhandled requests logged (`/zotero/sync`, `/projects/p1/retention`, …, pre-existing). So the default `/events` handler removes noise, not a guard. Probe: after unmount the default stream's request signal is aborted and only one request was made (the handler ends). No existing test changed.
+- **Every window (8).** Only `index.html` renders `App` (`main.tsx`); the reader is a route of that window; the other windows are the closing page (static, no service: `closing.html`) and the library browser window (an external site, `library_window.rs:2128`). Every `ROUTES` entry goes through `routeFor`, so all screens have it; without a service only Appearance shows, with no stream.
+- **Streams (9).** My count by reading every `events(` caller: library 2 (App + Library.tsx:374; WorkLines fed, Library.tsx:1106), 3 for the moment of "Show in the reader" (Library.tsx:583); reader 2, 3 while a handed-over find waits (readerHandoff.ts:111); Capture 2 (App + Capture.tsx:704; WorkLines fed); import run step 2 (App + StepRun.tsx:106). Agrees with the report.
+- **Layout and tokens (10).** The empty region has no class (0 height, no margin); the notice is in flow above "Back to library", not positioned, so it covers nothing. `lint:css` clean; `lint:colours` "ok: no hard-coded colours in src/**/*.ts(x)".
+
+## Mutations (each restored)
+
+| Mutation | Result |
+|---|---|
+| M1 N3 without "this window asked" (`:99`) | "a give-up this window did not ask for" fails |
+| M2 no double-press guard (`:133`) | "one POST … on a double click" fails |
+| M3 a lost stream does not clear (`:115`) | "a lost stream clears the notice…" fails |
+| M4 no pause before reopening | "a lost stream…" and "…no faster than the screens' own pause" fail |
+| M5 `open: false` ends the stream, reopened at once | OOM crash of the run (tight loop) |
+| M5b `open: false` ends the stream, reopened after 50 ms | both chooser tests fail |
+| M6 folder shown whatever the project | 4 tests fail |
+| M7 notice removed from `routeFor` | App "the notice shows on the About screen" fails |
+| M8 `offerAgain` without its id check (`:138`) | all 14 pass (see Minor M2) |
+| M9 "Stopping…" for any asked id, not this wait's | "a stale stop answer…" fails |
+
+## Runs (single files, `nice -n 10`)
+
+SourceWaitNotice 14 passed; App 17; reachability 3; routes/reader.find 22; routes/reader 13; routes/tools 10; routes/transcript 4; screens/About 18; ExtensionPairing 72; FindAcquire 236; NewProject.outcome 26; SearchSources 42; WatchedFolders 66; YourLibrary 60; ZoteroSync 61 — all passed.
+
+## Browser run
+
+`nice -n 10 pnpm e2e -- --app-only e2e/library.spec.ts --trace off` (it built the UI with this branch): **12 passed (3.2m)** — Chromium and WebKit, scenarios 1, 2 (attach a PDF by typing its path into the drop area), 5, 7, FR-756 A, FR-754 each passed in both. No wait was provoked (T2 not built), so this proves the extra App-level stream does not starve the library screen's requests, not the notice itself.
+
+## Not checked
+
+- How VoiceOver in WebKit announces the region filling, and the look of the shown notice in a real window (no screenshot taken).
+- The real service's `source.wait` / `sourceWait` (T2 is not built): the tests mock the shapes of T2's "Produces".
+- WebKit's per-host connection limit beyond what the one browser run shows.
