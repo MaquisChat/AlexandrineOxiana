@@ -11,8 +11,8 @@
  * file is approved when its own real path or one of its parent folders hashes to one of them, so a
  * resumed batch honours the same approvals.
  */
-import { dirname, isAbsolute, relative } from "node:path";
-import { realOrNearest } from "../../fs/inside-library.js";
+import { dirname } from "node:path";
+import { realOrNearest, within as insideFolder } from "../../fs/inside-library.js";
 import { itemKeyHash } from "./batch.js";
 
 export const OUTSIDE_NOTE = "attached file is outside the export's folder and was not approved";
@@ -26,11 +26,8 @@ export interface ApproveOutside {
 /** The real path of `p`, or of its nearest existing parent with the rest appended (R70); shared with "inside the library". */
 export const real = realOrNearest;
 
-const within = (folder: string, p: string) => {
-  if (p === folder) return true;
-  const rel = relative(folder, p);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-};
+/** The folder itself or anything under it; a name that merely begins with ".." (`..data`) is inside (FR-654 M4, as R233 M2). */
+const within = (folder: string, p: string) => p === folder || insideFolder(folder, p);
 
 const approvalHash = (secret: string, path: string) => itemKeyHash(secret, `outside:${path}`);
 
