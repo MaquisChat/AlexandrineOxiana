@@ -74,3 +74,46 @@ None.
 - import/watch-local.test.ts — Tests 51 passed (51)
 - import/watch.test.ts — Tests 144 passed (144)
 - `pnpm --filter @ao/library typecheck` — clean
+
+## Fix round (Ruling R725) — head 78a55fb
+
+One commit on `r19-t4-watch`: `fix(library): a watch's copy given up at a stop is never a problem of the file; pin the kept entry and every step (FR-780, R725)`.
+
+1. **The take-back race (m1).**
+   - In `importNext`, an outcome of `failed` with `ATTACH_REASONS.notAnswering` now always puts the job back (`imports.unshift(job)`) and returns (`watch.ts` ≈2058-2071). This holds whether or not the read is still outstanding.
+   - It adopts the read and says "not answering" only while the read is still outstanding.
+   - It no longer falls through to a problem entry and a `failed` event.
+   - No loop: attach says this sentence only after a stop, or for a folder that is still outstanding.
+   - Test: "FR-780 (R725 1): a copy given up by the stop whose read answers during the take-back is still given up: no problem, no event, not in the register; the next watch brings it in once". It holds the copy, calls `stop()`, `fire()`, then releases the read at once, so the read settles during the take-back.
+   - It FAILED first: `expected [ { kind: 'failed', … } ] to deeply equal []`.
+2. **The kept entry (m2).**
+   - Test: "FR-780 (R725 2): a stop that records a read let go keeps a call already recorded for the folder: the folder stays not answering until both have settled". This is the reviewer's P-G.
+   - Steps:
+     1. The import's hash is held.
+     2. `noteFolderCallOutstanding(inbox, G)` is called.
+     3. `stop()`.
+     4. The read is released, while G stays held.
+   - Checks while G is held: the folder is still outstanding; a new watch says "not answering" and makes 0 calls. After G is released, the file comes in.
+   - With the plan's overwrite put back, it FAILS (`expected false to be true`). Restored afterwards.
+3. **Test shape (m3).**
+   - (a) Every hold in the file is now also released in a `finally`, besides `onTestFinished` and `letGoBeforeStop`.
+   - (b) The "stop returns at once" test is now an `it.each` over stat, sniff, hash and metadata. Each case also checks:
+     - nothing is armed on the clock;
+     - there are no problems;
+     - after release, the next watch imports the file exactly once.
+   - (c) The bring-in test now asserts that the register line and the whole `getSource` are `toEqual` to what was there before. It also asserts the originals by SHA-256 (`[v1]`). After release and a restart, the same act returns `attached` with originals `[v1, v2]`, and the register line is `in-library` with v2's sha and size.
+   - The three cases of (b) other than the hash, and (c), passed at once: they pin behaviour that was already right, as the review's probes found.
+- The review's note 9: the header comment now says that only a lock of an encrypted project lets go of attach's reads (R717).
+- m4 is FR-783's class and was not touched.
+
+Researcher-visible sentences: none new. Existing tests changed: only this task's own `watch-abandon.test.ts`.
+
+Runs (single files, `nice -n 10`):
+
+| File or check | Result |
+|---|---|
+| watch-abandon | 13/13 |
+| watch-closing | 1/1 |
+| watch-local | 51/51 |
+| watch | 144/144 |
+| `@ao/library` typecheck | clean |
