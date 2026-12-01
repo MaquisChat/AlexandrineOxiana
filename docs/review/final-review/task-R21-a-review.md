@@ -108,3 +108,85 @@ So a silent source can keep a lock or a close waiting with nothing said and no w
 - The other test files that import `repo/io.ts`, left to the coordinator's full run.
 - `profile-capture.test.ts` and `bulk.test.ts`, not re-run (the implementer reports them passing).
 - The background-run paths of M4, not probed.
+
+---
+
+# Second look (fix round ce8bbf7..8d697a9, Ruling R778)
+
+## Verdict: READY. No Critical, no Important; three Minor findings and one observation that predates the batch.
+
+## Findings (Minor)
+
+- **N1. A relink let go BEFORE its copy can say something false.** `reconnect.ts:1352` lets go the moment a stop is asked: a lock of ANY encrypted project, or the close. `:1219` then words it as `FOLDER_NOT_ANSWERING_TEXT` ("The folder did not answer. Try again when it is reachable."), although nothing of that folder was read. The implementer flagged this; the ruling asked for exactly that let-go, but not for that sentence. Nothing is lost: the file stays missing and a retry works. **Smallest fix:** a let-go before the copy reaches the existing "Try again" path without the folder sentence. For example, treat `SourceAbandonedError` with step "copy" raised by the pre-copy check as "stopped": push the file to `skipped` with an existing reason, or to `stillMissing` with no warning.
+- **N2. M2's lock path has no test.** The rethrow in `capture/profile-capture.ts` ≈:1123 (`if (isLockedRefusal(err)) throw err;`) is covered by reading only. Checked by reading: a lock then follows the run's existing locked ending (`:942`). I did not build a lock probe: no seam reaches exactly that read without a profile-run harness for encrypted projects. **Fix:** a test with an encrypted project and `openingSeam` armed on the stored snapshot's read (a per-path hook, or a count of openings).
+- **N3. Elapsed-time bounds left in the same file.** `index/annotations-cap.test.ts`'s N1 and N5 search tests (≈:159, :220–221) still bound elapsed time; the implementer named them. They pass here (load ≈ 4–5), but they are uncertain under load by the same construction as before. **Fix:** CPU time, as M3 did.
+
+Observation, not this batch: a DAMAGED `Projects/<x>/project.json` still makes the whole library fail to open (`SyntaxError`, probe below). This predates round 21: base `loadProjectFolder` calls `JSON.parse` with no catch. A folder with no `project.json` is skipped silently, as before. Worth a line in the list.
+
+## The points pressed
+
+1. **I2.** `sourceReadTurn` (`repo/repo.ts:1599`) gives the copy the turn's stop and the source-wait report, and `copyFileAtomic` receives `stop` (`reconnect.ts:1354`). `relink-source-stop.test.ts` (6/6) runs on manual and virtual clocks, with every hold released at the test's end, and covers:
+   - a held copy with a lock asked: one limit is armed only after the stop, and after it fires the lock completes;
+   - the same with the close;
+   - 30 s of silence → `sourceWait()` reports it, and `stopSourceWait` ends it;
+   - a pre-copy stop lets go at once;
+   - its own project's lock → `project-locked`;
+   - a FIFO answering every 29 s is never cut.
+
+   On the "project-locked" skip, the person sees the existing MissingFiles line "its project is locked; unlock it, then search again" (`packages/ui/src/screens/MissingFiles.tsx:15`), which is true. The verify reads the staged copy on the library's own disk with no stop, which is right. The rule that the copy's write is not counted as silence lives in `copyFileAtomic` (R735 3), which this batch did not change; `fs/atomic-abandon.test.ts` guards it. The guard files are untouched in the range and pass:
+
+   | Guard file | Result |
+   |---|---|
+   | `fs/atomic-abandon.test.ts` | 10 passed |
+   | `repo/copy-abandon.test.ts` | 9 passed |
+   | `fs/source-stop.test.ts` | 12 passed |
+   | `fs/source-wait.test.ts` | 15 passed |
+   | service `source-wait.test.ts` | 16 passed |
+
+2. **M5 and stray files: does a library open? Yes.** Probe with real files under a temp root, at the head: one plain and one encrypted project; then the library opened again by another handle.
+3. **I1 and I3:** confirmed by the mutations below. In the probe, "Check library" saw the dot-named source's file (checked 2 of 2 with files), and search found that source.
+4. **M4.** The call is there in each place: `startWork`'s `finally` (`state.ts` ≈:577–581); the watched folders' `onStatus` (≈:1263–1266), which `watch.ts` pushes coalesced, at most one second apart, from its many `touch()` points; and the end of each Zotero sync link (`routes/zotero-sync.ts:281`), the scheduler's runs included. It cannot throw into the run it ends: `publishIfWarningsChangedQuietly` catches everything, and `watch.ts:1400–1404` also guards `onStatus`. The Zotero sync and watched-folder paths are covered by reading only (no test of their own).
+5. **M3:** `annotations-cap.test.ts` run three times in a row (load ≈ 5.5): 6/6, 6/6, 6/6.
+6. **Existing tests changed:** only I1's (`reconnect.test.ts`: the release moved to the second ask) and M3's (the time bound moved to `cpuMs`). Neither loosens what the test asserts, beyond the ruled CPU-time change. The other changed test files only gain tests; `profile-capture.test.ts` loses one import line, replaced by a wider import.
+
+## Stray files (probe at the head; `Icon\r`, `notes.txt`, `.DS_Store`, `._Plain`, a link to a file)
+
+| Where | Opens | Lists projects / sources | Governed change | Rebuild errors | Check library errors |
+|---|---|---|---|---|---|
+| directly in `Projects/` (plus a link to a file) | **yes** (at ce8bbf7: no, ENOTDIR on `Icon\r`) | 2 / 2 | ok | none | none |
+| directly in the library's folder (plus a link to a file and a link to a folder) | yes | as above | ok | none | none |
+| `Icon\r` beside `Sources/` in a project folder (spot check) | yes | as above | ok | none | none |
+| `.DS_Store`, `notes.txt` beside `original/` in a source folder (spot check) | yes | as above | ok | none | none |
+| `Sources/`: `.DS_Store`, `._x`, dot-named folder with a valid source, dot-named folder with no record, empty folder, link to a folder | yes | dotted source listed | ok | none | none; the dotted source's file checked; search finds it |
+| a folder in `Projects/` without `project.json` | yes, skipped silently (as before) | 2 | ok | none | none |
+| a folder in `Projects/` with a DAMAGED `project.json` | **no**: open throws SyntaxError (predates the batch) | — | — | — | — |
+
+## Mutations (each restored; `git status --short` empty at the end)
+
+| Mutation | Result |
+|---|---|
+| relink not serialised (`sourceReadTurn` replaced by `fn => fn(undefined)`) | I1's test fails (`expected 2 to be 1`) |
+| `expectedFiles` back to `startsWith(".")` | I3's test fails (`expected 2 to be 3`) |
+| `copyFileAtomic` without `stop` | 4 of 6 `relink-source-stop` tests fail |
+| no pre-copy stop check | the "before its copy" test fails |
+| `sourceReadTurn` without `withSourceWaitReport` | the `sourceWait()` test fails |
+| `loadProjectFolder` back to `readMaybe` | `stray-files` fails (ENOTDIR) |
+| `listProjectEntries` without ENOTDIR | `stray-files` fails (rebuild errors) |
+| `startWork` without the publish | service "R778 M4" test fails |
+
+## Runs (single files, `nice -n 10`)
+
+- `@ao/library`:
+  - the guard files above, all passing;
+  - `reconnect.test.ts` 61, `relink-source-stop.test.ts` 6, `repo/stray-files.test.ts` 1;
+  - `index/index.test.ts` 60, `capture/profile-capture.test.ts` 65, `index/annotations-cap.test.ts` 6 ×3.
+- `@ao/library-service`: `server.test.ts` 168 passed | 1 skipped; `zotero-sync-routes.test.ts` 43; `watched-folders-routes.test.ts` 59.
+- Typechecks: both clean (exit 0).
+- The lock-mid-read harness was not run again: nothing found called for it.
+
+## Not checked
+
+- A real stalled drive (the probes went through the seams only).
+- macOS itself: the Finder's real files, exFAT/SMB AppleDouble files.
+- M2's lock path, M4's Zotero-sync and watched-folder publish: by reading only.
+- The UI's wording of the relink warning list.
