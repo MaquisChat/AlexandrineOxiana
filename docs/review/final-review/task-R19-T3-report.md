@@ -286,3 +286,85 @@ None.
 - fs/source-stop.test.ts: 11 passed (11); fs/atomic-abandon.test.ts: 10 passed (10); repo/copy-abandon.test.ts: 9 passed (9)
 - refman.test.ts: 142 passed (142); zotero-local.test.ts: 85 passed (85)
 - `@ao/library` typecheck: clean
+
+## Third fix round (Ruling R729) — head 45563a5
+
+Fresh implementer. Two commits on `r19-t3-bulk` over ce00278: 996bcc8 (N1) and 45563a5 (N2 and the three Minors). Not pushed. `git status --short` is empty. No researcher-visible sentence is new or changed. Files: `import/bulk/{scan-read,scan,run,outside,bulk-abandon.test}.ts`, `import/{refman,zotero-local,calibre}.ts`, `fs/source-stop.ts` (doc only). I did not touch attach.ts, consent-docs.ts, watch.ts or apps/library-service. No existing test was changed. The new tests take `bulk-abandon.test.ts` from 44 to 50.
+
+### N1: a linked file outside the batch's folders (996bcc8)
+- `scanRead` (scan-read.ts:21) now checks the path before it issues the read. If the path's folder has an abandoned read outstanding (`sourceFolderOutstanding(path)`), it rejects with `SourceFolderNotAnsweringError` and reads nothing. A signal that has already aborted is refused first, with the stop's own reason. A listing's key `folderListing(dir)` = `dir/*` checks `dir` itself. Every wrapped scan read goes through `scanRead`: the walk, the count, the exports, `checkFiles`, Calibre, Zotero desktop, the device adapter, and (N2) the ZIP.
+- Some catches would otherwise have turned the refusal into an "unreadable" or "missing or damaged" item. They now pass it on: refman.ts:464 (the export catch), zotero-local.ts:447, calibre.ts:221, and in the next commit scan.ts:321 (`zipItems`).
+- The run's catch already turns that error into `failed` with ruling 5's sentence. It is resumable, and it is never retried item by item.
+- **Test** (bulk-abandon.test.ts:1188, describe "…(R729 N1)"). This is P7:
+  - Setup: a RIS export in `Export/` links absolute paths in `Elsewhere/`, approved with `approveOutside`. The scan's stat of `Elsewhere/000-alpha.pdf` is held (`runOn` undefined: the read is the scan's), then Cancel. The result is `cancelled`, and that folder is outstanding.
+  - Resume while the read is outstanding:
+    - the seam saw nothing under `Elsewhere/`;
+    - the instrumented `node:fs/promises` recorded no real call under `Elsewhere/`;
+    - the hold has not been released;
+    - the state is `failed` with no failed item, the report holds the sentence, and nothing is stored or journaled.
+  - After release and settle: the resume `finished` and imported 3 items, each key once, and the sentence is gone.
+  - **Failed first:** `expected [['stat', …/Elsewhere/000-alpha.pdf], ['sniff', …]] to deeply equal []`. The resumed scan's stat and sniff reached the seam again.
+
+### N2: unpacking a ZIP (45563a5)
+- **`zipItems` (scan.ts:297):** `extractArchive` is one `scanRead(signal, "open", zipPath, …)`.
+  - It is let go at once at a Cancel or the lock.
+  - Given up, it starts no new entry, because its signal has aborted (`throwIfAborted` before each entry).
+- **Late writes are removed, by the same means as the database copies:**
+  - A late answer: `onLate` → `removeLateUnpacking(dest)` (scan.ts:277).
+  - A late failure: the op's own catch does it before it rethrows, when `onAbandon` has marked the op given up. This matches `copyDatabases`, which removes its own folder on failure.
+  - In both cases the abandoned read stays registered until that removal is done. So "the read settled" means "the folder is clean".
+  - The late entries are dropped. Nothing of them reaches the library.
+- **The catch** (scan.ts:319) now throws the stop's own reason whenever the signal has aborted. Before, a lock during the unpacking (or a lock between two entries, an old fault) turned the archive into an "unreadable" item, and the batch then *finished*. The lock test fails under that mutation: `expected 'finished' to be 'failed'`.
+- **Beyond the review, same gap:** `zipAdapter.count` (scan.ts:444) also ignored the signal, so a stuck count of a single-ZIP batch hung a Cancel the same way. It is now `scanRead(signal, "open", …)`. A folder's count already wrapped its ZIPs.
+- **The order of the two cleanups:**
+  - `Run.cleanup` (run.ts:981) and the dry run's `finally` (run.ts:3239) now drop the work folder's name from `activeTemp` FIRST, then remove the folder.
+  - `removeLateUnpacking` removes its own `zip-<n>` folder. Then it removes the batch's work folder (`rmdir`: only if empty) when its name is no longer in `activeTemp`.
+  - A late writer that wrote before the run's removal is taken by that removal. One that wrote after it, recreating the folders through yauzl's recursive `mkdir`, is cleaned up by `removeLateUnpacking`, which runs only after the writer has finished.
+  - With the old order (remove, then drop the name), a late cleanup that ran in between would see the name still active and leave an empty work folder.
+  - A resume of the batch reuses the name `batch-<id>`, but it holds it in `activeTemp` and unpacks under a new `zip-<n>` (a module-wide counter), so a late cleanup never touches the resume's files. A resume that has not yet made its folder re-creates it (`ensureWorkDir` removes, then makes it).
+  - Residual: if the late `rmdir` and a resume's `ensureWorkDir` overlap, the empty folder can be removed under the resume. Its unpacking makes it again (recursive `mkdir`). This is not pinned by a test (not deterministic).
+- **Tests** (bulk-abandon.test.ts:1250, describe "…(R729 N2)"):
+  1. `it.each` "three PDFs" / "an empty archive" (:1262). A ZIP batch's unpacking is held (the 2nd "open" of the archive; the 1st is the count's), then Cancel:
+     - before release: `cancelled`, no limit armed, nothing stored, no line;
+     - after release and settle: `<Library>/.tmp` holds nothing of `batch-<id>`;
+     - a resume imports each entry once (3 / 0), and nothing is left again.
+     - With the held op started after the abort, the three-PDF case exercises the late FAILURE path and the empty archive the late ANSWER (`onLate`) path.
+  2. The lock, in an encrypted project (:1296):
+     - before release: the key is wiped; the run's log line is `bulk import stopped: kind=ProjectLockedError …` (the lock note itself cannot be saved while locked, R706); `failed` with no failed item, nothing stored, no marker;
+     - after release: nothing is left in the work folder;
+     - after the unlock, a resume imports 3, each once.
+  3. A new case in the I1 `it.each` (:611): "the ZIP adapter's count of its archive".
+  - **Failed first:** all four, each with "… to be held did not happen within 30000 ms" (no seam: the reads were unwrapped).
+- **Mutations** (each restored; I compared the file with `cmp` before the commit):
+  - no cleanup at all: the 3 N2 tests fail (`expected [ Array(1) ] to deeply equal []`);
+  - `onLate` only removed: the empty-archive case fails;
+  - the failure-path cleanup only removed: the three-PDF case and the lock case fail;
+  - the catch without the stop's reason: the lock case fails.
+
+### The Minors (45563a5)
+- **M1** (run.ts:933): the comment on a withdrawn suspend now says that if the copy already in flight is then given up, its change fails with `BatchSuspendedError` (a closing cut), so the batch ends `paused`. That is resumable and keeps nothing of the item.
+- **M2** (fs/source-stop.ts:234): doc only. A function stop REPLACES any outer stop for the whole of `fn`. If it returns undefined, a read has no stop at all, and the outer one is not consulted. `ownStop`, the only caller that passes a function, always returns a signal. No code change, so T1's three files are unchanged in behaviour.
+- **M3** (run.ts:1048, outside.ts:61): `OutsidePolicy.create` takes an optional `realOf`. The run passes one that makes each root's and each approved folder's realpath its OWN `Run.read("realpath", folderListing(f), …)`; the work folder, the library's own, is read plainly.
+  - They still run in parallel, as before.
+  - A read given up is registered only under its own folder and only until it answers. A folder whose realpath had already answered is never registered.
+  - The M4 tests (`Run.read`'s list of paths for metadata and `planProxies`) are unchanged and pass.
+  - **Test** (bulk-abandon.test.ts:1091, "R729 M3: …"): an approved folder is remembered, the root's realpath is held, then Cancel. The root is outstanding, and `sourceReadsOutstandingUnder(approved)` is undefined.
+  - **Failed first:** `expected Promise{…} to be undefined`.
+
+### NEEDS A RULING
+None. For awareness:
+1. The wrap of `zipAdapter.count` goes beyond the review's list (same gap, one line, pinned by a test).
+2. The catch fix in `zipItems` also mends an older fault: a lock between two entries made the archive "unreadable".
+
+### Runs (single files, `nice -n 10`, after the second commit)
+- bulk-abandon.test.ts: 50 passed (50)
+- bulk.test.ts: 103 passed (103)
+- refman.test.ts: 142 passed (142)
+- zotero-local.test.ts: 85 passed (85)
+- zotero-web.test.ts: 95 passed (95)
+- device.test.ts: 28 passed (28)
+- extract/zip.test.ts: 1 passed (1)
+- bulk-closing.test.ts: 2 passed (2); disk-full.test.ts: 14 passed (14); space.test.ts: 18 passed (18); cancel-saved.test.ts: 4 passed (4)
+- fs/source-stop.test.ts: 11 passed (11); fs/atomic-abandon.test.ts: 10 passed (10); repo/copy-abandon.test.ts: 9 passed (9)
+- service lock-clears-import-memory.test.ts: 15 passed (15)
+- `@ao/library` typecheck: clean

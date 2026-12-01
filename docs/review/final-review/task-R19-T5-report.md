@@ -115,3 +115,98 @@ None.
 - main.test.ts: Tests 15 passed (15)
 - lock-during-zotero.test.ts: Tests 15 passed (15)
 - typecheck of `@ao/library-service` and `@ao/library`: clean
+
+## Fix round (Ruling R728): head 67bb4fa
+
+One commit: `fix(service): a self-ended service runs its exit listeners first, and always at the forced exit (FR-780, R728)`.
+
+### How the service now ends (`apps/library-service/src/end-process.ts`)
+`endService(code, { forced?, log? })`:
+- **After a clean close with nothing outstanding:** `process.exit(code)`, exactly as before. `main.test.ts` is
+  unchanged and passes.
+- **After a clean close with an abandoned read outstanding**, in this order:
+  1. `logWritten`: if pino's sonic-boom destination has a write in hand (`_writing`), wait for its `drain`.
+     - The destination is found under pino's `pino.stream` symbol.
+     - A destination of another shape is not waited for.
+  2. `outputOut`: wait for an empty write's callback on stdout and on stderr.
+  3. `runExitListeners`: does what Node's `process.exit` does (lib/internal/process/per_thread.js), short of
+     `reallyExit`:
+     - sets `process.exitCode = code`;
+     - sets `process._exiting = true`;
+     - runs `process.emit("exit", code)` once, in a try.
+  4. `process.kill(process.pid, "SIGKILL")` at once.
+- **Why every wait comes first:** once `process._exiting` is set, Node runs no stream callback any more. I measured
+  this: an empty `stdout.write` callback never fires after it. My first try waited after the listeners and hung.
+- **At the forced exit** (`FORCE_EXIT_MS`): always the exit listeners and then the SIGKILL, at once, waiting for nothing.
+  This holds whether or not a read is counted (Minor 4, ruled as a rule).
+- `main.ts:88-96`:
+  - after the close: `endService(0 | 1, { log: svc.app.log })`;
+  - at the forced exit: `endService(1, { forced: true })`.
+  - The header comment says this.
+
+**The "exit" listeners in the service process.** I listed them in a real `main.ts` run (tsx, `AO_NO_WORKER=1`) at
+SIGTERM:
+1. batch-cluster's `#exitListener` (exiftool-vendored's pool; BatchCluster.js:120): it SIGKILLs every exiftool pid that
+   has not exited. It is registered at start, because the ExifTool instance exists early.
+2. on-exit-leak-free's `onExit` (pino's `autoEnd`): `flushSync` of the async destination.
+
+There are no others.
+
+**The children, on both paths:**
+
+| Child | After a clean close | At the forced exit |
+|---|---|---|
+| exiftool | ended by listener 1, before the kill | ended by listener 1, before the kill |
+| media worker | already stopped by the close (`state.shutdown`) | ends by itself when its stdin closes with the service (worker-client.ts:1133), as before |
+| caffeinate (macOS) | `-w <pid>`: ends when the service's pid is gone | the same |
+
+Short-lived `execFile` children (location.ts mount listing, capture/disk.ts, watch-local.ts) are ended by no listener.
+This was already so with `process.exit`.
+
+### Tests (source-stops.test.ts), each failing first or shown failing under its mutation
+- **I1, "with an abandoned exiftool read outstanding, after endService no exiftool process of the service is left":**
+  - Setup: a child runs `extractMetadata(fifo, "image/jpeg")`, registers the read as abandoned, and reports its own
+    children's pids (`pgrep -P`) before `endService(0)`.
+  - The check runs while the FIFO is still held open, so a stuck exiftool would still be stuck. A zombie counts as
+    ended.
+  - Every reported pid is killed in a `finally`.
+  - Failed first against d9c7fd9's end-process (`expected [ 27567 ] to deeply equal []`). It fails again with
+    `runExitListeners` removed.
+- **I2, "5,000 lines and then the last line":**
+  - Setup: a Fastify logger writes 5,000 lines and "THE LAST LOG LINE", then calls `endService(0, { log })`.
+  - The test asserts all 5,000 lines arrive and that the last line is last. Output is collected until the child's
+    `close`.
+  - Failed first: 1 of 5,000 lines arrived.
+  - **Please note:** on this machine either mechanism alone passes it. The exit listeners' `flushSync` (with
+    `logWritten` removed) passes, and so does `logWritten` (with the listeners removed). It fails only with both
+    removed. The only case `logWritten` covers alone (a chunk already handed to a file thread when the kill comes)
+    does not show on Linux.
+- **Minor 1:** the probe is `it.runIf(process.platform === "linux")` and recorded as a fact. The requirement test
+  ("endService … ends the process, by SIGKILL") stays and runs on every POSIX platform.
+- **Minor 2, "the real service (main.ts), asked to stop while an abandoned read is stuck in a file thread, ends after
+  its clean close":**
+  - Setup: `node --import tsx --import <preload> src/main.ts`. The preload registers a FIFO read as abandoned. The test
+    waits for `AO_SERVICE_READY`, then sends SIGTERM.
+  - Expected: it ends, by SIGKILL.
+  - Mutation, `main.ts` clean path back to `process.exit(0)`: FAILS. Restored byte-equal.
+- **Minor 3, "the service's close while a drop's COPY is held: the closing arms the stall limit at once…":**
+  - Expected: one timer armed right after `svc.close()` starts; the close not settled before `fire()`; after `fire()`
+    the close returns before release; the drop is cancelled with `attachClosedSentence`; no source; a new service finds
+    no marker and no warning.
+  - Mutation, `storeStop: undefined` in attach.ts:487: FAILS ("the closing to arm the copy's stall limit did not
+    happen within 5000 ms"). attach.ts was restored byte-equal and is not in the commit.
+
+### What remains unbounded
+- After a CLEAN close with nothing counted, a read that is stuck but was never abandoned (no stop was asked for it)
+  still makes `process.exit` hang. Only the shell's 95-second kill ends the service then, as before.
+- Once `process.exit` is under way, the force timer can no longer fire.
+- After a clean close with a read counted, the wait for the log's in-flight write and for stdout/stderr could hang if
+  every file thread is held. The forced exit's timer (still armed) then ends the process by the forced path.
+
+### Runs (single files, `nice -n 10`)
+- source-stops.test.ts: Tests 12 passed | 1 todo (13)
+- main.test.ts: Tests 15 passed (15)
+- close-during-attach.test.ts: Tests 14 passed (14)
+- typecheck of `@ao/library-service` and `@ao/library`: clean
+
+No exiftool process was left after the runs (`ps`). The Bulk Import test is still owed (T3).
