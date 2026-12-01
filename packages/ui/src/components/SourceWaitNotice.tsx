@@ -59,13 +59,18 @@ const FOCUSABLE = "a[href], button:not(:disabled), input:not(:disabled), select:
 function focusAfter(region: HTMLElement | null): void {
   if (!region) return;
   const after = (el: Element) => !region.contains(el) && !!(region.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
-  const next = [...document.querySelectorAll<HTMLElement>(FOCUSABLE)].find(after);
-  if (next) return next.focus();
+  // The first element after the notice that TAKES focus: one a browser will not focus (hidden, inert, in a closed
+  // dialog) is passed over, so focus cannot fall to the page that way. Nothing is scrolled.
+  const took = (el: HTMLElement): boolean => {
+    el.focus({ preventScroll: true });
+    return document.activeElement === el;
+  };
+  for (const el of document.querySelectorAll<HTMLElement>(FOCUSABLE)) if (after(el) && took(el)) return;
   const first = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)].find(after);
   const home = first("h1") ?? first("main, [role='main']");
   if (!home) return;
   if (!home.hasAttribute("tabindex")) home.setAttribute("tabindex", "-1");
-  home.focus();
+  took(home);
 }
 
 /** The screen, as far as "until the person leaves the screen" goes: its path and its query. */

@@ -6,7 +6,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SourceWaitView } from "@ao/shared";
 import { ApiClientError, SERVICE_UNREACHABLE, STREAM_LISTEN_AGAIN_MS, type ApiClient } from "../api/client";
 import { errorText } from "../api/library";
@@ -382,6 +382,29 @@ describe("focus when the button leaves (R744 I1)", () => {
     if (on === "the button") expect(document.activeElement).toBe(screen.getByRole("link", { name: "Back to library" }));
     else expect(document.activeElement).toBe(before);
     expect(region().contains(document.activeElement)).toBe(false);
+  });
+
+  it("an element after the notice that does not take focus is passed over, and nothing is scrolled", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler);
+    render(
+      <>
+        <SourceWaitNotice client={testClient()} loc={ABOUT} />
+        <a href="/">Not focusable here</a>
+        <button type="button">Next</button>
+      </>,
+    );
+    const button = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
+    const refuses = screen.getByRole("link", { name: "Not focusable here" });
+    const refused = vi.spyOn(refuses, "focus").mockImplementation(() => {}); // as a browser does for a hidden or inert element
+    const next = screen.getByRole("button", { name: "Next" });
+    const taken = vi.spyOn(next, "focus");
+    button.focus();
+    act(() => ev.say(null));
+    await waitFor(() => expect(region().textContent).toBe(""));
+    expect(refused).toHaveBeenCalledWith({ preventScroll: true });
+    expect(taken).toHaveBeenCalledWith({ preventScroll: true });
+    expect(document.activeElement).toBe(next);
   });
 
   it("with nothing focusable after the notice, focus goes to the screen's main heading, made focusable", async () => {
