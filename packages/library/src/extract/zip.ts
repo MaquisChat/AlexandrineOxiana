@@ -263,20 +263,24 @@ export async function extractArchive(
     const base = resolve(destDir);
     const out: ExtractedEntry[] = [];
     let total = 0;
-    /** Names written so far, compared the way case-insensitive file systems do. */
+    /** Files and folders written so far, compared the way case-insensitive file systems do (FR-654 M1). */
     const written = new Set<string>();
+    const folders = new Set<string>();
     for (const e of entries) {
       signal?.throwIfAborted();
       const name = e.fileName.replace(/\\/gu, "/");
       const segs = name.split("/").filter((x) => x !== "" && x !== ".");
       if (name.endsWith("/") || segs.length === 0) continue;
-      const folded = segs.join("/").normalize("NFC").toLowerCase();
-      if (written.has(folded)) {
-        // Two entries that would be one file: the later one is not imported (only it fails).
+      const foldedSegs = segs.map((s) => s.normalize("NFC").toLowerCase());
+      const folded = foldedSegs.join("/");
+      const prefixes = foldedSegs.slice(0, -1).map((_, i) => foldedSegs.slice(0, i + 1).join("/"));
+      if (written.has(folded) || folders.has(folded) || prefixes.some((p) => written.has(p))) {
+        // Two entries that would be one name (a file twice, or a file and a folder): the later one is not imported (only it fails).
         out.push({ name: segs.join("/"), path: "", bytes: 0, refused: DUPLICATE_NAME_REASON });
         continue;
       }
       written.add(folded);
+      for (const p of prefixes) folders.add(p);
       const target = join(base, ...segs);
       const rel = relative(base, target);
       if (rel.startsWith("..") || rel.split(sep).includes("..")) throw new UnsafeFileError("zip-path", PATH_REASON);

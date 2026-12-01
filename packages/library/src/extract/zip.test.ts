@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import yauzl from "yauzl";
 import yazl from "yazl";
 import { UnsafeFileError } from "./errors.js";
-import { extractArchive } from "./zip.js";
+import { DUPLICATE_NAME_REASON, extractArchive } from "./zip.js";
 
 // The sparse writer's open of the target can be held (R454 tests below); by default it is the real one.
 const hold = vi.hoisted(() => ({ until: undefined as (() => Promise<void> | undefined) | undefined }));
@@ -87,5 +87,75 @@ describe("extractArchive: an entry that fails at once (R454)", () => {
     expect((r as UnsafeFileError).message).toMatch(/could not be read/u);
     await new Promise((res) => setImmediate(res));
     expect(seen, "an uncaught exception or unhandled rejection").toEqual([]);
+  });
+});
+
+/** A zip of the given entries (name → text). */
+async function zipOf(path: string, names: string[]): Promise<void> {
+  const zip = new yazl.ZipFile();
+  for (const n of names) zip.addBuffer(Buffer.from(`body of ${n}`), n);
+  zip.end();
+  const parts: Buffer[] = [];
+  for await (const c of zip.outputStream as AsyncIterable<Buffer>) parts.push(c);
+  await writeFile(path, Buffer.concat(parts));
+}
+
+/**
+ * FR-654 M1: on a case-insensitive disk (a Mac's) a file `notes` and a folder `Notes/` are one name, so writing the
+ * second fails and used to refuse the WHOLE archive. Folder prefixes are folded with the file names: only the later
+ * entry is refused, as a duplicate name; folders that differ only in case from each other merge, as they would there.
+ */
+describe("extractArchive: names that are one on a case-insensitive disk (FR-654 M1)", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "ao-zip-m1-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const run = async (names: string[]) => {
+    const zipPath = join(dir, "a.zip");
+    await zipOf(zipPath, names);
+    const out = await extractArchive(zipPath, join(dir, "out"));
+    return out.map((e) => [e.name, e.refused ?? "written"]);
+  };
+
+  it("a file `notes` then a file inside `Notes/`: only the later entry is refused", async () => {
+    expect(await run(["notes", "Notes/a.pdf", "other.pdf"])).toEqual([
+      ["notes", "written"],
+      ["Notes/a.pdf", DUPLICATE_NAME_REASON],
+      ["other.pdf", "written"],
+    ]);
+  });
+
+  it("a file inside `Notes/` then a file `notes`: only the later entry is refused", async () => {
+    expect(await run(["Notes/a.pdf", "notes", "other.pdf"])).toEqual([
+      ["Notes/a.pdf", "written"],
+      ["notes", DUPLICATE_NAME_REASON],
+      ["other.pdf", "written"],
+    ]);
+  });
+
+  it("a deeper folder that is a file's name in another case: refused, the rest written", async () => {
+    expect(await run(["a/B", "A/b/c.pdf", "a/d.pdf"])).toEqual([
+      ["a/B", "written"],
+      ["A/b/c.pdf", DUPLICATE_NAME_REASON],
+      ["a/d.pdf", "written"],
+    ]);
+  });
+
+  it("folders that differ only in case from each other are not refused", async () => {
+    expect(await run(["Data/x.pdf", "data/y.pdf", "DATA/sub/z.pdf"])).toEqual([
+      ["Data/x.pdf", "written"],
+      ["data/y.pdf", "written"],
+      ["DATA/sub/z.pdf", "written"],
+    ]);
+  });
+
+  it("two files that are one name ignoring case: the later is refused (as before)", async () => {
+    expect(await run(["Data/x.pdf", "data/X.pdf"])).toEqual([
+      ["Data/x.pdf", "written"],
+      ["data/X.pdf", DUPLICATE_NAME_REASON],
+    ]);
   });
 });
