@@ -142,6 +142,16 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
     if (isLibraryPath(window.location.pathname) && projectInQuery(window.location.search)) navigate(withProject({ pathname: window.location.pathname, search: window.location.search }), { replace: true });
     setView({ kind: "chooser" });
   };
+  /**
+   * The service said the library closed (`library.state` `open: false`). FR-795 (T6's review I1, R796 ruling 20): look
+   * again, once, rather than going straight to the chooser: an automatic reopen that failed names the library not found,
+   * which gives "Library not found" with "Wait for the drive"; a deliberate close names nothing, which gives the chooser.
+   */
+  const closed = () => {
+    if (isLibraryPath(window.location.pathname) && projectInQuery(window.location.search)) navigate(withProject({ pathname: window.location.pathname, search: window.location.search }), { replace: true });
+    setView({ kind: "loading" });
+    setLooks((n) => n + 1);
+  };
 
   switch (view.kind) {
     case "loading":
@@ -191,7 +201,7 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
             // Only while the library is the screen shown: never rewrite another screen's address.
             if (isLibraryPath(window.location.pathname) && projectInQuery(window.location.search) !== id) navigate(withProject({ pathname: window.location.pathname, search: window.location.search }, id), { replace: true });
           }}
-          onClosed={chooser}
+          onClosed={closed}
           onSwitchLibrary={() => {
             void api.libraries.close().catch(() => {});
             chooser();

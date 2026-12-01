@@ -289,12 +289,57 @@ describe("library routes", () => {
     await waitFor(() => expect(seen).toBe("/import/review"));
   });
 
+  // T6's review, I1 (R796 ruling 20): `open: false` makes the route look at the libraries again, once. A deliberate close
+  // (the service no longer names the library, nor a library not found) gives the chooser, as before; the list is the
+  // service's after the close (no `current`).
   it("when the service reports the library closed, goes back to the chooser", async () => {
+    let asked = 0;
     server.use(
-      http.get(url("/libraries"), () => HttpResponse.json({ ...LIBRARIES, current: { libraryId: "lib-1", name: "Thesis library", mode: "read-write" } })),
+      http.get(url("/libraries"), () => {
+        asked++;
+        return HttpResponse.json(asked === 1 ? { ...LIBRARIES, current: { libraryId: "lib-1", name: "Thesis library", mode: "read-write" } } : LIBRARIES);
+      }),
       ...libraryHandlers({ events: [{ type: "library.state", data: { open: false } }] }),
     );
     render(<LibraryRoutes client={testClient()} />);
     expect(await screen.findByRole("heading", { name: "Choose a library" })).toBeTruthy();
+  });
+
+  describe("FR-795 (T6's review I1): the library closed under the Library screen", () => {
+    /** GET /libraries: the first look finds the library open; every later one answers `after` (counted). */
+    function closedUnder(after: Record<string, unknown>) {
+      const seen = { asked: 0 };
+      server.use(
+        http.get(url("/libraries"), () => {
+          seen.asked++;
+          return HttpResponse.json(seen.asked === 1 ? { ...LIBRARIES, current: CURRENT_RW } : after);
+        }),
+        ...libraryHandlers({ events: [{ type: "library.state", data: { open: false } }] }),
+      );
+      return seen;
+    }
+
+    it("a failed automatic reopen (the service names the library not found) shows “Library not found” with “Wait for the drive”, not the chooser; the look is made once", async () => {
+      const seen = closedUnder({ ...LIBRARIES, notFound: { libraryId: "lib-1", name: "Thesis library" } });
+      render(<LibraryRoutes client={testClient()} />);
+      expect(await screen.findByRole("heading", { level: 1, name: "Library not found: Thesis library" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Wait for the drive/ })).toBeTruthy();
+      expect(screen.queryByRole("heading", { name: "Choose a library" })).toBeNull();
+      expect(screen.queryByRole("navigation", { name: "Projects" })).toBeNull();
+      // The first look, and the one look after the close.
+      expect(seen.asked).toBe(2);
+    });
+
+    it("a deliberate close (nothing not found) gives the chooser; the look is made once, with no loop", async () => {
+      const seen = closedUnder(LIBRARIES);
+      render(<LibraryRoutes client={testClient()} />);
+      expect(await screen.findByRole("heading", { name: "Choose a library" })).toBeTruthy();
+      // The chooser's own list has been read (its buttons are there): the first look, the one after the close, and the
+      // chooser's own read. Nothing else asks again.
+      expect(await screen.findByRole("button", { name: "Open Thesis library" })).toBeTruthy();
+      expect(seen.asked).toBe(3);
+      expect(screen.queryByRole("heading", { name: /Library not found/ })).toBeNull();
+      expect(screen.queryByRole("navigation", { name: "Projects" })).toBeNull();
+    });
   });
 });
