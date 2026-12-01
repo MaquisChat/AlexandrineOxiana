@@ -1,0 +1,31 @@
+# Round 18, batch E — fix round (the coordinator's rulings on the review; Ruling R706)
+
+You are a FRESH implementer taking over a small fix round. The work so far is on branch `t18-e-certificate` in the worktree `/home/user/AlexandrineOxiana/.claude/worktrees/kg-4` (head a1c91d4; base 765e02b). Read, in this order: the common brief `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/t18-common.md` (its rules bind you; your report goes into the existing report file as a new section "Fix round"); the batch's brief `task-T18-e-brief.md`; the first implementer's report `task-T18-e-report.md`; the review `task-T18-e-review.md` (same folder). Then the diff `git diff 765e02b..a1c91d4`.
+
+What the batch is: a destruction certificate (evidence an ethics board may read) is now listed on the project's Governance screen (Retention card), said in sentences from one definition (`packages/shared/src/api/destruction.ts`), with a "Copy the reading" button. The certificate FILE and its verification are not touched and must not be.
+
+Mend all of the following, tests first (each new test fails before its mend), in ONE commit, with the two trailer lines your dispatch gives.
+
+## I1 — a destroy answer that arrives after a lock is kept through the lock
+`packages/ui/src/screens/GovernanceSettings.tsx` ≈ 1258–1259: the answer of "Destroy permanently" arriving when the project has meanwhile been locked is put into the Retention card's `made` state (the actor's name, a path), survives the lock, and is shown at the unlock before the list answers, with its heading taking focus. **Rule:** an answer that arrives while the project is locked is dropped (nothing identifying about a locked project stays in the screen's memory); after the unlock the certificate appears through the list, like any other. Make the reviewer's probe a test.
+
+## I2 — a certificate the audit log does not confirm is drawn and copied like a confirmed one
+The route gives `verified` per certificate (`DestructionRecordView.verified`); the screen ignores it. `verified: false` without a `problem` is: a file of an older build whose hash is in no `retention.destroyed` event, or ANY file with a certificate's name put into the folder by hand (`packages/library/src/retention.ts` ≈ 648–667). **Rule (new sentences, the coordinator's, to be shown to the owner):** every certificate carries exactly one line about its standing, on the screen and in the copied reading, defined once in `packages/shared/src/api/destruction.ts`:
+- `verified` true: "This certificate matches the project's audit log."
+- `verified` false and no `problem`: "This certificate is not confirmed by the project's audit log. It may come from an older version of the app, or the file may have been put in the folder by hand."
+- a `problem`: the route's own `problem` sentence, as today (and not either of the two above).
+The unconfirmed line is drawn as a notice (the card's existing notice style), not as an error alert. **Amendments:** the dated lines of the reading are made only from amendments the route marks verified, exactly as `present()` does (`retention.ts` ≈ 588); an unverified amendment's content is never read out as a dated fact (the `problem` sentence already says that the files disagree). If the route does not carry per-amendment verification to the interface, put that under NEEDS A RULING instead of adding a service change.
+
+## Minors (all ruled: mend)
+1. **"Shown exactly once" is untested** (removing the dedupe keeps all tests green): add the case where the list read finishes AFTER the destroy answer and includes that file; it must fail without the dedupe.
+2. **The fixture test does not go through the real read path:** write the literal bytes of a build-17 certificate and its audit events into a temporary library and assert through `listDestructions` that it is `verified === true`; and assert that what `destroyRaw` writes today has the same fields as the fixture (so a drift of the certificate's shape fails a test).
+3. **A value that is not a plain string is dropped** (`lineOf` in `packages/shared/src/api/destruction.ts`): a status that is not a string, or an amendment that is not about backups / has no `backups.status`, becomes "the app cannot tell how they stand." without the value. Rule 6 of the brief: never dropped, never guessed. Show the value itself (for a non-string, its JSON text, kept short) with the existing "not recognised" wording this reading already uses for an unknown code.
+4. **Outside text without `UserText`:** the certificate's file path (it starts with the project's folder, which is the project's name), the dates taken from the file, `destroyed.before`, and the `notice` are drawn with `UserText` (text direction), in every place this component draws them.
+5. **A second press of "Copy the reading" is not announced again:** do exactly what the existing "Copy the list" does (`packages/ui/src/components/WorkLines.tsx` ≈ 475–484). If that has the same limit, leave both and say so in one line; do not invent a new pattern.
+6. **An inherited certificate** (`inheritedFrom`: a certificate that came with a project restored from a backup) reads as this project's own. Look for an existing sentence in the Governance screen or in `@ao/shared` that says a record came from the project this one was restored from; use it. If there is none, use exactly: "This certificate comes from the project this one was restored from." — on the screen and in the copied reading, defined once in shared — and report it as a new sentence.
+
+## Must still hold
+Everything the review lists under "Checked and holding"; the four assertions the first implementer changed; no library or service product code changes except tests (if a mend seems to need one, NEEDS A RULING). Run the ten test files the review ran (its table "Runs"), single files at `nice -n 10`, and the typechecks of `@ao/shared`, `@ao/ui`, `@ao/library`.
+
+## Report
+Append a section "Fix round" to `task-T18-e-report.md`: per item what you did with file:line, each test and that it failed first, every new or changed sentence word for word, NEEDS A RULING (may be empty), the runs. Final message to the coordinator, at most 150 words: status, head commit, what needs a ruling, the runs in one line.
