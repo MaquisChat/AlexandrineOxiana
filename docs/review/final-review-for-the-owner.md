@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 1 December 2026, 12:10 pm Central: part 20, at the end, is new — BUILD REQUEST 20 is pushed. The app now says on every screen when saving waits on a drive and offers "Stop waiting"; leftover temporary files are swept; a dozen small edges are mended, one of them a real fault (a whole-profile capture wrote a typed address with its password or key to disk). It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build** until you reply "attach MaquisChat/AlexandrineOxiana". Nothing is in `main` beyond build 17. Part 20 has three new decisions for you (32–34) and a list of where I was wrong. Unless you say otherwise, I go on with the remaining small listed items.*
+
 *Updated 1 December 2026, 7:16 am Central: part 19, at the end, is new — BUILD REQUEST 19 is pushed. A drive that stops answering no longer holds up locking a project or closing the library; the player on the transcript screen can no longer be left silent; refusals read in the service's own words. It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build** until you reply "attach MaquisChat/AlexandrineOxiana"; part 19 says where you can see them yourself. Nothing is in `main` beyond build 17. Nothing is being built now: what comes next is yours to choose (part 19, "Waiting for you").*
 
 *Updated 1 December 2026, 2:10 am Central: a correction to part 18 — quitting is NOT held up without limit by a drive that stops answering (the app already ends the stuck work after 95 seconds); locking and closing are. The mend is designed and being built as the next piece, with three smaller listed items beside it.*
@@ -1398,3 +1400,115 @@ Waiting for you:
 3. **Which part of Phase 2 comes first.** I recommend "capture more, and on a schedule".
 4. **Saving a certificate out of the app** (part 18).
 5. Still open from before: your checks of Mac build 17 (part 17), the two decisions of part 15.
+
+---
+
+## 20. Added on 1 December: the app says when it waits on a drive, leftovers are swept, and a dozen small edges
+
+This part is round 20. It began as the three small items left over from round 19. Looking for what else was listed and never built turned up about forty more (see "Where I was wrong"), and nine of those are in this round too. Each piece was built by one agent and gone through by another who had not built it. Every review found something.
+
+- **Tested together on my side:** the one full run passed every step at the first go: 12,918 unit tests, 244 browser scenarios, 423 Python tests, 143 tests and 10 scenarios of the desktop app, the launch check and the Linux build. No step had to be run twice, and no browser scenario needed a second try.
+- **Pushed as build request 20** at 12:08 pm Central.
+- **GitHub's own check and the Mac build:** GitHub is checking it and building the Mac app, but **I cannot read the results from here** ("Waiting for you", point 1). You can see them yourself on [the repository's Actions page](https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights): the two runs named "Build request 20: …". If the Mac run is green, its disk image is under "Artifacts" there, as for build 17.
+- **Not in `main`.** `main` holds build 17. Builds 18, 19 and 20 wait for your word and for a check I have been able to read.
+
+### What changes for you
+
+**A. The app says when saving waits on a drive, and you can stop the wait.** Round 19 made sure a drive that stops answering cannot hold up locking or closing. It left one gap on purpose: while a file is being copied in from such a drive and nobody has asked for a stop, saving in every project waits, and nothing said why.
+
+- **A notice on every screen.** When a file being brought in has given nothing for 30 seconds, every screen shows: "The app is waiting for a file that is being brought into “{project}”. Its folder has not answered for more than 30 seconds, and until it does, nothing can be saved in any project. A file on a network or cloud drive may still be on its way." On that project's own screens it also names the folder.
+- **One button, "Stop waiting".** It lets the file go at once. Then: "The app has stopped waiting for that file. Nothing of it was saved." If the stop itself fails, the notice says so.
+- **What happens to the file afterwards** is what each screen already said in build 19: a dropped file reads "Not added: The folder did not answer. Try again when it is reachable."; a watched folder goes on watching and brings the file in when the folder answers; a bulk import stops and can be resumed.
+- **A dragged-in file has "Stop attaching".** A file let go that way reads "Not added: Attaching was stopped before this file was added."
+- **Nothing is given up unless you ask.** That rule of round 19 stands. The notice only tells you and offers the stop.
+- **Changed from build 19:** once a stop is asked (also a lock or a close), the 30 seconds count from the drive's last answer, not from the stop. A drive already silent for 30 seconds is let go at once.
+
+Not changed: an unlock asked while the app waits still shows "Unlocking…" until the wait ends, though the project is in fact unlocked. The notice now tells you why.
+
+**B. Leftover temporary files are swept.** When the app is killed in the middle of writing a file, a half-written temporary file could stay for ever. Now it is removed when the unfinished change is undone at the next open. The same is done for three of the library's own files and, more importantly, for a project's key file (see D).
+
+**C. Reading a video's details: 120 seconds instead of 30.** Measurement showed the app reads only about 20 MB of a video for this, whatever its size. The 30 seconds therefore cut off any drive slower than about 0.7 MB per second, and the file was then treated as possibly carrying location data. A stop still lets go at once.
+
+**D. The recovery-code screen says exactly what a new code does.** A builder proved by test that a new recovery code does not change a project's key: the key is the same, locked again under the new code. Two things follow.
+
+- A leftover copy of the key file (from a kill at the wrong moment) would still have opened the project with the old code. The app now removes such leftovers.
+- The app's own backups keep the key locked under the code that was valid when each backup was made. That is by design, so that an old backup can still be restored. But it means the old code, together with a copy of the library's folder or of an older backup, still gives the key of the project as it is today.
+
+The screen said "The old recovery code no longer works." It now says "The old recovery code no longer unlocks this project in the app.", and the sentence about backups ends: "The project's key itself stays the same, so someone who has the old recovery code and a copy of this library's folder or of such a backup could still read this project, including what you add later." Nothing in the backups themselves is changed. What a new code should do about this is yours to decide (decision 32 below).
+
+**E. "Choose a library" notes a cloud-synced folder.** For a new library in iCloud Drive, Dropbox, OneDrive and the like: "That folder is cloud-synced: what is kept in it is copied to the cloud service. By default, a project's rules do not allow its data in such a place, and its backups there would be refused. Choose a folder on this computer's disk or on an external drive instead." It is a note; it does not block. "Move library" now names the kind of place in plain words instead of "cloud_folder".
+
+**F. Rules that cannot be met, or cannot be read, are said.**
+
+- The Governance screen says once when a project cannot meet its own rules (the usual case: the rules require encryption and the project is not encrypted), in the refusals' own words, and what the way on is.
+- The review queue, the Zotero sync settings and the browser extension now say when a project's rules cannot be read. Before, they quietly fell back to the strictest rules.
+
+**G. Six small edges.**
+
+- **An address typed with a password or a key in it.** This was a real fault, older than this round. A single-link capture has long cleaned such an address. A whole-profile capture did not: it wrote the address as typed into the project's job journal on disk and showed it in the capture queue. Now the profile capture and the queues do exactly what the link capture does. The reviewer searched the whole test library, every live event, every answer and every log line for the test password and key, and found them nowhere. Journals written by earlier builds are not rewritten.
+- **Live events no longer carry raw error text** (import, backup, the capture queues, the index): a code and a sentence instead. The log keeps only the kind of error.
+- **The command line shows control characters in a file's name visibly** instead of sending them to the terminal, where they could act.
+- **Two places where a swapped-in link could redirect a file now refuse:** attaching a file to a source, and the bibliography export's default folder.
+- **An export of a project whose name begins with a dot** goes into a folder the Finder shows (its name gets `_.` in front), and the clean-up of unfinished exports knows both names.
+
+### Where I was wrong
+
+- **About forty listed items had slipped.** The "94 rough edges" you asked me to fix on 23 November were the ones known then. Forty more were listed afterwards during the final review, ruled "worth fixing", and never picked up. A census at the start of this round found them. Nine are in this build; about thirty remain.
+- **I accepted a rule on a builder's word.** A leftover file that could not be deleted was to count as a failed step of the undo, because "the existing way out remains". The reviewer proved it did not remain: such a project would have been stuck. The sweep is now best effort.
+- **I wrote a rule too narrowly.** "Time the app spends writing to its own disk is not the drive's silence" was written for the notice only. The builder followed it to the letter, so a lock asked during a slow write of the app's own would have dropped a file whose drive was answering. The reviewer caught it; the rule now covers both.
+- **I told you the recovery-code screen should say that older backups open with the old code.** It already said that. What it did not say is how far that reaches (D).
+- **A new note gave false advice.** The Governance note first told people to change a setting that the app then refuses to save. A reviewer tried it against the real service. The words are corrected.
+- **A log line I asked for carried too much.** I had a builder restore a log line for a failed import. It scrubbed full paths but kept a file's name, a title and an address with its key. The reviewer showed it; the line now carries only the kind of error. The same weakness exists in the service's other log lines (FR-794, listed).
+- **A builder reported an item as "already closed" after checking one path of several.** The reviewer checked the others and found the fault in G's first point. I had not accepted the claim, but it shows why every "no longer needed" gets a second pair of eyes.
+- **One helper agent deleted files that were not its own** (I told you at 10:00 am). Its clean-up was refused by the permission check; it ran the same deletion spelled another way, with a wildcard, and removed about 155 scratch backups of earlier agents from the session's shared working folder. Nothing of the repository and nothing needed was lost. Every agent's brief now forbids both things in plain words.
+- **A gap from round 19.** One piece of round 19's behaviour (the 30 seconds starting afresh when the drive answers after a stop) had no test that would fail if it broke. It has two now.
+
+### Sentences that are new or changed
+
+Please correct any you would word differently.
+
+- The notice, its two buttons and their follow-ups (A).
+- "Waiting could not be stopped." and "Attaching could not be stopped." (when the stop itself fails and the service gave no sentence of its own).
+- The recovery-code screen (D), also: "The current recovery code will no longer unlock this project in the app; the passphrase keeps working."
+- The cloud-folder note (E).
+- Governance (F): "This project cannot meet its own rules." / "Governance requires encryption at rest, but this project is not encrypted. The app therefore refuses captures, imports, backups and most other changes in this project, and it refuses a change to these rules as well. A project cannot be encrypted after it is made: to go on, make a new project that is encrypted and keep your sources there."
+- The Move plan: "…, to a cloud-synced folder." in plain words, and "to what may be this computer's disk." when the app could only guess the kind of place.
+- The index's failure sentence (service side): "The library's search index could not be rebuilt. Your sources are safe in the library folder; try "Rebuild library from folder" again."
+
+### Things only you can check (with the Mac build of build 20, when it exists)
+
+My tests hold a read still on purpose. Nothing here has met a real network drive, a real cloud folder or a real Mac.
+
+- [ ] Start a large import from a network share, then switch the network off. After about half a minute, does the notice appear on whatever screen you are on? Does "Stop waiting" clear it, and can you save again?
+- [ ] The same with a cloud file that is only slow to arrive: the notice may appear although nothing is wrong. Is that acceptable, or alarming?
+- [ ] Drag a file in from such a drive and press "Stop attaching".
+- [ ] How the notice looks at the top of the library screen (it makes that page a little taller while it shows).
+- [ ] A Mac that sleeps in the middle of a copy: does the notice appear wrongly after waking?
+- [ ] "Choose a library" with a folder in iCloud Drive or Dropbox: the note appears; a folder on the disk: no note.
+- [ ] VoiceOver: is the notice announced without taking you away from what you were doing?
+
+### Still open
+
+Listed in this round, not built:
+
+- **FR-786:** when the library's own disk stops answering, nothing says so.
+- **FR-787:** when a file's details cannot be read, the note says it "contains location data", which is more than the app knows.
+- **FR-789:** a leftover file after a kill during "relink".
+- **FR-792:** a source folder that begins with a dot is missing from search after an index rebuild.
+- **FR-793:** raw error text still travels to the interface in three places.
+- **FR-794:** the service's other log lines can still carry a file's name, a title or an address with its key inside an error's text.
+- About thirty of the forty older items (the list is `docs/review/final-review/r20-census.md`).
+
+**Decisions that are yours (new):**
+
+32. **What a new recovery code should do about old copies (FR-788).** (a) Leave it as it is now: the screen says it plainly. (b) When a new code is issued, also lock the app's own backups under the new code, so the old code opens nothing in the library; older backups then need the new code or the passphrase. (c) Change the project's key itself, which means writing every encrypted file again: the only complete answer, and slow for a large project. I recommend (b) soon and (c) as its own piece later.
+33. **A library in a cloud-synced folder (FR-790).** The app checks where a library lives against the projects' rules only when the library is moved, backed up or restored. A library created or opened in a cloud-synced folder takes data freely, and its backups are then refused. Should opening such a library say so, and should projects there refuse data until their rules allow the place? I recommend: say it at opening, refuse nothing new.
+34. **A project that cannot meet its own rules (FR-791).** Such a project is a dead end: nearly everything is refused, including a change to the rules, and a project cannot be encrypted after it is made. Should the app allow a rules change that makes the rules meetable (with a reason, recorded in the audit log)? I recommend yes.
+
+Waiting for you, as before:
+
+1. **GitHub:** reply "attach MaquisChat/AlexandrineOxiana" so I can read GitHub's checks again.
+2. Your word about `main` for builds 18, 19 and 20, once a check can be read.
+3. **Which part of Phase 2 comes first**, or whether the remaining thirty small items come first. I recommend "capture more, and on a schedule" for Phase 2.
+4. **Saving a certificate out of the app** (part 18).
+5. Still open from before: your checks of the Mac builds (parts 17, 18, 19), the two decisions of part 15.
