@@ -492,6 +492,88 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     expect(asked).toHaveLength(3);
   });
 
+  // Second look (review 2): a second destruction while the first re-read is out; "Try again" after a failed re-read.
+  const SECOND_ORIGINAL = { ...TODAY_ORIGINAL, at: "2026-12-02T10:16:00.000Z", actor: "Dr. Second" };
+  const SECOND = { ...TODAY, certificateFile: `${DIR}/destruction-2026-12-02 1016.json`, original: SECOND_ORIGINAL, certificate: { ...TODAY.certificate, ...SECOND_ORIGINAL, backups: TODAY.certificate.backups } };
+  const headingsOf = () => items().map((i) => within(i).getByRole("heading").textContent);
+
+  it("review 2 Minor 1: every certificate made in this visit stays shown, once, until a list answer holds it; a failed re-read hides none; focus on the newest", async () => {
+    const gates: Array<ReturnType<typeof held>> = [];
+    let answer: () => Response = () => HttpResponse.json({ certificates: [] });
+    const asked = serve(
+      PID,
+      async () => {
+        if (asked.length === 1) return HttpResponse.json({ certificates: [] });
+        const g = held();
+        gates.push(g);
+        await g.gate;
+        return answer();
+      },
+      [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }],
+    );
+    const answers = [DESTROYED, { ...DESTROYED, certificateFile: SECOND.certificateFile, certificate: SECOND.certificate, original: SECOND.original }];
+    server.use(http.post(url(`/projects/${PID}/retention/destroy`), () => HttpResponse.json(answers.shift())));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Destruction certificates" })).findByText("No destruction certificate has been written for this project.");
+    await destroyNow();
+    await waitFor(() => expect(gates).toHaveLength(1));
+    await destroyNow();
+    await waitFor(() => expect(gates).toHaveLength(2));
+    const both = ["Destruction certificate destruction-2026-12-02 1016.json", "Destruction certificate destruction-2026-12-02 1015.json"];
+    expect(headingsOf()).toEqual(both);
+    await waitFor(() => expect(document.activeElement).toBe(within(items()[0]!).getByRole("heading")));
+    // The second re-read fails: neither is hidden.
+    answer = () => HttpResponse.json({ error: { code: "INTERNAL", message: "Something failed." } }, { status: 500 });
+    gates[0]!.release();
+    gates[1]!.release();
+    await within(list()).findByRole("alert");
+    expect(headingsOf()).toEqual(both);
+    // Try again; the list now holds both: each shown once, with the route's standing.
+    answer = () => HttpResponse.json({ certificates: [TODAY, SECOND] });
+    fireEvent.click(within(list()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(gates).toHaveLength(3));
+    gates[2]!.release();
+    await waitFor(() => expect(items().every((i) => standingOf(i).length === 1)).toBe(true));
+    expect(headingsOf()).toEqual(both);
+    expect(asked).toHaveLength(4);
+  });
+
+  it("review 2 Minor 2: Try again after a failed re-read keeps what is listed, shows one Checking…, and the outcome is announced", async () => {
+    const gates: Array<ReturnType<typeof held>> = [];
+    let answer: () => Response = () => HttpResponse.json({ error: { code: "INTERNAL", message: "Something failed." } }, { status: 500 });
+    const asked = serve(
+      PID,
+      async () => {
+        if (asked.length === 1) return HttpResponse.json({ certificates: [OLDER] });
+        const g = held();
+        gates.push(g);
+        await g.gate;
+        return answer();
+      },
+      [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }],
+    );
+    server.use(http.post(url(`/projects/${PID}/retention/destroy`), () => HttpResponse.json(DESTROYED)));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(1));
+    await destroyNow();
+    await waitFor(() => expect(gates).toHaveLength(1));
+    gates[0]!.release();
+    await within(list()).findByRole("alert");
+    answer = () => HttpResponse.json({ certificates: [OLDER, TODAY] });
+    fireEvent.click(within(list()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(gates).toHaveLength(2));
+    // While it reads: what was listed stays, and one "Checking…".
+    expect(headingsOf()).toEqual(["Destruction certificate destruction-2026-12-02 1015.json", "Destruction certificate destruction-2026-03-01 0800.json"]);
+    expect(within(list()).getAllByText("Checking…")).toHaveLength(1);
+    const pending = within(list()).getByText("Checking…");
+    expect(pending.getAttribute("role")).toBe("status");
+    gates[1]!.release();
+    // The outcome is said in the same status element (announced).
+    await waitFor(() => expect(pending.textContent).toBe(VERIFIED));
+    expect(pending.getAttribute("role")).toBe("status");
+    expect(within(list()).queryByText("Checking…")).toBeNull();
+  });
+
   it("R709: a lock while the re-read is out drops its answer; unlocked, the list is read afresh", async () => {
     const { asked, gates } = serveReread([], () => HttpResponse.json({ certificates: [{ ...TODAY, actor: "x" }] }));
     const why = "This project is locked, so its rules cannot be changed until it is unlocked.";

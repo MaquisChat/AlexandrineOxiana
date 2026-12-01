@@ -1197,11 +1197,16 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  /** The certificate just made by "Destroy permanently", for its project: shown in the list at once (FR-770, R705). */
-  const [made, setMade] = useState<{ projectId: string; answer: DestroyAnswer } | null>(null);
+  /**
+   * The certificates made by "Destroy permanently" in this visit, for their project, oldest first: each shown in the list
+   * at once and until a list answer holds it (FR-770, R705; review 2 Minor 1). Cleared at a lock.
+   */
+  const [made, setMade] = useState<{ projectId: string; answers: DestroyAnswer[] } | null>(null);
   useEffect(() => {
     if (locked) setMade(null);
   }, [locked]);
+  // Another project: nothing of this one's certificates is kept.
+  useEffect(() => setMade(null), [projectId]);
   /** Whether the project is locked now: an answer that arrives while it is, is dropped (R706 I1). */
   const lockedNow = useRef(locked);
   lockedNow.current = locked;
@@ -1261,7 +1266,7 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
       const pid = projectId;
       const answer = await api.destroyRaw(pid, assetIds);
       // R706 I1: nothing of a locked project is kept; after the unlock the certificate comes through the list.
-      if (current.current.live && current.current.projectId === pid && !lockedNow.current) setMade({ projectId: pid, answer });
+      if (current.current.live && current.current.projectId === pid && !lockedNow.current) setMade((m) => ({ projectId: pid, answers: [...(m?.projectId === pid ? m.answers : []), answer] }));
       setConfirming(false);
       load();
     } catch (err) {
@@ -1346,10 +1351,12 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
           </p>
         </ConfirmDialog>
       ) : null}
-      {locked ? null : <Certificates key={projectId} api={api} projectId={projectId} made={made?.projectId === projectId ? made.answer : undefined} />}
+      {locked ? null : <Certificates key={projectId} api={api} projectId={projectId} made={made?.projectId === projectId ? made.answers : NONE_MADE} />}
     </div>
   );
 }
+
+const NONE_MADE: readonly DestroyAnswer[] = [];
 
 /** One certificate as the list draws it: the route's record, or the answer of a destruction just made. */
 type CertificateEntry = CertificateForReading & { certificate?: Record<string, unknown>; original?: Record<string, unknown> };
@@ -1375,10 +1382,11 @@ const fileName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
 
 /**
  * FR-770 (R705 a): the project's destruction certificates (GET …/retention/certificates), newest first, each drawn by
- * CertificateReading. `made`: the certificate a destruction just answered with, shown at once and only once (the
- * route's record of the same file replaces it). Not rendered while the project is locked: nothing of it is kept then.
+ * CertificateReading. `made`: the certificates destructions of this visit answered with, oldest first; each is shown at
+ * once and only once, until a list answer holds its file (the route's record then takes its place); a failed read hides
+ * none. Not rendered while the project is locked: nothing of it is kept then.
  */
-function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId: string; made?: DestroyAnswer | undefined }) {
+function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId: string; made: readonly DestroyAnswer[] }) {
   const [listed, setListed] = useState<CertificateEntry[] | null>(null);
   const [failed, setFailed] = useState(false);
   /** A read of the list is on its way (R709: the just-made certificate's standing waits for it). */
@@ -1411,14 +1419,16 @@ function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId:
   }, [load]);
   // R709: after each destruction's answer, the list is read once more, so the route says how the new certificate stands.
   // A lock or a project change unmounts this list, which cancels the read (useLatestRead).
-  const reread = useRef(made);
+  const newest = made.at(-1);
+  const reread = useRef(newest);
   useEffect(() => {
-    if (!made || made === reread.current) return;
-    reread.current = made;
+    if (!newest || newest === reread.current) return;
+    reread.current = newest;
     void load(true);
-  }, [made, load]);
-  const fresh = made ? entryOfAnswer(made) : undefined;
-  const shown = [...(fresh && !listed?.some((e) => e.certificateFile === fresh.certificateFile) ? [fresh] : []), ...(listed ?? [])].sort(newestFirst);
+  }, [newest, load]);
+  const fresh = made.map(entryOfAnswer).filter((f, i, all) => !listed?.some((e) => e.certificateFile === f.certificateFile) && all.findIndex((x) => x.certificateFile === f.certificateFile) === i);
+  const focusFile = newest?.certificateFile;
+  const shown = [...fresh, ...(listed ?? [])].sort(newestFirst);
   return (
     <section aria-labelledby={headingId}>
       <h3 id={headingId} ref={heading} tabIndex={-1}>
@@ -1429,13 +1439,13 @@ function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId:
           <p role="alert" className="ao-warning">
             {CERTIFICATE_READING_TEXT.readFailed}
           </p>
-          <TryAgain focusTo={heading} onPress={() => (reads.out() ? undefined : void load())} />
+          <TryAgain focusTo={heading} onPress={() => (reads.out() ? undefined : void load(listed !== null))} />
         </>
       ) : listed === null ? (
         <p role="status">Checking…</p>
       ) : null}
       {shown.map((e) => (
-        <CertificateReading key={e.certificateFile} entry={e} focus={fresh?.certificateFile === e.certificateFile} checking={checking} />
+        <CertificateReading key={e.certificateFile} entry={e} focus={focusFile === e.certificateFile} checking={checking && listed !== null} />
       ))}
       {listed !== null && shown.length === 0 ? <p className="ao-hint">{CERTIFICATE_READING_TEXT.none}</p> : null}
     </section>
@@ -1510,20 +1520,11 @@ function CertificateReading({ entry, focus, checking }: { entry: CertificateEntr
         ))}
       </ol>
       {/* R706 I2: one line on its standing: the route's problem; else confirmed, or not confirmed (a notice, not an alert).
-          R709: none before the route's verification has answered; "Checking…" in its place while the list is read. */}
-      {!standing ? (
-        checking ? (
-          <p role="status">Checking…</p>
-        ) : null
-      ) : standing.kind === "problem" ? (
-        <UserText as="p" className="ao-warning">
-          {standing.text}
-        </UserText>
-      ) : standing.kind === "unconfirmed" ? (
-        <p className="ao-hint">{standing.text}</p>
-      ) : (
-        <p>{standing.text}</p>
-      )}
+          R709: none before the route's verification has answered; "Checking…" in its place while the list is read. One
+          status element throughout, so that the outcome replacing "Checking…" is announced (review 2 Minor 2). */}
+      <p role="status" {...(standing?.kind === "problem" ? { className: "ao-warning" } : standing?.kind === "unconfirmed" ? { className: "ao-hint" } : {})}>
+        {!standing ? (checking ? "Checking…" : "") : standing.kind === "problem" ? <UserText>{standing.text}</UserText> : standing.text}
+      </p>
       {typeof notice === "string" ? (
         <UserText as="p" className="ao-hint">
           {notice}
