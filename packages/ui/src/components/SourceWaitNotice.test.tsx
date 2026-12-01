@@ -931,6 +931,21 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     await waitFor(() => expect(region().textContent).toBe(S12()));
   });
 
+  // R776 point 3: only an exact `true` counts, for `gone` too. A frame whose `gone` is not exactly true is the folder
+  // not answering (L1), not gone; one whose other keys are not exactly true says no more than S1 and S2.
+  it.each([
+    [{ lockWaiting: false, gone: "yes" }, () => L1_TEXT],
+    [{ lockWaiting: false, gone: 1 }, () => L1_TEXT],
+    [{ lockWaiting: false, gone: "true", projectsLocked: true }, () => L1_TEXT],
+    [{ lockWaiting: false, gone: true, projectsLocked: 1, downloadsStopped: "true", otherLibrary: "yes" }, () => S12()],
+    [{ lockWaiting: false, gone: true, foldersGone: true, unknown: "x" }, () => S12()],
+  ] as const)("only an exact true counts: %o", async (libraryFolder, text) => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(text()));
+  });
+
   it("a key that is not exactly true adds nothing", async () => {
     const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: { ...GONE, projectsLocked: "yes", downloadsStopped: 1, otherLibrary: false } } });
     server.use(ev.handler);
