@@ -724,6 +724,12 @@ async function saveRecord(repo: Repo, projectId: string, rec: BatchRecord, journ
   );
 }
 
+/**
+ * R724 M3 (test only, R47): the composite stop of the latest run's reads before the change (the cancel and the lock), so
+ * that a test can count the listeners left on it. Set only when NODE_ENV is "test".
+ */
+export const bulkRunTest: { atOnce?: AbortSignal } = {};
+
 const sleepTurn = () => new Promise<void>((r) => setImmediate(r));
 /**
  * FR-749 (R551 I1): the library is being closed — a lookup its closing cut short (`LookupCancelledError`) or a write the
@@ -1029,6 +1035,7 @@ class Run {
       // FR-780 (R715): the same stop lets go at once of a read of a file before the change (a cancel, the lock).
       this.atOnce = scanStop;
       this.lockStop = lockStop;
+      if (process.env.NODE_ENV === "test") bulkRunTest.atOnce = scanStop;
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
       if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
@@ -1287,15 +1294,36 @@ class Run {
    * - Begun before a cancel: let go AT ONCE at the cancel or the project's lock (`abandonable`).
    * - Begun after a cancel (the store of the group already in hand, which a cancel still makes): the cancel's stall rule
    *   (`stallable`): it is let go only once it has given no answer for SOURCE_STALL_MS; the lock still lets go at once.
+   *
+   * `at`: the file the read is of, or (R724 M4) every file it touches, the first named at the seam: a read given up is
+   * registered as outstanding under the folder of EACH of them, so that no later read starts in any of those folders.
    */
-  private read<T>(step: SourceStep, path: string, op: () => Promise<T>): Promise<T> {
+  private read<T>(step: SourceStep, at: string | readonly string[], op: () => Promise<T>): Promise<T> {
+    const [path, ...more] = typeof at === "string" ? [at] : [...new Set(at)];
+    if (path === undefined) return op();
     const lost = (err: unknown): never => {
       throw this.stopCondition(err);
     };
-    if (!this.cancelled) return abandonable(this.atOnce, step, path, op).catch(lost);
+    // The other files are registered with the read's own end (it starts only when it was not refused at once).
+    let ended!: () => void;
+    const settled = new Promise<void>((r) => (ended = r));
+    const run0 = more.length
+      ? async () => {
+          try {
+            return await op();
+          } finally {
+            ended();
+          }
+        }
+      : op;
+    const others = () => {
+      for (const p of more) noteAbandonedRead(p, settled);
+    };
+    const hooks = more.length ? { onAbandon: others } : undefined;
+    if (!this.cancelled) return abandonable(this.atOnce, step, path, run0, hooks).catch(lost);
     const lock = this.lockStop;
     if (lock?.aborted) return Promise.reject(this.stopCondition(new SourceAbandonedError(lock.reason, step)));
-    const run = stallable(this.abort.signal, step, path, op);
+    const run = stallable(this.abort.signal, step, path, run0, hooks);
     if (!lock) return run.catch(lost);
     return new Promise<T>((resolve, reject) => {
       let done = false;
@@ -1305,6 +1333,7 @@ class Run {
         reject(new SourceAbandonedError(lock.reason, step));
         // Given up: registered until it settles (its own stall limit may still give it up; nothing waits for that).
         noteAbandonedRead(path, run);
+        others();
       };
       lock.addEventListener("abort", onLock, { once: true });
       run.then(
@@ -1706,7 +1735,8 @@ class Run {
     const all = this.adapter.viewingProxies === true;
     const media = files.filter((f) => LOCATED_MEDIA.test(f.mime ?? ""));
     if (!media.length) return planProxies(files, { all });
-    return this.read("metadata", media[0]!.path, () => planProxies(files, { all }));
+    // R724 M4: it reads every photo and video of the item; each one's folder is outstanding if it is given up.
+    return this.read("metadata", media.map((f) => f.path), () => planProxies(files, { all }));
   }
 
   /**
@@ -1754,7 +1784,9 @@ class Run {
       );
     // FR-780 (R715): the sidecars and the file's metadata are one read, let go at once at a cancel or the lock. An item
     // without a file reads none (its lookups end at the lock as before).
-    const r = primaryFile ? await this.read("metadata", primaryFile.path, resolveIt) : await resolveIt();
+    // R724 M4: the file is read at its real path, its sidecars beside the path as found: both folders are outstanding if
+    // the read is given up.
+    const r = primaryFile ? await this.read("metadata", [primaryFile.path, ...(names[0] ? [resolve(names[0])] : [])], resolveIt) : await resolveIt();
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
     const key = candidateKey(r, shas);

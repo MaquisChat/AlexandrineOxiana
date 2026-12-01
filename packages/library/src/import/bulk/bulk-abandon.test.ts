@@ -33,7 +33,8 @@ import { calibreAdapter } from "../calibre.js";
 import { referenceMetadata, risAdapter } from "../refman.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { batchDirs, readJournal } from "./batch.js";
-import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter } from "./index.js";
+import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
+import { bulkRunTest } from "./run.js";
 import { folderListing } from "./scan-read.js";
 
 /**
@@ -416,6 +417,10 @@ describe("Bulk Import lets go of a file that stops answering (FR-780)", () => {
     expect(r.counts.created + r.counts.needsReview).toBe(200);
     expect(repo.lockStopOf(p.id)).toBe(lockStop);
     expect(getEventListeners(lockStop, "abort").length).toBe(before);
+    // R724 M3: every read before the change listens on the run's composite stop (the cancel and the lock), not on the
+    // lock stop itself: none is left there either.
+    expect(bulkRunTest.atOnce).toBeDefined();
+    expect(getEventListeners(bulkRunTest.atOnce!, "abort").length).toBe(0);
   }, 120_000);
 
   it("a lock asked of a project that is not encrypted lets go of nothing: a held read goes on and the batch finishes (R717)", async () => {
@@ -829,5 +834,223 @@ describe("a suspend that is withdrawn leaves nothing armed (R724 I3)", () => {
     expect(r.counts.failed).toBe(0);
     expect(r.counts.created + r.counts.needsReview).toBe(3);
     expect(copiesOf(files[1]!)).toBe(1);
+  }, 120_000);
+});
+
+/** R724 M1–M5: the reads around the run's own, each pinned by what happens. */
+describe("the reads of the run, each pinned (R724 M1–M5)", () => {
+  it("M1: a folder that stops answering after its items were queued: the group's store reads none of them and the batch stops with the sentence; a resume once it answers imports each once", async () => {
+    const p = await project();
+    const { dir, files } = await pdfFolder(2);
+    await mkdir(join(dir, "zz"));
+    const gamma = join(dir, "zz", "gamma.pdf");
+    await writeFile(gamma, await buildPdf({ title: TITLES[2]!, author: "Ana Souza", lines: [`${TITLES[2]!}.`], extra: "2" }));
+    // alpha and beta are queued in the group; the walk's lstat of gamma (in a sub-folder) is held meanwhile.
+    const hold = holdAt("stat", gamma, 1);
+    const h = await start(p, dir);
+    await within(hold.reached, 30_000, "gamma's lstat to be held");
+    // An earlier read of the folder alpha and beta are in was given up and has not answered.
+    let answer!: () => void;
+    const probe = new Promise<void>((r) => (answer = r));
+    onTestFinished(() => answer());
+    letGoBeforeClose.push(() => answer());
+    noteAbandonedRead(join(dir, "elsewhere.pdf"), probe);
+    seen = [];
+    hold.release();
+    const r = await within(h.done, 30_000, "the batch to stop");
+    // The group's store checked the folder before reading: no read of alpha or beta was started.
+    expect(seen.filter(([, x]) => x === files[0] || x === files[1])).toEqual([]);
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(FOLDER_SENTENCE);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+
+    answer();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the folder to answer");
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.created + again.counts.needsReview).toBe(3);
+    expect((await journalKeys(p)).sort()).toEqual(["000-alpha.pdf", "001-beta.pdf", "zz/gamma.pdf"]);
+  }, 120_000);
+
+  /** M2: each read of `prepareFiles` and `importItem` before the change, held, then cancelled. */
+  const steps: Array<[string, SourceStep, number, boolean]> = [
+    // [name, step, occurrence on the held file (the walk's own lstat and sniff come first), the file is a photo]
+    ["the stat", "stat", 2, false],
+    ["the realpath", "realpath", 1, false],
+    ["the in-library check", "realpath", 2, false],
+    ["the type sniff", "sniff", 2, false],
+    ["the metadata (sidecars and resolveItem)", "metadata", 1, false],
+    ["planProxies' location read", "metadata", 1, true],
+  ];
+  /** Photos with a location are stored as they are here (no encryption needed). */
+  const KEEP_LOCATION_GOV = `${GOV}sharing:
+  locationMetadata: keep
+`;
+  it.each(steps)("M2: cancel while %s is held: the batch ends cancelled before the read is released, no limit armed; a resume imports everything once", async (_name, step, nth, photo) => {
+    const p = await project(false, KEEP_LOCATION_GOV);
+    const { dir, files } = await pdfFolder();
+    let held = files[0]!;
+    if (photo) {
+      held = join(dir, "000-photo.tif");
+      await buildCameraTiff(held);
+    }
+    const hold = holdAt(step, held, nth);
+    const h = await start(p, dir);
+    await within(hold.reached, 30_000, "the read to be held");
+    // The read is the run's, for this item (not a later read of the file, e.g. the group's store).
+    expect(await runOn(h)).toBe(held.slice(dir.length + 1));
+    h.cancel();
+    const r = await within(h.done, 30_000, "the cancelled batch to end");
+    expect(r.state).toBe("cancelled");
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await journalKeys(p)).toEqual([]);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.failed).toBe(0);
+    const keys = await journalKeys(p);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys).toHaveLength(photo ? 4 : 3);
+    expect(again.counts.created + again.counts.needsReview).toBe(repo.listSourceIds(p.id).length);
+  }, 120_000);
+
+  it("M4: the metadata read is outstanding under the folder the file was FOUND in as well as its real one (a link)", async () => {
+    const p = await project();
+    const { dir: realDir, files } = await pdfFolder(1, "Real");
+    const found = join(tmp, "Found");
+    await mkdir(found);
+    const link = join(found, "linked.pdf");
+    await symlink(files[0]!, link);
+    const hold = holdAt("metadata", files[0]!, 1);
+    const h = await start(p, found, { approveOutside: { folders: [realDir] } });
+    await within(hold.reached, 30_000, "the metadata to be held");
+    h.cancel();
+    expect((await within(h.done, 30_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceFolderOutstanding(join(realDir, "other.pdf"))).toBe(true);
+    expect(sourceFolderOutstanding(join(found, "other.pdf"))).toBe(true); // its sidecars are read there
+    hold.release();
+    await within(sourceReadsOutstandingUnder(tmp) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    expect(sourceFolderOutstanding(join(found, "other.pdf"))).toBe(false);
+  }, 120_000);
+
+  it("M4: planProxies' read is outstanding under the folder of every photo it reads, and a later item in the second folder is refused", async () => {
+    const p = await project(false, KEEP_LOCATION_GOV);
+    const media = join(tmp, "Media");
+    const a = join(media, "A");
+    const b = join(media, "B");
+    await mkdir(a, { recursive: true });
+    await mkdir(b);
+    const one = join(a, "one.tif");
+    const two = join(b, "two.tif");
+    await buildCameraTiff(one);
+    await buildCameraTiff(two);
+    const later = join(b, "later.pdf");
+    await writeFile(later, await buildPdf({ title: TITLES[0]!, author: "Ana Souza", lines: ["x."] }));
+    // Adapters with no roots of their own (the run's check of the batch's folders does not apply): the per-file check does.
+    const adapterOf = (items: ScanItem[]): ImportSourceAdapter => ({
+      kind: "folder",
+      location: media,
+      async *scan(signal) {
+        for (const it of items) {
+          signal.throwIfAborted();
+          yield it;
+        }
+      },
+    });
+    const hold = holdAt("metadata", one, 1);
+    const h = await start(p, adapterOf([{ key: "pair", files: [{ path: one, mime: "image/tiff", bytes: 1 }, { path: two, mime: "image/tiff", bytes: 1 }] }]));
+    await within(hold.reached, 30_000, "planProxies' read to be held");
+    h.cancel();
+    expect((await within(h.done, 30_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceFolderOutstanding(join(b, "x.tif"))).toBe(true);
+    // A later item in B (the second photo's folder), while the read is still outstanding: refused before it is read.
+    seen = [];
+    const h2 = await start(p, adapterOf([{ key: "later", files: [{ path: later, mime: "application/pdf", bytes: 1 }] }]));
+    const r = await within(h2.done, 30_000, "the later batch to stop");
+    expect(r.state).toBe("failed");
+    expect(seen.filter(([, x]) => x.startsWith(`${b}${sep}`))).toEqual([]);
+    expect((await bulk.batchReport(p.id, h2.batchId)).notes).toContain(FOLDER_SENTENCE);
+    hold.release();
+    await within(sourceReadsOutstandingUnder(tmp) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    expect(sourceFolderOutstanding(join(b, "x.tif"))).toBe(false);
+  }, 120_000);
+
+  /** M5: two batches; the second's item has the same DOI as the first's source, so it is merged: its file is added in the change. */
+  async function mergeSetup(link: boolean) {
+    const p = await project();
+    const dir = join(tmp, "Merge");
+    await mkdir(dir);
+    const first = join(dir, "first.pdf");
+    const second = join(dir, "second.pdf");
+    await writeFile(first, await buildPdf({ title: TITLES[0]!, author: "Ana Souza", lines: ["first."], extra: "first" }));
+    await writeFile(second, await buildPdf({ title: TITLES[0]!, author: "Ana Souza", lines: ["second."], extra: "second" }));
+    const meta = referenceMetadata({ type: "article-journal", title: TITLES[0]!, doi: "10.5555/ao.fr780.1", issued: "2020" });
+    const adapterOf = (key: string, path: string): ImportSourceAdapter => ({
+      kind: "folder",
+      location: dir,
+      roots: [dir],
+      async *scan() {
+        yield { key, files: [{ path, mime: "application/pdf", bytes: 1 }], referenceMetadata: meta };
+      },
+    });
+    const r1 = await within((await start(p, adapterOf("first", first))).done, 60_000, "the first batch");
+    expect(r1.counts.created + r1.counts.needsReview).toBe(1);
+    const [sourceId] = repo.listSourceIds(p.id);
+    const adapter = adapterOf("second", second);
+    // The merge's read inside the change: the hash (the second hash of the file; the first is before the change), or
+    // for a link, the linked file's stat (the second stat).
+    const hold = link ? holdAt("stat", second, 2) : holdAt("hash", second, 2);
+    const h = await start(p, adapter, { duplicates: "merge", ...(link ? { fileHandling: "link" as const } : {}) });
+    await within(hold.reached, 30_000, "the merge's read to be held");
+    const originals = async () => (await repo.getSource(p.id, sourceId!)).assets.filter((x) => x.role === "original").length;
+    return { p, h, hold, adapter, originals, dir };
+  }
+
+  it.each([
+    ["the merge hash (addFiles)", false],
+    ["linkedAsset's stat of a linked file", true],
+  ])("M5: %s held inside the change, then a cancel: the limit is armed, and the read that answers after the stop finishes the merge", async (_name, link) => {
+    const m = await mergeSetup(link);
+    expect(clock.armed()).toBe(0);
+    m.h.cancel();
+    expect(clock.armed()).toBe(1);
+    const settled = { done: false };
+    void m.h.done.then(() => (settled.done = true));
+    await turns(5);
+    expect(settled.done).toBe(false); // inside the change: not let go at once
+    m.hold.release();
+    const r = await within(m.h.done, 60_000, "the batch");
+    expect(r.state).toBe("cancelled");
+    expect(r.counts.merged).toBe(1);
+    expect(await m.originals()).toBe(2);
+    expect(clock.armed()).toBe(0);
+  }, 120_000);
+
+  it.each([
+    ["the merge hash (addFiles)", false],
+    ["linkedAsset's stat of a linked file", true],
+  ])("M5: %s held inside the change, then a cancel: given up once the clock fires; nothing added, no marker; a resume after release merges once", async (_name, link) => {
+    const m = await mergeSetup(link);
+    m.h.cancel();
+    expect(clock.armed()).toBe(1);
+    clock.fire();
+    const r = await within(m.h.done, 30_000, "the batch to end");
+    expect(r.state).toBe("cancelled");
+    expect(r.counts.failed).toBe(0);
+    expect(m.hold.released()).toBe(false);
+    expect(await m.originals()).toBe(1);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+
+    m.hold.release();
+    await within(sourceReadsOutstandingUnder(m.dir) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    const again = await within((await resume(m.p, m.h.batchId, m.adapter)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.merged).toBe(1);
+    expect(await m.originals()).toBe(2);
   }, 120_000);
 });
