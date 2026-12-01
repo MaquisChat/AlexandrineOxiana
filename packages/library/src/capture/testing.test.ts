@@ -106,6 +106,12 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
   });
 
+  it("the platform's reason is taken from the last error line, lines split at a lone \\r as the worker splits them (R705)", () => {
+    // The worker (splitlines) answers "This video is private" for both texts.
+    expect(platformReason("ERROR: [youtube] x: Video unavailable\rERROR: [youtube] y: This video is private", "PRIVATE")).toBe("This video is private");
+    expect(platformReason("ERROR: [youtube] x: Video unavailable\r\nERROR: [youtube] y: This video is private", "PRIVATE")).toBe("This video is private");
+  });
+
   it("the platform's reason by the worker's visible rule", () => {
     expect(platformReason("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED")).toBe(
       "Video unavailable. This video has been removed by the uploader",

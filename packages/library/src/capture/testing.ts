@@ -55,9 +55,18 @@ export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["NOT_FOUND_OR_REMOVED", /video unavailable|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
 ];
 
+/**
+ * The downloader's text in lines where the worker's `str.splitlines()` splits it for what a downloader
+ * writes: at \n, \r\n and a lone \r (yt-dlp rewrites its progress line with \r) (R705).
+ * Python also splits at \v, \f, \x1c-\x1e, \x85, \u2028 and \u2029; these are not expected in a downloader's text.
+ */
+function downloaderLines(stderr: string): string[] {
+  return stderr.split(/\r\n|\r|\n/);
+}
+
 /** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text. */
 export function mapError(stderr: string): string {
-  const lines = stderr.split(/\r?\n/).filter((l) => l.includes("ERROR") || /\]\[error\]/i.test(l));
+  const lines = downloaderLines(stderr).filter((l) => l.includes("ERROR") || /\]\[error\]/i.test(l));
   const text = lines.length ? lines.join("\n") : stderr;
   // An HTTP answer means the connection worked: such a text is never a lost connection.
   const httpAnswer = /HTTP ?Error/i.test(text);
@@ -173,7 +182,7 @@ const PLATFORM_REASON_MAX = 200;
 export function platformReason(stderr: string, code: string): string | undefined {
   if (!PLATFORM_REASON_CODES.has(code)) return undefined;
   let reason: string | undefined;
-  for (const line of stderr.split(/\r?\n/)) {
+  for (const line of downloaderLines(stderr)) {
     const m = PLATFORM_REASON_RE.exec(line);
     if (m) reason = m[1];
   }
