@@ -458,14 +458,18 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
         await expect.poll(() => held.length).toBe(first);
         await expect(region.getByText("Opening the recording…")).toBeVisible();
         const before = await top();
-        // Between the measured phases the player is briefly "ready" (no words at all): every frame's position is kept.
+        // Every frame's position is kept, and every frame's words: while each load is not ready (in WebKit it may only
+        // stall, for the player's limit) the attempt's words stay in the player (R716 M1), so no frame is silent.
         await firstEdit.evaluate((el) => {
-          const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+          const w = window as unknown as { aoTops: number[]; aoSilent: number; aoSampling: boolean };
           w.aoTops = [];
+          w.aoSilent = 0;
           w.aoSampling = true;
           const sample = () => {
             if (!w.aoSampling) return;
             if (el.isConnected) w.aoTops.push(el.getBoundingClientRect().top + window.scrollY);
+            const words = document.querySelector(".ao-tx__player-note");
+            if (!words || !words.textContent?.trim()) w.aoSilent++;
             requestAnimationFrame(sample);
           };
           requestAnimationFrame(sample);
@@ -479,18 +483,18 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
             during.push(await top());
           });
         }
-        await test.step("it gives up with its alert and “Try the recording again”; the Edit has still not moved, at any frame", async () => {
+        await test.step("it gives up with its alert and “Try the recording again”; the Edit has still not moved, and the player had words, at every frame", async () => {
           held[first + 1]!();
           await expect(region.getByRole("alert")).toContainText("The recording could not be played", afterLoad);
           await expect(retry).toBeVisible();
           const after = await top();
-          const frames = await page.evaluate(() => {
-            const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+          const { frames, silent } = await page.evaluate(() => {
+            const w = window as unknown as { aoTops: number[]; aoSilent: number; aoSampling: boolean };
             w.aoSampling = false;
-            return w.aoTops;
+            return { frames: w.aoTops, silent: w.aoSilent };
           });
           expect(frames.length).toBeGreaterThan(0);
-          expect({ during, after, frames: [...new Set(frames)] }).toEqual({ during: [before, before], after: before, frames: [before] });
+          expect({ during, after, frames: [...new Set(frames)], silent }).toEqual({ during: [before, before], after: before, frames: [before], silent: 0 });
         });
       };
 

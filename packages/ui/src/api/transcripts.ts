@@ -62,7 +62,7 @@ export function transcriptApi(client: ApiClient) {
     /** The service's events (the transcription's progress is `job.progress` of kind "transcription"). */
     events: (opts: EventsOptions) => client.events(opts),
     /** A media ticket for one audio or video asset (R135). The answer's `path` is a secret. */
-    ticket: (pid: string, sid: string, aid: string) => r<MediaTicketResponse>("POST", `${src(pid, sid)}/assets/${seg(aid)}/media-ticket`),
+    ticket: (pid: string, sid: string, aid: string, o: { signal?: AbortSignal } = {}) => r<MediaTicketResponse>("POST", `${src(pid, sid)}/assets/${seg(aid)}/media-ticket`, o),
     revokeTicket: (path: string) => {
       const body: MediaTicketRevokeRequest = { path };
       return r<MediaTicketRevokeResponse>("POST", "/media-tickets/revoke", { body });
