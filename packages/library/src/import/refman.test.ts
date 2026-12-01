@@ -849,6 +849,39 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
   }
 });
 
+describe("FR-624: lines inside a @comment that look like entries are counted for the report", () => {
+  const run = (src: string) => {
+    const notes: string[] = [];
+    const keys = [...parseBibtexEntries(src, (t) => notes.push(t))].map((e) => e.key);
+    return { keys, notes };
+  };
+
+  it("an unclosed @comment closed later by a stray '}': the entries between are not imported, and the line counts them", () => {
+    const r = run("@article{a, title={A}}\n@comment{ never closed\n@article{b, title={B}}\n  @book(c, title={C})\n}\n@article{d, title={D}}\n");
+    expect(r.keys).toEqual(["a", "d"]);
+    expect(r.notes).toEqual(["2 lines inside a @comment look like entries; they were not imported."]);
+  });
+
+  it("one such line: the singular sentence; across two comments the count is summed", () => {
+    expect(run("@comment{\n@misc{x, title={X}}\n}\n@article{a, title={A}}\n").notes).toEqual(["1 line inside a @comment looks like an entry; it was not imported."]);
+    expect(run("@comment{\n@misc{x, title={X}}\n}\n@comment{\n@misc{y, title={Y}}\n@misc{z, title={Z}}\n}\n").notes).toEqual([
+      "3 lines inside a @comment look like entries; they were not imported.",
+    ]);
+  });
+
+  it("a @comment holding no entry-like line adds nothing: free text, @comment, @string and @preamble lines, an '@' mid-line", () => {
+    expect(run("@comment{ jabref-meta: databaseType:biblatex; }\n@article{a, title={A}}\n").notes).toEqual([]);
+    expect(run("@comment{\nnotes on @article{x} here\n@comment{inner}\n@string{s = {S}}\n@preamble{ \"p\" }\n@jdoe wrote back\n}\n@article{a, title={A}}\n").notes).toEqual([]);
+    expect(run("@article{a, title={A}}\n@book{b, title={B}}\n").notes).toEqual([]);
+  });
+
+  it("entries after an unclosed @comment that is cut at the next entry are imported, and counted nowhere", () => {
+    const r = run("@comment{ never closed\n@article{a, title={A}}\n@article{b, title={B}}\n");
+    expect(r.keys).toEqual(["a", "b"]);
+    expect(r.notes).toEqual([]);
+  });
+});
+
 describe("through the Bulk Import engine", () => {
   const FAST = 2 ** 10;
   const GOV = `identifiability:
@@ -1080,6 +1113,19 @@ processing:
     expect(sfs.find((sf) => sf.source.citationKey === "first")!.assets).toHaveLength(1);
     expect(sfs.find((sf) => sf.source.citationKey === "second")!.assets).toHaveLength(0);
     expect((await bulk.batchReport(p.id, h.batchId)).fileNotes).toEqual([{ item: expect.stringMatching(/^second \([0-9a-f]{8}\)$/), note: "same file as another item in this batch" }]);
+  });
+
+  it("FR-624: entries swallowed by an unclosed @comment (closed later by a stray '}') are a line in the dry run and the report", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const bib = await writeExport("comment.bib", "@article{a, title={Kept One}}\n@comment{ old entries, never closed\n@article{b, title={Lost B}}\n@book{c, title={Lost C}}\n}\n@article{d, title={Kept Two}}\n");
+    const NOTE = "2 lines inside a @comment look like entries; they were not imported.";
+    const dry = await bulk.dryRun(p.id, bibtexAdapter(bib));
+    expect(dry.items).toBe(2);
+    expect(dry.notes).toEqual([NOTE]);
+    const h = await bulk.startBatch(p.id, bibtexAdapter(bib));
+    await h.done;
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(NOTE);
   });
 
   it("report labels are the citation key (or 'item N') with an 8-hex HMAC; skipped empty records are a report note", async () => {
