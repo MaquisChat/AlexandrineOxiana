@@ -53,7 +53,7 @@
 import { newId } from "@ao/core";
 import type { Dispatcher } from "undici";
 import { isClosed } from "../library.js";
-import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { projectEncrypted, repoLibrary, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret } from "../secrets.js";
 import { BOOKKEEPING, activeBatches, batchDirs, countOutcomes, findBatch, latestByKey, readBatchAt, readJournal, writeBatchRecord, type BatchRecord, type JournalEntry } from "./bulk/batch.js";
@@ -168,14 +168,16 @@ export function zoteroSyncRunning(libraryId: string, ref: string): boolean {
   return running.has(lockKey(libraryId, ref));
 }
 
-/** The Zotero Web batches of `ref` in the project, newest first (records that cannot be read are left out). */
+/** The Zotero Web batches of `ref` in the project, newest first (records that cannot be read are left out; a locked project throws). */
 async function webBatches(repo: Repo, projectId: string, ref: string): Promise<BatchRecord[]> {
   const out: BatchRecord[] = [];
   for (const d of (await batchDirs(repo, projectId)).reverse()) {
     try {
       const r = await readBatchAt(repo, projectId, d.name);
       if (r?.source.kind === "zotero-web" && r.source.location === ref) out.push(r);
-    } catch {
+    } catch (err) {
+      // FR-700: a lock is "locked", never "no batch": the run would clear the hint of its own unfinished batch (R404).
+      if (isLockedRefusal(err)) throw new ProjectLockedError(projectId);
       // unreadable: not provably of this library
     }
   }
@@ -468,7 +470,12 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
         // R244 b: ended for good through the batch's own record (the engine's terminal state; nothing undone), the hint
         // cleared and the next run a fresh full one.
         const sentence = err instanceof BatchRefusedError ? err.reason : "The batch could not be found.";
-        const cur = await findBatch(deps.repo, link.projectId, own.id).catch(() => undefined);
+        // FR-700: a lock is let through (the run ends project-locked, the batch and its hint kept): never a batch said
+        // to be ended for good whose record was not ended.
+        const cur = await findBatch(deps.repo, link.projectId, own.id).catch((err: unknown) => {
+          if (isLockedRefusal(err)) throw new ProjectLockedError(link.projectId);
+          return undefined;
+        });
         if (cur) {
           const projectRel = deps.repo.getProject(link.projectId).folder;
           await deps.repo.mutate(
