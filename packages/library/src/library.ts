@@ -512,9 +512,10 @@ function makeHandle(
 }
 
 /**
- * Package-internal: the library folder is unreachable (drive unplugged, network gone). The handle
- * becomes read-only with reason `offline`, remembering its previous mode; a read-write handle stops
- * its heartbeat. No-op when already offline or closed.
+ * The library folder is unreachable (drive unplugged, network gone). The handle becomes read-only
+ * with reason `offline`, remembering its previous mode; a read-write handle stops its heartbeat. No-op
+ * when already offline or closed. Exported for the service, which calls it when its folder is gone
+ * (FR-795, R759 2).
  */
 export async function markOffline(lib: Library): Promise<void> {
   const ctl = controls.get(lib);
@@ -531,6 +532,8 @@ export async function markOffline(lib: Library): Promise<void> {
  * `locked-by-other-device`); any other handle gets its previous reason back. No-op unless offline.
  * With `acceptNotWritable: false`, a lock that cannot be written (LockNotWritableError) leaves the
  * handle offline and is thrown, so the caller can retry; otherwise the handle becomes `not-writable`.
+ *
+ * Not used by the service (FR-795): a folder that is back is opened again in full (R759 1, 2).
  */
 export async function markOnline(lib: Library, opts: { acceptNotWritable?: boolean } = {}): Promise<void> {
   const ctl = controls.get(lib);

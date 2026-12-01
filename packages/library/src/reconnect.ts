@@ -1344,6 +1344,8 @@ const NOT_WRITABLE_TICKS = 3;
  * comes back keeps the handle offline and is retried; only after 3 consecutive ticks does the
  * handle become read-only `not-writable`. The watcher stops by itself once the handle is closed.
  * Returns a function that stops watching.
+ *
+ * Not used by the service (FR-795): the library's folder is watched by `watchLibraryFolder` (R759 2).
  */
 export function watchAvailability(lib: Library, onChange: (state: "online" | "offline") => void, opts: WatchOptions = {}): () => void {
   const set =
