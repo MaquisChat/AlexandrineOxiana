@@ -43,7 +43,8 @@ export class ApiClientError extends Error {
   }
 }
 
-export type EventType = "library.state" | "job.progress" | "import.progress" | "capture.progress" | "watch.status";
+/** `source.wait` (FR-783): a change waits on a file whose folder has not answered (api/sourceWait.ts). */
+export type EventType = "library.state" | "job.progress" | "import.progress" | "capture.progress" | "watch.status" | "source.wait";
 export interface ServiceEvent {
   type: EventType | (string & {});
   data: unknown;
@@ -128,6 +129,14 @@ export const STREAM_OPEN_TIMEOUT_MS = 20_000;
  * turned on consumer by consumer (`quietWithinMs`), each with its own test, and only where a reconnect follows.
  */
 export const STREAM_QUIET_TIMEOUT_MS = 60_000;
+
+/**
+ * The pause before an event stream that was lost, not opened within STREAM_OPEN_TIMEOUT_MS or silent past
+ * STREAM_QUIET_TIMEOUT_MS is opened again: the two seconds the screens' own streams wait (R641 D1; Library.tsx,
+ * routes/governance.tsx, routes/reader.tsx). Declared here for the App-level notice (FR-783, R735 ruling 4), which keeps
+ * the same rules.
+ */
+export const STREAM_LISTEN_AGAIN_MS = 2_000;
 
 /** `onOpen` is called once the service has answered with a stream (its headers arrived), before any line. */
 export type NdjsonOptions = RequestOptions & { onOpen?: () => void };

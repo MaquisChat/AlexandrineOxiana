@@ -8,6 +8,7 @@
  */
 import { useMemo, type ReactElement } from "react";
 import { createClient, type ApiClient } from "./api/client";
+import { SourceWaitNotice } from "./components/SourceWaitNotice";
 import { BackToLibrary, normalisePath, PATHS, projectInQuery, useDropGuard, useLocation, type AppLocation } from "./navigation";
 import { GovernanceRoutes, isGovernancePath } from "./routes/governance";
 import { importRoute, isImportPath } from "./routes/import";
@@ -80,6 +81,8 @@ export function routeFor(loc: AppLocation, client: ApiClient, port?: number): Re
   const screen = route?.render(loc, client, port) ?? <NotFound />;
   return (
     <>
+      {/* FR-783 (R735): saving waits on a file that has not answered: said at the top of every screen, above "Back to library". */}
+      <SourceWaitNotice client={client} loc={loc} />
       {route?.back !== false && <BackToLibrary projectId={projectInQuery(loc.search)} />}
       {screen}
     </>

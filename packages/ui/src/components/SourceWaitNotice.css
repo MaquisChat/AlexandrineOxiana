@@ -1,0 +1,4 @@
+/* FR-783 (R744 M6): the notice keeps the pages' side margin (theme spacing), above "Back to library". */
+.ao-banner.ao-source-wait {
+  margin: var(--space-2) var(--space-3);
+}
