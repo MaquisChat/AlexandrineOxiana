@@ -1,6 +1,6 @@
 /**
  * The library's status, in plain language (spec 4.5; R113): read-only (locked by <hostname>,
- * newer format, other reasons), offline until the drive returns, the index rebuilding, and the
+ * newer format, other reasons), the index rebuilding, and the
  * library's integrity warnings and projects' standing warnings. Warning codes are never shown as
  * such; an unknown one shows the service's own (path-scrubbed) detail.
  */
@@ -392,7 +392,8 @@ export function StatusBanner({
 }
 
 /**
- * The drive or share a library path lives on, for "reconnecting when <volume> returns":
+ * The drive or share a library path lives on (the "Library not found" screen's "Wait for the drive"; and the kept
+ * "offline" variant, which no state produces since FR-795):
  * /Volumes/<name>, /media/<user>/<name>, /run/media/<user>/<name>, /mnt/<name>, a Windows drive
  * letter or a UNC share; otherwise "the drive holding <folder>".
  */
@@ -410,6 +411,7 @@ export function volumeOf(path: string): string {
 export interface BannerContext {
   projectNames?: Record<string, string>;
   index?: { done: number; total: number } | undefined;
+  /** Read by nothing since FR-795 (no banner for "offline"); kept for callers that still pass it. */
   volume?: string;
   hostname?: string;
 }

@@ -33,7 +33,7 @@ type View =
   | { kind: "no-answer" }
   /** `reopening`: the library open last time is still being opened by the service (I1); the chooser stays usable. */
   | { kind: "chooser"; reopening?: { libraryId: string; name: string } }
-  | { kind: "not-found"; library: LibraryEntry } | { kind: "library"; current: CurrentLibrary; path?: string | undefined };
+  | { kind: "not-found"; library: LibraryEntry } | { kind: "library"; current: CurrentLibrary };
 
 /**
  * `firstReadMs` (FR-756 A): how long each look at the libraries (the first, and each check while the last library is
@@ -56,14 +56,13 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
   const api = useMemo(() => libraryApi(client), [client]);
   const tools = useMemo(() => toolsApi(client), [client]);
   const [view, setView] = useState<View>({ kind: "loading" });
-  const [known, setKnown] = useState<LibraryEntry[]>([]);
 
   /** The view an answer of GET /libraries calls for. */
   const viewOf = useCallback((r: LibraryList): View => {
     // The library open when the app last ran: reopened by the service, still being opened, or not found there (D5, I1).
     const missing = r.notFound ? r.libraries.find((l) => l.libraryId === r.notFound?.libraryId) : undefined;
     return r.current
-      ? { kind: "library", current: r.current, path: r.libraries.find((l) => l.libraryId === r.current?.libraryId)?.lastKnownPaths[0] }
+      ? { kind: "library", current: r.current }
       : r.reopening
         ? { kind: "chooser", reopening: r.reopening }
         : missing
@@ -79,7 +78,6 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
     readWithin((signal) => api.libraries.list({ signal }), firstReadMs, ac.signal)
       .then((r) => {
         if (ac.signal.aborted) return;
-        setKnown(r.libraries);
         setView(viewOf(r));
       })
       .catch((err: unknown) => {
@@ -126,7 +124,6 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
       readWithin((signal) => api.libraries.list({ signal }), firstReadMs, ac.signal)
         .then((r) => {
           if (!live) return;
-          setKnown(r.libraries);
           setView((v) => (v.kind === "chooser" && v.reopening?.libraryId === reopeningId ? viewOf(r) : v));
         })
         // Not answered (or not in time): keep checking (a new view object re-arms this effect).
@@ -139,7 +136,7 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
     };
   }, [api, viewOf, reopeningId, view, firstReadMs]);
 
-  const opened = (current: CurrentLibrary) => setView({ kind: "library", current, path: known.find((l) => l.libraryId === current.libraryId)?.lastKnownPaths[0] });
+  const opened = (current: CurrentLibrary) => setView({ kind: "library", current });
   const chooser = () => {
     // A project of the library that was open means nothing to the next one.
     if (isLibraryPath(window.location.pathname) && projectInQuery(window.location.search)) navigate(withProject({ pathname: window.location.pathname, search: window.location.search }), { replace: true });
@@ -187,7 +184,6 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
           api={api}
           current={view.current}
           firstReadMs={firstReadMs}
-          {...(view.path ? { libraryPath: view.path } : {})}
           navigate={navigate}
           firstUse={(hidden) => <FirstUseTools api={tools} hidden={hidden} firstReadMs={firstReadMs} />}
           projectFromAddress={projectInQuery(loc.search)}

@@ -25,7 +25,7 @@ import { useEventFeed, WorkLines } from "../components/WorkLines";
 import { SearchBox } from "../components/SearchBox";
 import { SourceTable } from "../components/SourceTable";
 import { PendingWritesDialog } from "../components/PendingWritesDialog";
-import { StatusBanner, bannersFor, useNoticeDismiss, volumeOf } from "../components/StatusBanner";
+import { StatusBanner, bannersFor, useNoticeDismiss } from "../components/StatusBanner";
 import { TagList } from "../components/TagList";
 import { UserText } from "../components/UserText";
 import { ATTACH_CLOSED_TEXT } from "@ao/shared";
@@ -55,8 +55,6 @@ export const reviewQueueHref = (projectId: string, sourceId?: string) =>
 export interface LibraryProps {
   api: LibraryApi;
   current: CurrentLibrary;
-  /** The library's folder as last known, for "reconnecting when <volume> returns". */
-  libraryPath?: string;
   onSwitchLibrary?: () => void;
   /** In-app navigation for links (falls back to ordinary links). */
   navigate?: (path: string) => void;
@@ -134,7 +132,7 @@ const OUTCOME_TEXT: Record<AttachOutcome["outcome"], string> = {
 
 const JOB_LABELS: Record<string, string> = { recheck: "Rechecking sources", ocr: "Recognising text", proxy: "Making viewing copies", import: "Importing", transcription: "Transcribing recordings" };
 
-export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
+export function Library({ api, current, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
   const [state, setState] = useState<LibraryState>({
     mode: current.mode,
     ...(current.readOnlyReason ? { readOnlyReason: current.readOnlyReason } : {}),
@@ -844,7 +842,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
 
   const projectNames = useMemo(() => Object.fromEntries((projects ?? []).map((p) => [p.id, p.name])), [projects]);
   libraryNameRef.current = state.name ?? current.name;
-  const banners = bannersFor(state, { projectNames, index, ...(libraryPath ? { volume: volumeOf(libraryPath) } : {}), ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
+  const banners = bannersFor(state, { projectNames, index, ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
   // FR-795 (R776): while the library's folder is gone nothing waits to be attached, and a renamed folder is never "back"
   // by itself; the notice on every screen says the rest.
   const readOnlyReason = state.readOnlyReason === "offline" ? "Nothing can be attached until the library's folder is back." : "This library is read-only.";
