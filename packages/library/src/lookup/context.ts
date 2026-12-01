@@ -128,3 +128,17 @@ export async function lookupContextFor(
   const titleSearchAllowed = !locked && info.policy?.identifiability.containsIdentifiable === false;
   return { http, projectId, ...info, titleSearchAllowed, ...(opts.debug ? { debug: opts.debug } : {}) };
 }
+
+/**
+ * R379 (ii), R385 b: the note that title searches were withheld because the project holds identifiable data. The one
+ * sentence of the bulk import's report, the dry run's summary and a dropped file's outcome (FR-658).
+ */
+export const TITLES_WITHHELD_NOTE = "Titles were not looked up online, because this project holds identifiable data. Look-ups by identifier (DOI, ISBN) are not affected.";
+
+/**
+ * Whether the note is due for a context (R385 b): its rules were read, they withhold title searches, and the service a
+ * title search would ask is allowed (where no look-up service is allowed, nothing was withheld for this reason).
+ */
+export function titlesWithheld(ctx: LookupContext): boolean {
+  return !!ctx.policy && !ctx.titleSearchAllowed && providerAllowed(ctx, "openalex");
+}

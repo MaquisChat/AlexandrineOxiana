@@ -53,7 +53,7 @@ import { libraryVersion } from "../resources.js";
 import { fileTypeFromFile } from "file-type";
 import { findDuplicate, type DupKey, type FileNamePattern, type SourceFile } from "@ao/core";
 import { UnsafeFileError, extractMetadata } from "../extract/index.js";
-import { forgetSensitiveIfLocked, lookupContextFor, type HttpClient, type LookupContext } from "../lookup/index.js";
+import { TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../lookup/index.js";
 import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
 import { whileOpen } from "../library.js";
 import { LookupCancelledError } from "../lookup/http.js";
@@ -425,7 +425,10 @@ export function createAttach(deps: AttachDeps): Attach {
       }
     }
     keys.push(dupKey(sf));
-    const note = { ...proxyNote(projectId, sf.source.id, plan, rule.mode()), ...(noCollection ? { noCollection: true as const } : {}) };
+    // FR-658 (R379 ii): the file's title was not looked up online because the project holds identifiable data (the bulk
+    // import's note). A recording, video or image is never searched for by title, whatever the rules: no such note.
+    const withheld = !LOCATED_MEDIA.test(mime) && titlesWithheld(await s.lookup()) ? { note: TITLES_WITHHELD_NOTE } : {};
+    const note = { ...withheld, ...proxyNote(projectId, sf.source.id, plan, rule.mode()), ...(noCollection ? { noCollection: true as const } : {}) };
     if (!needsReview) return { path, outcome: "created", sourceId: sf.source.id, ...note };
     // R556 (2) iii: a record in review while a service it would have asked had asked to wait says so, in the owner's words.
     // Decision 31 (c), R577 iv: only a lookup whose service asked to wait says so; one that failed outright keeps today's sentence.

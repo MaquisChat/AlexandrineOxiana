@@ -81,7 +81,7 @@ import {
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractMetadata } from "../../extract/index.js";
 import type { IndexDb } from "../../index/db.js";
-import { LookupCancelledError, forgetSensitiveIfLocked, lookupContextFor, providerAllowed, type HttpClient, type LookupContext } from "../../lookup/index.js";
+import { LookupCancelledError, TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../../lookup/index.js";
 import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError, isLockedRefusal } from "../../repo/errors.js";
 import type { CreateSourceOptions, SourceInputFile } from "../../repo/sources.js";
 import { storeRequest } from "../../repo/sources.js";
@@ -1053,7 +1053,7 @@ class Run {
       this.lockStop = lockStop;
       if (process.env.NODE_ENV === "test") bulkRunTest.atOnce = scanStop;
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
-      if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
+      if (titlesWithheld(this.lookup)) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
       // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
       // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
@@ -2658,8 +2658,6 @@ function keptLabels(sf: SourceFile, keys: string[]): string[] {
   });
 }
 
-/** R379: the batch's note when title searches were withheld (the project holds identifiable data). */
-const TITLES_WITHHELD_NOTE = "Titles were not looked up online, because this project holds identifiable data. Look-ups by identifier (DOI, ISBN) are not affected.";
 const DELETED_NOTE = /^\d+ items? you deleted here (?:was|were) not re-imported/u;
 
 /** Task Z5: the note on items deleted in Zotero (the scan's, and this one, which counts what was marked). */
@@ -3247,6 +3245,8 @@ export async function dryRun(
     // FR-132 (R474 I1, M5): the wizard's summary of either Zotero import says what an import does not take away,
     // when an item would come in again (not before a first import).
     if ((adapter.kind === "zotero-local" || adapter.kind === "zotero-web") && (await anyImportedBefore(repo, projectId, adapter.kind, versionIds))) summary.notes.push(ZOTERO_NOTES.removalsKept(adapter.kind));
+    // FR-658: the run's note that title searches are withheld (the project holds identifiable data), on the same condition.
+    if (titlesWithheld(await lookupContextFor(repo, projectId, deps.http))) summary.notes.push(TITLES_WITHHELD_NOTE);
     await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside, lockStop);
     if (lockStop.aborted) throw locked();
   } catch (err) {

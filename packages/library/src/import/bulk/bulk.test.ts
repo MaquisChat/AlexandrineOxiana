@@ -2106,6 +2106,22 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     expect(seen).toEqual([]);
     expect((await bulk.batchReport(p.id, h.batchId)).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
   });
+
+  it("FR-658: the dry run says the same note under the same condition (a default project)", async () => {
+    const p = await project('consent:\n  defaultLegalBasis:\n    manual-upload: "legitimate interest; ethics approval 2026-01"\n', true);
+    const seen = recordSearches();
+    expect((await bulk.dryRun(p.id, folderAdapter(await interviews()))).notes).toContain(NOTE);
+    expect(seen).toEqual([]);
+  });
+
+  it("FR-658: no such note in the dry run where titles are looked up, nor where no look-up service is allowed", async () => {
+    const open = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"));
+    const src = await interviews();
+    expect((await bulk.dryRun(open.id, folderAdapter(src))).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
+    const none = await project('consent:\n  defaultLegalBasis:\n    manual-upload: "legitimate interest; ethics approval 2026-01"\nprocessing:\n  metadata_lookup: []\n', true);
+    expect((await bulk.dryRun(none.id, folderAdapter(src))).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
+  });
+
 });
 
 describe("FR-A21 (R392): the progress tells the truth about the total", () => {

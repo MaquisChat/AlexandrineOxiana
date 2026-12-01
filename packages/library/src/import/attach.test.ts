@@ -1422,6 +1422,32 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     expect(seen[0]).toContain("search=Weaving+and+Kinship+in+Highland+Markets");
   });
 
+  it("FR-658: a dropped document in a default project says why its title was not looked up online", async () => {
+    const p = await defaultProject();
+    const seen = recordSearches();
+    const [r] = await attach.attachFiles(p.id, [await put(`${RECORDING}.pdf`, await buildPdf({ lines: ["Transcript pages."] }))]);
+    expect(r!.sourceId, r!.reason).toBeDefined();
+    expect(r!.note).toBe("Titles were not looked up online, because this project holds identifiable data. Look-ups by identifier (DOI, ISBN) are not affected.");
+    expect(seen).toEqual([]);
+  });
+
+  it("FR-658: no such note where the title was looked up, where no look-up service is allowed, or for a recording (never searched by title)", async () => {
+    const open = await project();
+    const seen = recordSearches();
+    const [searched] = await attach.attachFiles(open.id, [await put(`${RECORDING}.pdf`, await buildPdf({ lines: ["Transcript pages."] }))]);
+    expect(seen).toHaveLength(1);
+    expect(searched!.sourceId).toBeDefined();
+    expect(searched!.note).toBeUndefined();
+    const none = await project(NO_LOOKUP_GOV);
+    const [plain] = await attach.attachFiles(none.id, [await put("Other 2020 Some title.pdf", await buildPdf({ lines: ["Other pages."] }))]);
+    expect(plain!.sourceId).toBeDefined();
+    expect(plain!.note).toBeUndefined();
+    const p = await defaultProject();
+    const [rec] = await attach.attachFiles(p.id, [await put(`${RECORDING}.m4a`, m4a())]);
+    expect(rec!.sourceId).toBeDefined();
+    expect(rec!.note).toBeUndefined();
+  });
+
   it("through attach (drop on the library) in a default project: the recording's and the PDF's names never leave", async () => {
     const p = await defaultProject();
     const seen = recordSearches();
