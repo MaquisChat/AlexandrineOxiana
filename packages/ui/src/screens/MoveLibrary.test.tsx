@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT } from "@ao/shared";
+import { RESIDENCY_KINDS, STORAGE_WORDS } from "@ao/core/governance/schema";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
 import { MoveLibrary } from "./MoveLibrary";
 
@@ -33,7 +34,7 @@ function controlledStream() {
   };
 }
 
-async function planFor(user: ReturnType<typeof userEvent.setup>, plan = PLAN) {
+async function planFor(user: ReturnType<typeof userEvent.setup>, plan: Omit<typeof PLAN, "destination"> & { destination: { kind: string; certain?: boolean } } = PLAN) {
   server.use(http.post(url("/libraries/move/plan"), () => HttpResponse.json(plan)));
   render(<MoveLibrary api={makeApi()} />);
   await user.type(screen.getByRole("textbox", { name: "Destination folder" }), DEST);
@@ -42,6 +43,27 @@ async function planFor(user: ReturnType<typeof userEvent.setup>, plan = PLAN) {
 }
 
 describe("Move library", () => {
+  it("R745 5: the plan says the kind of place in the engine's plain words, for every kind it can carry; never the raw word", async () => {
+    for (const kind of RESIDENCY_KINDS) {
+      const user = userEvent.setup();
+      const plan = await planFor(user, { ...PLAN, destination: { kind } });
+      const line = within(plan).getByText(/^120 files, /);
+      expect(line.textContent, kind).toBe(`120 files, 4.8 MB, to ${STORAGE_WORDS[kind]}.`);
+      expect(plan.textContent).not.toMatch(/of kind|“/u);
+      cleanup();
+    }
+    expect(STORAGE_WORDS.cloud_folder).toBe("a cloud-synced folder");
+  });
+
+  it("a kind of place that was only guessed is said as one it may be, not as a fact", async () => {
+    const user = userEvent.setup();
+    const guessed = await planFor(user, { ...PLAN, destination: { kind: "device", certain: false } });
+    expect(within(guessed).getByText(/^120 files, /).textContent).toBe(`120 files, 4.8 MB, to what may be ${STORAGE_WORDS.device}.`);
+    cleanup();
+    const known = await planFor(userEvent.setup(), { ...PLAN, destination: { kind: "device", certain: true } });
+    expect(within(known).getByText(/^120 files, /).textContent).toBe(`120 files, 4.8 MB, to ${STORAGE_WORDS.device}.`);
+  });
+
   it("a plan with one denied project lists the reason and offers \"Move the other projects only\"", async () => {
     const user = userEvent.setup();
     let body: any;

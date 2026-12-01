@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { DEFAULT_GOVERNANCE, effectivePolicy, loosenedControls, parseGovernance, type GovernanceConfig, type Violation } from "@ao/core";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { GovernanceViolationError, InvalidInputError } from "./errors.js";
 import { readMaybe } from "./io.js";
 import { auditedReasonIn } from "./audit-reasons.js";
@@ -152,7 +153,7 @@ export async function setGovernance(core: RepoCore, projectId: string, yamlText:
   // The project's own state must satisfy the new rules (as at creation).
   if (!st.project.encryption.enabled) {
     const p = effective.policy;
-    if (p.encryption.atRest === "required") throw new GovernanceViolationError("Governance requires encryption at rest, but this project is not encrypted");
+    if (p.encryption.atRest === "required") throw new GovernanceViolationError(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
     if (p.identifiability.containsIdentifiable && p.identifiability.pseudonymizeFileNames) {
       throw new GovernanceViolationError("This project contains identifiable data and pseudonymizes file names; that needs an encrypted project");
     }

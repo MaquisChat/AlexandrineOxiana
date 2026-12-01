@@ -17,7 +17,7 @@ import { userInfo } from "node:os";
 import type { FastifyInstance } from "fastify";
 import { isAlias, isNode, parseDocument, visit } from "yaml";
 import { GovernanceParseError, effectivePolicy, parseGovernance, parseGovernanceWithWarnings } from "@ao/core";
-import type { GovernanceReadability } from "@ao/shared";
+import type { GovernanceReadability, GovernanceUnmet } from "@ao/shared";
 import {
   GOVERNANCE_MAX_BYTES,
   addProtocolDocuments,
@@ -94,6 +94,25 @@ export function governanceReadability(yaml: string, roots: Iterable<string>): Go
   }
 }
 
+/**
+ * FR-672 (R397 g): what readable rules ask that a project which is not encrypted cannot give, as the engine judges a
+ * change (its `encrypt` and `pseudonymize-names` conditions, which such a project cannot honour); nothing for rules
+ * that cannot be read (their own alert says it) or for an encrypted project.
+ */
+export function unmetRules(yaml: string, encrypted: boolean): GovernanceUnmet[] {
+  if (encrypted) return [];
+  let policy;
+  try {
+    policy = effectivePolicy(parseGovernance(yaml)).policy;
+  } catch {
+    return [];
+  }
+  const unmet: GovernanceUnmet[] = [];
+  if (policy.encryption.atRest === "required") unmet.push("encryption");
+  if (policy.identifiability.containsIdentifiable && policy.identifiability.pseudonymizeFileNames) unmet.push("pseudonymize-names");
+  return unmet;
+}
+
 /** At most this many issues (or warnings) are sent, then "and N more." (R397 b). */
 const MAX_LINES = 20;
 /** Each issue or warning is at most this many characters (code points), cut with "…" (R397 b). */
@@ -135,7 +154,8 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
         : file === "unopenable"
           ? { readable: false, issues: [GOVERNANCE_UNOPENABLE_ISSUE], warnings: [] }
           : governanceReadability(yaml, state.roots);
-    return { yaml, sha256, violations, ...readability };
+    const unmet = readability.readable ? unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) : [];
+    return { yaml, sha256, violations, ...readability, unmet };
   });
 
   app.put("/projects/:id/governance", async (req) => {
@@ -160,7 +180,7 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     state.publishState();
     // R282 f: the project's Find and acquire entries the rules had stopped are looked at again under the new rules.
     state.resumeFind(s, projectId);
-    return { violations: r.violations, loosened: r.loosened, sha256: r.sha256, ...governanceReadability(yaml, state.roots) };
+    return { violations: r.violations, loosened: r.loosened, sha256: r.sha256, ...governanceReadability(yaml, state.roots), unmet: unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) };
   });
 
   app.get("/projects/:id/protocol/documents", async (req) => {

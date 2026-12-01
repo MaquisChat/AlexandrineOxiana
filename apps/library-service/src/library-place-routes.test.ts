@@ -3,7 +3,7 @@
  * new library, and the free room on the disk under a folder (the path in the body). Behind the token and the Host and
  * Origin checks; not the browser extension's; they create nothing, list nothing and name no path in an error.
  */
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -93,6 +93,43 @@ describe("R447: the suggested folder and the free room, for the library chooser"
       expect(res.json().freeBytes).toBeGreaterThan(0);
     }
     expect(await tree(home)).toEqual(before);
+  });
+
+  it("FR-707: a folder kept in step by a cloud service (by its path, or by its real path) is said to be one; any other is not; nothing created", async () => {
+    // Detected as the Move library screen detects a cloud-synced destination (the path and the real path, R448).
+    await mkdir(join(home, "Dropbox"));
+    await mkdir(join(home, "Plain"));
+    await symlink(join(home, "Dropbox"), join(home, "Linked"));
+    const before = await tree(home);
+    try {
+      for (const p of [join(home, "Dropbox"), join(home, "Dropbox", "Research", "New library"), join(home, "Linked", "New library")]) {
+        const res = await room({ path: p });
+        expect([res.statusCode, res.json().cloudSynced], p).toEqual([200, true]);
+      }
+      for (const p of [join(home, "Plain", "New library"), join(home, "Research library")]) {
+        const res = await room({ path: p });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(res.json(), p).not.toHaveProperty("cloudSynced");
+      }
+      expect(await tree(home)).toEqual(before);
+    } finally {
+      for (const n of ["Linked", "Dropbox", "Plain"]) await rm(join(home, n), { recursive: true, force: true });
+    }
+  });
+
+  it("FR-707 (R745 4): a folder merely NAMED “Dropbox” somewhere else is not a cloud-synced one: no note", async () => {
+    const elsewhere = join(tmp, "Volumes", "X", "Dropbox");
+    await mkdir(elsewhere, { recursive: true });
+    await mkdir(join(home, "Research", "Dropbox"), { recursive: true });
+    try {
+      for (const p of ["/Volumes/X/Dropbox", "/Volumes/X/Dropbox/New library", elsewhere, join(elsewhere, "New library"), join(home, "Research", "Dropbox"), join(home, "Research", "Dropbox", "New library")]) {
+        const res = await room({ path: p });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(res.json(), p).not.toHaveProperty("cloudSynced");
+      }
+    } finally {
+      for (const d of [join(tmp, "Volumes"), join(home, "Research")]) await rm(d, { recursive: true, force: true });
+    }
   });
 
   it("the room refuses a path that is not a full local one, in plain words that name no path", async () => {

@@ -18,6 +18,20 @@ export const RESIDENCY_KINDS = [
 ] as const;
 export type ResidencyKind = (typeof RESIDENCY_KINDS)[number];
 
+/**
+ * Plain words for a kind of storage, in the engine's refusal reasons and on the Move library plan (R745 5): kept once,
+ * here, where the kinds are.
+ */
+export const STORAGE_WORDS: Record<ResidencyKind, string> = {
+  device: "this computer's disk",
+  removable: "a removable drive",
+  network: "a network drive",
+  cloud_folder: "a cloud-synced folder",
+  own_server: "your own server",
+  cloud: "a cloud service",
+};
+export const storageWords = (kind: string): string => (Object.hasOwn(STORAGE_WORDS, kind) ? STORAGE_WORDS[kind as ResidencyKind] : `storage of kind "${kind}"`);
+
 export const PROCESSING_OPS = [
   "ocr",
   "image_proxy",

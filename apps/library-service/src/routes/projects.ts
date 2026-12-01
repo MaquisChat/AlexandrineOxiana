@@ -12,11 +12,17 @@ import type { AcknowledgeRequest, AcknowledgeResponse } from "@ao/shared";
 import { ApiError, badRequest } from "../errors.js";
 import { bodyAs, bodyOf, optBool, optObj, projectParam, str, strArray, type Ctx } from "./util.js";
 
-async function captureMethods(repo: Repo, projectId: string): Promise<string[]> {
+/**
+ * The capture methods the project's rules allow; null when the rules cannot be read — missing, not openable or not
+ * readable, as the rules' own answer says (R397 a, e) — and then they allow nothing.
+ */
+async function captureMethods(repo: Repo, projectId: string): Promise<string[] | null> {
   try {
-    return effectivePolicy(parseGovernance(await repo.getGovernanceText(projectId))).policy.captureMethods;
+    const { yaml, file } = await repo.getGovernance(projectId);
+    if (file !== "present") return null;
+    return effectivePolicy(parseGovernance(yaml)).policy.captureMethods;
   } catch {
-    return []; // unreadable rules allow nothing
+    return null;
   }
 }
 
@@ -113,7 +119,15 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     const projects = s.repo.listProjects();
     if (req.caller === "extension") {
       // The extension sees only what its project picker needs.
-      return { projects: await Promise.all(projects.map(async (p) => ({ id: p.id, name: p.name, captureMethods: await captureMethods(s.repo, p.id) }))) };
+      // FR-673 (R397 g): rules that cannot be read allow nothing, and the extension is told why (one field).
+      return {
+        projects: await Promise.all(
+          projects.map(async (p) => {
+            const methods = await captureMethods(s.repo, p.id);
+            return { id: p.id, name: p.name, captureMethods: methods ?? [], ...(methods === null ? { rulesUnreadable: true } : {}) };
+          }),
+        ),
+      };
     }
     return { projects: await Promise.all(projects.map((p) => projectView(s.repo, p))) };
   });

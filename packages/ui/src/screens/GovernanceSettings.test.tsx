@@ -11,6 +11,7 @@ import { CAPTURE_METHODS } from "@ao/core/governance/schema";
 import { GovernanceSettings } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT } from "@ao/shared";
 
 useMsw();
 
@@ -1286,6 +1287,53 @@ describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     await screen.findByText("Saved.");
     expect(screen.queryByText("The rules were read, with these notes:")).toBeNull();
+  });
+
+  it("FR-672 (R745 1): both unmet: said once, in the alert's place, the encryption line first; no line sends the person to a change below (the app refuses it); focus is not moved", async () => {
+    serveRead({ yaml: "", readable: true, issues: [], warnings: [], unmet: ["pseudonymize-names", "encryption"] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const lead = screen.getByText(GOVERNANCE_UNMET_TEXT);
+    const note = lead.closest("[role=alert]") as HTMLElement;
+    expect(note).toBeTruthy();
+    expect(note.className).toContain("ao-warning");
+    expect(screen.getAllByText(GOVERNANCE_UNMET_TEXT)).toHaveLength(1);
+    const lines = within(note).getAllByRole("listitem").map((li) => li.textContent);
+    expect(lines).toEqual([GOVERNANCE_UNMET_LINES.encryption, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE]);
+    // The reasons are the refusals' own words; nothing says "change … below".
+    expect(lines[0]!.startsWith(`${GOVERNANCE_NEEDS_ENCRYPTION_REASON}. `)).toBe(true);
+    expect(lines[1]!.startsWith(`${GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON}. `)).toBe(true);
+    for (const l of lines) expect(l).not.toMatch(/change “.*” below/u);
+    expect(screen.queryByText(ALERT)).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("FR-672 (R745 1): only pseudonymised names unmet: its line advises the change below; a save that makes the change (which the service accepts) makes the note go", async () => {
+    const puts = serveRead({ yaml: "encryption: {atRest: optional}\n", readable: true, issues: [], warnings: [], unmet: ["pseudonymize-names"] }, { unmet: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const note = screen.getByText(GOVERNANCE_UNMET_TEXT).closest("[role=alert]") as HTMLElement;
+    expect(within(note).getAllByRole("listitem").map((li) => li.textContent)).toEqual([GOVERNANCE_UNMET_LINES["pseudonymize-names"]]);
+    expect(GOVERNANCE_UNMET_LINES["pseudonymize-names"]).toContain("change “Pseudonymise file and folder names” below");
+    expect(document.activeElement).toBe(document.body);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "governance.yaml" }), { target: { value: "encryption: {atRest: optional}\nidentifiability: {pseudonymizeFileNames: false}\n" } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(puts).toHaveLength(1);
+    expect(screen.queryByText(GOVERNANCE_UNMET_TEXT)).toBeNull();
+  });
+
+  it("FR-672: rules that are read and met, or an older service's answer without the field: no such note", async () => {
+    for (const get of [{ unmet: [] }, {}]) {
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], ...get });
+      const { unmount } = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      expect(screen.queryByText(GOVERNANCE_UNMET_TEXT)).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      unmount();
+    }
   });
 
   it("R397 a: a missing file: the alert with its issue; a save asks for a reason and an approver, then puts the rules back", async () => {

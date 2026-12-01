@@ -15,6 +15,7 @@
  */
 import { useEffect, useId, useRef, useState } from "react";
 import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinishedParts, moveNotFinishedSplitParts, moveStoppedBeforeSwitchOf, moveStoppedBeforeSwitchParts, type OldFolderNotWritable } from "@ao/shared";
+import { storageWords } from "@ao/core/governance/schema";
 import { ApiClientError } from "../api/client";
 import { isStreamCutOff, normaliseRoot, type GovernanceApi, type MovePlan, type MoveProgress, type MoveStatus } from "../api/governance";
 import { ConfirmDialog } from "../components/ReasonDialog";
@@ -337,7 +338,9 @@ export function MoveLibrary({ api, pollMs = 2000, maxPolls = 900 }: { api: Gover
         <section className="ao-card" aria-labelledby={`${ids}-plan`}>
           <h2 id={`${ids}-plan`}>Move plan</h2>
           <p>
-            {plan.fileCount.toLocaleString("en-US")} files, {mb(plan.totalBytes)}, to a destination of kind “{plan.destination.kind}”.
+            {/* A kind that was only guessed (the Mac's list of drives could not be read) is said as one it may be, as the engine's own refusal says it (R473 M4). */}
+            {plan.fileCount.toLocaleString("en-US")} files, {mb(plan.totalBytes)}, to {plan.destination.certain === false ? "what may be " : ""}
+            {storageWords(plan.destination.kind)}.
           </p>
           <table className="ao-table">
             <thead>

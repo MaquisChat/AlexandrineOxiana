@@ -19,6 +19,45 @@ export interface GovernanceReadability {
   issues: string[];
   /** Notes from reading readable rules (a key in an old spelling, an exception that waives nothing). Empty when none. Bounded as `issues`. */
   warnings: string[];
+  /**
+   * FR-672 (R397 g): what readable rules ask that this project cannot give, as the engine names it; empty when the rules
+   * cannot be read or ask nothing it cannot give. Absent from an older service.
+   */
+  unmet?: GovernanceUnmet[];
+}
+
+/**
+ * FR-672: the rules this project cannot meet, as the engine can tell them. "encryption": they require encryption at rest
+ * and the project is not encrypted; "pseudonymize-names": the project holds identifiable data, they pseudonymise
+ * its file names, and the project is not encrypted (the pseudonym map is kept only encrypted).
+ */
+export const GOVERNANCE_UNMET = ["encryption", "pseudonymize-names"] as const;
+export type GovernanceUnmet = (typeof GOVERNANCE_UNMET)[number];
+
+/** The refusal of a change when the rules require encryption at rest and the project is not encrypted. */
+export const GOVERNANCE_NEEDS_ENCRYPTION_REASON = "Governance requires encryption at rest, but this project is not encrypted";
+/** The refusal of an identifiable file when the rules pseudonymise names and the project is not encrypted. */
+export const GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON = "Pseudonymized names need the encrypted pseudonym map, but this project is not encrypted";
+
+/** FR-672: the Governance screen's note, in the place of the unreadable rules' alert, when readable rules cannot be met. */
+export const GOVERNANCE_UNMET_TEXT = "This project cannot meet its own rules.";
+/**
+ * FR-672: under that note, one line for each rule it cannot meet: the refusals' own reason, what is refused, and what can
+ * be done (R745 1). Rules that require encryption refuse a change to themselves too (the save is judged under them), so
+ * the "encryption" line sends the person to a new project; "pseudonymize-names" is this line only when "encryption" is
+ * met (its advice then works), else GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE.
+ */
+export const GOVERNANCE_UNMET_LINES: Record<GovernanceUnmet, string> = {
+  encryption: `${GOVERNANCE_NEEDS_ENCRYPTION_REASON}. The app therefore refuses captures, imports, backups and most other changes in this project, and it refuses a change to these rules as well. A project cannot be encrypted after it is made: to go on, make a new project that is encrypted and keep your sources there.`,
+  "pseudonymize-names": `${GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON}. Until that changes, the app refuses every file a capture or an import would add to this project. To go on, change “Pseudonymise file and folder names” below, or keep your sources in a new project that is encrypted.`,
+};
+/** FR-672 (R745 1): the "pseudonymize-names" line when "encryption" is unmet as well (no change below can be saved then). */
+export const GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE = `${GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON}. The app therefore refuses every file a capture or an import would add to this project.`;
+
+/** FR-672 (R745 1): the note's lines for these unmet rules, the "encryption" line first; kinds not known are left out. */
+export function governanceUnmetLines(unmet: readonly string[]): string[] {
+  const has = (u: GovernanceUnmet) => unmet.includes(u);
+  return GOVERNANCE_UNMET.filter(has).map((u) => (u === "pseudonymize-names" && has("encryption") ? GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE : GOVERNANCE_UNMET_LINES[u]));
 }
 
 /** The Governance screen's alert when the rules cannot be read (R379 FR-A18). */

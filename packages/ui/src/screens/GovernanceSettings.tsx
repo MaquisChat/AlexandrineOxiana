@@ -23,11 +23,14 @@ import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
   CERTIFICATE_READING_TEXT,
+  GOVERNANCE_UNMET,
+  GOVERNANCE_UNMET_TEXT,
   GOVERNANCE_UNREADABLE_TEXT,
   backupsReading,
   certificateReadingText,
   certificateStanding,
   destroyedParts,
+  governanceUnmetLines,
   GOVERNANCE_WARNINGS_TEXT,
   type CertificateForReading,
   type GovernanceReadability,
@@ -650,7 +653,9 @@ function BackUpNow({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
 
 /** The service's readability answer, as given (lists default to empty). */
 function readabilityOf(g: Partial<GovernanceReadability>): GovernanceReadability {
-  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [] };
+  // FR-672: only the kinds this screen can name (an older or newer service may send none, or others).
+  const unmet = (g.unmet ?? []).filter((u) => (GOVERNANCE_UNMET as readonly string[]).includes(u));
+  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [], unmet };
 }
 
 /**
@@ -675,18 +680,33 @@ function RulesReadability({ readability }: { readability: GovernanceReadability 
       </div>
     );
   }
-  if (!readability.warnings.length) return null;
-  return (
-    <div className="ao-hint">
-      <p>{GOVERNANCE_WARNINGS_TEXT}</p>
+  const unmet = readability.unmet ?? [];
+  // FR-672 (R397 g): readable rules this project cannot meet, said once in the same place, with the refusals' reason.
+  const unmetNote = unmet.length ? (
+    <div role="alert" className="ao-warning">
+      <p>{GOVERNANCE_UNMET_TEXT}</p>
       <ul className="ao-list">
-        {readability.warnings.map((w, i) => (
-          <li key={i}>
-            <UserText>{w}</UserText>
-          </li>
+        {governanceUnmetLines(unmet).map((line) => (
+          <li key={line}>{line}</li>
         ))}
       </ul>
     </div>
+  ) : null;
+  if (!readability.warnings.length) return unmetNote;
+  return (
+    <>
+      {unmetNote}
+      <div className="ao-hint">
+        <p>{GOVERNANCE_WARNINGS_TEXT}</p>
+        <ul className="ao-list">
+          {readability.warnings.map((w, i) => (
+            <li key={i}>
+              <UserText>{w}</UserText>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </>
   );
 }
 

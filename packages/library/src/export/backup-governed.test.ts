@@ -6,6 +6,7 @@ import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import type { LocationEnv } from "../location.js";
 import { PolicyDeniedError } from "../repo/errors.js";
 import { projectWarnings } from "../repo/repo.js";
@@ -77,6 +78,15 @@ describe("R125: every backup is evaluated first and audited", () => {
 });
 
 describe("R125: a refused backup", () => {
+  it("R745 6: the encryption refusal's reason lives once (the shared constant); the backup and the rules edit use it, word for word", async () => {
+    expect(GOVERNANCE_NEEDS_ENCRYPTION_REASON).toBe("Governance requires encryption at rest, but this project is not encrypted");
+    for (const file of ["./backup.ts", "../repo/governance-edit.ts", "../repo/mutate.ts"]) {
+      const text = await readFile(new URL(file, import.meta.url), "utf8");
+      expect(text.includes(GOVERNANCE_NEEDS_ENCRYPTION_REASON), file).toBe(false);
+      expect(text, file).toContain("GOVERNANCE_NEEDS_ENCRYPTION_REASON");
+    }
+  });
+
   it("rules that require encryption on an unencrypted project (governance.yaml changed outside the app): nothing is created, the plain reason is given, the denial is audited", async () => {
     const p = await makeProject(kit, OPEN_GOV, false, "Needs Seal");
     await addSource(kit, p, { title: "x" });

@@ -18,6 +18,8 @@ export interface ProjectChoice {
   id: string;
   name: string;
   captureMethods: string[];
+  /** FR-673 (R397 g): the app cannot read this project's rules (it then allows nothing). */
+  rulesUnreadable?: true;
 }
 
 /** POST /capture/browser body (apps/library-service/src/routes/capture.ts). */

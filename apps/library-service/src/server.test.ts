@@ -40,7 +40,7 @@ import { shredSeams } from "../../../packages/library/src/fs/shred.js";
 import { seams as repoSeams } from "../../../packages/library/src/repo/seams.js";
 import * as authModule from "./auth.js";
 import { ApiError } from "./errors.js";
-import { CREDENTIAL_QUERY_KEYS, IN_LIBRARY_TEXT } from "@ao/shared";
+import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, IN_LIBRARY_TEXT } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 // The service has no undici of its own: the library's (the one its lookup client uses) sets the global dispatcher.
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
@@ -764,6 +764,19 @@ describe("browser extension pairing (R96)", () => {
     expect(stored).not.toContain(token);
   });
 
+  it("FR-673 (R397 g): a project whose rules cannot be read is listed for the extension with nothing allowed and one field that says so; a readable one has no such field", async () => {
+    await openNewLibrary();
+    const bad = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`, false, "Broken");
+    const good = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`, false, "Fine");
+    const folder = ((await call({ url: "/projects" })).json.projects as Array<{ id: string; folder: string }>).find((p) => p.id === bad)!.folder;
+    await writeFile(join(tmp, "Lib", folder, "governance.yaml"), "encryption: {atRest: optional}\nresidencey: {allowed: [local]}\n");
+    const token = await pair();
+    const listed = await svc.app.inject({ method: "GET", url: "/projects", headers: { authorization: `Bearer ${token}`, origin: EXT } });
+    const projects = listed.json().projects as Array<Record<string, unknown>>;
+    expect(projects.find((p) => p.id === bad)).toEqual({ id: bad, name: "Broken", captureMethods: [], rulesUnreadable: true });
+    expect(projects.find((p) => p.id === good)).toEqual({ id: good, name: "Fine", captureMethods: expect.arrayContaining(["browser_capture"]) });
+  });
+
   it("POST /capture/browser stores the screenshot and HTML with page-dom evidence (extension token)", async () => {
     await openNewLibrary();
     const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`);
@@ -1058,6 +1071,76 @@ describe("FR-A18 (R379, R58): the rules' answer says whether the engine can read
     const r2 = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: r.json.sha256, reason: "back" } });
     expect(r2.json).toMatchObject({ readable: true, issues: [], warnings: [] });
     expect(r2.body).not.toContain(tmp);
+  });
+});
+
+describe("FR-672 (R397 g): readable rules this project cannot meet are named in the rules' answer", () => {
+  beforeEach(() => start());
+  const folderOf = async () => (await call({ url: "/projects" })).json.projects[0].folder as string;
+  const govFile = async () => join(tmp, "Lib", await folderOf(), "governance.yaml");
+
+  it("an empty file in a project that is not encrypted: the defaults ask for encryption and pseudonymised names; both named, and a change is refused with the reason", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "");
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json).toMatchObject({ yaml: "", readable: true, issues: [], unmet: ["encryption", "pseudonymize-names"] });
+    const refused = await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Delta" } });
+    expect(refused.status, refused.body).not.toBe(200);
+    expect(refused.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+  });
+
+  it("R745 1: both unmet (an empty file): a change to the rules is refused, as the note now says, and what is unmet stays", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "");
+    const { sha256 } = (await call({ url: `/projects/${pid}/governance` })).json;
+    const put = (yaml: string) => call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml, baseSha256: sha256, reason: "test" } });
+    // Encryption made optional alone: the save is judged under the current rules (identifiable, pseudonymised names).
+    const optional = await put("encryption: {atRest: optional}\n");
+    expect(optional.status, optional.body).toBe(400);
+    expect(optional.body).toContain("This project contains identifiable data and pseudonymizes file names; that needs an encrypted project");
+    // Both changed: refused with the encryption reason (the current rules require it).
+    const both = await put("encryption: {atRest: optional}\nidentifiability: {pseudonymizeFileNames: false}\n");
+    expect(both.status, both.body).toBe(403);
+    expect(both.json.error.code).toBe("POLICY_DENIED");
+    expect(both.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+    // Names alone: refused with the encryption reason as well.
+    const names = await put("identifiability: {pseudonymizeFileNames: false}\n");
+    expect(names.status, names.body).toBe(400);
+    expect(names.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ yaml: "", readable: true, unmet: ["encryption", "pseudonymize-names"] });
+  });
+
+  it("R745 1: only pseudonymised names unmet: the change the note advises is saved, and nothing is unmet then", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "encryption: {atRest: optional}\n");
+    const g = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(g).toMatchObject({ readable: true, unmet: ["pseudonymize-names"] });
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: "encryption: {atRest: optional}\nidentifiability: {pseudonymizeFileNames: false}\n", baseSha256: g.sha256, reason: "test" } });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json).toMatchObject({ readable: true, unmet: [] });
+  });
+
+  it("rules this project meets, and an encrypted project under the defaults: nothing named", async () => {
+    await openNewLibrary();
+    const open = await newProject();
+    expect((await call({ url: `/projects/${open}/governance` })).json).toMatchObject({ readable: true, unmet: [] });
+    const sealed = await newProject("", true, "Sealed");
+    expect((await call({ url: `/projects/${sealed}/governance` })).json).toMatchObject({ readable: true, unmet: [] });
+  });
+
+  it("rules that cannot be read name nothing (their own alert says it); a save answer names what the saved rules cannot meet", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "encryption: [broken");
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ readable: false, unmet: [] });
+    await writeFile(await govFile(), OPEN_GOV);
+    const { sha256 } = (await call({ url: `/projects/${pid}/governance` })).json;
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: true\n  pseudonymizeFileNames: false"), baseSha256: sha256, reason: "test" } });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json).toMatchObject({ readable: true, unmet: [] });
   });
 });
 

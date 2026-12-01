@@ -76,7 +76,7 @@ test("scenario 6: move the library, verify, delete the old copy; rename it outsi
     const plan = page.getByRole("region", { name: "Move plan" });
     await expect(plan).toBeVisible();
     await expect(plan.getByRole("row", { name: `${PROJECT} Allowed` })).toBeVisible();
-    const text = (await plan.getByText(/files, .* MB, to a destination of kind/).textContent()) ?? "";
+    const text = (await plan.getByText(/files, .* MB, to /).textContent()) ?? "";
     planned = Number(/^([\d,]+) files/.exec(text)?.[1]?.replace(/,/g, ""));
     expect(planned, text).toBeGreaterThan(0);
     expect(existsSync(dest), "nothing is copied by the plan").toBe(false);

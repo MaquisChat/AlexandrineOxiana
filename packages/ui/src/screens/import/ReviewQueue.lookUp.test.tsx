@@ -124,12 +124,24 @@ describe("the button (R577 i, iii)", () => {
   });
 
   it("off until the time comes, then ready by itself", async () => {
-    const notBefore = new Date(Date.now() + 300).toISOString();
-    const { user } = setup(entry({ lookUp: { state: "waiting", tries: 0, canLookUpNow: false, notBefore } }));
-    await openEntry(user);
-    expect((await screen.findByRole("button", { name: lookUpAgainAfter(when(notBefore)) })).getAttribute("aria-disabled")).toBe("true");
-    const b = await screen.findByRole("button", { name: "Look up again" }, { timeout: 3000 });
-    expect(b.getAttribute("aria-disabled")).toBeNull();
+    // R745 8: the screen's clock is the test's (its timers and Date are faked from the start), so the named time comes
+    // when the test moves the clock there, not when a loaded machine happens to get there. While the queue loads, the
+    // clock moves only as vi.waitFor moves it (in small steps), far short of the named time an hour on.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const notBefore = new Date(Date.now() + 60 * 60_000).toISOString();
+    setup(entry({ lookUp: { state: "waiting", tries: 0, canLookUpNow: false, notBefore } }));
+    const off = await vi.waitFor(() => screen.getByRole("button", { name: lookUpAgainAfter(when(notBefore)) }), { timeout: 60_000, interval: 20 });
+    expect(off.getAttribute("aria-disabled")).toBe("true");
+    const tick = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    // Not before its time …
+    await tick(Date.parse(notBefore) - Date.now() - 1);
+    expect(off.textContent).toBe(lookUpAgainAfter(when(notBefore)));
+    expect(off.getAttribute("aria-disabled")).toBe("true");
+    // … and ready by itself once it has come (the screen looks again 50 ms after the named time).
+    await tick(51);
+    expect(screen.getByRole("button", { name: "Look up again" })).toBe(off);
+    expect(off.getAttribute("aria-disabled")).toBeNull();
   });
 
   it('busy while it runs: "Looking this up again…", aria-busy, the button off, focus kept; then the entry as answered', async () => {

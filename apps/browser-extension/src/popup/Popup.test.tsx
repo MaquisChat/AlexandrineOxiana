@@ -7,7 +7,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApi, unreachable, type LocalStorageArea } from "../api.js";
+import { CAPTURE_RULES_UNREADABLE_TEXT as EXT_RULES_UNREADABLE, createApi, unreachable, type LocalStorageArea } from "../api.js";
+import { CAPTURE_RULES_UNREADABLE_TEXT } from "../../../../packages/shared/src/index.js";
 import { ticketHash, type FindResult } from "../find.js";
 import type { BackgroundRequest } from "../types.js";
 import { Popup, type PopupBridge } from "./Popup.js";
@@ -838,5 +839,54 @@ describe("Find and acquire: a work waiting for a PDF from this browser (R348 i)"
     const { send } = fakeBackground({ waiting: [{ ticket: TICKET, label: LABEL }] });
     await mountWith(send, { tab: undefined });
     expect(button("Send this tab's PDF")?.disabled).toBe(true);
+  });
+});
+
+describe("FR-673 (R397 g): a project whose rules the desktop app cannot read", () => {
+  const answers = (body: unknown) => fakeNet((port) => (port === OLD ? { status: 200, body } : null));
+  const notes = () => [...host.querySelectorAll("[data-rules-unreadable]")].map((n) => n.textContent ?? "");
+
+  it("the sentence is the desktop app's own (packages/shared)", () => {
+    expect(EXT_RULES_UNREADABLE).toBe(CAPTURE_RULES_UNREADABLE_TEXT);
+  });
+
+  it("is not offered for capture, and is named with the Capture screen's sentence, once; the others are offered as before", async () => {
+    await mount(answers({ projects: [...PROJECTS.projects, { id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }] }));
+    expect([...host.querySelectorAll("option")].map((o) => o.value)).toEqual(["p1"]);
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+    expect(host.querySelector("[data-rules-unreadable] [dir=auto]")?.textContent).toBe("Broken rules");
+    expect(button("Capture this page")).toBeDefined();
+  });
+
+  const NONE_ALLOWS = "No project allows browser capture. Allow it in a project's rules in the desktop app.";
+
+  it("R745 7: every project that cannot be captured into has rules that cannot be read: each is named, and the general line is not shown", async () => {
+    await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }] }));
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+    expect(host.textContent).not.toContain(NONE_ALLOWS);
+  });
+
+  it("R745 7: two such projects, and one that allows capture: each named, no general line", async () => {
+    await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }, { id: "p8", name: "Also broken", captureMethods: [], rulesUnreadable: true }, ...PROJECTS.projects] }));
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`, `Also broken: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+    expect(host.textContent).not.toContain(NONE_ALLOWS);
+  });
+
+  it("R745 7: one project's readable rules do not allow browser capture: the general line is shown beside the unreadable one's", async () => {
+    await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }, { id: "p2", name: "No capture", captureMethods: ["manual_upload"] }] }));
+    expect(host.textContent).toContain(NONE_ALLOWS);
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+  });
+
+  it("R745 7: no project at all: the general line, as before", async () => {
+    await mount(answers({ projects: [] }));
+    expect(host.textContent).toContain(NONE_ALLOWS);
+    expect(notes()).toEqual([]);
+  });
+
+  it("readable rules: no such note", async () => {
+    await mount(answers({ projects: [...PROJECTS.projects, { id: "p2", name: "No capture", captureMethods: ["manual_upload"] }] }));
+    expect(notes()).toEqual([]);
+    expect(host.textContent).not.toContain(CAPTURE_RULES_UNREADABLE_TEXT);
   });
 });

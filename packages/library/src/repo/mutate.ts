@@ -36,6 +36,7 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from "@ao/core";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON } from "@ao/shared";
 import type { Readable } from "node:stream";
 import { decryptStream, encryptStream } from "../crypto/format.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
@@ -377,10 +378,10 @@ function enforceConditions(core: RepoCore, st: ProjectState, d: PolicyDecision):
   if (!encrypted && d.conditions.some((c) => c.type === "location")) return denyOf(LOCATION_NEEDS_ENCRYPTION, d.warnings);
   for (const c of d.conditions) {
     if (c.type === "encrypt" && !encrypted) {
-      return denyOf("Governance requires encryption at rest, but this project is not encrypted", d.warnings);
+      return denyOf(GOVERNANCE_NEEDS_ENCRYPTION_REASON, d.warnings);
     }
     if (c.type === "pseudonymize-names" && !encrypted) {
-      return denyOf("Pseudonymized names need the encrypted pseudonym map, but this project is not encrypted", d.warnings);
+      return denyOf(GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, d.warnings);
     }
   }
   return d;
