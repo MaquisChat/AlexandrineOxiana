@@ -1210,3 +1210,28 @@ describe("R440 (e): a whole name is found even where a run of the same letters w
     expect(JSON.stringify(item.author)).toContain("P-005");
   });
 });
+
+describe("FR-698: the exact choice of R416 reaches separate name details and a lone family name, in the citation", () => {
+  const story = (t: string, creators: Creator[], map: ReadonlyMap<string, string>, extra: Partial<SourceFile["source"]> = {}) =>
+    toCslItem(source("interview", mt(["es", "original", t]), creators, extra), { ...OPTS, pseudonyms: map });
+
+  it("(i) P-001 recorded by separate details: 'Ana Peña' is P-001, 'Ana Pena' is P-002", () => {
+    const details = new Map([["Ana", "P-001"], ["Peña", "P-001"], ["Ana Pena", "P-002"]]);
+    const by = [{ role: "author" as const, given: "Wei", family: "Chen" }];
+    expect(story("Entrevista a Ana Peña", by, details).title).toBe("Entrevista a P-001");
+    expect(story("Entrevista a Ana Pena", by, details).title).toBe("Entrevista a P-002");
+    const mirror = new Map([["Ana", "P-001"], ["Pena", "P-001"], ["Ana Peña", "P-002"]]);
+    expect(story("Entrevista a Ana Pena", by, mirror).title).toBe("Entrevista a P-001");
+    expect(story("Entrevista a Ana Peña", by, mirror).title).toBe("Entrevista a P-002");
+  });
+
+  it("(ii) a lone family name in a source by Ana Pena: 'Peña' is Ana Peña's code, 'Pena' her own", () => {
+    const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
+    const item = story("La familia Peña; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Pena" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-002" }]);
+    expect(item.title).toBe("La familia P-001; P-001 y P-002");
+    const mirror = story("La familia Pena; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Peña" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(mirror.author).toEqual([{ literal: "P-001" }]);
+    expect(mirror.title).toBe("La familia P-002; P-001 y P-002");
+  });
+});

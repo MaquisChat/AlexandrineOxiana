@@ -822,3 +822,36 @@ describe("R440 (f): guards of the run filter", () => {
     expect(out).toContain("P-005");
   });
 });
+
+describe("FR-698: the exact choice of R416 reaches separate name details and a lone family name", () => {
+  // P-001 recorded by separate details (first name, last name), as participantNames lists them.
+  const details = new Map([["Ana", "P-001"], ["Peña", "P-001"], ["Ana Pena", "P-002"]]);
+  const detailsRev = new Map([["Ana Pena", "P-002"], ["Ana", "P-001"], ["Peña", "P-001"]]);
+  // The mirror image: the accent is on the whole name, the details are plain.
+  const mirror = new Map([["Ana", "P-001"], ["Pena", "P-001"], ["Ana Peña", "P-002"]]);
+
+  it("(i) a name written exactly as one participant's separate details takes that participant's code", () => {
+    for (const map of [details, detailsRev]) {
+      expect(pseudonymize("Entrevista a Ana Peña", map)).toBe("Entrevista a P-001");
+      expect(pseudonymize("Peña, Ana habla", map)).toBe("P-001 habla");
+      expect(pseudonymize("Entrevista a Ana Pena", map)).toBe("Entrevista a P-002");
+      expect(pseudonymize("Ana Peña y Ana Pena", map)).toBe("P-001 y P-002");
+    }
+    expect(pseudonymize("Entrevista a Ana Pena", mirror)).toBe("Entrevista a P-001");
+    expect(pseudonymize("Entrevista a Ana Peña", mirror)).toBe("Entrevista a P-002");
+  });
+
+  it("(ii) a lone family name written exactly as a word of one participant's name takes that participant's code", () => {
+    // The folder-name list of a source by Ana Pena (P-002): the map, then her creator texts.
+    const list = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"], ["Pena", "P-002"], ["Ana", "P-002"]]);
+    expect(pseudonymize("La familia Peña; Peña y Pena", list)).toBe("La familia P-001; P-001 y P-002");
+    const mirrorList = new Map([["Ana Pena", "P-001"], ["Ana Peña", "P-002"], ["Peña", "P-002"], ["Ana", "P-002"]]);
+    expect(pseudonymize("La familia Pena; Peña y Pena", mirrorList)).toBe("La familia P-001; P-002 y P-001");
+  });
+
+  it("no name is left: a spelling exact to nobody is still replaced, by the folded match as before", () => {
+    expect(pseudonymize("Entrevista a Ana Pêna", details)).toBe("Entrevista a P-002");
+    expect(pseudonymize("La familia Pêña", new Map([["Ana Peña", "P-001"], ["Pena", "P-002"]]))).toBe("La familia P-002");
+    expect(pseudonymize("ANA PEÑA", details)).toBe("P-001");
+  });
+});

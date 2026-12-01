@@ -430,6 +430,12 @@ interface Index {
   maxPrefix: number;
   /** The longest first unit (bounds the tokens joined across soft boundaries to look one up, R403 a). */
   maxFirst: number;
+  /**
+   * FR-698: each word of every name as written (a whole name, a lone given or family name, a detail),
+   * by its folded unit: the participants whose name holds that word, with the word's strict form.
+   * Only for choosing the code of a match no candidate of which is exact; never makes a match.
+   */
+  words: Map<string, Candidate[]>;
 }
 
 /**
@@ -453,6 +459,20 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
   let maxPrefix = 0;
   let maxFirst = 0;
   const seen = new Map<string, Pattern>();
+  const wordsOf = new Map<string, Candidate[]>();
+  /** FR-698: the words of a name as written, each with its strict form (when they line up). */
+  const addWords = (f: NameForm) => {
+    if (f.written === undefined) return;
+    const sw = strictWords(f.written);
+    if (sw.length !== f.words.length) return;
+    f.words.forEach((w, k) => {
+      const us = units(w, split);
+      if (us.length !== 1) return;
+      const list = wordsOf.get(us[0]!) ?? [];
+      if (!list.some((c) => c.code === f.code && c.strict === sw[k])) list.push({ code: f.code, strict: sw[k]! });
+      wordsOf.set(us[0]!, list);
+    });
+  };
   const add = (ws: readonly string[], f: NameForm) => {
     const code = f.code;
     const us = ws.flatMap((w) => units(w, split));
@@ -496,6 +516,7 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
   for (const pass of [false, true]) {
     for (const f of forms) {
       if ((f.variant ?? false) !== pass) continue;
+      if (!pass) addWords(f);
       const ws = f.words.filter(Boolean);
       if (ws.length === 0) continue;
       if (min > 0 && f.bare && !f.variant && ws.length === 1 && !standsAlone(ws[0]!, min)) continue;
@@ -503,7 +524,7 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
     }
   }
   for (const list of index.values()) list.sort((a, b) => b.units.length - a.units.length);
-  return { byFirst: index, prefixes, maxPrefix, maxFirst };
+  return { byFirst: index, prefixes, maxPrefix, maxFirst, words: wordsOf };
 }
 
 /**
@@ -513,7 +534,7 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
  * by the strict key, the name as written, then a form's strict words in its order (a rotation "Pena,
  * Ana"); when none is exact, the first candidate (the folded match, by the map's order, as before).
  */
-function exactCode(text: string, p: Pattern, start: number, end: number): string {
+function exactCode(text: string, p: Pattern, start: number, end: number): string | undefined {
   const span = text.slice(start, end);
   const at = start > 0 && text[start - 1] === "@" ? "@" : "";
   const written = asWritten(at + span);
@@ -523,7 +544,31 @@ function exactCode(text: string, p: Pattern, start: number, end: number): string
   const byFull = p.cands.find((c) => c.full !== undefined && c.full === full);
   if (byFull) return byFull.code;
   const letters = strictLetters(span);
-  return p.cands.find((c) => c.strict !== undefined && c.strict === letters)?.code ?? p.code;
+  return p.cands.find((c) => c.strict !== undefined && c.strict === letters)?.code;
+}
+
+/**
+ * FR-698: when no candidate of the match is exact, the participant every word of whose span is,
+ * word for word by the strict key, a word of that participant's names as written (the match's own
+ * participant first, then the others in the order found). This reaches a participant recorded by
+ * separate details ("Ana", "Peña": the text "Ana Peña" is theirs, not "Ana Pena"'s) and a lone family
+ * name ("Peña" is a word of "Ana Peña", not of "Ana Pena"). Only the code is chosen here: what is
+ * replaced is unchanged.
+ */
+function codeByWords(span: string, p: Pattern, indexes: readonly Index[]): string | undefined {
+  const sw = strictWords(span);
+  if (sw.length !== p.units.length) return undefined;
+  const holds = (k: number): Candidate[] => indexes.flatMap((ix) => (ix.words.get(p.units[k]!) ?? []).filter((c) => c.strict === sw[k]));
+  const firstWord = holds(0);
+  if (firstWord.length === 0) return undefined;
+  const codes = [...new Set([p.code, ...firstWord.map((c) => c.code)])];
+  const rest = p.units.slice(1).map((_, k) => new Set(holds(k + 1).map((c) => c.code)));
+  return codes.find((code) => firstWord.some((c) => c.code === code) && rest.every((s) => s.has(code)));
+}
+
+/** The code a match gives (R416, R427 a, FR-698): the exact candidate; else the exact words' participant; else the folded match. */
+function chooseCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[]): string {
+  return exactCode(text, p, start, end) ?? codeByWords(text.slice(start, end), p, indexes) ?? p.code;
 }
 
 /** The original-text index where the first `n` folded characters of a token starting at `start` end. */
@@ -842,7 +887,7 @@ function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, 
       i++;
       continue;
     }
-    hits.push({ start: tokens[i]!.start, end: best.end, code: best.p.mixed ? exactCode(text, best.p, tokens[i]!.start, best.end) : best.p.code });
+    hits.push({ start: tokens[i]!.start, end: best.end, code: chooseCode(text, best.p, tokens[i]!.start, best.end, indexes) });
     if (firstOnly) break;
     while (i < n && tokens[i]!.start < best.end) i++;
   }

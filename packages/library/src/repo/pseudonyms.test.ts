@@ -1,11 +1,11 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { newId, type Creator, type Participant } from "@ao/core";
+import { newId, pseudonymize, type Creator, type Participant } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { encryptBytes } from "./io.js";
 import type { Tx } from "./mutate.js";
-import { assignCodes, creatorKey } from "./pseudonyms.js";
+import { assignCodes, creatorKey, participantNames } from "./pseudonyms.js";
 import { projectDataKey, pseudonymCodeFor } from "./repo.js";
 import type { ProjectJson } from "./state.js";
 
@@ -146,5 +146,26 @@ describe("R440 (d): a handle with nothing visible in it is no handle", () => {
     const r = codesFor([{ role: "uploader", handle: "\u200B" }, { role: "uploader", handle: "\u2060" }], new Map(), []);
     expect(r.codes).toEqual([undefined, undefined]);
     expect(r.all).toHaveLength(0);
+  });
+});
+
+describe("FR-698: the folder-name list carries the exact choice to separate name details and a lone family name", () => {
+  const ana = (details: Record<string, string>): Participant => ({ id: newId(), projectId: newId(), code: "P-001", details, consentIds: [] });
+
+  it("(i) P-001 recorded by first and last name: 'Ana Peña' is P-001, 'Ana Pena' P-002; and the mirror image", () => {
+    const list = participantNames(new Map([["Ana Pena", "P-002"]]), [ana({ firstName: "Ana", lastName: "Peña" })]);
+    expect(pseudonymize("Entrevista a Ana Peña", list)).toBe("Entrevista a P-001");
+    expect(pseudonymize("Entrevista a Ana Pena", list)).toBe("Entrevista a P-002");
+    const mirror = participantNames(new Map([["Ana Peña", "P-002"]]), [ana({ firstName: "Ana", lastName: "Pena" })]);
+    expect(pseudonymize("Entrevista a Ana Pena", mirror)).toBe("Entrevista a P-001");
+    expect(pseudonymize("Entrevista a Ana Peña", mirror)).toBe("Entrevista a P-002");
+  });
+
+  it("(ii) a source by Ana Pena (P-002): 'Peña' is Ana Peña's code, 'Pena' her own; and the mirror image", () => {
+    const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
+    const byPena = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Pena" }, code: "P-002" }]);
+    expect(pseudonymize("Peña y Pena hablan", byPena)).toBe("P-001 y P-002 hablan");
+    const byPenya = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Peña" }, code: "P-001" }]);
+    expect(pseudonymize("Peña y Pena hablan", byPenya)).toBe("P-001 y P-002 hablan");
   });
 });
