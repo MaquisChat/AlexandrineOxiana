@@ -316,7 +316,7 @@ function localRequest(port: number, method: "GET" | "POST", path: string, signal
   });
 }
 
-/** An event stream on a real port, opened in the background: `opened` once its head arrived; `next` reads frames. */
+/** An event stream on a real port, opened in the background: `head` once its head arrived; `next` reads frames. */
 async function startStream(on: LibraryService = svc!) {
   const port = await listen(on);
   const ac = new AbortController();
@@ -324,8 +324,6 @@ async function startStream(on: LibraryService = svc!) {
   letGoBeforeClose.push(() => ac.abort());
   const head = localRequest(port, "GET", "/events", ac.signal);
   head.catch(() => {});
-  const state = { opened: false };
-  void head.then(() => (state.opened = true), () => {});
   const decoder = new TextDecoder();
   let buf = "";
   let reader: AsyncIterator<Buffer> | undefined;
@@ -346,7 +344,7 @@ async function startStream(on: LibraryService = svc!) {
       buf += decoder.decode(value, { stream: true });
     }
   };
-  return { state, head, next: (type: string) => within(next(type), 20_000, `a ${type} frame`) };
+  return { head, next: (type: string) => within(next(type), 20_000, `a ${type} frame`) };
 }
 async function openStream(on: LibraryService = svc!) {
   const s = await startStream(on);
@@ -359,9 +357,15 @@ function holdProjectWarnings(on: LibraryService = svc!) {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   const original = on.state.projectWarnings.bind(on.state);
+  /** How many held reads of the warnings have ended (each only once the test let it go). */
+  let ended = 0;
   const spy = vi.spyOn(on.state, "projectWarnings").mockImplementation(async (s) => {
     await gate;
-    return original(s);
+    try {
+      return await original(s);
+    } finally {
+      ended++;
+    }
   });
   const letGo = () => {
     release();
@@ -369,7 +373,7 @@ function holdProjectWarnings(on: LibraryService = svc!) {
   };
   onTestFinished(letGo);
   letGoBeforeClose.push(letGo);
-  return { spy, release: letGo };
+  return { spy, release: letGo, ended: () => ended };
 }
 
 describe("the service says when the library's own folder stops answering (FR-786, R758)", () => {
@@ -440,11 +444,15 @@ describe("the service says when the library's own folder stops answering (FR-786
     await newLibrary();
     const held = holdProjectWarnings();
     const stream = await startStream();
+    // Exact (Minor 6): when the stream's head arrives, the held read of the warnings has already ended; it could end
+    // only once released, so the route waited for it.
+    let endedAtOpen: number | undefined;
+    void stream.head.then(() => (endedAtOpen = held.ended()), () => {});
     await until(() => held.spy.mock.calls.length > 0, 20_000, "the project warnings to be asked");
-    await new Promise((r) => setTimeout(r, 200));
-    expect(stream.state.opened).toBe(false);
+    expect(held.ended()).toBe(0);
     held.release();
     const first = await stream.next("library.state");
+    expect(endedAtOpen).toBe(1);
     expect(first.data.open).toBe(true);
     expect(first.data).not.toHaveProperty("libraryFolder");
   }, 60_000);
@@ -587,9 +595,12 @@ describe("the service says when the library's own folder stops answering (FR-786
     // B's new stream awaits B's project warnings.
     const held = holdProjectWarnings();
     const stream = await startStream();
+    let endedAtOpen: number | undefined;
+    void stream.head.then(() => (endedAtOpen = held.ended()), () => {});
     await until(() => held.spy.mock.calls.length > 0, 20_000, "B's project warnings to be asked");
     held.release();
     const first = await stream.next("library.state");
+    expect(endedAtOpen).toBe(1);
     expect(first.data).toMatchObject({ open: true });
     expect(first.data).not.toHaveProperty("libraryFolder");
     // Ticks of A's still-silent watch say nothing of A.
