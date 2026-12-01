@@ -119,3 +119,119 @@ Smallest fix: for a span of two or more words, count only that participant's one
 - A real Mac (WebKit, VoiceOver reading of the notes and the list).
 - The bibliography/citation route tests (not run; the fact was confirmed by reading).
 - `repo.test.ts`, `server.test.ts` and the e2e scenarios (not run).
+
+---
+
+# Second look (fix round d781652..58989d5, Ruling R773)
+
+Same reviewer. `git status --short` is empty, and my probe has been removed.
+
+## Verdict: READY WITH FIXES
+
+I1, I3, FR-689 and Minors 1, 2, 4, 5 and 7 are mended as ruled, and each has a test that fails when its mend is removed. I2 is NOT mended as the ruling intends. A lone word that another participant's name spells EXACTLY now prints the source's own participant's code, where the base printed the exact one. One line mends it (I2-a below).
+
+## Important
+
+**I2-a: "own first" overrides the exact choice the base already made.** `packages/core/src/participant-names.ts:624` reads `mine ?? exactCode(…) ?? codeByWords(…) ?? p.code`, and `ownCode` (:607) counts the own participant from the words of ANY of its names, its handle included.
+
+The base never had "own first". It had R416's exact choice among the pattern's candidates. It printed the source's own participant only because, when no candidate was exact, the fallback was the first candidate, or because the other participant was not a candidate at all (only a word of their longer name).
+
+So wherever another participant is a real candidate with an exact spelling, the head departs from the base. The rows are in the table (marked ≠).
+
+Smallest fix, at :624: `exactCode(…) ?? mine ?? codeByWords(…) ?? p.code`. I applied this for one run and then restored the file.
+- Every row of the table where the source has its own participant then equals the base, except where the base's citation disagreed with its own folder name; there the fix gives the own exact code in both.
+- `citation.test.ts` 128/128 and `pseudonyms` stay green.
+- One assertion of `naming.test.ts` fails. It pins the departure: `naming.test.ts:863` `pseudonymize("Peña y Pena", two, ["P-002"])` expects "P-002 y P-002". The base gives "P-001 y P-002", because "Peña" is P-001's own one-word name, spelled exactly. Change it to "P-001 y P-002".
+- Every example the ruling names (Lucía, both García rows, La familia Peña) stays the own participant's code with the fix: there the own participant is the only candidate, or no candidate is exact.
+
+**Your question (the implementer's flag), "Santos" alone in a source by María Santos, map {Santos→P-001, María Santos→P-002}:**
+- **Base: P-001** (folder name and citation).
+- First round: P-001.
+- **Now: P-002.**
+- By the ruling's intent ("exactly what the base printed"), **P-001 is right**. "Santos" is P-001's whole name, spelled exactly, and P-001 was a candidate at the base.
+- The same holds for "SANTOS", for "Santós" against {Santós→P-001}, for "Rosa" against {Rosa→P-001} in a source by Rosa Pérez or Rosa María Pérez, and for "Cocinera"/"cocinera" against {Cocinera→P-001} in a source by "@cocinera".
+- The fix above gives P-001 in all of them.
+
+## Minor (3)
+1. A word of the own participant's HANDLE now gives the own code. With {Rosa→P-001} and a source by "@rosa.cocina" (P-002), "Rosa" was P-001 at the base and is P-002 now.
+   - The ruling speaks of "one word of a name, given or family"; a handle is neither.
+   - `ownCode` :609 takes words from every index entry. The fix of I2-a closes this row.
+   - To close it for good, count the own participant only among `p.cands`, not `ix.words`.
+2. Limit note, new point: "it is given the code of the participant the source belongs to". This is true for folder names and citations. It is not true for the open export's file names: `project-export.ts:436` calls `pseudonymize(out, map)` with no `own`, so the exact choice decides there. The implementer states this as a known limit. Either pass the source's codes there, or end the point with "(in citations and folder names)".
+3. After a lock, `Fieldwork.tsx:218-227` clears the participants' details and the pairs, but not the sessions' places and notes. Those stay shown until the re-read settles, and stay for good if the re-read fails (the service cannot be reached). The locked line is shown meanwhile. Fix: clear the identifying fields of sessions and consents too, or empty both lists at the lock.
+
+(The implementer's NEEDS A RULING 3: in an unencrypted project the bibliography now says "no name recorded … yet" where the true reason is that no list can be kept. This is not part of this batch. Before, it said "no participant code yet", which is also untrue, so the fix makes nothing worse.)
+
+## Table: lone words in a source that has its own participant (folder name / citation; base 7a7125e, first round d781652, now 58989d5)
+
+| Map, source by | Text | Base | First round | Now | Now = base? |
+|---|---|---|---|---|---|
+| {Santos→P1, María Santos→P2}, by María Santos (P2) | Santos | P1/P1 | P1/P1 | P2/P2 | ≠ (base right) |
+| same | SANTOS | P1/P1 | P1/P1 | P2/P2 | ≠ (base right) |
+| mirror: same map, by "Santos" (P1) | Santos | P1/P1 | P1/P1 | P1/P1 | = |
+| {Santós→P1, María Santos→P2}, by María Santos | Santós | P1/P1 | P1/P1 | P2/P2 | ≠ (base right: exact) |
+| same | Santos | P2/P1 | P2/P2 | P2/P2 | folder = (base's citation was the folded P1) |
+| {Ana Peña→P1, Ana Pena→P2}, by Ana Pena | Peña / Pena / PEÑA | P2 | P1/P2/P1 | P2 | = (ruled) |
+| same, by Ana Peña (P1) | Peña / Pena | P1 | P1/P2 | P1 | = |
+| {Ana Pena→P2, Peña→P1 (a detail)}, by Ana Pena | Peña | P1/P1 | P1/P1 | P2/P2 | ≠ (base right: exact) |
+| same | Pena | P2/P1 | P2/P2 | P2/P2 | folder = |
+| {Ana García→P1, Luis Garcia→P2}, by Luis Garcia | García / Garcia | P2 | P1/P2 | P2 | = (ruled) |
+| {Ana García→P1, Luis García→P2}, by Luis García | García | P2 | P2 | P2 | = |
+| {Lucía Fernández→P1, Lucia Lopez→P2}, by Lucia Lopez | Lucía / Lucia | P2 | P1/P2 | P2 | = (ruled) |
+| same, by Lucía Fernández (P1) | Lucia / Lucía | P1 | P2/P1 | P1 | = |
+| {Rosa→P1, Rosa María Pérez→P2}, by P2 (another's WHOLE name, exact) | Rosa | P1/P1 | P1/P1 | P2/P2 | ≠ (base right) |
+| {Rosa→P1, Rosa Pérez→P2}, by P2 | Rosa | P1/P1 | P1/P1 | P2/P2 | ≠ (base right) |
+| {Pena→P1, Ana Peña→P2}, by Ana Peña (own part exact, folds to another's whole name) | Peña | P2/P1 | P2/P2 | P2/P2 | folder =, citation ≠ (now right: own and exact) |
+| same | Pena | P1/P1 | P1/P1 | P2/P2 | ≠ (base right: P1's whole name, exact) |
+| {Cocinera→P1, @cocinera→P2}, by @cocinera (a lone handle) | cocinera / Cocinera | P1/P1 | P1/P1 | P2/P2 | ≠ (base right) |
+| same | @cocinera | P2 | P2 | P2 | = |
+| {Rosa→P1, @rosa.cocina→P2}, by the handle | Rosa | P1/P1 | P1/P1 | P2/P2 | ≠ (Minor 1) |
+| {Trần Hương→P1, Tran Huong→P2}, by Tran Huong | Hương / Huong | P2 | P1/P2 | P2 | = |
+| {Işık Yılmaz→P1, Isik Yilmaz→P2}, by Isik Yilmaz | IŞIK / Işık / ISIK | P2 | P1/P1/P2 | P2 | = |
+| {Nguyễn Văn An→P1, Nguyen Van An→P2}, by P2 | Nguyễn / Nguyen | P2 | P1/P2 | P2 | = |
+
+**The own participant NOT a candidate (point 2):**
+- By Wei Chen (P3), with {Ana Peña, Peña→P1; Ana Pena, Pena→P2}: "Peña" gives P1, "Pena" P2, "PEÑA" P1, "Pêna" P1 (the folded fallback). "Santos" against {Santos→P1, María Santos→P2} gives P1.
+- These are identical in all three versions.
+- No probe row has a span replaced at the base and left as written now, or the other way round. Only codes change; `findPlain`'s spans are untouched by both rounds.
+
+**Two words (point 3), now = first round = wanted:**
+- "Maria Lopez" gives P1 in both of I1's maps, as at the base, and in a source by Maria Ruiz too.
+- FR-698 (i): "Ana Peña" and "Peña, Ana" give P1. The mirror: "Ana Pena" gives P1 and "Ana Peña" P2.
+
+## Points 4 to 7
+- **4, pairs:**
+  - The answer is `likelyPairs: [["P-001","P-002"]]`. `fieldwork-governance.test` reads the raw JSON and checks that no name is in it, and core checks `/Luc|Fern|maria|Cocina/`. `likelyPairs` (core :985) builds codes only, so no map key can reach the answer.
+  - The note is word for word as ruled: `Fieldwork.tsx` :367-371, asserted through `textContent`.
+  - At most 20 notes, then "and N more pairs." ("and 1 more pair." for one): tested.
+  - How the screen learns of a lock: the route already follows the library's event stream on /fieldwork (`onGovernance`) and re-reads the projects. Its `projectLocked` is now passed to Fieldwork (`routes/governance.tsx:37`). There an effect clears the pairs, strips `details` from every participant, sets `complete` false and re-reads (:216-228). `governance.test` "R773 I3" pushes a lock on the stream and sees the note go.
+  - Still in memory after the lock: the sessions' and consents' records until the re-read settles (Minor 3). No participant detail remains in the screen's state.
+- **5, FR-689:** core's error has a `reason`. `csl-map.ts:325` gives "no-names"; :333 and the default give "no-code". `errors.ts:166-168` gives the ruled sentence only for "no-names". The tests cover `exportBibliography` and `citeSources` with both reasons, and `toApiError` with both and the default. No HTTP-route test exercises it (the mapping is unit-tested).
+- **6, the limit note:** all six points are word for word as the brief gives them.
+  - Point 2 is true: "Li and Li Na" are kept.
+  - Point 3 is true: "김 민 수" is kept in both a title and a file name.
+  - The new point is true for folder names and citations, with Minor 2 for the export's file names. It is also stronger than "differ only in accents": while I2-a stands, it applies even to identical spellings (the Santos rows). After the fix it holds as written.
+- **7, existing tests changed by the fix round:** each one is a ruled change.
+  - naming "(ii) a lone family name written exactly…" (I2); citation "(ii) a lone family name in a source by Ana Pena…" (I2); pseudonyms "(ii) a source by Ana Pena…" (I2);
+  - naming FR-677 `pair` helper (I3); pseudonyms FR-677 "two creators…" (I3); fieldwork-governance FR-677 "two participants…" (I3) and "…locked…" (Minor 1); Fieldwork "one note per pair…" (I3) and "the note and its five points" (Minors 4, 5).
+  - No test of the base was loosened.
+
+## Mutations (each restored)
+- I1: `(!several || c.lone)` made always true. naming fails "R773 I1: a span of two words…", and citation fails "R773 I1: 'Maria Lopez' in a title…".
+- I2: `ownCode` never called. naming fails 2 (the "R773 I2" test and the "(ii) …not a candidate" test), citation fails 4 (the three "R773 I2" tests and the Minors 4, 5 point), pseudonyms fails 2.
+- I2-a variant (exact before own; see above): only `naming.test.ts:863` fails, the assertion that pins the departure.
+- Earlier rounds: the space stripping and the locked guard are now covered (the implementer's report; not repeated here).
+
+## Runs (single files, nice 10)
+- core: naming 119/119, citation 128/128.
+- library: pseudonyms 22/22, refman-participants 17/17.
+- service: fieldwork-governance 26/26.
+- ui: Fieldwork 36/36, governance routes 27/27.
+- Typechecks of core, library, library-service and ui: clean.
+
+## Not checked
+- A real lock from another window in the desktop app (only jsdom tests).
+- An auto-lock, if one exists.
+- WebKit and VoiceOver.
+- The bibliography and citation HTTP routes end to end.
+- e2e.
