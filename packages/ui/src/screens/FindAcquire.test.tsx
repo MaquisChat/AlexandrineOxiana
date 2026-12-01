@@ -3027,7 +3027,14 @@ describe("FindAcquire: the copy part (F11; R282, R296, R301, R303)", () => {
   it("Try again on a record waiting for a place among the waiting files sends one retry", async () => {
     const e = entry({ typed: "waiting for a place", ...rc("held-full") });
     useService({ queues: { [PID]: queue([e]) } });
-    server.use(http.post(url(`/projects/${PID}/find/${e.id}/retry`), () => HttpResponse.json({ ...e, state: "looking-for-copy", reason: undefined, updatedAt: "2026-11-13T11:00:00.000Z" })));
+    // R767 (Minor 1): the retry changes the queue the service serves too, so that every later read agrees with its answer.
+    server.use(
+      http.post(url(`/projects/${PID}/find/${e.id}/retry`), () => {
+        const looking: FindEntryView = { ...e, state: "looking-for-copy", reason: undefined, updatedAt: "2026-11-13T11:00:00.000Z" };
+        queues[PID] = queue([looking]);
+        return HttpResponse.json(looking);
+      }),
+    );
     const user = userEvent.setup();
     show();
     await waitFor(() => expect(rows()).toHaveLength(1));
