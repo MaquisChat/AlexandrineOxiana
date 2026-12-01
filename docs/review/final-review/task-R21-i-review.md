@@ -132,3 +132,98 @@ There is one Important finding: one of FR-636's sentences is false in a case it 
 - I could not run the two citation tests at the base commit. `reader-main` has no `node_modules`, and I did not install into a shared worktree. Instead I checked the cause by reading the code and confirming that the needed file is missing in both worktrees.
 - I did not run the other library files that import the changed modules: `zotero-web`, `zotero-local`, `watch`, `device` and the abandon tests. The report lists them as passed.
 - I did not test a real exiftool time limit of 120 seconds. It goes through the same `catch` as the rejected-promise seam that was tested.
+
+---
+
+# Second look (fix round 8149778..916664a, Ruling R770)
+
+## Verdict: READY
+
+No Critical or Important finding remains. There are two Minors, and neither needs to be mended before the merge.
+
+## The three sentences, checked against the fix brief
+They match character for character.
+- **Unknown exception.** The text is at `packages/shared/src/api/governance.ts:60`; the screen appends " {key}.". It is true:
+  - Without a profile, nothing queries the unknown path.
+  - With a profile, the profile's minimum applies, as it would with no exception. My first probe showed this, and it is now pinned in `merge.test.ts`.
+- **The other location refusal.** `LOCATION_NEEDS_ENCRYPTION_UNREAD` (`packages/core/src/governance/engine.ts:86-87`) is said only when the decision carries a `location` condition. That condition exists only when locations are not kept, so "this project hides locations" is true whenever the sentence shows.
+- **The unread note.** `packages/library/src/import/common.ts:28-29` is true: the jobs are queued and pending, and the copy is not promised.
+- **The located note.** `LOCATION_REASON` is unchanged, word for word, and a test pins it.
+
+## FR-787's other refusal: the decision and the paths
+- **The decision is unchanged.** `enforceConditions` (`packages/library/src/repo/mutate.ts:379-384`) changes only the string. The order of the checks, `denyOf`'s shape and the audit entry (`[action, reason]`) are the same. Tests:
+  - `optional` with coarsen and with strip, through attach.
+  - `required` in a project that is not encrypted, through `repo.createSource`.
+  - In both, the audit's deny reasons are as expected and "timed out" is absent.
+- **Which refusal each path shows in a `required` project that is not encrypted** (checked by reading the code):
+  - **Attach** (a new source or a drop onto a source), and with it the watched folders and Zotero sync: `attach.ts:242-252` first checks the store with `hasLocation: false`, which fails with the ENCRYPTION refusal.
+  - **Bulk create, merge and update**, and device import and Zotero local and web: `run.ts:697-704` checks the store when the batch starts and refuses the whole batch with the encryption refusal. No item is reached.
+  - **Captures**: they always store with `hasLocation: false`, so the encryption refusal.
+  - **The consent form** (`consent-docs.ts`) has no early check, so a photo form reaches `enforceConditions`. There the location check comes before the encrypt check, as it already did at the base, so it shows the location refusal: the new words for an unread photo, today's for a located one. A PDF form gets the encryption refusal.
+  - The order is the base's own on every path. Nothing now shows the new sentence where the encryption refusal used to come first, or the reverse.
+
+## `notesMore` and "and N more."
+- **It is needed.** The service now cuts `notes` to 20 (`apps/library-service/src/routes/governance.ts:89-96`), so the screen cannot know the true N without it.
+- **It is absent when nothing was cut.** The guard is `more > 0`, and `server.test` checks a file with no notes.
+- **An older page ignores it.** `readabilityOf` there copies only the fields it knows.
+- **"and N more." lives once:** `andMoreText` in `@ao/shared` (`api/governance.ts:67`). The service's `capped` (`:137`) and the screen (`GovernanceSettings.tsx:748`) both use it; no other literal is left (checked by search).
+
+## Malformed notes
+- `isNote` (`GovernanceSettings.tsx:680`) keeps only objects whose `code` and `key` are strings. The test feeds `[null, {}, {code:"x"}, {code:…, key:5}]` beside a good note: the screen stays up, only the good sentence shows, and no "undefined" appears.
+- The service caps the notes with the same bound it uses for the warnings (`MAX_LINES = GOVERNANCE_NOTES_SHOWN`).
+
+## Bulk tests
+- **Merge:** with `unread` forced off at `run.ts:2306`, the merge test fails (confirmed below).
+- **Update:** the implementer reports the same failure for `:2423`; I did not repeat that mutation.
+- **The renamed test** (Minor 5) now runs a located TIFF beside one whose read fails, and expects `LOCATION_REFUSAL` and `LOCATION_UNREAD_REFUSAL`. It does what its name says.
+
+## `watch.test.ts` "status is coalesced to one per second during a burst of 2,000 files"
+- **It passes now.** Alone (`-t`) it took 4.3 s at load 9.3. The whole file, run alone, passed 144 of 144 at load 10.6.
+- **What it waits for:**
+  - It writes 2,000 `.txt` files to a real folder, with real polling (`stabilityMs 200`, `pollMs 100`).
+  - It waits with `until(cameIn === 2000, 60 s)`, a real-clock loop that sleeps 50 ms between checks.
+  - It then sleeps for a real `WATCH_STATUS_INTERVAL_MS + 300` and checks the timestamps of the statuses.
+- **This batch cannot reach it.**
+  - It uses `quickAttach()` (`watch.test.ts:290`), a stub that stores nothing and reads no details, and the files are text files, not media.
+  - This batch's changes are in `attach.ts`, `common.ts`, `run.ts` and `mutate.ts`, all behind the stub. Nothing in `watch.ts` changed (`git log` over the batch range shows no commit touching it).
+  - So the batch changes neither what a watch's status publishes nor how often.
+- **It is uncertain by construction:** a real timer, and a real file system under load. The time-outs the implementer saw at load 11–16 fit that.
+- **Smallest mend (not this batch's):** drive the watcher's polling and the status interval with an injected clock, or raise the `until` bound. List it as its own item.
+
+## Minor (second look)
+1. **An older page with a newer service shows the 20 notes without "and N more."** It computes the count from `notes.length` and ignores `notesMore`. This happens only if the page and the service differ in version; the desktop app ships the two together. No mend needed.
+2. **The consent form is the one path a person can take to the location refusal in a `required` project that is not encrypted, and no test covers it.** The new sentence there comes from the same `enforceConditions` call that the `createSource` test covers. Smallest fix: one case in `fieldwork.test.ts`.
+
+## Existing tests
+Nothing was loosened or deleted. The fix round removed these lines from tests:
+- import lines that were then widened;
+- the old note-shape test, replaced by one that pins both notes word for word;
+- the bulk refusal test's single-file run, replaced by one with a located file and an unread one.
+
+## Mutations (each restored with `git checkout`; `git status --short` is empty)
+| Mutation | Result |
+|---|---|
+| `mutate.ts:439`: flag forced to `false` | attach's two R770 tests fail |
+| `run.ts:2306` (merge): `unread` forced off | the bulk merge test fails; the update test passes (it uses `:2423`) |
+| Screen: the `isNote` filter removed, and `notesMore` left out of the count | the two R770 screen tests fail |
+| Service: `notes` not cut | server.test FR-636 fails |
+
+## Runs (single files, nice 10)
+**Tests:**
+- core `engine.test.ts` and `merge.test.ts`: 202 passed.
+- shared `shared.test.ts`: 16 passed.
+- ui `GovernanceSettings.test.tsx`: 95 passed.
+- service `server.test.ts`: 165 passed, 1 skipped, 2 failed. The 2 are the same two citation-style tests as in the first review; the styles file is missing.
+- library:
+  - `attach.test.ts`: 74 passed
+  - `bulk/bulk.test.ts`: 107 passed
+  - `repo/fieldwork.test.ts`: 32 passed
+  - `repo/audit-reasons.test.ts`: 32 passed
+  - `watch.test.ts`: 144 passed
+
+**Typechecks:** core, shared, library, library-service and ui all exit 0.
+
+## What I could not check (second look)
+- I did not repeat the update-path mutation (`run.ts:2423`).
+- I did not run the zotero, device and abandon test files.
+- I did not run the watch test at the base commit; its stub makes the batch's code unreachable from it.

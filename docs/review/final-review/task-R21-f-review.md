@@ -208,3 +208,105 @@ The guard was also probed with 28 planted shapes (I2).
 - A successful capture through the service (checked at the library level only).
 - Real logs for the three failures (worked out by reading).
 - `server.test.ts` (very long; left to the coordinator's full run).
+
+---
+
+## Second look (fix round 1028fe8..6f4760b, R775)
+
+**Verdict: READY WITH FIXES.** I1, Minor 1 and Minor 4 are mended, and tests read the logged lines. The new guard refuses all 28 of my first shapes. It refuses 11 of the 22 new shapes and lets through 11. Five of the 11 reach a logger by another way and are never checked at all (Important I3). The other six are smaller (Minors 7–11). No existing test was loosened. `log-fields.test.ts` replaced its old tables, and every old "refuses" row is kept. The other test files only gained tests.
+
+### The shapes tried against the new guard
+Method: one scratch file `apps/library-service/src/zz-r21f-guard2-probe.ts`, scanned by "every log call in the service's sources…", then removed by its exact name. `git status --short` is empty afterwards.
+
+| shapes | result |
+|---|---|
+| The first review's 28 (`.message`, `String`, template, `describe`, `{err}`, `.cause`, `.errors`, `.reason`, `{reason}`, `{body}`, `{path}`, `.name`, `{x}`, `{why}`, `{ex}`, `logger.`, `console.error`, `.toString()`, `""+err`, `{...err}`, `JSON.stringify`, `err["message"]`, `as Error`, `"a) b"`, `const {warn}=log`, `.catch(log.warn)`, `(err as Error).message`, `inspect`) | **all 28 refused** |
+| `log["warn"](…)` | refused |
+| `log.warn?.({ err }, …)` | refused |
+| `const f = { err }; log.warn(f, …)` | refused |
+| `log.warn(fieldsOf(err), …)` | refused |
+| `log.warn(c ? {} : { err }, …)` | refused |
+| `{ a: { err } }` (nested) | refused |
+| message ``N43 ${title}``, message held in a variable | refused (both) |
+| `log.warn(...args)` | refused |
+| `{ kind: title as any as string }` | refused |
+| `self.opts.log.info.call(self.opts.log, { err }, …)` | refused |
+| `const l = opts.log; l.warn({ err }, …)` | **passed** |
+| `log.child({ err }).warn({}, …)` | **passed** |
+| `(log as any).warn({ err }, …)` | **passed** |
+| `function f(sink) { sink.warn({ err }, …) }` | **passed** |
+| `this["log"].warn({ err }, …)` | **passed** |
+| `function n(kind) { log.warn({ kind }, …) } n(err.message)` | **passed** |
+| `const what = err.message; log.warn({ what }, …)` | **passed** |
+| `{ [err.message]: 1 }` (computed key) | **passed** |
+| `{ note: kindNote(err.message, [""]) }` | **passed** |
+| `{ errCode: err.code }` (a third-party error's code) | **passed** |
+| `globalThis.console.log(err)` | **passed** |
+| `log.warn(errorLogFields(err), …)` (control) | allowed, as it should be |
+
+None of the shapes that passed is used in today's sources (searched for aliases, `.child(`, `as any).warn`, `["log"]`, `globalThis.console`).
+
+### Important
+
+**I3. `log-fields.test.ts:128-131` (`isLogger`) and `:194-198`: a logger reached any other way is not checked at all.**
+- The rule runs only when the receiver is spelled `log` or `logger`, or `….log` or `….logger`. `skip()` (`:132`) unwraps only parentheses and `!`.
+- So an alias (`const l = this.opts.log`), `log.child(…)`, `(log as any)`, `this["log"]`, and a logger handed to a function under another name all go unread. Each lets an error object through untouched.
+- Handing the logger on as a value is not refused either. `server.ts:235` (`log: app.log`) and `state.ts:414` (`new KeepAwake({ log: this.opts.log })`) work only because the receiving code happens to keep the name `log`.
+- **Smallest fix:**
+  1. Treat every call `<anything>.(fatal|error|warn|info|trace|debug)(…)` as a log call, whatever its receiver. Today the only other such calls are `zotero-sync-scheduler.ts:161,189` (`this.o.debug?.("…")`) and `port-memory.ts:86` (`opts.warn(PORT_NOT_REMEMBERED)`), and all three already pass the rule.
+  2. Refuse a logger reference (`log`, `logger`, `.log`, `.logger`) used other than as the receiver of a level call, or as the value of a property named `log`.
+  3. Unwrap `as` and `<T>` in `skip()`.
+  4. Refuse `.child(`.
+
+### Minor (6 new; Minors 2, 3 and 6 stay accepted)
+
+7. **The allow-list trusts a variable by its name** (`allowedValue`, `:138-144`; shorthand at `:173`).
+   - `kind`, `what` or `code` bound from an error's text passes.
+   - Today every value under these names is safe. I checked each call site:
+     - `kind` and `what`: every `startWork(…)` / `track(…, label)` label in `src` is a string literal (listed with the TypeScript parser: 29 calls). `transcriptions.ts:167,198` pass an id.
+     - `code`: `media.ts:535` reads an `ApiError`'s code; `keep-awake.ts:91` reads the exit status.
+     - `attempt`: a loop count (`libraries.ts:429`).
+     - `length`: `errors.length`.
+     - `signal`: "SIGTERM" or "SIGINT" (`main.ts:90`), or the child's exit signal.
+     - `when`: one of two literals.
+   - **Fix:** allow a NAMES identifier only as a property read or as a parameter of the enclosing function, or accept this and say it under "known limits" (the report already half says it).
+8. **A computed key passes:** `{ [err.message]: 1 }` (`:175`). **Fix:** refuse a `ComputedPropertyName`.
+9. **The guard does not read `kindNote`'s prefixes:** `kindNote(x, [""])` keeps any text. **Fix:** require the second argument to be an array of non-empty string literals, or a const naming one (`WATCH_WARNINGS`).
+10. **`code` is allowed from any receiver**, so a third-party error's free-text `code` passes. **Fix:** log `errCode` only through `errorLogFields` (its `APP_CODE` check), or name the receivers.
+11. **`globalThis.console.log(…)` passes** (`:183`: `console` as a property name is exempt). **Fix:** do not exempt it when the receiver is `globalThis`, `global` or `window`.
+12. **The find sink now drops a note that was logged before.** `storeInputs(…, deps.debug)` (`runner.ts:1525` → `import/common.ts:80`) notes "governance: consent.defaultLegalBasis.manual_upload is the old spelling…". It names nothing identifying. This is a small loss for diagnosis and changes nothing else. **Fix (optional):** add `"governance:"` to `findLog`'s prefixes.
+
+### `kindNote` and the nine changed calls
+- **The rule** (`errors.ts:308`): keep a note that starts with a known prefix, at most `max` characters; otherwise `undefined`, which pino leaves out. The prefixes match only the sinks' own notes:
+  - `find:`: kinds, `err.name`, a `FetchFileError` code;
+  - `bulk import`: as before;
+  - `zotero sync` and `zotero sync scheduler`: the runner's notes name kinds and the app's own history file;
+  - the index's one fixed sentence;
+  - the watched folders' two fixed sentences, `watch.ts:3017` and `watch-choices.ts:132`, which are the only two `onWarning` calls.
+- No note with an allowed prefix carries a project's text after the prefix today.
+- **The nine calls:**
+  - `` `${kind} failed` `` and `` `${what} failed` `` are now "work failed" and "background work failed", with `work: <label>`. No test reads the old messages (searched); the label is still there.
+  - `keep-awake`: same messages, same number of lines. Logging moved to where the failure is found; `failed()` only holds.
+  - `server.ts:235`: the same pino logger is handed on directly. No behaviour change.
+  - `main.ts:122`: a fixed text in place of the fixed `PORT_NOT_REMEMBERED`.
+  - Behaviour changes only in the log lines. The one loss is Minor 12.
+
+### I1, Minor 1, Minor 4
+- **I1:** `state.ts:1872` logs only `find:` notes. The test hands it an OpenAlex address note and reads the log (`import-log.test.ts`, 2/2).
+- **Minor 1:** `errors.ts:285-291`. A message that is not found in the stack gives no `at`; my probe is now a test.
+- **Minor 4:** `errCode` reaches the line. `media.test.ts` and `keep-awake.test.ts` read lines from the service's own logger, with its redaction.
+
+### Minor 5: the report's answer
+- The report says the shell echoes the service's stderr as `[service] …` (`lib.rs:97`) and writes no file. That is right.
+- It says a "The library service could not start:" line is taken as the reason shown in the error window, with its paths scrubbed (`service.rs:165-167`). That is right.
+- Two corrections:
+  1. `scrub_paths` works word by word on unquoted text. An unquoted absolute path with a space (`/Users/ana/Library Root/Projects/X`) is only partly replaced, so a folder's later words can still show. Node's system errors quote their paths, and quoted paths are replaced whole.
+  2. In the product, a start-up error comes before any library is opened. The shell does not pass `AO_LIBRARY` (`helper_env.rs`), and `reopenLast` is not awaited (`main.ts:113`). So a library's path reaches that message only in a development run with `AO_LIBRARY`. App settings paths can reach it.
+
+### Runs (single files, `nice -n 10`, one at a time, at 6f4760b)
+log-fields 11/11 · import-log 2/2 · keep-awake 6/6 · media 35/35 · event-errors 12/12 · capture-routes 11/11 · device-notices 17/17 · port-memory 10/10 · main 15/15 · move-finish 48/48 · downloads-routes 47/47 · transcription-list-routes 24/24 · find-routes 47/47 · find-browser-routes 44/44 · zotero-sync-routes 43/43 · `pnpm --filter @ao/library-service typecheck` ok.
+
+### Could not check
+- The shell's stderr on a real Mac launched from Finder.
+- A real find run reaching a look-up failure.
+- `server.test.ts`.

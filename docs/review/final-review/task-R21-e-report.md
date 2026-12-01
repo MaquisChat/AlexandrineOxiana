@@ -327,3 +327,43 @@ The same spans are replaced before and after; only codes differ. No existing tes
 - typecheck @ao/core, @ao/library, @ao/library-service, @ao/ui: no errors
 - No CSS was touched, so `lint:css` and `lint:colours` were not run.
 - **Refused:** a permission check refused my removal of my own scratch copies and probes, so they were not deleted. They are in this session's private scratchpad, not a shared folder: pn-i1.ts, pn-i2.ts, naming-i2.ts, pn-m2.ts, pe-m7.ts, fg-full.ts, probe-i1.ts, probe-table.ts, runs.sh and runs.out. They are left for the owner to delete.
+
+# Second fix (R783)
+
+Commit 524eb52 on r21-e-names (from 58989d5). Not pushed.
+
+## What changed
+- `packages/core/src/participant-names.ts:618-626` (`chooseCode`): the exact candidate (`exactCode`) is checked first again, as at the base; the source's own participant (`ownCode`) decides a lone word only when no candidate is exact; then `codeByWords`, then the folded match. Doc comment updated. `ownCode` is unchanged.
+
+## Rows (lone words; folder name and citation give the same code at each column)
+| Text | Map | Source's own participant | Before (58989d5) | After (524eb52) | Base (7a7125e) |
+|---|---|---|---|---|---|
+| Santos | {Santos→P-001, María Santos→P-002} | María Santos, P-002 | P-002 | P-001 | P-001 |
+| SANTOS | same | P-002 | P-002 | P-001 | P-001 |
+| Santós | {Santós→P-001, María Santos→P-002} | María Santos, P-002 | P-002 | P-001 | P-001 |
+| Peña | {Ana Pena→P-002, Peña→P-001} | Ana Pena, P-002 | P-002 | P-001 | P-001 |
+| Pena | {Pena→P-001, Ana Peña→P-002} | Ana Peña, P-002 | P-002 | P-001 | P-001 |
+| Rosa | {Rosa→P-001, Rosa María Pérez→P-002} | Rosa María Pérez, P-002 | P-002 | P-001 | P-001 |
+| Rosa | {Rosa→P-001, Rosa Pérez→P-002} | Rosa Pérez, P-002 | P-002 | P-001 | P-001 |
+| Cocinera / cocinera | {Cocinera→P-001, @cocinera→P-002} | @cocinera, P-002 | P-002 | P-001 | P-001 |
+
+The ruled examples stay the own participant's code (existing tests, untouched, green): "Entrevista con Lucía" in Lucia Lopez's interview, "Los García de Sevilla" / "La familia García" by Luis Garcia, "La familia Peña" by Ana Pena (all P-002). "Maria Lopez" (I1) stays P-001 in both maps.
+
+## Tests added (each seen failing first: every assertion gave P-002, checked one by one with soft assertions, then restored)
+- `packages/core/src/citation/citation.test.ts:1295` "R783: a lone word spelled exactly as another participant's WHOLE name is that participant's code, even in the source's own participant's source (as before R773)" (citation titles, all rows above).
+- `packages/library/src/repo/pseudonyms.test.ts:172` same name (the folder-name list from `participantNames`, all rows above).
+
+## Existing test changed
+- `packages/core/src/naming.test.ts:863`, in "(ii) where the source's own participant is not a candidate, the exact spelling picks the code of a lone family name": `pseudonymize("Peña y Pena", two, ["P-002"])` now expects "P-001 y P-002" (the base's answer), was "P-002 y P-002".
+
+## Rows left (the base's citation disagreed with its folder name) — not mended
+The reviewer's table has three such rows (the coordinator's brief says two; all are listed). Each now prints the source's own code in both places (probed, probe removed):
+- "Santos", {Santós→P-001, María Santos→P-002}, by María Santos: base P-002 folder / P-001 citation; now P-002 / P-002.
+- "Pena", {Ana Pena→P-002, Peña→P-001}, by Ana Pena: base P-002 / P-001; now P-002 / P-002.
+- "Peña", {Pena→P-001, Ana Peña→P-002}, by Ana Peña: base P-002 / P-001; now P-002 / P-002.
+
+## The limits note (Fieldwork.tsx:384)
+True for the case it describes: when two participants' names differ only in accents ("Ana Peña"/"Ana Pena", "Lucía"/"Lucia …", "García"/"Garcia", Hương, Işık, Nguyễn rows), a first or family name alone is a word of those names, no candidate is an exact whole name, and the own participant's code is given (the existing tests pass untouched). One edge: where a participant's WHOLE recorded name is the single word itself ({Peña→P-001, Pena→P-002}, the test at naming.test.ts:863), the exact spelling now wins, as at the base and as ruled, so "Peña" in P-002's source is P-001. Whether that counts as "a family name alone" is for the coordinator; I did not reword the note.
+
+## Runs (single files, nice 10)
+core naming 119/119, citation 129/129; library pseudonyms 23/23, bibliography 33/33, refman-participants 17/17, project-export 20/20; service fieldwork-governance 26/26; typecheck @ao/core and @ao/library clean.
