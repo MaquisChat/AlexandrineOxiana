@@ -157,6 +157,9 @@ export interface Participant {
   consentIds: string[];
 }
 
+/** FR-677: two participants whose names fold alike, as their two codes and nothing else (R773, I3; said, nothing is merged). */
+export type LikelyPair = [string, string];
+
 export interface Session {
   id: string;
   date: string;
@@ -300,7 +303,7 @@ export function governanceApi(client: ApiClient) {
     libraryAudit: (opts: { limit?: number; before?: number } = {}) => r<LibraryAuditPage>("GET", "/libraries/audit", { query: { limit: opts.limit, before: opts.before } }),
     verifyLibraryAudit: () => r<LibraryAuditCheck>("GET", "/libraries/audit/verify"),
 
-    participants: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ participants: Participant[]; complete: boolean }>("GET", `${p(projectId)}/participants`, o),
+    participants: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ participants: Participant[]; complete: boolean; likelyPairs?: LikelyPair[] }>("GET", `${p(projectId)}/participants`, o),
     sessions: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ sessions: Session[]; complete: boolean }>("GET", `${p(projectId)}/sessions`, o),
     consents: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ consents: ConsentRecord[]; complete: boolean }>("GET", `${p(projectId)}/consents`, o),
     /** Without a code the service gives the next `P-NNN`. */

@@ -3,7 +3,7 @@ import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDIN
 import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
+import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, likelyPairs, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import type { Annotation, Asset, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
@@ -92,7 +92,7 @@ import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetai
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
 import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
-import { loadPseudonyms, participantCodeOf } from "./pseudonyms.js";
+import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
@@ -1730,6 +1730,17 @@ export async function projectPseudonymMap(repo: Repo, projectId: string): Promis
   const st = core.state(projectId);
   if (!core.encrypted(st)) return new Map();
   return loadPseudonyms(core, st);
+}
+
+/**
+ * FR-677: the likely pairs among `participants` (read unlocked by the caller): two codes whose names fold alike
+ * (core's `likelyPairs`), from the pseudonym map and the participants' whole names. Each pair is the two codes only
+ * (R773, I3): no name or key of the map. Computed on each call, kept nowhere, logged nowhere; nothing is merged or
+ * changed. A project locked meanwhile refuses as locked (its map cannot be read).
+ */
+export async function likelyParticipantPairs(repo: Repo, projectId: string, participants: readonly Participant[]): Promise<Array<[string, string]>> {
+  const map = await projectPseudonymMap(repo, projectId);
+  return likelyPairs([...map, ...participantWholeNames(participants)]);
 }
 
 export type { RepoOptions };

@@ -571,7 +571,8 @@ async function writeNewSource(
     // The project's participant names (the map, the participants' name details) and every name
     // form of each creator, the list citations use too (R387 d); pseudonymize() matches the longest first.
     const text = participantNames(map, data.participants, draft.creators.map((c, i) => ({ creator: c, code: codes[i] })));
-    title = pseudonymize(title, text);
+    // R773 I2: a lone given or family name of the source's own participants takes their code first.
+    title = pseudonymize(title, text, codes.filter((c): c is string => c !== undefined));
   }
   const folderBase = sourceFolderName({ dateOrYear: folderDate(draft, provenance), primaryCreator: creator, shortTitle: title, shortId: short });
   const sourcesDir = `${st.rel}/Sources`;

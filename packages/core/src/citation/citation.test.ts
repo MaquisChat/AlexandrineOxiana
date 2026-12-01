@@ -19,6 +19,7 @@ import type { Creator, SourceFile, SourceType } from "../model/source.js";
 import type { MultiText } from "../model/text.js";
 import type { Participant } from "../model/fieldwork.js";
 import { newId } from "../ids.js";
+import { pseudonymize } from "../naming.js";
 import {
   ParticipantCodeMissingError,
   UnknownStyleError,
@@ -439,6 +440,25 @@ describe("review round 1 (R88 I1, I2): participant names are matched however the
     expect(() => toCslItem(s, { citationLanguage: "en", translatedTitles: "off", script: "original" })).toThrow(ParticipantCodeMissingError);
     const researcher = source("interview", mt(["en", "original", "T"]), [{ role: "interviewer", given: "Ana", family: "Castillo" }], { participantIds: [PARTICIPANT.id] });
     expect(toCslItem(researcher, { ...OPTS, pseudonyms: new Map([["@someone", "P-001"]]) }).interviewer).toEqual([{ family: "Castillo", given: "Ana" }]);
+  });
+
+  it("R773 (FR-689): the refusal says which case it is: no name recorded at all, or a creator truly without a code", () => {
+    const reasonOf = (f: () => unknown): string | undefined => {
+      try {
+        f();
+      } catch (e) {
+        return e instanceof ParticipantCodeMissingError ? e.reason : "other";
+      }
+      return undefined;
+    };
+    const none = source("interview", mt(["en", "original", "T"]), [{ role: "interviewer", given: "Ana", family: "Castillo" }], { participantIds: [PARTICIPANT.id] });
+    expect(reasonOf(() => toCslItem(none, { ...OPTS, pseudonyms: new Map() }))).toBe("no-names");
+    expect(reasonOf(() => toCslItem(none, { citationLanguage: "en", translatedTitles: "off", script: "original" }))).toBe("no-names");
+    const uncoded = source("interview", mt(["en", "original", "T"]), [{ role: "interviewee", given: "Jane", family: "Doe" }], { participantIds: [PARTICIPANT.id] });
+    expect(reasonOf(() => toCslItem(uncoded, { ...OPTS, pseudonyms: new Map([["@someone", "P-001"]]) }))).toBe("no-code");
+    expect(reasonOf(() => toCslItem(uncoded, { ...OPTS, requireParticipantCodes: true, pseudonyms: new Map([["@someone", "P-001"]]) }))).toBe("no-code");
+    // The message is unchanged in both cases.
+    expect(new ParticipantCodeMissingError("no-names").message).toBe(new ParticipantCodeMissingError().message);
   });
 
   it("R89: a source with participants and no pseudonym map fails closed, even without creators", () => {
@@ -1208,5 +1228,120 @@ describe("R440 (e): a whole name is found even where a run of the same letters w
     const item = toCslItem(source("webpage", mt(["es", "original", "A page"]), [{ role: "author", given: "Pedro", family: "Fernández, Lucía" }]), { ...OPTS, pseudonyms: map });
     expect(JSON.stringify(item.author)).not.toContain("Lucía");
     expect(JSON.stringify(item.author)).toContain("P-005");
+  });
+});
+
+describe("FR-698: the exact choice of R416 reaches separate name details and a lone family name, in the citation", () => {
+  const story = (t: string, creators: Creator[], map: ReadonlyMap<string, string>, extra: Partial<SourceFile["source"]> = {}) =>
+    toCslItem(source("interview", mt(["es", "original", t]), creators, extra), { ...OPTS, pseudonyms: map });
+
+  it("(i) P-001 recorded by separate details: 'Ana Peña' is P-001, 'Ana Pena' is P-002", () => {
+    const details = new Map([["Ana", "P-001"], ["Peña", "P-001"], ["Ana Pena", "P-002"]]);
+    const by = [{ role: "author" as const, given: "Wei", family: "Chen" }];
+    expect(story("Entrevista a Ana Peña", by, details).title).toBe("Entrevista a P-001");
+    expect(story("Entrevista a Ana Pena", by, details).title).toBe("Entrevista a P-002");
+    const mirror = new Map([["Ana", "P-001"], ["Pena", "P-001"], ["Ana Peña", "P-002"]]);
+    expect(story("Entrevista a Ana Pena", by, mirror).title).toBe("Entrevista a P-001");
+    expect(story("Entrevista a Ana Peña", by, mirror).title).toBe("Entrevista a P-002");
+  });
+
+  it("R773 I1: 'Maria Lopez' in a title is María López's code, not that of a participant whose words lie in several names", () => {
+    const by = [{ role: "author" as const, given: "Wei", family: "Chen" }];
+    const pooled = new Map([["María López", "P-001"], ["Maria Ruiz", "P-002"], ["@lopez.fan", "P-002"]]);
+    expect(story("Entrevista a Maria Lopez", by, pooled).title).toBe("Entrevista a P-001");
+    const inside = new Map([["María López", "P-001"], ["Maria Ruiz Lopez", "P-002"]]);
+    expect(story("Entrevista a Maria Lopez", by, inside).title).toBe("Entrevista a P-001");
+  });
+
+  it("R773 I2: a lone family name in a source by Ana Pena is her own code, 'Peña' and 'Pena' alike; and the mirror image", () => {
+    const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
+    const item = story("La familia Peña; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Pena" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-002" }]);
+    expect(item.title).toBe("La familia P-002; P-002 y P-002");
+    const mirror = story("La familia Pena; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Peña" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(mirror.author).toEqual([{ literal: "P-001" }]);
+    expect(mirror.title).toBe("La familia P-001; P-001 y P-001");
+    // A whole name is still chosen exactly in her source.
+    expect(story("Ana Peña y Ana Pena", [{ role: "interviewee", given: "Ana", family: "Pena" }], map, { participantIds: [PARTICIPANT.id] }).title).toBe("P-001 y P-002");
+  });
+
+  it("R773 I2: a given name alone in the interviewee's own interview is her code, though another participant's spelling is exact", () => {
+    const map = new Map([["Lucía Fernández", "P-001"], ["Lucia Lopez", "P-002"]]);
+    const item = story("Entrevista con Lucía", [{ role: "interviewee", given: "Lucia", family: "Lopez" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-002" }]);
+    expect(item.title).toBe("Entrevista con P-002");
+    // And in Lucía Fernández's interview, "Lucia" is hers.
+    const hers = story("Entrevista con Lucia", [{ role: "interviewee", given: "Lucía", family: "Fernández" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(hers.title).toBe("Entrevista con P-001");
+  });
+
+  it("R773 I2: a family name alone in a source by Luis Garcia is his code, not Ana García's", () => {
+    const map = new Map([["Ana García", "P-001"], ["Luis Garcia", "P-002"]]);
+    const item = story("Los García de Sevilla", [{ role: "interviewee", given: "Luis", family: "Garcia" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-002" }]);
+    expect(item.title).toBe("Los P-002 de Sevilla");
+  });
+
+  it("R773 I2: where the source's own participant is not a candidate, the exact spelling picks between two others", () => {
+    const map = new Map([["Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
+    const item = story("La familia Peña; Peña y Pena", [{ role: "interviewee", given: "Wei", family: "Chen" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-003" }]);
+    expect(item.title).toBe("La familia P-001; P-001 y P-002");
+    // A lone family name that is a word of another's whole name (FR-698 ii), in a source by someone else.
+    const words = new Map([["Ana Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
+    expect(story("La familia Peña; Pena", [{ role: "interviewee", given: "Wei", family: "Chen" }], words, { participantIds: [PARTICIPANT.id] }).title).toBe("La familia P-001; P-002");
+  });
+
+  it("R783: a lone word spelled exactly as another participant's WHOLE name is that participant's code, even in the source's own participant's source (as before R773)", () => {
+    const own = { participantIds: [PARTICIPANT.id] };
+    const maria = [{ role: "interviewee" as const, given: "María", family: "Santos" }];
+    const santos = new Map([["Santos", "P-001"], ["María Santos", "P-002"]]);
+    expect(story("La familia Santos", maria, santos, own).title).toBe("La familia P-001");
+    expect(story("LA FAMILIA SANTOS", maria, santos, own).title).toBe("LA FAMILIA P-001");
+    expect(story("La familia Santós", maria, new Map([["Santós", "P-001"], ["María Santos", "P-002"]]), own).title).toBe("La familia P-001");
+    const pena = [{ role: "interviewee" as const, given: "Ana", family: "Pena" }];
+    expect(story("La familia Peña", pena, new Map([["Ana Pena", "P-002"], ["Peña", "P-001"]]), own).title).toBe("La familia P-001");
+    const penya = [{ role: "interviewee" as const, given: "Ana", family: "Peña" }];
+    expect(story("La familia Pena", penya, new Map([["Pena", "P-001"], ["Ana Peña", "P-002"]]), own).title).toBe("La familia P-001");
+    expect(story("Rosa habla", [{ role: "interviewee", given: "Rosa María", family: "Pérez" }], new Map([["Rosa", "P-001"], ["Rosa María Pérez", "P-002"]]), own).title).toBe("P-001 habla");
+    expect(story("Rosa habla", [{ role: "interviewee", given: "Rosa", family: "Pérez" }], new Map([["Rosa", "P-001"], ["Rosa Pérez", "P-002"]]), own).title).toBe("P-001 habla");
+    const cocinera = new Map([["Cocinera", "P-001"], ["@cocinera", "P-002"]]);
+    const handle = [{ role: "uploader" as const, literal: "@cocinera", handle: "@cocinera" }];
+    expect(story("La Cocinera y la cocinera", handle, cocinera, own).title).toBe("La P-001 y la P-001");
+  });
+});
+
+describe("FR-699 (a): the citation codes a Turkish name in capitals as the participant it spells", () => {
+  it("a creator 'IŞIK YILMAZ' is Işık Yılmaz, not Isik Yilmaz, in either order of the map", () => {
+    for (const map of [new Map([["Isik Yilmaz", "P-002"], ["Işık Yılmaz", "P-001"]]), new Map([["Işık Yılmaz", "P-001"], ["Isik Yilmaz", "P-002"]])]) {
+      const item = toCslItem(source("webpage", mt(["tr", "original", "IŞIK YILMAZ ile söyleşi"]), [{ role: "author", literal: "IŞIK YILMAZ" }]), { ...OPTS, pseudonyms: map });
+      expect(item.author).toEqual([{ literal: "P-001" }]);
+      expect(item.title).toBe("P-001 ile söyleşi");
+    }
+  });
+});
+
+describe("R773 (Minors 4, 5): the limits note on the participants screen holds against the code", () => {
+  const by = [{ role: "author" as const, given: "Wei", family: "Chen" }];
+  const title = (t: string, map: ReadonlyMap<string, string>) => toCslItem(source("webpage", mt(["en", "original", t]), by), { ...OPTS, pseudonyms: map }).title;
+
+  it("point 2: a name of three letters or fewer, alone or in a pair ('Li', 'Li Na' out of 'Wang Li Na'), may be left as written", () => {
+    const map = new Map([["Wang Li Na", "P-001"]]);
+    expect(title("Li and Li Na talk", map)).toBe("Li and Li Na talk");
+    expect(title("Wang Li Na talks", map)).toBe("P-001 talks");
+  });
+
+  it("point 3: a Korean name written with a space between every syllable is not replaced, in a title or a file name", () => {
+    const map = new Map([["김민수", "P-001"]]);
+    expect(title("김 민 수 인터뷰", map)).toBe("김 민 수 인터뷰");
+    expect(pseudonymize("김 민 수 인터뷰", map)).toBe("김 민 수 인터뷰");
+    expect(title("김민수 인터뷰", map)).toBe("P-001 인터뷰");
+    expect(pseudonymize("김 민수 인터뷰", map)).toBe("P-001 인터뷰");
+  });
+
+  it("the added point: a first or family name alone, two participants' names differing only in accents, is given the source's own participant's code", () => {
+    const map = new Map([["Lucía Fernández", "P-001"], ["Lucia Lopez", "P-002"]]);
+    const own = toCslItem(source("interview", mt(["es", "original", "Entrevista con Lucía"]), [{ role: "interviewee", given: "Lucia", family: "Lopez" }], { participantIds: [PARTICIPANT.id] }), { ...OPTS, pseudonyms: map });
+    expect(own.title).toBe("Entrevista con P-002");
   });
 });

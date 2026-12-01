@@ -89,8 +89,14 @@ export interface ToCslOptions {
   requireParticipantCodes?: boolean;
 }
 
+/**
+ * Why a source cannot be cited (R773, FR-689): `no-names` — it has participants and no participant's name is
+ * recorded to replace (the list of names is empty); `no-code` — a creator other than the interviewer truly has no code.
+ */
+export type ParticipantCodeMissingReason = "no-names" | "no-code";
+
 export class ParticipantCodeMissingError extends Error {
-  constructor() {
+  constructor(readonly reason: ParticipantCodeMissingReason = "no-code") {
     super("A creator of this source has no participant code, so it cannot be cited in this project");
     this.name = "ParticipantCodeMissingError";
   }
@@ -198,8 +204,9 @@ function codeFor(c: Creator, map: ReadonlyMap<string, string>): string | undefin
  * names are always replaced, even where the word means something else ("Rose gardens"):
  * over-scrubbing a title is the fail-safe side (R88).
  */
-function scrubText(text: string, names: NameSet): string {
-  return scrubNames(text, names, { bareMinLength: 4 });
+function scrubText(text: string, names: NameSet, own: ReadonlySet<string>): string {
+  // R773 I2: a lone given or family name of the source's own (coded) creators takes their code first.
+  return scrubNames(text, names, own.size ? { bareMinLength: 4, own } : { bareMinLength: 4 });
 }
 
 /**
@@ -315,7 +322,7 @@ export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
   // Sources linked to participants fail closed: every creator but the interviewer needs a code (R88 I2).
   const requireCodes = opts.requireParticipantCodes === true || s.participantIds.length > 0;
   // Participants but no pseudonym map to code them with: nothing about them can be cited safely (R89).
-  if (s.participantIds.length > 0 && keys.size === 0) throw new ParticipantCodeMissingError();
+  if (s.participantIds.length > 0 && keys.size === 0) throw new ParticipantCodeMissingError("no-names");
   let anyCoded = false;
   // Every creator's code first, so that a creator who is not a participant can be read against the
   // whole names of every coded creator, wherever it stands in the list (R420 a).
@@ -323,7 +330,7 @@ export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
   for (const [i, c] of s.creators.entries()) {
     const code = codes[i];
     if (code) forms.push(...nameForms(c, code));
-    else if (requireCodes && c.role !== "interviewer" && creatorForms(c).length > 0) throw new ParticipantCodeMissingError();
+    else if (requireCodes && c.role !== "interviewer" && creatorForms(c).length > 0) throw new ParticipantCodeMissingError("no-code");
   }
   const whole: NameSet = { map, forms, noSingleNames: true };
   const lookForWhole = keys.size > 0 || forms.length > 0;
@@ -346,7 +353,8 @@ export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
     (item[role] ??= []).push(name);
   }
   const names: NameSet = { map, forms };
-  const scrub = (text: string) => (keys.size || forms.length ? scrubText(text, names) : text);
+  const own = new Set(codes.filter((c): c is string => c !== undefined));
+  const scrub = (text: string) => (keys.size || forms.length ? scrubText(text, names, own) : text);
 
   const title = pickTitle(s.title, opts, true);
   if (title.value) item.title = scrub(title.value);

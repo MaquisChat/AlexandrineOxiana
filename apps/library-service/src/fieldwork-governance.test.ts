@@ -436,3 +436,61 @@ describe("every route that takes a path takes only an absolute path of this comp
     await refused("POST", "/libraries", (p) => ({ path: p, name: "x" }), '"path" must be an absolute path.');
   });
 });
+
+describe("R773 (FR-689): the formatted bibliography and 'copy as citation' say the true reason", () => {
+  it("no name recorded in the project: its own sentence; a participant truly without a code: the existing one", async () => {
+    const { toApiError } = await import("./errors.js");
+    const { ParticipantCodeMissingError } = await import("@ao/core");
+    const noNames = toApiError(new ParticipantCodeMissingError("no-names"));
+    expect([noNames.status, noNames.code, noNames.message]).toEqual([
+      409,
+      "CONFLICT",
+      "A participant in these sources has no name recorded in this project yet, so the app cannot tell which names to replace, and they cannot be cited.",
+    ]);
+    for (const err of [new ParticipantCodeMissingError("no-code"), new ParticipantCodeMissingError()]) {
+      const e = toApiError(err);
+      expect([e.status, e.code, e.message]).toEqual([409, "CONFLICT", "A participant in these sources has no participant code yet, so they cannot be cited."]);
+    }
+  });
+});
+
+describe("FR-677: the participants' list says the likely pairs; nothing is merged", () => {
+  it("two participants whose names differ only in accents are a pair, with both codes and names; one who merely shares a first name is not", async () => {
+    const a = (await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucía Fernández" } } })).json;
+    const b = (await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucia Fernandez" } } })).json;
+    await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucía Gómez" } } });
+    const r = await call({ url: `/projects/${pid}/participants` });
+    expect(r.status, r.body).toBe(200);
+    // R773 (I3): each pair is two codes and nothing else (no name, no key of the pseudonym map).
+    expect(r.json.likelyPairs).toEqual([[a.code, b.code]]);
+    expect(JSON.stringify(r.json.likelyPairs)).not.toContain("Luc");
+    expect(r.json.participants).toHaveLength(3);
+    // Sessions and consents carry no such field.
+    expect((await call({ url: `/projects/${pid}/sessions` })).json.likelyPairs).toBeUndefined();
+  });
+
+  it("an encrypted project, locked: no pair is said (nothing identifying is handed out)", async () => {
+    // R773 (Minor 1): the participants are made through sources, so the pseudonym map holds their names and the pairs
+    // come from it: computing them while locked (without the route's guard) would read the map and fail this test.
+    const gov = FIELD_GOV.replace("pseudonymizeFileNames: false", "pseudonymizeFileNames: true");
+    const enc = await call({ method: "POST", url: "/projects", body: { name: "Enc", governanceYaml: gov, encryption: { enabled: true, passphrase: "correct horse battery staple" } } });
+    expect(enc.status, enc.body).toBe(200);
+    const eid = enc.json.project.id as string;
+    const repo = svc.state.session!.repo;
+    for (const [given, family] of [["Lucía", "Fernández"], ["Lucia", "Fernandez"]] as const) {
+      await repo.createSource(eid, { ...draft(), creators: [{ role: "interviewee", given, family }] }, [], {
+        provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "0" }, fileHashes: {}, legal: { status: "consented" }, identifiable: true },
+      });
+    }
+    const open = (await call({ url: `/projects/${eid}/participants` })).json;
+    expect(open.participants.map((x: { code: string }) => x.code)).toEqual(["P-001", "P-002"]);
+    expect(open.participants.every((x: { details?: Record<string, string> }) => Object.keys(x.details ?? {}).length === 0)).toBe(true);
+    expect(open.likelyPairs).toEqual([["P-001", "P-002"]]);
+    expect((await call({ method: "POST", url: `/projects/${eid}/lock`, body: {} })).status).toBe(200);
+    const locked = await call({ url: `/projects/${eid}/participants` });
+    expect(locked.status, locked.body).toBe(200);
+    expect(locked.json.complete).toBe(false);
+    expect(locked.json.likelyPairs).toEqual([]);
+    expect(locked.body).not.toContain("Fern");
+  });
+});

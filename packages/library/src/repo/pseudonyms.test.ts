@@ -1,12 +1,12 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { newId, type Creator, type Participant } from "@ao/core";
+import { newId, pseudonymize, type Creator, type Participant } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { encryptBytes } from "./io.js";
 import type { Tx } from "./mutate.js";
-import { assignCodes, creatorKey } from "./pseudonyms.js";
-import { projectDataKey, pseudonymCodeFor } from "./repo.js";
+import { assignCodes, creatorKey, participantCodeOf, participantNames, participantWholeNames } from "./pseudonyms.js";
+import { likelyParticipantPairs, projectDataKey, pseudonymCodeFor } from "./repo.js";
 import type { ProjectJson } from "./state.js";
 
 /** `assignCodes` on its own: a project holding the participants of `codes`, and a recording change. */
@@ -146,5 +146,106 @@ describe("R440 (d): a handle with nothing visible in it is no handle", () => {
     const r = codesFor([{ role: "uploader", handle: "\u200B" }, { role: "uploader", handle: "\u2060" }], new Map(), []);
     expect(r.codes).toEqual([undefined, undefined]);
     expect(r.all).toHaveLength(0);
+  });
+});
+
+describe("FR-698: the folder-name list carries the exact choice to separate name details and a lone family name", () => {
+  const ana = (details: Record<string, string>): Participant => ({ id: newId(), projectId: newId(), code: "P-001", details, consentIds: [] });
+
+  it("(i) P-001 recorded by first and last name: 'Ana Peña' is P-001, 'Ana Pena' P-002; and the mirror image", () => {
+    const list = participantNames(new Map([["Ana Pena", "P-002"]]), [ana({ firstName: "Ana", lastName: "Peña" })]);
+    expect(pseudonymize("Entrevista a Ana Peña", list)).toBe("Entrevista a P-001");
+    expect(pseudonymize("Entrevista a Ana Pena", list)).toBe("Entrevista a P-002");
+    const mirror = participantNames(new Map([["Ana Peña", "P-002"]]), [ana({ firstName: "Ana", lastName: "Pena" })]);
+    expect(pseudonymize("Entrevista a Ana Pena", mirror)).toBe("Entrevista a P-001");
+    expect(pseudonymize("Entrevista a Ana Peña", mirror)).toBe("Entrevista a P-002");
+  });
+
+  it("R773 I2: a source by Ana Pena (P-002): 'Peña' and 'Pena' alone are her own code; and the mirror image", () => {
+    const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
+    const byPena = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Pena" }, code: "P-002" }]);
+    expect(pseudonymize("Peña y Pena hablan", byPena, ["P-002"])).toBe("P-002 y P-002 hablan");
+    const byPenya = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Peña" }, code: "P-001" }]);
+    expect(pseudonymize("Peña y Pena hablan", byPenya, ["P-001"])).toBe("P-001 y P-001 hablan");
+  });
+
+  it("R783: a lone word spelled exactly as another participant's WHOLE name is that participant's code, even in the source's own participant's source (as before R773)", () => {
+    const list = (map: ReadonlyMap<string, string>, creator: Creator) => participantNames(map, [], [{ creator, code: "P-002" }]);
+    const maria: Creator = { role: "interviewee", given: "María", family: "Santos" };
+    const santos = list(new Map([["Santos", "P-001"], ["María Santos", "P-002"]]), maria);
+    expect(pseudonymize("La familia Santos", santos, ["P-002"])).toBe("La familia P-001");
+    expect(pseudonymize("LA FAMILIA SANTOS", santos, ["P-002"])).toBe("LA FAMILIA P-001");
+    expect(pseudonymize("La familia Santós", list(new Map([["Santós", "P-001"], ["María Santos", "P-002"]]), maria), ["P-002"])).toBe("La familia P-001");
+    const pena = list(new Map([["Ana Pena", "P-002"], ["Peña", "P-001"]]), { role: "interviewee", given: "Ana", family: "Pena" });
+    expect(pseudonymize("La familia Peña", pena, ["P-002"])).toBe("La familia P-001");
+    const penya = list(new Map([["Pena", "P-001"], ["Ana Peña", "P-002"]]), { role: "interviewee", given: "Ana", family: "Peña" });
+    expect(pseudonymize("La familia Pena", penya, ["P-002"])).toBe("La familia P-001");
+    const rosaMaria = list(new Map([["Rosa", "P-001"], ["Rosa María Pérez", "P-002"]]), { role: "interviewee", given: "Rosa María", family: "Pérez" });
+    expect(pseudonymize("Rosa habla", rosaMaria, ["P-002"])).toBe("P-001 habla");
+    const rosa = list(new Map([["Rosa", "P-001"], ["Rosa Pérez", "P-002"]]), { role: "interviewee", given: "Rosa", family: "Pérez" });
+    expect(pseudonymize("Rosa habla", rosa, ["P-002"])).toBe("P-001 habla");
+    const cocinera = list(new Map([["Cocinera", "P-001"], ["@cocinera", "P-002"]]), { role: "uploader", literal: "@cocinera", handle: "@cocinera" });
+    expect(pseudonymize("La Cocinera y la cocinera", cocinera, ["P-002"])).toBe("La P-001 y la P-001");
+  });
+});
+
+describe("R773 I2: a folder name gives a lone name the code of the participant the source belongs to", () => {
+  let kit: Kit;
+  beforeEach(async () => {
+    kit = await makeKit("ao-own-");
+  });
+  afterEach(async () => {
+    await kit.close();
+  });
+
+  it("'La familia García' in a source by Luis Garcia is his code, not Ana García's", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    const ana = await addSource(kit, p, { type: "interview", title: "Entrevista", identifiable: true, creators: [{ role: "interviewee", given: "Ana", family: "García" }] });
+    expect(ana.source.folder).toContain("P-001 - Entrevista");
+    const luis = await addSource(kit, p, { type: "interview", title: "La familia García", identifiable: true, creators: [{ role: "interviewee", given: "Luis", family: "Garcia" }] });
+    expect(luis.source.folder).toContain("P-002 - La familia P-002");
+    expect(luis.source.folder).not.toContain("García");
+  });
+});
+
+describe("FR-699 (a): the Turkish I's are alike only where text is matched; who is the same person is unchanged", () => {
+  it("'IŞIK' is replaced as Işık in text, but is not found as the participant 'ışık' by the identity look-up", () => {
+    const map = new Map([["ışık", "P-001"], ["Isik", "P-002"]]);
+    expect(pseudonymize("IŞIK anlatıyor", map)).toBe("P-001 anlatıyor");
+    expect(participantCodeOf(map, "IŞIK")).toBeUndefined();
+    expect(participantCodeOf(map, "ISIK")).toBe("P-002");
+    expect(participantCodeOf(map, "ışık")).toBe("P-001");
+  });
+});
+
+describe("FR-677: the likely pairs of a project's participants are said where the names are; nothing is merged", () => {
+  let kit: Kit;
+  beforeEach(async () => {
+    kit = await makeKit("ao-pairs-");
+  });
+  afterEach(async () => {
+    await kit.close();
+  });
+
+  it("a participant's whole names from its details: a full name, a handle, and first and last name joined; never a part alone", () => {
+    const p: Participant = { id: newId(), projectId: newId(), code: "P-001", consentIds: [], details: { fullName: "Lucía Fernández", firstName: "Lucía", lastName: "Fernández", handle: "@lucia.f", phone: "600" } };
+    expect(participantWholeNames([p])).toEqual([["Lucía Fernández", "P-001"], ["@lucia.f", "P-001"], ["Lucía Fernández", "P-001"]]);
+  });
+
+  it("two creators whose names differ only in accents, and a handle against a name: two participants, said as pairs; nothing is changed", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    await addSource(kit, p, { type: "interview", title: "One", identifiable: true, creators: [{ role: "interviewee", given: "Lucía", family: "Fernández" }] });
+    await addSource(kit, p, { type: "interview", title: "Two", identifiable: true, creators: [{ role: "interviewee", given: "Lucia", family: "Fernandez" }] });
+    await addSource(kit, p, { type: "social-post", title: "Three", identifiable: true, creators: [{ role: "uploader", literal: "@maria.cocina", handle: "@maria.cocina" }] });
+    await addSource(kit, p, { type: "interview", title: "Four", identifiable: true, creators: [{ role: "interviewee", given: "Maria", family: "Cocina" }] });
+    await addSource(kit, p, { type: "interview", title: "Five", identifiable: true, creators: [{ role: "interviewee", given: "Maria", family: "Lopez" }] });
+    const before = await kit.repo.getFieldwork(p.id);
+    expect(before.participants.map((x) => x.code)).toEqual(["P-001", "P-002", "P-003", "P-004", "P-005"]);
+    // R773 (I3): two codes per pair, and nothing else.
+    expect(await likelyParticipantPairs(kit.repo, p.id, before.participants)).toEqual([
+      ["P-001", "P-002"],
+      ["P-003", "P-004"],
+    ]);
+    expect((await kit.repo.getFieldwork(p.id)).participants).toEqual(before.participants);
   });
 });

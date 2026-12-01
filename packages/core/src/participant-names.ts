@@ -118,11 +118,17 @@ export function identityKey(s: string): string {
     .trim()
     .replace(/(.) (?=(.))/gsu, (m, a: string, b: string) => (joinsStrict(a, b) ? a : m));
 }
+/**
+ * FR-699 (a): a strict key (or strict word) with the Turkish I's made alike — "i" + combining dot
+ * (İ lowercased) and the dotless "ı" read as "i" — so "IŞIK", "Işık" and "ışık" say one name where
+ * TEXT is matched against a name. Never used to decide who a person is (`identityKey` is unchanged).
+ */
+const looseI = (k: string): string => k.replace(/i\u0307/gu, "i").replace(/ı/gu, "i");
 /** A name as written, for the first comparison of R427 a: NFC, the ends trimmed. */
 const asWritten = (s: string): string => s.normalize("NFC").trim();
-/** The strict words of a name (NFKC, lowercase, invisible characters removed; accents kept), aligned with `words`. */
+/** The strict words of a name (NFKC, lowercase, invisible characters removed; accents kept; the Turkish I's alike, FR-699 a), aligned with `words`. */
 const strictWords = (s: string): string[] =>
-  s.normalize("NFKC").toLowerCase().replace(IGNORABLE, "").split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean);
+  s.normalize("NFKC").toLowerCase().replace(IGNORABLE, "").split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean).map(looseI);
 /** A span's strict letters: its strict words run together (R416: compared among names that fold alike). */
 const strictLetters = (s: string): string => strictWords(s).join("");
 
@@ -266,6 +272,14 @@ export interface ScrubOptions {
    * there. Inside a bidi override's reversed reading it is not asked (runs count there, the closed side).
    */
   runSpan?: (start: number, end: number) => boolean;
+  /**
+   * R773 I2: the codes of the participants the source belongs to (its coded creators). A LONE word
+   * (one word of a name, given or family) that a name of one of them folds to takes that code, even
+   * where another participant's spelling is exact: names that differ only in accents are most often
+   * one person recorded twice, and a name alone in a person's own interview most often means them.
+   * The exact choice (R416, FR-698) decides a lone word only when none of them is a candidate.
+   */
+  own?: ReadonlySet<string>;
 }
 
 const WORD = /[\p{L}\p{N}]/u;
@@ -430,6 +444,19 @@ interface Index {
   maxPrefix: number;
   /** The longest first unit (bounds the tokens joined across soft boundaries to look one up, R403 a). */
   maxFirst: number;
+  /**
+   * FR-698: each word of every name as written (a whole name, a lone given or family name, a detail),
+   * by its folded unit: the participants whose name holds that word, with the word's strict form.
+   * Only for choosing the code of a match no candidate of which is exact; never makes a match.
+   */
+  words: Map<string, WordCand[]>;
+}
+
+/** FR-698: a word of a participant's name as written: its code, its strict form, and whether the name is that one word (R773 I1). */
+interface WordCand {
+  code: string;
+  strict: string;
+  lone: boolean;
 }
 
 /**
@@ -453,6 +480,23 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
   let maxPrefix = 0;
   let maxFirst = 0;
   const seen = new Map<string, Pattern>();
+  const wordsOf = new Map<string, WordCand[]>();
+  /** FR-698: the words of a name as written, each with its strict form (when they line up). */
+  const addWords = (f: NameForm) => {
+    if (f.written === undefined) return;
+    const sw = strictWords(f.written);
+    if (sw.length !== f.words.length) return;
+    const lone = f.words.length === 1;
+    f.words.forEach((w, k) => {
+      const us = units(w, split);
+      if (us.length !== 1) return;
+      const list = wordsOf.get(us[0]!) ?? [];
+      const had = list.find((c) => c.code === f.code && c.strict === sw[k]);
+      if (had) had.lone ||= lone;
+      else list.push({ code: f.code, strict: sw[k]!, lone });
+      wordsOf.set(us[0]!, list);
+    });
+  };
   const add = (ws: readonly string[], f: NameForm) => {
     const code = f.code;
     const us = ws.flatMap((w) => units(w, split));
@@ -496,6 +540,7 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
   for (const pass of [false, true]) {
     for (const f of forms) {
       if ((f.variant ?? false) !== pass) continue;
+      if (!pass) addWords(f);
       const ws = f.words.filter(Boolean);
       if (ws.length === 0) continue;
       if (min > 0 && f.bare && !f.variant && ws.length === 1 && !standsAlone(ws[0]!, min)) continue;
@@ -503,17 +548,18 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
     }
   }
   for (const list of index.values()) list.sort((a, b) => b.units.length - a.units.length);
-  return { byFirst: index, prefixes, maxPrefix, maxFirst };
+  return { byFirst: index, prefixes, maxPrefix, maxFirst, words: wordsOf };
 }
 
 /**
  * R416, R427 a: of the participants whose forms fold to the matched span, the one whose name is
  * exactly what the text says: first a name equal to the span AS WRITTEN (NFC; with an "@" in front,
  * as the span takes it: "Ana  Peña" is not "Ana Peña" here, when an older library holds both); then
- * by the strict key, the name as written, then a form's strict words in its order (a rotation "Pena,
- * Ana"); when none is exact, the first candidate (the folded match, by the map's order, as before).
+ * by the strict key, the name as written, then the same with the Turkish I's alike (FR-699 a), then a
+ * form's strict words in its order (a rotation "Pena, Ana"); when none is exact, undefined (the caller
+ * tries the words, FR-698, then takes the first candidate: the folded match, by the map's order).
  */
-function exactCode(text: string, p: Pattern, start: number, end: number): string {
+function exactCode(text: string, p: Pattern, start: number, end: number): string | undefined {
   const span = text.slice(start, end);
   const at = start > 0 && text[start - 1] === "@" ? "@" : "";
   const written = asWritten(at + span);
@@ -522,8 +568,62 @@ function exactCode(text: string, p: Pattern, start: number, end: number): string
   const full = identityKey(at + span);
   const byFull = p.cands.find((c) => c.full !== undefined && c.full === full);
   if (byFull) return byFull.code;
+  // FR-699 (a): the Turkish I's alike ("IŞIK" is "Işık").
+  const loose = looseI(full);
+  const byLoose = p.cands.find((c) => c.full !== undefined && looseI(c.full) === loose);
+  if (byLoose) return byLoose.code;
   const letters = strictLetters(span);
-  return p.cands.find((c) => c.strict !== undefined && c.strict === letters)?.code ?? p.code;
+  return p.cands.find((c) => c.strict !== undefined && c.strict === letters)?.code;
+}
+
+/**
+ * FR-698: when no candidate of the match is exact, the participant every word of whose span is,
+ * word for word by the strict key, a word of that participant's names as written (the match's own
+ * participant first, then the others in the order found). This reaches a participant recorded by
+ * separate details ("Ana", "Peña": the text "Ana Peña" is theirs, not "Ana Pena"'s) and a lone family
+ * name ("Peña" is a word of "Ana Peña", not of "Ana Pena"). For a span of two or more words only a
+ * participant's ONE-WORD names count (separate details, lone names; R773 I1): words are never pooled
+ * across several longer names or a handle ("Maria" of "Maria Ruiz" and "lopez" of "@lopez.fan" are
+ * not "Maria Lopez"). Only the code is chosen here: what is replaced is unchanged.
+ */
+function codeByWords(span: string, p: Pattern, indexes: readonly Index[]): string | undefined {
+  const sw = strictWords(span);
+  if (sw.length !== p.units.length) return undefined;
+  const several = sw.length > 1;
+  const holds = (k: number): WordCand[] =>
+    indexes.flatMap((ix) => (ix.words.get(p.units[k]!) ?? []).filter((c) => c.strict === sw[k] && (!several || c.lone)));
+  const firstWord = holds(0);
+  if (firstWord.length === 0) return undefined;
+  const codes = [...new Set([p.code, ...firstWord.map((c) => c.code)])];
+  const rest = p.units.slice(1).map((_, k) => new Set(holds(k + 1).map((c) => c.code)));
+  return codes.find((code) => firstWord.some((c) => c.code === code) && rest.every((s) => s.has(code)));
+}
+
+/**
+ * R773 I2: for a lone word, the code of the participant the source belongs to (`own`) when a name of
+ * theirs folds to the word: the exact candidate if it is theirs, else the match's own code if it is,
+ * else the first of theirs found. Undefined for a span of two or more words, or when none is theirs.
+ */
+function ownCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[], own: ReadonlySet<string>): string | undefined {
+  if (p.units.length !== 1 || strictWords(text.slice(start, end)).length !== 1) return undefined;
+  const found = new Set<string>();
+  for (const c of p.cands) if (own.has(c.code)) found.add(c.code);
+  for (const ix of indexes) for (const c of ix.words.get(p.units[0]!) ?? []) if (own.has(c.code)) found.add(c.code);
+  if (found.size === 0) return undefined;
+  const exact = exactCode(text, p, start, end);
+  if (exact !== undefined && found.has(exact)) return exact;
+  return found.has(p.code) ? p.code : [...found][0];
+}
+
+/**
+ * The code a match gives (R416, R427 a, FR-698, R773 I2, R783): the exact candidate; else, for a lone
+ * word, the source's own participant; else the exact words' participant; else the folded match.
+ */
+function chooseCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[], own?: ReadonlySet<string>): string {
+  const exact = exactCode(text, p, start, end);
+  if (exact !== undefined) return exact;
+  const mine = own && own.size > 0 ? ownCode(text, p, start, end, indexes, own) : undefined;
+  return mine ?? codeByWords(text.slice(start, end), p, indexes) ?? p.code;
 }
 
 /** The original-text index where the first `n` folded characters of a token starting at `start` end. */
@@ -646,6 +746,7 @@ interface MapCache {
   indexes: Map<string, Index>;
   keys?: Map<string, string>;
   strictKeys?: Map<string, string>;
+  looseKeys?: Map<string, string>;
   writtenKeys?: Map<string, string>;
 }
 const mapCache = new WeakMap<ReadonlyMap<string, string>, MapCache>();
@@ -685,23 +786,26 @@ export function mapKeys(map: ReadonlyMap<string, string>): ReadonlyMap<string, s
 /**
  * The code of the map entry `text` names (R427 a, the more exact match wins): the entry equal to the
  * text AS WRITTEN (NFC, ends trimmed); else the first whose STRICT key (`identityKey`, R416) is the
- * text's; else the first whose folded name (`normName`) is the text's. An older library may hold two
+ * text's; else the first equal by it with the Turkish I's alike (FR-699 a); else the first whose folded name (`normName`) is the text's. An older library may hold two
  * entries the strict key makes equal ("김 민수", "김민수"): each keeps its own code. The key maps are
  * built once per map.
  */
 export function mapCode(map: ReadonlyMap<string, string>, text: string): string | undefined {
   const c = cacheOf(map);
-  if (!c.strictKeys || !c.writtenKeys) {
+  if (!c.strictKeys || !c.writtenKeys || !c.looseKeys) {
     c.strictKeys = new Map();
+    c.looseKeys = new Map();
     c.writtenKeys = new Map();
     for (const [k, code] of c.entries) {
       const w = asWritten(k);
       if (w && !c.writtenKeys.has(w)) c.writtenKeys.set(w, code);
       const n = identityKey(k);
       if (n && !c.strictKeys.has(n)) c.strictKeys.set(n, code);
+      if (n && !c.looseKeys.has(looseI(n))) c.looseKeys.set(looseI(n), code);
     }
   }
-  return c.writtenKeys.get(asWritten(text)) ?? c.strictKeys.get(identityKey(text)) ?? mapKeys(map).get(normName(text));
+  const key = identityKey(text);
+  return c.writtenKeys.get(asWritten(text)) ?? c.strictKeys.get(key) ?? c.looseKeys.get(looseI(key)) ?? mapKeys(map).get(normName(text));
 }
 
 function indexesOf(names: Names, opts: ScrubOptions): Index[] {
@@ -842,7 +946,7 @@ function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, 
       i++;
       continue;
     }
-    hits.push({ start: tokens[i]!.start, end: best.end, code: best.p.mixed ? exactCode(text, best.p, tokens[i]!.start, best.end) : best.p.code });
+    hits.push({ start: tokens[i]!.start, end: best.end, code: chooseCode(text, best.p, tokens[i]!.start, best.end, indexes, opts.own) });
     if (firstOnly) break;
     while (i < n && tokens[i]!.start < best.end) i++;
   }
@@ -872,6 +976,33 @@ export function scrubNames(text: string, names: Names, opts: ScrubOptions = {}):
 /** Whether `text` names any of the forms (the rule above). */
 export function namesAny(text: string, names: Names, opts: ScrubOptions = {}): boolean {
   return findAll(text, names, opts, true).length > 0;
+}
+
+/**
+ * FR-677: the likely pairs of participants — two codes with names that fold alike by the name matching's
+ * own folding (`normName`: accents, voicing marks, case, "@" and punctuation; words run together, so a
+ * handle "@maria.cocina" meets "Maria Cocina"). Each pair of codes once, in the order of `names`. A pair
+ * is the two CODES and nothing else (R773, I3): no name leaves here. Only said: nothing is merged or changed.
+ */
+export function likelyPairs(names: Iterable<readonly [name: string, code: string]>): Array<[string, string]> {
+  const byKey = new Map<string, string[]>();
+  const out: Array<[string, string]> = [];
+  const said = new Set<string>();
+  for (const [name, code] of names) {
+    const key = normName(name).replace(/ /gu, "");
+    if (!key) continue;
+    const list = byKey.get(key) ?? [];
+    if (list.includes(code)) continue;
+    for (const other of list) {
+      const id = JSON.stringify([other, code].sort());
+      if (said.has(id)) continue;
+      said.add(id);
+      out.push([other, code]);
+    }
+    list.push(code);
+    byKey.set(key, list);
+  }
+  return out;
 }
 
 /** Percent-escapes decoded where they are valid UTF-8; a malformed one is left as written. */

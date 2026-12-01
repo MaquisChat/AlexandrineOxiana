@@ -45,7 +45,7 @@
  * symbolic link. A refused destination is an invalid input: nothing is evaluated, written or audited.
  */
 import type { Biblio, BiblioField, CslItem, CslName, Creator, Source, SourceFile, SourceType, ToCslOptions } from "@ao/core";
-import { BIBLIO_FIELDS, ParticipantCodeMissingError, biblioOf, primary, toCslItem } from "@ao/core";
+import { BIBLIO_FIELDS, ParticipantCodeMissingError, biblioOf, mapKeys, primary, toCslItem } from "@ao/core";
 import { lstat } from "node:fs/promises";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { writeFileAtomic } from "../fs/atomic.js";
@@ -82,6 +82,11 @@ export const PARTICIPANT_CODE_MISSING_NOTE = "A participant in this source has n
  * app cannot tell which names to replace, so it fails closed as the bibliography does (R390 d).
  */
 export const PARTICIPANT_NO_LIST_NOTE = "This source involves a participant, and this project keeps no list of participants' names, so it cannot be exported.";
+/**
+ * FR-689: a source linked to a participant in an encrypted project whose list of names is empty: the participant has a
+ * code, but no name is recorded to replace, so it fails closed for that reason (not "no participant code").
+ */
+export const PARTICIPANT_NO_NAMES_NOTE = "This source involves a participant, and no participant's name is recorded in this project yet, so it cannot be exported.";
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const EXPORT_NOTES = {
@@ -92,6 +97,8 @@ const EXPORT_NOTES = {
     `${plural(n, "source was", "sources were")} left out because a participant in ${n === 1 ? "it has" : "them has"} no participant code yet.`,
   noList: (n: number) =>
     `${plural(n, "source was", "sources were")} left out because ${n === 1 ? "it involves" : "they involve"} a participant and this project keeps no list of participants' names (it is not encrypted), so the app cannot tell which names to replace. Cite them by hand, or keep such sources in an encrypted project.`,
+  noNames: (n: number) =>
+    `${plural(n, "source was", "sources were")} left out because ${n === 1 ? "it involves" : "they involve"} a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite ${n === 1 ? "it" : "them"} by hand.`,
   namesReplaced: (n: number) => `In ${plural(n, "source", "sources")} participants' names were replaced by their codes.`,
   keyWithheld: (n: number) =>
     `${plural(n, "citation key was", "citation keys were")} not exported because the source involves a participant (a key is often made from a name); a plain key was used instead.`,
@@ -442,6 +449,7 @@ export async function buildExport(
   let withheldKeys = 0;
   let codeMissing = 0;
   let noList = 0;
+  let noNames = 0;
   let replacedNames = 0;
   // The bibliography's participant rules (R88 I2), read once per export.
   const rules = await participantRules(repo, projectId);
@@ -474,6 +482,10 @@ export async function buildExport(
       if (!rules.keepsNameList && s.participantIds.length > 0) {
         excluded.push({ sourceId: id, reason: PARTICIPANT_NO_LIST_NOTE });
         noList++;
+      } else if (s.participantIds.length > 0 && mapKeys(rules.pseudonyms).size === 0) {
+        // FR-689: an encrypted project whose list holds no name: toCslItem's own condition (core csl-map.ts).
+        excluded.push({ sourceId: id, reason: PARTICIPANT_NO_NAMES_NOTE });
+        noNames++;
       } else {
         excluded.push({ sourceId: id, reason: PARTICIPANT_CODE_MISSING_NOTE });
         codeMissing++;
@@ -501,9 +513,10 @@ export async function buildExport(
   }
   const text = format === "bibtex" ? toBibtex(refs) : format === "ris" ? toRis(refs) : toCslJson(refs);
   const notes: string[] = [];
-  if (excluded.length > codeMissing + noList) notes.push(EXPORT_NOTES.deidentified(excluded.length - codeMissing - noList));
+  if (excluded.length > codeMissing + noList + noNames) notes.push(EXPORT_NOTES.deidentified(excluded.length - codeMissing - noList - noNames));
   if (codeMissing) notes.push(EXPORT_NOTES.codeMissing(codeMissing));
   if (noList) notes.push(EXPORT_NOTES.noList(noList));
+  if (noNames) notes.push(EXPORT_NOTES.noNames(noNames));
   if (changedKeys) notes.push(EXPORT_NOTES.keyChanged(changedKeys));
   if (replacedNames) notes.push(EXPORT_NOTES.namesReplaced(replacedNames));
   if (withheldKeys) notes.push(EXPORT_NOTES.keyWithheld(withheldKeys));

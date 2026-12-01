@@ -9,7 +9,7 @@ import {
   sourceFolderName,
   withCollisionSuffix,
 } from "./naming.js";
-import { creatorNameTexts, mergeHits, scrubNames, type Hit } from "./participant-names.js";
+import { creatorNameTexts, likelyPairs, mergeHits, scrubNames, type Hit } from "./participant-names.js";
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
@@ -820,5 +820,127 @@ describe("R440 (f): guards of the run filter", () => {
     const text = "\u202Eaícul zednánref\u202C";
     const out = scrubNames(text, { map: new Map([["Lucía Fernández Ruiz", "P-005"]]) }, { runSpan: () => false });
     expect(out).toContain("P-005");
+  });
+});
+
+describe("FR-698: the exact choice of R416 reaches separate name details and a lone family name", () => {
+  // P-001 recorded by separate details (first name, last name), as participantNames lists them.
+  const details = new Map([["Ana", "P-001"], ["Peña", "P-001"], ["Ana Pena", "P-002"]]);
+  const detailsRev = new Map([["Ana Pena", "P-002"], ["Ana", "P-001"], ["Peña", "P-001"]]);
+  // The mirror image: the accent is on the whole name, the details are plain.
+  const mirror = new Map([["Ana", "P-001"], ["Pena", "P-001"], ["Ana Peña", "P-002"]]);
+
+  it("(i) a name written exactly as one participant's separate details takes that participant's code", () => {
+    for (const map of [details, detailsRev]) {
+      expect(pseudonymize("Entrevista a Ana Peña", map)).toBe("Entrevista a P-001");
+      expect(pseudonymize("Peña, Ana habla", map)).toBe("P-001 habla");
+      expect(pseudonymize("Entrevista a Ana Pena", map)).toBe("Entrevista a P-002");
+      expect(pseudonymize("Ana Peña y Ana Pena", map)).toBe("P-001 y P-002");
+    }
+    expect(pseudonymize("Entrevista a Ana Pena", mirror)).toBe("Entrevista a P-001");
+    expect(pseudonymize("Entrevista a Ana Peña", mirror)).toBe("Entrevista a P-002");
+  });
+
+  it("R773 I2: a lone name in a source by Ana Pena (P-002) is her own code first, even where Ana Peña's spelling is exact; and the mirror image", () => {
+    // The folder-name list of a source by Ana Pena (P-002): the map, then her creator texts.
+    const list = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"], ["Pena", "P-002"], ["Ana", "P-002"]]);
+    expect(pseudonymize("La familia Peña; Peña y Pena", list, ["P-002"])).toBe("La familia P-002; P-002 y P-002");
+    const mirrorList = new Map([["Ana Pena", "P-001"], ["Ana Peña", "P-002"], ["Peña", "P-002"], ["Ana", "P-002"]]);
+    expect(pseudonymize("La familia Pena; Peña y Pena", mirrorList, ["P-002"])).toBe("La familia P-002; P-002 y P-002");
+    // A whole name is still chosen exactly, own participant or not (only a lone word takes the own code).
+    expect(pseudonymize("Ana Peña y Ana Pena", list, ["P-002"])).toBe("P-001 y P-002");
+  });
+
+  it("(ii) where the source's own participant is not a candidate, the exact spelling picks the code of a lone family name", () => {
+    // P-002 is known by a lone family name (a detail); the source belongs to P-003 (Wei Chen).
+    const list = new Map([["Ana Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"], ["Wei", "P-003"], ["Chen", "P-003"]]);
+    for (const own of [["P-003"], []]) {
+      expect(pseudonymize("La familia Peña; Peña y Pena", list, own)).toBe("La familia P-001; P-001 y P-002");
+    }
+    // Two separate details, each exact to one: the spelling decides between the two others.
+    const two = new Map([["Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
+    expect(pseudonymize("Peña y Pena", two, ["P-003"])).toBe("P-001 y P-002");
+    expect(pseudonymize("Peña y Pena", two, ["P-002"])).toBe("P-001 y P-002");
+  });
+
+  it("R773 I1: a span of two words is given only to a participant whose ONE-WORD names hold its words, never pooled across several names", () => {
+    // P-002's words "Maria" (of "Maria Ruiz") and "lopez" (of a handle) are not a name "Maria Lopez".
+    const pooled = new Map([["María López", "P-001"], ["Maria Ruiz", "P-002"], ["@lopez.fan", "P-002"]]);
+    expect(pseudonymize("Entrevista a Maria Lopez", pooled)).toBe("Entrevista a P-001");
+    // "Maria Lopez" is not a run of "Maria Ruiz Lopez" (R403 c: runs are contiguous).
+    const inside = new Map([["María López", "P-001"], ["Maria Ruiz Lopez", "P-002"]]);
+    expect(pseudonymize("Entrevista a Maria Lopez", inside)).toBe("Entrevista a P-001");
+    // The other direction: separate one-word details still reach the participant they belong to (FR-698 i).
+    const sep = new Map([["María López", "P-001"], ["Maria", "P-002"], ["Lopez", "P-002"]]);
+    expect(pseudonymize("Entrevista a Maria Lopez", sep)).toBe("Entrevista a P-002");
+    expect(pseudonymize("Entrevista a María López", sep)).toBe("Entrevista a P-001");
+  });
+
+  it("no name is left: a spelling exact to nobody is still replaced, by the folded match as before", () => {
+    expect(pseudonymize("Entrevista a Ana Pêna", details)).toBe("Entrevista a P-002");
+    expect(pseudonymize("La familia Pêña", new Map([["Ana Peña", "P-001"], ["Pena", "P-002"]]))).toBe("La familia P-002");
+    expect(pseudonymize("ANA PEÑA", details)).toBe("P-001");
+  });
+});
+
+describe("FR-699 (a): where text is matched against a name, the Turkish I, İ, ı and i are alike", () => {
+  const isik = new Map([["Işık", "P-001"], ["Isik", "P-002"]]);
+  const isikRev = new Map([["Isik", "P-002"], ["Işık", "P-001"]]);
+
+  it("'IŞIK', 'Işık' and 'ışık' are the participant Işık; 'ISIK' and 'Isik' the participant Isik, in either order of the map", () => {
+    for (const map of [isik, isikRev]) {
+      expect(pseudonymize("IŞIK anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("Işık anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("ışık anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("İŞİK anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("ISIK anlatıyor", map)).toBe("P-002 anlatıyor");
+      expect(pseudonymize("Isik anlatıyor", map)).toBe("P-002 anlatıyor");
+    }
+  });
+
+  it("a name not Turkish still matches in capitals: 'DAVID' is David, not Dávid", () => {
+    for (const map of [new Map([["David", "P-001"], ["Dávid", "P-002"]]), new Map([["Dávid", "P-002"], ["David", "P-001"]])]) {
+      expect(pseudonymize("DAVID talks", map)).toBe("P-001 talks");
+      expect(pseudonymize("DÁVID talks", map)).toBe("P-002 talks");
+    }
+  });
+});
+
+describe("FR-677: participants whose names fold alike are said as likely pairs; nothing is merged", () => {
+  // R773 (I3): a pair is two codes and nothing else (no name leaves the library in it).
+  const pair = (a: [string, string], b: [string, string]) => [a[1], b[1]];
+
+  it("the entry's two pairs: accents, and a handle against a name", () => {
+    expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"]])).toEqual([pair(["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"])]);
+    expect(likelyPairs([["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"]])).toEqual([pair(["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"])]);
+    // Voicing marks, and an older library's "김 민수" / "김민수".
+    expect(likelyPairs([["ハナコ", "P-005"], ["バナコ", "P-006"]])).toHaveLength(1);
+    expect(likelyPairs([["김 민수", "P-007"], ["김민수", "P-008"]])).toHaveLength(1);
+  });
+
+  it("three alike: each pair once", () => {
+    expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"], ["LUCIA FERNÁNDEZ", "P-003"], ["Lucía Fernández", "P-001"]])).toEqual([
+      pair(["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"]),
+      pair(["Lucía Fernández", "P-001"], ["LUCIA FERNÁNDEZ", "P-003"]),
+      pair(["Lucia Fernandez", "P-002"], ["LUCIA FERNÁNDEZ", "P-003"]),
+    ]);
+  });
+
+  it("no pair for names that merely share a first name, nor for one participant's two spellings", () => {
+    expect(likelyPairs([["Maria Cocina", "P-001"], ["Maria Lopez", "P-002"], ["Maria", "P-003"]])).toEqual([]);
+    expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-001"]])).toEqual([]);
+  });
+
+  it("R773 (Minor 2): a handle written joined meets the name written apart: '@mariacocina' and 'Maria Cocina'", () => {
+    expect(likelyPairs([["@mariacocina", "P-003"], ["Maria Cocina", "P-004"]])).toEqual([["P-003", "P-004"]]);
+    expect(likelyPairs([["Maria Cocina", "P-004"], ["@mariacocina", "P-003"]])).toEqual([["P-004", "P-003"]]);
+    // The other direction: another name is not paired.
+    expect(likelyPairs([["@mariacocina", "P-003"], ["Maria Cocinas", "P-004"]])).toEqual([]);
+  });
+
+  it("R773 I3: a pair carries the two codes only, never a name", () => {
+    const out = likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"], ["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"]]);
+    expect(out).toEqual([["P-001", "P-002"], ["P-003", "P-004"]]);
+    expect(JSON.stringify(out)).not.toMatch(/Luc|Fern|maria|Cocina/iu);
   });
 });

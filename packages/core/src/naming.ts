@@ -189,11 +189,13 @@ export function withCollisionSuffix(
  * Replaces every participant name in `text` (a folder or file name) by its code, by the rule
  * citations use (participant-names.ts, R378 a): case, accents and full-width forms folded; whole
  * words, or inside a run of a script written without spaces; longer names first. `map`: name or
- * handle → code. The result is NFC.
+ * handle → code. `own`: the codes of the participants the source belongs to (its coded creators): a
+ * lone given or family name of theirs takes their code first (R773 I2). The result is NFC.
  */
-export function pseudonymize(text: string, map: ReadonlyMap<string, string>): string {
+export function pseudonymize(text: string, map: ReadonlyMap<string, string>, own: Iterable<string> = []): string {
   // The map's forms (participant-names.ts nameForms) are indexed once per map (R387 M2).
-  return scrubNames(text.normalize("NFC"), { map });
+  const mine = new Set(own);
+  return scrubNames(text.normalize("NFC"), { map }, mine.size ? { own: mine } : {});
 }
 
 export function encName(name: string): string {

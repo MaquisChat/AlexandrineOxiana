@@ -6,7 +6,7 @@
  * form is stored as an identifiable source linked to the participant.
  */
 import type { FastifyInstance } from "fastify";
-import { DETACHED_FORM, InvalidInputError, attachConsentDocument, proxyQueueFor, whileOpen, type ConsentInput, type ConsentPatch, type ParticipantInput, type ParticipantPatch, type SessionInput, type SessionPatch } from "@ao/library";
+import { DETACHED_FORM, InvalidInputError, attachConsentDocument, likelyParticipantPairs, proxyQueueFor, whileOpen, type ConsentInput, type ConsentPatch, type ParticipantInput, type ParticipantPatch, type SessionInput, type SessionPatch } from "@ao/library";
 import { ApiError, badRequest, notFound } from "../errors.js";
 import { bodyOf, optBool, optObj, optStr, paramsOf, projectParam, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
@@ -31,7 +31,11 @@ export function registerFieldwork(app: FastifyInstance, ctx: Ctx): void {
       const s = state.requireSession();
       const projectId = projectParam(ctx, req);
       const fw = await s.repo.getFieldwork(projectId);
-      return { [kind]: fw[kind], complete: fw.complete };
+      if (kind !== "participants") return { [kind]: fw[kind], complete: fw.complete };
+      // FR-677: the likely pairs (names that fold alike), said only while the identifying fields can be read; computed
+      // here on each read, kept and logged nowhere.
+      const likelyPairs = fw.complete ? await likelyParticipantPairs(s.repo, projectId, fw.participants) : [];
+      return { participants: fw.participants, complete: fw.complete, likelyPairs };
     });
     app.get(`/projects/:id/${kind}/:fid`, async (req) => {
       const s = state.requireSession();
