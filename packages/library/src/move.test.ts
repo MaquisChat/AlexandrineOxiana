@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AuditEvent, Provenance, SourceDraft } from "@ao/core";
+import { newId, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
@@ -26,6 +26,7 @@ import {
   planMove,
 } from "./move.js";
 import { acquireLock, releaseLock } from "./lock.js";
+import { backupProject, listBackups } from "./export/backup.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
 import { listLibraries } from "./registry.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
@@ -2246,5 +2247,307 @@ describe("FR-068 (R607 c): the stale folder of a move that stopped before its ol
     const { lib: opened, repo } = await openedAt(dest);
     expect([opened.readOnlyReason, opened.staleMoveOf]).toEqual(["move-incomplete", undefined]);
     expect(repo.integrityWarnings.map((w) => w.kind)).toContain("empty");
+  });
+});
+
+describe("FR-729: a split move takes the kept warnings of the moved projects with them, and only those", () => {
+  const FILE = "recovery-warnings.json";
+  const kept = (id: string, projectId: string, kind = "rolled-back-incomplete-write") => ({ id, kind, projectId, at: NOW });
+  const read = async (root: string) => JSON.parse(await readFile(join(root, FILE), "utf8")) as { formatVersion: number; warnings: Array<{ id: string }> };
+  const shown = async (root: string) => {
+    const l = await openLibrary(root, mkDeps());
+    open.push(l);
+    const r = await openTestRepo(l, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    return r.integrityWarnings.filter((w) => w.keptId !== undefined).map((w) => w.keptId!).sort();
+  };
+
+  it("a warning naming a moved project goes with it; one naming a project that stayed, one naming no project, and one another build wrote stay with the old library; none is in both", async () => {
+    const f = await fixture();
+    const [wa, wb, wa2, wnone, wother] = [newId(), newId(), newId(), newId(), newId()];
+    await writeFile(
+      join(f.lib.root, FILE),
+      JSON.stringify({
+        formatVersion: 1,
+        warnings: [
+          kept(wa, f.a.id),
+          kept(wb, f.b.id),
+          kept(wa2, f.a.id, "interrupted-change-closed"),
+          { id: wnone, kind: "rolled-back-incomplete-write", projectId: "*", at: NOW },
+          // A kind this build does not know, naming the moved project: it cannot be told apart, so it stays.
+          { id: wother, kind: "a-later-kind", projectId: f.a.id, at: NOW },
+        ],
+      }),
+    );
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect((await read(dest)).warnings.map((w) => w.id).sort()).toEqual([wa, wa2].sort());
+    expect((await read(f.lib.root)).warnings.map((w) => w.id).sort()).toEqual([wb, wnone, wother].sort());
+    // Each library shows its own, and the moved ones only at the new place.
+    expect(await shown(dest)).toEqual([wa, wa2].sort());
+    expect(await shown(f.lib.root)).toEqual([wb]);
+  });
+
+  it("deleting the old copy leaves the remaining library's warnings in place", async () => {
+    const f = await fixture();
+    const [wa, wb] = [newId(), newId()];
+    await writeFile(join(f.lib.root, FILE), JSON.stringify({ formatVersion: 1, warnings: [kept(wa, f.a.id), kept(wb, f.b.id)] }));
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect((await read(f.lib.root)).warnings.map((w) => w.id)).toEqual([wb]);
+  });
+
+  it("no warning of a moved project: nothing is written at the new place and the old file is not touched", async () => {
+    const f = await fixture();
+    const text = JSON.stringify({ formatVersion: 1, warnings: [kept(newId(), f.b.id)] });
+    await writeFile(join(f.lib.root, FILE), text);
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect(await stat(join(dest, FILE)).catch(() => null)).toBeNull();
+    expect(await readFile(join(f.lib.root, FILE), "utf8")).toBe(text);
+  });
+
+  for (const [what, text] of [
+    ["cannot be read", "{ torn"],
+    ["is of a later format", JSON.stringify({ formatVersion: 2, warnings: [{ id: "x", projectId: "y" }] })],
+  ] as const) {
+    it(`a file that ${what} cannot be told apart: it stays with the old library only, untouched`, async () => {
+      const f = await fixture();
+      await writeFile(join(f.lib.root, FILE), text);
+      const dest = join(tmp, "Dest");
+      await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      expect(await stat(join(dest, FILE)).catch(() => null)).toBeNull();
+      expect((await walkFiles(dest)).filter((r) => r.includes("recovery-warnings"))).toEqual([]);
+      // With the old library only: as it is, or — a file that cannot be read — set aside in its work folder by the
+      // remaining library's own opening (the split's audit step opens it), as every writable opening does.
+      const there = (await walkFiles(f.lib.root)).filter((r) => r.includes("recovery-warnings"));
+      expect(there).toHaveLength(1);
+      expect(await readFile(join(f.lib.root, there[0]!), "utf8")).toBe(text);
+    });
+  }
+
+  it("a whole move carries the file as it is", async () => {
+    const f = await fixture();
+    const text = JSON.stringify({ formatVersion: 1, warnings: [kept(newId(), f.a.id), kept(newId(), f.b.id)] });
+    await writeFile(join(f.lib.root, FILE), text);
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(await readFile(join(dest, FILE), "utf8")).toBe(text);
+  });
+});
+
+describe("FR-682: a split move takes the moved projects' backups with them", () => {
+  const backupsOf = async (root: string) => (await walkFiles(join(root, "Backups"))).filter((n) => / - backup - modified /u.test(n)).sort();
+  const manifestOf = async (root: string) =>
+    JSON.parse(await readFile(join(root, "Backups", "backups-manifest.json"), "utf8")) as { backups: Array<{ file: string; projectId: string }> };
+  const stateOf = async (root: string) => JSON.parse(await readFile(join(root, "Backups", "backups-state.json"), "utf8")) as Record<string, Record<string, unknown>>;
+  /** Two backups of A and one of B, made an hour apart; a failure recorded for each project in the state file. */
+  async function withBackups(f: Fixture, e: LocationEnv = env) {
+    const made: Record<string, string[]> = { a: [], b: [] };
+    for (const [k, id] of [["a", f.a.id], ["b", f.b.id], ["a", f.a.id]] as const) {
+      now = new Date(now.getTime() + 3_600_000);
+      const r = await backupProject(f.repo, id, { locationEnv: e });
+      made[k]!.push(r.path.slice(r.path.lastIndexOf("/") + 1));
+    }
+    const statePath = join(f.lib.root, "Backups", "backups-state.json");
+    const st = JSON.parse(await readFile(statePath, "utf8")) as Record<string, Record<string, unknown>>;
+    st.failures = { [f.a.id]: { at: NOW, reason: "A's failure" }, [f.b.id]: { at: NOW, reason: "B's failure" } };
+    await writeFile(statePath, JSON.stringify(st));
+    return made;
+  }
+
+  it("the moved project's backups are copied and verified at the new place, listed there with their state; the other project's stay; deleting the old copy removes the moved ones only", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    // At the new place: A's backups, byte for byte, and a manifest and state that speak of A alone.
+    expect(await backupsOf(dest)).toEqual([...made.a!].sort());
+    for (const n of made.a!) expect(await sha(join(dest, "Backups", n))).toBe(before[n]);
+    expect((await manifestOf(dest)).backups.map((b) => [b.file, b.projectId]).sort()).toEqual(made.a!.map((n) => [n, f.a.id]).sort());
+    const st = await stateOf(dest);
+    expect(Object.keys(st.owners!).sort()).toEqual([...made.a!].sort());
+    expect(Object.keys(st.failures!)).toEqual([f.a.id]);
+    // The old place is untouched by the move itself.
+    expect(await hashes(join(f.lib.root, "Backups"))).toEqual(before);
+    // The library at the new place knows them as its own.
+    const moved = await openLibrary(dest, mkDeps());
+    open.push(moved);
+    const r = await openTestRepo(moved, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    expect((await listBackups(r, f.a.id)).map((b) => b.file).sort()).toEqual([...made.a!].sort());
+    // "Delete the old copy" removes the moved project's backups, and only those.
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: r });
+    expect(out.kept).toEqual([]);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    const deleted = (await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.old-copy-deleted").at(-1)!;
+    expect((deleted.details as { filesDeleted: number }).filesDeleted).toBeGreaterThanOrEqual(made.a!.length);
+  });
+
+  it("a moved backup changed at the old place after the move is kept there, not deleted", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await writeFile(join(f.lib.root, "Backups", made.a![0]!), "changed after the move");
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.kept).toEqual([`Backups/${made.a![0]!}`]);
+    expect(await backupsOf(f.lib.root)).toEqual([made.a![0]!, ...made.b!].sort());
+  });
+
+  it("a backup whose project cannot be told (no manifest entry, no owner) is not moved and not deleted", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const stray = "Unknown - backup - modified 2026-11-09 1200.zip";
+    await writeFile(join(f.lib.root, "Backups", stray), "whose?");
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect(await backupsOf(join(tmp, "Dest"))).not.toContain(stray);
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(await backupsOf(f.lib.root)).toContain(stray);
+  });
+
+  /** R772 M1: notes of a destruction of each project in the old place's state, beside the failures `withBackups` records. */
+  async function withNotes(f: Fixture) {
+    const statePath = join(f.lib.root, "Backups", "backups-state.json");
+    const st = JSON.parse(await readFile(statePath, "utf8")) as Record<string, Record<string, unknown>>;
+    for (const id of [f.a.id, f.b.id]) {
+      st.undestroyed = { ...st.undestroyed, [id]: { [`cert-${id}.json`]: ["some backup.zip"] } };
+      st.destructionProblems = { ...st.destructionProblems, [id]: { [`cert-${id}.json`]: "A problem." } };
+      st.retries = { ...st.retries, [`${id}:cert-${id}.json`]: { attempts: 1 } };
+      st.oldCopiesUndestroyed = { ...st.oldCopiesUndestroyed, [id]: { [`cert-${id}.json`]: { copies: [{ id: "copy-1", movedAt: NOW }] } } };
+    }
+    await writeFile(statePath, JSON.stringify(st));
+  }
+  const KEYS = ["failures", "undestroyed", "destructionProblems", "oldCopiesUndestroyed"] as const;
+  const ofProject = (st: Record<string, Record<string, unknown>>, id: string): Record<string, unknown> => ({
+    ...Object.fromEntries(KEYS.map((k) => [k, st[k]?.[id]])),
+    retries: Object.fromEntries(Object.entries(st.retries ?? {}).filter(([k]) => k.startsWith(`${id}:`))),
+  });
+
+  it("R772 M1 (a): with the remaining library open here, 'Delete the old copy' has it forget the moved backups and the moved project's notes; the staying project's entries are untouched", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const rest = await openLibrary(f.lib.root, mkDeps());
+    open.push(rest);
+    const r = await openTestRepo(rest, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    const manifestBefore = await manifestOf(f.lib.root);
+    const stateBefore = await stateOf(f.lib.root);
+    expect(manifestBefore.backups.filter((b) => b.projectId === f.a.id)).toHaveLength(made.a!.length);
+    expect(ofProject(stateBefore, f.a.id).failures).toBeDefined();
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken, { remainingRepo: r });
+    expect(out.kept).toEqual([]);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    // The moved backups and the moved project's notes are forgotten...
+    const manifest = await manifestOf(f.lib.root);
+    expect(manifest.backups.filter((b) => made.a!.includes(b.file))).toEqual([]);
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, f.a.id)).toEqual({ failures: undefined, undestroyed: undefined, destructionProblems: undefined, oldCopiesUndestroyed: undefined, retries: {} });
+    // ...and the staying project's are exactly as they were.
+    expect(manifest.backups.filter((b) => b.projectId === f.b.id)).toEqual(manifestBefore.backups.filter((b) => b.projectId === f.b.id));
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+    expect(st.owners).toEqual(stateBefore.owners); // owners are kept, as a prune keeps them
+    expect((await listBackups(r, f.b.id)).map((b) => b.file)).toEqual(made.b);
+  });
+
+  it("R772 M1: without the remaining library open here (the service's usual case), or given another library, nothing of the old place's Backups bookkeeping is written", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    await withNotes(f);
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const moved = await openLibrary(dest, mkDeps());
+    open.push(moved);
+    const d = await openTestRepo(moved, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const bookkeeping = Object.fromEntries(["backups-manifest.json", "backups-state.json"].map((n) => [n, before[n]]));
+    await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: d, remainingRepo: d });
+    const after = await hashes(join(f.lib.root, "Backups"));
+    expect(Object.fromEntries(["backups-manifest.json", "backups-state.json"].map((n) => [n, after[n]]))).toEqual(bookkeeping);
+  });
+
+  const UNMATCHED_ONE ="1 backup in the old library's Backups folder could not be matched to a project and was left where it is.";
+  const unmatchedMany = (n: number) => `${n} backups in the old library's Backups folder could not be matched to a project and were left where they are.`;
+
+  it("R772 M4: 'Delete the old copy' says that one backup it could not match to a project was left where it is, and never deletes it", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const stray = "Unknown - backup - modified 2026-11-09 1200.zip";
+    await writeFile(join(f.lib.root, "Backups", stray), "whose?");
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.warnings.filter((w) => w.includes("could not be matched"))).toEqual([UNMATCHED_ONE]);
+    expect(await readFile(join(f.lib.root, "Backups", stray), "utf8")).toBe("whose?");
+  });
+
+  it("R772 M4: with every backup matched, 'Delete the old copy' says nothing of it", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect((await deleteOldCopy(f.lib.root, res.confirmToken)).warnings.filter((w) => w.includes("could not be matched"))).toEqual([]);
+  });
+
+  it("R772 M4: two such backups are said in the plural form, with the count in digits, and both stay", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const strays = ["Unknown - backup - modified 2026-11-09 1200.zip", "Other - backup - modified 2026-11-09 1300.zip.enc"];
+    for (const s of strays) await writeFile(join(f.lib.root, "Backups", s), `whose? ${s}`);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.warnings.filter((w) => w.includes("could not be matched"))).toEqual([unmatchedMany(2)]);
+    expect(await backupsOf(f.lib.root)).toEqual([...strays, ...made.b!].sort());
+    for (const s of strays) expect(await readFile(join(f.lib.root, "Backups", s), "utf8")).toBe(`whose? ${s}`);
+  });
+
+  it("governance: a project whose rules refuse the new place is refused there with its backups; excluded, its backups stay and only the other's go", async () => {
+    const f = await fixture(HIPAA_GOV, true);
+    const made = await withBackups(f);
+    const macEnv: LocationEnv = { ...env, platform: "darwin" };
+    const dest = join(env.homeDir, "Library/CloudStorage/OneDrive-Contoso/Lib");
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env: macEnv })).rejects.toMatchObject({ code: "policy-denied" });
+    await expect(stat(dest)).rejects.toThrow();
+    await executeMove(f.lib, dest, { deps: mkDeps(), env: macEnv, excludeProjectIds: [f.b.id] });
+    expect(await backupsOf(dest)).toEqual([...made.a!].sort());
+    expect(await backupsOf(f.lib.root)).toEqual([...made.a!, ...made.b!].sort());
+  });
+
+  /** R772 I1: the split move of A with one of the old place's two Backups files torn; then "Delete the old copy". */
+  async function tornSplit(torn: "backups-manifest.json" | "backups-state.json") {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await writeFile(join(f.lib.root, "Backups", torn), "{ torn");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    // A's backups, told through the file that can still be read, went with A.
+    expect(await backupsOf(dest)).toEqual([...made.a!].sort());
+    const atDest = await readdir(join(dest, "Backups"));
+    const moved = await openLibrary(dest, mkDeps());
+    open.push(moved);
+    const r = await openTestRepo(moved, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    expect((await listBackups(r, f.a.id)).map((b) => b.file).sort()).toEqual([...made.a!].sort());
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: r });
+    expect(out.kept).toEqual([]);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    return { atDest };
+  }
+
+  it("R772 I1: a torn Backups manifest at the old place does not stop the split: A's backups go through the state's owners, no manifest is written at the new place (its library makes its own), and delete removes A's and keeps B's", async () => {
+    const { atDest } = await tornSplit("backups-manifest.json");
+    expect(atDest).not.toContain("backups-manifest.json");
+    expect(atDest).toContain("backups-state.json");
+  });
+
+  it("R772 I1: a torn Backups state file at the old place does not stop the split: A's backups go through the manifest, no state is written at the new place, and delete removes A's and keeps B's", async () => {
+    const { atDest } = await tornSplit("backups-state.json");
+    expect(atDest).toContain("backups-manifest.json");
+    expect(atDest).not.toContain("backups-state.json");
+  });
+
+  it("a whole move is unchanged: every backup and the manifest and state go as they are", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(await hashes(join(dest, "Backups"))).toEqual(before);
   });
 });

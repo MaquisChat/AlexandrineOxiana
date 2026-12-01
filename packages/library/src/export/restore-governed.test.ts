@@ -1414,7 +1414,7 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     expect(await readdir(dest)).toEqual([]);
   });
 
-  it("a file destroyed before the backup was made: its copy's export says a verified record shows that it, or a file with the same content, was destroyed (FR-724)", async () => {
+  it("a file destroyed before the backup was made: its copy's export says the project's own rule destroyed it (FR-724; FR-743: the restore names what it left out)", async () => {
     const p = await makeProject(kit, RETAIN_EXPORTABLE, false, "Origin");
     const raw = await rawSource(p);
     await keptSource(p);
@@ -1423,8 +1423,9 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     later(HOUR);
     const r = await restore((await backupProject(kit.repo, p.id)).path);
     expect(r.leftOut).toEqual([]);
-    // FR-724: matched by its moment alone, it cannot be told from a file left out for having its bytes.
-    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([SAME_CONTENT]);
+    // FR-743: the restore names the files it left out on a verified record (none), so the file matched by its moment
+    // alone was destroyed before the backup under the project's own rule (FR-724's hedged sentence is for older entries).
+    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([OWN_RULE]);
   });
 
   /** Removes lines of the project's audit log on disk (the last line, or another): the app finds the log cut. */
@@ -1495,7 +1496,7 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     expect(destroyedNotes(await notesOf((await exported(p.id)).path))).toEqual([LOG_NOT_INTACT]);
   });
 
-  it("S-M1 (R484 j), probe P1: a file destroyed before the backup, by an entry of the earlier form (no list of files): its copy's export does not describe it as left out by the restore, and says a verified record shows that it, or a file with the same content, was destroyed (FR-724)", async () => {
+  it("S-M1 (R484 j), probe P1: a file destroyed before the backup, by an entry of the earlier form (no list of files): its copy's export does not describe it as left out by the restore, and says the project's own rule destroyed it (FR-743: the restore names what it left out)", async () => {
     const p = await makeProject(kit, RETAIN_EXPORTABLE, false, "Origin");
     const raw = await rawSource(p);
     await keptSource(p);
@@ -1511,8 +1512,9 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     later(HOUR);
     const r = await restore((await backupProject(kit.repo, p.id)).path);
     expect(r.leftOut).toEqual([]);
-    // FR-724: matched by its moment alone, it cannot be told from a file left out for having its bytes.
-    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([SAME_CONTENT]);
+    // FR-743: the restore names the files it left out on a verified record (none), so the file matched by its moment
+    // alone was destroyed before the backup under the project's own rule (FR-724's hedged sentence is for older entries).
+    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([OWN_RULE]);
   });
 
   it("S-M2 (R484 k): after a restore recorded before the files were named, a later restore's file left out on a verified record keeps the verified sentence", async () => {
@@ -1538,7 +1540,10 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     const copy = kit.repo.getProject(first.projectId);
     // The first restore's entry as a restore made before FR-410 wrote it: counts, no list.
     await rewriteAudit(copy, (e) => {
-      if (e.action === "project.restored") delete (e.details as Details).destroyedUnverifiedAssetIds;
+      if (e.action === "project.restored") {
+        delete (e.details as Details).destroyedUnverifiedAssetIds;
+        delete (e.details as Details).destroyedVerifiedAssetIds; // FR-743: that form named neither
+      }
     });
     await reanchor(copy);
     await kit.reopen();
@@ -1569,7 +1574,15 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     later(HOUR);
     const r = await restore((await backupProject(kit.repo, p.id)).path);
     expect(r.leftOut).toEqual([expect.not.objectContaining({ unverified: true })]);
-    // The copy cannot tell the file destroyed from the file left out for having its bytes: it says so of both.
+    // FR-743: the restore names the file it left out for having the bytes; the other was destroyed under the project's own rule.
+    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path)).sort()).toEqual([OWN_RULE, RESTORED_VERIFIED].sort());
+    // The restore's entry of the older form (no names): the two cannot be told apart, as before, and both get the hedged sentence.
+    const copy = kit.repo.getProject(r.projectId);
+    await rewriteAudit(copy, (e) => {
+      if (e.action === "project.restored") delete (e.details as Details).destroyedVerifiedAssetIds;
+    });
+    await reanchor(copy);
+    await kit.reopen();
     expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([TWO_SAME_CONTENT]);
   });
 
@@ -1689,7 +1702,10 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     const copy = kit.repo.getProject(r.projectId);
     // The entry as a restore made before FR-410 wrote it: counts, no list.
     await rewriteAudit(copy, (e) => {
-      if (e.action === "project.restored") delete (e.details as Details).destroyedUnverifiedAssetIds;
+      if (e.action === "project.restored") {
+        delete (e.details as Details).destroyedUnverifiedAssetIds;
+        delete (e.details as Details).destroyedVerifiedAssetIds; // FR-743: that form named neither
+      }
     });
     await reanchor(copy);
     await kit.reopen();
@@ -1703,7 +1719,10 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     const copy = kit.repo.getProject(r.projectId);
     // The entry as a restore made before FR-410 wrote it: counts, no list.
     await rewriteAudit(copy, (e) => {
-      if (e.action === "project.restored") delete (e.details as Details).destroyedUnverifiedAssetIds;
+      if (e.action === "project.restored") {
+        delete (e.details as Details).destroyedUnverifiedAssetIds;
+        delete (e.details as Details).destroyedVerifiedAssetIds; // FR-743: that form named neither
+      }
     });
     await reanchor(copy);
     await kit.reopen();
@@ -1713,5 +1732,121 @@ describe("FR-410: exporting a restored copy states a destruction as fact only wh
     later(HOUR);
     const again = await restore((await backupProject(kit.repo, r.projectId)).path);
     expect(destroyedNotes(await notesOf((await exported(again.projectId)).path))).toEqual([TWO_UNVERIFIED]);
+  });
+
+  const TWO_VERIFIED = "2 files are not included. They were left out when this project was restored from a backup, because verified records in this library show they were destroyed.";
+  /** An entry as a restore of an older version of the app wrote it: counts only, no file named. */
+  const countOnly = (e: AuditEvent) => {
+    if (e.action !== "project.restored") return;
+    delete (e.details as Details).destroyedUnverifiedAssetIds;
+    delete (e.details as Details).destroyedVerifiedAssetIds;
+  };
+
+  /**
+   * FR-743's window: a restore recorded by an older version (a count only) leaves a file out on unverified records that
+   * claim a time after it (false-dated); a later restore, made after that claimed time, leaves another file out on a
+   * verified record. `olderSecond`: that later restore's entry is also of the older form.
+   */
+  async function windowCase(encrypted: boolean, olderSecond = false) {
+    const z = await makeProject(kit, RETAIN_EXPORTABLE, encrypted, "Bystander");
+    const zRaw = await rawSource(z);
+    await addSource(kit, z, { title: "something else" });
+    const p = await makeProject(kit, RETAIN_EXPORTABLE, encrypted, "Origin");
+    await rawSource(p);
+    await rawSource(p, "RAW second interview bytes");
+    await keptSource(p);
+    at("2026-12-02T09:59:00.000Z");
+    const made = (await backupProject(kit.repo, p.id)).path;
+    const offline = join(kit.tmp, `Origin offline copy.zip${made.endsWith(".enc") ? ".enc" : ""}`);
+    await writeFile(offline, await readFile(made));
+    // The bystander's destruction is recorded with a time in the future (a clock that ran ahead); its log is then damaged.
+    at("2026-12-05T10:00:00.000Z");
+    backupSeams.failBackup = true;
+    await destroyRaw(kit.repo, z.id, [zRaw.assets[0]!.id], "tester");
+    backupSeams.failBackup = false;
+    await breakAudit(z, (l) => l.includes('"op":"retention.destroy"'));
+    at("2026-12-02T11:00:00.000Z");
+    const first = await restore(offline);
+    expect(first.leftOut).toEqual([expect.objectContaining({ unverified: true, destroyedAt: "2026-12-05T10:00:00.000Z" })]);
+    const copy = kit.repo.getProject(first.projectId);
+    await rewriteAudit(copy, countOnly);
+    await reanchor(copy);
+    await kit.reopen();
+    // A backup of the copy; the copy then destroys its second file; the backup is restored after the claimed time.
+    later(HOUR);
+    const copyMade = (await backupProject(kit.repo, first.projectId)).path;
+    const copyOffline = join(kit.tmp, `Copy offline copy.zip${copyMade.endsWith(".enc") ? ".enc" : ""}`);
+    await writeFile(copyOffline, await readFile(copyMade));
+    later(HOUR);
+    const second = (await Promise.all(kit.repo.listSourceIds(first.projectId).map((id) => kit.repo.getSource(first.projectId, id)))).find(
+      (sf) => sf.assets[0]!.status !== "destroyed" && sf.source.type === "interview",
+    )!;
+    backupSeams.failBackup = true;
+    await destroyRaw(kit.repo, first.projectId, [second.assets[0]!.id], "tester");
+    backupSeams.failBackup = false;
+    at("2026-12-06T10:00:00.000Z");
+    const again = await restore(copyOffline);
+    expect(again.leftOut).toEqual([expect.not.objectContaining({ unverified: true })]);
+    if (olderSecond) {
+      const c = kit.repo.getProject(again.projectId);
+      await rewriteAudit(c, (e) => {
+        if (e.action === "project.restored" && e.at === "2026-12-06T10:00:00.000Z") countOnly(e);
+      });
+      await reanchor(c);
+      await kit.reopen();
+    }
+    return again;
+  }
+
+  it("FR-743: the restore's entry names, by the copy's ids alone, the files it left out on a verified record", async () => {
+    const again = await windowCase(false);
+    const entry = (await eventsOf(again.projectId)).at(-1)!;
+    expect(entry.action).toBe("project.restored");
+    expect(detailsOf(entry)).toMatchObject({ leftOutDestroyed: 1, destroyedVerifiedAssetIds: [again.leftOut[0]!.assetId] });
+    // A restore that left nothing out on a verified record says so by an empty list (its entry is of the named form).
+    const p = await makeProject(kit, RETAIN_EXPORTABLE, false, "Plain");
+    await keptSource(p);
+    const plain = await restore((await backupProject(kit.repo, p.id)).path);
+    expect(detailsOf((await eventsOf(plain.projectId)).at(-1)!)).toMatchObject({ destroyedVerifiedAssetIds: [] });
+  });
+
+  it("FR-743: after a restore recorded by an older version, a file left out on false-dated unverified records inside the window before a later restore that left files out on a verified record is not said to be verified", async () => {
+    const again = await windowCase(false);
+    expect(destroyedNotes(await notesOf((await exported(again.projectId)).path)).sort()).toEqual([RESTORED_UNVERIFIED, RESTORED_VERIFIED].sort());
+  });
+
+  it("FR-743: the same window where the later restore's entry is of the older form too (a count only): today's words, unchanged", async () => {
+    const again = await windowCase(false, true);
+    expect(destroyedNotes(await notesOf((await exported(again.projectId)).path))).toEqual([TWO_VERIFIED]);
+  });
+
+  it("FR-743: the same window in an encrypted project: the entry names ids only, in the clear as the unverified ones are, and the notes are the same", async () => {
+    const again = await windowCase(true);
+    const entry = (await eventsOf(again.projectId)).at(-1)!;
+    expect(detailsOf(entry).destroyedVerifiedAssetIds).toEqual([again.leftOut[0]!.assetId]);
+    // Ids only: no file name, no fingerprint of a file's content.
+    expect(JSON.stringify(entry)).not.toMatch(/interview|\.mp3/u);
+    expect(destroyedNotes(await notesOf((await exported(again.projectId)).path)).sort()).toEqual([RESTORED_UNVERIFIED, RESTORED_VERIFIED].sort());
+  });
+
+  it("FR-743: a file the project destroyed under its own rule before the backup is said to be so, once every restore in the log names its files", async () => {
+    const p = await makeProject(kit, RETAIN_EXPORTABLE, false, "Origin");
+    const raw = await rawSource(p);
+    await keptSource(p);
+    at("2026-12-02T10:00:00.000Z");
+    await destroyRaw(kit.repo, p.id, [raw.assets[0]!.id], "tester");
+    later(HOUR);
+    const r = await restore((await backupProject(kit.repo, p.id)).path);
+    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([OWN_RULE]);
+    // Restored again from a backup of the copy: still the project's own rule.
+    later(HOUR);
+    const again = await restore((await backupProject(kit.repo, r.projectId)).path);
+    expect(destroyedNotes(await notesOf((await exported(again.projectId)).path))).toEqual([OWN_RULE]);
+    // The copy's restore entry of the older form (a count, no names): it cannot be told, and the hedged sentence stays.
+    const copy = kit.repo.getProject(r.projectId);
+    await rewriteAudit(copy, countOnly);
+    await reanchor(copy);
+    await kit.reopen();
+    expect(destroyedNotes(await notesOf((await exported(r.projectId)).path))).toEqual([SAME_CONTENT]);
   });
 });

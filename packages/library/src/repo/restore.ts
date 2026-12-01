@@ -649,15 +649,21 @@ export async function adoptRestoredProject(
        * verified above). They keep that mark in this copy, so an export never states it as fact.
        */
       const earlierUnverified = new Set<string>();
+      /** FR-743: the same for files an earlier restore named as left out on a verified record; they keep that name too. */
+      const earlierVerified = new Set<string>();
       for (const e of events as AuditEvent[]) {
-        const named = e.action === "project.restored" ? (e.details as { destroyedUnverifiedAssetIds?: unknown } | undefined)?.destroyedUnverifiedAssetIds : undefined;
-        if (Array.isArray(named)) for (const id of named) if (typeof id === "string") earlierUnverified.add(id);
+        if (e.action !== "project.restored") continue;
+        const d = e.details as { destroyedUnverifiedAssetIds?: unknown; destroyedVerifiedAssetIds?: unknown } | undefined;
+        if (Array.isArray(d?.destroyedUnverifiedAssetIds)) for (const id of d.destroyedUnverifiedAssetIds) if (typeof id === "string") earlierUnverified.add(id);
+        if (Array.isArray(d?.destroyedVerifiedAssetIds)) for (const id of d.destroyedVerifiedAssetIds) if (typeof id === "string") earlierVerified.add(id);
       }
       const carriedUnverified: string[] = [];
+      const carriedVerified: string[] = [];
       for (const [f, raw] of parsedSources) {
         const sf = raw as { source: { id: string }; assets: Array<{ id: string; path: string; sha256: string; status?: string; destroyedAt?: string; linked?: unknown }> };
         for (const a of sf.assets) {
           if (a.status === "destroyed" && earlierUnverified.has(a.id)) carriedUnverified.push(a.id);
+          if (a.status === "destroyed" && earlierVerified.has(a.id) && !earlierUnverified.has(a.id)) carriedVerified.push(a.id);
           if (a.status === "destroyed" || a.linked) continue;
           const by = excluding.find((x) => x.byId.has(a.id) || x.bySha256.has(a.sha256));
           if (!by) {
@@ -827,6 +833,10 @@ export async function adoptRestoredProject(
           ...(onUnverified || carriedUnverified.length
             ? { destroyedUnverifiedAssetIds: [...left.filter((x) => x.unverified).map((x) => x.assetId), ...carriedUnverified].map((id) => ids.get(id) ?? id) }
             : {}),
+          // FR-743: the copy's files left out on a verified record, by this restore or an earlier one that named them (ids
+          // only, as above). Always written, an empty list too: an entry that has it names every such file, so an export
+          // can tell a file the project destroyed itself before the backup from one a restore left out.
+          destroyedVerifiedAssetIds: [...left.filter((x) => !x.unverified).map((x) => x.assetId), ...carriedVerified].map((id) => ids.get(id) ?? id),
           // Projects whose record of destructions the audit log could not vouch for, and what the
           // list of files left out rests on for each (R179).
           ...(notVerified.length ? { destructionsNotVerified: notVerified } : {}),

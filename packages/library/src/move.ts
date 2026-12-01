@@ -47,6 +47,7 @@ import { addKnownPath, registerLibrary } from "./registry.js";
 import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
 import { holdsLock, newAttentionId, projectFolderOf, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
+import { KEPT_WARNINGS_FILE, readKeptWarnings } from "./repo/kept-warnings.js";
 import { openRepo, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
 import { parseProjectJson } from "./repo/state.js";
 
@@ -529,11 +530,135 @@ function skipper(excludedFolders: string[], split: boolean): (rel: string) => bo
   return (rel) => {
     if (!rel.includes("/") && NEVER_COPIED.has(rel)) return true;
     if (split && !rel.includes("/") && SHARED_DERIVED.has(rel)) return true;
+    // FR-729: a split's kept warnings are divided between the two libraries (splitExtras), never copied whole.
+    if (split && rel === KEPT_WARNINGS_FILE) return true;
     // A project-level marker that did not validate stays behind: copied, it might validate at the destination.
     if (/^Projects\/[^/]+\/MOVED\.json$/.test(rel)) return true;
     return excludedFolders.some((f) => rel === f || rel.startsWith(`${f}/`));
   };
 }
+
+/**
+ * What a split move carries beside the walk of the library (whose library-wide files it skips): `files`, copied as they
+ * are and verified like every other (the moved projects' backups, FR-682); `made`, files written at the new place from
+ * the old place's own, read again and compared at the verification like every copied file.
+ */
+interface SplitExtras {
+  files: Array<{ rel: string; size: number; mode: number }>;
+  made: Map<string, Buffer>;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/** A file that cannot be read or parsed is as one that is absent (R772 I1: a torn Backups manifest or state never stops a split). */
+const readJsonMaybe = (p: string): Promise<unknown> =>
+  fsp
+    .readFile(p, "utf8")
+    .then((t) => JSON.parse(t) as unknown)
+    .catch(() => undefined);
+
+/**
+ * The backup-named files in the library's Backups folder at `root` (read only), each with the project it belongs to: its
+ * manifest entry's, or, where the manifest does not list it, the state's `owners` (undefined where neither tells). A
+ * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
+ */
+async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
+  const { isBackupFileName, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const dir = join(root, "Backups");
+  const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
+  const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
+  const listed = isRecord(manifest) && manifest.formatVersion === 1 && Array.isArray(manifest.backups) ? (manifest.backups as unknown[]).filter(isRecord) : undefined;
+  const state = await readJsonMaybe(join(dir, BACKUPS_STATE));
+  const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
+  const ownerOf = (n: string) => {
+    const entry = listed?.find((e) => e.file === n);
+    return typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : undefined;
+  };
+  return { dir, names, ownerOf, manifest, ...(listed ? { listed } : {}), state };
+}
+
+/**
+ * FR-682 (R409 c): the moved projects' backups. A backup is one project's (one file per project and time, spec 9): it
+ * goes with its project when the Backups manifest names that project as its owner, or, where the manifest does not list
+ * it, the backups' state file does (as the look into an old copy tells a backup's project, retention.ts). A backup that
+ * names neither, or anything else in Backups/ (another file, a link), cannot be told and stays. At the new place the
+ * manifest lists those backups alone (none written where the old one cannot be read: the new library then makes its own
+ * from the backups themselves, as it does for a manifest that is missing), and the state file keeps what it holds of the
+ * moved projects (owners of their backups, failures, the notes of their destructions); a backup or prune still in
+ * progress stays with the old place's state. Nothing at the old place is changed by the move: "Delete the old copy"
+ * removes the moved backups there, each only while it is what was verified.
+ */
+async function backupsSplit(root: string, movedProjectIds: readonly string[], extras: SplitExtras): Promise<void> {
+  const { BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const { dir, names, ownerOf, manifest, listed, state } = await backupOwnersAt(root);
+  const moved = new Set(movedProjectIds);
+  const moving = new Set<string>();
+  for (const n of names) {
+    const owner = ownerOf(n);
+    if (owner === undefined || !moved.has(owner)) continue;
+    const st = await fsp.lstat(join(dir, n)).catch(() => null);
+    if (!st?.isFile()) continue;
+    moving.add(n);
+    extras.files.push({ rel: `Backups/${n}`, size: st.size, mode: st.mode });
+  }
+  if (listed && isRecord(manifest)) {
+    const backups = listed.filter((e) => typeof e.file === "string" && moving.has(e.file));
+    const unresolved = Array.isArray(manifest.unresolved) ? (manifest.unresolved as unknown[]).filter((f): f is string => typeof f === "string" && moving.has(f)) : [];
+    if (backups.length || unresolved.length) {
+      extras.made.set(`Backups/${BACKUPS_MANIFEST}`, Buffer.from(`${JSON.stringify({ formatVersion: 1, backups, ...(unresolved.length ? { unresolved } : {}) }, null, 2)}
+`));
+    }
+  }
+  if (isRecord(state)) {
+    const pick = (v: unknown, keep: (k: string) => boolean) => (isRecord(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => keep(k))) : {});
+    const ofMoved = (k: string) => moved.has(k);
+    const out = {
+      formatVersion: 1,
+      owners: pick(state.owners, (f) => moving.has(f)),
+      failures: pick(state.failures, ofMoved),
+      pending: {},
+      undestroyed: pick(state.undestroyed, ofMoved),
+      destructionProblems: pick(state.destructionProblems, ofMoved),
+      retries: pick(state.retries, (k) => [...moved].some((id) => k.startsWith(`${id}:`))),
+      oldCopiesUndestroyed: pick(state.oldCopiesUndestroyed, ofMoved),
+    };
+    const { oldCopiesUndestroyed, ...rest } = out;
+    if (Object.values(out).some((v) => isRecord(v) && Object.keys(v).length > 0)) {
+      // As the state's own writer writes it (backup.ts): the old copies' notes only when there are any.
+      extras.made.set(`Backups/${BACKUPS_STATE}`, Buffer.from(`${JSON.stringify(Object.keys(oldCopiesUndestroyed).length ? out : rest, null, 2)}
+`));
+    }
+  }
+}
+
+/**
+ * FR-729 (R484 g): the kept warnings (recovery-warnings.json) divided by the projects they name. A warning this build
+ * reads that names a moved project goes with it (`moving`, written at the new place); every other entry — one naming a
+ * project that stays, or no project, or one another build wrote that this one cannot read — stays with the old library
+ * (`staying`, the old file rewritten without the moving ones). A file that cannot be read or is of a later format cannot
+ * be told apart: undefined, it stays with the old library only, untouched. Undefined too when nothing moves.
+ */
+async function keptWarningsSplit(root: string, movedProjectIds: readonly string[]): Promise<{ moving: string; staying: string } | undefined> {
+  const kept = await readKeptWarnings(root);
+  if (kept === "damaged" || kept.newer) return undefined;
+  const moving = kept.list.filter((w) => movedProjectIds.includes(w.projectId));
+  if (moving.length === 0) return undefined;
+  const staying = kept.list.filter((w) => !movedProjectIds.includes(w.projectId));
+  // As the file's own writer writes it (kept-warnings.ts): another build's entries first, as they were.
+  return {
+    moving: JSON.stringify({ formatVersion: 1, warnings: moving }),
+    staying: JSON.stringify({ formatVersion: 1, warnings: [...kept.others, ...staying] }),
+  };
+}
+
+/** What a split moving `movedProjectIds` carries beside its walk of the library at `root` (read only). */
+async function splitExtras(root: string, movedProjectIds: readonly string[]): Promise<SplitExtras> {
+  const out: SplitExtras = { files: [], made: new Map() };
+  const warnings = await keptWarningsSplit(root, movedProjectIds);
+  if (warnings) out.made.set(KEPT_WARNINGS_FILE, Buffer.from(warnings.moving));
+  await backupsSplit(root, movedProjectIds, out);
+  return out;
+}
+const sha256Of = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
 /** The verification's words, before the paths it names. */
 const VERIFICATION_FAILED = "Verification failed; nothing was switched or deleted";
@@ -746,15 +871,18 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   const skip = skipper([...excludedFolders, ...movedAway], split);
   const src = await walk(lib.root, skip);
   abortOnOdd(src);
-  const fileCount = src.files.length;
-  const totalBytes = src.files.reduce((s, f) => s + f.size, 0);
+  const movedIds = moved.map((p) => p.projectId);
+  const extras: SplitExtras = split ? await splitExtras(lib.root, movedIds) : { files: [], made: new Map() };
+  src.files.push(...extras.files);
+  const fileCount = src.files.length + extras.made.size;
+  const totalBytes = src.files.reduce((s, f) => s + f.size, 0) + [...extras.made.values()].reduce((s, b) => s + b.length, 0);
 
   // Copy.
   await fsp.mkdir(dest, { recursive: true });
   const fromHint = hintFor(lib.root, deps);
   const j: Journal = journal ?? { libraryId: lib.id, fromHint, startedAt: deps.clock().toISOString(), filesDone: [] };
   j.phase = "copying";
-  const expected = new Set(src.files.map((f) => f.rel));
+  const expected = new Set([...src.files.map((f) => f.rel), ...extras.made.keys()]);
   // Journaled files are never trusted: each is re-hashed against the source before it is skipped.
   const journaled = new Set(j.filesDone.filter((f) => expected.has(f)));
   const done = new Set(journaled);
@@ -806,6 +934,8 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   } finally {
     await flush().catch(() => {});
   }
+  // What a split writes at the new place from the old place's own files (FR-729), each time whole.
+  for (const [rel, bytes] of extras.made) await writeFileAtomic(abs(dest, rel), bytes, { mode: 0o600 });
   // Folder permissions last, so a read-only folder does not block copying into it.
   if (!isWin) {
     for (const d of [...src.dirs].reverse()) await fsp.chmod(abs(dest, d.rel), permBits(d.mode)).catch(() => {});
@@ -815,8 +945,13 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   await progress({ phase: "verify", filesDone: 0, fileCount, bytesDone: 0, totalBytes });
   const bad: string[] = [];
   const again = await walk(lib.root, skip);
+  // A split's moved backups, found again as the copy found them (FR-682).
+  const madeAgain: SplitExtras = split ? await splitExtras(lib.root, movedIds) : { files: [], made: new Map() };
+  again.files.push(...madeAgain.files);
   const nowSet = new Set(again.files.map((f) => f.rel));
   for (const rel of [...again.files.map((f) => f.rel), ...again.odd]) if (!expected.has(rel)) bad.push(rel); // appeared in the source
+  // What was written from the old place's files is made again from them now, and must be what the new place holds.
+  for (const rel of madeAgain.made.keys()) if (!extras.made.has(rel)) bad.push(rel);
   const hashes: Record<string, string> = {};
   filesDone = 0;
   bytesDone = 0;
@@ -833,6 +968,12 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
     filesDone++;
     bytesDone += f.size;
     await progress({ phase: "verify", filesDone, fileCount, bytesDone, totalBytes });
+  }
+  for (const [rel] of extras.made) {
+    const now = madeAgain.made.get(rel);
+    const at = await fsp.readFile(abs(dest, rel)).catch(() => null);
+    if (!now || !at || sha256Of(now) !== sha256Of(at)) bad.push(rel);
+    else hashes[rel] = sha256Of(at);
   }
   const dirSet = new Set([...src.dirs.map((d) => d.rel), ...LIBRARY_DIRS]);
   const atDest = await walk(dest, (rel) => rel === MOVE_JOURNAL || rel === ".tmp");
@@ -1013,7 +1154,7 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   if (differ.length > 0) {
     const oldWhole =
       (await fsp.stat(rec.oldRoot).then(() => true, () => false)) &&
-      (await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE ? "present" : "same"))).length === 0;
+      (await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE || SPLIT_MADE.has(rel) ? "present" : "same"))).length === 0;
     throw new MoveFinishRefusedError("files-differ", `${differ.length} file(s) at the new place no longer match the move's check`, { count: differ.length, oldRoot: rec.oldRoot, oldWhole });
   }
   // A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library.
@@ -1053,6 +1194,9 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
     await releaseOld();
   }
 }
+
+/** Files a split writes at the new place from the old place's own (splitExtras): at the old place they differ by design. */
+const SPLIT_MADE = new Set<string>([KEPT_WARNINGS_FILE, "Backups/backups-manifest.json", "Backups/backups-state.json"]);
 
 /** An audit log: a project's (appended by the switch's own audit steps) or the library's own (R599 M-1: the same rule). */
 const AUDIT_LOG = /^(?:Projects\/[^/]+\/)?audit\/[^/]+\.jsonl$/u;
@@ -1234,11 +1378,11 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     }
   };
   /** Writes in the old folder stay inside it; with a split, only library.json and Projects/<moved>/ may be touched. */
-  const oldWrite = async (rel: string, data: string) => {
-    if (rec.split && rel !== "library.json" && !sw.movedFolders.some((f) => rel.startsWith(`${f}/`))) throw new PathEscapeError(rel);
+  const oldWrite = async (rel: string, data: string, mode?: number) => {
+    if (rec.split && rel !== "library.json" && rel !== KEPT_WARNINGS_FILE && !sw.movedFolders.some((f) => rel.startsWith(`${f}/`))) throw new PathEscapeError(rel);
     const p = abs(oldRoot, rel);
     await assertContained(oldRoot, p);
-    await writeFileAtomic(p, data);
+    await writeFileAtomic(p, data, mode === undefined ? {} : { mode });
   };
 
   // The old copy is marked first, so it can never be opened read-write after the switch began.
@@ -1274,6 +1418,10 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
       await oldWrite(`${f}/${MOVED_MARKER}`, marker);
       failSeam("split-mark", i + 1);
     }
+    // FR-729: the moved projects' kept warnings went with them; the old library keeps the rest (nothing is in both). Run
+    // again after an interruption, it finds none of them left and writes nothing.
+    const warnings = await keptWarningsSplit(oldRoot, sw.movedProjectIds);
+    if (warnings) await oldWrite(KEPT_WARNINGS_FILE, warnings.staying, 0o600);
     const meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as LibraryJson;
     const restName = meta.libraryId === sw.remainingLibraryId ? meta.name : `${sw.libraryName} (remaining projects)`;
     if (meta.libraryId !== sw.remainingLibraryId) {
@@ -1496,7 +1644,7 @@ export interface DeleteOldCopyResult {
 export async function deleteOldCopy(
   oldRoot: string,
   auth: string | { confirm: true },
-  opts: { deps?: Deps; destRepo?: Repo; tz?: string; actor?: string } = {},
+  opts: { deps?: Deps; destRepo?: Repo; remainingRepo?: Repo; tz?: string; actor?: string } = {},
 ): Promise<DeleteOldCopyResult> {
   const root = resolve(oldRoot);
   let rec: PendingOldCopy | undefined;
@@ -1557,10 +1705,15 @@ export async function deleteOldCopy(
   let movedAwayKept: string[] = [];
   let filesDeleted = 0;
   let rootRemoved = false;
+  /** The moved projects' backups this deletion removed from the old place's Backups/ (names). */
+  const removedBackups: string[] = [];
   try {
     const hashes = await readVerifiedHashes(rec);
-    // With a split, only the moved projects' folders may be touched (allow-list).
-    const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`));
+    // With a split, only the moved projects' folders may be touched (allow-list), and their backups the move verified
+    // (FR-682: a backup's name in Backups/, listed in the move's own record of what it verified).
+    const { isBackupFileName } = await import("./export/backup.js");
+    const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length)) && rel in hashes.files;
+    const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`)) || movedBackup(rel);
     // Content that was never part of the verified move (added since, or never copied): never deleted,
     // and while any is left the old copy keeps its identity (library.json, MOVED.json) and stays read-only.
     const ignorable = new Set([".lock", MOVED_MARKER, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`, ...rec.movedFolders.map((f) => `${f}/${MOVED_MARKER}`)]);
@@ -1599,6 +1752,7 @@ export async function deleteOldCopy(
       }
       await fsp.unlink(p);
       filesDeleted++;
+      if (rec.split && movedBackup(rel)) removedBackups.push(rel.slice("Backups/".length));
     };
     for (const [rel, hash] of Object.entries(hashes.files)) {
       if (!inScope(rel) || (!rec.split && rel === "library.json")) continue;
@@ -1625,10 +1779,31 @@ export async function deleteOldCopy(
     // Remove folders that are now empty, deepest first; rmdir never removes content or follows a link.
     const dirs = [...hashes.dirs.filter(inScope), ...(rec.split ? [] : [".tmp"])].sort((a, b) => b.split("/").length - a.split("/").length);
     for (const d of dirs) await fsp.rmdir(abs(root, d)).catch(() => {});
+    // R772 M4: a backup in the old place's Backups that cannot be matched to a project (no manifest entry, no owner on
+    // record) was neither moved nor deleted: said, never touched.
+    if (rec.split) {
+      const at = await backupOwnersAt(root);
+      let unmatched = 0;
+      for (const n of at.names) {
+        if (at.ownerOf(n) !== undefined) continue;
+        if ((await fsp.lstat(join(at.dir, n)).catch(() => null))?.isFile()) unmatched++;
+      }
+      if (unmatched === 1) warnings.push("1 backup in the old library's Backups folder could not be matched to a project and was left where it is.");
+      else if (unmatched > 1) warnings.push(`${unmatched} backups in the old library's Backups folder could not be matched to a project and were left where they are.`);
+    }
   } finally {
     if (acquired) await releaseLock(root, deps).catch(() => {});
   }
   if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
+  // R772 M1 (a): the library that stayed, when it is open here, forgets the moved backups just removed and the moved
+  // projects' notes, through its own writer (never written from here). Not open here (the usual case: the service holds
+  // the library at its new place), its bookkeeping keeps them: nothing lists them, and a later backup of the same name
+  // replaces the entry. Bookkeeping only: a failure leaves it as it was.
+  const remaining = opts.remainingRepo;
+  if (rec.split && remaining && resolve(repoLibrary(remaining).root) === root && repoLibrary(remaining).id !== rec.libraryId && removedBackups.length > 0) {
+    const { forgetMovedAwayBackups } = await import("./export/backup.js");
+    await forgetMovedAwayBackups(remaining, removedBackups, rec.movedProjectIds).catch(() => {});
+  }
   // The record is not dropped while anything of the library stays at the old place (R409 a): it is
   // marked deleted (with `remains` when a file was kept or left, or the place still holds data of
   // the moved projects), so a destruction under the retention rule that names this copy goes on
