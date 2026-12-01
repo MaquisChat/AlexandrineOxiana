@@ -129,3 +129,72 @@ The code does what the rulings ask, and its tests fail when it is broken. Two fi
   - APFS against HFS+ name normalisation for a destination with accents. On HFS+ a name mismatch would only leave the leftover, which is a safe failure.
 - A real kill of the service in the middle of a copy. The seam stands in for it.
 - I could not make a leftover un-removable through real permissions, because the tests run as root. I used the `failLook` seam instead.
+
+## Second look (after 5586a0d)
+
+The range is `677779c..5586a0d` (six commits). Probes and mutations were restored with `git checkout`. `git status --short` is empty and nothing was committed.
+
+### Verdict: READY
+
+No new Critical or Important. Two new Minors, both in the words of the screen.
+
+### What holds (each checked by my own probe or mutation)
+
+1. **I1 is mended.**
+   - **At the open:** a probe planted a kill leftover, set `failLook` on it and reopened.
+     - There is no marker, `pendingWrites()` is `[]`, and the only warning is the plain "a change interrupted before it was audited was rolled back (transaction …)": no `rollback` state, no causes, no file name.
+     - The leftover stays.
+     - The project then takes a new `addOriginalAsset`.
+   - **In the same process:** an in-process failed change in the same folder, with the look still failing, rolls back with no marker and does not hold the project.
+   - **Real errors:** in a unit probe I mocked `node:fs/promises` to throw:
+     - EACCES on `readdir`;
+     - EIO on `realpath`;
+     - EACCES on `lstat`;
+     - EACCES on `unlink`;
+     - EIO on `unlink`.
+     In every case `undoEntries` returns `{ok:true, causes:[]}`. The other named folder is still swept, a folder that is gone is skipped, nothing hangs and nothing is said.
+   - **A real undo step still fails:** EACCES on `lstat` of a CREATED file gives `{ok:false, causes:[{kind:"could-not-look"}]}`. Best effort covers only the sweep: `txn.ts:695` drops the result of `removeTempFilesNamed` and nothing else.
+   - The leftover goes at a later roll-back that names it (`txn-temp-sweep.test.ts`, the new second test).
+2. **Grouping by folder.**
+   - In the probe, destinations in two folders and one in a folder that is gone remove the same files as before.
+   - A destination directly in the root (folder `""`) is skipped, as before.
+   - Mutation: dropping the last folder from the loop failed 2 of 2 unit tests and 6 of 11 tests in `txn-temp-sweep`.
+3. **The containment test:** with `!dir.startsWith(realRoot + sep)` removed, the unit test "resolves outside … left alone" fails.
+4. **Key files:** `projects.ts`, `repo.ts` and `recovery-code.test.ts` are unchanged in this range. The sweep is still strict: `removeTempFilesOf` → `removeTempFilesIn` still throws the first failure. `recovery-code` passes 31/31.
+5. **The sentence:**
+   - It is defined once (`NewRecoveryCode.tsx:178`) and shown in both places where the old one was: the confirm step (`:210`, followed by " Keep the old code if you keep those backups.") and the code step (`:201`).
+   - Nothing else quotes it: no other place in `apps/`, `packages/shared`, the command line or `e2e/` has it, and under `docs/` only the R743 ledger line does.
+   - The tests assert both places exactly with `getByText` (full string).
+6. **Runs** (single files at `nice -n 10`):
+
+   | File | Tests passed |
+   |---|---|
+   | txn-temp-sweep | 11 |
+   | txn-temp-sweep-unit | 2 |
+   | atomic | 25 |
+   | rollback-hand-put | 42 |
+   | rollback-own-writes | 14 |
+   | rollback-rerun | 30 |
+   | rollback-words | 20 |
+   | txn-completion | 9 |
+   | pending-writes | 22 |
+   | pending-writes-close | 14 |
+   | recovery-code | 31 |
+   | repo | 61 |
+   | copy-abandon | 9 |
+   | ui `NewRecoveryCode` | 12 |
+
+   The typecheck of `@ao/library` and `@ao/ui` found no errors.
+
+### New Minors (2)
+
+- **m5, `NewRecoveryCode.tsx:199` and `:208`: two absolute statements now sit beside a sentence that says otherwise.**
+  - Step 1 says "The current recovery code stops working for this project". The code step says "The old recovery code no longer works."
+  - Next to them, the new sentence says that the old code plus such a backup "could still read this project".
+  - Read together they are true only if "works" means "unlocks the project in the app". Literally, they contradict each other.
+  - Smallest fix: "…no longer unlocks this project in the app" (or "…stops unlocking this project").
+- **m6, `NewRecoveryCode.tsx:179`: "a copy of such a backup" understates.**
+  - The old wrapping lies in clear in `Backups/backups-manifest.json` inside the library folder (I2). Someone with a copy of the library folder and the old code can read the project, even if every backup archive is gone.
+  - A person who deletes their copied backups may think they are safe.
+  - "Including what you add later" also needs the project's later files, not only the backup.
+  - For FR-788, or a wording such as "…someone who has the old recovery code and a copy of such a backup, or of this library's folder, could still read this project".

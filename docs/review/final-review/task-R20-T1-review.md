@@ -103,3 +103,83 @@ The three most important tests, proven by mutation: "stopSourceWait after 31 s �
 - How a real stalled SMB or cloud mount behaves.
 - The service (T2), and whether it keeps the path out of logs.
 - Whether any detached work in the product starts a source read inside a change's context while the turn runs (Minor 3).
+
+## Second look (after 5dd74be)
+
+### Verdict: READY WITH FIXES
+
+I1 to I4 and Minor 1 now hold in the code. They hold by my own probes as well as by the new tests. One new Important finding: a round-19 test now fails on this machine (N1 below).
+
+### What holds (probes rewritten on the new head, then deleted; mutations restored)
+
+- **I1. A stop during a long own write.** Probe P-A: the own write was held 31 s, then the caller's stop was asked.
+  - Nothing is armed during the write, including 60 s more of virtual time.
+  - The write's return arms exactly `[30000]`, and the copy finishes.
+  - No timer is left on either clock afterwards.
+- **2(a) The NEXT read is the stuck one.** Probe P-F, "stuck": a stop during a held write, then the FIFO stays silent.
+  - At the write's return, 30 000 ms is armed.
+  - The notice is not reported at 29 999 ms and is reported at 30 000 ms after the return, with a NEW id (different from the earlier silence's).
+  - When the timer fires, the change rejects `SourceAbandonedError` and the last call is `[undefined, "given-up"]`.
+- **2(c) The notice's record across an own write.** The record is cleared when the write begins (`writing(true)`), and the silence is counted from the write's return.
+- **2(d) EOF right after a long write.** Probe P-F, "eof": 30 000 ms is armed at the return and cleared at `dispose`. Both clocks hold 0 timers at the end, and `sourceWait()` is undefined.
+- **2(b) `stallable` and the hash.** Neither calls `ownWrite()`, so `writing` stays false and their behaviour is the same as at 54ff054.
+- **I2 and point 3.**
+  - `if (!stop) return NO_WATCH;` (`source-stop.ts:178`) comes before any lookup or `now()` call. A stop-less watch costs nothing, as in build request 19.
+  - Probe P-E: a stop-less `copyFileAtomic` inside a change, silent 300 s, produced no record and no timer on either clock.
+  - The same probe then ran `Tx.copyFile` with the turn's stop: it IS still reported.
+- **I3 and I4.** P-B passes (20 000, then 30 000 after the chunk). P-C passes (two reads at once; a stale id answers false).
+- **Mutations** (run on `fs/source-wait` or `repo/source-wait-stop`):
+
+  | Mutation | Line | Tests that now fail |
+  |---|---|---|
+  | M2, `last` not updated on an answer | | 4 |
+  | M7, the id check removed | `state.ts:336` | the stale-id test |
+  | M8, `nextRead` arms nothing | `source-stop.ts:231` | 3 |
+  | M9, `ownWrite` does not clear | | "a stop asked before the copy's own write began" |
+  | M10, `arm()` ignores `writing` | `:202` | "31 s of own write" |
+  | M11, reporting a stop-less read | | "a copy with no stop…" (assertion `expected [[{…}]] to deeply equal []`) |
+
+- **Point 4.** The comment at `atomic.ts:251-254`, and the report's sentence that a stuck own write gives nothing up, notes no folder and reports nothing, are both true from the code.
+  - While `writing` is set, the abort listener's `arm()` returns at once (`:202`).
+  - `onStall`, and with it `noteAbandonedRead`, cannot run.
+  - The tracker only re-arms its check while writing.
+  - A lock or a close waits until `fh.write` returns, as before.
+- **Point 5.** `nice -n 10 pnpm --filter @ao/library typecheck` is clean, and `git status --short` is empty.
+
+### Runs (single files, nice -n 10)
+
+All pass except `fs/atomic-abandon`:
+- `fs/source-stop` 12, `fs/source-wait` 15, `repo/source-wait-stop` 9, `fs/atomic` 23
+- `repo/copy-abandon` 9 (its `armed()` counts unchanged)
+- `import/attach-abandon` 20, `import/bulk/bulk-abandon` 50, `import/watch-abandon` 13, `consent-docs-abandon` 5
+- `repo/key-lock-race` 11, `repo/lock-stop` 5, `repo/txn-completion` 9, `repo/close-inside-change` 3
+- `repo/repo` 61, `import/attach` 69
+- `fs/atomic-abandon`: **1 failed, 9 passed, three times out of three.**
+
+### New
+
+**Important**
+
+**N1. A round-19 test now fails on this machine, and the report says it passes.**
+- **Where:** `fs/atomic-abandon.test.ts:212`, "copyFileAtomic: a stop re-arms the stall timer on every chunk, so a copy that keeps answering finishes".
+- **The failure:** `expected +0 to be 1` at `expect(clock.armed()).toBe(1)`. It was followed by an unhandled `ENOENT … rename` from the copy, which went on after the test's folder was removed.
+- **The cause:**
+  - The test waits only until `clock.made()` grows. That already happens at the chunk's `progress()`, before the loop reaches `ownWrite()`.
+  - Under R742, no timer is armed while the copy's own write is in flight. So, depending on when the 5 ms poll lands, `armed()` is 0 or 1.
+  - The test pinned "one timer at every moment", which R742 deliberately changed. It is now a race: three failures out of three here (load average about 7 on 4 cores).
+- **Proof that the fix brought it in:** with 54ff054's `source-stop.ts` put back, the same file passed twice under the same load.
+- **What is wrong besides the test:** the report's statements "No round-19 test failed under I1" and "atomic-abandon 10 passed" do not hold under load. Round 19's tests were to be changed and named where the ruling changed what they pin.
+- **Smallest fix:**
+  - Change that test so it waits for the write's return before it asserts. For example, `until(() => clock.made() >= made + 2 && clock.armed() === 1)`, since a chunk now arms once at the chunk and once at `nextRead`. Or wait until the destination's temporary file holds the chunk.
+  - Keep "one armed, the previous one cleared".
+  - Name the change in the report.
+  - The product code needs no change.
+
+**Minor:** none new.
+
+### What I could not check
+
+- The real monotonic clock across a sleep of the Mac.
+- A real stalled network or cloud mount.
+- A real library disk whose write never returns. By reading, a lock and a close then wait without bound; that is listed as FR-786.
+- The service (T2).
