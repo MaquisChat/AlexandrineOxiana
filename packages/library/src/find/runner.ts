@@ -213,6 +213,14 @@ const inCopyPart = (e: FindEntry): boolean => (!!e.sourceId && COPY_STATES.has(e
 const restsSwitchedOff = (e: FindEntry): boolean => e.reason?.code === "switched-off" && e.reason.by === "settings";
 const copyRestsSwitchedOff = (e: FindEntry): boolean => !!e.sourceId && e.state === "record-complete" && restsSwitchedOff(e);
 const recordRestsSwitchedOff = (e: FindEntry): boolean => !e.sourceId && e.state === "failed" && restsSwitchedOff(e);
+/**
+ * FR-796 (R282 f): an entry of the record part resting "failed" with no record because the project's rules refused it
+ * (the lookup, every lookup service, OpenAlex for a person's works, or the store). A save of the rules — after which the
+ * service resumes the project's queue — wakes exactly those the new rules allow (`resume`).
+ */
+const recordRestsRuled = (e: FindEntry): boolean => !e.sourceId && e.state === "failed" && e.reason?.by === "rules";
+/** A work added from a person's list, or a person chosen: OpenAlex's alone (as `lookup` and `wakeSettings` decide). */
+const openAlexOnly = (e: FindEntry): boolean => !!workOfAdded(e) || (isPersonId(e.chosen) && !!e.people?.some((x) => x.id === e.chosen));
 
 const VERSION: string = libraryVersion();
 
@@ -1463,6 +1471,35 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
   /** R297 a: the only record source switched on and allowed needs a key that is not saved (Elicit). */
   const NEEDS_KEY: FindReason = { code: "needs-key", by: "settings" };
 
+  /**
+   * Whether the project's rules refuse the record part's lookup before anything is asked, with the record sources `on`
+   * in the settings — one rule for `lookup` and for the wake at a save of the rules (FR-796): the lookup itself; where
+   * no source is on, every lookup service (FR-709: the rules first); where some are on, every one of those; and, for a
+   * work added or a person chosen, OpenAlex (R767: before the settings and the key).
+   */
+  function recordRuled(ctx: LookupContext, on: readonly SearchSource[], entry: FindEntry): boolean {
+    if (!acquireAllowed(ctx)) return true;
+    if (!on.length) return !(["crossref", "openalex", "elicit"] as const).some((x) => providerAllowed(ctx, x));
+    if (!on.some((x) => providerAllowed(ctx, x))) return true;
+    return openAlexOnly(entry) && !providerAllowed(ctx, "openalex");
+  }
+  /** The record sources Find and acquire asks that the settings switch on, in the settings' order (F12). */
+  const recordOn = (s: SearchSettings): SearchSource[] => s.record.filter((x) => x.on && (x.id === "crossref" || x.id === "openalex" || x.id === "elicit")).map((x) => x.id as SearchSource);
+  /** FR-796: whether the rules refuse the store of the record Find and acquire would make (as `refusalOf` judges it). */
+  async function storeRuled(ctx: LookupContext, pid: string): Promise<boolean> {
+    if (!ctx.policy) return true;
+    const { identifiable, legalBasis } = await storeInputs(repo, pid, FIND_LEGAL_CATEGORY);
+    const d = evaluate(ctx.policy, {
+      action: "store",
+      projectId: pid,
+      actor: ctx.actor,
+      now: (ctx.clock?.() ?? new Date()).toISOString(),
+      ...(ctx.tz ? { tz: ctx.tz } : {}),
+      store: { identifiable, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) },
+    });
+    return d.result === "deny";
+  }
+
   // ------------------------------------------------------------------------------------------------------------
   // Completing an entry with a candidate: the duplicate check and the creation in one store turn.
 
@@ -1759,26 +1796,27 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     // F12 (R290 b, c): the sources Find and acquire asks by the typed words, in the settings' order — Crossref,
     // OpenAlex and Elicit (Open Library and the Library of Congress are never asked by it). Settings narrow, the rules
     // decide: a source is asked only when it is on AND the rules allow it; the reason says which of the two refused.
-    const on = s.record.filter((x) => x.on && (x.id === "crossref" || x.id === "openalex" || x.id === "elicit")).map((x) => x.id as SearchSource);
+    const on = recordOn(s);
+    // FR-709: where the settings and the rules both forbid the step, the rules are named (as in the copy part), so
+    // that the researcher is not sent to switch a source on only to be told then that the rules forbid it — and (R767)
+    // before "needs a key" too, so that the researcher is not sent to save a key only to be told then that the rules
+    // forbid the step (`recordRuled`, the rule a save of the rules wakes by: FR-796).
+    if (recordRuled(ctx, on, entry)) {
+      await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
+      return;
+    }
     if (!on.length) {
-      // FR-709: where the settings and the rules both forbid the step, the rules are named (as in the copy part), so
-      // that the researcher is not sent to switch a source on only to be told then that the rules forbid it.
-      const ruled = !(["crossref", "openalex", "elicit"] as const).some((x) => providerAllowed(ctx, x));
-      await finish({ state: "failed", reason: ruled ? RULES : SETTINGS }, ["nextTryAt"]);
+      await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
       return;
     }
     const allowed = on.filter((x) => providerAllowed(ctx, x));
-    if (!allowed.length) {
-      await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
-      return;
-    }
     // Task F8: a work added from a person's list, or a person chosen. Both are OpenAlex's alone.
     const addedWork = workOfAdded(entry);
-    const chosenPerson = !addedWork && isPersonId(entry.chosen) && !!entry.people?.some((x) => x.id === entry.chosen);
-    // FR-709: the rules first, then the settings (as in the copy part) — and (R767) before "needs a key" too, so that
-    // the researcher is not sent to save a key only to be told then that the rules forbid the step.
-    if ((addedWork || chosenPerson) && !providerAllowed(ctx, "openalex")) {
-      await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
+    const chosenPerson = !addedWork && openAlexOnly(entry);
+    // Task F8: OpenAlex switched off (its rules were checked above). R782 (FR-796): named before a missing key, so that
+    // the researcher is not sent to save a key only to be told then that OpenAlex is switched off.
+    if ((addedWork || chosenPerson) && !on.includes("openalex")) {
+      await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
       return;
     }
     // Elicit only with a stored key, read only now that it is on and allowed (never for a source that is off).
@@ -1802,11 +1840,6 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       return;
     }
 
-    // Task F8: OpenAlex switched off (its rules were checked above).
-    if ((addedWork || chosenPerson) && !on.includes("openalex")) {
-      await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
-      return;
-    }
     if (addedWork) {
       // Its record is made from a fresh request for that one work by its OpenAlex id (free of the allowance), checked
       // and bounded as a search's candidate — never from the trimmed line kept for choosing (R267 c); then the
@@ -2763,6 +2796,44 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     });
   }
 
+  /**
+   * FR-796 (R282 f, R767): at a resume (a save of the rules, an opening, an unlocking), each entry of the record part
+   * resting as refused by the rules (`recordRestsRuled`) is judged under the rules as they are now, with the settings
+   * as they are now, by the lookup's own rule (`recordRuled`) and the store's (`storeRuled`): one they now allow goes
+   * back to "looking-up" (attempts back to 0; reason and next try dropped), all in one write, each only on the version
+   * judged, and is returned to be queued — the lookup then says what stops it, if anything does (the settings: it
+   * rests "switched off", which a save of Search sources wakes). One the rules still refuse is left as it is: nothing
+   * asked, nothing written. Settings that do not answer, or rules that cannot be read, leave them all as they are.
+   */
+  async function wakeRuled(pid: string, gen: number, q: ReadonlyMap<string, FindEntry>): Promise<string[]> {
+    const ruled = [...q.values()].filter(recordRestsRuled);
+    if (!ruled.length) return [];
+    const r = runOf(pid);
+    const live = () => alive(pid, gen);
+    let wake: FindEntry[];
+    try {
+      const s = await guard(r, deps.settings(), FIND_SETTINGS_TIMEOUT_MS);
+      const ctx = await guard(r, lookupContextFor(repo, pid, http));
+      if (!live() || !ctx.policy || (await guard(r, storeRuled(ctx, pid)))) return [];
+      const on = recordOn(s);
+      wake = ruled.filter((e) => !recordRuled(ctx, on, e));
+    } catch (err) {
+      if (err instanceof Abandoned) throw err;
+      return []; // the settings or the rules could not be read now: "Try again", the next save or opening look again
+    }
+    if (!wake.length || !live()) return [];
+    const written = await inTurn(r, pid, live, async () => {
+      const cur = await readFindQueueIn(repo, pid);
+      const next: FindEntry[] = [];
+      for (const e of wake) {
+        const c = cur.get(e.id);
+        if (c && sameVersion(c, e) && recordRestsRuled(c)) next.push(evolve(c, { state: "looking-up", attempts: 0 }, ["reason", "nextTryAt"], stamp()));
+      }
+      return next.length ? write(pid, next, "update") : [];
+    });
+    return (written ?? []).map((e) => e.id);
+  }
+
   function resume(projectId: string): Promise<void> {
     if (closed || readOnly()) return Promise.resolve();
     let unlocked: boolean;
@@ -2810,6 +2881,11 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
         if (!alive(projectId, gen)) return;
         if (back && inCopyPart(back)) enqueue(projectId, back.id);
       }
+      // FR-796 (R282 f): the entries the rules had refused that the rules now allow go back to work (a save of the
+      // rules resumes the project's queue); those still refused are left as they are, nothing asked or written.
+      const woken = await wakeRuled(projectId, gen, q);
+      if (!alive(projectId, gen)) return;
+      for (const id of woken) enqueue(projectId, id);
       const waiting = [...q.values()].filter((e) => e.state === "looking-up");
       // R247 (e): a record can be made for an entry in other states too (a choose, a duplicate answer, "add it here as
       // well"); a lock or a crash between its creation and the entry's line leaves the entry as it was, without a
