@@ -1008,6 +1008,16 @@ describe("the rules decide, and fail closed; settings only narrow", () => {
     expect(asked).toEqual([]);
   });
 
+  it("FR-709: every source switched off AND no lookup service allowed by the rules: failed, by rules (the rules first, as in the copy part)", async () => {
+    settings = { record: DEFAULT_SEARCH_SETTINGS.record.map((s) => ({ ...s, on: false })) };
+    const p = await project({ gov: GOV().replace("[crossref, openalex]", "[]") });
+    const r = runner();
+    const { added } = await r.add(p.id, [LINE]);
+    await settled(p, added[0]!.id);
+    expect((await entryOf(p, added[0]!.id))!).toMatchObject({ state: "failed", reason: { code: "not-allowed", by: "rules" } });
+    expect(asked).toEqual([]);
+  });
+
   it("a source switched off in the settings is not asked", async () => {
     settings = { record: DEFAULT_SEARCH_SETTINGS.record.map((s) => (s.id === "openalex" ? { ...s, on: false } : s)) };
     know(LINE, cr(ZORBLATT));
@@ -2483,6 +2493,29 @@ describe("F8: an author alone — the person, then their works", () => {
     expect(audit).toContain("project.find.add");
   });
 
+  // FR-709: a chosen person's works are OpenAlex's alone. With OpenAlex both switched off and forbidden by the rules,
+  // the reason is the rules' (as in the copy part); with only one of the two, that one's, as before.
+  for (const [forbidden, reason] of [
+    ["both", { code: "not-allowed", by: "rules" }],
+    ["rules", { code: "not-allowed", by: "rules" }],
+    ["settings", { code: "switched-off", by: "settings" }],
+  ] as const) {
+    it(`FR-709: a person chosen, then OpenAlex forbidden by ${forbidden === "both" ? "the settings and the rules" : `the ${forbidden} alone`}: failed, by ${reason.by}; no works asked`, async () => {
+      twoPeople();
+      const p = await project();
+      const r = runner();
+      const { added } = await r.add(p.id, [NAME]);
+      const id = added[0]!.id;
+      await stateIs(p, id, "choose-person");
+      if (forbidden !== "settings") await writeFile(join(lib.root, p.folder, "governance.yaml"), GOV().replace("[crossref, openalex]", "[crossref]"));
+      if (forbidden !== "rules") settings = { record: [{ id: "crossref", on: true }, { id: "openalex", on: false }] };
+      await r.choosePerson(p.id, id, "A5003");
+      await stateIs(p, id, "failed");
+      expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason });
+      expect(askedWorks).toEqual([]);
+    });
+  }
+
   it("OpenAlex refused by the rules or switched off: no people request, the works search decides as before", async () => {
     know(NAME, cr(), OA_EMPTY);
     peopleAnswers.set(NAME, peopleOf([oaPerson(5001, NAME)]));
@@ -3454,6 +3487,14 @@ describe("F11: the free copy of a record the queue completed", () => {
     expect(cleanAcquiredAddress("https://user:secret@europepmc.org/articles/PMC1?pdf=render&token=abc#page=2")).toBe("https://europepmc.org/articles/PMC1");
     expect(cleanAcquiredAddress("https://arxiv.org/pdf/2101.00001")).toBe("https://arxiv.org/pdf/2101.00001");
     expect(cleanAcquiredAddress("not an address")).toBe("");
+  });
+
+  it("FR-709: every copy service switched off AND the rules not allowing free_copy: the rules' reason (the rules first, as in the record part)", async () => {
+    settings = { ...DEFAULT_SEARCH_SETTINGS, copies: DEFAULT_SEARCH_SETTINGS.copies!.map((c) => ({ ...c, on: false })) };
+    const { p, eid } = await recordMade({ gov: GOV("acquireMethods: [reference_lookup]") });
+    await until(async () => (await entryOf(p, eid))?.reason !== undefined, "the copy part to rest");
+    expect((await entryOf(p, eid))!).toMatchObject({ state: "record-complete", reason: { code: "copy-not-allowed", by: "rules" } });
+    expect(copyRequests).toEqual([]);
   });
 
   it("nothing is asked and nothing downloaded when the rules do not allow free_copy, and the entry says so in words", async () => {

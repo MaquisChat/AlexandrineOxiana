@@ -1761,7 +1761,10 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     // decide: a source is asked only when it is on AND the rules allow it; the reason says which of the two refused.
     const on = s.record.filter((x) => x.on && (x.id === "crossref" || x.id === "openalex" || x.id === "elicit")).map((x) => x.id as SearchSource);
     if (!on.length) {
-      await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
+      // FR-709: where the settings and the rules both forbid the step, the rules are named (as in the copy part), so
+      // that the researcher is not sent to switch a source on only to be told then that the rules forbid it.
+      const ruled = !(["crossref", "openalex", "elicit"] as const).some((x) => providerAllowed(ctx, x));
+      await finish({ state: "failed", reason: ruled ? RULES : SETTINGS }, ["nextTryAt"]);
       return;
     }
     const allowed = on.filter((x) => providerAllowed(ctx, x));
@@ -1794,12 +1797,13 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     const addedWork = workOfAdded(entry);
     const chosenPerson = !addedWork && isPersonId(entry.chosen) && !!entry.people?.some((x) => x.id === entry.chosen);
     if (addedWork || chosenPerson) {
-      if (!on.includes("openalex")) {
-        await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
+      // FR-709: the rules first, then the settings (as in the copy part).
+      if (on.includes("openalex") ? !allowed.includes("openalex") : !providerAllowed(ctx, "openalex")) {
+        await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
         return;
       }
-      if (!sources.includes("openalex")) {
-        await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
+      if (!on.includes("openalex")) {
+        await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
         return;
       }
     }
