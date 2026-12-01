@@ -222,16 +222,39 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     const { prescan, PRESCAN_LIMITS } = await import("./html-strip.mjs");
     expect(PRESCAN_LIMITS.attributeBytes).toBe(4 * 1024 * 1024);
     const block = `<section class="c"><h2 id="h">Title</h2><p>Some <b>text</b> &amp; <a href="/x?y=1">a link</a>.</p><!-- note --><script>if(a<b&&c<d){x()}</script></section>`;
-    const page = block.repeat(Math.ceil((4 * 1024 * 1024) / block.length));
-    // Comment-, script- and attribute-heavy shapes, and the adversarial ones above.
-    const shapes = [page, "<!--<div>-->".repeat(350_000), `<p title="${"a".repeat(4 * 1024 * 1024)}">`, "<div></x>".repeat(400_000), `<script>${"<div>".repeat(800_000)}</script>`];
-    for (const s of shapes) {
+    // Comment-, script- and attribute-heavy shapes, and the adversarial ones above, at `mb` megabytes (about).
+    const shapes = (mb: number) => [
+      block.repeat(Math.ceil((mb * 1024 * 1024) / block.length)),
+      "<!--<div>-->".repeat(87_500 * mb),
+      `<p title="${"a".repeat(mb * 1024 * 1024)}">`,
+      "<div></x>".repeat(100_000 * mb),
+      `<script>${"<div>".repeat(200_000 * mb)}</script>`,
+    ];
+    /** The processor time of one scan in microseconds (this process only: the library's tests run in forks), best of three. */
+    const cpu = (s: string) => {
+      let best = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < 3; i++) {
+        const t0 = process.cpuUsage();
+        prescan(s);
+        const d = process.cpuUsage(t0);
+        best = Math.min(best, d.user + d.system);
+      }
+      return best;
+    };
+    const small = shapes(1);
+    for (const [i, s] of shapes(4).entries()) {
+      // What this guards is that the scan is linear, not its speed (the product's own limit is the worker's 10 s budget,
+      // HTML_STRIP_TIMEOUT_MS). A quadratic scan of 4 MB takes minutes, so 5 s still catches it, and a busy shared
+      // machine does not fail it (R776: a bound of 700 ms failed under load).
       const t0 = performance.now();
       prescan(s);
-      expect(performance.now() - t0, s.slice(0, 30)).toBeLessThan(700);
+      expect(performance.now() - t0, s.slice(0, 30)).toBeLessThan(5_000);
+      // Without a clock: four times the input takes less than eight times the processor time (a quadratic scan: sixteen).
+      // A floor of 20 ms for the smaller one, so that a scan too quick to measure cannot make the ratio meaningless.
+      expect(cpu(s) / Math.max(cpu(small[i]!), 20_000), `${s.slice(0, 30)}: 4 MB against 1 MB`).toBeLessThan(8);
     }
     expect(prescan(`<p a="${"x".repeat(4 * 1024 * 1024)}">`)).toMatch(/attribute/);
-  });
+  }, 120_000);
 
   it("ordinary pages are accepted and stripped normally", async () => {
     const js = "for(var i=0;i<n;i++){if(a<b&&c<d){x(i)}}";
