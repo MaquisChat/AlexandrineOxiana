@@ -106,13 +106,29 @@ export interface BackupsReadingLine {
 
 const objectOf = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
+/** How long a value shown in place of a status may be (R706 Minor 3): longer, it is cut and ends with "…". */
+const SHOWN_VALUE_MAX = 60;
+
+/**
+ * What the file holds where its status should be, as text (R704 6, R706 Minor 3): a string as itself; a value that is
+ * not a string as its JSON text; with no status at all, the `backups` it gives, else the whole file (an amendment that is
+ * not about backups). Kept short. Never dropped, never guessed.
+ */
+function shownValue(file: Record<string, unknown>): string {
+  const backups = objectOf(file.backups);
+  const v = Object.hasOwn(backups, "status") ? backups.status : file.backups !== undefined ? file.backups : file;
+  const text = typeof v === "string" && v !== "" ? v : (JSON.stringify(v) ?? String(v));
+  const chars = [...text];
+  return chars.length > SHOWN_VALUE_MAX ? `${chars.slice(0, SHOWN_VALUE_MAX).join("")}…` : text;
+}
+
 function lineOf(file: Record<string, unknown>): BackupsReadingLine {
   const status = objectOf(file.backups).status;
   const code = typeof status === "string" ? status : "";
   return {
     ...(typeof file.at === "string" ? { at: file.at } : {}),
     text: backupsStatusText(code),
-    ...(code && !Object.hasOwn(BACKUPS_STATUS_TEXT, code) ? { unknownCode: code } : {}),
+    ...(!Object.hasOwn(BACKUPS_STATUS_TEXT, code) ? { unknownCode: shownValue(file) } : {}),
   };
 }
 
@@ -120,12 +136,13 @@ function lineOf(file: Record<string, unknown>): BackupsReadingLine {
  * FR-770 (R704 3): a destruction certificate's line on backups and its amendments, in the sentences of
  * `backupsStatusText`, each with its date, in the order they happened: how the backups stood at the destruction (the
  * certificate as written), then each later change (the amendments, oldest first, as the record lists them). Made from
- * the codes at the time of reading, so it holds for certificates of older builds too; the files are not changed. An
- * amendment whose file could not be read (no content) has no line.
+ * the codes at the time of reading, so it holds for certificates of older builds too; the files are not changed. Only
+ * an amendment the record marks verified, and whose file could be read, has a line (R706 I2: as the library's
+ * `present()` does); what an unverified one says is never read out as a dated fact.
  */
-export function backupsReading(original: unknown, amendments: ReadonlyArray<{ content?: unknown }>): BackupsReadingLine[] {
+export function backupsReading(original: unknown, amendments: ReadonlyArray<{ verified: boolean; content?: unknown }>): BackupsReadingLine[] {
   if (!original || typeof original !== "object") return [];
-  return [lineOf(objectOf(original)), ...amendments.flatMap((a) => (a.content && typeof a.content === "object" ? [lineOf(objectOf(a.content))] : []))];
+  return [lineOf(objectOf(original)), ...amendments.flatMap((a) => (a.verified === true && a.content && typeof a.content === "object" ? [lineOf(objectOf(a.content))] : []))];
 }
 
 /** FR-770 (R705): the words of the Governance screen's destruction certificates and of the reading copied from one. */
@@ -140,6 +157,13 @@ export const CERTIFICATE_READING_TEXT = {
   copied: "The reading was copied.",
   copyFailed: "The reading could not be copied. Select it and copy it by hand.",
   notTheCertificate: "This is a reading of the certificate, not the certificate itself.",
+  /** R706 I2: the certificate's standing, when the audit log records it and the files agree. */
+  verified: "This certificate matches the project's audit log.",
+  /** R706 I2: when the audit log does not record it (and the route names no problem). */
+  unconfirmed:
+    "This certificate is not confirmed by the project's audit log. It may come from an older version of the app, or the file may have been put in the folder by hand.",
+  /** R706 Minor 6: a certificate that came with a project restored from a backup. */
+  inherited: "This certificate comes from the project this one was restored from.",
 };
 
 /**
@@ -167,23 +191,37 @@ export interface CertificateForReading {
   certificate?: unknown;
   /** As written at the destruction. */
   original?: unknown;
-  amendments: ReadonlyArray<{ content?: unknown }>;
+  /** Whether the certificate file is the one the audit log records (the route's `verified`). */
+  verified: boolean;
+  amendments: ReadonlyArray<{ verified: boolean; content?: unknown }>;
   /** Where the files disagree with the audit log (the service's plain words). */
   problem?: string;
+  /** The project it came from, when it came with a project restored from a backup (never shown: only that it did). */
+  inheritedFrom?: string;
 }
 
 /**
- * FR-770 (R705 b): the plain-text reading of a certificate that "Copy the reading" copies: what was destroyed and when;
- * the backups sentences with their dates, in order; the file as the screen shows it; the files' disagreement with the
- * audit log, when there is one; and, last, that this is a reading and not the certificate.
+ * R706 I2: the one line on a certificate's standing, on the screen and in the copied reading: the route's `problem`
+ * when it names one; else whether the audit log confirms the certificate.
+ */
+export function certificateStanding(c: Pick<CertificateForReading, "verified" | "problem">): { kind: "verified" | "unconfirmed" | "problem"; text: string } {
+  if (c.problem) return { kind: "problem", text: c.problem };
+  return c.verified ? { kind: "verified", text: CERTIFICATE_READING_TEXT.verified } : { kind: "unconfirmed", text: CERTIFICATE_READING_TEXT.unconfirmed };
+}
+
+/**
+ * FR-770 (R705 b, R706): the plain-text reading of a certificate that "Copy the reading" copies: what was destroyed and
+ * when; that it came with a restored project, when it did; the backups sentences with their dates, in order; the file as
+ * the screen shows it; its standing (certificateStanding); and, last, that this is a reading and not the certificate.
  */
 export function certificateReadingText(c: CertificateForReading): string {
   const d = destroyedParts(c.certificate ?? c.original);
   return [
     ...(d ? [`${d.before}${d.actor}${d.after}`] : []),
+    ...(c.inheritedFrom ? [CERTIFICATE_READING_TEXT.inherited] : []),
     ...backupsReading(c.original ?? c.certificate, c.amendments).map(backupsLineText),
     `${CERTIFICATE_READING_TEXT.savedAs} ${c.certificateFile}`,
-    ...(c.problem ? [c.problem] : []),
+    certificateStanding(c).text,
     CERTIFICATE_READING_TEXT.notTheCertificate,
   ].join("\n");
 }

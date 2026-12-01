@@ -26,6 +26,7 @@ import {
   GOVERNANCE_UNREADABLE_TEXT,
   backupsReading,
   certificateReadingText,
+  certificateStanding,
   destroyedParts,
   GOVERNANCE_WARNINGS_TEXT,
   type CertificateForReading,
@@ -1201,6 +1202,9 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
   useEffect(() => {
     if (locked) setMade(null);
   }, [locked]);
+  /** Whether the project is locked now: an answer that arrives while it is, is dropped (R706 I1). */
+  const lockedNow = useRef(locked);
+  lockedNow.current = locked;
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
@@ -1256,7 +1260,8 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
     try {
       const pid = projectId;
       const answer = await api.destroyRaw(pid, assetIds);
-      if (current.current.live && current.current.projectId === pid) setMade({ projectId: pid, answer });
+      // R706 I1: nothing of a locked project is kept; after the unlock the certificate comes through the list.
+      if (current.current.live && current.current.projectId === pid && !lockedNow.current) setMade({ projectId: pid, answer });
       setConfirming(false);
       load();
     } catch (err) {
@@ -1349,8 +1354,14 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
 /** One certificate as the list draws it: the route's record, or the answer of a destruction just made. */
 type CertificateEntry = CertificateForReading & { certificate?: Record<string, unknown>; original?: Record<string, unknown> };
 
+/**
+ * R706 I2: the certificate a destruction just answered with is the one that destruction wrote and recorded in the audit
+ * log in the same change (its sha256 in the `retention.destroy` event), so it is drawn as matching it; the route's
+ * record replaces it once the list holds it.
+ */
 const entryOfAnswer = (a: DestroyAnswer): CertificateEntry => ({
   certificateFile: a.certificateFile,
+  verified: true,
   certificate: a.certificate,
   ...(a.original ? { original: a.original } : {}),
   amendments: a.amendments ?? [],
@@ -1432,6 +1443,7 @@ function CertificateReading({ entry, focus }: { entry: CertificateEntry; focus: 
   const c = entry.certificate ?? entry.original;
   const destroyed = destroyedParts(c);
   const notice = c?.notice;
+  const standing = certificateStanding(entry);
   const copy = async () => {
     let said = CERTIFICATE_READING_TEXT.copied;
     try {
@@ -1449,18 +1461,22 @@ function CertificateReading({ entry, focus }: { entry: CertificateEntry; focus: 
       </h4>
       {destroyed ? (
         <p>
-          {destroyed.before}
+          <UserText>{destroyed.before}</UserText>
           <UserText>{destroyed.actor}</UserText>
           {destroyed.after}
         </p>
       ) : null}
+      {entry.inheritedFrom ? <p className="ao-hint">{CERTIFICATE_READING_TEXT.inherited}</p> : null}
       {/* FR-770 (R704 3): how the backups stood at the destruction, then each later change, from the codes in the files. */}
       <ol className="ao-list">
         {backupsReading(entry.original ?? entry.certificate, entry.amendments).map((line, i) => (
           <li key={i}>
             {line.at ? (
               <>
-                <time dateTime={line.at}>{line.at}</time> —{" "}
+                <time dateTime={line.at}>
+                  <UserText>{line.at}</UserText>
+                </time>{" "}
+                —{" "}
               </>
             ) : null}
             <span>{line.text}</span>
@@ -1477,10 +1493,26 @@ function CertificateReading({ entry, focus }: { entry: CertificateEntry; focus: 
           </li>
         ))}
       </ol>
-      {entry.problem ? <UserText as="p" className="ao-warning">{entry.problem}</UserText> : null}
-      {typeof notice === "string" ? <p className="ao-hint">{notice}</p> : null}
+      {/* R706 I2: one line on its standing: the route's problem; else confirmed, or not confirmed (a notice, not an alert). */}
+      {standing.kind === "problem" ? (
+        <UserText as="p" className="ao-warning">
+          {standing.text}
+        </UserText>
+      ) : standing.kind === "unconfirmed" ? (
+        <p className="ao-hint">{standing.text}</p>
+      ) : (
+        <p>{standing.text}</p>
+      )}
+      {typeof notice === "string" ? (
+        <UserText as="p" className="ao-hint">
+          {notice}
+        </UserText>
+      ) : null}
       <p>
-        {CERTIFICATE_READING_TEXT.savedAs} <code>{entry.certificateFile}</code>
+        {CERTIFICATE_READING_TEXT.savedAs}{" "}
+        <code>
+          <UserText>{entry.certificateFile}</UserText>
+        </code>
       </p>
       <button type="button" id={`${id}-copy`} aria-labelledby={`${id}-copy ${id}-title`} onClick={() => void copy()}>
         {CERTIFICATE_READING_TEXT.copy}

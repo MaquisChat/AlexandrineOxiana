@@ -84,6 +84,10 @@ const OLDER = { certificateFile: `${DIR}/destruction-2026-03-01 0800.json`, veri
 const PENDING = "Backups holding them: at least one listed backup is still to be removed; the app will try again.";
 const DELETED = "Backups holding them: none is left that holds them; the app removed each one that did.";
 const LAST = "This is a reading of the certificate, not the certificate itself.";
+const VERIFIED = "This certificate matches the project's audit log.";
+const UNCONFIRMED =
+  "This certificate is not confirmed by the project's audit log. It may come from an older version of the app, or the file may have been put in the folder by hand.";
+const INHERITED = "This certificate comes from the project this one was restored from.";
 
 function serve(pid: string, certificates: () => Response | Promise<Response>, due: unknown[] = []) {
   const asked: Request[] = [];
@@ -250,6 +254,7 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
         `2026-12-02T10:15:00.000Z — ${PENDING}`,
         `2026-12-02T10:15:00.000Z — ${DELETED}`,
         `Saved as ${DIR}/destruction-2026-12-02 1015.json`,
+        VERIFIED,
         LAST,
       ].join("\n"),
     );
@@ -259,7 +264,7 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     await user.click(copyOlder);
     await within(items()[1]!).findByText("The reading could not be copied. Select it and copy it by hand.");
     expect(writeText.mock.calls[1]![0]).toBe(
-      ["2 files destroyed on 2026-03-01T08:00:00.000Z by د. نادية حداد.", `2026-03-01T08:00:00.000Z — ${DELETED}`, `Saved as ${DIR}/destruction-2026-03-01 0800.json`, LAST].join("\n"),
+      ["2 files destroyed on 2026-03-01T08:00:00.000Z by د. نادية حداد.", `2026-03-01T08:00:00.000Z — ${DELETED}`, `Saved as ${DIR}/destruction-2026-03-01 0800.json`, UNCONFIRMED, LAST].join("\n"),
     );
   });
 
@@ -275,5 +280,161 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     await user.click(within(items()[0]!).getByRole("button", { name: /^Copy the reading/ }));
     await within(items()[0]!).findByText("The reading was copied.");
     expect(writeText.mock.calls[0]![0].split("\n")[2]).toBe("2026-12-02T10:15:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
+  });
+  // ---- R706 (the fix round) ----
+
+  async function destroyNow() {
+    const user = userEvent.setup();
+    const ret = await screen.findByRole("region", { name: "Retention and destruction" });
+    await within(ret).findByText("Interview");
+    await user.click(within(ret).getByRole("button", { name: "Destroy raw data" }));
+    const dialog = screen.getByRole("dialog", { name: "Destroy raw data" });
+    await user.type(within(dialog).getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
+    await user.click(within(dialog).getByRole("button", { name: "Destroy permanently" }));
+  }
+  const DESTROYED = { certificateFile: TODAY.certificateFile, certificate: TODAY.certificate, original: TODAY.original, amendments: TODAY.amendments, status: "deleted" };
+
+  it("I1: a destroy answer that arrives while the project is locked is dropped; at the unlock the certificate comes only through the list", async () => {
+    const answer = held();
+    const unlockRead = held();
+    let reads = 0;
+    const asked = serve(
+      PID,
+      async () => {
+        reads += 1;
+        if (reads === 1) return HttpResponse.json({ certificates: [] });
+        await unlockRead.gate;
+        return HttpResponse.json({ certificates: [TODAY] });
+      },
+      [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }],
+    );
+    server.use(
+      http.post(url(`/projects/${PID}/retention/destroy`), async () => {
+        await answer.gate;
+        return HttpResponse.json(DESTROYED);
+      }),
+    );
+    const why = "This project is locked, so its rules cannot be changed until it is unlocked.";
+    const api = makeApi();
+    const view = render(<GovernanceSettings api={api} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Destruction certificates" })).findByText("No destruction certificate has been written for this project.");
+    await destroyNow();
+    // Locked while the answer is out; then the answer arrives.
+    view.rerender(<GovernanceSettings api={api} projectId={PID} readOnlyReason={why} projectLocked />);
+    answer.release();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Destroy permanently" })).toBeNull());
+    expect(screen.queryByText(/Dr\. Ana Ruiz/)).toBeNull();
+    // Unlocked, the list is read again and held: nothing of the dropped answer is shown, and nothing takes the focus.
+    view.rerender(<GovernanceSettings api={api} projectId={PID} />);
+    await waitFor(() => expect(asked).toHaveLength(2));
+    expect(within(list()).getByText("Checking…")).toBeTruthy();
+    expect(items()).toHaveLength(0);
+    expect(screen.queryByText(/Dr\. Ana Ruiz/)).toBeNull();
+    expect(document.activeElement?.tagName).not.toBe("H4");
+    // The list answers: the certificate is shown from it, like any other.
+    unlockRead.release();
+    await waitFor(() => expect(items()).toHaveLength(1));
+    expect(within(items()[0]!).getByRole("heading").textContent).toBe("Destruction certificate destruction-2026-12-02 1015.json");
+    expect(document.activeElement).not.toBe(within(items()[0]!).getByRole("heading"));
+  });
+
+  it("Minor 1: when the list read finishes after the destroy answer and holds that file, the certificate is shown exactly once", async () => {
+    const first = held();
+    serve(
+      PID,
+      async () => {
+        await first.gate;
+        return HttpResponse.json({ certificates: [OLDER, TODAY] });
+      },
+      [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }],
+    );
+    server.use(http.post(url(`/projects/${PID}/retention/destroy`), () => HttpResponse.json(DESTROYED)));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await destroyNow();
+    await waitFor(() => expect(items()).toHaveLength(1));
+    first.release();
+    await waitFor(() => expect(items().map((i) => within(i).getByRole("heading").textContent)).toContain("Destruction certificate destruction-2026-03-01 0800.json"));
+    expect(items().map((i) => within(i).getByRole("heading").textContent)).toEqual([
+      "Destruction certificate destruction-2026-12-02 1015.json",
+      "Destruction certificate destruction-2026-03-01 0800.json",
+    ]);
+    expect(screen.getAllByRole("region", { name: "Destruction certificate destruction-2026-12-02 1015.json" })).toHaveLength(1);
+  });
+
+  it("I2: each certificate has one line on its standing: confirmed; not confirmed, as a notice and not an alert; or the route's problem alone", async () => {
+    const problem = 'The destruction certificate "destruction-2026-01-05 0900.json" is not the file the audit log recorded at the destruction: it was changed afterwards.';
+    const CHANGED = { ...TODAY, certificateFile: `${DIR}/destruction-2026-01-05 0900.json`, original: { ...TODAY_ORIGINAL, at: "2026-01-05T09:00:00.000Z" }, certificate: { ...TODAY.certificate, at: "2026-01-05T09:00:00.000Z" }, verified: false, problem };
+    serve(PID, () => HttpResponse.json({ certificates: [OLDER, TODAY, CHANGED] }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(3));
+    const [today, older, changed] = items(); // newest first
+    expect(within(today!).getByText(VERIFIED)).toBeTruthy();
+    expect(within(today!).queryByText(UNCONFIRMED)).toBeNull();
+    const notice = within(older!).getByText(UNCONFIRMED);
+    expect(notice.className).toBe("ao-hint");
+    expect(notice.closest("[role=alert]")).toBeNull();
+    expect(within(older!).queryByRole("alert")).toBeNull();
+    expect(within(older!).queryByText(VERIFIED)).toBeNull();
+    expect(within(changed!).getByText(problem)).toBeTruthy();
+    expect(within(changed!).queryByText(VERIFIED)).toBeNull();
+    expect(within(changed!).queryByText(UNCONFIRMED)).toBeNull();
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await user.click(within(older!).getByRole("button", { name: /^Copy the reading/ }));
+    await within(older!).findByText("The reading was copied.");
+    expect(writeText.mock.calls[0]![0].split("\n").at(-2)).toBe(UNCONFIRMED);
+  });
+
+  it("I2: an amendment the route does not mark verified is not read out as a dated fact on the screen (the copy: destruction.test.ts)", async () => {
+    const problem = 'An amendment to the destruction certificate ("destruction-2026-12-02 1015.amendment-1.json") is not the file the audit log recorded: it was changed afterwards.';
+    const tampered = { ...TODAY, problem, amendments: [{ ...TODAY.amendments[0]!, verified: false }] };
+    serve(PID, () => HttpResponse.json({ certificates: [tampered] }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(1));
+    expect(lines(items()[0]!)).toEqual([`2026-12-02T10:15:00.000Z — ${PENDING}`]);
+    expect(items()[0]!.textContent).not.toContain(DELETED);
+    expect(within(items()[0]!).getByText(problem)).toBeTruthy();
+  });
+
+  it("I2: a certificate just made by Destroy permanently is shown as matching the audit log (its own destruction recorded it)", async () => {
+    serve(PID, () => HttpResponse.json({ certificates: [] }), [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }]);
+    server.use(http.post(url(`/projects/${PID}/retention/destroy`), () => HttpResponse.json(DESTROYED)));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Destruction certificates" })).findByText("No destruction certificate has been written for this project.");
+    await destroyNow();
+    await waitFor(() => expect(items()).toHaveLength(1));
+    expect(within(items()[0]!).getByText(VERIFIED)).toBeTruthy();
+  });
+
+  it("Minor 4: the file's path, its dates, the destroyed line and the notice are drawn with UserText (dir auto)", async () => {
+    serve(PID, () => HttpResponse.json({ certificates: [TODAY] }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(1));
+    const item = items()[0]!;
+    const path = within(item).getByText(`${DIR}/destruction-2026-12-02 1015.json`);
+    expect(path.getAttribute("dir")).toBe("auto");
+    expect(path.closest("code")).not.toBeNull();
+    const times = item.querySelectorAll("time");
+    expect(times).toHaveLength(2);
+    for (const t of times) expect(t.querySelector("[dir=auto]")?.textContent).toBe("2026-12-02T10:15:00.000Z");
+    expect(within(item).getByText("1 file destroyed on 2026-12-02T10:15:00.000Z by", { exact: false }).getAttribute("dir")).toBe("auto");
+    expect(within(item).getByText(TODAY_ORIGINAL.notice).getAttribute("dir")).toBe("auto");
+  });
+
+  it("Minor 6: a certificate that came with a restored project says so, on the screen and in the copied reading", async () => {
+    serve(PID, () => HttpResponse.json({ certificates: [{ ...TODAY, inheritedFrom: OTHER }, OLDER] }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(2));
+    const [inherited, own] = items();
+    expect(within(inherited!).getByText(INHERITED)).toBeTruthy();
+    expect(within(own!).queryByText(INHERITED)).toBeNull();
+    expect(inherited!.textContent).not.toContain(OTHER);
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await user.click(within(inherited!).getByRole("button", { name: /^Copy the reading/ }));
+    await within(inherited!).findByText("The reading was copied.");
+    expect(writeText.mock.calls[0]![0].split("\n")[1]).toBe(INHERITED);
   });
 });

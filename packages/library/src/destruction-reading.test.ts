@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import type { AuditEvent } from "@ao/core";
 import { backupsReading, backupsStatusText } from "@ao/shared";
 import { auditedDestructions, parseObject, sha256 } from "./destruction-record.js";
+import { backupProject } from "./export/backup.js";
+import { addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
 import { certificateText } from "./repo/destroy.js";
+import { appendLibraryEvent } from "./repo/repo.js";
+import { destroyRaw, listDestructions } from "./retention.js";
 
 /**
  * FR-770 (R704 1, 2): a destruction certificate and its amendment exactly as today's code writes them (made by
@@ -102,7 +108,7 @@ describe("a destruction certificate made by today's code, read for a person (FR-
   it("is read in sentences with their dates, the codes kept in the file; the bytes still verify after the reading", () => {
     const original = parseObject(Buffer.from(CERTIFICATE))!;
     const content = parseObject(Buffer.from(AMENDMENT))!;
-    expect(backupsReading(original, [{ content }])).toEqual([
+    expect(backupsReading(original, [{ verified: true, content }])).toEqual([
       { at: "2026-12-02T10:15:00.000Z", text: backupsStatusText("pending") },
       { at: "2026-12-02T10:15:00.000Z", text: backupsStatusText("deleted") },
     ]);
@@ -112,5 +118,76 @@ describe("a destruction certificate made by today's code, read for a person (FR-
     expect(certificateText(original)).toBe(CERTIFICATE);
     expect(sha256(certificateText(original))).toBe(CERTIFICATE_SHA256);
     expect(sha256(certificateText(content))).toBe(AMENDMENT_SHA256);
+  });
+});
+
+/**
+ * R706 Minor 2: the same literal bytes, and the same audit events, in a library on disk, read through the real path
+ * (listDestructions: readPlain, onDisk, the audit log's fold); and what destroyRaw writes today has the fixture's
+ * fields, so a change of the certificate's shape fails here.
+ */
+describe("the fixture through the real read path, and against what destroyRaw writes today (R706 Minor 2)", () => {
+  let kit: Kit | undefined;
+  afterEach(async () => {
+    await kit?.close();
+    kit = undefined;
+  });
+
+  const GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-12-01
+captureMethods: [manual_upload]
+`;
+
+  it("written into a library with its audit events, listDestructions finds the certificate and its amendment verified", async () => {
+    kit = await makeKit("ao-reading-");
+    const p = await makeProject(kit, GOV);
+    const folder = kit.repo.getProject(p.id).folder;
+    const dir = join(kit.lib.root, ...folder.split("/"), "retention");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "destruction-2026-12-02 1015.json"), CERTIFICATE);
+    await writeFile(join(dir, "destruction-2026-12-02 1015.amendment-1.json"), AMENDMENT);
+    for (const e of EVENTS) await appendLibraryEvent(kit.repo, p.id, e.action, e.details as Record<string, unknown>);
+    const [rec, ...rest] = await listDestructions(kit.repo, p.id);
+    expect(rest).toEqual([]);
+    expect(rec).toMatchObject({ certificateFile: `${folder}/retention/destruction-2026-12-02 1015.json`, certificateSha256: CERTIFICATE_SHA256, verified: true });
+    expect(rec!.problem).toBeUndefined();
+    expect(rec!.amendments.map((a) => [a.file, a.sha256, a.verified])).toEqual([[`${folder}/retention/destruction-2026-12-02 1015.amendment-1.json`, AMENDMENT_SHA256, true]]);
+    expect(rec!.original).toEqual(JSON.parse(CERTIFICATE));
+    expect(backupsReading(rec!.original, rec!.amendments)).toEqual([
+      { at: "2026-12-02T10:15:00.000Z", text: backupsStatusText("pending") },
+      { at: "2026-12-02T10:15:00.000Z", text: backupsStatusText("deleted") },
+    ]);
+  });
+
+  /** Every field name, at every depth, with the type of its value (an array by its first element's). */
+  const shape = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.length ? [shape(v[0])] : [];
+    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shape(x)]));
+    return v === null ? "null" : typeof v;
+  };
+
+  it("what destroyRaw writes today (one backup holding the file) has exactly the fixture's fields", async () => {
+    kit = await makeKit("ao-reading-");
+    const p = await makeProject(kit, GOV);
+    const f = await scratchFile(kit, "interview.mp3", "RAW");
+    const sf = await addSource(kit, p, { type: "interview", title: "Interview one", identifiable: true, files: [{ path: f, role: "original", handling: "copy" }] });
+    await backupProject(kit.repo, p.id);
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "Dr. Ana Ruiz");
+    expect(r.amendments).toHaveLength(1);
+    const written = JSON.parse(await readFile(r.certificatePath, "utf8"));
+    const amendment = JSON.parse(await readFile(join(kit.lib.root, ...r.amendments[0]!.file.split("/")), "utf8"));
+    expect(shape(written)).toEqual(shape(JSON.parse(CERTIFICATE)));
+    expect(shape(amendment)).toEqual(shape(JSON.parse(AMENDMENT)));
+    expect(Object.keys(written)).toEqual(Object.keys(JSON.parse(CERTIFICATE)));
+    expect(Object.keys(amendment)).toEqual(Object.keys(JSON.parse(AMENDMENT)));
   });
 });
