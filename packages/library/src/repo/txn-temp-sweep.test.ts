@@ -288,3 +288,50 @@ describe("FR-784: the temporary file of a copy killed in an existing folder is r
     expect(await temps()).toEqual([]);
   });
 });
+
+/** R736 (1): the leftovers of the library root's fixed names, written outside any governed change. */
+describe("FR-784 (R736 1): the temporary leftovers of the library root's fixed names are swept at a writable open", () => {
+  const swept = ["tags.json.tmp-0000000000000000", "recovery-warnings.json.tmp-1111111111111111", "library.json.tmp-2222222222222222"];
+  // `.lock` is not swept: its writer may be live while the open runs (this process's heartbeat, another process taking
+  // the lock). Nor is a look-alike, or a name of another file.
+  const kept = [".lock.tmp-3333333333333333", "tags.json.tmp-0123abcd", "other.json.tmp-0123456789abcdef"];
+  const plant = async () => {
+    for (const n of [...swept, ...kept]) await writeFile(join(lib.root, n), "left by a kill");
+  };
+  const rootNames = async () => (await readdir(lib.root)).sort();
+
+  it("a writable open removes the leftovers of tags.json, recovery-warnings.json and library.json; a leftover of .lock and every other name stay", async () => {
+    await plant();
+    await reopen();
+    const names = await rootNames();
+    for (const n of swept) expect(names).not.toContain(n);
+    for (const n of kept) expect(names).toContain(n);
+    expect(repo.integrityWarnings).toEqual([]);
+  });
+
+  it("a read-only open removes nothing; the next writable open does", async () => {
+    await plant();
+    await lib.close();
+    lib = await openLibrary(lib.root, mkDeps());
+    const before = await rootNames();
+    for (const n of swept) expect(before).toContain(n);
+    await repoFor({ ...lib, mode: "read-only", readOnlyReason: "locked-by-other-device" });
+    expect(await rootNames()).toEqual(before);
+    repo = await repoFor();
+    const after = await rootNames();
+    for (const n of swept) expect(after).not.toContain(n);
+  });
+
+  it("a leftover that cannot be removed does not fail the open and is said nowhere (as the open's other leftovers); the next open removes it", async () => {
+    await plant();
+    seams.failLook = swept[0];
+    await reopen();
+    const names = await rootNames();
+    expect(names).toContain(swept[0]);
+    for (const n of swept.slice(1)) expect(names).not.toContain(n);
+    expect(repo.integrityWarnings).toEqual([]);
+    seams.failLook = undefined;
+    await reopen();
+    expect(await rootNames()).not.toContain(swept[0]);
+  });
+});

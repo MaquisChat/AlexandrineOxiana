@@ -93,6 +93,7 @@ import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombsto
 import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOptions } from "./state.js";
 import { loadPseudonyms, participantCodeOf } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
+import { removeTempFilesOf } from "../fs/atomic.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
@@ -130,7 +131,7 @@ import {
   type AttentionMark,
   type AttentionRecord,
 } from "./attention.js";
-import { SimulatedCrash, maybeCrash } from "./seams.js";
+import { SimulatedCrash, failLookIn, maybeCrash } from "./seams.js";
 import { LIBRARY_AUDIT_DIR, appendLibraryAudit, appendLibraryAuditWithReason, checkLibraryAudit, libraryAnchorKey, readLibraryAudit } from "./library-audit.js";
 
 /** Package-internal: run after a project is unlocked (best effort; failures never undo the unlock). */
@@ -557,7 +558,14 @@ async function sweep(core: RepoCore): Promise<void> {
   const staleWork = isStaleWorkDir;
   // FR-784: also a temporary file of a marker, or of a copy of a replaced file, whose marker is gone.
   await clear(join(core.root, ".tmp"), async (n) => staleWork(n) || (n.startsWith("trash-") && !markersLeft) || (await isOrphanBackup(core.root, n)) || isOrphanScratchTemp(core.root, n));
+  // FR-784 (R736 1): the temporary files a kill left beside the root's fixed files, written outside any change (no walk:
+  // these names in this folder). Not `.lock`: its writer may be live now (this process's heartbeat, another process
+  // taking the lock). A leftover that cannot be removed stays, as the entries above, and is tried at the next open.
+  for (const name of ROOT_FILES_SWEPT) await removeTempFilesOf(join(core.root, name), { beforeLook: failLookIn(core.root) }).catch(() => {});
 }
+
+/** The library root's files whose temporary leftovers the writable open removes (R736 1). */
+const ROOT_FILES_SWEPT = ["tags.json", "recovery-warnings.json", "library.json"] as const;
 
 const RECOVERY_WARNINGS: Partial<Record<RecoveryOutcome, { kind: IntegrityWarning["kind"]; text: string }>> = {
   "committed-destroy-pending": {
