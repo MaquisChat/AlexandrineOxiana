@@ -210,6 +210,29 @@ describe("POST /projects/:id/capture-profile", () => {
     expect(r.status).toBe(503);
     expect(r.json.error.code).toBe("WORKER_UNAVAILABLE");
   });
+
+  it("FR-793: a media helper that cannot start: 503 with the code and the sentence, never its start-up text (in the answer or the log)", async () => {
+    const startUp = "spawn /Users/ana/Library Root/Projects/Interviews with Maria Okafor/.venv/bin/python ENOENT";
+    let logs = "";
+    await start({
+      worker: { start: () => Promise.reject(Object.assign(new Error(startUp), { code: "ENOENT" })) },
+      autoStartWorker: false,
+      logStream: new Writable({ write: (c, _e, cb) => ((logs += c.toString()), cb()) }),
+    });
+    const pid = await library();
+    for (const r of [
+      await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: "https://www.youtube.com/@channel" } }),
+      await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"] } }),
+    ]) {
+      expect(r.status).toBe(503);
+      expect(r.json).toEqual({ error: { code: "WORKER_UNAVAILABLE", message: "The media helper is not running." } });
+    }
+    for (const bad of ["Maria Okafor", "Library Root", ".venv", "spawn "]) expect(logs, bad).not.toContain(bad);
+    // The failure is logged, by its kind and the system's code.
+    const line = logs.split("\n").find((l) => l.includes("the media helper could not be started"));
+    expect(line, logs.slice(-500)).toBeDefined();
+    expect(JSON.parse(line!)).toMatchObject({ err: "Error", errno: "ENOENT" });
+  });
 });
 
 describe("POST /projects/:id/sources/:sid/transcribe", () => {

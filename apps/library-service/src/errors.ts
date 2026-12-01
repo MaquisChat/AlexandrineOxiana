@@ -214,7 +214,8 @@ export function toApiError(err: unknown): ApiError {
     return new ApiError(403, "POLICY_DENIED", "The library cannot be moved there.", err.message);
   }
   if (err instanceof InvalidConfirmTokenError) return new ApiError(400, "VALIDATION", "That confirmation is not valid (it is single use and expires).");
-  if (err instanceof WorkerUnavailableError) return new ApiError(503, "WORKER_UNAVAILABLE", "The media helper is not running.", err.message);
+  // FR-793: no reason: the error's text (the helper's start-up output) never reaches an answer or an event.
+  if (err instanceof WorkerUnavailableError) return new ApiError(503, "WORKER_UNAVAILABLE", "The media helper is not running.");
   // An optional tool (Task 48a, R126): a missing one is named (reason = its tool id) so the interface
   // can offer the Optional tools screen; a failed install or update keeps the worker's code (reason).
   if (err instanceof WorkerToolError && err.code === "TOOL_NOT_INSTALLED") return new ApiError(409, "TOOL_NOT_INSTALLED", TOOL_NOT_INSTALLED_TEXT, err.tool);

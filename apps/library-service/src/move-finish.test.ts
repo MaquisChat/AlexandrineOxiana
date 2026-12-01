@@ -283,6 +283,8 @@ describe("FR-755 (R578 (1)): opening the new place of an unfinished move finishe
     const r = await call({ method: "POST", url: "/libraries/open", body: { path: dest } });
     expect([r.status, r.json.mode, r.json.readOnlyReason]).toEqual([200, "read-only", "move-incomplete"]);
     expect(kindsNow()).toEqual(["move-not-finished-disk-full"]);
+    // FR-793: the note's detail is the sentence a route answers for the failure, never the error's own text.
+    expect(stateOf().integrityWarnings![0]!.detail).toBe("The disk is full. Free some space and try again.");
     expect(await hashes(path)).toEqual(oldAt);
     expect(await readFile(join(dest, ".move-journal.json"), "utf8")).toBe(journalAt);
     // The new place byte for byte as before. (A read-write opening of a place records the place in library.json's

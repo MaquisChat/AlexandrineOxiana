@@ -534,7 +534,9 @@ export class ServiceState {
         return { kind: MOVE_FINISHED_AT_OPENING, detail: "" };
       } catch (err) {
         this.opts.log.warn(errorLogFields(err), "an unfinished move could not be finished at the library's new place");
-        return notFinishedNote(err, this.describe(err));
+        // FR-793: the note's detail is the sentence a route would answer for this failure, never its raw text (the
+        // warning's kind is its code); the screen says each kind in its own words.
+        return notFinishedNote(err, eventError(err, this.roots).message);
       }
     })();
     this.finishing.set(key, run);
@@ -1930,7 +1932,10 @@ export class ServiceState {
       },
       (err: unknown) => {
         this.workerStarting = undefined;
-        throw new WorkerUnavailableError(err instanceof Error ? err.message : String(err));
+        // FR-793: the helper's start-up text (it can name a program, a folder or a command) is not carried on: the
+        // answer says the helper is not running, and the log keeps the failure by its kind (FR-794).
+        this.opts.log.warn(errorLogFields(err), "the media helper could not be started");
+        throw new WorkerUnavailableError("the media helper could not be started");
       },
     );
     return this.workerStarting;
