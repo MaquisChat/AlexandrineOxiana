@@ -145,7 +145,8 @@ export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm
     held.current.delete(e.key);
   };
   // A key-up lost while the window had no focus would swallow the next honest press (FR-631): on a blur
-  // nothing is known to be down. A key still held sends repeated keydowns, which are never taken.
+  // nothing is known to be down. A key still held across the blur sends repeated keydowns: where the platform marks
+  // them as repeats they are never taken; where it does not, the first one after the blur is taken as a fresh press.
   useEffect(() => {
     const forget = () => {
       pressed.current.clear();
