@@ -61,6 +61,7 @@ import {
   lockAsksOf,
   lockProject,
   lockStopOf,
+  lockPending,
   readFullData,
   recoveryCodeUnshown,
   unlockProject,
@@ -250,6 +251,10 @@ export class Repo {
   /** FR-769: the stop a project's running imports and attaches carry in their lookups; aborted at its lock. */
   lockStopOf(projectId: string): AbortSignal {
     return lockStopOf(this.core, projectId);
+  }
+  /** FR-783 (R752 M4): a lock of this encrypted project is asked and waits for the change in progress; creates nothing. */
+  lockPending(projectId: string): boolean {
+    return lockPending(this.core, projectId);
   }
   /** FR-783: the wait of the change running now, if one of its source reads has been silent for SOURCE_STALL_MS. */
   sourceWait(): SourceWait | undefined {

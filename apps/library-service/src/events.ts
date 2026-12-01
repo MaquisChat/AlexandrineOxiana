@@ -1,9 +1,11 @@
 /**
  * Server-sent events (`GET /events`): `library.state`, `job.progress`, `import.progress`,
  * `capture.progress`, `watch.status` (Task W7), `find.progress` (Task F5), `zotero.sync` (Task Z8), `background.progress` (whole
- * channels: a download run or the transcription list changed, R669). Subscribers are removed when their client disconnects.
+ * channels: a download run or the transcription list changed, R669), `source.wait` (FR-783: a change waits on a source
+ * file that has not answered; `{ wait: SourceWaitView | null, ended?: "given-up" }`). Subscribers are removed when their
+ * client disconnects.
  */
-export type EventType = "library.state" | "job.progress" | "import.progress" | "capture.progress" | "watch.status" | "find.progress" | "zotero.sync" | "background.progress";
+export type EventType = "library.state" | "job.progress" | "import.progress" | "capture.progress" | "watch.status" | "find.progress" | "zotero.sync" | "background.progress" | "source.wait";
 
 export interface ServiceEvent {
   type: EventType;

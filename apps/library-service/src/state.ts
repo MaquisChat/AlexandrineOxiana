@@ -5,7 +5,7 @@
  * Everything that changes the library goes through `@ao/library`.
  */
 import { access, realpath } from "node:fs/promises";
-import { join as joinPath, resolve as resolvePath } from "node:path";
+import { basename, dirname, isAbsolute, join as joinPath, relative, resolve as resolvePath, sep as pathSep } from "node:path";
 import { userInfo } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -49,6 +49,7 @@ import {
   type WatchStatus,
   type Library,
   type Repo,
+  type SourceWait,
   type ToolsUpdate,
   type WorkerClient,
   type WorkerEndpoint,
@@ -84,7 +85,7 @@ import {
   MoveNotAllowedError,
   MoveFinishRefusedError,
 } from "@ao/library";
-import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback } from "@ao/shared";
+import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 
@@ -201,6 +202,11 @@ export interface Session {
   watches: Map<string, FolderWatch[]>;
   /** Batches started (or resumed) by this service, by id. */
   batches: Map<string, { projectId: string; handle: BatchHandle }>;
+  /**
+   * FR-783 (R735 5): the stops of the drops that carry an `attachId`, by `${projectId}:${attachId}`, while each attach
+   * runs (removed when it answers, whatever its outcome). `POST /projects/:id/attach/stop` aborts one.
+   */
+  attaches: Map<string, AbortController>;
   /** Old library folders awaiting deletion after a move, by confirm token. */
   moveTokens: Map<string, string>;
   workerClient: WorkerClient | undefined;
@@ -956,6 +962,7 @@ export class ServiceState {
       watches: new Map(),
       watchStarting: new Map(),
       batches: new Map(),
+      attaches: new Map(),
       moveTokens: new Map(),
       workerClient: undefined,
       unsubscribe: [],
@@ -1170,6 +1177,16 @@ export class ServiceState {
    */
   activate(s: Session): void {
     for (const u of s.unsubscribe.splice(0)) u();
+    // FR-783: a change that waits on a silent source file is said to every window (`source.wait`, and `library.state`'s
+    // `sourceWait` for a stream opened meanwhile). Nothing of it is logged.
+    s.unsubscribe.push(
+      s.repo.onSourceWait((w, ended) => {
+        // Defensive only (R752 M1): `closeLibrary` unsubscribes this listener (with `s.unsubscribe`) before the engine's
+        // close can say anything more, and the close says "no wait" itself, once.
+        if (this.session !== s) return;
+        this.events.publish("source.wait", { wait: w ? this.sourceWaitView(s, w) : null, ...(ended ? { ended } : {}) });
+      }),
+    );
     const proxies = proxyQueueFor(s.repo);
     const ocr = ocrQueueFor(s.repo);
     s.bulk = s.index
@@ -1529,6 +1546,8 @@ export class ServiceState {
     const s = this.session;
     if (!s) return;
     this.session = undefined;
+    // FR-783: a wait shown goes with the session, at once (the engine's later word of it is not published: activate).
+    if (s.repo.sourceWait()) this.events.publish("source.wait", { wait: null });
     // An encrypted project's capture queues go with its key (R30, R50); a plain project's stay readable.
     for (const p of s.repo.listProjects()) if (p.encryption.enabled) this.endCaptures(p.id, "close");
     // Every download run ends here and writes nothing more; nothing continues by itself after a quit (R668).
@@ -2008,7 +2027,48 @@ export class ServiceState {
       destructionOldCopiesPending: this.cachedOldCopies,
       // This computer's own notices (Task 68, R154, R178): kind and time only; shown in the banner area.
       notices: this.cachedNotices,
+      // FR-783: the change that waits on a silent source file now, as `source.wait` says it; null when none.
+      sourceWait: this.sourceWaitOf(s),
     };
+  }
+
+  /** FR-783: the wait of the open library's change in progress, as the screens are told it (null when none). */
+  sourceWaitOf(s: Session): SourceWaitView | null {
+    const w = s.repo.sourceWait();
+    return w ? this.sourceWaitView(s, w) : null;
+  }
+
+  /**
+   * FR-783 (R735 6): what a screen is told of a wait: the project's name (as the project list shows it, locked projects
+   * included) and the last name of the file's folder only — never the path, never the file's name. The folder is left
+   * out while the project is encrypted and locked, or a lock of it is pending, and for a file inside the library's own
+   * folder (a capture's or Zotero's own copy). Computed afresh each time from the engine's wait: the service keeps
+   * nothing of it, and nothing of it is logged. R752 M5: a wait whose project the list no longer has (it could vanish
+   * only if a project were taken out of the library while a change of it runs) is not said at all — no made-up name.
+   */
+  private sourceWaitView(s: Session, w: SourceWait): SourceWaitView | null {
+    const project = s.repo.listProjects().find((p) => p.id === w.projectId)?.name;
+    if (project === undefined) return null;
+    const view: SourceWaitView = { id: w.id, projectId: w.projectId, project, stopping: w.stopping };
+    const folder = this.waitFolderShown(s, w) ? basename(dirname(w.path)) : "";
+    return folder ? { ...view, folder } : view;
+  }
+
+  private waitFolderShown(s: Session, w: SourceWait): boolean {
+    try {
+      // R752 I1, M4: a lock asked and pending counts as locked — inside the waiting change's turn (where the wait's timer
+      // runs) the key is still visible to `isUnlocked`. `lockPending` only reads (`lockStopOf` would create a stop).
+      if (!s.repo.isUnlocked(w.projectId) || s.repo.lockPending(w.projectId)) return false;
+    } catch {
+      return false; // the project is gone: nothing more is said of it
+    }
+    // R752 M6: lexical, not through the real path. No case reaches a difference today: attach copies through the file's
+    // real path, and captures and Zotero copy by paths made from the library's root.
+    const inside = (root: string) => {
+      const rel = relative(resolvePath(root), resolvePath(w.path));
+      return rel === "" || (rel.split(pathSep)[0] !== ".." && !isAbsolute(rel));
+    };
+    return ![s.lib.root, ...this.roots].some(inside);
   }
 
   private cachedNotices: DeviceNotice[] = [];

@@ -39,6 +39,9 @@ import { ApiError, badRequest, notFound } from "../errors.js";
 import { bodyAs, bodyOf, intParam, optStr, paramsOf, projectParam, queryOf, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
 
+/** FR-783: a drop's id, made by the page (R735 5: 16 random bytes as hex fit it). */
+const ATTACH_ID = /^[A-Za-z0-9-]{8,64}$/;
+
 /** A POSIX or Windows absolute path (the same test as routes/governance.ts and routes/fieldwork.ts). */
 
 /** Fields a PATCH may change (provenance, folder and ids never). */
@@ -351,13 +354,42 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     // Only paths the researcher chose: absolute, no NUL, as every other route that takes a path (R379, R96).
     if (paths.some((p) => !isLocalAbsolutePath(p))) throw badRequest('"paths" must be absolute paths.');
     const toSourceId = optStr(b, "toSourceId", 64);
-    // FR-749 (R546 2): a close that begins while the files are looked up cancels those not yet written.
-    const attach = createAttach({ repo: s.repo, http: s.http, proxies: proxyQueueFor(s.repo), closing: s.closing.signal });
-    // FR-759 (as R600 I2; R30, R50): when the attach ends, its project no longer unlocked, nothing looked up for it stays
-    // in memory (attachFiles itself drops the sensitive answers: forgetSensitiveIfLocked).
-    const items = await attach.attachFiles(projectId, paths, toSourceId ? { toSourceId } : {});
-    // PDFs without a text layer are offered for OCR by the import flow; attach leaves that choice to the researcher.
-    return { items };
+    const attachId = optStr(b, "attachId", 64);
+    if (attachId !== undefined && !ATTACH_ID.test(attachId)) throw badRequest('"attachId" must be 8 to 64 letters, digits or hyphens.');
+    // FR-783 (R735 5): a drop with an id can be stopped by it (`attach/stop`) while it runs. The same id twice at once is
+    // refused: the stop of one drop must never reach another. The request's own closing does NOT stop the attach (a
+    // window that is left or reloaded does not cancel a drop, as before).
+    const key = attachId !== undefined ? `${projectId}:${attachId}` : undefined;
+    if (key !== undefined && s.attaches.has(key)) throw new ApiError(409, "CONFLICT", "These files are already being attached.");
+    const stop = key !== undefined ? new AbortController() : undefined;
+    if (key !== undefined) s.attaches.set(key, stop!);
+    try {
+      // FR-749 (R546 2): a close that begins while the files are looked up cancels those not yet written.
+      const attach = createAttach({ repo: s.repo, http: s.http, proxies: proxyQueueFor(s.repo), closing: s.closing.signal });
+      // FR-759 (as R600 I2; R30, R50): when the attach ends, its project no longer unlocked, nothing looked up for it stays
+      // in memory (attachFiles itself drops the sensitive answers: forgetSensitiveIfLocked).
+      // FR-780/783: a file let go by the stop is `cancelled` with no reason (a file let go by the library's closing keeps
+      // its sentence); a copy given up under the stall rule says that its folder did not answer.
+      const items = await attach.attachFiles(projectId, paths, { ...(toSourceId ? { toSourceId } : {}), ...(stop ? { stop: stop.signal } : {}) });
+      // PDFs without a text layer are offered for OCR by the import flow; attach leaves that choice to the researcher.
+      return { items };
+    } finally {
+      if (key !== undefined && s.attaches.get(key) === stop) s.attaches.delete(key);
+    }
+  });
+
+  // FR-783 (R735 5): "Stop attaching": the drop of that id lets go of every file not yet added (a file waiting for its
+  // turn or being read before its change at once; a copy under way once its source has given nothing for the limit).
+  // Open to any window of the session; writes no audit line; an id not running now (ended, or never known) stops
+  // nothing: { stopped: false }.
+  app.post("/projects/:id/attach/stop", async (req) => {
+    const s = state.requireSession();
+    const projectId = paramsOf(req).id ?? "";
+    const attachId = str(bodyOf(req), "attachId", 64);
+    const ac = s.attaches.get(`${projectId}:${attachId}`);
+    if (!ac) return { stopped: false };
+    ac.abort();
+    return { stopped: true };
   });
 
   app.post("/projects/:id/sources/:sid/ocr", async (req) => {

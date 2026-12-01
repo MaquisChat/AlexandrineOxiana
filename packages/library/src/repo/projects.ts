@@ -626,6 +626,14 @@ export function lockStopOf(core: RepoCore, projectId: string): AbortSignal {
   return c.signal;
 }
 
+/**
+ * FR-783 (R752 M4): a lock of this encrypted project has been asked and waits for the change in progress (the key is
+ * then still visible inside that change's turn). Only reads: unlike `lockStopOf`, it creates nothing.
+ */
+export function lockPending(core: RepoCore, projectId: string): boolean {
+  return core.pendingLocks.has(projectId) && core.encrypted(core.state(projectId));
+}
+
 export function isUnlocked(core: RepoCore, projectId: string): boolean {
   const st = core.state(projectId);
   return !core.encrypted(st) || core.keyRing.has(st.project.encryption.keyId ?? "");
