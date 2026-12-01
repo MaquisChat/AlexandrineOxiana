@@ -4,7 +4,7 @@
  * batches), the media worker, the event bus and the daily backup scheduler (R96 carry-overs).
  * Everything that changes the library goes through `@ao/library`.
  */
-import { access, realpath } from "node:fs/promises";
+import { access, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join as joinPath, relative, resolve as resolvePath, sep as pathSep } from "node:path";
 import { userInfo } from "node:os";
 import { isDeepStrictEqual } from "node:util";
@@ -93,6 +93,8 @@ import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@a
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
+import { markOffline, type FolderAnswer } from "@ao/library";
+import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 
 import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
 
@@ -383,6 +385,32 @@ const actor = (): string => {
     return "researcher";
   }
 };
+
+/**
+ * FR-786 / FR-795: an opened library's folder probe. `repo` once its repository is open; `goneRun` the "gone" answers in a
+ * row; `gone` once the folder is found gone (what its going did); `reading` while a "there" answer's `library.json` is
+ * read; `stopping` the stop of the session's work the going began.
+ */
+interface LibraryFolderEntry {
+  watch: LibraryFolderWatch;
+  repo?: Repo;
+  goneRun: number;
+  gone?: { otherLibrary?: true; projectsLocked?: true; downloadsStopped?: true };
+  reading?: boolean;
+  stopping?: Promise<void>;
+}
+
+/** FR-795 (T6): the reopen of a library whose folder is back, while it runs (`ServiceState.goneReopen`). */
+interface GoneReopen {
+  superseded: boolean;
+  /** What the going did, still said until the adoption (a different library is no longer at the place). */
+  gone: NonNullable<LibraryFolderEntry["gone"]>;
+  /** The open state as it was when the reopen began: what a stream opened meanwhile is told. */
+  state: Record<string, unknown>;
+  /** The reopen's quiet close, once begun: a close that supersedes the reopen waits for it. */
+  closing?: Promise<void>;
+  done?: Promise<void>;
+}
 
 export class ServiceState {
   session: Session | undefined;
@@ -897,11 +925,13 @@ export class ServiceState {
 
   requireSession(): Session {
     const s = this.session;
+    // FR-795 (T6): during the reopen of a library whose folder is back, from its quiet close to its adoption: S6.
+    if (!s && this.goneReopen) throw new ApiError(503, "LIBRARY_OFFLINE", LIBRARY_FOLDER_GONE_TEXT, "offline");
     if (!s) throw new ApiError(503, "LIBRARY_OFFLINE", "No library is open.");
     // R573 Minor 2: once a move has closed the old copy (its library and its index), until the service has switched to
     // the new place, a read is refused as every change is, rather than meeting the closed index.
     if (this.moving && (isClosed(s.lib) || s.index?.isOpen === false)) this.assertNotMoving();
-    if (s.lib.mode === "read-only" && s.lib.readOnlyReason === "offline") throw new ApiError(503, "LIBRARY_OFFLINE", "The library's folder is not reachable.", "offline");
+    if (s.lib.mode === "read-only" && s.lib.readOnlyReason === "offline") throw new ApiError(503, "LIBRARY_OFFLINE", LIBRARY_FOLDER_GONE_TEXT, "offline"); // FR-795: S6
     return s;
   }
 
@@ -1204,6 +1234,12 @@ export class ServiceState {
    * daily scheduler. Run at open, and again after a move that failed after `quiesce`.
    */
   activate(s: Session): void {
+    // R789 (Minor 2): the library's folder is gone (e.g. during a move then not made): the work `stopSessionWork` stopped
+    // is not started again on the kept, offline session; only its state is said.
+    if (this.libraryFolderWatches.get(s.lib)?.gone) {
+      this.publishState();
+      return;
+    }
     for (const u of s.unsubscribe.splice(0)) u();
     // FR-783: a change that waits on a silent source file is said to every window (`source.wait`, and `library.state`'s
     // `sourceWait` for a stream opened meanwhile). Nothing of it is logged.
@@ -1578,13 +1614,72 @@ export class ServiceState {
    * Closes the open library. Every request that opens, creates, reconnects or closes a library calls
    * this first, so it is also where the reopen at start is superseded (I1).
    */
-  async closeLibrary(): Promise<void> {
+  async closeLibrary(opts: { quiet?: boolean } = {}): Promise<void> {
     this.supersedeReopen();
+    // FR-795 (T6): a close, a switch or another library's opening during the reopen of a library whose folder is back
+    // supersedes it (nothing is adopted afterwards); the reopen's own quiet close, if under way, is this close's work.
+    const reopen = opts.quiet ? undefined : this.goneReopen;
+    if (reopen) {
+      reopen.superseded = true;
+      this.goneReopen = undefined;
+      await reopen.closing?.catch(() => {});
+    }
     // Media tickets end with the library (R135 2), and so do their streams.
     this.media.revokeAll();
     const s = this.session;
-    if (!s) return;
+    if (!s) {
+      // Superseded between the quiet close and the adoption: the library is closed now, and said so.
+      if (reopen) {
+        this.publishLibraryFolder();
+        this.publishState();
+      }
+      return;
+    }
     this.session = undefined;
+    // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
+    this.publishLibraryFolder();
+    // FR-795: a stop begun when the folder went ends first (the same steps, never two at once).
+    const goneStop = this.libraryFolderWatches.get(s.lib)?.stopping;
+    if (goneStop) await goneStop;
+    await this.stopSessionWork(s, "close");
+    // The engine's close waits for the change in its store turn (and a backup in flight) before the lock goes (R247 d);
+    // that change still needs its project's key and updates the index, so both go only after it (R551 M7) — the index
+    // before the lock is released (its file is in the library, R247 c), the keys once it is.
+    await s.lib
+      .close({
+        beforeRelease: () => {
+          try {
+            s.index?.close();
+          } catch {
+            // already closed
+          }
+        },
+      })
+      .catch(() => {});
+    // FR-786: only now, the close having returned, does the probe of the library's folder stop (a close stuck on that
+    // folder keeps the notice true); a silent folder is then said to be no longer waited on.
+    this.stopLibraryFolderWatch(s.lib);
+    s.ring.clear();
+    // R715 (FR-781): a close is at least a lock of every project in the library: what the import remembered of them goes
+    // with the keys (its dry runs, kept under their folders' and approved files' paths).
+    forgetLibraryScans(s.lib.id);
+    // FR-795 (T6): the reopen's quiet close says nothing: the screens stay where they are until the adoption.
+    if (!opts.quiet) this.publishState();
+  }
+
+  /** The sessions whose work `stopSessionWork` has stopped (R789 Minor 1: the stop runs once per session). */
+  private readonly sessionWorkStopped = new WeakSet<Session>();
+
+  /**
+   * FR-795 (R759 5): the session's work stops, as a close stops it: these are the close's own steps, moved here unchanged
+   * (their order, waits and limits), and `closeLibrary` calls them. `"gone"` (the library's folder went) runs them on a
+   * session that is kept: its index, its lock file and its handle stay; the library is already read-only (offline).
+   * Returns the imports left paused, to resume when the library is opened again. R789 (Minor 1): it runs once per
+   * session; asked again (a close after the folder went) it returns at once, nothing waited for a second time.
+   */
+  async stopSessionWork(s: Session, why: "close" | "gone"): Promise<{ paused: Array<{ projectId: string; batchId: string }> }> {
+    if (this.sessionWorkStopped.has(s)) return { paused: [] };
+    this.sessionWorkStopped.add(s);
     // FR-783: a wait shown goes with the session, at once (the engine's later word of it is not published: activate).
     if (s.repo.sourceWait()) this.events.publish("source.wait", { wait: null });
     // An encrypted project's capture queues go with its key (R30, R50); a plain project's stay readable.
@@ -1610,10 +1705,10 @@ export class ServiceState {
     // A Zotero sync stops first, with its record, its batch suspended (Task Z8): nothing of it is written after the lock goes.
     // Its scheduler before it (Task Z10): no automatic run can start once the holder has stopped.
     await this.zoteroSync.stopScheduler();
-    await this.zoteroSync.stop(this.shuttingDown ? "app-closed" : "library-closed");
+    await this.zoteroSync.stop(why === "close" && this.shuttingDown ? "app-closed" : "library-closed");
     // Running imports are paused (resumable), never cancelled (R99 I4); one that cannot reach a safe
     // point in time is cancelled instead (state `cancelled`, still resumable) before the lock goes (R102 N3).
-    const { stuck } = await this.suspendBatches(s).catch(() => ({ paused: [], stuck: [...s.batches.entries()].map(([batchId, b]) => ({ batchId, ...b })) }));
+    const { paused, stuck } = await this.suspendBatches(s).catch(() => ({ paused: [], stuck: [...s.batches.entries()].map(([batchId, b]) => ({ batchId, ...b })) }));
     for (const b of stuck) {
       try {
         b.handle.cancel();
@@ -1637,28 +1732,7 @@ export class ServiceState {
     s.http.purgeSensitive();
     // No late lookup answer writes into this library once its lock is released (R247 c).
     s.http.setDiskCache(false);
-    // The engine's close waits for the change in its store turn (and a backup in flight) before the lock goes (R247 d);
-    // that change still needs its project's key and updates the index, so both go only after it (R551 M7) — the index
-    // before the lock is released (its file is in the library, R247 c), the keys once it is.
-    await s.lib
-      .close({
-        beforeRelease: () => {
-          try {
-            s.index?.close();
-          } catch {
-            // already closed
-          }
-        },
-      })
-      .catch(() => {});
-    // FR-786: only now, the close having returned, does the probe of the library's folder stop (a close stuck on that
-    // folder keeps the notice true); a silent folder is then said to be no longer waited on.
-    this.stopLibraryFolderWatch(s.lib);
-    s.ring.clear();
-    // R715 (FR-781): a close is at least a lock of every project in the library: what the import remembered of them goes
-    // with the keys (its dry runs, kept under their folders' and approved files' paths).
-    forgetLibraryScans(s.lib.id);
-    this.publishState();
+    return { paused };
   }
 
   // ---- Find and acquire (Task F5; R237, A3) ---------------------------------------------
@@ -2054,6 +2128,12 @@ export class ServiceState {
     // FR-786: whether the library's own folder answers, present only while it does not (a close may still wait on it).
     const folder = this.libraryFolderView();
     const libraryFolder = folder ? { libraryFolder: folder } : {};
+    if (!s && this.goneReopen) {
+      // FR-795 (T6): during the reopen of a library whose folder is back, a stream is told the open state as it was when
+      // the reopen began (read-only, offline), never `open: false`: the screens stay where they are.
+      const { libraryFolder: _said, ...was } = this.goneReopen.state;
+      return { ...was, ...libraryFolder };
+    }
     if (!s) return { open: false, ...libraryFolder };
     const names = new Map(s.repo.listProjects().map((p) => [p.id, p.name]));
     return {
@@ -2097,7 +2177,16 @@ export class ServiceState {
   // logged; it carries no name and no path.
 
   /** The probes of the opened libraries; `repo` once the library's repository is open (for `lockWaiting`). */
-  private readonly libraryFolderWatches = new Map<Library, { watch: LibraryFolderWatch; repo?: Repo }>();
+  private readonly libraryFolderWatches = new Map<Library, LibraryFolderEntry>();
+  /**
+   * FR-795 (R759 1), T6: the reopen of the same library back in its place, while it runs (one at a time). From the quiet
+   * close to the adoption there is no session: `gone` (what the going did) is still said, `state` (the open state as it
+   * was when the reopen began) is what a stream is told, and `requireSession` answers S6. A close, a switch or another
+   * library's opening supersedes it (`superseded`): nothing is adopted afterwards.
+   */
+  private goneReopen: GoneReopen | undefined;
+  /** The last such reopen's end, superseded or not (diagnostics, tests). */
+  private goneReopenDone: Promise<void> | undefined;
   /** The view the last `libraryFolder` frame said (null: none, or the folder answered): a frame goes only on a change. */
   private libraryFolderSaid: LibraryFolderView | null = null;
 
@@ -2105,7 +2194,7 @@ export class ServiceState {
    * The probes that speak to the screens (I1): while a library is open, only its own; with none open (the chooser, while
    * a close still waits), the closing library's. A library whose close still waits never speaks for another one.
    */
-  private libraryFolderSpeakers(): Array<{ watch: LibraryFolderWatch; repo?: Repo }> {
+  private libraryFolderSpeakers(): LibraryFolderEntry[] {
     const s = this.session;
     if (!s) return [...this.libraryFolderWatches.values()];
     const own = this.libraryFolderWatches.get(s.lib);
@@ -2121,6 +2210,9 @@ export class ServiceState {
   libraryFolderView(): LibraryFolderView | null {
     let silent = false;
     let lockWaiting = false;
+    // FR-795 (R759): what the folder's going did, said only while its library is open (a closed state never says "gone").
+    // T6: from the reopen's quiet close to its adoption there is no session, and the going is still said.
+    const gone = this.session ? this.libraryFolderWatches.get(this.session.lib)?.gone : this.goneReopen?.gone;
     for (const { watch, repo } of this.libraryFolderSpeakers()) {
       if (!watch.silent()) continue;
       silent = true;
@@ -2132,7 +2224,18 @@ export class ServiceState {
         }
       }
     }
-    return silent ? { lockWaiting } : null;
+    if (!silent && !gone) return null;
+    return {
+      lockWaiting,
+      ...(gone
+        ? {
+            gone: true as const,
+            ...(gone.otherLibrary ? { otherLibrary: true as const } : {}),
+            ...(gone.projectsLocked ? { projectsLocked: true as const } : {}),
+            ...(gone.downloadsStopped ? { downloadsStopped: true as const } : {}),
+          }
+        : {}),
+    };
   }
 
   /**
@@ -2143,7 +2246,8 @@ export class ServiceState {
     try {
       const view = this.libraryFolderView();
       const said = this.libraryFolderSaid;
-      if (view === null ? said === null : said !== null && said.lockWaiting === view.lockWaiting) return;
+      // Every key counts (FR-795: `gone`, `otherLibrary`, `projectsLocked`, `downloadsStopped` as well as `lockWaiting`).
+      if (isDeepStrictEqual(view, said)) return;
       this.libraryFolderSaid = view;
       this.events.publish("source.wait", { libraryFolder: view });
     } catch {
@@ -2154,8 +2258,17 @@ export class ServiceState {
   private startLibraryFolderWatch(lib: Library): void {
     if (this.libraryFolderWatches.has(lib)) return;
     const watchFolder = (process.env.NODE_ENV === "test" ? this.opts.watchLibraryFolder : undefined) ?? watchLibraryFolder;
-    const watch = watchFolder(lib.root, () => this.publishLibraryFolder());
-    this.libraryFolderWatches.set(lib, { watch });
+    // FR-795: each settled probe's answer, for the open library only; a fault here never reaches the probe.
+    const onAnswer = (a: FolderAnswer) => {
+      try {
+        const s = this.session;
+        if (s && s.lib === lib) this.onFolderAnswer(s, a);
+      } catch {
+        // nothing is logged
+      }
+    };
+    const watch = watchFolder(lib.root, () => this.publishLibraryFolder(), { onAnswer });
+    this.libraryFolderWatches.set(lib, { watch, goneRun: 0 });
   }
 
   /** Stops `lib`'s probe (once its close has returned); a folder said silent is then said no longer waited on (if it spoke). */
@@ -2166,6 +2279,214 @@ export class ServiceState {
     entry.watch.stop();
     // Said only if it changes what the screens were told (with another library open, nothing: I1).
     this.publishLibraryFolder();
+  }
+
+  // ---- the library's folder gone (FR-795, R759) -------------------------------------------------
+
+  /**
+   * One settled probe of the open library's folder. Two "gone" answers in a row and the folder is gone (`folderGone`,
+   * once); a "there" or a "no-verdict" answer resets the count; a "there" while gone goes to `onFolderBack`. Never throws.
+   */
+  onFolderAnswer(s: Session, a: FolderAnswer): void {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry) return;
+    if (a.kind === "gone") {
+      entry.goneRun++;
+      // What was at the place has gone too: a different library is no longer there.
+      if (entry.gone?.otherLibrary) {
+        delete entry.gone.otherLibrary;
+        this.publishLibraryFolder();
+      }
+      if (entry.goneRun >= 2 && !entry.gone) this.folderGone(s);
+      return;
+    }
+    entry.goneRun = 0;
+    if (a.kind === "there" && entry.gone) this.onFolderBack(s);
+  }
+
+  /**
+   * The open library's folder is gone (R759 1, 3, 4, 5): every write is refused from here on and the heartbeat stops
+   * (`markOffline`); every encrypted project is locked through the lock route's own steps (R789); the session's work
+   * stops as a close stops it, the session itself kept (T6 reopens it); the imports left paused are kept for the reopen.
+   * Said in ONE frame carrying everything that is so (the coordinator's addition 1), never through `publishState`.
+   * Nothing is logged with a path or a name.
+   */
+  private folderGone(s: Session): void {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry || entry.gone) return;
+    const gone: NonNullable<LibraryFolderEntry["gone"]> = {};
+    entry.gone = gone;
+    // 1. The handle is read-only (offline) at once, synchronously. Not awaited: `markOffline` waits for a heartbeat write
+    //    already in progress (R21 T4 review M5), and nothing below waits for that write.
+    void markOffline(s.lib).catch(() => {});
+    // Media tickets end with the library (R135 2), as at a close.
+    this.media.revokeAll();
+    // 2. Every encrypted project is locked (one that holds a key is said); a download run held for any project is cut (step 3).
+    const projects = s.repo.listProjects();
+    const ids = new Set(projects.map((p) => p.id));
+    if (this.downloads.memory().some((r) => ids.has(r.projectId))) gone.downloadsStopped = true;
+    // R789 (I1): said only for the projects that were in fact unlocked; but EVERY encrypted project is locked, so that
+    // an unlock in flight is overtaken (R435 a) and no key comes back while the folder is gone.
+    const encrypted = projects.filter((p) => p.encryption.enabled).map((p) => p.id);
+    if (encrypted.some((id) => s.repo.isUnlocked(id))) gone.projectsLocked = true;
+    for (const id of encrypted) {
+      try {
+        void this.lockEncryptedNow(s, id, "gone");
+      } catch {
+        // a project that cannot be found any more has nothing to lock
+      }
+    }
+    // 3, 4. The work stops; what was paused is kept to resume when this library is opened again at this place.
+    const root = s.lib.root;
+    entry.stopping = this.stopSessionWork(s, "gone").then(
+      ({ paused }) => {
+        if (!paused.length) return;
+        const kept = this.pendingResume?.root === root ? this.pendingResume.batches : [];
+        this.pendingResume = { root, batches: [...kept, ...paused] };
+      },
+      (err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "stopping the work when the library's folder went"),
+    );
+    // 5. Said once, with every key that applies: by now the handle is offline, the keys are locked (each from the moment
+    //    it was asked, R386 b) and the download runs cut (the stop's first, synchronous steps). The screens' read-only
+    //    state follows in `library.state`.
+    this.publishLibraryFolder();
+    this.publishState();
+  }
+
+  /**
+   * A "there" answer while the folder is gone: `library.json` at the place is read. A different library's id is said
+   * (`otherLibrary`) and that library is not opened; the same id is opened again (`reopenAfterGone`, T6).
+   * One read at a time; nothing is written by the read; nothing is logged.
+   */
+  onFolderBack(s: Session): void {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry?.gone || entry.reading) return;
+    entry.reading = true;
+    void (async () => {
+      let id: unknown;
+      try {
+        id = (JSON.parse(await readFile(joinPath(s.lib.root, "library.json"), "utf8")) as { libraryId?: unknown }).libraryId;
+      } catch {
+        return; // unreadable: no verdict on what is there
+      }
+      const gone = entry.gone;
+      if (this.session !== s || !gone) return;
+      const other = id !== s.lib.id;
+      // T6: the same library back in its place is opened again, in full.
+      if (!other) {
+        void this.reopenAfterGone(s).catch(() => {});
+        return;
+      }
+      if (gone.otherLibrary) return;
+      gone.otherLibrary = true;
+      this.publishLibraryFolder();
+    })()
+      .catch(() => {})
+      .finally(() => {
+        entry.reading = false;
+      });
+  }
+
+  /**
+   * FR-795 (R759 1, 7), T6: the same library is back in its place (its id checked): it is opened again in full, never
+   * "online again in place". One at a time. A quiet close (it ends what a close ends — keys, media tickets, move tokens,
+   * download runs — and publishes nothing: no `open: false`, the going still said, every request answered S6), then the
+   * ordinary open and adoption at the same place: the lock taken again (held by another device: read-only), an
+   * interrupted change rolled back and said once, the index checked; the adoption publishes the open state with no
+   * `libraryFolder` and resumes the imports kept paused (`pendingResume`). A different library found by the open is not
+   * adopted, and neither is anything once a close, a switch or another library's opening has superseded the reopen (its
+   * lock is released). A reopen that fails leaves the library closed (`open: false`) and named in `notFound`, for the
+   * "Library not found" screen. Never throws; nothing identifying is logged.
+   */
+  async reopenAfterGone(s: Session): Promise<void> {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (this.goneReopen || this.session !== s || !entry?.gone || this.shuttingDown) return;
+    const { root, id: libraryId, name } = s.lib;
+    const { otherLibrary: _other, ...gone } = entry.gone;
+    const run: GoneReopen = { superseded: false, gone, state: this.libraryState() };
+    this.goneReopen = run;
+    const dropped = () => run.superseded || this.shuttingDown;
+    run.done = (async () => {
+      try {
+        run.closing = this.closeLibrary({ quiet: true });
+        await run.closing;
+        if (dropped()) return;
+        const lib = await this.openLibrary(root);
+        if (dropped()) {
+          await lib.close().catch(() => {});
+          return;
+        }
+        if (lib.id !== libraryId) {
+          await lib.close().catch(() => {});
+          throw new Error("another library is at the library's place");
+        }
+        this.roots.add(lib.root);
+        await this.adopt(lib, { stillWanted: () => !dropped() });
+      } catch (err) {
+        if (dropped()) return; // superseded meanwhile: nothing to report
+        this.goneReopen = undefined;
+        this.notFound = { libraryId, name };
+        this.opts.log.warn({ err: this.describe(err) }, "the library could not be opened again when its folder was back");
+        this.publishLibraryFolder();
+        this.publishState();
+      } finally {
+        if (this.goneReopen === run) this.goneReopen = undefined;
+      }
+    })();
+    this.goneReopenDone = run.done;
+    await run.done;
+  }
+
+  /** Whether a reopen begun by the folder back in its place is under way (diagnostics, tests). */
+  folderBackRunning(): boolean {
+    return this.goneReopen !== undefined;
+  }
+
+  /** Settles once the reopen begun by the folder back in its place, if any, has ended (diagnostics, tests). */
+  async folderBackSettled(): Promise<void> {
+    await this.goneReopenDone;
+  }
+
+  /** Settles once every stop the folder's going began has ended (diagnostics, tests). */
+  async folderGoneSettled(): Promise<void> {
+    await Promise.allSettled([...this.libraryFolderWatches.values()].map((e) => e.stopping));
+  }
+
+  /**
+   * An encrypted project is locked at once (R386 b; R379: the key is wiped when the change being saved, if any, ends): the
+   * lock route's own steps, factored here (FR-795) so that the folder's going locks through them too. `"gone"` publishes
+   * no frame of the folder's: the going says it once, with everything (`folderGone`). Throws, synchronously, for a
+   * project that does not exist. Returns the lock's promise (it never rejects).
+   */
+  lockEncryptedNow(s: Session, id: string, why: "lock" | "gone"): Promise<void> {
+    // Find and acquire (Task F5) stops for an encrypted project BEFORE its key is dropped: nothing more is written.
+    if (s.repo.getProject(id).encryption.enabled) this.stopFind(s, id);
+    // R386 b: the project counts as locked for every read and every new change from here on (the list says so
+    // too); the key itself is wiped when the change being saved, if any, ends (R379): the answer does not wait.
+    const locking = s.repo.lockProject(id).catch(() => {});
+    // FR-786: while the library's folder does not answer, a lock that waits on it is said (`lockWaiting`), and said
+    // again once it has ended. Published directly, and only when it changes what the screens were told (Minor 8).
+    if (why === "lock") {
+      this.publishLibraryFolder();
+      void locking.finally(() => this.publishLibraryFolder());
+    }
+    // Its recordings stop playing: media tickets end with the key (R135 2).
+    this.media.revokeProject(id);
+    // Nothing looked up for an encrypted project stays in memory once it is locked (R30, R50),
+    // nor what it was capturing: its running captures end now, for good (Task 63 I3). A project that
+    // is not encrypted has nothing to lock, and its captures run on.
+    s.http.purgeSensitive();
+    if (s.repo.getProject(id).encryption.enabled) {
+      this.endCaptures(id, "lock");
+      // Its download runs too, the one downloading and those waiting their turn: cut and forgotten, nothing
+      // more written or published; after the unlock they are shown interrupted, with Resume downloads (R669).
+      this.downloads.stopProject(id, "lock");
+      this.transcriptions.forgetProject(id); // what it was transcribing too (Task 62 R1-2); its journal keeps the run
+      // Its transcription list's loop ends at once; the transcription in hand runs again at the unlock (R142).
+      this.transcriptionList.stopProject(id);
+      this.updateKeepAwake();
+    }
+    return locking;
   }
 
   /** FR-783: the wait of the open library's change in progress, as the screens are told it (null when none). */

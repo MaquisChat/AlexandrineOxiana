@@ -1,0 +1,636 @@
+/**
+ * FR-795 (R759 1, 7), T6: the same library back in its place is opened again by itself.
+ * - A "there" answer while the folder is gone, and `library.json` at the place has the same library id: a quiet close (no
+ *   `open: false` published; every request answered with S6, `LIBRARY_FOLDER_GONE_TEXT`), then the ordinary open and
+ *   adoption — the lock taken again, an interrupted change rolled back and said once, the index checked — one reopen at
+ *   a time. The open state then arrives with the same library id and no `libraryFolder`.
+ * - A different library at the place is not opened (`otherLibrary`); the app goes on waiting.
+ * - A reopen that fails gives `open: false` and `notFound` (the "Library not found" screen).
+ * - A close during the reopen supersedes it: nothing is adopted after it, and the lock is released.
+ *
+ * The folder is really renamed away and back under the test's temp root; the probe is injected through the seam
+ * `watchLibraryFolder` with a manual clock and a `stat` that asks the real file system (or answers what the test says).
+ * No real timer drives a product wait; every hold is let go in `onTestFinished` and before `afterEach` closes anything.
+ */
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat as fsStat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { Writable } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { deviceDeps, openLibrary, watchLibraryFolder, type Deps, type FolderWatchClock, type Library } from "@ao/library";
+import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
+import { sourceTest, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
+import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import type { ServiceEvent } from "./events.js";
+import { createService, type LibraryService, type ServiceOptions } from "./server.js";
+
+const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
+const auth = { authorization: `Bearer ${TOKEN}` };
+const GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+captureMethods: [manual_upload, downloader]
+processing:
+  metadata_lookup: []
+`;
+/** Lookups allowed (Bulk Import asks OpenAlex for each file's title). */
+const LOOKUP_GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+`;
+const LIB_FOLDER = "Ana fieldwork shelf";
+const LIB_NAME = "Ana Souza papers";
+const PROJECT = "Health study";
+const S6 = "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.";
+const GONE = { libraryFolder: { lockWaiting: false, gone: true } };
+
+let tmp: string;
+let deps: Deps;
+let svc: LibraryService | undefined;
+let agent: MockAgent;
+let previous: Dispatcher;
+let logs: string;
+let events: ServiceEvent[];
+/** Holds and streams let go before `afterEach` closes anything (R706). */
+const letGoBeforeClose: Array<() => void> = [];
+/** Source reads held at a step (FR-783's seam `sourceTest.before`). */
+const holds = new Map<string, { reach: () => void; gate: Promise<void> }>();
+
+const turns = async (n = 5) => {
+  for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+};
+
+type Answer = "there" | "real" | { code: string };
+/** The probe's seam: a manual clock, and a `stat` that answers `probe.answer` (or the real file system: "real"). */
+const probe = {
+  answer: "real" as Answer,
+  inflight: 0,
+  now: 0,
+  intervals: new Map<number, () => void>(),
+  deferred: [] as Array<() => void>,
+  n: 0,
+  reset() {
+    this.answer = "real";
+    this.inflight = 0;
+    this.now = 0;
+    this.intervals = new Map();
+    this.deferred = [];
+  },
+};
+const probeClock: FolderWatchClock = {
+  setInterval(fn) {
+    probe.intervals.set(++probe.n, fn);
+    return probe.n;
+  },
+  clearInterval(h) {
+    probe.intervals.delete(h as number);
+  },
+  now: () => probe.now,
+  defer(fn) {
+    probe.deferred.push(fn);
+  },
+};
+const answeringStat = (path: string): Promise<unknown> => {
+  const a = probe.answer;
+  if (a === "real") {
+    probe.inflight++;
+    return fsStat(path).finally(() => probe.inflight--);
+  }
+  if (a === "there") return Promise.resolve({ isFile: () => true });
+  return Promise.reject(Object.assign(new Error(`${a.code}: no such thing`), { code: a.code }));
+};
+/** One tick of every probe (5 s of its clock): each starts a probe, which settles with `probe.answer`. */
+async function tick(): Promise<void> {
+  probe.now += 5_000;
+  for (const f of [...probe.intervals.values()]) f();
+  await turns();
+  await until(() => probe.inflight === 0, 20_000, "the real file system's answer");
+  await turns();
+  for (const d of probe.deferred.splice(0)) d();
+  await turns();
+}
+/** `n` answers of `a` in a row. */
+async function answers(a: Answer, n: number): Promise<void> {
+  probe.answer = a;
+  for (let i = 0; i < n; i++) await tick();
+}
+
+function seam(): Pick<ServiceOptions, "watchLibraryFolder"> {
+  return { watchLibraryFolder: (root, onChange, opts = {}) => watchLibraryFolder(root, onChange, { ...opts, stat: answeringStat, clock: probeClock }) };
+}
+
+async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryService> {
+  const s = await createService({
+    token: TOKEN,
+    deps,
+    worker: null,
+    logLevel: "trace",
+    logStream: new Writable({ write: (c, _e, cb) => ((logs += c.toString()), cb()) }),
+    ...seam(),
+    ...extra,
+  });
+  s.state.events.subscribe((e) => events.push(e));
+  return s;
+}
+
+beforeEach(async () => {
+  tmp = await realpath(await mkdtemp(join(tmpdir(), "ao-library-back-")));
+  deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
+  agent = new MockAgent();
+  agent.disableNetConnect();
+  previous = getGlobalDispatcher();
+  setGlobalDispatcher(agent);
+  logs = "";
+  events = [];
+  probe.reset();
+  holds.clear();
+  sourceTest.before = async (step, path) => {
+    const h = holds.get(`${step}\0${path}`);
+    if (!h) return;
+    h.reach();
+    await h.gate;
+  };
+  svc = await start();
+});
+afterEach(async () => {
+  for (const r of letGoBeforeClose.splice(0)) r();
+  vi.restoreAllMocks();
+  await svc?.close();
+  svc = undefined;
+  ports.clear();
+  sourceTest.before = undefined;
+  setGlobalDispatcher(previous);
+  await agent.close();
+  await rm(tmp, { recursive: true, force: true });
+});
+
+const ports = new Map<LibraryService, number>();
+async function listen(on: LibraryService): Promise<number> {
+  const port = ports.get(on) ?? (await on.listen(0));
+  ports.set(on, port);
+  return port;
+}
+
+type Inject = { method?: "GET" | "POST"; url: string; body?: unknown };
+async function call(r: Inject, on: LibraryService = svc!) {
+  const port = ports.get(on);
+  const res = await on.app.inject({
+    method: r.method ?? "GET",
+    url: r.url,
+    headers: { ...auth, ...(port !== undefined ? { host: `127.0.0.1:${port}` } : {}), ...(r.body !== undefined ? { "content-type": "application/json" } : {}) },
+    ...(r.body !== undefined ? { payload: JSON.stringify(r.body) } : {}),
+  });
+  let json: any;
+  try {
+    json = res.json();
+  } catch {
+    json = undefined;
+  }
+  return { status: res.statusCode, json, body: res.body };
+}
+
+async function newLibrary(folder = LIB_FOLDER, name = LIB_NAME): Promise<string> {
+  const path = join(tmp, folder);
+  const r = await call({ method: "POST", url: "/libraries", body: { path, name } });
+  expect(r.status, r.body).toBe(200);
+  return path;
+}
+
+async function newProject(name = PROJECT, gov = GOV): Promise<string> {
+  const r = await call({ method: "POST", url: "/projects", body: { name, governanceYaml: gov, encryption: { enabled: false } } });
+  expect(r.status, r.body).toBe(200);
+  return r.json.project.id as string;
+}
+
+async function pdf(name: string, title: string): Promise<string> {
+  const p = join(tmp, "Desktop", name);
+  await mkdir(join(tmp, "Desktop"), { recursive: true });
+  await writeFile(p, await buildPdf({ title, author: "Ana Souza", lines: [`${title}.`] }));
+  return p;
+}
+
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`${what} did not happen within ${ms} ms`)), ms)))]);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function until(ok: () => boolean, ms: number, what: string): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > deadline) throw new Error(`${what} did not happen within ${ms} ms`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** Holds the read of `path` at `step`: `reached` once it waits there; `release` lets it go (also at the test's end). */
+function holdAt(step: SourceStep, path: string): { reached: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let reach!: () => void;
+  const reached = new Promise<void>((r) => (reach = r));
+  holds.set(`${step}\0${path}`, { reach, gate });
+  onTestFinished(() => release());
+  letGoBeforeClose.push(() => release());
+  return { reached, release: () => release() };
+}
+
+/** A gate a seam waits at: `reached` once something waits; `open` lets it go (also at the test's end). */
+function gateOf(): { wait: () => Promise<void>; reached: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  let reach!: () => void;
+  const reached = new Promise<void>((r) => (reach = r));
+  onTestFinished(() => open());
+  letGoBeforeClose.push(() => open());
+  return {
+    wait: () => {
+      reach();
+      return gate;
+    },
+    reached,
+    open: () => open(),
+  };
+}
+
+const waits = () => events.filter((e) => e.type === "source.wait").map((e) => e.data as Record<string, unknown>);
+const folderFrames = () => waits().filter((w) => "libraryFolder" in w);
+const states = () => events.filter((e) => e.type === "library.state").map((e) => e.data as Record<string, unknown>);
+const stateOf = () => svc!.state.libraryState() as { open: boolean; mode?: string; readOnlyReason?: string; libraryFolder?: unknown; libraryId?: string; integrityWarnings?: Array<{ kind: string; projectId: string }> };
+const pendingResume = () => (svc!.state as unknown as { pendingResume?: unknown }).pendingResume;
+const goneSettled = () => within(svc!.state.folderGoneSettled(), 60_000, "the stop of the session's work");
+/** The reopen begun by a folder back in its place has ended (opened, failed or superseded). */
+const backSettled = () => within(svc!.state.folderBackSettled(), 60_000, "the reopen");
+
+/** The folder goes (really renamed away) and is found gone; resolves once the going's stop has ended. */
+async function goAway(path: string, away = join(tmp, "Away")): Promise<string> {
+  await rename(path, away);
+  await answers("real", 2);
+  expect(stateOf()).toMatchObject({ mode: "read-only", readOnlyReason: "offline", libraryFolder: { gone: true } });
+  await goneSettled();
+  await svc!.state.idle();
+  return away;
+}
+
+/** The folder is put back, and one probe sees it: the reopen begins (and, unless held, ends). */
+async function comeBack(away: string, path: string, old: Library): Promise<void> {
+  await rename(away, path);
+  await answers("real", 1);
+  await until(() => svc!.state.session?.lib !== old || svc!.state.folderBackRunning(), 20_000, "the reopen to begin");
+}
+
+function localRequest(port: number, path: string, signal: AbortSignal): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, method: "GET", path, signal, headers: auth }, resolve);
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** An event stream on a real port; `next(type)` reads the next frame of that type; `all()` the frames read so far. */
+async function openStream(on: LibraryService = svc!) {
+  const port = await listen(on);
+  const ac = new AbortController();
+  onTestFinished(() => ac.abort());
+  letGoBeforeClose.push(() => ac.abort());
+  const res = await within(localRequest(port, "/events", ac.signal), 20_000, "the stream to open");
+  expect(res.statusCode).toBe(200);
+  const decoder = new TextDecoder();
+  let buf = "";
+  const reader = res[Symbol.asyncIterator]();
+  const all: string[] = [];
+  const next = async (type: string): Promise<{ raw: string; data: any }> => {
+    for (;;) {
+      const at = buf.indexOf("\n\n");
+      if (at >= 0) {
+        const raw = buf.slice(0, at + 2);
+        buf = buf.slice(at + 2);
+        all.push(raw);
+        if (raw.startsWith(`event: ${type}\n`)) return { raw, data: JSON.parse(/\ndata: (.*)\n/.exec(raw)![1]!) };
+        continue;
+      }
+      const { value, done } = (await reader.next()) as { value: Buffer; done?: boolean };
+      if (done) throw new Error("the stream ended");
+      buf += decoder.decode(value, { stream: true });
+    }
+  };
+  return { next: (type: string) => within(next(type), 20_000, `a ${type} frame`), all: () => all };
+}
+
+describe("the same library back in its place is opened again (FR-795, R759 1, 7)", () => {
+  it("renamed away and back: opened again by itself; library.state open, same libraryId, no libraryFolder; a new note is then saved", async () => {
+    const path = await newLibrary();
+    const pid = await newProject();
+    const att = await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await pdf("tide.pdf", "Notes from the tide-line interviews")] } });
+    expect(att.status, att.body).toBe(200);
+    const sid = att.json.items[0].sourceId as string;
+    const assetId = (await svc!.state.session!.repo.getSourceRecordWithAssets(pid, sid)).assets[0]!.id;
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    const stream = await openStream();
+    expect((await stream.next("library.state")).data).toMatchObject({ open: true, libraryId: id });
+    const away = await goAway(path);
+    const statesBefore = states().length;
+    await comeBack(away, path, old);
+    await backSettled();
+    // Opened again: a new handle at the same place, read-write, the same library; the notice goes, with no sentence.
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(s.lib.root).toBe(path);
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-write" });
+    expect(stateOf()).not.toHaveProperty("libraryFolder");
+    expect(stateOf()).not.toHaveProperty("readOnlyReason");
+    // ONE frame per change of what is so: gone, then nothing waited on.
+    expect(folderFrames()).toEqual([GONE, { libraryFolder: null }]);
+    // No closed state was said in between: the screens stay where they were.
+    await svc!.state.idle();
+    const after = states().slice(statesBefore);
+    expect(after.length).toBeGreaterThan(0);
+    for (const st of after) expect(st).toMatchObject({ open: true, libraryId: id });
+    expect(after.at(-1)).not.toHaveProperty("libraryFolder");
+    let last = await stream.next("library.state");
+    while (last.data.mode !== "read-write" || "libraryFolder" in last.data) {
+      expect(last.data).toMatchObject({ open: true, libraryId: id });
+      last = await stream.next("library.state");
+    }
+    // The probe watches the new handle (one probe, not two).
+    expect(probe.intervals.size).toBe(1);
+    // A note is saved again.
+    const note = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/annotations`, body: { kind: "note", assetId, colorName: "yellow", anchors: [{ page: 1, rects: [{ x: 72, y: 700, w: 200, h: 12 }] }], body: "A thought typed while it was gone" } });
+    expect(note.status, note.body).toBe(201);
+    expect((await call({ url: `/projects/${pid}/sources/${sid}/annotations` })).json).toMatchObject({ annotations: [expect.objectContaining({ body: "A thought typed while it was gone" })] });
+    // A second probe that sees the folder changes nothing more.
+    await answers("real", 2);
+    expect(folderFrames()).toHaveLength(2);
+    expect(svc!.state.session!.lib).toBe(s.lib);
+  }, 90_000);
+
+  it("a change cut when it went (held at a seam, folder renamed, released): at the reopen its marker is rolled back and said once; its half-written file is gone", async () => {
+    const path = await newLibrary();
+    const pid = await newProject();
+    const s = svc!.state.session!;
+    const folder = s.repo.getProject(pid).folder;
+    const src = await pdf("held.pdf", "A held copy");
+    const hold = holdAt("copy", src);
+    const change = s.repo
+      .mutate(pid, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
+        await tx.writeFile(`${folder}/half-written.txt`, "the first half");
+        await tx.copyFile(src, `${folder}/held.bin`);
+      })
+      .then(
+        () => "done",
+        (e: unknown) => e,
+      );
+    await within(hold.reached, 30_000, "the copy to reach the seam");
+    const away = join(tmp, "Away");
+    await rename(path, away);
+    await answers("real", 2);
+    expect(stateOf()).toMatchObject({ readOnlyReason: "offline", libraryFolder: { gone: true } });
+    hold.release();
+    expect(await within(change, 30_000, "the cut change")).not.toBe("done");
+    await goneSettled();
+    // What the cut left in the folder that went: its marker, and the half-written file.
+    const markers = async (root: string) => (await readdir(join(root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("txn-"));
+    expect(await markers(away)).toHaveLength(1);
+    expect(await readFile(join(away, folder, "half-written.txt"), "utf8")).toBe("the first half");
+    await comeBack(away, path, s.lib);
+    await backSettled();
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    expect(await markers(path)).toEqual([]);
+    await expect(fsStat(join(path, folder, "half-written.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    const rolled = () => (stateOf().integrityWarnings ?? []).filter((w) => w.kind === "rolled-back-incomplete-write" && w.projectId === pid);
+    expect(rolled()).toHaveLength(1);
+    // Said once: a further probe and a new state say it no more than once.
+    await answers("real", 2);
+    svc!.state.publishState();
+    await svc!.state.idle();
+    expect(rolled()).toHaveLength(1);
+    // Writable again: the project is not held by a pending marker.
+    expect((await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await pdf("after.pdf", "After the reopen")] } })).status).toBe(200);
+  }, 90_000);
+
+  it("a batch paused when it went resumes at the reopen", async () => {
+    const path = await newLibrary();
+    const pid = await newProject(PROJECT, LOOKUP_GOV);
+    const src = join(tmp, "Papers");
+    await mkdir(src, { recursive: true });
+    for (const [name, title] of [
+      ["alpha.pdf", "Harbour ledgers of the northern coast"],
+      ["beta.pdf", "Salt works and their keepers"],
+    ] as const) await writeFile(join(src, name), await buildPdf({ title, author: "Ana Souza", lines: [`${title}.`] }));
+    let asked!: () => void;
+    const askedP = new Promise<void>((r) => (asked = r));
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: () => true, method: "GET" })
+      .reply(() => (asked(), { statusCode: 429, data: "slow down", responseOptions: { headers: { "retry-after": "60" } } }))
+      .persist();
+    const started = await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: src } } });
+    expect(started.status, started.body).toBe(200);
+    const batchId = started.json.batchId as string;
+    await within(askedP, 30_000, "the batch's lookup");
+    const old = svc!.state.session!.lib;
+    const away = await goAway(path);
+    expect(pendingResume()).toEqual({ root: path, batches: [{ projectId: pid, batchId }] });
+    const resumed = vi.spyOn(svc!.state, "resumeBatches").mockImplementation(() => {});
+    await comeBack(away, path, old);
+    await backSettled();
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    expect(resumed.mock.calls).toEqual([[[{ projectId: pid, batchId }]]]);
+    expect(pendingResume()).toBeUndefined();
+  }, 90_000);
+
+  it("another device's lock at the place: reopened read-only locked-by-other-device", async () => {
+    const path = await newLibrary();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    const away = await goAway(path);
+    const now = new Date().toISOString();
+    await writeFile(join(away, ".lock"), JSON.stringify({ deviceId: "dev-other", hostname: "field-laptop", pid: 4242, openedAt: now, heartbeatAt: now }));
+    await comeBack(away, path, old);
+    await backSettled();
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-only", readOnlyReason: "locked-by-other-device" });
+    expect(stateOf()).not.toHaveProperty("libraryFolder");
+    expect(folderFrames()).toEqual([GONE, { libraryFolder: null }]);
+    // The other device's lock is left as it is.
+    expect(JSON.parse(await readFile(join(path, ".lock"), "utf8"))).toMatchObject({ deviceId: "dev-other" });
+  }, 90_000);
+
+  it("a different library at the place, then the right one back: the first not opened, the second opened", async () => {
+    const path = await newLibrary();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    const away = await goAway(path);
+    await mkdir(path);
+    const meta = JSON.parse(await readFile(join(away, "library.json"), "utf8")) as Record<string, unknown>;
+    await writeFile(join(path, "library.json"), JSON.stringify({ ...meta, libraryId: "another-library-0001", name: "Someone else's" }));
+    await answers("real", 1);
+    await until(() => folderFrames().length === 2, 20_000, "otherLibrary to be said");
+    expect(folderFrames()[1]).toEqual({ libraryFolder: { lockWaiting: false, gone: true, otherLibrary: true } });
+    await answers("real", 2);
+    await backSettled();
+    // Not opened: no lock taken there, the session is still the first library's, offline, and it goes on waiting.
+    expect(await readdir(path)).toEqual(["library.json"]);
+    expect(svc!.state.session!.lib).toBe(old);
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-only", readOnlyReason: "offline", libraryFolder: { gone: true, otherLibrary: true } });
+    expect(folderFrames()).toHaveLength(2);
+    // The other library taken away, this one put back: opened.
+    await rm(path, { recursive: true, force: true });
+    await comeBack(away, path, old);
+    await backSettled();
+    expect(svc!.state.session!.lib).not.toBe(old);
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-write" });
+    expect(stateOf()).not.toHaveProperty("libraryFolder");
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+  }, 90_000);
+
+  it("the reopen's open fails (seam throws): open:false, and GET /libraries names it in notFound", async () => {
+    await svc!.close();
+    let failOpen = false;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        if (failOpen) throw new Error("the folder could not be opened");
+        return openLibrary(root, d, o);
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const id = old.id;
+    const away = await goAway(path);
+    failOpen = true;
+    const statesBefore = states().length;
+    await comeBack(away, path, old);
+    await backSettled();
+    expect(svc.state.session).toBeUndefined();
+    expect(stateOf()).toEqual({ open: false });
+    // Said: nothing waited on any more, and closed; a closed state never carries gone.
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    expect(states().slice(statesBefore)).toEqual([{ open: false }]);
+    const r = await call({ url: "/libraries" });
+    expect(r.status).toBe(200);
+    expect(r.json.notFound).toEqual({ libraryId: id, name: LIB_NAME });
+    expect(r.json).not.toHaveProperty("current");
+    // From here a request is told no library is open, as after any close.
+    const list = await call({ url: "/projects" });
+    expect(list.json.error).toMatchObject({ code: "LIBRARY_OFFLINE", message: "No library is open." });
+    // The probe of the folder stopped with the close.
+    expect(probe.intervals.size).toBe(0);
+    // The log names neither the path nor the library.
+    for (const bad of [path, LIB_FOLDER, LIB_NAME]) expect(logs).not.toContain(bad);
+  }, 90_000);
+
+  it("a request during the quiet close answers S6, never 'No library is open.'", async () => {
+    expect(LIBRARY_FOLDER_GONE_TEXT).toBe(S6);
+    const path = await newLibrary();
+    const pid = await newProject();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    const away = await goAway(path);
+    // The quiet close is held in the engine's close.
+    const realClose = old.close.bind(old);
+    const g = gateOf();
+    vi.spyOn(old, "close").mockImplementation(async (o) => {
+      await g.wait();
+      return realClose(o);
+    });
+    const statesBefore = states().length;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the quiet close");
+    expect(svc!.state.session).toBeUndefined();
+    for (const r of [{ url: "/projects" }, { method: "POST" as const, url: `/projects/${pid}/sources/src-1/annotations`, body: { kind: "note", body: "typed meanwhile", anchors: [] } }, { method: "POST" as const, url: `/projects/${pid}/lock` }]) {
+      const res = await call(r);
+      expect(res.status, res.body).toBe(503);
+      expect(res.json.error).toEqual({ code: "LIBRARY_OFFLINE", message: S6, reason: "offline" });
+    }
+    // The state still says the library open (offline, gone): a stream opened now is not told it closed.
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-only", readOnlyReason: "offline", libraryFolder: GONE.libraryFolder });
+    const stream = await openStream();
+    expect((await stream.next("library.state")).data).toMatchObject({ open: true, libraryId: id, libraryFolder: { gone: true } });
+    expect(folderFrames()).toEqual([GONE]);
+    for (const st of states().slice(statesBefore)) expect(st).toMatchObject({ open: true });
+    g.open();
+    await backSettled();
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-write" });
+    expect(folderFrames()).toEqual([GONE, { libraryFolder: null }]);
+    for (const st of states().slice(statesBefore)) expect(st).toMatchObject({ open: true, libraryId: id });
+    expect((await call({ url: "/projects" })).status).toBe(200);
+  }, 90_000);
+
+  it("a close during the reopen: nothing is adopted after it; the lock is released", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    // The lock is taken again by the open that is held.
+    expect(JSON.parse(await readFile(join(path, ".lock"), "utf8"))).toMatchObject({ deviceId: deps.deviceId });
+    const closed = await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close");
+    expect(closed.status, closed.body).toBe(200);
+    expect(stateOf()).toEqual({ open: false });
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    g.open();
+    await backSettled();
+    await svc.state.idle();
+    // Nothing adopted; the lock the held open took is released; the next start shows the chooser.
+    expect(svc.state.session).toBeUndefined();
+    expect(stateOf()).toEqual({ open: false });
+    await expect(fsStat(join(path, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    const r = await call({ url: "/libraries" });
+    expect(r.json).not.toHaveProperty("current");
+    expect(r.json).not.toHaveProperty("notFound");
+    expect(probe.intervals.size).toBe(0);
+    // A closed state never carries gone.
+    for (const st of states().filter((x) => x.open === false)) expect(st).toEqual({ open: false });
+  }, 90_000);
+
+  it("a close during the quiet close waits for it; nothing is adopted after it; another library opened then stays open", async () => {
+    const path = await newLibrary();
+    const old = svc!.state.session!.lib;
+    const away = await goAway(path);
+    const realClose = old.close.bind(old);
+    const g = gateOf();
+    vi.spyOn(old, "close").mockImplementation(async (o) => {
+      await g.wait();
+      return realClose(o);
+    });
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the quiet close");
+    // "Switch library": another library is opened (its route closes first).
+    const other = join(tmp, "Second shelf");
+    let settled = false;
+    const opening = call({ method: "POST", url: "/libraries", body: { path: other, name: "Second" } }).finally(() => (settled = true));
+    await turns(20);
+    expect(settled).toBe(false); // the close waits for the quiet close it takes over
+    g.open();
+    const opened = await within(opening, 30_000, "the other library's opening");
+    expect(opened.status, opened.body).toBe(200);
+    await backSettled();
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(other);
+    expect(stateOf()).not.toHaveProperty("libraryFolder");
+    // The first library was not opened again: no lock of this computer's is left in its folder.
+    await expect(fsStat(join(path, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, 90_000);
+});

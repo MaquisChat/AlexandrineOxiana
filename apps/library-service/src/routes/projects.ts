@@ -188,31 +188,9 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
   app.post("/projects/:id/lock", async (req) => {
     const s = state.requireSession();
     const id = projectParam(ctx, req);
-    // Find and acquire (Task F5) stops for an encrypted project BEFORE its key is dropped: nothing more is written.
-    if (s.repo.getProject(id).encryption.enabled) state.stopFind(s, id);
-    // R386 b: the project counts as locked for every read and every new change from here on (the list says so
-    // too); the key itself is wiped when the change being saved, if any, ends (R379): the answer does not wait.
-    const locking = s.repo.lockProject(id).catch(() => {});
-    // FR-786: while the library's folder does not answer, a lock that waits on it is said (`lockWaiting`), and said
-    // again once it has ended. Published directly, and only when it changes what the screens were told (Minor 8).
-    state.publishLibraryFolder();
-    void locking.finally(() => state.publishLibraryFolder());
-    // Its recordings stop playing: media tickets end with the key (R135 2).
-    state.media.revokeProject(id);
-    // Nothing looked up for an encrypted project stays in memory once it is locked (R30, R50),
-    // nor what it was capturing: its running captures end now, for good (Task 63 I3). A project that
-    // is not encrypted has nothing to lock, and its captures run on.
-    s.http.purgeSensitive();
-    if (s.repo.getProject(id).encryption.enabled) {
-      state.endCaptures(id, "lock");
-      // Its download runs too, the one downloading and those waiting their turn: cut and forgotten, nothing
-      // more written or published; after the unlock they are shown interrupted, with Resume downloads (R669).
-      state.downloads.stopProject(id, "lock");
-      state.transcriptions.forgetProject(id); // what it was transcribing too (Task 62 R1-2); its journal keeps the run
-      // Its transcription list's loop ends at once; the transcription in hand runs again at the unlock (R142).
-      state.transcriptionList.stopProject(id);
-      state.updateKeepAwake();
-    }
+    // The lock's own steps (R386 b, R379, R135 2, R30, R50; FR-786's lockWaiting), factored so that the library's folder
+    // going locks through them too (FR-795).
+    void state.lockEncryptedNow(s, id, "lock");
     state.publishState();
     return { unlocked: false };
   });
