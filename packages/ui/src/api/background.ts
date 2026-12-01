@@ -10,6 +10,7 @@
  *   POST /projects/:id/transcription-list/{pause|continue|stop} → TranscriptionListResponse
  *   GET/PUT /projects/:id/automation                     → ProjectAutomation (Task 9: the project's switch)
  *   GET/PUT /settings/background                         → BackgroundSettings (Task 9: keeping the Mac awake)
+ *   POST /settings/reset { file: "background" }          → SettingsResetResponse (FR-774: its unreadable file set aside)
  *   GET  /projects/:id/untranscribed                     → UntranscribedResponse
  *   POST /projects/:id/transcription-list (TranscribeAllRequest) → TranscribeAllResponse ("Transcribe everything")
  *
@@ -25,6 +26,8 @@ import {
   type DownloadRunResponse,
   type DownloadRunSummary,
   type ProjectAutomation,
+  type SettingsResetRequest,
+  type SettingsResetResponse,
   type SpeechModel,
   type TranscribeAllRequest,
   type TranscribeAllResponse,
@@ -64,6 +67,12 @@ export function backgroundApi(client: ApiClient) {
       r<TranscribeAllResponse>("POST", `${proj(projectId)}/transcription-list`, { body: (model ? { model } : {}) satisfies TranscribeAllRequest }),
     settings: (opts: { signal?: AbortSignal } = {}): Promise<BackgroundSettings> => r<BackgroundSettings>("GET", "/settings/background", withSignal(opts)),
     setSettings: (s: BackgroundSettings): Promise<BackgroundSettings> => r<BackgroundSettings>("PUT", "/settings/background", { body: { keepAwake: s.keepAwake } }),
+    /**
+     * Sets the keep-awake setting's unreadable file aside, so the setting is at its default again (FR-774, Task 68's
+     * pattern; R692): POST /settings/reset, sent only after the screen's confirmation.
+     */
+    resetSettings: (): Promise<SettingsResetResponse> =>
+      r<SettingsResetResponse>("POST", "/settings/reset", { body: { file: "background", confirm: true } satisfies SettingsResetRequest }),
   };
 }
 

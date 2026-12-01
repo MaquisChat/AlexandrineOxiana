@@ -26,8 +26,10 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { ApiClientError, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
+import { errorText } from "../api/library";
 import { DEFAULT_SPEECH_MODEL, describeHosts, formatSize, hostsOf, PUBLISHER_SERVERS, remainingOf, speechSize, toolsApi, toolsErrorText, usedByApp, type ToolsApi } from "../api/tools";
 import { recordToolsScreenSeen, type FirstUseMemory } from "../components/FirstUseTools";
+import { ChoiceDialog } from "../components/ReasonDialog";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { TryAgain } from "../components/TryAgain";
 import { UserText } from "../components/UserText";
@@ -91,18 +93,106 @@ export function ToolsSetupRoute({ client, loc, memory }: { client: ApiClient; lo
   return <ToolsSetup api={api} background={background} {...(focusTool ? { focusTool } : {})} />;
 }
 
-/** Whole channels (Task 9): keeping the Mac awake while either list runs (Task 7's setting), saved at once. */
-function KeepAwake({ background, firstReadMs }: { background: Pick<BackgroundApi, "settings" | "setSettings">; firstReadMs: number }) {
+/** The service refused a change because the setting's file (background.json) cannot be read (Task 68, R692). */
+const backgroundUnreadable = (e: unknown): e is ApiClientError => e instanceof ApiClientError && e.code === "UNAVAILABLE" && e.reason === "background";
+
+/**
+ * Whole channels (Task 9): keeping the Mac awake while either list runs (Task 7's setting), saved at once.
+ * FR-774 (Task 68's pattern): the service answers the default for a file it cannot read and refuses to save over it; at
+ * that refusal the reset is offered. Confirmed, one request sets the file aside; the setting is then read again from
+ * the service (not assumed) and focus goes to the section's heading. A failed reset says so in its dialog and leaves
+ * the offer.
+ */
+function KeepAwake({ background, firstReadMs }: { background: Pick<BackgroundApi, "settings" | "setSettings" | "resetSettings">; firstReadMs: number }) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
+  /** Moves on after a reset: the switch is drawn afresh and reads the setting again from the service. */
+  const [readAfterReset, setReadAfterReset] = useState(0);
   const read = useCallback(async (signal: AbortSignal) => (await background.settings({ signal })).keepAwake !== false, [background]);
   const save = useCallback(async (on: boolean) => (await background.setSettings({ keepAwake: on })).keepAwake !== false, [background]);
+  const [unreadable, setUnreadable] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetDone, setResetDone] = useState(false);
+  /** A reset in flight (a ref: a double press fires before the button re-renders, R113). */
+  const resetNow = useRef(false);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  // After a reset, focus goes to the section's heading once the dialog has closed (and restored its own).
+  const [focusHeading, setFocusHeading] = useState(0);
+  useEffect(() => {
+    if (focusHeading > 0) heading.current?.focus();
+  }, [focusHeading]);
+  const onSaveFailed = useCallback((e: unknown) => {
+    if (!backgroundUnreadable(e)) return undefined;
+    setUnreadable(true);
+    setResetDone(false);
+    // The service's own sentence, without its reason word or the general lead for an unavailable service.
+    return e.message;
+  }, []);
+  const onSaved = useCallback(() => setUnreadable(false), []);
+  const reset = async () => {
+    if (resetNow.current) return;
+    resetNow.current = true;
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      await background.resetSettings();
+      if (!live.current) return;
+      setResetOpen(false);
+      setUnreadable(false);
+      setResetDone(true);
+      setReadAfterReset((n) => n + 1);
+      setFocusHeading((n) => n + 1);
+    } catch (e) {
+      if (live.current) setResetError(errorText(e, "The setting for keeping this Mac awake could not be reset."));
+    } finally {
+      resetNow.current = false;
+      if (live.current) setResetBusy(false);
+    }
+  };
   return (
     <section className="ao-tools__group" aria-labelledby={id}>
       <h2 id={id} ref={heading} tabIndex={-1}>
         {KEEP_AWAKE_TEXT.heading}
       </h2>
-      <SavedSwitch label={KEEP_AWAKE_TEXT.label} hint={KEEP_AWAKE_TEXT.hint} read={read} save={save} focusTo={heading} firstReadMs={firstReadMs} />
+      <SavedSwitch key={readAfterReset} label={KEEP_AWAKE_TEXT.label} hint={KEEP_AWAKE_TEXT.hint} read={read} save={save} focusTo={heading} firstReadMs={firstReadMs} onSaveFailed={onSaveFailed} onSaved={onSaved} />
+      {unreadable ? (
+        <div role="alert" className="ao-warning">
+          <p>The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it.</p>
+          <button
+            type="button"
+            onClick={() => {
+              setResetError(null);
+              setResetOpen(true);
+            }}
+          >
+            Reset the setting for keeping this Mac awake…
+          </button>
+        </div>
+      ) : null}
+      {resetDone ? (
+        <p role="status" className="ao-hint">
+          The setting for keeping this Mac awake was reset.
+        </p>
+      ) : null}
+      {resetOpen ? (
+        <ChoiceDialog title="Reset the setting for keeping this Mac awake?" action="Reset the setting" busy={resetBusy} onConfirm={() => void reset()} onCancel={() => setResetOpen(false)}>
+          <p>This app&apos;s setting for keeping this Mac awake on this computer cannot be read. Resetting it puts the setting back to its default, on.</p>
+          <p>The unreadable setting is not deleted: it is kept, renamed, in the app&apos;s settings folder.</p>
+          {resetError ? (
+            <p role="alert" className="ao-warning">
+              {resetError}
+            </p>
+          ) : null}
+        </ChoiceDialog>
+      ) : null}
     </section>
   );
 }
@@ -122,7 +212,7 @@ export function ToolsSetup({
   pollMs?: number;
   focusTool?: string;
   firstReadMs?: number;
-  background?: Pick<BackgroundApi, "settings" | "setSettings">;
+  background?: Pick<BackgroundApi, "settings" | "setSettings" | "resetSettings">;
 }) {
   const ids = useId();
   const [tools, setTools] = useState<ToolInfo[] | null>(null);

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { DEFAULT_SPEECH_MODEL, SPEECH_MODELS } from "@ao/shared";
-import { http, HttpResponse } from "msw";
+import { http, HttpResponse, type RequestHandler } from "msw";
 import { backgroundApi } from "../api/background";
 import { mockBackground } from "../test/backgroundService";
 import { BASE, catalogue, catalogueWithoutHosts, makeApi, makeClient, onComputer, server, toolsService, url, useMsw, withoutHostsFor } from "../test/msw-tools";
@@ -603,6 +603,100 @@ describe("keeping the Mac awake, on the optional tools screen (whole channels, T
       expect(box.checked).toBe(false);
       if (outcome === "refused") expect(screen.getByRole("alert").textContent).toContain("The setting could not be saved.");
     }
+  });
+
+  describe("FR-774: a keep-awake setting that cannot be read offers its reset (Task 68's pattern; R692, R693)", () => {
+    /** What the service answers when background.json cannot be read (errors.ts, SETTINGS_FILES). */
+    const UNREADABLE_FILE = "The setting for keeping this Mac awake could not be read, so it was not changed.";
+    const refused = () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: UNREADABLE_FILE, reason: "background" } }, { status: 503 });
+    const OFFER = "The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it.";
+    const OPENER = "Reset the setting for keeping this Mac awake…";
+    const DIALOG = "Reset the setting for keeping this Mac awake?";
+
+    /** The reset route, counted; `answer` gives its answer (default: reset), held until `gate` settles when given. */
+    function resetRoute(answer: (n: number) => Response | undefined = () => undefined) {
+      const bodies: unknown[] = [];
+      return {
+        bodies,
+        handler: http.post(`${BASE}/settings/reset`, async ({ request }) => {
+          bodies.push(await request.json());
+          return answer(bodies.length) ?? HttpResponse.json({ reset: true, keptAs: "background.unreadable-2026-12-01.json" });
+        }),
+      };
+    }
+
+    /** The screen with the switch read (on, the default the service answers for an unreadable file), then a change refused. */
+    async function refusedOnce(extra: RequestHandler[] = []) {
+      const m = mockBackground({ noEvents: true, settingsAnswer: refused, extra }, BASE);
+      server.use(...m.handlers);
+      await shown(toolsService(), { background: backgroundApi(makeClient()) });
+      const section = screen.getByRole("region", { name: SECTION });
+      const box = (await within(section).findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+      await waitFor(() => expect(box.disabled).toBe(false));
+      await userEvent.click(box);
+      await within(section).findByText(OFFER);
+      return { m, section, box };
+    }
+
+    it("a change refused because the file cannot be read says so, without the internal word, and offers the reset", async () => {
+      const { section, box } = await refusedOnce();
+      expect(box.checked).toBe(true);
+      expect(box.disabled).toBe(false);
+      const texts = within(section).getAllByRole("alert").map((a) => a.textContent);
+      expect(texts).toEqual([UNREADABLE_FILE, `${OFFER}${OPENER}`]);
+      expect(section.textContent).not.toMatch(/could not be reached|\bbackground\b/);
+      expect(within(section).getByRole("button", { name: OPENER })).toBeTruthy();
+    });
+
+    it("the reset is confirmed, sends one request for “background” even when pressed twice, and the switch then shows what the service reads; focus goes to the section's heading", async () => {
+      const route = resetRoute();
+      const reads: Array<() => void> = [];
+      onTestFinished(() => reads.forEach((r) => r()));
+      let gets = 0;
+      // The first read answers the default; the read after the reset is held, then answered "off": shown as read, not assumed.
+      const read = http.get(`${BASE}/settings/background`, async () => {
+        if (++gets === 1) return HttpResponse.json({ keepAwake: true });
+        await new Promise<void>((r) => reads.push(r));
+        return HttpResponse.json({ keepAwake: false });
+      });
+      const { section } = await refusedOnce([route.handler, read]);
+      await userEvent.click(within(section).getByRole("button", { name: OPENER }));
+      const dialog = await screen.findByRole("dialog", { name: DIALOG });
+      expect(dialog.textContent).toContain("This app's setting for keeping this Mac awake on this computer cannot be read. Resetting it puts the setting back to its default, on.");
+      expect(dialog.textContent).toContain("The unreadable setting is not deleted: it is kept, renamed, in the app's settings folder.");
+      expect(route.bodies).toHaveLength(0);
+      await userEvent.dblClick(within(dialog).getByRole("button", { name: "Reset the setting" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(route.bodies).toEqual([{ file: "background", confirm: true }]);
+      // The read after the reset is on its way: the box shows nothing assumed and cannot be changed.
+      await waitFor(() => expect(gets).toBe(2));
+      const box = within(section).getByRole("checkbox", { name: LABEL }) as HTMLInputElement;
+      expect(box.disabled).toBe(true);
+      expect(within(section).queryByText(OFFER)).toBeNull();
+      expect(within(section).queryByText(UNREADABLE_FILE)).toBeNull();
+      expect(within(section).getByText("The setting for keeping this Mac awake was reset.")).toBeTruthy();
+      await waitFor(() => expect(document.activeElement).toBe(within(section).getByRole("heading", { level: 2, name: SECTION })));
+      reads.forEach((r) => r());
+      await waitFor(() => expect(box.disabled).toBe(false));
+      expect(box.checked).toBe(false);
+      expect(route.bodies).toHaveLength(1);
+    });
+
+    it("a reset that fails says so and leaves the offer", async () => {
+      const route = resetRoute(() => HttpResponse.json({ error: { code: "INTERNAL", message: "Something went wrong." } }, { status: 500 }));
+      const { section } = await refusedOnce([route.handler]);
+      const opener = within(section).getByRole("button", { name: OPENER });
+      await userEvent.click(opener);
+      const dialog = await screen.findByRole("dialog", { name: DIALOG });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Reset the setting" }));
+      expect((await within(dialog).findByRole("alert")).textContent).toContain("Something went wrong.");
+      expect(route.bodies).toHaveLength(1);
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(within(section).getByText(OFFER)).toBeTruthy();
+      expect(document.activeElement).toBe(within(section).getByRole("button", { name: OPENER }));
+      expect(within(section).queryByText("The setting for keeping this Mac awake was reset.")).toBeNull();
+    });
   });
 
   it("each group of tools is a region named by its heading (its label points at an id without spaces) (R684)", async () => {

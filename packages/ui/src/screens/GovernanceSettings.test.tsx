@@ -1313,6 +1313,28 @@ describe("Automatic transcription, on the Governance screen (whole channels, Tas
     expect(m.count(`PUT /projects/${PID}/automation`)).toBe(1);
   });
 
+  it("FR-774: the project's switch offers no reset of a settings file, even for a refusal that names one (it reads the project's record)", async () => {
+    serve();
+    const m = mockBackground(
+      {
+        noEvents: true,
+        automationAnswer: () =>
+          HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The setting for keeping this Mac awake could not be read, so it was not changed.", reason: "background" } }, { status: 503 }),
+      },
+      BASE,
+    );
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} />);
+    const section = await screen.findByRole("region", { name: "Automatic transcription" });
+    const box = (await within(section).findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+    await userEvent.click(box);
+    await within(section).findByRole("alert");
+    expect(m.count(`PUT /projects/${PID}/automation`)).toBe(1);
+    expect(screen.queryByRole("button", { name: /^Reset/ })).toBeNull();
+    expect(screen.queryByText(/reset it\./)).toBeNull();
+  });
+
   it("the project's switch is off on a read-only library, with the screen's reason", async () => {
     serve();
     const m = mockBackground({ noEvents: true }, BASE);

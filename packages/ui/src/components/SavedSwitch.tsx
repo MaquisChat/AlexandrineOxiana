@@ -11,6 +11,8 @@
  *   comes back to it afterwards.
  * - A failed save puts the box back to the saved value and says why in plain words (the service's sentence, through
  *   UserText). Answers that arrive after the screen was left or after a new read are dropped.
+ * - `onSaveFailed` (FR-774): told of every failed save; it may give the sentence to say instead of the usual one (the
+ *   keep-awake switch says its unreadable file in the service's own words, without the internal reason word).
  * - `whyId`: the element saying why nothing may be changed now (a locked project, a read-only library): the box is then
  *   off and described by it.
  */
@@ -30,6 +32,10 @@ export interface SavedSwitchProps {
   focusTo: RefObject<HTMLElement | null>;
   /** How long the first read is waited for before it is given up (the screen's own limit; smaller in tests). */
   firstReadMs?: number | undefined;
+  /** Told of a failed save (FR-774); a sentence returned is said instead of the usual one. */
+  onSaveFailed?: ((err: unknown) => string | undefined) | undefined;
+  /** Told of a save that succeeded (FR-774). */
+  onSaved?: (() => void) | undefined;
 }
 
 /** Said when the saved value could not be read (it failed, or got no answer in time), with "Try again". */
@@ -37,7 +43,7 @@ export const SWITCH_READ_FAILED = "This setting could not be read.";
 /** Said when a save failed and the service gave no sentence of its own (the app's usual words). */
 const SAVE_FAILED = "That could not be done. Try again.";
 
-export function SavedSwitch({ label, hint, read, save, whyId, focusTo, firstReadMs = FIRST_READ_TIMEOUT_MS }: SavedSwitchProps) {
+export function SavedSwitch({ label, hint, read, save, whyId, focusTo, firstReadMs = FIRST_READ_TIMEOUT_MS, onSaveFailed, onSaved }: SavedSwitchProps) {
   const id = useId();
   const [saved, setSaved] = useState<boolean | undefined>();
   const [wanted, setWanted] = useState<boolean | undefined>();
@@ -87,9 +93,10 @@ export function SavedSwitch({ label, hint, read, save, whyId, focusTo, firstRead
       const v = await save(on);
       if (generation.current !== my) return;
       setSaved(v);
+      onSaved?.();
     } catch (err) {
       if (generation.current !== my) return;
-      setError(errorText(err, SAVE_FAILED));
+      setError(onSaveFailed?.(err) ?? errorText(err, SAVE_FAILED));
     } finally {
       if (generation.current === my) {
         sending.current = false;
