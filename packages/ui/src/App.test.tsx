@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { App, ROUTES } from "./App";
 import { navigate, PATHS } from "./navigation";
 import { DEFAULT_APPEARANCE } from "./theme/appearance";
-import { L1_TEXT, n1Text, stopWaitingName } from "./components/SourceWaitNotice";
+import { L1_TEXT, n1Text, S1_TEXT, S2_TEXT, stopWaitingName } from "./components/SourceWaitNotice";
 import { BASE, CURRENT_RW, libraryHandlers, PROJECTS, server, sse, TOKEN, url, useMockService } from "./test/service";
 
 const PID = "01890a5d-ac96-774b-bcce-b302099a8057";
@@ -288,6 +288,32 @@ describe("the library's folder not answering (FR-786)", () => {
     const notice = (await screen.findByText(L1_TEXT)).closest('[role="status"]')!;
     expect(notice.textContent).toBe(L1_TEXT);
     // At the top of the screen, above "Back to library", with no button (L1 hides round 20's notice).
+    expect(notice.compareDocumentPosition(back) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice.querySelector("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: stopWaitingName("Clinic interviews") })).toBeNull();
+    expect(document.activeElement).toBe(back);
+  });
+
+  it("S1 shows on the About screen", async () => {
+    const wait = { id: "w-1", projectId: "p2", project: "Clinic interviews", folder: "Fieldwork audio", stopping: false };
+    server.use(
+      ...appearance(),
+      http.get(url("/events"), () =>
+        sse([
+          {
+            type: "library.state",
+            data: { open: true, ...CURRENT_RW, mode: "read-only", readOnlyReason: "offline", integrityWarnings: [], projectWarnings: {}, sourceWait: wait, libraryFolder: { lockWaiting: false, gone: true } },
+          },
+        ]),
+      ),
+    );
+    at(`${PATHS.about}?project=p1`);
+    render(<App service={service} />);
+    const back = screen.getByRole("link", { name: "Back to library" });
+    back.focus();
+    const notice = (await screen.findByText(S1_TEXT)).closest('[role="status"]')!;
+    expect(notice.textContent).toBe(`${S1_TEXT} ${S2_TEXT}`);
+    // At the top of the screen, above "Back to library", with no button (S hides round 20's notice).
     expect(notice.compareDocumentPosition(back) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(notice.querySelector("button")).toBeNull();
     expect(screen.queryByRole("button", { name: stopWaitingName("Clinic interviews") })).toBeNull();

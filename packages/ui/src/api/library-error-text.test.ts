@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIBRARY_CLOSED_TEXT, backupClosedSentence } from "@ao/shared";
+import { LIBRARY_CLOSED_TEXT, LIBRARY_FOLDER_GONE_TEXT, backupClosedSentence } from "@ao/shared";
 import { ApiClientError } from "./client";
 import { REASON_SHOWN_FOR, errorText } from "./library";
 
@@ -95,7 +95,8 @@ describe("errorText: the lead for an unavailable service only where it was not r
   it.each([
     ["POLICY_DENIED", "No.", "The project's rules don't allow this. No.", "The project's rules don't allow this."],
     ["READ_ONLY", "No.", "This library is read-only, so nothing was changed.", "This library is read-only, so nothing was changed."],
-    ["LIBRARY_OFFLINE", "No.", "The library is offline, so nothing was changed. It reconnects when its drive returns. No.", "The library is offline, so nothing was changed. It reconnects when its drive returns."],
+    // FR-795 (R759 ruling 6): a LIBRARY_OFFLINE with a message is said in the service's own words alone.
+    ["LIBRARY_OFFLINE", "No.", "No.", "The library is offline, so nothing was changed. It reconnects when its drive returns."],
     ["LIBRARY_CLOSED", "No.", "No.", LIBRARY_CLOSED_TEXT],
     ["PROJECT_LOCKED", "No.", "This project is locked. Unlock it to continue.", "This project is locked. Unlock it to continue."],
     ["UNAVAILABLE", "No.", "No.", "The library service could not be reached."],
@@ -107,6 +108,14 @@ describe("errorText: the lead for an unavailable service only where it was not r
   ])("%s, answered with and without a message", (code, message, withMessage, without) => {
     expect(errorText(new ApiClientError(503, { code, message }), "fallback")).toBe(withMessage);
     expect(errorText(new ApiClientError(503, { code, message: "" }), "fallback")).toBe(without);
+  });
+
+  it("errorText: LIBRARY_OFFLINE with S6 says S6 alone; with 'No library is open.' says that alone; with no message, the lead (FR-795)", () => {
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: LIBRARY_FOLDER_GONE_TEXT, reason: "offline" }), "fallback")).toBe(LIBRARY_FOLDER_GONE_TEXT);
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: "No library is open." }), "fallback")).toBe("No library is open.");
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: " " }), "fallback")).toBe(
+      "The library is offline, so nothing was changed. It reconnects when its drive returns.",
+    );
   });
 
   it("anything that is not the service's error is the fallback", () => {

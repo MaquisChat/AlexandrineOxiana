@@ -421,8 +421,10 @@ export function bannersFor(state: Partial<Pick<LibraryState, "mode" | "readOnlyR
     const r = state.readOnlyReason;
     if (r === "locked-by-other-device") out.push(ctx.hostname ? { kind: "read-only-locked", hostname: ctx.hostname } : { kind: "read-only-locked" });
     else if (r === "newer-format") out.push({ kind: "read-only-newer-format" });
-    else if (r === "offline") out.push({ kind: "offline", volume: ctx.volume ?? "the library's drive" });
-    else if (r === "moved" && state.moveUnfinishedTo) out.push({ kind: "read-only", reason: r, newRoot: state.moveUnfinishedTo, ...(state.moveCannotFinish ? { cannotFinish: true as const } : {}) });
+    else if (r === "offline") {
+      // FR-795 (R759 ruling 6): no banner for a library whose folder is gone; the notice on every screen says it (S1).
+      // The "offline" variant stays for StatusBanner itself; nothing makes it from the state any more.
+    } else if (r === "moved" && state.moveUnfinishedTo) out.push({ kind: "read-only", reason: r, newRoot: state.moveUnfinishedTo, ...(state.moveCannotFinish ? { cannotFinish: true as const } : {}) });
     else if (r === "move-incomplete" && state.staleMoveOf) out.push({ kind: "read-only", reason: r, oldRoot: state.staleMoveOf });
     else out.push(r ? { kind: "read-only", reason: r } : { kind: "read-only" });
   }
