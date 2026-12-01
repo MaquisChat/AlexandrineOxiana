@@ -3,8 +3,13 @@
  * tree; run off the event loop. Every bypass the reviewers tried (and more) must come out with no
  * executable script and no secret.
  */
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse } from "parse5";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
   KEY_PREFIXES as CORE_KEY_PREFIXES,
   ORDINARY_WORDS as CORE_ORDINARY_WORDS,
@@ -471,4 +476,65 @@ describe("the snapshot's address cleaner reads an address as a browser does befo
     const out = await stripHtmlSnapshot(`<html><body><a href="h\tttps://ana:TABPW@x.org/">a</a><a href="https:\\\\ana:BSPW@x.org/">b</a></body></html>`);
     expect(out).not.toMatch(/ana|TABPW|BSPW/);
   });
+});
+
+describe("FR-740: the strip's worker under the app's own heap setting (the service's 512 MB ceiling)", () => {
+  /** NODE_OPTIONS without its process-wide heap setting, which would override the one under test; every other option kept. */
+  const withoutHeapSetting = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
+
+  it("a strip that grows without end ends only its worker, with the capture's existing sentence; the process strips again", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ao-strip-child-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    // A worker that allocates without end, in place of the real one: only its memory cap can end it.
+    const runaway = join(dir, "runaway-worker.mjs");
+    await writeFile(runaway, "const kept = [];\nfor (;;) kept.push(new Array(1 << 20).fill(1.5));\n");
+    const script = join(dir, "child.mjs");
+    await writeFile(
+      script,
+      `import { getHeapStatistics } from "node:v8";
+import { htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(new URL("./browser-capture.ts", import.meta.url).href)};
+import { sourceResolver, useResolverForTests } from ${JSON.stringify(new URL("../resources.ts", import.meta.url).href)};
+const out = { heapLimitMb: getHeapStatistics().heap_size_limit / 2 ** 20, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" };
+// A generous time limit, so that the memory cap, not the clock, ends the strip.
+htmlStripTuning.timeoutMs = 90_000;
+useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => new URL(${JSON.stringify(pathToFileURL(runaway).href)}) });
+const t = Date.now();
+try {
+  await stripHtmlSnapshot("<p>grows</p>");
+  out.first = "stripped";
+} catch (e) {
+  out.first = { name: e.name, message: e.message };
+}
+out.firstMs = Date.now() - t;
+useResolverForTests(undefined);
+out.again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
+console.log("AO_CHILD " + JSON.stringify(out));
+`,
+    );
+    // As the desktop shell starts the service (src-tauri/src/service.rs).
+    const child = spawn(process.execPath, ["--max-old-space-size=512", "--import", "tsx", script], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+      env: { ...process.env, NODE_OPTIONS: withoutHeapSetting(process.env.NODE_OPTIONS) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    onTestFinished(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    const code = await new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c)));
+    const line = stdout.split("\n").find((l) => l.startsWith("AO_CHILD "));
+    if (code !== 0 || !line) throw new Error(`the child process ended with ${code}: ${stderr.slice(-2000)}`);
+    const r = JSON.parse(line.slice("AO_CHILD ".length)) as { heapLimitMb: number; execArgv: string[]; nodeOptions: string; first: unknown; firstMs: number; again: string };
+    expect(r.execArgv).toContain("--max-old-space-size=512");
+    expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
+    expect(r.heapLimitMb).toBeGreaterThanOrEqual(512);
+    expect(r.heapLimitMb).toBeLessThan(1024);
+    // Ended by its memory, well before the time limit, with the sentence a capture keeps beside its screenshot.
+    expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: "The page's HTML could not be processed, so only its screenshot was kept." });
+    expect(r.firstMs).toBeLessThan(90_000);
+    expect(r.again).toContain("Hello again");
+  }, 150_000);
 });
