@@ -148,3 +148,111 @@ None replaces a title silently, and none can throw: the function is pure string 
 - The import screens showing the new line, which needs a real Mac.
 
 No permission check refused anything.
+
+---
+
+# Second look (fix round 839f8ef..73fd7b0, Ruling R766)
+
+## Verdict: READY
+I found no Critical or Important issue. There are two Minors.
+
+## Checks
+
+### 1. I1: the probe through `resolveItem` (Zotero record against an embedded PDF title, no lookups), at 73fd7b0
+| Reference | Embedded | 839f8ef | 73fd7b0 |
+|---|---|---|---|
+| The Making of the Modern Commonwealth: 1945–1965 | …without the dates | conflict, 0.6 | single-source, ok, 0.9, not recorded |
+| The Making of the Commonwealth: 1945–1965 | …without the dates | ok | ok |
+| Annual Report on Migration … Statistics 2018 | …without the year | conflict | ok, not recorded |
+| World Development Report 2019 | World Development Report | ok | ok |
+| World Development Report 2019: The Changing Nature of Work | …Report: The Changing… | conflict | conflict |
+| B, Volume 1 | B, Volume 2 | conflict | conflict |
+| B, Report 2019 | B, Report 2020 | conflict | conflict |
+| B: Volume 2 / B (either side) | | – | ok (part) |
+| B, Vol.II | B, Vol.III | agree before M1 | conflict |
+| B 2019 | B ٢٠١٩ | – | ok |
+| Census of Population 2011: Volume 1 | Census of Population 2021 | – | conflict |
+
+- **Every row follows R766.** Row 5 stays a conflict because the year sits inside the title, so no part way holds.
+- **Is there a pair at or above 0.9, numbers different, that agrees though neither title is a part of the other?** Not possible, by construction (`resolve.ts:148-153`): every part way needs the shorter title to be a prefix or a contiguous run of the longer one's words. So the shorter title's numbers are always a contiguous part of the longer one's, and a different number in the shared words can never pass.
+- **"…Volume 1" against "…Volume 2" still conflicts:**
+  - in core's check (`verify.test.ts`, 117/117);
+  - in `resolve.ts`, through the probe above;
+  - in the identifier lookup (the M3 test).
+- Core's check has no part ways of its own. That is unchanged: an embedded "part" title is simply not recorded.
+
+### 2. M1 and M2 (probe of `titleNumbers` and `titlesAgree`)
+- **These now conflict:**
+  - "Vol.II" / "Vol.III", "No.3" / "No.4", "pt.1" / "pt.2", "Part IV" / "Part VI", "Edition.I" / "Edition.V";
+  - "٢٠١٩" / "٢٠٢٠", and Thai "๒๕๖๒" / "๒๕๖๓".
+- **These agree:**
+  - "٢٠١٩" / "2019", Bengali "১৯৯০" / "1990", mathematical bold "𝟐𝟎𝟏𝟗" / "2019";
+  - "Vol. 2" / "Volume 2".
+- **These are words, not numbers:** "parte di" and "Volume XL" / "XLI". "Volume XL" is accepted as a known limit.
+- **No new false number from the glued split:**
+  - The split needs a full stop between the volume word and the next word, and a non-letter before the volume word. So "volume", "notes", "north" and words containing "pt" are untouched.
+  - "Notes.IV" is no number.
+  - "www.no.x" gives none, because the full stop before "no" is removed by normalisation.
+  - "No. I Will Not Go" reads 1 on both sides, as it did before this round, so the pair still agrees.
+- **No false conflict in scripts whose digits now count:** a digit counts only by its value, and Han, kana and Thai number words are not `\p{Nd}`.
+- One run of 200,000 digits takes 430 ms in `titleNumbers`. That is irrelevant for real titles (see m2).
+
+### 3. M3 and M4
+- **M3:** I reverted `resolve.ts:502,508` to plain similarity, and the M3 test failed ("R766 (M3): an identifier from the text whose work is the next volume…"). Restored.
+- **M4:** an export whose only entries are inside a `@comment` now gets this reason, and the notes list stays empty, so the line is not said twice:
+  - plural: "The export file contains no references that could be read, so nothing was imported from it. 2 lines inside a @comment look like entries; they were not imported."
+  - singular: "…nothing was imported from it. 1 line inside a @comment looks like an entry; it was not imported."
+
+  It reaches the dry run's `unreadable[].reason`, the batch report's `failures[].reason` (`refman.test.ts`), and the command line's dry-run line and `failed` line (`cli.test.ts`). Both sentences match the ruling word for word. `REFMAN_REASONS.empty` is compared nowhere else in product code (grep).
+
+### 4. M6 not built: the judgement is right
+The export reader decodes LaTeX field by field:
+- `bibText` at `refman.ts:804`, applied by `bibFields`;
+- names through `bibName` (`:877`), split at " and " before decoding.
+
+The DOI and ISBN are read raw. The sidecar cleans every field at one point, the DOI included (`sidecar.ts`). `latexToText` there would rewrite "~" and "--" in DOIs and URLs. Calling it would also need `sidecar.ts` to import from `refman.ts`, which already imports `sidecar.ts` (`refman.ts:37`): an import cycle. So it is not one call on the same fields.
+
+### 5. Tests loosened or deleted
+The only removed assertion is the `cut` conflict in `resolve-titles.test.ts`. It was replaced by `expectAgrees` plus "not recorded", as R766 rules and as the report names. No other existing assertion changed.
+
+## Mutations (each restored; `git status --short` empty)
+| Mutation | Result |
+|---|---|
+| I1: put back `if (titleSimilarity ≥ 0.9) return "other"` before the part ways | `resolve-titles.test.ts`: 3 fail (the `cut` case, Modern Commonwealth, Annual Report) |
+| M3: `resolve.ts:502,508` back to plain similarity | the M3 test fails |
+| M2: the old roman pattern (up to MMMCMXCIX) | `verify.test.ts`: "R766 (M2)…" fails |
+| M1 a: the glued split removed | `verify.test.ts`: "R766 (M1 a)…" fails |
+
+## Minor
+- **m1.** `packages/core/src/verify/evidence.ts:88-92` `digitValue` steps back through the digit run, testing a regex at each step: up to 50 tests per digit for the mathematical digits, which form five consecutive runs. It is correct (modulo 10), only slow on pathological input. A table or `Number.parseInt` would do no better across scripts. Leave as is, or cap the title length that is read.
+- **m2.** The known limits are right as stated: "Volume XL", "VolII" with no full stop, and "٢٠١٩" against "2019" still differing in similarity. Nothing to add.
+
+## The four timing tests ("adversarial inputs: linear parsing (1 MB each, < 1 s)", `refman.test.ts:777-850`)
+Each times a whole adapter `scan` of 1 MB: parse plus one ScanItem per record. At load average 15, measured alone:
+
+| Test | Input | Measured | What it guards |
+|---|---|---|---|
+| BibTeX: unterminated entries on lines | about 105k `@a{k, t={` lines | 1.7 s | each entry is cut at the next entry line, not read to the end of file (R362 g, R366) |
+| BibTeX: many entries | about 52k `@misc{…}` | 1.2 s | per-entry cost stays constant |
+| RIS: many records | about 42k records | 0.8 to 1.1 s | per-record cost stays constant |
+| Zotero RDF: many items | about 17k `bib:Book` | 1.1 s | per-item cost stays constant |
+
+**Would 5 s still protect them?**
+- **Yes for the faults they are named for.** A fault that is quadratic in bytes (an entry read to the end of the file, a rescan from the start) costs 10^10 or more steps: tens of seconds to minutes, far above 5 s.
+- **Weaker for a fault quadratic in records with a cheap step** (an array search per record): 0.5 to 5 × 10^9 steps, about 1 to 10 s. It could pass under 5 s.
+- **Suggestion:** if that matters, also assert that twice the input takes less than 3 times as long. Under load, though, that ratio is uncertain too.
+
+## Runs at 73fd7b0 (single files, `nice -n 10`, load average 13 to 15)
+- @ao/core `verify.test.ts`: 117/117
+- @ao/library `resolve-titles.test.ts`: 35/35
+- @ao/cli `cli.test.ts`: 43/43
+- @ao/library `refman.test.ts`: 144/148. The 4 failures are exactly the four timing tests, at 1.5 to 2.2 s in the full file and 0.8 to 1.7 s when run alone. Every other test passes, the new M4 test included.
+- Typecheck of @ao/core and of @ao/library: clean.
+- `git status --short` is empty, and every probe has been removed by its exact name.
+
+## Not checked
+- The two screens (`StepScan`, `StepReport`) showing the joined reason; that needs a real Mac.
+- In this round I did not re-run `bulk.test.ts`, `sidecar.test.ts`, `in-library.test.ts`, core's `import.test.ts` or the recheck tests. The implementer reports them passing.
+- The timing tests on an idle machine.
+
+No permission check refused anything.

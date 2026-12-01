@@ -47,7 +47,11 @@ No sentence that a researcher sees is new or changed. No existing test was chang
 
 ## FR-725 remainder — joining the lines of a Chinese or Japanese quote (`packages/ui/src/reader/geometry.ts`)
 1. **Note marks in full-width digits — MENDED.** Full-width digits (U+FF10–FF19) were inside `CJK`'s `＀-ﾟ`. The first two alternatives therefore joined "。１" / "２０２０年" as text-to-text and skipped R507 c's sentence-end exception. `CJK` now leaves out U+FF10–FF19 (`geometry.ts:117-124`). They stay digits (`\p{Nd}`), so they follow exactly the rules for plain digits. Test: "FR-725 (R512): a note mark in full-width digits after a sentence's end…" failed first; split full-width numbers ("西暦２０"/"２３年", "令和５年１"/"２月") and digit-beside-text ("第"/"３章", "２０２４"/"年に") still join.
-   *Side effect to note:* full-width digits with no Chinese or Japanese text on either side ("２０２３\n２０２４") now keep a space, like plain digits (FR-725 (2)'s rule). Before, they joined. No existing test covered this.
+   *Side effect to note (corrected, R776 M1):* full-width digits split by a break now keep a space wherever plain digits would, as FR-725 (2)'s rule says. That covers two cases:
+   - with no Chinese or Japanese text on either side: "２０２３\n２０２４" → "２０２３ ２０２４" (before: joined);
+   - after Latin letters: "abc１\n２年" → "abc１ ２年" (before: "abc１２年").
+
+   No existing test covered either case.
 2. **A full-width space between a hyphen and the break — MENDED.** R507 d's step ran before the hyphen join and turned "self-　\n" into "self-　", so the hyphen regex never saw the break. The hyphen join now runs first (`geometry.ts` ≈:167-172). Its `\s*` takes the full-width space, as it already did for one at the start of the next line. A full-width space at a line's end with no hyphen is still kept. Test: "FR-725 (R512): a full-width space between a hyphen and the line's end…" failed first and passes now.
 3. **A note mark after a closing bracket or quote with no sentence end before it — LEFT, because the rule cannot tell it from an honest number.** "「研究」1" / "2020年" (a note mark) and "『白書』20" / "23年版" (a title and its year, an honest split number, common in Japanese) are the same shape: a digit run right after a closing bracket, then digits and text on the next line. Only the printed size of the mark (superscript) tells them apart, and the text alone does not carry it. The existing test (R507 c's own case) already pins "「研究」20\n23年" → "「研究」2023年" ("A split number still joins, also after a closing bracket that ends no sentence"). A test now records that both shapes join: "FR-725 (R512): a digit run after a closing bracket with no sentence's end before it is read as a number…".
 Every existing case in `geometry.test.ts` is untouched and passes.
@@ -93,3 +97,51 @@ It takes about 9.6 s. It passed at once, as expected: the product held, and the 
 - library `src/capture/html-strip.test.ts`: Tests 1 failed | 146 passed (147), four times. Each time the one failure was "stripHtmlSnapshot round 4 (R107) > the pre-scan is linear: 4 MB in well under a second" (a 700 ms bound; measured 808 to 1901 ms). It also failed run alone. The load average was 11.5 to 17.5 on 4 cores the whole time; I waited 25 minutes for it to fall below 6 and it did not. That test covers `html-strip.mjs`, which is byte-identical to the base (7a7125e). My change to `browser-capture.ts` is comments only, and the new FR-740 test runs in a child process before or after it, never alongside. **Not believed to be mine, but not seen passing here:** the coordinator's run after the join should confirm it.
 - typecheck: `@ao/ui` exit 0, `@ao/library` exit 0, `@ao/desktop` exit 0. No CSS touched. No browser scenario run (the brief names none).
 - `git status --short`: empty.
+
+
+## Fix round (R776)
+New head: d8d6718. One commit per point, base 577373b.
+
+**1. I1 — `packages/library/src/capture/html-strip.test.ts` ≈:221-258 (c20411d).**
+- The wall-clock bound is now 5 000 ms, with a comment: it guards linearity, not speed; the product's limit is the worker's 10 s; a quadratic scan of 4 MB takes minutes.
+- Added without a clock: each of the five shapes at 4 MB takes less than 8× the processor time (`process.cpuUsage`, best of three; the floor for the 1 MB scan is 20 ms) of the same shape at 1 MB.
+- Measured ratios: 2.45, 4.06, 3.99, 0.19 (`<div></x>` is refused early), 4.57. A quadratic scan gives 16.
+- Test limit: 120 s.
+
+**2. I2 — the same file ≈:292-311 (48d6ac5).** In that test only:
+- `htmlStripTuning.timeoutMs = 120_000`;
+- it is restored in a `finally` and by `onTestFinished`;
+- the product's budget is unchanged.
+
+**3. refman — `packages/library/src/import/refman.test.ts`, "adversarial inputs: linear parsing (1 MB each, < 1 s)" (139cf97).** Every test in this group guards that parsing is linear, not quadratic.
+- **"BibTeX: unterminated entries"** (`"@a{".repeat(N/3)`, about 350 000 openings that never close) — CHANGED to 5 000 ms, with a comment.
+  - It guards against a scan that goes back over the rest of the file for each opening. That would take minutes, so 5 s still catches it.
+  - It yields few records, so work quadratic in the number of records does not apply. (It took 0.43 s with the mutation below.)
+  - Runs: passed 3/3.
+- **Left at 1 s:** "BibTeX: many entries" (≈52 000 entries), "RIS: many records" (≈42 000), "Zotero RDF: many items" (≈17 500), and "BibTeX: unterminated entries on lines" (≈105 000; not among the four named, but it fails the same way).
+  - Each also guards against work quadratic in the NUMBER of records. With a cheap step that adds well under 5 s, a 5 s bound would no longer catch it.
+  - Probe: I put `if (records.indexOf(r) < 0)` before the push in `refman.ts:458`, then restored it.
+    - **Old 1 s bound:** would catch it (the files took about 1 s of processor time even before).
+    - **5 s bound:** 3 of the 4 tests stayed under it; "on lines" went to 6.7–7.4 s.
+    - **CPU ratio of the whole file against a quarter, which I tried:** caught RIS at a bound of 6 (7.97). It missed BibTeX "many entries" even at 6. RDF has its own parser, which this mutation does not reach.
+  - So, per the ruling, these four are left unchanged. **They still fail from load:** 4/4, 4/4 and 1/4 in my three runs, at 1.5–2.7 s.
+  - **NEEDS A RULING**, options:
+    - (a) count the work: an exported counter of parser steps or records touched, asserted to be at most k × input size;
+    - (b) a CPU ratio against a quarter-size file at < 6 plus 5 s. This catches strong item-quadratic work, not mild work;
+    - (c) run them in a step without other load.
+
+    I recommend (a). It is clock-free and exact, but it changes `refman.ts` and `zotero-rdf.ts` (a counter seam), so it is not mine to add unasked.
+
+**4. M4 — `apps/desktop/e2e/lifetime.test.ts` ≈:97-118 (77618c6).** `expect(waits).toEqual([200])` in the four cases that look twice, including the "bad" readers of the readable-later case. `toEqual([])` stays where no second look is made.
+
+**5. M3 — `packages/ui/src/components/FieldEvidencePopover.tsx:147-149` (d8d6718).** The comment now says: "A key still held across the blur sends repeated keydowns: where the platform marks them as repeats they are never taken; where it does not, the first one after the blur is taken as a fresh press." No behaviour change.
+
+**6. M1:** corrected above, under FR-725.
+
+### Runs (each alone, `nice -n 10`, three in a row; load 15–19 on 4 cores)
+- `html-strip.test.ts`: 147/147 in 122 s, 147/147 in 131 s, 147/147 in 146 s. **3 of 3.**
+- `refman.test.ts`: 4 failed | 138 passed (83 s); 4 failed | 138 passed (83 s); 1 failed | 141 passed (62 s). **0 of 3.** The only failures are the four tests left unchanged above (the "many entries", "many records", "many items" and "unterminated entries on lines" bounds of 1 s, at 1.5–2.7 s). "unterminated entries" passed all three.
+- desktop `e2e/lifetime.test.ts`: 19/19 (12 s), 19/19 (12 s), 19/19 (13 s). **3 of 3.**
+- ui `VerificationBadge.test.tsx`: 39/39.
+- Typechecks: `@ao/ui`, `@ao/library` and `@ao/desktop` exit 0.
+- `git status --short`: empty. The scratch files I made (`zzr21h-scale.test.ts`, `ratio.mjs`, the copies of `refman.ts` and `html-strip.test.ts`) were removed by name.
