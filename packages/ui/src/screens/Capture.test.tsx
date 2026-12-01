@@ -611,10 +611,69 @@ describe("Capture screen — progress", () => {
   it("keeps reconnecting over the screen's life when each reconnection works (review M4)", async () => {
     const { m } = await setup();
     for (let i = 0; i < 4; i++) {
+      // FR-772 (R658, R659): a reconnection works when it proves itself, here by a capture event of this project.
+      await act(async () => m.emit("capture.progress", { queueId: "qx", projectId: P1, done: 0, total: 1, finished: false }));
       await act(async () => m.closeStreams());
       await waitFor(() => expect(m.streams()).toBe(1));
     }
     expect(screen.queryByText(/Progress updates are not available right now/)).toBeNull();
+  });
+
+  describe("FR-772 (R658, R659): the tries in a row start again only after a connection that proved itself", () => {
+    const LOST = /Progress updates are not available right now/;
+    const opens = (m: ReturnType<typeof mockCapture>) => m.calls.filter((c) => c.path === "/events").length;
+    /** The n-th opening has reached the screen: it sent the opening's read of the queues (its `onOpen`). */
+    const openedFor = async (m: ReturnType<typeof mockCapture>, n: number) => {
+      await waitFor(() => expect(opens(m)).toBe(n));
+      await waitFor(() => expect(m.streams()).toBe(1));
+      await waitFor(() => expect(m.calls.filter((c) => c.path === `/projects/${P1}/captures`).length).toBe(n));
+    };
+    /** What the real service sends at every opening, and an event of another project: neither proves anything. */
+    const unproved = async (m: ReturnType<typeof mockCapture>) => {
+      await act(async () => {
+        m.emit("library.state", { mode: "read-write", integrity: "ok", projectWarnings: [] });
+        m.emit("capture.progress", { queueId: "q9", projectId: P2, done: 0, total: 1, finished: false });
+        m.closeStreams();
+      });
+    };
+
+    it("a stream that opens, says only the library's state and closes, again and again, ends in the notice after the allowed tries; no further stream is opened", async () => {
+      const { m } = await setup();
+      await openedFor(m, 1);
+      await unproved(m);
+      await openedFor(m, 2);
+      await unproved(m);
+      await openedFor(m, 3);
+      await unproved(m);
+      await screen.findByText(LOST);
+      expect(opens(m)).toBe(3);
+      expect(m.streams()).toBe(0);
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    });
+
+    it.each([
+      ["a capture event of this project", (m: ReturnType<typeof mockCapture>) => m.emit("capture.progress", { queueId: "qx", projectId: P1, done: 0, total: 1, finished: false })],
+      ["a downloads-and-transcriptions event of this project", (m: ReturnType<typeof mockCapture>) => m.emit("background.progress", { projectId: P1, transcriptions: idleList(P1) })],
+    ])("a stream that delivers %s and then closes starts the count again: the full number of tries is needed again", async (_name, prove) => {
+      const { m } = await setup();
+      await openedFor(m, 1);
+      await unproved(m);
+      await openedFor(m, 2);
+      await unproved(m);
+      await openedFor(m, 3);
+      await act(async () => {
+        prove(m);
+        m.closeStreams();
+      });
+      // Three more tries that prove nothing before the notice.
+      for (const n of [4, 5, 6]) {
+        await openedFor(m, n);
+        expect(screen.queryByText(LOST)).toBeNull();
+        await unproved(m);
+      }
+      await screen.findByText(LOST);
+      expect(opens(m)).toBe(6);
+    });
   });
 
   it("an unknown outcome code gets a safe sentence", async () => {
