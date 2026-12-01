@@ -15,11 +15,29 @@
  * - The live region is always rendered (empty when nothing waits), so it is announced when it fills; focus never moves.
  * - The project's name and the folder's last name are the person's own text (`UserText`); the folder only on that
  *   project's own screens (`?project=`), and only when the service gave it.
+ *
+ * FR-786 (R758): two more things are said here, in this order, over the above.
+ * - L2: the service itself has not answered. Only this notice can see it (its own stream): a stream given up for no
+ *   answer (the quiet limit, or not opened within its limit) is a no-answer; L2 shows when TWO come in a row and nothing
+ *   has been heard for `streamQuietMs` (ruling 4). After one, round 20's wait is cleared as before and L1 stays. A stream
+ *   refused or ended clears everything and starts the count again; the next stream's first frame takes L2 away.
+ * - L1: the library's own folder has not answered (`libraryFolder` in `library.state` and in `source.wait` frames of its
+ *   own), with the lock sentence while a lock waits on it. No button: every way out writes to that folder. While it
+ *   shows, round 20's notice is kept underneath, not shown. A frame without one key leaves that key's state as it was;
+ *   `library.state` sets both (an absent `libraryFolder` is null), and its `open: false` clears the source wait only.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient, type ServiceEvent } from "../api/client";
+import {
+  ApiClientError,
+  SERVICE_NO_ANSWER,
+  STREAM_LISTEN_AGAIN_MS,
+  STREAM_OPEN_TIMEOUT_MS,
+  STREAM_QUIET_TIMEOUT_MS,
+  type ApiClient,
+  type ServiceEvent,
+} from "../api/client";
 import { errorText } from "../api/library";
-import { sourceWaitApi, sourceWaitOf, type SourceWaitView } from "../api/sourceWait";
+import { libraryFolderOf, sourceWaitApi, sourceWaitOf, type LibraryFolderView, type SourceWaitView } from "../api/sourceWait";
 import { projectInQuery, type AppLocation } from "../navigation";
 import { UserText } from "./UserText";
 import "./library.css";
@@ -42,6 +60,21 @@ export const STOP_WAITING = "Stop waiting";
 export const STOPPING = "Stopping…";
 /** R744 I2: said after the button when the stop request failed and neither the service's own words nor "could not be reached" apply. */
 export const STOP_FAILED_FALLBACK = "Waiting could not be stopped.";
+
+/** FR-786 (R758 ruling 5), L1: the library's own folder has not answered the service's probe for more than 30 seconds. */
+export const L1_TEXT =
+  "The folder your library is kept in has not answered for more than 30 seconds. Until it answers, nothing can be saved in any project, and some screens may not load. If the library is on a network drive or an external disk, check that it is connected and can be reached; the app goes on by itself when the folder answers.";
+/** FR-786 (R758 ruling 5): after L1, while a lock of an encrypted project waits on the folder. */
+export const L1_LOCK_TEXT = "A project you locked is shown as locked, but its key stays in the app's memory until the folder answers or you quit the app.";
+/** FR-786 (R758 ruling 5), L2: the service itself has not answered (two no-answers in a row, ruling 4). */
+export const L2_TEXT =
+  "The app's library service has not answered for more than a minute. This can happen when the folder your library is kept in stops answering, for example on a network drive or an external disk that is no longer connected. Check that it is connected and can be reached; the app goes on by itself when it answers. If it does not, quit the app: quitting can then take up to a minute and a half, and a change that could not be finished is undone the next time the library is opened.";
+/** FR-786: how long nothing must have been heard from the service before L2 is said. */
+export const L2_AFTER_MS = STREAM_QUIET_TIMEOUT_MS;
+
+/** A stream given up at its opening or quiet limit ("did not answer in time"), as against refused or ended. */
+const isNoAnswer = (err: unknown): boolean => err instanceof ApiClientError && err.status === 0 && err.message === SERVICE_NO_ANSWER;
+const monotonic = (): number => performance.now();
 
 export const n1Text = (project: string): string => `${N1_PARTS.before}${project}${N1_PARTS.after}`;
 export const n2Text = (folder: string, project: string): string => `${N2_PARTS.before}${folder}${N2_PARTS.middle}${project}${N2_PARTS.after}`;
@@ -82,12 +115,15 @@ export function SourceWaitNotice({
   streamOpenMs = STREAM_OPEN_TIMEOUT_MS,
   streamQuietMs = STREAM_QUIET_TIMEOUT_MS,
   listenAgainMs = STREAM_LISTEN_AGAIN_MS,
+  now = monotonic,
 }: {
   client: ApiClient;
   loc: AppLocation;
   streamOpenMs?: number;
   streamQuietMs?: number;
   listenAgainMs?: number;
+  /** The clock "last heard" is kept on (monotonic; a test's own). */
+  now?: () => number;
 }) {
   const api = useMemo(() => sourceWaitApi(client), [client]);
   const [wait, setWait] = useState<SourceWaitView | undefined>();
@@ -95,6 +131,10 @@ export function SourceWaitNotice({
   /** The id of the wait this window asked to stop (its request sent, and not answered "not stopped"). */
   const [asked, setAsked] = useState<string | undefined>();
   const askedRef = useRef<string | undefined>(undefined);
+  /** FR-786, L1: the library's own folder has not answered (null: it has, or nothing was said). */
+  const [folder, setFolder] = useState<LibraryFolderView | null>(null);
+  /** FR-786, L2: the service itself has not answered (R758 ruling 4). */
+  const [silent, setSilent] = useState(false);
   /** N3, on the screen it was said on. */
   const [stoppedOn, setStoppedOn] = useState<string | undefined>();
   /** R744 I2: the stop request for wait `id` failed; `text` says why. */
@@ -113,6 +153,9 @@ export function SourceWaitNotice({
     lostFocus.current = false;
     focusAfter(regionRef.current);
   });
+  // Read through a ref: a new clock function on a re-render does not open the stream again.
+  const nowRef = useRef(now);
+  nowRef.current = now;
   const here = screenOf(loc);
   const hereRef = useRef(here);
   hereRef.current = here;
@@ -132,15 +175,30 @@ export function SourceWaitNotice({
       setWait(next);
       if (next) setStoppedOn(undefined);
     };
+    // FR-786: when the service was last heard (a frame, or a stream opened), and how many streams in a row were given up
+    // for no answer.
+    const clock = () => nowRef.current();
+    let lastHeard = clock();
+    let noAnswers = 0;
+    const heard = () => {
+      lastHeard = clock();
+    };
     const onEvent = (e: ServiceEvent) => {
+      heard();
+      noAnswers = 0;
+      setSilent(false);
       if (!e.data || typeof e.data !== "object") return;
       if (e.type === "library.state") {
-        const d = e.data as { open?: unknown; sourceWait?: unknown };
+        const d = e.data as { open?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
+        setFolder(libraryFolderOf(d.libraryFolder));
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
         return;
       }
       if (e.type !== "source.wait") return;
-      const d = e.data as { wait?: unknown; ended?: unknown };
+      const d = e.data as { wait?: unknown; ended?: unknown; libraryFolder?: unknown };
+      // Each kind comes in frames of its own: a frame without a key leaves that key's state as it was.
+      if ("libraryFolder" in d) setFolder(libraryFolderOf(d.libraryFolder));
+      if (!("wait" in d)) return;
       const next = sourceWaitOf(d.wait);
       const before = waitRef.current;
       // N3 only where this window asked for the stop of the wait that was given up.
@@ -153,14 +211,34 @@ export function SourceWaitNotice({
     };
     void (async () => {
       while (!ac.signal.aborted) {
+        let opened = false;
+        let noAnswer = false;
+        const onOpen = () => {
+          opened = true;
+          heard();
+        };
         try {
-          for await (const e of client.events({ signal: ac.signal, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) onEvent(e);
-        } catch {
+          for await (const e of client.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) onEvent(e);
+        } catch (err) {
           // Lost, not opened in time, or silent past the limit: opened again after the pause, as the screens do.
+          noAnswer = isNoAnswer(err);
         }
         if (ac.signal.aborted) return;
         // What the lost stream said may no longer be true: nothing is said until a stream says it again.
         show(undefined);
+        if (noAnswer) {
+          // FR-786 (R758 ruling 4): no answer. An open stream given up at its quiet limit last heard something (an
+          // event or a keep-alive) that long ago. L1 stays (still true); L2 only at the second no-answer in a row, and
+          // only once nothing has been heard for `streamQuietMs`.
+          if (opened) lastHeard = Math.max(lastHeard, clock() - streamQuietMs);
+          noAnswers++;
+          if (noAnswers >= 2 && clock() - lastHeard >= streamQuietMs) setSilent(true);
+        } else {
+          // Refused or ended: a service gone, which the shell says itself. Everything is cleared, the count too.
+          noAnswers = 0;
+          setFolder(null);
+          setSilent(false);
+        }
         await new Promise<void>((r) => {
           const stop = () => (clearTimeout(t), r());
           const t = setTimeout(() => {
@@ -202,10 +280,22 @@ export function SourceWaitNotice({
   };
 
   const own = !!wait && projectInQuery(loc.search) === wait.projectId && wait.folder !== undefined;
-  const filled = !!wait || stoppedOn === here;
+  const filled = silent || !!folder || !!wait || stoppedOn === here;
   return (
     <div ref={regionRef} role="status" className={filled ? "ao-banner ao-banner--warn ao-source-wait" : undefined}>
-      {wait ? (
+      {silent ? (
+        <span>{L2_TEXT}</span>
+      ) : folder ? (
+        <>
+          <span>{L1_TEXT}</span>
+          {folder.lockWaiting && (
+            <>
+              {" "}
+              <span>{L1_LOCK_TEXT}</span>
+            </>
+          )}
+        </>
+      ) : wait ? (
         <>
           {own ? (
             <span>
