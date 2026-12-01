@@ -40,7 +40,11 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
 
   const apply = useCallback((projectId: string, e: RecheckProgress) => {
     if (e.finished) {
-      setJobs((all) => ({ ...all, [projectId]: { state: "finished", total: e.total, ...(e.changed !== undefined ? { changed: e.changed } : {}), ...(e.failed !== undefined ? { failed: e.failed } : {}) } }));
+      const finished: ProjectRecheck = { state: "finished", total: e.total, ...(e.changed !== undefined ? { changed: e.changed } : {}), ...(e.failed !== undefined ? { failed: e.failed } : {}) };
+      // R767 (FR-717): the ref at once, so that a reconnect's "none running" handled before the next render finds the
+      // finish (with its tallies) and does not replace it by "no longer running".
+      jobsRef.current = { ...jobsRef.current, [projectId]: finished };
+      setJobs((all) => ({ ...all, [projectId]: finished }));
       optsRef.current.onFinished(projectId);
     } else {
       setJobs((all) => ({ ...all, [projectId]: { state: "running", jobId: e.jobId, done: e.done, total: e.total } }));
