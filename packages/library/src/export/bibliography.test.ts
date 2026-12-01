@@ -298,6 +298,17 @@ describe("R390 (c): the bibliography's destination folder is never inside the li
     expect(await exported(p)).toBe(0);
   });
 
+  it("FR-691: with no folder named, the default Exports replaced by a link into a project's folder is refused as the reference export refuses it; nothing is written there", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const sf = await addSource(kit, p, { title: "A paper", creators: [person("Adams", "Ann")], issued: "2020" });
+    await rm(join(kit.lib.root, "Exports"), { recursive: true, force: true });
+    await symlink(join(kit.lib.root, p.folder), join(kit.lib.root, "Exports"));
+    const before = await readdir(join(kit.lib.root, p.folder));
+    await expect(exportBibliography(kit.repo, p.id, { sourceIds: [sf.source.id] }, "apa", "text")).rejects.toThrow(new InvalidInputError(IN_LIBRARY_TEXT.exportFile));
+    expect(await readdir(join(kit.lib.root, p.folder))).toEqual(before);
+    expect(await exported(p)).toBe(0);
+  });
+
   it.skipIf(!HAVE_BUNDLE)("a destination outside the library still works", async () => {
     const p = await makeProject(kit, OPEN_GOV);
     const sf = await addSource(kit, p, { title: "A paper", creators: [person("Adams", "Ann")], issued: "2020" });
