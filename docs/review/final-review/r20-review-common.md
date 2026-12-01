@@ -22,6 +22,7 @@ You are a reviewer who did NOT build the work in front of you. Your job is to fi
 ## How to work
 - You may run tests in the worktree: SINGLE FILES ONLY, at `nice -n 10`, one command at a time, nothing left running (the commands are in `r20-common.md`). You may write probe tests and break code to prove a point; remove every probe and restore every file. Commit nothing, push nothing, `git stash` never.
 - If an action is refused by a permission check, do not work around it: say so.
+- **The shared scratch folder and refused commands.** If you make a scratch copy of a file (to try a mutation), keep it in a folder you create yourself, and remove ONLY files you created, by their exact names: never a wildcard (`*.bak`) in a folder other agents share. A command that a permission check refuses is NOT tried again in another spelling (a literal path in place of a variable, another tool): it is left undone and said in your report.
 
 ## Report
 Write `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/task-R20-<letter>-review.md`: a verdict (READY / READY WITH FIXES / NOT READY); findings by severity (Critical, Important, Minor), each with file:line, what happens, how you know (the probe or the reading), and the smallest fix; the mutations and what the tests did; what you could not check. Short: no praise, no summary of what the code does.

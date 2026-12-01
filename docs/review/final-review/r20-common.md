@@ -27,6 +27,7 @@ You are the implementer of ONE batch of a small round, in your own git worktree,
   - A browser scenario file, ONLY if your brief says so: `nice -n 10 pnpm e2e -- --app-only <e2e/file.spec.ts> --trace off`.
   A time-limit failure is re-run alone before you believe it. `git status --short` is empty at the end.
 - If an action is refused by a permission check, do not work around it: say so in your report.
+- **The shared scratch folder and refused commands.** If you make a scratch copy of a file (to try a mutation), keep it in a folder you create yourself, and remove ONLY files you created, by their exact names: never a wildcard (`*.bak`) in a folder other agents share. A command that a permission check refuses is NOT tried again in another spelling (a literal path in place of a variable, another tool): it is left undone and said in your report.
 
 ## Report
 Write `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/task-R20-<your batch letter>-report.md`:
