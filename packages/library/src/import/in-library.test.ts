@@ -351,6 +351,11 @@ describe("an import whose own file or folder lies inside the library is refused 
     await refusedWhole(w, () => zoteroLocalAdapter(kit.tmp), IN_LIBRARY_TEXT.folder);
   });
 
+  it("FR-628 (R375 b): a Zotero data folder that holds the library, named as another of its libraries (#library=N): the folder's sentence", async () => {
+    const w = await world();
+    await refusedWhole(w, () => zoteroLocalAdapter(`${kit.tmp}#library=2`), IN_LIBRARY_TEXT.folder);
+  });
+
   it("a paused ZIP batch resumed with its file now inside the library is refused, nothing changed", async () => {
     const w = await world();
     const pdfs = await Promise.all(["one", "two", "three"].map(async (n) => ({ name: `${n}.pdf`, data: await readFile(await outsidePdf(`${n}.pdf`)) })));
