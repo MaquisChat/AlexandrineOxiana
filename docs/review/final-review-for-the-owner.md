@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 1 December 2026, 2:10 am Central: a correction to part 18 — quitting is NOT held up without limit by a drive that stops answering (the app already ends the stuck work after 95 seconds); locking and closing are. The mend is designed and being built as the next piece, with three smaller listed items beside it.*
+
 *Updated 1 December 2026, 1:47 am Central: part 18, at the end, is new — BUILD REQUEST 18 is pushed. It mends a real fault (after a project was locked, its Zotero import, preview and sync went on talking to Zotero), lists a project's destruction certificates in sentences, and more. It passed all my tests. **I cannot read GitHub's check or the Mac build from here** until you reply "attach MaquisChat/AlexandrineOxiana"; part 18 says where you can see them yourself. Nothing is in `main` beyond build 17. Part 18 also names two faults found and NOT mended yet, and three things that are yours to decide.*
 
 *Updated 26 November 2026, 7:22 pm Central: `main`'s own check on build 17 is green (7:15 pm). Nothing is running; development is paused until you say to go on.*
@@ -1259,10 +1261,12 @@ Destruction certificate  destruction-2026-11-30 1412.json
 
 ### Found, and NOT mended in this build
 
-**A drive that stops answering can hold up locking, closing and quitting (FR-780, Important).** If a file is being read from a network or cloud drive and the drive stops answering in the middle, the project's lock, closing the library and quitting the app all wait without limit. This holds for watched folders, for dragging a file in, and for a bulk import.
+**A drive that stops answering can hold up locking and closing (FR-780, Important).** If a file is being copied into the library from a network or cloud drive and the drive stops answering in the middle, locking any project and closing the library wait without limit. This holds for watched folders, for dragging a file in, and for a bulk import.
+
+*Corrected on 1 December, 2:10 am Central: I first wrote here that quitting also waits without limit. That was wrong. Quitting is already limited: after 95 seconds the app ends its library service by force, and the half-made change is undone at the next open. The design for the mend, which is now written and being built, found this by reading the app's shell.*
 
 - It was found by reading the code. It has not been reproduced on a real drive.
-- The way out today is a forced quit. The app undoes the half-made change at the next open.
+- The way out today is to quit: within 95 seconds the app ends the stuck work by force and undoes the half-made change at the next open.
 - It is not a small fix: the copying of a file into the library runs inside the safe-write step, and bounding that properly changes how the library stores things.
 - **I propose it as the next piece, before Phase 2.**
 
@@ -1313,7 +1317,7 @@ Listed, not built:
 
 - **FR-778:** saving a certificate out of the app (your decision, above).
 - **FR-779:** some refusals still begin with "The library service could not be reached." although the service did answer, and end with an internal word.
-- **FR-780 (Important):** a drive that stops answering holds up locking, closing and quitting (above).
+- **FR-780 (Important):** a drive that stops answering holds up locking and closing (above). Being built now, from a written design and plan.
 - **FR-781:** after a lock, an import's remembered preview and approved file paths stay in memory.
 - **FR-782 (Important):** the player can be left silent after "Try the recording again" (above).
 
