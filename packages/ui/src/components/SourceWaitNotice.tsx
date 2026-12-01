@@ -83,8 +83,8 @@ export const S2_TEXT =
   "If you renamed or moved the folder, or the disk now has a different name, use “Switch library” on the Library screen and open the library from where it is now.";
 /** FR-795, S3: when an encrypted project that was unlocked was locked as the folder went (`projectsLocked`). */
 export const S3_TEXT = "The projects you had unlocked were locked when the folder went; you will need their passphrases again.";
-/** FR-795, S4: when a download run was cut as the folder went (`downloadsStopped`). */
-export const S4_TEXT = "Downloads that were running stopped when the folder went; start them again once the library is open.";
+/** FR-795, S4: when a download run was cut as the folder went (`downloadsStopped`); it names the run's button (R776). */
+export const S4_TEXT = "Downloads that were running stopped when the folder went; once the library is open, press “Resume downloads” to start them again.";
 /** FR-795, S5: when a different library is at the place (`otherLibrary`). */
 export const S5_TEXT = "A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder.";
 /** FR-795, S6: the service's refusal while the folder is gone (503 LIBRARY_OFFLINE), said in its own words by `errorText`. */

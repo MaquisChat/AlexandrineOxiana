@@ -880,7 +880,8 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     );
     expect(S2_TEXT).toBe("If you renamed or moved the folder, or the disk now has a different name, use \u201cSwitch library\u201d on the Library screen and open the library from where it is now.");
     expect(S3_TEXT).toBe("The projects you had unlocked were locked when the folder went; you will need their passphrases again.");
-    expect(S4_TEXT).toBe("Downloads that were running stopped when the folder went; start them again once the library is open.");
+    // R776 (amends R759 ruling 6): S4 names the button a cut run offers after the reopen.
+    expect(S4_TEXT).toBe("Downloads that were running stopped when the folder went; once the library is open, press \u201cResume downloads\u201d to start them again.");
     expect(S5_TEXT).toBe("A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder.");
     expect(S6_TEXT).toBe("The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.");
     // The service answers with the same sentence (T5).
