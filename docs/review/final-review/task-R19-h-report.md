@@ -132,3 +132,69 @@ At 434c56b (FR-781):
   - suspend line removed: 1 failed (`expected 'failed' to be 'paused'`).
 - `pnpm --filter @ao/library typecheck`: no errors.
 - `pnpm --filter @ao/library-service typecheck`: no errors.
+
+## Fix round (R716)
+
+A fresh implementer. Two commits on `r19-h-purge`: **87d738b** `fix(library-service): R716 I1 — Cancel on a paused batch with no run in memory cancels it from its record` and **f378a46** `test(library-service): R716 M1, M2 — …`. Head **f378a46**. Not pushed. `git status --short` is empty. Nothing in `import/attach.ts`, `repo/` or `fs/` was touched.
+
+### I1 — "Cancel import" on a paused batch with no run in memory
+
+**What a running batch's cancel leaves (found in `Run.run`, run.ts):** the run wakes at its pause gate, stops, flushes, sets `cancelled`, then writes the end's notes over all of the batch's journal lines (deleted-here, deleted-in-Zotero, removed-here, file-name patterns switched off), syncs the record (`state` "cancelled"; `counts` and `countsDetail` from the journal; `createdSourceIds`; `governance` unchanged), and saves it with `finishedAt` (`checkpoint("cancelled", true)`, op `import.batch.save`, governed by the bookkeeping request). Then it writes the report (op `import.report`) and the audit event `import.batch` (state "cancelled", counts only). The batch stays resumable (a cancelled batch can be resumed, R99 I3). Each run also drops an earlier run's stop note and `stopCause` when it begins.
+
+**Built:**
+- `cancelSavedBatch(deps, projectId, batchId)`, packages/library/src/import/bulk/run.ts:2740. It is exported as `BulkImport.cancelSavedBatch` (index.ts:28, :47), next to `resumeBatch`.
+  - It takes the batch into the running set before anything is awaited, so a resume at the same time is refused, and it is refused itself while a run of the batch is in this process (R61).
+  - It refuses: a locked project (`LOCKED_REFUSAL`, kind `locked`, and also when a lock lands during the change); unknown (`NotFoundError`); finished or undone ("This import has already finished.", kind `finished`); any other state, such as cancelled or failed ("This import is not running.", kind `running` → 409, as the route says it).
+  - It then drops the stop note and `stopCause` as a run's start does, and computes the record with **the same functions the run now uses**. I took these three out of `Run`, unchanged in substance: `createdIdsOf` (:2670, used by the constructor :832), `recordCounts` (:2677, used by `syncRecord` :911) and `endNotes` (:2709, used at the run's end :1118). It sets `finishedAt`, saves through `saveRecord` (one governed change, `repo.mutate`, crash-safe through the transaction marker), then `writeBatchReport` (the report and the `import.batch` audit event).
+  - It returns `{ batchId, state: "cancelled", counts }`, the same as the run's `done`.
+- The route, apps/library-service/src/routes/import.ts:165–173. A **cancel** of a batch shown as `paused` or `interrupted` with no run in memory calls it. It publishes the `import.progress` event the screen would get from a running batch's end (`state`, `counts`) and `publishState`, and answers `{ batchId, action: "cancel" }` (200), as for a running batch. Every other case keeps the route's existing answers. Pause is unchanged; StepRun shows no Pause for a paused batch (StepRun.tsx:191–199: Resume replaces Pause).
+
+**The record comparison** (test 1). B is cancelled with its run in memory; A is cancelled from its record after a lock and unlock. Both are paused after one item, from the same folder. The records are equal in every field except `id`, `projectId`, `startedAt`, `finishedAt` (present in both), `secret` and `createdSourceIds` (compared by number). The fields compared are `number`, `dir`, `source`, `options`, `state`, `counts`, `createdCollectionIds`, `createdTagIds`, `governance`, `notes`, `total` and `ocrQueued`. The approvals outside the folder are left empty in these batches, because their HMACs are keyed by the batch's secret. The reports are equal too, without batch id, times and review ids. I checked by mutation that the comparison is live: without the `finishedAt` line it fails.
+
+**Tests (each failed first unless said):**
+- apps/library-service/src/lock-clears-import-memory.test.ts, describe "R716":
+  1. ":514" Encrypted A, paused after an item, then locked and unlocked. Pause stays 409 `{"code":"CONFLICT","message":"This import is not running.","reason":"paused"}` and writes nothing. Cancel answers 200 `{batchId, action:"cancel"}`. The record and report equal B's (above), and the audit has `import.batch` with state cancelled. **Failed first:** 409 "This import is not running." reason paused.
+  2. ":566" The cancel's answer and its `import.progress` event equal a running batch's. **Failed first** (409).
+  3. ":591" Close and reopen (plain C against plain D): the same answer, record, report and audit. **Failed first** (409).
+  4. ":623" Locked project: see NEEDS A RULING. **Passed before the mend** (it pins the existing answer).
+  5. ":641" The race, both orders, each held at its first record save.
+     - Cancel first: the resume gets 409 `{"code":"CONFLICT","message":"This import is already running."}`, the cancel gets 200, the batch is cancelled, and the sources stay at 1.
+     - Resume first: the cancel gets the same 409, and the resume finishes (3 sources).
+     - **Failed first** (timed out: the cancel never saved).
+- packages/library/src/import/bulk/cancel-saved.test.ts (new, 4 tests): a paused batch with no run is cancelled through exactly two governed changes (`import.batch.save`, then `import.report`, each with the bookkeeping request), with the audit event, counts unchanged and nothing more imported; an interrupted batch (the record left "running", as a crash leaves it) likewise; it refuses finished, undone, cancelled, running in this process and unknown batches, writing nothing (record and audit unchanged); a locked project is refused with the locked refusal and its batch is cancelled once unlocked. **All 4 failed first** (`cancelSavedBatch is not a function`).
+
+**Sentences a person can see on these paths (none new or changed):**
+- "This import is not running.": routes/import.ts:174 (pause; a cancel of a cancelled or failed batch), and the engine's refusal run.ts:2750.
+- "This import is already running.": run.ts:2741 (the sentence `resumeBatch` already has, run.ts:2617).
+- "This import has already finished.": routes/import.ts:175; run.ts:2749.
+- "The project is locked. Unlock it, then try again.": `LOCKED_REFUSAL`, run.ts:659, as the reason under errors.ts:124's "This project is locked. Its passphrase is needed." (423).
+- "That import was not found.": errors.ts:95 through routes/import.ts:75.
+
+### Minors
+- **M1:** test ":219" is renamed to say what it shows: "a dry run locked while it asks for the free room (its scan already remembered) is refused as locked and keeps nothing". Before, it was "a dry run whose scan ended just before the lock remembers nothing of it, and is refused as locked". The new test ":244" uses an honest gate: a folder adapter whose scan, after its last item, waits before it ends (`heldAtScanEnd`, :170). The dry run's next step is the remembering. The test locks, then releases: the dry run is refused (`BatchRefusedError`, locked, "The project is locked. Unlock it, then try again.") and nothing is remembered. It goes through the session's engine, since the route cannot take a test's adapter. **With `if (lockStop.aborted) return;` removed (space.ts:152) it fails:** `expected [ Array(1) ] to deeply equal []`.
+- **M2:** test ":420". The same hold is used across `/libraries/close`, with a plain project. The summary is still answered, and nothing is remembered. **With the `!isClosed(lib)` guard removed (run.ts:2833) it fails:** `expected [ Array(1) ] to deeply equal []`.
+- **M3, M5:** no change, as ruled.
+- **M4: not built.** See NEEDS A RULING.
+
+### NEEDS A RULING
+1. **M4: no path deletes a project.** There is no project-delete route in the service (routes/projects.ts has create, unlock, lock, recovery code, backups, acknowledge), and no engine function removes a project (no `deleteProject`; nothing removes a project's state in `repo/`). "Retention destroy" destroys assets, not the project. So nothing can be hooked and nothing can be tested.
+   - Options: (a) list M4 as void until a project delete exists, and note that its path must then call the forgetting; (b) export `forgetScans` now with no caller.
+   - I recommend (a).
+2. **The locked project's cancel answers the existing 404, not 423.** The brief says "refused with the existing locked refusal". But `batchProject` (routes/import.ts:64–76) skips locked projects, so every request about a locked project's batch (cancel, resume, pause, report) answers 404 `{"code":"NOT_FOUND","message":"That import was not found."}`. That is what test 4 asserts, and nothing is written.
+   - The engine refuses with the locked refusal (423 through errors.ts:124) only when a lock lands between the route's lookup and the change.
+   - Changing `batchProject` would change every import action's answer for a locked project, which is beyond I1.
+   - I recommend keeping it as is.
+3. **For information: the cancel that loses the race answers 409 "This import is already running."** That is the engine's existing refusal of a second start. Before this round, a cancel at that moment answered "This import is not running."
+
+### Found beyond the brief
+- These are in-memory parts of a paused run that its record does not hold, so a cancel from the record cannot reproduce them. The same parts are already lost by a lock or close followed by a resume (R715/FR-781 behaviour, older for a close):
+  - (a) `restored`, the Zotero items imported again although deleted here, whose deletion records an in-place cancel clears (`clearRestored`). It is only used with `includeDeleted` on incremental imports.
+  - (b) `watchdog.disabled`, the file-name patterns switched off, whose note a run writes at its end.
+  - Neither occurs in a folder batch.
+
+### Runs (last summary line of each, `nice -n 10`, one file at a time)
+- Before the I1 mend: `lock-clears-import-memory.test.ts -t R716`: `Tests 4 failed | 1 passed | 8 skipped (13)`; `cancel-saved.test.ts`: `Tests 4 failed (4)`.
+- After: `lock-clears-import-memory.test.ts`: `Tests 15 passed (15)`; `cancel-saved.test.ts`: `Tests 4 passed (4)`.
+- Mutations: M1 guard removed: 1 failed. M2 guard removed: 1 failed. Cancel without `finishedAt`: the comparison failed. Each was restored.
+- `lock-during-zotero` 15/15, `lock-during-lookups` 8/8, `move-finish` 48/48, `zotero-web-resume` 2/2, `zotero-sync-routes` 43/43, `space` 18/18, `bulk` 103/103, `bulk-closing` 2/2, all passed. `server.test.ts`: `Tests 160 passed | 1 skipped (161)`.
+- `pnpm --filter @ao/library typecheck` and `pnpm --filter @ao/library-service typecheck`: no errors.

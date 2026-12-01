@@ -114,7 +114,7 @@ I added one line to the head comment: a `progress` does not move the buffered ma
 
 ### Worst case from the press to the alert now
 - A ticket request that never answers: 20 s.
-- Loads that only stall: 3 × 20 s, plus up to 2 × (revoke 10 s + ticket just under 20 s), which is **about 120 s at worst**. It is 60 s with a prompt service.
+- Loads that only stall: 3 × 20 s, plus up to 2 × (revoke 10 s + ticket just under 20 s), which is **about 120 s at worst**. It is 60 s with a prompt service. (Corrected in the second fix round below: about 120 s is wrong.)
 - A load that keeps showing signs of life is not cut, by design.
 
 ### Found
@@ -126,3 +126,21 @@ I added one line to the head comment: a `progress` does not move the buffered ma
 - `pnpm --filter @ao/ui typecheck` and `pnpm --filter @ao/e2e typecheck`: no errors
 - `pnpm e2e -- --app-only e2e/capture.spec.ts --trace off`: 12 passed (3.2m)
 - No CSS was touched, so the lints were not needed.
+
+## Second fix round (the second look's N1)
+One commit: `d79cf2d` fix(ui): a `progress` moves the buffered mark, so a stalled load is given up the limit after its last sign of life (FR-782). Not pushed. `git status --short` is empty.
+
+**The mend.** `onLoading` (`MediaTicketPlayer.tsx:~280`) now does `buffered = Math.max(buffered, bufferedEnd(el))` before `watch()`. A load is now given up exactly `MEDIA_LOAD_QUIET_MS` after its last sign of life, whatever kind it was. The head comment's M4 line is corrected to say so.
+
+**Test.** "a load that fires `progress` with more buffered and then nothing is given up exactly the limit after that `progress`, not a limit later" (`TranscriptViewer.test.tsx`, beside the slow-load test). It **failed first**: there was no renewal at 20 s.
+
+**The worst case from the press to the alert, corrected.**
+- The press leads to 3 ticket requests, each answered just under 20 s, and 3 loads, each cut at 20 s. Between the loads come 2 revokes of up to 10 s each.
+- That gives 3 × 20 + 3 × 20 + 2 × 10, which is **just under 140 s**.
+- With a prompt service and loads that only stall, it is about 60 s.
+- A ticket request that never answers gives the alert at 20 s.
+- A load that keeps showing signs of life is not cut, by design.
+
+**Runs.**
+- `vitest run src/screens/TranscriptViewer.test.tsx`: Tests 80 passed (80)
+- `pnpm --filter @ao/ui typecheck`: no errors
