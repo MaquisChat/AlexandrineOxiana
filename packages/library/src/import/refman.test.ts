@@ -800,11 +800,53 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
    * openings that would take minutes, so 5 s still catches it, and a busy shared machine does not fail it.
    */
   const BIB_LIMIT: Record<string, number> = { "unterminated entries": 5000 };
+  /**
+   * R776: these four guard against work that grows faster than the input, also work quadratic in the NUMBER of records
+   * with a cheap step. A wall-clock bound fails on a busy machine, so each measures a ratio of processor time instead:
+   * n records and 4n records from the same generator, each parse timed alone by process.cpuUsage() (user + system,
+   * best of three). Linear work gives about 4; work quadratic in the records about 16. Sizes stay under the export's
+   * limits (200 000 records; 500 000 RDF elements).
+   */
+  const RATIO: Record<string, { ext: string; adapter: (p: string) => ImportSourceAdapter; make: (n: number) => string; n?: number; unreadable?: true }> = {
+    // Entries that never close make the export unreadable as a whole: both files give no record, and are still parsed through.
+    "BibTeX: unterminated entries on lines": { ext: "bib", adapter: bibtexAdapter, make: (n) => "@a{k, t={\n".repeat(n), unreadable: true },
+    "BibTeX: many entries": { ext: "bib", adapter: bibtexAdapter, make: (n) => "@misc{k, title={x}}\n".repeat(n) },
+    "RIS: many records": { ext: "ris", adapter: risAdapter, make: (n) => "TY  - JOUR\nTI  - x\nER  - \n".repeat(n) },
+    "Zotero RDF: many items": { ext: "rdf", adapter: zoteroRdfAdapter, make: (n) => H + '<bib:Book rdf:about="#x"><dc:title>t</dc:title></bib:Book>'.repeat(n) + "</rdf:RDF>", n: 50_000 },
+  };
+  /** The best of three processor times of one parse, in µs (the library's tests run in forks: this file alone). */
+  const cpuOf = async (adapter: (p: string) => ImportSourceAdapter, p: string) => {
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < 3; i++) {
+      const t0 = process.cpuUsage();
+      await collect(adapter(p));
+      const d = process.cpuUsage(t0);
+      best = Math.min(best, d.user + d.system);
+    }
+    return best;
+  };
+  /** The ratio test of one of the four: 40 000 records against 160 000 (RDF, whose items cost more each: 50 000 against 200 000). */
+  const linearByRatio = async (name: string) => {
+    const r = RATIO[name]!;
+    const n0 = r.n ?? 40_000;
+    const small = await writeExport(`ratio-n.${r.ext}`, r.make(n0));
+    const large = await writeExport(`ratio-4n.${r.ext}`, r.make(4 * n0));
+    // Both are read whole, never refused at a limit (a refusal would make the ratio meaningless).
+    const counted = (await collect(r.adapter(small))).length;
+    if (!r.unreadable) expect(counted, `${name}: records read of n`).toBeGreaterThan(0);
+    expect((await collect(r.adapter(large))).length, `${name}: records read of 4n`).toBe(4 * counted);
+    const n = await cpuOf(r.adapter, small);
+    const n4 = await cpuOf(r.adapter, large);
+    expect(n, `${name}: the smaller parse is long enough to measure`).toBeGreaterThan(20_000);
+    console.log(`R776 ratio ${name}: ${(n4 / n).toFixed(2)} (n ${Math.round(n / 1000)} ms, 4n ${Math.round(n4 / 1000)} ms)`);
+    expect(n4 / n, `${name}: processor time of 4n records against n`).toBeLessThan(8);
+  };
   for (const [name, text] of Object.entries(bib)) {
     it(`BibTeX: ${name}`, async () => {
+      if (RATIO[`BibTeX: ${name}`]) return linearByRatio(`BibTeX: ${name}`);
       const p = await writeExport("adv.bib", text);
       expect(await timed(() => collect(bibtexAdapter(p)))).toBeLessThan(BIB_LIMIT[name] ?? LIMIT);
-    });
+    }, RATIO[`BibTeX: ${name}`] ? 180_000 : undefined);
   }
   const ris: Record<string, string> = {
     "one long line": `TY  - JOUR\nTI  - ${"x".repeat(N)}\nER  - \n`,
@@ -817,9 +859,10 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
   };
   for (const [name, text] of Object.entries(ris)) {
     it(`RIS: ${name}`, async () => {
+      if (RATIO[`RIS: ${name}`]) return linearByRatio(`RIS: ${name}`);
       const p = await writeExport("adv.ris", text);
       expect(await timed(() => collect(risAdapter(p)))).toBeLessThan(LIMIT);
-    });
+    }, RATIO[`RIS: ${name}`] ? 180_000 : undefined);
   }
   const csl: Record<string, string> = {
     "deep nesting": "[".repeat(N),
@@ -849,9 +892,10 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
   };
   for (const [name, text] of Object.entries(rdf)) {
     it(`Zotero RDF: ${name}`, async () => {
+      if (RATIO[`Zotero RDF: ${name}`]) return linearByRatio(`Zotero RDF: ${name}`);
       const p = await writeExport("adv.rdf", text);
       expect(await timed(() => collect(zoteroRdfAdapter(p)))).toBeLessThan(LIMIT);
-    });
+    }, RATIO[`Zotero RDF: ${name}`] ? 180_000 : undefined);
   }
 });
 
