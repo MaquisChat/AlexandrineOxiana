@@ -114,6 +114,22 @@ function heldStat() {
   };
 }
 
+/**
+ * Records every uncaught exception and unhandled rejection while the test runs (Vitest's own handlers still see them
+ * too and fail the run). The listeners are removed when the test ends.
+ */
+function strayErrors(): unknown[] {
+  const seen: unknown[] = [];
+  const onError = (e: unknown) => seen.push(e);
+  process.on("uncaughtException", onError);
+  process.on("unhandledRejection", onError);
+  onTestFinished(() => {
+    process.off("uncaughtException", onError);
+    process.off("unhandledRejection", onError);
+  });
+  return seen;
+}
+
 function setup() {
   const c = manualClock();
   const s = heldStat();
@@ -279,6 +295,7 @@ describe("watchLibraryFolder (FR-786)", () => {
       expect(calls).toEqual([true]);
       w.stop();
       expect(c.cleared()).toBe(true);
+      expect(w.silent()).toBe(false); // a stopped watch claims nothing
       s.answer();
       await settle();
       expect(calls).toEqual([true]);
@@ -288,6 +305,7 @@ describe("watchLibraryFolder (FR-786)", () => {
       c.runDeferred();
       expect(s.stat).toHaveBeenCalledTimes(1);
       expect(calls).toEqual([true]);
+      expect(w.silent()).toBe(false);
     } finally {
       s.releaseAll();
     }
@@ -303,8 +321,130 @@ describe("watchLibraryFolder (FR-786)", () => {
       c.runDeferred();
       await settle();
       expect(calls).toEqual([]);
+      expect(w.silent()).toBe(false);
     } finally {
       s.releaseAll();
+    }
+  });
+
+  it("a stat that throws at once is an answer: no silence, and the next tick probes again", async () => {
+    const c = manualClock();
+    const s = heldStat();
+    let first = true;
+    const stat = vi.fn((path: string) => {
+      if (first) {
+        first = false;
+        throw new Error("thrown at once");
+      }
+      return s.stat(path);
+    });
+    const calls: boolean[] = [];
+    const w = watchLibraryFolder(ROOT, (silent) => calls.push(silent), { stat, clock: c.clock });
+    try {
+      await c.tick(); // the first probe throws at once
+      c.now += 31_000 - LIBRARY_PROBE_EVERY_MS;
+      await c.tick(); // 31 s later: not "in flight", so a new probe starts
+      expect(stat).toHaveBeenCalledTimes(2);
+      expect(calls).toEqual([]);
+      expect(w.silent()).toBe(false);
+    } finally {
+      w.stop();
+      s.releaseAll();
+    }
+  });
+
+  it("an onChange(true) that throws escapes not the deferred check; the watch goes on (manual clock)", async () => {
+    const strays = strayErrors();
+    const c = manualClock();
+    const s = heldStat();
+    const calls: boolean[] = [];
+    const w = watchLibraryFolder(
+      ROOT,
+      (silent) => {
+        calls.push(silent);
+        if (silent) throw new Error("listener fault");
+      },
+      { stat: s.stat, clock: c.clock },
+    );
+    try {
+      await c.tick();
+      const started = c.now;
+      while (c.now - started < SOURCE_STALL_MS) await c.tick(); // the deferred check runs inside tick(): a throw would fail here
+      expect(calls).toEqual([true]);
+      expect(w.silent()).toBe(true);
+      s.answer();
+      await settle();
+      expect(calls).toEqual([true, false]);
+      expect(w.silent()).toBe(false);
+      expect(strays).toEqual([]);
+    } finally {
+      w.stop();
+      s.releaseAll();
+    }
+  });
+
+  it("an onChange(false) that throws in the settle is no unhandled rejection; the next tick probes again", async () => {
+    const strays = strayErrors();
+    const c = manualClock();
+    const s = heldStat();
+    const calls: boolean[] = [];
+    const w = watchLibraryFolder(
+      ROOT,
+      (silent) => {
+        calls.push(silent);
+        if (!silent) throw new Error("listener fault");
+      },
+      { stat: s.stat, clock: c.clock },
+    );
+    try {
+      await c.tick();
+      const started = c.now;
+      while (c.now - started < SOURCE_STALL_MS) await c.tick();
+      expect(calls).toEqual([true]);
+      s.answer();
+      await settle();
+      await settle();
+      expect(calls).toEqual([true, false]);
+      expect(w.silent()).toBe(false);
+      expect(strays).toEqual([]);
+      await c.tick();
+      expect(s.stat).toHaveBeenCalledTimes(2);
+    } finally {
+      w.stop();
+      s.releaseAll();
+    }
+  });
+
+  it("without a clock, a throwing onChange escapes neither the setImmediate check nor the settle", async () => {
+    const strays = strayErrors();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const s = heldStat();
+    const calls: boolean[] = [];
+    const w = watchLibraryFolder(
+      ROOT,
+      (silent) => {
+        calls.push(silent);
+        throw new Error("listener fault");
+      },
+      { stat: s.stat },
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(LIBRARY_PROBE_EVERY_MS); // the probe starts
+      await vi.advanceTimersByTimeAsync(SOURCE_STALL_MS);
+      await settle(); // the real setImmediate check runs
+      await settle();
+      expect(calls).toEqual([true]);
+      expect(w.silent()).toBe(true);
+      s.answer();
+      await settle();
+      await settle();
+      expect(calls).toEqual([true, false]);
+      expect(w.silent()).toBe(false);
+      expect(strays).toEqual([]);
+    } finally {
+      w.stop();
+      s.releaseAll();
+      vi.useRealTimers();
     }
   });
 

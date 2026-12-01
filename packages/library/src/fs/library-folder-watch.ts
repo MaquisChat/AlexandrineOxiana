@@ -31,9 +31,9 @@ export interface FolderWatchClock {
 }
 
 export interface LibraryFolderWatch {
-  /** Whether the folder is now "not answering". */
+  /** Whether the folder is now "not answering"; false once the watch is stopped. */
   silent(): boolean;
-  /** Stops the probing; a probe that settles afterwards calls nothing. */
+  /** Stops the probing, without a call; a probe that settles afterwards calls nothing. */
   stop(): void;
 }
 
@@ -67,6 +67,18 @@ export function watchLibraryFolder(
   let checking = false;
   let silent = false;
   let stopped = false;
+  /**
+   * Tells `onChange`, swallowing its throw: a listener's fault never ends the service (it would be an uncaught exception
+   * in the deferred check and an unhandled rejection in the settle). Nothing is logged: an error may carry a path or a
+   * name. The watch's state is already set, so it goes on as if `onChange` had returned.
+   */
+  const tell = (now: boolean) => {
+    try {
+      onChange(now);
+    } catch {
+      /* swallowed on purpose */
+    }
+  };
 
   const probe = () => {
     const token = { started: clock.now() };
@@ -76,7 +88,7 @@ export function watchLibraryFolder(
       inflight = undefined;
       if (stopped || !silent) return;
       silent = false;
-      onChange(false);
+      tell(false);
     };
     let pending: Promise<unknown>;
     try {
@@ -100,7 +112,7 @@ export function watchLibraryFolder(
       checking = false;
       if (stopped || silent || inflight !== token) return;
       silent = true;
-      onChange(true);
+      tell(true);
     });
   };
 
@@ -110,6 +122,7 @@ export function watchLibraryFolder(
     stop() {
       if (stopped) return;
       stopped = true;
+      silent = false; // a stopped watch claims nothing
       clock.clearInterval(handle);
     },
   };
