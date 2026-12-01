@@ -330,6 +330,20 @@ describe("parseGovernanceWithWarnings", () => {
   it("no warnings for known paths, including processing.<op>", () => {
     expect(parseGovernanceWithWarnings(exc("processing.translation", "[local]")).warnings).toEqual([]);
     expect(parseGovernanceWithWarnings(exc("encryption.atRest", "optional")).warnings).toEqual([]);
+    expect(parseGovernanceWithWarnings(exc("encryption.atRest", "optional")).notes).toEqual([]);
+  });
+  it("FR-636: each warning also as a code and the rules file's key, in the same order", () => {
+    const old = "consent:\n  defaultLegalBasis:\n    manual_upload: consent\n";
+    expect(parseGovernanceWithWarnings(old).notes).toEqual([{ code: "legal-basis-old-name", key: "consent.defaultLegalBasis.manual_upload" }]);
+    const both = "consent:\n  defaultLegalBasis:\n    manual_upload: consent\n    manual-upload: public task\n";
+    expect(parseGovernanceWithWarnings(both).notes).toEqual([{ code: "legal-basis-old-name-ignored", key: "consent.defaultLegalBasis.manual_upload" }]);
+    const r = parseGovernanceWithWarnings(`${both}${exc("encryption.atrest", "optional")}`);
+    expect(r.notes).toEqual([
+      { code: "legal-basis-old-name-ignored", key: "consent.defaultLegalBasis.manual_upload" },
+      { code: "exception-unknown-control", key: "exceptions.0.control" },
+    ]);
+    expect(r.notes).toHaveLength(r.warnings.length);
+    expect(parseGovernanceWithWarnings("").notes).toEqual([]);
   });
 });
 

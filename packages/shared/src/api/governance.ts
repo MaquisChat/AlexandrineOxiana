@@ -24,7 +24,42 @@ export interface GovernanceReadability {
    * cannot be read or ask nothing it cannot give. Absent from an older service.
    */
   unmet?: GovernanceUnmet[];
+  /**
+   * FR-636: the `warnings` of readable rules as a code and the rules file's key each, one for one and in the same order;
+   * empty when the rules cannot be read or have none. Absent from an older service.
+   */
+  notes?: GovernanceNote[];
 }
+
+/**
+ * FR-636: a line of a project's rules file that the app does not use as written. `code` is one of
+ * GOVERNANCE_NOTE_CODES or one a newer service knows; `key` is the rules file's key the line is at.
+ */
+export interface GovernanceNote {
+  code: string;
+  key: string;
+}
+
+/** FR-636: the notes the Governance screen can say in its own words (core's GovernanceWarning codes). */
+export const GOVERNANCE_NOTE_CODES = ["legal-basis-old-name", "legal-basis-old-name-ignored", "exception-unknown-control"] as const;
+export type GovernanceNoteCode = (typeof GOVERNANCE_NOTE_CODES)[number];
+
+/**
+ * FR-636: the Governance screen's sentence for each known note: what the rules file says, that the app does not use
+ * it, and what it uses instead. "exception-unknown-control" is followed by the line's key.
+ */
+export const GOVERNANCE_NOTE_LINES: Record<GovernanceNoteCode, string> = {
+  "legal-basis-old-name":
+    "This project's rules file gives a legal basis under the old name “manual_upload”. The app does not use that name: it uses this legal basis for files you add yourself, under the name “manual-upload”. Rename the line to “manual-upload” in the rules file.",
+  "legal-basis-old-name-ignored":
+    "This project's rules file gives a legal basis under the old name “manual_upload” as well as under “manual-upload”. The app does not use the one under the old name: it uses the one under “manual-upload”.",
+  "exception-unknown-control":
+    "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and the rules apply as written. The exception is at:",
+};
+/** FR-636: the sentence for a note the screen does not know, followed by its key. */
+export const GOVERNANCE_NOTE_UNKNOWN_TEXT = "A line of this project's rules file is not used by this version of the app:";
+/** FR-636: at most this many notes are shown, then "and N more." (as the service bounds its warnings, R397 b). */
+export const GOVERNANCE_NOTES_SHOWN = 20;
 
 /**
  * FR-672: the rules this project cannot meet, as the engine can tell them. "encryption": they require encryption at rest

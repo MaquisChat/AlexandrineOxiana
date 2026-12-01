@@ -23,6 +23,10 @@ import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
   CERTIFICATE_READING_TEXT,
+  GOVERNANCE_NOTE_CODES,
+  GOVERNANCE_NOTE_LINES,
+  GOVERNANCE_NOTE_UNKNOWN_TEXT,
+  GOVERNANCE_NOTES_SHOWN,
   GOVERNANCE_UNMET,
   GOVERNANCE_UNMET_TEXT,
   GOVERNANCE_UNREADABLE_TEXT,
@@ -33,6 +37,8 @@ import {
   governanceUnmetLines,
   GOVERNANCE_WARNINGS_TEXT,
   type CertificateForReading,
+  type GovernanceNote,
+  type GovernanceNoteCode,
   type GovernanceReadability,
 } from "@ao/shared";
 import type { BackgroundApi } from "../api/background";
@@ -349,7 +355,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       <h1 ref={headingRef} tabIndex={-1}>
         Governance
       </h1>
-      <RulesReadability readability={readability} />
+      <RulesReadability readability={readability} locked={projectLocked} />
       <p className="ao-hint">These rules are checked on every capture, import, change and export in this project. You may make any rule stricter; making one looser asks for a reason, which is kept in the audit log.</p>
       {readOnlyReason ? (
         <p id={`${rawId}-why`} className="ao-warning">
@@ -655,14 +661,26 @@ function BackUpNow({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
 function readabilityOf(g: Partial<GovernanceReadability>): GovernanceReadability {
   // FR-672: only the kinds this screen can name (an older or newer service may send none, or others).
   const unmet = (g.unmet ?? []).filter((u) => (GOVERNANCE_UNMET as readonly string[]).includes(u));
-  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [], unmet };
+  // FR-636: an older service sends no `notes` (its raw warnings are shown then).
+  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [], unmet, ...(Array.isArray(g.notes) ? { notes: g.notes } : {}) };
+}
+
+/** FR-636: one note in plain words; a key the sentence names, and a note this screen does not know, show the key as text. */
+function NoteLine({ note }: { note: GovernanceNote }) {
+  const known = (GOVERNANCE_NOTE_CODES as readonly string[]).includes(note.code) ? (note.code as GovernanceNoteCode) : null;
+  if (known && known !== "exception-unknown-control") return <>{GOVERNANCE_NOTE_LINES[known]}</>;
+  return (
+    <>
+      {known ? GOVERNANCE_NOTE_LINES[known] : GOVERNANCE_NOTE_UNKNOWN_TEXT} <UserText>{note.key}</UserText>.
+    </>
+  );
 }
 
 /**
  * Rules the policy engine cannot read (an alert: every request in the project is refused), or the
  * notes from reading readable ones (R379 FR-A18, R58). The alert does not move focus.
  */
-function RulesReadability({ readability }: { readability: GovernanceReadability | null }) {
+function RulesReadability({ readability, locked }: { readability: GovernanceReadability | null; locked: boolean }) {
   if (!readability) return null;
   if (!readability.readable) {
     return (
@@ -692,18 +710,32 @@ function RulesReadability({ readability }: { readability: GovernanceReadability 
       </ul>
     </div>
   ) : null;
-  if (!readability.warnings.length) return unmetNote;
+  // FR-636: the lines of the rules file the app does not use as written, in plain sentences (raw lines from an older
+  // service); a locked project shows nothing of them.
+  const notes = readability.notes;
+  if (locked || !(notes ? notes.length : readability.warnings.length)) return unmetNote;
   return (
     <>
       {unmetNote}
       <div className="ao-hint">
         <p>{GOVERNANCE_WARNINGS_TEXT}</p>
         <ul className="ao-list">
-          {readability.warnings.map((w, i) => (
-            <li key={i}>
-              <UserText>{w}</UserText>
-            </li>
-          ))}
+          {notes ? (
+            <>
+              {notes.slice(0, GOVERNANCE_NOTES_SHOWN).map((n, i) => (
+                <li key={i}>
+                  <NoteLine note={n} />
+                </li>
+              ))}
+              {notes.length > GOVERNANCE_NOTES_SHOWN ? <li>and {notes.length - GOVERNANCE_NOTES_SHOWN} more.</li> : null}
+            </>
+          ) : (
+            readability.warnings.map((w, i) => (
+              <li key={i}>
+                <UserText>{w}</UserText>
+              </li>
+            ))
+          )}
         </ul>
       </div>
     </>

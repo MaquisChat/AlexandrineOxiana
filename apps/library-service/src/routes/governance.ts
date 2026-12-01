@@ -82,15 +82,16 @@ export function governanceReadability(yaml: string, roots: Iterable<string>): Go
     return chars.length > MAX_LINE_CHARS ? `${chars.slice(0, MAX_LINE_CHARS - 1).join("")}…` : line;
   };
   try {
-    const { config, warnings } = parseGovernanceWithWarnings(yaml);
+    const { config, warnings, notes } = parseGovernanceWithWarnings(yaml);
     effectivePolicy(config);
-    return { readable: true, issues: [], warnings: capped(warnings.map(clean).filter(Boolean)) };
+    // FR-636: the same warnings as a code and the rules file's key each (keys the parser makes; nothing is logged).
+    return { readable: true, issues: [], warnings: capped(warnings.map(clean).filter(Boolean)), notes };
   } catch (err) {
     let issues: string[] = [];
     if (err instanceof GovernanceParseError && err.issues.length) issues = err.issues;
     else if (err instanceof Error) issues = [err.message.split("\n")[0]!.replace(/^governance\.yaml:\s*/, "").replace(/:\s*$/, "")];
     issues = issues.map(clean).filter(Boolean);
-    return { readable: false, issues: issues.length ? capped(issues) : ["the rules file could not be read"], warnings: [] };
+    return { readable: false, issues: issues.length ? capped(issues) : ["the rules file could not be read"], warnings: [], notes: [] };
   }
 }
 
@@ -150,9 +151,9 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     // R397 a, e: no file (or one that cannot be opened) is not an empty file: the engine refuses everything until rules are put back.
     const readability: GovernanceReadability =
       file === "missing"
-        ? { readable: false, issues: [GOVERNANCE_MISSING_ISSUE], warnings: [] }
+        ? { readable: false, issues: [GOVERNANCE_MISSING_ISSUE], warnings: [], notes: [] }
         : file === "unopenable"
-          ? { readable: false, issues: [GOVERNANCE_UNOPENABLE_ISSUE], warnings: [] }
+          ? { readable: false, issues: [GOVERNANCE_UNOPENABLE_ISSUE], warnings: [], notes: [] }
           : governanceReadability(yaml, state.roots);
     const unmet = readability.readable ? unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) : [];
     return { yaml, sha256, violations, ...readability, unmet };

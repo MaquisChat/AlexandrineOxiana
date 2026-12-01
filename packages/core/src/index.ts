@@ -56,6 +56,7 @@ export {
 export type {
   GovernanceConfig,
   GovernanceException,
+  GovernanceWarning,
   PartialGovernance,
   ProcessingOp,
   Profile,
