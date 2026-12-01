@@ -4,6 +4,8 @@ export { copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 export type { CopyOptions, WriteOptions } from "./fs/atomic.js";
 export { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonedReadsOutstanding } from "./fs/source-stop.js";
 export type { SourceWait } from "./repo/state.js";
+export { LIBRARY_PROBE_EVERY_MS, watchLibraryFolder } from "./fs/library-folder-watch.js";
+export type { FolderWatchClock, LibraryFolderWatch } from "./fs/library-folder-watch.js";
 
 export {
   CHUNK_SIZE,
