@@ -782,3 +782,52 @@ describe("a resume does not touch a folder with an outstanding read (R724 I2)", 
     expect((await bulk.batchReport(p.id, h.batchId)).notes).not.toContain(FOLDER_SENTENCE);
   }, 120_000);
 });
+
+/**
+ * R724 I3: a suspend the service withdraws (`handle.resume()`, a library move that was refused) leaves nothing armed:
+ * a copy already in flight keeps the stop it started with until it ends, but every copy that starts after the
+ * withdrawal runs with no stop, so a file that is merely silent (a cloud file still being fetched) is never cut.
+ */
+describe("a suspend that is withdrawn leaves nothing armed (R724 I3)", () => {
+  it("a copy held, suspend, the suspend withdrawn, the copy released, the next file's copy held: no limit is armed, firing the clock changes nothing, and the batch finishes", async () => {
+    const p = await project();
+    const { dir, files } = await pdfFolder();
+    const gates = new Map<string, { reach: () => void; reached: Promise<void>; release: () => void; gate: Promise<void> }>();
+    for (const f of [files[0]!, files[1]!]) {
+      let reach!: () => void;
+      const reached = new Promise<void>((r) => (reach = r));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      gates.set(f, { reach, reached, release, gate });
+      onTestFinished(() => release());
+      letGoBeforeClose.push(() => release());
+    }
+    sourceTest.before = async (step, path) => {
+      seen.push([step, path]);
+      const g = step === "copy" ? gates.get(path) : undefined;
+      if (!g) return;
+      g.reach();
+      await g.gate;
+    };
+    const h = await start(p, dir);
+    await within(gates.get(files[0]!)!.reached, 30_000, "alpha's copy to be held");
+    expect(clock.armed()).toBe(0);
+    void h.suspend();
+    expect(clock.armed()).toBe(1); // the suspend arms alpha's copy
+    h.resume(); // the service withdraws the suspend (state.ts quiesce, a refused move)
+    gates.get(files[0]!)!.release(); // alpha answers: its copy ends, its limit with it
+    await within(gates.get(files[1]!)!.reached, 30_000, "beta's copy to be held");
+    expect(clock.armed()).toBe(0); // nothing armed: nobody is asking for a stop
+    const settled = { done: false };
+    void h.done.then(() => (settled.done = true));
+    clock.fire();
+    await turns(5);
+    expect(settled.done).toBe(false); // the batch is still running, beta's copy still waited for
+    gates.get(files[1]!)!.release();
+    const r = await within(h.done, 60_000, "the batch");
+    expect(r.state).toBe("finished");
+    expect(r.counts.failed).toBe(0);
+    expect(r.counts.created + r.counts.needsReview).toBe(3);
+    expect(copiesOf(files[1]!)).toBe(1);
+  }, 120_000);
+});

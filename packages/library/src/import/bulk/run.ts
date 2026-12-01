@@ -795,8 +795,11 @@ class Run {
   private suspending = false;
   private gate: (() => void) | null = null;
   private readonly abort = new AbortController();
-  /** FR-780 (R715): aborted by `suspend` with BatchSuspendedError; arms the stall rule of a copy inside a change. */
-  private readonly suspendStop = new AbortController();
+  /**
+   * FR-780 (R715): aborted by `suspend` with BatchSuspendedError; arms the stall rule of a copy inside a change. R724 I3:
+   * one per suspend — a suspend that is withdrawn (`resume`) is replaced by a new one, so nothing stays armed.
+   */
+  private suspendStop = new AbortController();
   /**
    * FR-780 (R715): the stop of every read of a file BEFORE the governed change (the cancel and the project's lock): it
    * lets the read go at once. Set at the start of `run`.
@@ -804,8 +807,18 @@ class Run {
   private atOnce: AbortSignal | undefined;
   /** The project's lock stop (`lockStopOf`), set at the start of `run`. */
   private lockStop: AbortSignal | undefined;
-  /** FR-780 (R715): the run's own stops (a cancel, a suspend), carried into its changes by `withSourceStop`. */
-  private readonly ownStop = AbortSignal.any([this.abort.signal, this.suspendStop.signal]);
+  /** The run's own stop for the current suspend controller (made once per controller). */
+  private ownStopOf: { ctl: AbortController; signal: AbortSignal } | null = null;
+  /**
+   * FR-780 (R715, R724 I3): the run's own stops (a cancel, the CURRENT suspend), carried into its changes by
+   * `withSourceStop` as a function: each read inside a change (a copy, the merge hash) asks it when it starts
+   * (`Tx.sourceStop`), so a read that starts after a suspend was withdrawn has no stop armed.
+   */
+  private readonly ownStop = (): AbortSignal => {
+    const ctl = this.suspendStop;
+    if (this.ownStopOf?.ctl !== ctl) this.ownStopOf = { ctl, signal: AbortSignal.any([this.abort.signal, ctl.signal]) };
+    return this.ownStopOf.signal;
+  };
   /** Journal lines of items that stored nothing, written with the next change. */
   private pending: JournalEntry[] = [];
   private readonly latest: Map<string, JournalEntry>;
@@ -907,7 +920,11 @@ class Run {
         this.paused = true;
       },
       resume: () => {
-        // Also withdraws a suspend that has not taken effect yet (the run carries on).
+        // Also withdraws a suspend that has not taken effect yet (the run carries on). R724 I3: its stop is replaced, so
+        // every read that starts from here on runs with no stop armed. A copy already in flight keeps the stop it started
+        // with until it ends: its stall limit, once armed, cannot be un-armed (it is given up only if its source then
+        // gives nothing for SOURCE_STALL_MS).
+        if (this.suspendStop.signal.aborted) this.suspendStop = new AbortController();
         this.suspending = false;
         this.paused = false;
         this.gate?.();
@@ -1072,7 +1089,9 @@ class Run {
         ...(this.adapter.incremental ? { knownIds: () => (knownIds ??= new Set(this.known.keys())), fileKnown: (id, att, v) => this.fileKnown(id, att, v) } : {}),
       });
       // FR-780 (R715): the changes of the scan loop and of every flush carry the run's own stops (a cancel, a suspend):
-      // once one is asked, a copy whose source gives nothing for SOURCE_STALL_MS is given up (`Tx.sourceStop`).
+      // once one is asked, a copy whose source gives nothing for SOURCE_STALL_MS is given up (`Tx.sourceStop`). R724 I3:
+      // passed as a function, so each read in a change takes the stop as it is when that read starts (never a withdrawn
+      // suspend's).
       await withSourceStop(this.ownStop, async () => {
         for await (const item of scan) {
           if (seenKeys.has(item.key)) {
