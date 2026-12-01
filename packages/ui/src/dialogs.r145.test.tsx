@@ -917,7 +917,7 @@ const rows: Row[] = [
             await user.type(within(d).getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
             await user.click(within(d).getByRole("button", { name: "Destroy permanently" }));
           },
-          to: () => screen.getByRole("heading", { name: "Destruction certificate" }),
+          to: () => screen.getByRole("heading", { name: "Destruction certificate destruction.json" }),
         },
       };
     },

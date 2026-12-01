@@ -93,6 +93,35 @@ export interface DestructionCertificate {
   [k: string]: unknown;
 }
 
+/** What a destruction answers (the service's route): the certificate as presented, and as written with what was recorded beside it (R147). */
+export interface DestroyAnswer {
+  /** As presented: its `backups` brought up to date. */
+  certificate: DestructionCertificate;
+  certificateFile: string;
+  /** The certificate as written at the destruction (never rewritten). */
+  original?: Record<string, unknown>;
+  /** What was recorded beside it since, oldest first (`content`: the amendment's file as written). */
+  amendments?: Array<{ file: string; sha256: string; verified: boolean; content?: Record<string, unknown> }>;
+}
+
+/** One destruction as `GET …/retention/certificates` lists it (the library's DestructionRecord; R147). */
+export interface DestructionRecordView {
+  /** Library-relative path of the certificate file. */
+  certificateFile: string;
+  certificateSha256?: string;
+  verified: boolean;
+  /** As written at the destruction; absent when the file is missing or cannot be read. */
+  original?: Record<string, unknown>;
+  amendments: Array<{ file: string; sha256: string; verified: boolean; content?: Record<string, unknown> }>;
+  /** As presented (its backups brought up to date). */
+  certificate?: Record<string, unknown>;
+  status: string;
+  outstanding: string[];
+  /** Where the files disagree with the audit log (plain words, no path). */
+  problem?: string;
+  inheritedFrom?: string;
+}
+
 export interface AuditEvent {
   seq: number;
   at: string;
@@ -254,8 +283,9 @@ export function governanceApi(client: ApiClient) {
     retention: (projectId: string) => r<RetentionDue>("GET", `${p(projectId)}/retention`),
     /** Sets (an IANA zone name) or clears (null: UTC) the time zone the project's dates are read in (R93). */
     setTimeZone: (projectId: string, timeZone: string | null) => r<{ timeZone: string | null }>("PUT", `${p(projectId)}/time-zone`, { body: { timeZone } }),
-    destroyRaw: (projectId: string, assetIds: string[]) =>
-      r<{ certificate: DestructionCertificate; certificateFile: string }>("POST", `${p(projectId)}/retention/destroy`, { body: { assetIds, confirm: true } }),
+    /** FR-770 (R705): the project's destruction certificates, oldest first, each with its amendments and the files' agreement with the audit log. */
+    certificates: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ certificates: DestructionRecordView[] }>("GET", `${p(projectId)}/retention/certificates`, o),
+    destroyRaw: (projectId: string, assetIds: string[]) => r<DestroyAnswer>("POST", `${p(projectId)}/retention/destroy`, { body: { assetIds, confirm: true } }),
 
     audit: (projectId: string, opts: { limit?: number; before?: number; signal?: AbortSignal } = {}) =>
       r<AuditPage>("GET", `${p(projectId)}/audit`, { query: { limit: opts.limit, before: opts.before }, ...(opts.signal ? { signal: opts.signal } : {}) }),
