@@ -191,6 +191,49 @@ describe("governance routes (R113, R118)", () => {
     expect(screen.queryByRole("link", { name: "Unlock it in the library" })).toBeNull();
   });
 
+  it("R773 I3: a project locked in another window while Fieldwork is open: the likely pairs go at once and the locked records are read", async () => {
+    let locked = false;
+    let push!: (type: string) => void;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        push = (type) => c.enqueue(new TextEncoder().encode(`event: ${type}\ndata: {}\n\n`));
+        push("library.state");
+      },
+    });
+    let connected = false;
+    let participantReads = 0;
+    server.use(
+      http.get(url("/events"), () => {
+        connected = true;
+        return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
+      }),
+      http.get(url("/projects"), () => HttpResponse.json({ projects: [{ id: "p1", name: "Clinic", encrypted: true, unlocked: !locked }] })),
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: { libraryId: "l1", name: "Lib", mode: "read-write" } })),
+      http.get(url("/projects/p1/participants"), () => {
+        participantReads++;
+        const participants = [
+          { id: "a", code: "P-001", consentIds: [] },
+          { id: "b", code: "P-002", consentIds: [] },
+        ];
+        return HttpResponse.json(locked ? { participants, complete: false, likelyPairs: [] } : { participants, complete: true, likelyPairs: [["P-001", "P-002"]] });
+      }),
+      http.get(url("/projects/p1/sessions"), () => HttpResponse.json({ sessions: [], complete: !locked })),
+      http.get(url("/projects/p1/consents"), () => HttpResponse.json({ consents: [], complete: !locked })),
+    );
+    window.history.replaceState(null, "", "/fieldwork?project=p1");
+    render(<Host />);
+    const region = await screen.findByRole("region", { name: "Participants" });
+    expect(await within(region).findAllByRole("note")).toHaveLength(1);
+    await waitFor(() => expect(connected).toBe(true));
+    const before = participantReads;
+    locked = true;
+    push("library.state");
+    expect(await screen.findByText("This project is locked: identifying details, places and notes are hidden until it is unlocked.")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Participants" })).queryAllByRole("note")).toEqual([]);
+    await waitFor(() => expect(participantReads).toBe(before + 1));
+    expect(screen.getByRole("link", { name: "Unlock it in the library" })).toBeTruthy();
+  });
+
   // R468 (M1): the form reads the projects and the library's mode once on opening; the stream's
   // opening snapshot reads nothing more; each later library.state reads the projects once and takes
   // the mode from the event itself.

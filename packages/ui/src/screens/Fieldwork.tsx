@@ -99,11 +99,31 @@ const fileName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ??
 /** R463 M4: why a signed form cannot be detached here. */
 export const DETACH_READ_ONLY = "This library is open read-only here, so a signed form cannot be detached.";
 
+/** R773 (I3): at most this many likely-pair notes are shown; beyond them one line says how many more. */
+export const MAX_PAIR_NOTES = 20;
+
 /**
  * `readOnly`: the library is open read-only here; the detach is then not offered (R463 M4). `firstReadMs` (FR-756,
- * R579): how long the records are waited for before the read is given up (smaller in tests).
+ * R579): how long the records are waited for before the read is given up (smaller in tests). `projectLocked`: the
+ * route's word that the project is locked (encrypted, not unlocked), followed while the screen is open (R773, I3, as the
+ * Governance form follows it): at a lock the pairs and the participants' details are cleared at once and the records are
+ * read again; at an unlock they are read again.
  */
-export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = FIRST_READ_TIMEOUT_MS }: { api: GovernanceApi; projectId: string; encrypted?: boolean | undefined; readOnly?: boolean; firstReadMs?: number }) {
+export function Fieldwork({
+  api,
+  projectId,
+  encrypted,
+  readOnly,
+  firstReadMs = FIRST_READ_TIMEOUT_MS,
+  projectLocked = false,
+}: {
+  api: GovernanceApi;
+  projectId: string;
+  encrypted?: boolean | undefined;
+  readOnly?: boolean;
+  firstReadMs?: number;
+  projectLocked?: boolean | undefined;
+}) {
   const readableScope = useReadableNote(encrypted, READABLE_SCOPE_TEXT);
   const [participants, setParticipants] = useState<Participant[] | null>(null);
   /** FR-677: the likely pairs the service says (only while the project is unlocked); nothing is merged. */
@@ -193,6 +213,19 @@ export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = F
   useEffect(() => {
     void load();
   }, [load]);
+  // R773 (I3): a lock (or an unlock) from another window, as the route follows it. At a lock nothing identifying is
+  // kept: the pairs and the participants' details are cleared before the locked records are read again.
+  const lockSeen = useRef(projectLocked);
+  useEffect(() => {
+    if (lockSeen.current === projectLocked) return;
+    lockSeen.current = projectLocked;
+    if (projectLocked) {
+      setPairs([]);
+      setParticipants((ps) => ps && ps.map(({ details: _details, ...p }) => p));
+      setComplete(false);
+    }
+    void load();
+  }, [projectLocked, load]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
   const { yields, retryAll } = usePageRead("fieldwork", {
     sentence: unanswered ?? undefined,
@@ -330,13 +363,14 @@ export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = F
           Add participant
         </button>
         <p className="ao-hint">Each participant gets the next code (P-001, P-002, …). A code is never changed or given to anyone else; identifying details stay out of citations and file names.</p>
-        {pairs.map(([a, b]) => (
-          <p key={`${a.code} ${b.code}`} role="note" className="ao-hint">
-            <UserText>{a.code}</UserText> (<UserText>{a.name}</UserText>) and <UserText>{b.code}</UserText> (<UserText>{b.name}</UserText>) may be the same person: their
-            names differ only in accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and
-            consent records; nothing has been merged, and this screen cannot merge them.
+        {pairs.slice(0, MAX_PAIR_NOTES).map(([a, b]) => (
+          <p key={`${a} ${b}`} role="note" className="ao-hint">
+            <UserText>{a}</UserText> and <UserText>{b}</UserText> may be the same person: their names are the same or differ only in capitals, accents, marks, spacing or
+            punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and consent records; nothing has been merged, and
+            this screen cannot merge them.
           </p>
         ))}
+        {pairs.length > MAX_PAIR_NOTES ? <p className="ao-hint">{pairs.length - MAX_PAIR_NOTES === 1 ? "and 1 more pair." : `and ${pairs.length - MAX_PAIR_NOTES} more pairs.`}</p> : null}
         {/* FR-699 (b), FR-702: the stated limits of the name matching, as what to check in an export. */}
         <p className="ao-hint">
           Names are replaced by codes in citations, exports and file names, but not every way of writing a name is found. When you check an export, look for:

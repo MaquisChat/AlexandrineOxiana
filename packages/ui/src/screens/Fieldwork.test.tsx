@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
 import { Fieldwork } from "./Fieldwork";
 
@@ -832,33 +832,53 @@ describe("R362 h: a consent's scope typed in an encrypted project", () => {
 });
 
 describe("FR-677: likely pairs of participants are said; nothing is merged", () => {
+  // R773 (I3): the service sends each pair as two codes and nothing else.
   const PAIR = [
-    [
-      { code: "P-001", name: "Lucía Fernández" },
-      { code: "P-002", name: "Lucia Fernandez" },
-    ],
-    [
-      { code: "P-003", name: "@maria.cocina" },
-      { code: "P-004", name: "‮anicoc airam" },
-    ],
+    ["P-001", "P-002"],
+    ["P-003", "‮P-004"],
   ];
+  const NOTE = (a: string, b: string) =>
+    `${a} and ${b} may be the same person: their names are the same or differ only in capitals, accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and consent records; nothing has been merged, and this screen cannot merge them.`;
   const withPairs = (likelyPairs: unknown) =>
     server.use(http.get(P("/participants"), () => HttpResponse.json({ participants: db.participants, complete: true, ...(likelyPairs === undefined ? {} : { likelyPairs }) })));
 
-  it("one note per pair, naming both codes and both names, each name isolated through UserText", async () => {
+  it("R773 I3: one note per pair, naming the two codes only, each through UserText", async () => {
     db.participants = ["P-001", "P-002", "P-003", "P-004"].map((code) => ({ id: id(), code, consentIds: [] }));
     withPairs(PAIR);
     render(<Fieldwork api={makeApi()} projectId={PID} />);
     const notes = await within(await screen.findByRole("region", { name: "Participants" })).findAllByRole("note");
-    expect(notes).toHaveLength(2);
-    expect(notes[0]!.textContent).toBe(
-      "P-001 (Lucía Fernández) and P-002 (Lucia Fernandez) may be the same person: their names differ only in accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and consent records; nothing has been merged, and this screen cannot merge them.",
-    );
-    for (const name of ["Lucía Fernández", "Lucia Fernandez", "@maria.cocina", "‮anicoc airam"]) {
-      const el = within(section("Participants")).getByText(name);
-      expect(el.getAttribute("dir")).toBe("auto");
+    expect(notes.map((n) => n.textContent)).toEqual([NOTE("P-001", "P-002"), NOTE("P-003", "‮P-004")]);
+    for (const [k, codes] of PAIR.entries()) {
+      const isolated = [...notes[k]!.querySelectorAll('[dir="auto"]')].map((el) => el.textContent);
+      expect(isolated).toEqual(codes);
     }
+    expect(within(section("Participants")).queryByText("and 0 more pairs.")).toBeNull();
     expect(db.calls).toEqual([]);
+  });
+
+  it("R773 I3: at most 20 notes; beyond them one line says how many more pairs there are", async () => {
+    const code = (k: number) => `P-${String(k).padStart(3, "0")}`;
+    const pairs = (count: number) => Array.from({ length: count }, (_, k) => [code(2 * k + 1), code(2 * k + 2)]);
+    withPairs(pairs(23));
+    const { unmount } = render(<Fieldwork api={makeApi()} projectId={PID} />);
+    const region = await screen.findByRole("region", { name: "Participants" });
+    const notes = await within(region).findAllByRole("note");
+    expect(notes).toHaveLength(20);
+    expect(notes[19]!.textContent).toBe(NOTE("P-039", "P-040"));
+    expect(within(region).getByText("and 3 more pairs.")).toBeTruthy();
+    unmount();
+    withPairs(pairs(21));
+    const second = render(<Fieldwork api={makeApi()} projectId={PID} />);
+    const r2 = await screen.findByRole("region", { name: "Participants" });
+    expect(await within(r2).findAllByRole("note")).toHaveLength(20);
+    expect(within(r2).getByText("and 1 more pair.")).toBeTruthy();
+    second.unmount();
+    // Exactly 20: no line.
+    withPairs(pairs(20));
+    render(<Fieldwork api={makeApi()} projectId={PID} />);
+    const r3 = await screen.findByRole("region", { name: "Participants" });
+    expect(await within(r3).findAllByRole("note")).toHaveLength(20);
+    expect(within(r3).queryByText(/more pairs?\.$/u)).toBeNull();
   });
 
   it("no pair, or a reply without the field: no note", async () => {
@@ -872,6 +892,46 @@ describe("FR-677: likely pairs of participants are said; nothing is merged", () 
     render(<Fieldwork api={makeApi()} projectId={PID} />);
     await within(await screen.findByRole("region", { name: "Participants" })).findByText("P-001");
     expect(within(section("Participants")).queryAllByRole("note")).toEqual([]);
+  });
+
+  it("R773 I3: the project locked from another window: the pairs and the participants' details are cleared at once, the locked state is said, and the records are read again", async () => {
+    db.participants = [
+      { id: id(), code: "P-001", consentIds: [], details: { fullName: "Lucía Fernández" } },
+      { id: id(), code: "P-002", consentIds: [], details: { fullName: "Lucia Fernandez" } },
+    ];
+    let locked = false;
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    server.use(
+      http.get(P("/participants"), async () => {
+        reads++;
+        const view = locked;
+        // The read after the lock is held back: what the screen shows meanwhile is what it cleared itself.
+        if (view) await held;
+        return HttpResponse.json(
+          view ? { participants: db.participants.map(({ details: _d, ...p }) => p), complete: false, likelyPairs: [] } : { participants: db.participants, complete: true, likelyPairs: [["P-001", "P-002"]] },
+        );
+      }),
+    );
+    const api = makeApi();
+    const { rerender } = render(<Fieldwork api={api} projectId={PID} projectLocked={false} />);
+    const region = await screen.findByRole("region", { name: "Participants" });
+    expect(await within(region).findAllByRole("note")).toHaveLength(1);
+    expect(screen.queryByText("This project is locked: identifying details, places and notes are hidden until it is unlocked.")).toBeNull();
+    const before = reads;
+    locked = true;
+    rerender(<Fieldwork api={api} projectId={PID} projectLocked={true} />);
+    expect(within(section("Participants")).queryAllByRole("note")).toEqual([]);
+    expect(screen.getByText("This project is locked: identifying details, places and notes are hidden until it is unlocked.")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(before + 1));
+    // Unlocked again: read again, and the pair is said again.
+    locked = false;
+    release();
+    rerender(<Fieldwork api={api} projectId={PID} projectLocked={false} />);
+    expect(await within(section("Participants")).findAllByRole("note")).toHaveLength(1);
+    expect(screen.queryByText("This project is locked: identifying details, places and notes are hidden until it is unlocked.")).toBeNull();
   });
 });
 

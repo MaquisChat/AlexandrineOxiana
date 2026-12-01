@@ -3,7 +3,7 @@ import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDIN
 import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, likelyPairs, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult, type NamedCode } from "@ao/core";
+import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, likelyPairs, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import type { Annotation, Asset, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
@@ -1734,10 +1734,11 @@ export async function projectPseudonymMap(repo: Repo, projectId: string): Promis
 
 /**
  * FR-677: the likely pairs among `participants` (read unlocked by the caller): two codes whose names fold alike
- * (core's `likelyPairs`), from the pseudonym map and the participants' whole names. Computed on each call, kept nowhere,
- * logged nowhere; nothing is merged or changed. A project locked meanwhile refuses as locked (its map cannot be read).
+ * (core's `likelyPairs`), from the pseudonym map and the participants' whole names. Each pair is the two codes only
+ * (R773, I3): no name or key of the map. Computed on each call, kept nowhere, logged nowhere; nothing is merged or
+ * changed. A project locked meanwhile refuses as locked (its map cannot be read).
  */
-export async function likelyParticipantPairs(repo: Repo, projectId: string, participants: readonly Participant[]): Promise<Array<[NamedCode, NamedCode]>> {
+export async function likelyParticipantPairs(repo: Repo, projectId: string, participants: readonly Participant[]): Promise<Array<[string, string]>> {
   const map = await projectPseudonymMap(repo, projectId);
   return likelyPairs([...map, ...participantWholeNames(participants)]);
 }

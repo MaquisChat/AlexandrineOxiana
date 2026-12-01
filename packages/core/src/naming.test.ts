@@ -907,7 +907,8 @@ describe("FR-699 (a): where text is matched against a name, the Turkish I, İ, �
 });
 
 describe("FR-677: participants whose names fold alike are said as likely pairs; nothing is merged", () => {
-  const pair = (a: [string, string], b: [string, string]) => [{ code: a[1], name: a[0] }, { code: b[1], name: b[0] }];
+  // R773 (I3): a pair is two codes and nothing else (no name leaves the library in it).
+  const pair = (a: [string, string], b: [string, string]) => [a[1], b[1]];
 
   it("the entry's two pairs: accents, and a handle against a name", () => {
     expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"]])).toEqual([pair(["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"])]);
@@ -928,5 +929,11 @@ describe("FR-677: participants whose names fold alike are said as likely pairs; 
   it("no pair for names that merely share a first name, nor for one participant's two spellings", () => {
     expect(likelyPairs([["Maria Cocina", "P-001"], ["Maria Lopez", "P-002"], ["Maria", "P-003"]])).toEqual([]);
     expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-001"]])).toEqual([]);
+  });
+
+  it("R773 I3: a pair carries the two codes only, never a name", () => {
+    const out = likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"], ["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"]]);
+    expect(out).toEqual([["P-001", "P-002"], ["P-003", "P-004"]]);
+    expect(JSON.stringify(out)).not.toMatch(/Luc|Fern|maria|Cocina/iu);
   });
 });

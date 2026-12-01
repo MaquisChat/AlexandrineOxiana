@@ -222,9 +222,10 @@ describe("FR-677: the likely pairs of a project's participants are said where th
     await addSource(kit, p, { type: "interview", title: "Five", identifiable: true, creators: [{ role: "interviewee", given: "Maria", family: "Lopez" }] });
     const before = await kit.repo.getFieldwork(p.id);
     expect(before.participants.map((x) => x.code)).toEqual(["P-001", "P-002", "P-003", "P-004", "P-005"]);
+    // R773 (I3): two codes per pair, and nothing else.
     expect(await likelyParticipantPairs(kit.repo, p.id, before.participants)).toEqual([
-      [{ code: "P-001", name: "Lucía Fernández" }, { code: "P-002", name: "Lucia Fernandez" }],
-      [{ code: "P-003", name: "@maria.cocina" }, { code: "P-004", name: "Maria Cocina" }],
+      ["P-001", "P-002"],
+      ["P-003", "P-004"],
     ]);
     expect((await kit.repo.getFieldwork(p.id)).participants).toEqual(before.participants);
   });

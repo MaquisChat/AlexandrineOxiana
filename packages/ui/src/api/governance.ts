@@ -157,8 +157,8 @@ export interface Participant {
   consentIds: string[];
 }
 
-/** FR-677: two participants whose names fold alike, each with one of its names (said; nothing is merged). */
-export type LikelyPair = [{ code: string; name: string }, { code: string; name: string }];
+/** FR-677: two participants whose names fold alike, as their two codes and nothing else (R773, I3; said, nothing is merged). */
+export type LikelyPair = [string, string];
 
 export interface Session {
   id: string;

@@ -444,7 +444,9 @@ describe("FR-677: the participants' list says the likely pairs; nothing is merge
     await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucía Gómez" } } });
     const r = await call({ url: `/projects/${pid}/participants` });
     expect(r.status, r.body).toBe(200);
-    expect(r.json.likelyPairs).toEqual([[{ code: a.code, name: "Lucía Fernández" }, { code: b.code, name: "Lucia Fernandez" }]]);
+    // R773 (I3): each pair is two codes and nothing else (no name, no key of the pseudonym map).
+    expect(r.json.likelyPairs).toEqual([[a.code, b.code]]);
+    expect(JSON.stringify(r.json.likelyPairs)).not.toContain("Luc");
     expect(r.json.participants).toHaveLength(3);
     // Sessions and consents carry no such field.
     expect((await call({ url: `/projects/${pid}/sessions` })).json.likelyPairs).toBeUndefined();
