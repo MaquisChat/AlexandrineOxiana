@@ -21,8 +21,9 @@ describe("the stand-in worker names the shared download error cases as the worke
     }
   });
 
-  it("each case gets the worker's code", () => {
-    for (const c of CASES) expect({ why: c.why, code: mapError(c.stderr) }).toEqual({ why: c.why, code: c.code });
+  // One test per case, so that a drift reports every case it touches.
+  it.each(CASES)("$why", (c) => {
+    expect(mapError(c.stderr)).toBe(c.code);
   });
 
   it("every code the stand-in's table can name has a case", () => {
