@@ -3835,6 +3835,48 @@ describe("FindAcquire: Get through my library (F18b; R340)", () => {
       });
     }
 
+    // ---- FR-734 (what is still open, the page's part; R516): a late cancel never undoes a newer start ----
+
+    for (const end of ["answered", "gave-up"] as const) {
+      it(`FR-734: the screen is left while the shell's open is out; on the screen opened again the entry is cancelled and started anew; the first open then ${end === "answered" ? "answers that it opened the window" : "is given up"}: its cancel is not sent, and the new start still waits`, async () => {
+        const e = serveOne("started anew");
+        const answer = held<boolean>();
+        onTestFinished(() => answer.release(false));
+        const shell = fake.shell!;
+        shell.openLibraryWindow.mockReturnValueOnce(answer.p).mockResolvedValue(true);
+        if (end === "gave-up") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        try {
+          const first = show();
+          await vi.waitFor(() => expect(rows()).toHaveLength(1));
+          fireEvent.click(btn("started anew", "Get through my library"));
+          await vi.waitFor(() => expect(shell.openLibraryWindow).toHaveBeenCalledTimes(1));
+          expect(shell.openLibraryWindow.mock.calls[0]![0]).toBe(TICKET);
+          first.unmount();
+          // The screen opened again: the entry waits (the first start's); the researcher cancels it and starts again.
+          show();
+          await vi.waitFor(() => expect(stateOf("started anew")).toBe("Waiting for you in the sign-in window"));
+          fireEvent.click(btn("started anew", "Cancel"));
+          await vi.waitFor(() => expect(stateOf("started anew")).toBe("No open copy"));
+          await vi.waitFor(() => expect(btn("started anew", "Get through my library").getAttribute("aria-busy")).toBeNull());
+          fireEvent.click(btn("started anew", "Get through my library"));
+          await vi.waitFor(() => expect(stateOf("started anew")).toBe("Waiting for you in the sign-in window"));
+          expect(shell.openLibraryWindow.mock.calls[1]![0]).toBe(SECOND);
+          expect(posts("/library/cancel")).toHaveLength(1);
+          if (end === "gave-up") await vi.advanceTimersByTimeAsync(LIBRARY_SHELL_TIMEOUT_MS + 500);
+          else act(() => answer.release(true));
+        } finally {
+          vi.useRealTimers();
+        }
+        await quiet();
+        // The first start's late cancel would name only the entry, and so undo the new start: it is not sent.
+        expect(posts("/library/cancel")).toHaveLength(1);
+        expect(now(e).state).toBe("waiting-sign-in");
+        expect(stateOf("started anew")).toBe("Waiting for you in the sign-in window");
+        // No close carries the new start's ticket.
+        expect(shell.closeLibraryWindow.mock.calls.some((c) => c[0] === SECOND)).toBe(false);
+      });
+    }
+
     it("FR-734 (2), the reverse: a row still on the screen when the shell answers that it opened the window keeps its window (no close), and waits", async () => {
       const e = serveOne("stays meanwhile");
       const answer = held<boolean>();

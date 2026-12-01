@@ -281,6 +281,18 @@ function stampOrder(a: FindEntryView, b: FindEntryView): number {
 }
 
 /** The service's own sentence for a refusal (plain words, never what was typed), or a fallback. */
+/**
+ * FR-734 (R516): the start through the sign-in window that is current for an entry on this page — one id per start,
+ * 16 random bytes as hex from `crypto.getRandomValues` (as Library.tsx's attach id), set at the start's answer and
+ * kept across the screen's leaving and opening again (module scope). The service's cancel names only the entry, so a
+ * press's own cancel (the window not opened, or opened after its row left) is sent only while its start is still the
+ * entry's current one: a newer start of the same entry (the screen left and opened again meanwhile) is never undone by
+ * an older press's late cancel. The researcher's own "Cancel" is not such a cancel.
+ */
+const currentStarts = new Map<string, string>();
+const startKey = (projectId: string, entryId: string) => `${projectId}\u0000${entryId}`;
+const newStartId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+
 const sentenceOf = (err: unknown, fallback: string): string => (err instanceof ApiClientError && err.message ? err.message : fallback);
 
 const lockedCountText = (k: number) => (k === 1 ? "1 locked project was not checked" : `${k} locked projects were not checked`);
@@ -1847,6 +1859,8 @@ function ProjectQueue(props: {
     handedOverRows.current.delete(e.id);
     const g = gen.current;
     const live = () => alive.current && g === gen.current;
+    const key = startKey(projectId, e.id);
+    const startId = newStartId();
     try {
       let got: Partial<FindLibraryStartResponse> | FindBrowserStartResponse;
       try {
@@ -1856,6 +1870,8 @@ function ProjectQueue(props: {
         setErrorFor(e.id, sentenceOf(err, "That could not be done. Try again."));
         return;
       }
+      // FR-734: from its answer on, this start is the entry's current one (a newer start's answer replaces it).
+      currentStarts.set(key, startId);
       const address = typeof got?.url === "string" ? got.url : "";
       let ticket = "";
       let opened = false;
@@ -1910,6 +1926,9 @@ function ProjectQueue(props: {
       }
       // Not opened (refused twice, failed, or no answer in time): the page forgets the ticket, and the entry goes back.
       if (ticket && libTicket.current?.ticket === ticket) libTicket.current = null;
+      // FR-734: a newer start of the entry (made after the screen was left and opened again) is not this press's to
+      // cancel; its own ticket ended before that start could be made (the service holds one at a time).
+      if (currentStarts.get(key) !== startId) return;
       try {
         const back = await libApi.cancel(projectId, e.id);
         if (!live()) return;
@@ -1927,6 +1946,7 @@ function ProjectQueue(props: {
         if (how.kind === "browser" && !ended) setNoteFor(e.id, { text: FIND_TEXT.browserNotOpenedStillWaiting, whileWaiting: true });
       }
     } finally {
+      if (currentStarts.get(key) === startId) currentStarts.delete(key);
       acting.current.delete(e.id);
       if (alive.current) setBusyFor(e.id, undefined);
     }
