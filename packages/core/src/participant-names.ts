@@ -934,6 +934,39 @@ export function namesAny(text: string, names: Names, opts: ScrubOptions = {}): b
   return findAll(text, names, opts, true).length > 0;
 }
 
+/** A participant's code and one of its names (FR-677). */
+export interface NamedCode {
+  code: string;
+  name: string;
+}
+
+/**
+ * FR-677: the likely pairs of participants — two codes with names that fold alike by the name matching's
+ * own folding (`normName`: accents, voicing marks, case, "@" and punctuation; words run together, so a
+ * handle "@maria.cocina" meets "Maria Cocina"). Each pair of codes once, with the first such names
+ * found, in the order of `names`. Only said: nothing is merged or changed.
+ */
+export function likelyPairs(names: Iterable<readonly [name: string, code: string]>): Array<[NamedCode, NamedCode]> {
+  const byKey = new Map<string, NamedCode[]>();
+  const out: Array<[NamedCode, NamedCode]> = [];
+  const said = new Set<string>();
+  for (const [name, code] of names) {
+    const key = normName(name).replace(/ /gu, "");
+    if (!key) continue;
+    const list = byKey.get(key) ?? [];
+    if (list.some((n) => n.code === code)) continue;
+    for (const other of list) {
+      const id = JSON.stringify([other.code, code].sort());
+      if (said.has(id)) continue;
+      said.add(id);
+      out.push([other, { code, name }]);
+    }
+    list.push({ code, name });
+    byKey.set(key, list);
+  }
+  return out;
+}
+
 /** Percent-escapes decoded where they are valid UTF-8; a malformed one is left as written. */
 function safeDecode(s: string): string {
   return s.replace(/(?:%[0-9A-Fa-f]{2})+/gu, (run) => {

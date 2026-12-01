@@ -436,3 +436,32 @@ describe("every route that takes a path takes only an absolute path of this comp
     await refused("POST", "/libraries", (p) => ({ path: p, name: "x" }), '"path" must be an absolute path.');
   });
 });
+
+describe("FR-677: the participants' list says the likely pairs; nothing is merged", () => {
+  it("two participants whose names differ only in accents are a pair, with both codes and names; one who merely shares a first name is not", async () => {
+    const a = (await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucía Fernández" } } })).json;
+    const b = (await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucia Fernandez" } } })).json;
+    await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucía Gómez" } } });
+    const r = await call({ url: `/projects/${pid}/participants` });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.likelyPairs).toEqual([[{ code: a.code, name: "Lucía Fernández" }, { code: b.code, name: "Lucia Fernandez" }]]);
+    expect(r.json.participants).toHaveLength(3);
+    // Sessions and consents carry no such field.
+    expect((await call({ url: `/projects/${pid}/sessions` })).json.likelyPairs).toBeUndefined();
+  });
+
+  it("an encrypted project, locked: no pair is said (nothing identifying is handed out)", async () => {
+    const enc = await call({ method: "POST", url: "/projects", body: { name: "Enc", governanceYaml: FIELD_GOV, encryption: { enabled: true, passphrase: "correct horse battery staple" } } });
+    expect(enc.status, enc.body).toBe(200);
+    const eid = enc.json.project.id as string;
+    await call({ method: "POST", url: `/projects/${eid}/participants`, body: { details: { fullName: "Lucía Fernández" } } });
+    await call({ method: "POST", url: `/projects/${eid}/participants`, body: { details: { fullName: "Lucia Fernandez" } } });
+    expect((await call({ url: `/projects/${eid}/participants` })).json.likelyPairs).toHaveLength(1);
+    expect((await call({ method: "POST", url: `/projects/${eid}/lock`, body: {} })).status).toBe(200);
+    const locked = await call({ url: `/projects/${eid}/participants` });
+    expect(locked.status, locked.body).toBe(200);
+    expect(locked.json.complete).toBe(false);
+    expect(locked.json.likelyPairs).toEqual([]);
+    expect(locked.body).not.toContain("Fern");
+  });
+});

@@ -7,7 +7,7 @@
  * first); otherwise the service says what still does.
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import type { ConsentRecord, GovernanceApi, Participant, Session } from "../api/governance";
+import type { ConsentRecord, GovernanceApi, LikelyPair, Participant, Session } from "../api/governance";
 import { ApiClientError } from "../api/client";
 import { allOrCancel, FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { FileDrop } from "../components/FileDrop";
@@ -106,6 +106,8 @@ export const DETACH_READ_ONLY = "This library is open read-only here, so a signe
 export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = FIRST_READ_TIMEOUT_MS }: { api: GovernanceApi; projectId: string; encrypted?: boolean | undefined; readOnly?: boolean; firstReadMs?: number }) {
   const readableScope = useReadableNote(encrypted, READABLE_SCOPE_TEXT);
   const [participants, setParticipants] = useState<Participant[] | null>(null);
+  /** FR-677: the likely pairs the service says (only while the project is unlocked); nothing is merged. */
+  const [pairs, setPairs] = useState<LikelyPair[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [consents, setConsents] = useState<ConsentRecord[]>([]);
   const [complete, setComplete] = useState(true);
@@ -172,6 +174,7 @@ export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = F
       );
       if (!reads.settled(outer)) return;
       setParticipants(p.participants);
+      setPairs(p.likelyPairs ?? []);
       setSessions(s.sessions);
       setConsents(c.consents);
       setComplete(p.complete && s.complete && c.complete);
@@ -327,6 +330,13 @@ export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = F
           Add participant
         </button>
         <p className="ao-hint">Each participant gets the next code (P-001, P-002, …). A code is never changed or given to anyone else; identifying details stay out of citations and file names.</p>
+        {pairs.map(([a, b]) => (
+          <p key={`${a.code} ${b.code}`} role="note" className="ao-hint">
+            <UserText>{a.code}</UserText> (<UserText>{a.name}</UserText>) and <UserText>{b.code}</UserText> (<UserText>{b.name}</UserText>) may be the same person: their
+            names differ only in accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and
+            consent records; nothing has been merged, and this screen cannot merge them.
+          </p>
+        ))}
       </Section>
 
       <Section title="Sessions" headingRef={sessionsHeading}>

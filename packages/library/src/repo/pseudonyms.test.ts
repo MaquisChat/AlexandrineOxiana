@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { encryptBytes } from "./io.js";
 import type { Tx } from "./mutate.js";
-import { assignCodes, creatorKey, participantCodeOf, participantNames } from "./pseudonyms.js";
-import { projectDataKey, pseudonymCodeFor } from "./repo.js";
+import { assignCodes, creatorKey, participantCodeOf, participantNames, participantWholeNames } from "./pseudonyms.js";
+import { likelyParticipantPairs, projectDataKey, pseudonymCodeFor } from "./repo.js";
 import type { ProjectJson } from "./state.js";
 
 /** `assignCodes` on its own: a project holding the participants of `codes`, and a recording change. */
@@ -177,5 +177,36 @@ describe("FR-699 (a): the Turkish I's are alike only where text is matched; who 
     expect(participantCodeOf(map, "IŞIK")).toBeUndefined();
     expect(participantCodeOf(map, "ISIK")).toBe("P-002");
     expect(participantCodeOf(map, "ışık")).toBe("P-001");
+  });
+});
+
+describe("FR-677: the likely pairs of a project's participants are said where the names are; nothing is merged", () => {
+  let kit: Kit;
+  beforeEach(async () => {
+    kit = await makeKit("ao-pairs-");
+  });
+  afterEach(async () => {
+    await kit.close();
+  });
+
+  it("a participant's whole names from its details: a full name, a handle, and first and last name joined; never a part alone", () => {
+    const p: Participant = { id: newId(), projectId: newId(), code: "P-001", consentIds: [], details: { fullName: "Lucía Fernández", firstName: "Lucía", lastName: "Fernández", handle: "@lucia.f", phone: "600" } };
+    expect(participantWholeNames([p])).toEqual([["Lucía Fernández", "P-001"], ["@lucia.f", "P-001"], ["Lucía Fernández", "P-001"]]);
+  });
+
+  it("two creators whose names differ only in accents, and a handle against a name: two participants, said as pairs; nothing is changed", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    await addSource(kit, p, { type: "interview", title: "One", identifiable: true, creators: [{ role: "interviewee", given: "Lucía", family: "Fernández" }] });
+    await addSource(kit, p, { type: "interview", title: "Two", identifiable: true, creators: [{ role: "interviewee", given: "Lucia", family: "Fernandez" }] });
+    await addSource(kit, p, { type: "social-post", title: "Three", identifiable: true, creators: [{ role: "uploader", literal: "@maria.cocina", handle: "@maria.cocina" }] });
+    await addSource(kit, p, { type: "interview", title: "Four", identifiable: true, creators: [{ role: "interviewee", given: "Maria", family: "Cocina" }] });
+    await addSource(kit, p, { type: "interview", title: "Five", identifiable: true, creators: [{ role: "interviewee", given: "Maria", family: "Lopez" }] });
+    const before = await kit.repo.getFieldwork(p.id);
+    expect(before.participants.map((x) => x.code)).toEqual(["P-001", "P-002", "P-003", "P-004", "P-005"]);
+    expect(await likelyParticipantPairs(kit.repo, p.id, before.participants)).toEqual([
+      [{ code: "P-001", name: "Lucía Fernández" }, { code: "P-002", name: "Lucia Fernandez" }],
+      [{ code: "P-003", name: "@maria.cocina" }, { code: "P-004", name: "Maria Cocina" }],
+    ]);
+    expect((await kit.repo.getFieldwork(p.id)).participants).toEqual(before.participants);
   });
 });

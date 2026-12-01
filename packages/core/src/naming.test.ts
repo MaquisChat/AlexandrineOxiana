@@ -9,7 +9,7 @@ import {
   sourceFolderName,
   withCollisionSuffix,
 } from "./naming.js";
-import { creatorNameTexts, mergeHits, scrubNames, type Hit } from "./participant-names.js";
+import { creatorNameTexts, likelyPairs, mergeHits, scrubNames, type Hit } from "./participant-names.js";
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
@@ -876,5 +876,30 @@ describe("FR-699 (a): where text is matched against a name, the Turkish I, İ, �
       expect(pseudonymize("DAVID talks", map)).toBe("P-001 talks");
       expect(pseudonymize("DÁVID talks", map)).toBe("P-002 talks");
     }
+  });
+});
+
+describe("FR-677: participants whose names fold alike are said as likely pairs; nothing is merged", () => {
+  const pair = (a: [string, string], b: [string, string]) => [{ code: a[1], name: a[0] }, { code: b[1], name: b[0] }];
+
+  it("the entry's two pairs: accents, and a handle against a name", () => {
+    expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"]])).toEqual([pair(["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"])]);
+    expect(likelyPairs([["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"]])).toEqual([pair(["@maria.cocina", "P-003"], ["Maria Cocina", "P-004"])]);
+    // Voicing marks, and an older library's "김 민수" / "김민수".
+    expect(likelyPairs([["ハナコ", "P-005"], ["バナコ", "P-006"]])).toHaveLength(1);
+    expect(likelyPairs([["김 민수", "P-007"], ["김민수", "P-008"]])).toHaveLength(1);
+  });
+
+  it("three alike: each pair once", () => {
+    expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"], ["LUCIA FERNÁNDEZ", "P-003"], ["Lucía Fernández", "P-001"]])).toEqual([
+      pair(["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-002"]),
+      pair(["Lucía Fernández", "P-001"], ["LUCIA FERNÁNDEZ", "P-003"]),
+      pair(["Lucia Fernandez", "P-002"], ["LUCIA FERNÁNDEZ", "P-003"]),
+    ]);
+  });
+
+  it("no pair for names that merely share a first name, nor for one participant's two spellings", () => {
+    expect(likelyPairs([["Maria Cocina", "P-001"], ["Maria Lopez", "P-002"], ["Maria", "P-003"]])).toEqual([]);
+    expect(likelyPairs([["Lucía Fernández", "P-001"], ["Lucia Fernandez", "P-001"]])).toEqual([]);
   });
 });

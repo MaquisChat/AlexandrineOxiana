@@ -75,6 +75,33 @@ export function participantNames(
   return out;
 }
 
+/** A detail key that holds a part of a name (a given, middle or family name), not a whole one (FR-677). */
+const GIVEN_KEY = /first|given|fore/iu;
+const FAMILY_KEY = /last|family|sur/iu;
+const MIDDLE_KEY = /middle/iu;
+
+/**
+ * FR-677: each participant's WHOLE names from its details (name → code): a detail whose key names the person
+ * (`NAME_KEY`) and is not a part of a name ("fullName", "handle", "username" …), and a first and a last name joined.
+ * A part alone ("Lucía") is never one: two people who share a first name are not a likely pair.
+ */
+export function participantWholeNames(participants: readonly Participant[]): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const p of participants) {
+    let given: string | undefined;
+    let family: string | undefined;
+    for (const [k, v] of Object.entries(p.details ?? {})) {
+      const t = v.trim();
+      if (!NAME_KEY.test(k) || !t) continue;
+      if (GIVEN_KEY.test(k)) given ??= t;
+      else if (FAMILY_KEY.test(k)) family ??= t;
+      else if (!MIDDLE_KEY.test(k)) out.push([t, p.code]);
+    }
+    if (given && family) out.push([`${given} ${family}`, p.code]);
+  }
+  return out;
+}
+
 /**
  * Next free `P-NNN` code: one past the highest numeric code ever given — of the participants, the
  * retired codes of deleted ones and the pseudonym map's codes (`taken`), so none is reissued (R117 C1).

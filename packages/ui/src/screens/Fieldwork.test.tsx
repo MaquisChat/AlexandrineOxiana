@@ -830,3 +830,47 @@ describe("R362 h: a consent's scope typed in an encrypted project", () => {
     });
   }
 });
+
+describe("FR-677: likely pairs of participants are said; nothing is merged", () => {
+  const PAIR = [
+    [
+      { code: "P-001", name: "Lucía Fernández" },
+      { code: "P-002", name: "Lucia Fernandez" },
+    ],
+    [
+      { code: "P-003", name: "@maria.cocina" },
+      { code: "P-004", name: "‮anicoc airam" },
+    ],
+  ];
+  const withPairs = (likelyPairs: unknown) =>
+    server.use(http.get(P("/participants"), () => HttpResponse.json({ participants: db.participants, complete: true, ...(likelyPairs === undefined ? {} : { likelyPairs }) })));
+
+  it("one note per pair, naming both codes and both names, each name isolated through UserText", async () => {
+    db.participants = ["P-001", "P-002", "P-003", "P-004"].map((code) => ({ id: id(), code, consentIds: [] }));
+    withPairs(PAIR);
+    render(<Fieldwork api={makeApi()} projectId={PID} />);
+    const notes = await within(await screen.findByRole("region", { name: "Participants" })).findAllByRole("note");
+    expect(notes).toHaveLength(2);
+    expect(notes[0]!.textContent).toBe(
+      "P-001 (Lucía Fernández) and P-002 (Lucia Fernandez) may be the same person: their names differ only in accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and consent records; nothing has been merged, and this screen cannot merge them.",
+    );
+    for (const name of ["Lucía Fernández", "Lucia Fernandez", "@maria.cocina", "‮anicoc airam"]) {
+      const el = within(section("Participants")).getByText(name);
+      expect(el.getAttribute("dir")).toBe("auto");
+    }
+    expect(db.calls).toEqual([]);
+  });
+
+  it("no pair, or a reply without the field: no note", async () => {
+    db.participants = [{ id: id(), code: "P-001", consentIds: [] }];
+    withPairs([]);
+    const { unmount } = render(<Fieldwork api={makeApi()} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Participants" })).findByText("P-001");
+    expect(within(section("Participants")).queryAllByRole("note")).toEqual([]);
+    unmount();
+    withPairs(undefined);
+    render(<Fieldwork api={makeApi()} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Participants" })).findByText("P-001");
+    expect(within(section("Participants")).queryAllByRole("note")).toEqual([]);
+  });
+});
