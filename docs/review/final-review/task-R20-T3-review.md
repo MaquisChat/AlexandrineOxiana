@@ -59,3 +59,43 @@ SourceWaitNotice 14 passed; App 17; reachability 3; routes/reader.find 22; route
 - How VoiceOver in WebKit announces the region filling, and the look of the shown notice in a real window (no screenshot taken).
 - The real service's `source.wait` / `sourceWait` (T2 is not built): the tests mock the shapes of T2's "Produces".
 - WebKit's per-host connection limit beyond what the one browser run shows.
+
+## Second look (after 46d7068)
+
+### Verdict: READY
+
+No new Critical or Important finding. 3 new Minors, below.
+
+### What holds (each checked with my own probe, mutation or run)
+
+- **I1.** The fix's 12 focus cases plus the heading case are in `SourceWaitNotice.test.tsx:342-407`. They cover four ways the button leaves (N3, the file answered, `open: false`, a lost stream), each with focus on the button, on another control and on the body. With the call to `focusAfter` removed (`:109`), the 4 "on the button" cases and the heading case fail. Focus is never put in the live region.
+  - **A modal dialog open** (probe: the root made `inert`, focus inside a portalled `role="dialog"`, then the notice goes): focus stays on the dialog's button. The move happens only when the button itself held focus, and while a dialog is open the screens' dialogs make the root inert and keep focus inside, so focus is never pulled out of a dialog.
+  - **Focus on the button when the root becomes inert without focus moving** (probe): focus goes to "Back to library" behind the inert root. A real browser refuses focus on an inert element, so focus would fall to the body. No dialog in the code opens without moving focus in (DialogShell, ReasonDialog, PendingWritesDialog, Capture), so this cannot happen today.
+- **I2.**
+  - The three sentences:
+    - the service's own words through `errorText`;
+    - "The library service could not be reached." after a network error;
+    - "Waiting could not be stopped." for any other failure.
+  - Cleared on another wait id, on a change of `stopping`, when the wait ends, when the stream is lost and on a new press. Each case is tested; with `setFailed` turned into a no-op, all 8 tests fail.
+  - A late failure of wait A shows nothing over wait B: tested, and the rejection's guard checks both `askedRef` and `waitRef`.
+  - **N3 and the failure never show together.** The failure is rendered only inside the wait branch (`:231`) and N3 only when there is no wait. A failure that arrives after N3 is dropped by the guard, because `waitRef` is then undefined. If a failed request in fact stopped the wait, the later `given-up` says nothing (the window's "asked" mark was cleared by the failure): the notice just goes. Nothing contradicts itself.
+- **M2 and M3.**
+  - With `offerAgain`'s id check removed (`:182`), both "answers that come late" cases fail.
+  - With `quietWithinMs` dropped from the loop, "the quiet limit" fails after 3 s.
+- **M4.** `governance.tsx:48` and `reader.tsx:81` now read `LISTEN_AGAIN_MS = STREAM_LISTEN_AGAIN_MS`, and `Library.tsx:424` uses `STREAM_LISTEN_AGAIN_MS`; the constant is `2_000` (`client.ts:139`). Nothing else changed in those files. Their test files pass: routes/governance 26, governance.firstReads 37, routes/reader 13, reader.firstReads 7, reader.find 22, routes/library 15, and Library 53, firstReads 18, dismiss 4, notices 4, reader 9, recheck 12, zotero 15.
+- **M5.** `msw-extension.ts` imports `openSilentEvents`; ExtensionPairing 72 passed.
+- **M6.** `.ao-banner.ao-source-wait { margin: var(--space-2) var(--space-3) }` uses tokens only, and two classes outrank `.ao-banner`'s margin. The empty region still has no class.
+- **App test.** "Back to library" is focused before the notice appears, and the test asserts it keeps focus, so the assertion can now fail.
+- **Runs** (single files, `nice -n 10`): SourceWaitNotice 39/39, App 17, reachability 3, reader.find 22, reader 13, tools 10, transcript 4, About 18, ExtensionPairing 72, FindAcquire 236, NewProject.outcome 26, SearchSources 42, WatchedFolders 66, YourLibrary 60, ZoteroSync 61; all passed. `@ao/ui typecheck` clean; `lint:css` clean; `lint:colours` ok; `git status --short` empty. No browser run (not asked for).
+
+### Minor (new)
+
+- **M7. `focusAfter` tries one candidate and never checks that it took focus** (`SourceWaitNotice.tsx:52-70`). The selector matches elements a browser will not focus: `[hidden]`, `display: none`, inside an `inert` subtree or a closed `<dialog>`, `input[type=hidden]`, and `aria-hidden` with `tabindex=0`.
+  - In jsdom (probe): with an `input type="hidden"` as the first match, focus fell to BODY although "Back to library" followed it.
+  - jsdom also focuses `[hidden]`, `display:none`, inert and closed-dialog elements that a real browser would refuse, which again leaves the body.
+  - Today the first match after the notice is always visible: "Back to library" on every `back: true` route, and the library header's first button on the library route. So the fault is latent, not live.
+  - Smallest fix: walk the candidates in order, skip `el.closest("[hidden],[inert],dialog:not([open]),[aria-hidden='true']")` and `input[type=hidden]`, call `el.focus({ preventScroll: true })`, and stop at the first one where `document.activeElement === el`; only then fall back to the heading.
+- **M8. The move can scroll the page.** `next.focus()` and `home.focus()` are called without `{ preventScroll: true }`. If the person pressed "Stop waiting" and then scrolled down, focus moving to "Back to library" when N3 appears jumps the page back to the top. jsdom cannot show this; it is from reading. Fix: `focus({ preventScroll: true })`.
+- **M9. Stray `tabindex` and an unbounded search.**
+  - The heading fallback leaves `tabindex="-1"` on the `h1` for good. Probe: it was still there after blur. It is harmless to screen readers (role and level are unchanged), but the heading now takes focus on a mouse click and may show a focus ring. Fix: remove it on `blur` (once) when the script added it.
+  - The search runs over the whole `document`, not the current screen. Probe: with nothing focusable left in the screen, focus went into a portal appended to `<body>` after `#root`. Fix: restrict the search to `region.parentElement` (the App's root).

@@ -141,3 +141,113 @@ None. Only tests were added, with a `symlink` import in `library-place-routes.te
 - browser-extension `Popup.test.tsx`: 58 passed. `api.test.ts`: 29 passed.
 - Typecheck: shared, library, library-service, ui, browser-extension all clean.
 - No CSS changed.
+
+## Fix round (R745)
+
+Same worktree and branch (`r20-c-notes`), on 1a71aa6. Eight commits, one per item: 4e05463, 55c5db4, 895125b, c4c2609, 828a101, fe4db1d, 215db43, 1f83a87 (head). Not pushed. `git status --short` is empty.
+
+### 1. FR-672: the advice is true (4e05463)
+- `packages/shared/src/api/governance.ts`:
+  - `GOVERNANCE_UNMET_LINES.encryption` (:51) has the new words.
+  - `GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE` (:55) is the line used when both rules are unmet.
+  - `governanceUnmetLines(unmet)` (:58) puts the "encryption" line first, chooses the "pseudonymize-names" variant, and leaves out kinds it does not know.
+- `packages/ui/src/screens/GovernanceSettings.tsx:689` renders `governanceUnmetLines(unmet)`.
+- Tests:
+  - `GovernanceSettings.test.tsx`, "FR-672 (R745 1): both unmet …": the encryption line comes first even when the answer lists the kinds the other way round, and no line says "change … below". **Failed first.**
+  - `GovernanceSettings.test.tsx`, "… only pseudonymised names unmet …": the line advises the change; the save succeeds and the note goes.
+  - `server.test.ts`, "R745 1: both unmet (an empty file) …": three rules saves are refused, as the review probed:
+    - encryption made optional alone: 400, "This project contains identifiable data and pseudonymizes file names; that needs an encrypted project";
+    - both changes: 403 POLICY_DENIED with the encryption reason;
+    - names alone: 400 with the encryption reason.
+    After them, `unmet` is unchanged.
+  - `server.test.ts`, "R745 1: only pseudonymised names unmet …": the save answers 200 with `unmet: []`.
+  - The service's two tests pin behaviour that already existed, so they passed from the start.
+- **Existing test changed:** this batch's own "FR-672: readable rules this project cannot meet: … gone after a save that meets them". It mocked a save that the real service refuses, so it was replaced by the two tests above.
+
+### 2. FR-707's sentence (55c5db4)
+- `LIBRARY_CLOUD_FOLDER_TEXT` (`packages/shared/src/api/library-place.ts:27`) now has the ruled words.
+- Test: `packages/shared/src/shared.test.ts`, "FR-707 (R745 2) …", pins the sentence word for word. **Failed first.**
+
+### 3. FR-707: the note does not depend on the room look (895125b)
+- **Way chosen: the screen keeps a cloud answer for the path it was given for.** The route is unchanged.
+  - The alternative needed a second request. That would mean a new route, a new client method, and a default handler in `test/service.ts`, which another branch is changing.
+- `LibraryChooser.tsx`:
+  - :143 empties the note when the box changes, so a note is never shown for a path it was not given for.
+  - :174 shows it on a cloud answer for the current path.
+  - A room look that then fails, does not answer in time, or answers without the field no longer empties it. The limit and error branches are back to their ed9d4b6 form.
+- Tests in `LibraryChooser.test.tsx` ("the room's line over time"), on fake timers:
+  - "R745 3: … room look asked again and held past its limit: the note still shows" (**failed first**);
+  - "… room look failing: the note still shows" (**failed first**);
+  - "… a first answer held past its limit that says cloud, when it comes, shows the note" (a guard; it passed);
+  - "… gone when the box changes, and an answer for an older path is dropped" (**failed first**: before the fix, the note stayed for another path).
+- **Limit:** if the very first request never answers at all, nothing can say "cloud". This happens only when the service does not answer. The route itself always answers within FOLDER_ROOM_LOOK_MS, because both looks are bounded.
+
+### 4. FR-707: a folder merely named "Dropbox" (c4c2609)
+- Test: `library-place-routes.test.ts`, "FR-707 (R745 4) …". These paths all give no `cloudSynced`:
+  - `/Volumes/X/Dropbox` and a folder below it;
+  - a real `…/Volumes/X/Dropbox` folder outside home;
+  - `~/Research/Dropbox`.
+- It passed from the start, because the fault does not exist.
+- Mutation check: making `location.ts` match any segment named "Dropbox" made it fail. The file was restored.
+
+### 5. Move plan in plain words (828a101)
+- `STORAGE_WORDS` and `storageWords` moved, unchanged, from `core/src/governance/engine.ts` to `core/src/governance/schema.ts:25-33`, beside `RESIDENCY_KINDS`. The UI already imports that subpath, so there is still one copy. The engine imports them from there.
+- `MoveLibrary.tsx:341` now reads "{n} files, {size}, to {words}." For example: "120 files, 4.8 MB, to a cloud-synced folder."
+- Test: `MoveLibrary.test.tsx`, "R745 5 …", covers every kind in `RESIDENCY_KINDS`; no "of kind" and no “ remain. **Failed first.**
+- The engine's sentences are unchanged: `engine.test.ts` 144 and `move.test.ts` 152 pass.
+- **Existing tests changed:**
+  - No unit test asserted the raw word.
+  - The only test that did is the end-to-end step `e2e/maintenance.spec.ts:79`, "the plan: …". Its regex `/files, .* MB, to a destination of kind/` became `/files, .* MB, to /`. It was not run, as instructed.
+- Every kind the plan can carry has words.
+
+### 6. The refusal reason lives once (fe4db1d)
+- `backup.ts:1297` and `governance-edit.ts:156` now use `GOVERNANCE_NEEDS_ENCRYPTION_REASON`. The words are unchanged byte for byte: the existing exact assertions in `backup-governed.test.ts` still pass.
+- Test: `backup-governed.test.ts`, "R745 6 …": the literal appears in none of `backup.ts`, `governance-edit.ts` or `mutate.ts`, and each names the constant. **Failed first.**
+- Left as it is: `repo/projects.ts:111` has a different sentence ("Governance requires encryption at rest; enable encryption for this project"). It is not the same reason.
+
+### 7. Popup (215db43)
+- `Popup.tsx`:
+  - `readableWithoutCapture` (:60) and the `readableWithout` state (:73, set at :162 and :359).
+  - The general line is shown only when no project allows capture AND (some project's readable rules do not allow it, OR no project's rules are unreadable). So with no project at all, the line is shown as before.
+- Tests in `Popup.test.tsx`:
+  - "R745 7: every project that cannot be captured into has rules that cannot be read …" (**failed first**);
+  - "… two such projects, and one that allows capture …" (guard);
+  - "… one project's readable rules do not allow browser capture: the general line is shown …" (guard);
+  - "… no project at all …" (guard).
+- **Existing test changed:** this batch's own "the only project: named so, beside the line that no project allows capture" asserted the line this item removes. It was replaced by the first test above.
+
+### 8. Two tests that waited on the real clock (1f83a87)
+- **`ReviewQueue.test.tsx`, "FR-673: readable rules: no such note"**:
+  - The project now has readable pseudonymising rules and a title taken from a file name. The test waits for the file-name flag, which appears only once the rules' answer is set, and then asserts the absence. The 50 ms sleep is gone.
+  - Mutation check: showing the note as soon as any policy is read makes it fail.
+- **`ReviewQueue.lookUp.test.tsx`, "off until the time comes, then ready by itself"**:
+  - The component takes its time from `Date.now()` and `setTimeout` (`useLookUpOffer`, `ReviewQueue.tsx:2511`), and fake timers drive both, so no product code changed.
+  - The test runs on faked setTimeout, clearTimeout and Date, with a named time an hour ahead. It waits for the load with `vi.waitFor`, which moves the fake clock in 20 ms steps.
+  - It asserts the same states: off with "Look up again (after …)" and `aria-disabled`; still off 1 ms before the named time; then ready "Look up again", the same button, not disabled, 50 ms after it.
+  - Mutation check: a timer at +5000 ms instead of +50 ms makes it fail.
+- **Existing tests changed:** both of these, as the ruling asks.
+
+### Sentences as they now read
+- FR-672 lead: "This project cannot meet its own rules."
+- "encryption": "Governance requires encryption at rest, but this project is not encrypted. The app therefore refuses captures, imports, backups and most other changes in this project, and it refuses a change to these rules as well. A project cannot be encrypted after it is made: to go on, make a new project that is encrypted and keep your sources there."
+- "pseudonymize-names", encryption met: "Pseudonymized names need the encrypted pseudonym map, but this project is not encrypted. Until that changes, the app refuses every file a capture or an import would add to this project. To go on, change “Pseudonymise file and folder names” below, or keep your sources in a new project that is encrypted."
+- "pseudonymize-names", encryption also unmet: "Pseudonymized names need the encrypted pseudonym map, but this project is not encrypted. The app therefore refuses every file a capture or an import would add to this project."
+- FR-707: "That folder is cloud-synced: what is kept in it is copied to the cloud service. By default, a project's rules do not allow its data in such a place, and its backups there would be refused. Choose a folder on this computer's disk or on an external drive instead."
+- Move plan: "{n} files, {size}, to this computer's disk / a removable drive / a network drive / a cloud-synced folder / your own server / a cloud service." These are the engine's existing words.
+
+### NEEDS A RULING
+- Item 5: the plan's type is a string, so a kind outside `RESIDENCY_KINDS` would show the engine's existing fallback `storage of kind "…"`. Only a different service could send such a kind; the current one cannot. Is the fallback acceptable, or should such a plan line say something else?
+
+### Runs (single files, `nice -n 10`)
+- ui:
+  - GovernanceSettings 90, .backup 6, .certificates 21, governance.firstReads 37
+  - LibraryChooser 30, .shell 4, .firstRead 7, .lostCreate 2, .notices 5
+  - MoveLibrary 38
+  - ReviewQueue 130, .lookUp 31, .firstReads 19, .look 18, ProjectReviewQueue 26
+- shared: shared.test 15.
+- core: engine 144, merge 55, profiles 8, loosen 13.
+- library: backup-governed 23, backup 23, repo/repo 61, service-support 31, move 152, library-place 19.
+- library-service: server.test 166 passed, 1 skipped; library-place-routes 10.
+- browser-extension: Popup 61, api 29.
+- Typecheck exits 0 for shared, core, library, library-service, ui and browser-extension. `lint:css` and `lint:colours` exit 0.
+- During development, one run hung until its time limit. That was my own first fake-timer attempt at the lookUp test, and it was replaced.
