@@ -657,6 +657,8 @@ export class ZoteroApi {
       return { path: e.path };
     } catch (err) {
       if (this.signal.aborted) throw this.signal.reason ?? err;
+      // FR-701 (iv): a full disk while unpacking stops the batch too; the item is never brought in without its file.
+      if (isDiskFull(err)) throw err;
       return note(ZOTERO_WEB_FILE_NOTES.failed);
     } finally {
       await fsp.rm(target, { force: true });

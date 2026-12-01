@@ -33,6 +33,42 @@ import {
 } from "./zotero-web.js";
 import { FakeZotero, guardNetwork, type FakeResponse } from "../../tests/zotero/fake-zotero.js";
 
+/**
+ * FR-701 (iv): a full disk at the seams the download uses. `failWrite`: the next file written (createWriteStream) whose
+ * path holds this text fails with ENOSPC on its first chunk. `failUnpack`: the next unpacking of a compressed file fails
+ * with ENOSPC. Both pass everything through while unset.
+ */
+const full = vi.hoisted(() => ({
+  failWrite: undefined as string | undefined,
+  failUnpack: false,
+  error: () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", syscall: "write" }),
+}));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const { Writable } = await import("node:stream");
+  const createWriteStream = ((p: unknown, ...rest: unknown[]) => {
+    if (full.failWrite && String(p).includes(full.failWrite)) {
+      full.failWrite = undefined;
+      return new Writable({ write: (_c, _e, cb) => cb(full.error()) });
+    }
+    return (real.createWriteStream as (...a: unknown[]) => unknown)(p, ...rest);
+  }) as typeof real.createWriteStream;
+  return { ...real, default: { ...real, createWriteStream }, createWriteStream };
+});
+vi.mock("../extract/zip.js", async (orig) => {
+  const m = await orig<typeof import("../extract/zip.js")>();
+  return {
+    ...m,
+    extractArchive: async (...a: Parameters<typeof m.extractArchive>) => {
+      if (full.failUnpack) {
+        full.failUnpack = false;
+        throw full.error();
+      }
+      return m.extractArchive(...a);
+    },
+  };
+});
+
 const FAST = 2 ** 10;
 const KEY = "AbCdEfGh0123456789zyxwvu";
 const API = "https://api.zotero.org";
@@ -65,6 +101,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  full.failWrite = undefined;
+  full.failUnpack = false;
   // One way only (Global Constraints): every request this test made, to a stand-in or through the plain
   // mock agent, was a GET. Checked at the end of EVERY test, not once.
   const methods = [...fakes.flatMap((z) => z.requests.map((r) => r.method)), ...(agent.getCallHistory()?.calls() ?? []).map((c) => c.method)];
@@ -598,6 +636,74 @@ describe("zoteroWebAdapter", () => {
     expect(isDiskFull(err)).toBe(true);
     expect(out).toEqual([]);
     expect(file).not.toHaveBeenCalled();
+  });
+
+  describe("the other ways too little room stops the scan as a full disk (FR-701 iv)", () => {
+    /** One article with one PDF attachment `att`, its file served from the storage host with its stated length. */
+    async function serveOne(att: string): Promise<void> {
+      const pdf = await buildPdf({ extra: att });
+      serveItems(
+        [
+          article(`${att.slice(0, 7)}P`, "No room"),
+          { key: att, version: 5, data: { key: att, version: 5, itemType: "attachment", parentItem: `${att.slice(0, 7)}P`, linkMode: "imported_file", contentType: "application/pdf", filename: "x.pdf", tags: [] } },
+        ],
+        8,
+      );
+      serveCollections([]);
+      serveTagColors();
+      agent.get(API).intercept({ path: `/users/42/items/${att}/file`, method: "GET" }).reply(302, "", { headers: { location: `${STORAGE}/${att}` } });
+      agent.get(STORAGE).intercept({ path: `/${att}`, method: "GET" }).reply(200, pdf, { headers: { "content-type": "application/pdf", "content-length": String(pdf.length) } });
+    }
+    /** The scan's items, and what ended it (undefined: it finished). */
+    async function scanEnds(opts: Partial<ZoteroWebOptions>, dispatcher: Dispatcher = agent): Promise<{ out: ScanItem[]; err: unknown }> {
+      const a = zoteroWebAdapter({ libraryType: "user", libraryId: "42", dispatcher, sleep: async () => {}, ...opts });
+      const out: ScanItem[] = [];
+      const work = join(tmp, "work");
+      await mkdir(work, { recursive: true });
+      const err = await (async () => {
+        for await (const i of a.scan(new AbortController().signal, { workDir: async () => work })) out.push(i);
+      })().then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      return { out, err };
+    }
+    const MARGIN = 64 * 1024 * 1024;
+    /** The downloaded files left in the work folder. */
+    const pdfsLeft = async () => (await readdir(join(tmp, "work"), { recursive: true })).filter((n) => n.endsWith(".pdf"));
+    const storageAsked = (att: string) => (agent.getCallHistory()?.calls() ?? []).filter((c) => c.origin === STORAGE && c.path === `/${att}`).length;
+
+    it("the file's stated length above the free room less the margin: the scan ends as a full disk, the item is not yielded, nothing is written", async () => {
+      await serveOne("LENGTHA1");
+      // Enough for the check before the download (the margin), not for the margin and the stated length together.
+      const { out, err } = await scanEnds({ freeSpace: async () => MARGIN + 10 });
+      expect(isDiskFull(err)).toBe(true);
+      expect(out).toEqual([]);
+      expect(storageAsked("LENGTHA1")).toBe(1);
+      expect(await pdfsLeft()).toEqual([]);
+    });
+
+    it("a full disk while the file is written: the scan ends as a full disk, the item is not yielded, the part written is removed", async () => {
+      await serveOne("WRITEAT1");
+      full.failWrite = "WRITEAT1";
+      const { out, err } = await scanEnds({ freeSpace: async () => 1e12 });
+      expect(full.failWrite).toBeUndefined(); // the write was made, and failed
+      expect(isDiskFull(err)).toBe(true);
+      expect(out).toEqual([]);
+      expect(await pdfsLeft()).toEqual([]);
+    });
+
+    it("a full disk while a compressed file is unpacked: the scan ends as a full disk; the item is never brought in without its file", async () => {
+      const z = newFake();
+      await setSecret("zotero-api-key", z.key);
+      const parent = z.addItem("user:42", { itemType: "journalArticle", title: "Zipped, no room" });
+      z.addItem("user:42", { itemType: "attachment", contentType: "application/pdf", filename: "z.pdf" }, { parent, file: { bytes: await buildPdf({ extra: "zipped" }), compressed: true } });
+      full.failUnpack = true;
+      const { out, err } = await scanEnds({ freeSpace: async () => 1e12 }, z.agent);
+      expect(full.failUnpack).toBe(false); // the unpacking was tried, and failed
+      expect(isDiskFull(err)).toBe(true);
+      expect(out.filter((i) => i.key === `zotero:${parent}`)).toEqual([]);
+    });
   });
 
   it("a compressed file is unpacked and its MD5 checked after decompression (a mismatch is tried 3 times, then noted)", async () => {
