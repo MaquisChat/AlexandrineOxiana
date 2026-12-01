@@ -105,13 +105,30 @@ type FirstRead = "projects" | "collections" | "sources";
 export const SOURCE_PAGE_SIZE = 100;
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
 
+/** FR-783 (R735 ruling 7, word for word): a file let go by "Stop attaching" (outcome `cancelled` with no reason). */
+export const ATTACH_STOPPED_TEXT = "Attaching was stopped before this file was added.";
+
+/** The attach in hand: its project, the page's id for it (FR-783), and whether its stop was asked. */
+interface AttachRun {
+  projectId: string;
+  attachId: string;
+  stopAsked: boolean;
+}
+
+/**
+ * The page's id for one attach (R735 ruling 5): 16 random bytes as hex, from `crypto.getRandomValues` (not
+ * `crypto.randomUUID`, which needs a secure context the shell's address may not be). Fits the route's /^[A-Za-z0-9-]{8,64}$/.
+ */
+const newAttachId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+
 const OUTCOME_TEXT: Record<AttachOutcome["outcome"], string> = {
   created: "Added as a new source",
   attached: "Added to an existing source",
   duplicate: "Already in the library",
   "needs-review": "Stored; it",
   failed: "Not added",
-  // Said in its own sentence (ATTACH_CLOSED_TEXT, below); never shown on its own.
+  // With a reason (the library's closing): said in its own sentence (ATTACH_CLOSED_TEXT, below). With none (FR-783, the
+  // person's "Stop attaching"): "Not added: " and ATTACH_STOPPED_TEXT.
   cancelled: "Not added",
 };
 
@@ -139,6 +156,20 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   /** "Resolve…" (R27) is open; focus goes back to the button that opened it. */
   const [resolving, setResolving] = useState<{ from: HTMLElement | null } | null>(null);
   const [attaching, setAttaching] = useState(false);
+  /** FR-783: "Stop attaching" was pressed for the attach in hand (it reads "Stopping…"). */
+  const [stopping, setStopping] = useState(false);
+  /**
+   * R738 M3: a failed stop's sentence, kept apart from the screen's `error` and shown only while that attach is in hand, so
+   * that it goes with its attach and can never clear a sentence that came from anything else.
+   */
+  const [stopError, setStopError] = useState<string | undefined>();
+  /** R738 M4: focus was on a control of the drop zone (which the attach disables or removes) when the attach began. */
+  const focusToStop = useRef(false);
+  const attachRun = useRef<AttachRun | undefined>(undefined);
+  const stopAttachButton = useRef<HTMLButtonElement>(null);
+  const attachedList = useRef<HTMLUListElement>(null);
+  /** Where focus goes when the attach ends, if it was on "Stop attaching": its outcomes, or (after a failure) the drop zone. */
+  const focusAfterAttach = useRef<"outcomes" | "drop" | undefined>(undefined);
   const [error, setError] = useState<string | undefined>();
   const [sourcesError, setSourcesError] = useState<string | undefined>();
   const [loadingMore, setLoadingMore] = useState(false);
@@ -729,18 +760,81 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   };
 
   const attach = async (paths: string[]) => {
-    if (!projectId || readOnly || locked) return;
+    // One attach at a time: the drop zone is disabled while one runs; this also holds between a drop and that render.
+    if (!projectId || readOnly || locked || attachRun.current) return;
+    const run: AttachRun = { projectId, attachId: newAttachId(), stopAsked: false };
+    attachRun.current = run;
+    // Read now, before the render that disables the drop zone (or closes its typed paths' form) loses that focus.
+    focusToStop.current = !!document.activeElement?.closest(".ao-drop");
+    setStopping(false);
+    setStopError(undefined);
     setAttaching(true);
     setError(undefined);
+    let answered = false;
     try {
-      setOutcomes(await api.sources.attach(projectId, paths));
-      refresh();
+      const items = await api.sources.attach(projectId, paths, undefined, run.attachId);
+      // R738 M1: nothing is set once the screen has been left (the attach itself goes on in the service).
+      if (mounted.current) {
+        setOutcomes(items);
+        answered = true;
+        refresh();
+      }
     } catch (err) {
-      fail(err, "The files could not be attached.");
+      if (mounted.current) fail(err, "The files could not be attached.");
     } finally {
-      setAttaching(false);
+      attachRun.current = undefined;
+      if (mounted.current) {
+        // Focus on "Stop attaching" (gone with the attach) goes to what the attach answered, not to the page's body.
+        const onStop = !!stopAttachButton.current && document.activeElement === stopAttachButton.current;
+        focusAfterAttach.current = onStop ? (answered ? "outcomes" : "drop") : undefined;
+        setStopping(false);
+        setStopError(undefined);
+        setAttaching(false);
+      }
     }
   };
+
+  /**
+   * FR-783 "Stop attaching" (R735 ruling 4 a): asks the service to stop the attach in hand; its own request then answers
+   * file by file. One request however often it is pressed; an answer that comes after the attach ended is dropped. Leaving
+   * the screen does not stop the attach (as before).
+   */
+  const stopAttach = () => {
+    const run = attachRun.current;
+    if (!run || run.stopAsked) return;
+    run.stopAsked = true;
+    setStopping(true);
+    api.sources
+      .stopAttach(run.projectId, run.attachId)
+      .then(({ stopped }) => {
+        if (!mounted.current || attachRun.current !== run || stopped) return;
+        // The service knew no running attach by this id: nothing was stopped, so the button is offered again.
+        run.stopAsked = false;
+        setStopping(false);
+      })
+      .catch((err: unknown) => {
+        if (!mounted.current || attachRun.current !== run) return;
+        run.stopAsked = false;
+        setStopping(false);
+        fail(err, "Attaching could not be stopped.", setStopError);
+      });
+  };
+
+  useEffect(() => {
+    if (attaching) {
+      // R738 M4: only focus that was on a drop zone control (the typed paths' form closed, its buttons disabled) goes to
+      // "Stop attaching"; from the page's body or any other control it does not move (a key pressed next would stop it).
+      if (focusToStop.current) stopAttachButton.current?.focus();
+      focusToStop.current = false;
+      return;
+    }
+    const target = focusAfterAttach.current;
+    if (!target) return;
+    focusAfterAttach.current = undefined;
+    const main = mainRef.current;
+    const list = target === "outcomes" ? attachedList.current : null;
+    (list ?? main?.querySelector<HTMLElement>(".ao-drop button:not([disabled])") ?? main)?.focus();
+  }, [attaching]);
 
   const follow = (e: MouseEvent, path: string) => {
     if (!navigate) return;
@@ -1106,11 +1200,31 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
             <WorkLines client={api.client} projectId={project.id} events={feed.events} />
             <SearchBox label="Search sources" onSearch={(text) => setFilter((f) => (f.text === text ? f : { ...f, text }))} />
             <DropZone onPaths={(paths) => void attach(paths)} disabled={readOnly || attaching} disabledReason={attaching ? "Attaching…" : readOnlyReason} target={project.name} />
+            {attaching && (
+              <>
+                <div className="ao-row">
+                  {/* FR-783: aria-disabled, not disabled, once pressed, so that focus stays on it as its words change. */}
+                  <button type="button" ref={stopAttachButton} aria-disabled={stopping || undefined} onClick={stopAttach}>
+                    {stopping ? "Stopping…" : "Stop attaching"}
+                  </button>
+                </div>
+                {stopError && (
+                  <p role="alert" className="ao-error">
+                    {stopError}
+                  </p>
+                )}
+              </>
+            )}
             {outcomes && (
-              <ul aria-label="Attached files" className="ao-plain-list ao-outcomes">
+              <ul aria-label="Attached files" className="ao-plain-list ao-outcomes" ref={attachedList} tabIndex={-1}>
                 {outcomes.map((o, i) => (
                   <li key={`${o.path}-${i}`} className={o.outcome === "failed" || o.outcome === "cancelled" ? "ao-outcome--failed" : undefined}>
-                    {o.outcome === "cancelled" ? (
+                    {o.outcome === "cancelled" && !o.reason ? (
+                      // FR-783 (R735 ruling 7): let go by "Stop attaching" — the person's stop, not the library's closing.
+                      <>
+                        <UserText>{baseName(o.path)}</UserText> — {OUTCOME_TEXT.cancelled}: {ATTACH_STOPPED_TEXT}
+                      </>
+                    ) : o.outcome === "cancelled" ? (
                       // FR-749 (R546): one sentence, the service's and the page's (ATTACH_CLOSED_TEXT), the name as the researcher's own text.
                       <>
                         {ATTACH_CLOSED_TEXT.before}

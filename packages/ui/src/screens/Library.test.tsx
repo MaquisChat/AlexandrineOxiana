@@ -150,7 +150,8 @@ describe("Library screen", () => {
     await screen.findByText("Ethnography at Work");
     drop(screen.getByRole("region", { name: /attach files/i }), ["/home/r/a.pdf", "/home/r/b.pdf", "/home/r/c.pdf"]);
     const list = await screen.findByRole("list", { name: "Attached files" });
-    expect(body).toEqual({ paths: ["/home/r/a.pdf", "/home/r/b.pdf", "/home/r/c.pdf"] });
+    // FR-783 (R735 ruling 5): the page's id for this attach, 16 random bytes as hex, goes with the paths.
+    expect(body).toEqual({ paths: ["/home/r/a.pdf", "/home/r/b.pdf", "/home/r/c.pdf"], attachId: expect.stringMatching(/^[0-9a-f]{32}$/) });
     const items = within(list).getAllByRole("listitem");
     expect(items).toHaveLength(3);
     expect(items[0]!.textContent).toMatch(/a\.pdf.*Added as a new source/);
