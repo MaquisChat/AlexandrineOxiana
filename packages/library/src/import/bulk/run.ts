@@ -829,6 +829,15 @@ class Run {
   /** Journal lines of items that stored nothing, written with the next change. */
   private pending: JournalEntry[] = [];
   private readonly latest: Map<string, JournalEntry>;
+  /**
+   * FR-654 M3: keys of a resumed batch's items that failed before (their newest line `failed`, nothing stored): not passed
+   * by but tried again, once in this run (each leaves the set when it is taken up); one that fails again keeps its new line.
+   */
+  private readonly retry = new Set<string>();
+  /** Whether this run passes the item by: its line is in the journal and it is not a failed item to be tried again. */
+  private passes(key: string): boolean {
+    return this.latest.has(key) && !this.retry.has(key);
+  }
   private readonly createdIds: Set<string>;
   private readonly denies = new Map<string, number>();
   /** FR-512: this run was stopped by a rules refusal. */
@@ -901,6 +910,8 @@ class Run {
     private readonly reserve: number = spaceMargin(0),
   ) {
     this.latest = latestByKey(journal);
+    // FR-654 M3: a resumed batch's items whose newest line is `failed` (and stored nothing) are tried again, once.
+    for (const [key, e] of this.latest) if (e.outcome === "failed" && !e.sourceId) this.retry.add(key);
     this.createdIds = createdIdsOf(rec, this.latest);
     this.workName = `batch-${rec.id}`;
     this.done = new Promise((res, rej) => {
@@ -1089,7 +1100,7 @@ class Run {
         // R426 a: the first time it is passed by, it counts as done (an adapter may yield nothing for it), so a
         // resumed batch's "x of y" counts the whole batch. No event here: the next one carries the count.
         skip: (key) => {
-          if (!this.latest.has(key)) return false;
+          if (!this.passes(key)) return false;
           if (!seenKeys.has(key) && !passedBy.has(key)) {
             passedBy.add(key);
             done++;
@@ -1115,16 +1126,20 @@ class Run {
           }
           seenKeys.add(item.key);
           // Gone at its source (Zotero): marked in `item` (Z5); like any item, passed by when this batch has its line.
-          if (!item.gone && !this.latest.has(item.key) && this.recovered.size) {
+          if (!item.gone && !this.passes(item.key) && this.recovered.size) {
             // Resume guard: a source of this batch for this item exists although its line was lost.
             const sid = this.recovered.get(itemKeyHash(this.rec.secret!, item.key));
-            if (sid) this.latest.set(item.key, this.queue({ key: item.key, outcome: "created", sourceId: sid }));
+            if (sid) {
+              this.retry.delete(item.key);
+              this.latest.set(item.key, this.queue({ key: item.key, outcome: "created", sourceId: sid }));
+            }
           }
-          if (this.latest.has(item.key)) {
+          if (this.passes(item.key)) {
             if (!passedBy.has(item.key)) done++; // counted already when the adapter passed it by (R426 a)
             continue;
           }
           if (this.cancelled) break;
+          this.retry.delete(item.key); // FR-654 M3: tried again once, now
           this.feed.emit(progress(item.key));
           const entry = await this.item(item, dedupe, watchdog);
           if (entry) this.latest.set(entry.key, entry); // queued items are recorded when their group is stored

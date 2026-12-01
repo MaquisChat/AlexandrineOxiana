@@ -1170,6 +1170,77 @@ describe("review round 1: concurrency and resume (R61)", () => {
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
   });
 
+  /**
+   * FR-654 M3: a resumed batch tries its `failed` items again, once in that run; one that fails again keeps its new
+   * reason; nothing already stored is stored again (the items it created are passed by as before).
+   */
+  describe("a resumed batch tries its failed items again (FR-654 M3)", () => {
+    const book = (key: string, title: string): ScanItem => ({ key, files: [], referenceMetadata: { type: "book", title: { variants: [{ lang: "en", kind: "original", value: title }] } } });
+    /** An adapter whose item B is unreadable with `reasonOf(run)` (none: readable), counting what each run yields. */
+    const flaky = (reasonOf: (run: number) => string | undefined, yielded: string[][]) => {
+      let runs = 0;
+      const adapter: ImportSourceAdapter = {
+        kind: "csl-json",
+        location: "synthetic-flaky",
+        async *scan(): AsyncGenerator<ScanItem> {
+          const n = runs++;
+          yielded[n] = [];
+          const reason = reasonOf(n);
+          for (const it of [book("A", "Alpha only"), reason ? { key: "B", files: [], unreadable: reason } : book("B", "Beta only"), book("C", "Gamma only")]) {
+            yielded[n]!.push(it.key);
+            yield it;
+          }
+        },
+      };
+      return adapter;
+    };
+    /** The batch as a crash would leave it: its record says running (shown as interrupted, resumable). */
+    const interrupt = async (p: Project) => {
+      const recPath = join(lib.root, p.folder, "imports", "batch-0001", "batch.json");
+      await writeFile(recPath, JSON.stringify({ ...(JSON.parse(await readFile(recPath, "utf8")) as object), state: "running" }));
+    };
+    const lines = async (p: Project) =>
+      (await readFile(join(lib.root, p.folder, "imports", "batch-0001", "journal.jsonl"), "utf8"))
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { key: string; outcome: string; reason?: string; sourceId?: string });
+
+    it("an item that failed comes in on the resume; the items already stored are not stored again", async () => {
+      const p = await project();
+      const yielded: string[][] = [];
+      const adapter = flaky((n) => (n === 0 ? "The file could not be read for a moment." : undefined), yielded);
+      const first = await (await bulk.startBatch(p.id, adapter)).done;
+      expect(first.counts.failed).toBe(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+      await interrupt(p);
+      const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+      expect(again.state).toBe("finished");
+      expect(again.counts.failed).toBe(0);
+      expect(repo.listSourceIds(p.id)).toHaveLength(3);
+      const l = await lines(p);
+      const stored = (e: { outcome: string }) => e.outcome === "created" || e.outcome === "needs-review";
+      // A and C have their one line from the first run; B its failure, then the line that stored it.
+      expect(l.filter((e) => e.key !== "B").map((e) => e.key).sort()).toEqual(["A", "C"]);
+      expect(l.filter((e) => e.key === "B").map((e) => (stored(e) ? "stored" : e.outcome))).toEqual(["failed", "stored"]);
+      expect(new Set(l.filter(stored).map((e) => e.sourceId)).size).toBe(3);
+      expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([]);
+    });
+
+    it("an item that fails again keeps its new reason, and is tried once in that run", async () => {
+      const p = await project();
+      const yielded: string[][] = [];
+      const adapter = flaky((n) => (n === 0 ? "First reason." : "Second reason."), yielded);
+      const first = await (await bulk.startBatch(p.id, adapter)).done;
+      await interrupt(p);
+      const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+      expect(again.state).toBe("finished");
+      expect(again.counts.failed).toBe(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+      expect((await lines(p)).filter((e) => e.key === "B").map((e) => e.reason)).toEqual(["First reason.", "Second reason."]);
+      expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([{ item: "B", reason: "Second reason." }]);
+    });
+  });
+
   it("a file dropped into the project during a paused batch is a duplicate when the batch goes on", async () => {
     const p = await project();
     const pdf = join(tmp, "drop.pdf");
