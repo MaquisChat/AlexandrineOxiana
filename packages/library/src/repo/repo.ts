@@ -90,7 +90,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOptions } from "./state.js";
+import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
@@ -249,6 +249,18 @@ export class Repo {
   /** FR-769: the stop a project's running imports and attaches carry in their lookups; aborted at its lock. */
   lockStopOf(projectId: string): AbortSignal {
     return lockStopOf(this.core, projectId);
+  }
+  /** FR-783: the wait of the change running now, if one of its source reads has been silent for SOURCE_STALL_MS. */
+  sourceWait(): SourceWait | undefined {
+    return this.core.sourceWait();
+  }
+  /** FR-783: `fn` is told each change of `sourceWait()`; returns the unsubscribe. */
+  onSourceWait(fn: (wait: SourceWait | undefined, ended?: "given-up") => void): () => void {
+    return this.core.onSourceWait(fn);
+  }
+  /** FR-783 (R735): stop waiting for the file of wait `id`: true only when it is the running change's wait. */
+  stopSourceWait(id: string): boolean {
+    return this.core.stopSourceWait(id);
   }
   /** The project's count of locks asked so far (read-only): noted by an unlock when its request arrives (R443 a). */
   lockAsksOf(projectId: string): number {

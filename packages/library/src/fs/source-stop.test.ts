@@ -20,8 +20,10 @@ import {
   sourceReadsOutstandingUnder,
   sourceTest,
   stallable,
+  waitClock,
   withSourceStop,
   type SourceClock,
+  type WaitClock,
 } from "./source-stop.js";
 
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
@@ -271,5 +273,30 @@ describe("the stop of a source read (FR-780)", () => {
       process.env.NODE_ENV = was;
     }
     expect(before).toHaveBeenCalledTimes(0);
+  });
+
+  it("sourceTest.waitClock is honoured only when NODE_ENV is exactly test; otherwise the monotonic clock (R47, R735 2)", () => {
+    const fake: WaitClock = { now: () => -42, setTimeout: () => 0, clearTimeout: () => {} };
+    sourceTest.waitClock = fake;
+    onTestFinished(() => {
+      sourceTest.waitClock = undefined;
+    });
+    const was = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "test";
+      expect(waitClock()).toBe(fake);
+      for (const env of ["production", "development", "TEST", "test ", ""]) {
+        process.env.NODE_ENV = env;
+        const c = waitClock();
+        expect(c).not.toBe(fake);
+        const a = performance.now();
+        const v = c.now();
+        const b = performance.now();
+        expect(v).toBeGreaterThanOrEqual(a);
+        expect(v).toBeLessThanOrEqual(b);
+      }
+    } finally {
+      process.env.NODE_ENV = was;
+    }
   });
 });

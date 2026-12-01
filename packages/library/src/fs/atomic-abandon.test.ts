@@ -222,9 +222,12 @@ describe("copyFileAtomic and sha256File let go of a source that stops answering 
       const chunk = Buffer.from(`chunk ${i} `.repeat(100 + i));
       written.push(chunk);
       await w.write(chunk);
-      await until(() => clock.made() > made, `chunk ${i} to re-arm the limit`);
+      // R742 I1: the chunk re-arms the limit, the copy's own write then clears it (nothing runs during the write), and
+      // the next read arms it again. The resting state is therefore the SECOND arming since the chunk went in, with one
+      // timer armed; sampling after the first would look into the write, where none is.
+      await until(() => clock.made() >= made + 2 && clock.armed() === 1, `chunk ${i} to re-arm the limit once its own write returned`);
       expect(clock.armed()).toBe(1); // one armed timer ...
-      expect(clock.cleared()).toBeGreaterThan(cleared); // ... the previous one cleared
+      expect(clock.cleared()).toBeGreaterThan(cleared); // ... the previous ones cleared
     }
     await closeWriter(w);
     const all = Buffer.concat(written);
