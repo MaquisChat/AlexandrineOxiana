@@ -228,3 +228,186 @@ Shared:
 Typechecks are clean for `@ao/library`, `@ao/shared`, `@ao/ui`, `@ao/library-service` and `@ao/cli`. No CSS was touched.
 
 No permission refusals. No scratch files left: the copies I made in my own scratchpad were removed by name.
+
+## Fix round (R781)
+
+A new implementer took over from 439554c. There are seven commits, one per point. The head is **b0e511c**. Nothing was pushed, `git status --short` is empty, and no permission check refused anything. The two scratch copies (one of `StepReport.tsx`, used for a mutation) went into my own scratchpad and were removed by name. The other mutations were restored with `git checkout --`.
+
+| Point | Commit |
+|---|---|
+| Minor 1 | 1720697 |
+| Minor 2 | 2c131e6 |
+| Minor 3 | e849cd1 |
+| Minor 4 | baa6207 |
+| Minor 5 | bc9cbad |
+| Resume for a failed batch | 1b6caab |
+| Minor 7 | b0e511c |
+
+### Minor 1: the work-folder mend on the R721 cancel path
+- **Test:** `bulk.test.ts:2061`, "R721: a cancel that lands inside a file's download stores the group in hand WITH its files…". `freeSpace` cancels when it is asked for One's attachment folder (the last one, since items come newest first). The test asserts that the batch is `cancelled` and that Three and Two are stored with 1 asset each.
+- **Proof:** I put the old ordering back (`cleanup()` returned to the end of the scan's `finally`, and removed from the suspend path and from the `finally` after the end flush). The test then failed: "expected +0 to be 1". Restored.
+
+### Minor 2: FR-701 (iv), two stop paths pinned and the unpack mended
+- **Mend:** `zotero-web.ts:660-661`. In the unpack's catch, `if (isDiskFull(err)) throw err;`.
+- **Test seams:** `zotero-web.test.ts:36-70` adds `vi.mock("node:fs")` and `vi.mock("../extract/zip.js")`. These make the next `createWriteStream` or `extractArchive` fail with ENOSPC when a switch is set. Both switches are reset after each test.
+- **Tests:** in `zotero-web.test.ts:641`, describe "the other ways too little room stops the scan as a full disk (FR-701 iv)":
+  - `:676`: the stated length is above free − 64 MB (free = margin + 10). The scan ends as a full disk, nothing is yielded, the storage file was asked for once, and no PDF is left.
+  - `:686`: a write fault with ENOSPC. The scan ends as a full disk, nothing is yielded, and no PDF is left.
+  - `:696`: a compressed file whose unpacking fails with ENOSPC. The scan ends as a full disk, and the item is not yielded. **Failed first:** "expected false to be true", because the item was yielded with a "failed" note.
+- **Mutation for the first two:** I put both back to the old note (`return note(noSpace)` at :608, and the write path's `isDiskFull` rethrow removed). Both tests failed, then were restored.
+- **Found, not mended (see NEEDS A RULING 5):** the real `extractArchive` never lets an ENOSPC through:
+  - `extract/zip.ts:314-319` turns any write error into `UnsafeFileError("zip-invalid")`;
+  - the outer catch at `:329` does the same.
+
+  So in production, this mend and the bulk ZIP path's R436 a check (`scan.ts:337`) see a full disk only through the test seam. The existing R436 a test in `disk-full.test.ts` mocks `extractArchive` the same way.
+
+### Minor 3: M2's margin pinned
+- **Test:** `disk-full.test.ts:526`, "FR-654 M2: the margin counts…". `fileMargin` is 1,000,000 and free = declared + margin − 1. That is at least the declared size, and enough for any one PDF plus the margin. The test asserts:
+  - the batch stopped with the sentence;
+  - nothing was unpacked whenever the free room was asked;
+  - no journal line;
+  - no source.
+- **Mutation:** with `+ fileMargin()` removed from `scan.ts:313`, the test fails ("finished" instead of "failed"). Restored.
+
+### Minor 4: "once" asserted
+- **Helper change:** the M3 describe's `flaky` adapter, from this batch, now honours `ctx.skip`. With `listings` > 1, a resumed run reads its list again from the start.
+- **Tests:**
+  - `bulk.test.ts:1236`, "…is tried once in that run", now asserts `yielded` = `[["A","B","C"],["B"]]`.
+  - New, `bulk.test.ts:1252`, "an item that failed is tried once in a run even where the source asks `skip` for it twice (its list read again)". It asserts that `yielded` is `[["A","B","C"],["B"]]` and that B has exactly two lines, "First reason." and "Second reason.".
+- **Mutation:** with `this.retry.delete(item.key)` removed (`run.ts:1180`), the new test fails: `[…,["B","B"]]`. Restored.
+
+### Minor 5: FR-660 fails closed
+- **Test:** `bulk.test.ts:2220`, "FR-660 (fail closed): the rules made unreadable between two items…". Between the two items, a folder is put where `governance.yaml` was (EISDIR). Only item 1's title search is made. The file is put back in a `finally`.
+- **Mutation:** with `currentLookup` made never to rebuild, this test fails (two searches), and so does the existing FR-660 test. Restored.
+
+### Resume for a batch that stopped as `failed`
+**Where a `failed` batch is seen:**
+- **The run step** never stays on a failed batch: `StepRun` hands any ended state to the report (`ENDED`, StepRun.tsx:14 and :127).
+- **The address (D1)** opens a `failed` batch on its report (`LIVE` in ImportWizard.tsx is running, paused or interrupted).
+- **The list of recent imports** (Source step) links each entry to that report. The review queue's picker (`routes/import.tsx`) is not a list of runs to resume.
+
+**Built:**
+- `StepReport.tsx`:
+  - new prop `onResumed?()` (:143-148);
+  - `resume()` (:185-202), with a ref guard so a double click sends one request; a refusal is shown with `ErrorNote` (`errorText`) and the button comes back;
+  - the button (:403-407): the same "Resume" (`ao-import__primary`), sending the same `api.resume(batchId)` (POST `/imports/:id/resume`). It is shown when `report.state === "failed"`, the import is not undone, and the kind is not `profile-capture`. It sits beside "Undo import", and each is disabled while the other is in progress.
+- `ImportWizard.tsx`:
+  - `resumed()` (:310-317) clears the run error, sets `arrived`, and goes to the run step;
+  - `StepRun` then follows the batch as after a pause, and the Run heading takes focus, since the button is gone with the report.
+  - The callback is passed (:412) unless the batch is the Zotero sync's: `syncOwned` (:116), set from the D1 listing's `origin` (:182) and cleared for a batch started here (:290).
+- `api/import.ts`: `BatchSummary.origin?: "zotero-sync"`, a field the service already sends (`listBatches`).
+
+**Offered only where the resume can work:**
+- A sync's batch: the service refuses it (`routes/import.ts:148, 164`, `belongsToSync`; the sync resumes its own, R250 k).
+- `profile-capture`: the engine refuses it (`run.ts:2921`).
+
+Every other failure can be resumed safely, because the engine and service refuse the unsafe cases with their own sentences, which the report shows:
+- finished/undone: `run.ts:2920`;
+- a missing source: `:2923`;
+- the rules: `preflight`;
+- a lock: PROJECT_LOCKED;
+- a project left refusing writes (R436 d): refused until it is reopened, then it resumes (`disk-full.test.ts` R436 d tests).
+
+**Tests** (`ImportWizard.test.tsx:818`, describe "a batch that stopped as failed can be resumed from its report (R781)", 6 tests):
+1. Opened from the address on a failed import:
+   - the sentence is shown, and so is Resume;
+   - a double click while the answer is held sends ONE request;
+   - the Run heading takes focus;
+   - events then show "5 of 10 items" and Pause.
+2. A run that ends as `failed` lands on its report, which offers Resume; one request, then the Run screen.
+3. Finished and undone reports offer no Resume.
+4. After undoing a failed import, Resume is gone and no request was sent.
+5. A failed batch with `origin: "zotero-sync"`: no Resume.
+6. A refused resume (423): the sentence is shown, the report stays, and the button is enabled again.
+
+Tests 1, 2 and 6 failed first ("Unable to find role=button name Resume"). Tests 3–5 are guards. A mutation removing both the ref guard and the disabled state makes test 1 fail (`[…(2)]`).
+
+**Service:** a test that a `failed` batch can be resumed already exists: `apps/library-service/src/import-disk-full.test.ts:137` and `:174` (`POST /imports/:id/resume` → 200, every item once). No new test was needed.
+
+### Minor 7: the sync says the disk is full
+- **How reasons become sentences:** each ending is a `ZoteroSyncReason`, and `ZOTERO_SYNC_REASON_TEXT` (shared) gives its sentence. The screen (`ZoteroSync.tsx`) and the CLI read that map, so no screen line was needed.
+- **Built** (a few lines):
+  - the reason `"disk-full"` in the shared union and list (`packages/shared/src/api/zotero-sync.ts:51, 202`);
+  - its sentence (:234-235);
+  - the library's union and list (`zotero-sync-settings.ts:84-85, 109`; the history file accepts it);
+  - the runner (`zotero-sync.ts:557-560`): a `failed` batch whose record carries `DISK_FULL_NOTE`, or whose stop note is kept in memory because the record could not be saved (`unsavedStops`), ends `failed / disk-full`. Lock and rules come first, as before.
+- **Tests** (`zotero-sync.test.ts:1392`, the describe "R781 (Minor 7)…"; `./sqlite-copy.js` is mocked at :72 so that `statfsFree` answers 10 MB for one attachment's folder):
+  - Too little room for Two's download ends `failed / disk-full`, and `zoteroSyncReasonText` gives the new sentence. The history holds the same. No "Two" source exists, every stored source has its asset, and Two's file was never requested. **Failed first** (reason "error").
+  - A sync that fails for another cause (the index broken) keeps "Something went wrong during the sync." (guard).
+- **Existing test changed:** `packages/shared/src/api/zotero-sync.test.ts`, "one sentence for every reason…": the length goes from 21 to 22, because a reason was added. In the plan's sentences test, the new sentence is added to `want`. Nothing was loosened.
+
+### Researcher-visible sentences, new
+- On the Zotero sync screen and in its history: "The sync stopped because the disk is full. Free some space, then sync again."
+- "Resume" (an existing word, the same button) now also appears on the report of an import that stopped as failed.
+
+### NEEDS A RULING
+5. **`extractArchive` hides a full disk.** `zip.ts:314-319` and `:325-330` wrap every write or other error (ENOSPC included) as `UnsafeFileError("zip-invalid")`. Two consequences:
+   - the Zotero unpack mend (Minor 2) and the bulk ZIP path's R436 a (`scan.ts:337`) see a full disk only in tests that mock `extractArchive`;
+   - a real full disk while unpacking makes the archive "unreadable" (one failed line), or makes the Zotero item "failed".
+
+   Options:
+   - (a) In both catches of `zip.ts`, let an error with code ENOSPC or EDQUOT through unchanged. The callers: bulk scan, Zotero Web, restore and attach. The restore and attach would then see a raw ENOSPC, which their own disk-full handling may or may not turn into a sentence. Check each.
+   - (b) Leave it.
+
+   Recommendation: (a), as a small follow-up, with a test that fills a real write (for example, a writer seam in `zip.ts`).
+
+### Runs (single files, `nice -n 10`, last summary line)
+- **Library:**
+  - bulk 113
+  - disk-full 20
+  - bulk-abandon 50
+  - zotero-web 99
+  - zotero-sync 80
+  - zotero-sync-settings 27 passed, 1 skipped
+  - zotero-sync-settings.processes 12
+  - zotero-gone 26
+- **Shared:** zotero-sync 20.
+- **Service:**
+  - import-disk-full 2
+  - import-disk-full-answer 3
+  - zotero-sync-routes 43
+  - zotero-web-resume 3
+  - lock-clears-import-memory 15
+  - server 166 passed, 1 skipped
+- **UI:**
+  - ImportWizard 64
+  - ImportWizard.firstReads 20
+  - StepReport 25
+  - dialogs.r145 42
+  - ZoteroSync 62
+- **CLI:** zotero 30.
+- **Typechecks:** clean for `@ao/shared`, `@ao/library`, `@ao/ui`, `@ao/library-service` and `@ao/cli`. No CSS was touched.
+- **Not run:** `zotero-conflict`, `test-switches` and `zotero-web-files.scale`. They import `zotero-web.js` but no code they use was changed, apart from the one unpack line.
+
+### Ruling on NEEDS A RULING 5: the full disk is no longer hidden in `extractArchive` (commit d33cdc9)
+- **Mend:**
+  - `extract/zip.ts:320-321`: in the entry write's catch, `if (isDiskFull(err)) throw err;` comes before the wrap.
+  - `:333`: the same in the outer catch, which covers a folder or file that cannot be created for a full disk.
+  - Every other error is wrapped as before.
+  - The doc comment says so (:218-224).
+- **One `isDiskFull`, moved and not copied.**
+  - Its body moved unchanged from `import/bulk/space.ts` to the new `fs/disk-full.ts`. `space.ts` re-exports it, so every import and the package export are unchanged.
+  - Why: importing `space.ts` from `extract/` would have pulled in the batch and repo modules (`batch.ts` → `repo.ts`) beneath the archive layer, which `docx` and `epub` also use.
+- **EDQUOT:** `isDiskFull` counts it, so a quota exceeded is let through in the same way (tested).
+- **What happens on that path in a real run:**
+  - The bulk scan (`scan.ts:328-337`) removes the whole `zip-N` unpacking folder (`fsp.rm(dest, recursive)`), then rethrows the full disk.
+  - The run stops with "The import stopped because the disk is full. Free some space, then resume the import.". No line is written for the archive and nothing of it is stored. A resume imports its files once.
+  - Zotero Web (this round's unpack mend): the half-unpacked `<file>.d` folder stays in the batch's work folder until the run removes that folder after the end flush (`run.ts:1280`). The item is not stored.
+  - A restore of a backup now receives the raw ENOSPC (before: "zip-invalid"). It removes its staging folder (`backup.ts`, its catch), and the service answers DISK_FULL: "The disk is full. Free some space and try again." (`errors.ts:222`).
+- **Tests, each seen failing first:**
+  - `extract/zip.test.ts`, describe "a full disk in the middle of an entry is let through (R781)". The seam is a `vi.mock` of `node:fs`'s `createWriteStream` and of `node:fs/promises`'s `open` (the layer had no writer seam of its own: R454's hold on `open` was the only one, and it was extended). The first chunk is written, then the next write fails.
+    - ENOSPC and EDQUOT: the error that leaves is the disk-full one, not `UnsafeFileError`, and half the entry is on disk for the caller to remove. **Failed first.**
+    - A sparse (restore) unpacking does the same. **Failed first.**
+    - Guards:
+      - EIO is still `UnsafeFileError` "zip-invalid".
+      - An escaping path (`../x.txt`) and a symlink entry are still `UnsafeFileError` "zip-path", with the full disk armed and never reached.
+      - Two entries on one file: the later one is still refused.
+  - `import/bulk/disk-full.test.ts`, "R781: a REAL unpacking that meets the full disk in its writer…". The fault is in `node:fs`'s `createWriteStream` for files under `…/zip-N/` (below the wrap, through the real `extractArchive`). The test asserts:
+    - the batch stopped with the sentence (`stoppedFull`), `stopCause` ENOSPC;
+    - no journal line;
+    - nothing left in `.tmp`;
+    - no source;
+    - a resume brings in the three files once.
+
+    **Failed first** ("finished": the archive had been one "unreadable" line).
+- **Runs** (single files, `nice -n 10`): `zip` 11, `disk-full` 21, `bulk` 113, `bulk-abandon` 50, `zotero-web` 99, `extract` 43 passed / 2 skipped, `export/backup` 23. Typecheck is clean for `@ao/library` and `@ao/library-service`. `git status --short` is empty, and no permission check refused anything.
