@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 1 December 2026, 7:16 am Central: part 19, at the end, is new — BUILD REQUEST 19 is pushed. A drive that stops answering no longer holds up locking a project or closing the library; the player on the transcript screen can no longer be left silent; refusals read in the service's own words. It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build** until you reply "attach MaquisChat/AlexandrineOxiana"; part 19 says where you can see them yourself. Nothing is in `main` beyond build 17. Nothing is being built now: what comes next is yours to choose (part 19, "Waiting for you").*
+
 *Updated 1 December 2026, 2:10 am Central: a correction to part 18 — quitting is NOT held up without limit by a drive that stops answering (the app already ends the stuck work after 95 seconds); locking and closing are. The mend is designed and being built as the next piece, with three smaller listed items beside it.*
 
 *Updated 1 December 2026, 1:47 am Central: part 18, at the end, is new — BUILD REQUEST 18 is pushed. It mends a real fault (after a project was locked, its Zotero import, preview and sync went on talking to Zotero), lists a project's destruction certificates in sentences, and more. It passed all my tests. **I cannot read GitHub's check or the Mac build from here** until you reply "attach MaquisChat/AlexandrineOxiana"; part 18 says where you can see them yourself. Nothing is in `main` beyond build 17. Part 18 also names two faults found and NOT mended yet, and three things that are yours to decide.*
@@ -1327,4 +1329,72 @@ Waiting for you:
 2. **What comes next:** FR-780 before Phase 2, as I propose, or Phase 2 first; and which part of Phase 2 (I recommend "capture more, and on a schedule").
 3. **Saving a certificate out of the app** (above).
 4. Your word about `main` for build 18, once its check can be read.
+5. Still open from before: your checks of Mac build 17 (part 17), the two decisions of part 15.
+
+## 19. Added on 1 December: a drive that stops answering, the silent player, and plainer refusals
+
+This part is round 19: the fault I told you about in part 18 (a drive that stops answering), mended from a written design and plan, and the three smaller listed items beside it. As always, each piece was built by one agent and gone through by another who had not built it.
+
+- **Tested together on my side:** every step green at the first go: 12,716 unit tests, 244 browser scenarios, 423 Python tests, 123 script tests, the desktop tests and scenarios, and the launch check.
+- **Pushed as build request 19** at 7:15 am Central on 1 December.
+- **GitHub's own check and the Mac build:** GitHub is checking it and building the Mac app, but **I cannot read the results from here** ("Waiting for you", point 1). You can see them yourself on [the repository's Actions page](https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights): the two runs named "Build request 19: …". If the Mac run is green, its disk image is under "Artifacts" there, as for build 17.
+- **Not in `main`.** `main` holds build 17. Builds 18 and 19 wait for your word and for a check I have been able to read.
+
+### What changes for you
+
+**A. A drive that stops answering no longer holds up locking or closing.** This is about files that live on a network share or a cloud folder: a watched folder there, a file you drag in from there, a bulk import from there.
+
+- **While the app is only looking at the file** (before it copies it), any stop lets go of it at once: locking the project, closing the library, quitting, stopping the watched folder, cancelling the import. Nothing had been written.
+- **While the file is being copied in**, a stop lets go of it once its drive has given nothing for 30 seconds. The half-made change is undone cleanly, and the lock or close goes on.
+- **A file on a slow drive that keeps answering is never cut off**, however large.
+- **Nothing is given up unless you asked for a stop.** A cloud file your Mac is still fetching can be silent for minutes without being stuck.
+- If you drop a file again from a folder whose earlier read is still stuck, the app refuses it at once: "The folder did not answer. Try again when it is reachable." A watched folder in that state shows "This folder is not answering…".
+
+What cannot be promised: a read stuck inside macOS cannot be cancelled. It keeps one of the app's 16 file threads busy until the drive answers or the app is quit.
+
+**B. The player can no longer be left silent.** On the transcript screen, a recording that neither loads nor fails is given up after 20 seconds without any sign of life, and the usual alert with "Try the recording again" comes back. While a recording is loading you now see "Opening the recording…" (or "Reconnecting the recording…") until it is ready; before, the player showed nothing during that time. The longest wait from pressing "Try the recording again" to the alert is just under 140 seconds; about 60 is typical.
+
+**C. Refusals read more plainly.** Some messages used to begin "The library service could not be reached." although the service had answered, and ended with an internal word. Now that sentence appears only when the service really was not reached. When the service answered in its own words, you read those words alone. "The library service did not answer in time." also stands alone now.
+
+**D. After a lock or a close, the bulk import forgets the project.** Its remembered preview and the approved file paths are dropped from memory. A paused import can still be cancelled or resumed afterwards.
+
+### Where I was wrong
+
+- **I told you quitting waits without limit when a drive stops answering.** It does not: the app already ends the stuck work after 95 seconds. I corrected part 18 the same night.
+- **My plan said importing from Zotero desktop, RIS, Calibre or a plain folder was covered.** It was not: each reads every file itself before the import sees it. A reviewer found it, and it is mended in this build.
+- **I accepted a rule that guessed from the shape of a text** whether an error's detail was meant for people. It let developer text through. The rule is now an explicit list.
+
+### Sentences that are new
+
+- "The import stopped because a folder it imports from did not answer; wait until that folder can be reached, then resume the batch to continue."
+- For one item of an import: "a folder of the item did not answer" / "Import it again when that folder can be reached."
+
+Everything else in this build uses sentences the app already had.
+
+### Things only you can check (with the Mac build of build 19, when it exists)
+
+My tests hold a read still on purpose. Nothing here has met a real network drive, a real cloud folder or a real Mac.
+
+- [ ] A watched folder on a network share or in iCloud Drive, Dropbox or similar: it still imports normally.
+- [ ] **With that drive unplugged or the network switched off in the middle of an import:** lock the project. Does the lock complete within about half a minute? Then quit: does the app quit without the long wait?
+- [ ] Drag a file in from such a drive, switch the network off while it is coming in, then close the library.
+- [ ] A large file from a slow drive that is still answering: it comes in whole.
+- [ ] A cloud file that is not yet downloaded to the Mac ("online only"): it comes in, however long the Mac takes to fetch it.
+- [ ] A recording that cannot be opened: the player shows its words, then the alert; after "Try the recording again" it is never left silent.
+
+### Still open
+
+Listed, not built:
+
+- **FR-778:** saving a destruction certificate out of the app. Your decision (part 18).
+- **FR-783:** while a copy waits on a drive and nobody has asked for a stop, every project's saving waits behind it and no screen says why; a dropped file that waits has no Cancel.
+- **FR-784:** a leftover temporary file can stay after the app was killed in the middle of a copy.
+- **FR-785:** the tool that reads a video's details gives up after 30 seconds, even on a slow drive that is still answering.
+
+Waiting for you:
+
+1. **GitHub:** reply "attach MaquisChat/AlexandrineOxiana" so I can read GitHub's checks again.
+2. Your word about `main` for builds 18 and 19, once a check can be read.
+3. **Which part of Phase 2 comes first.** I recommend "capture more, and on a schedule".
+4. **Saving a certificate out of the app** (part 18).
 5. Still open from before: your checks of Mac build 17 (part 17), the two decisions of part 15.

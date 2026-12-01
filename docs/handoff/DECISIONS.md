@@ -227,3 +227,22 @@ The coordinator's rulings after the whole-branch review and the owner's first tr
 | The scheduler's pass still ends at a link stopped by a lock (R276 a kept) | Coordinator (R711) | The other links run a minute later; a delay, not a loss |
 | "A watch's stop always returns" is NOT built in round 18; it is its own piece (FR-780) | Coordinator (R709, reversing R707) | The mend reaches into the store path and the exposure covers drag-and-drop and bulk import; a tidy round is the wrong place |
 | Nothing goes to `main` for build 18 | Coordinator (R713) | No word from the owner, and GitHub's check cannot be read from the session |
+
+## Decisions of round 19 (build request 19; 1 December 2026)
+
+| Decision | Who | Why |
+|---|---|---|
+| Round 19 is the fault found in round 18 (FR-780, a source that stops answering) from its own written design and plan, with three small listed items beside it (FR-779, FR-781, FR-782) | Coordinator (R714, R715) | A lock or a close that waits for ever on a drive is a fault of the product's promise; it reached too far for a tidy round |
+| Before a file's copy starts, any stop lets go of it at once; inside the copy, only after a stop AND 30 seconds without an answer from the drive | Coordinator (the plan's rulings 1, 2, 8) | Before the copy nothing is written, so nothing is lost; inside it, a slow drive that still answers must never be cut, and one number is easier to hold true than three |
+| Nothing is given up unless a stop was asked | Coordinator (the plan's ruling 1) | A cloud file the Mac is still fetching can be silent for minutes without being stuck; silence alone proves nothing |
+| A lock of ANY project with a key in memory, and the library's close, arm the stop of the change that is running; a lock of an unencrypted project arms nothing | Coordinator (the plan's rulings 3, 11; R717) | The write queue is library-wide, so any lock waits behind the stuck copy; an unencrypted project has nothing to forget and its lock is a no-op |
+| No new read is started on a folder that has one outstanding; the answer is "The folder did not answer. Try again when it is reachable." | Coordinator (R715, R727, R730) | A stuck read cannot be cancelled inside macOS; each one keeps one of the 16 file threads, and a second and third would starve the app |
+| A cancelled bulk import still stores the group it has in hand; reads under way are let go at once | Coordinator (R721) | The group's files are already read and proven; throwing them away would make the cancel lose finished work |
+| Every way a bulk import is handed a file is under the stop: the four adapters' scans, a resume, the device import, linked files outside the roots, ZIP unpacking | Coordinator (R724, R727, R729: three review passes) | The plan had said the adapters were covered; they each read every file themselves first |
+| When the service ends with a read still stuck, it runs its exit listeners (each in its own try) and then kills itself | Coordinator (R727, R728; the plan's rulings 6, 15) | A measured fact: `process.exit` does not end a Node process whose file thread is stuck; the listeners must run first or exiftool is left behind and log lines are lost |
+| An error's reason is shown only for codes on an explicit list (`POLICY_DENIED`), never guessed from the shape of the text | Coordinator (R718, R720, after a reviewer's probe) | The guess let developer text ("pnpm setup:py") through to a researcher |
+| "The library service could not be reached." leads only when the service was not reached | Coordinator (FR-779; R716, R718) | The service had answered; the sentence was false |
+| The player's quiet limit is 20 seconds from the last sign of life; its words stay until the recording is ready | Coordinator (FR-782; R716) | A load that only stalls fired no event and left the player silent |
+| FR-783 (no screen says that saving waits on a drive; a waiting drop has no Cancel), FR-784 (a leftover temporary file after a kill) and FR-785 (exiftool's 30-second limit) are listed, not built | Coordinator (the plan's rulings 7, 10) | Each is real and small; none blocks the mend, and each needs its own sentence or its own proof |
+| Nothing goes to `main` for builds 18 and 19 | Coordinator (R732) | No word from the owner, and GitHub's check cannot be read from the session |
+| What is built next is the owner's choice (Phase 2's first part; FR-778) | Coordinator (R732) | Phase 2's scope has eleven questions only the owner can answer; nothing of it is designed before their word |
