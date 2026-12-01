@@ -110,7 +110,8 @@ const turns = async (n = 5) => {
  * and a `stat` that answers at once unless `hold` is set; every held probe is let go by `release()`.
  */
 const probe = {
-  hold: false,
+  /** true: every probe is held; a library's root: only that library's probes are held. */
+  hold: false as boolean | string,
   held: [] as Array<() => void>,
   roots: [] as string[],
   stats: 0,
@@ -145,9 +146,9 @@ const probeClock: FolderWatchClock = {
     probe.deferred.push(fn);
   },
 };
-const heldStat = (_path: string): Promise<unknown> => {
+const heldStat = (path: string): Promise<unknown> => {
   probe.stats++;
-  if (!probe.hold) return Promise.resolve({});
+  if (!probe.hold || (typeof probe.hold === "string" && dirname(path) !== probe.hold)) return Promise.resolve({});
   return new Promise<unknown>((r) => probe.held.push(() => r({})));
 };
 /** Moves the probe's time by `ms` in steps of the interval, firing each tick, then the answers, then the deferred checks. */
@@ -161,9 +162,9 @@ async function advanceProbe(ms: number): Promise<void> {
     await turns();
   }
 }
-/** Holds the next probe and lets 35 s pass: its first tick starts it, the one 30 s later finds it silent. */
-async function silence(): Promise<void> {
-  probe.hold = true;
+/** Holds the next probe (of `root` only, when given) and lets 35 s pass: its first tick starts it, the one 30 s later finds it silent. */
+async function silence(root?: string): Promise<void> {
+  probe.hold = root ?? true;
   await advanceProbe(PROBE_EVERY + SOURCE_STALL_MS);
 }
 
@@ -530,6 +531,57 @@ describe("the service says when the library's own folder stops answering (FR-786
     expect(probe.intervals.size).toBe(1);
     await silence();
     expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }]);
+    expect(stateFolder()).toEqual({ lockWaiting: false });
+  }, 60_000);
+
+  it("I1: library A's close held on A's silent folder, library B opened: B's state and B's streams never speak of A's folder; A's watch stops silently once A's close returns; B's own silence is said", async () => {
+    const rootA = await newLibrary();
+    await silence(rootA);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }]);
+    const libA = svc!.state.session!.lib;
+    let letClose!: () => void;
+    const gate = new Promise<void>((r) => (letClose = r));
+    onTestFinished(() => letClose());
+    letGoBeforeClose.push(() => letClose());
+    const original = libA.close.bind(libA);
+    const closeSpy = vi.spyOn(libA, "close").mockImplementation(async (o) => {
+      await gate;
+      return original(o);
+    });
+    const closing = call({ method: "POST", url: "/libraries/close" });
+    await until(() => svc!.state.session === undefined && closeSpy.mock.calls.length > 0, 20_000, "A's close to reach the library's close");
+    // The chooser: no session, A's close waits on A's folder, and the closed state says so.
+    expect(svc!.state.libraryState()).toEqual({ open: false, libraryFolder: { lockWaiting: false } });
+    // B is created and opened while A's close still waits.
+    const rootB = await newLibrary("Second shelf", "Second");
+    expect(svc!.state.session!.lib.root).toBe(rootB);
+    expect(probe.intervals.size).toBe(2);
+    expect(stateFolder()).toBeUndefined();
+    expect(svc!.state.libraryFolderSilent()).toBe(false);
+    // The frame that said A's folder was silent is taken back at B's adoption.
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }, { libraryFolder: null }]);
+    // B's new stream awaits B's project warnings.
+    const held = holdProjectWarnings();
+    const stream = await startStream();
+    await until(() => held.spy.mock.calls.length > 0, 20_000, "B's project warnings to be asked");
+    held.release();
+    const first = await stream.next("library.state");
+    expect(first.data).toMatchObject({ open: true });
+    expect(first.data).not.toHaveProperty("libraryFolder");
+    // Ticks of A's still-silent watch say nothing of A.
+    await advanceProbe(PROBE_EVERY * 3);
+    expect(folderFrames()).toHaveLength(2);
+    // A's close returns: A's watch stops, and nothing is published.
+    letClose();
+    expect((await within(closing, 30_000, "A's close")).status).toBe(200);
+    expect(probe.intervals.size).toBe(1);
+    expect(folderFrames()).toHaveLength(2);
+    expect(svc!.state.session!.lib.root).toBe(rootB);
+    // B's own folder falling silent IS said.
+    probe.release();
+    await silence(rootB);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: { lockWaiting: false } });
+    expect(folderFrames()).toHaveLength(3);
     expect(stateFolder()).toEqual({ lockWaiting: false });
   }, 60_000);
 
