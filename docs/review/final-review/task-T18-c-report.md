@@ -116,3 +116,89 @@ same way, and bounding the stop would let the act's write land after the stop.)
   `watch-choices.test.ts` 9 passed
 - `pnpm --filter @ao/library typecheck`, `pnpm --filter @ao/library-service typecheck`: exit 0
 - `git status --short`: empty
+
+# Second part (Ruling R707: review I1 and M1–M4)
+
+Fresh implementer. Branch `t18-c-watch`, worktree `.claude/worktrees/kg-3a`, head **9047eef** (one new commit, tests
+only). **The product mend is not built: it stopped at the brief's "If it does not fit" point** (NEEDS A RULING below).
+
+## The four Minors (commit 9047eef, tests only)
+- **M1** `packages/library/src/import/watch.test.ts`: `letGoBeforeStop` + `letGoAtEnd(letGo)` (≈ :171-180; also by
+  `onTestFinished`), let go at the start of `afterEach` (≈ :208) before the watches stop; `within(p, ms, what)`
+  (≈ :182-193), the test's own short limit (10 s) around the queued act's refusal and around the stop + act in hand.
+  Evidence (the review's mutation 2, `jobs.splice(0)` refusal removed, temporary, restored, `git diff` of watch.ts
+  empty): before: 40 s test limit then 30 s hook limit (review); now: fails in 11.5 s on "the queued act: no answer
+  within 10000 ms", no hook timeout.
+- **M2** same test: `expect(timeline, "the stop waits…").toEqual([])` and the second `await w.stop(); expect(asked.length)`
+  removed; the final timeline (`written other…`, `written paper…:settled`, `act ended`, `stop returned`) asserts the order.
+- **M3** `apps/library-service/src/watched-folders-routes.test.ts` FR-741 (2) (≈ :1018-1025): the look's release is
+  scheduled in a `finally`, so a failed look cannot leave `firstQueued` waiting to 90 s.
+- **M4** same test (≈ :1036-1038): the first act's answer is asserted `[200, { done: "settled", sourceId }]` — it was the
+  job in hand (a queued one is refused with 409 by the stop). Passes.
+Existing tests changed: only the two named above (FR-776 guard; FR-741 (2)); no assertion loosened except the two M2
+removals the review asked for.
+
+## The product mend (I1): why it does not fit as described
+The folder's limit is `WATCH_FS_TIMEOUT_MS = 30_000` (watch.ts:141), per gated call (`FolderGate.call`, watch.ts:486),
+given by `deps.fsTimeoutMs` (gates made at watch.ts:1222 and :2718). Today the watch's attach (watch.ts:2009 importNext,
+:2561 and :2750 bring-in via `FileIo.attach`) is NOT inside a gated call: only `readable`'s `lstat`s are. Attach's reads
+of the watched file, one by one:
+1. `fsp.stat(real)` attach.ts:423 and the hash `sha256File(real)` attach.ts:446 (common.ts:55): fit a read seam.
+2. The type sniff `fileTypeFromFile(real)` attach.ts:435: file-type opens the file itself; fits only by reading the head
+   through the gate and sniffing a buffer/tokenizer over gated reads (a seam inside attach; possible).
+3. **The metadata**: `extractMetadata` (attach.ts:297; resolve.ts:321 via `resolveItem`, attach.ts:335) — the
+   extractors open the file themselves (pdf.ts:47, mobi.ts:80, html.ts:23, zip for EPUB/DOCX) and images/video are read
+   by the **exiftool process** (extract/exif.ts). A separate process's reads cannot go through the gate; the only way
+   is to gate the whole extraction as ONE call — a limit per file, against rule 2 (a large PDF on a slow but answering
+   share would be refused after 30 s).
+4. **The copy's source side** runs INSIDE the governed change: attach.ts:361 `createSourceRefusing` / :303
+   `addCapturedOriginal` → repo/sources.ts:624 and repo/import-ops.ts:119 `tx.copyFile` → repo/mutate.ts:272-287 (the
+   transaction marker's `created` line is written at :276 before the first source byte) → fs/atomic.ts:220/:247
+   `copyFileAtomic` opens and streams the source. Gating it needs a source-reader seam through `SourceInputFile`,
+   `createSourceRefusing`, `ImportOps.copyOriginal`, `Tx.copyFile` and `copyFileAtomic` — the store path and the
+   transaction — and a read that stops answering there cannot end "BEFORE any store write of that file" (rule 3): the
+   copy IS the store write, already begun under the marker.
+Points 3 and 4 are the brief's STOP conditions (store turn / transaction; per-file limit). A partial mend (1–2 only)
+would not make the stop return (the metadata and the copy still hold it), so I built none of it and wrote no failing
+test for it.
+
+**What stays pending after an abandoned read:** nothing new (nothing built). Today: a stuck attach read holds the job
+in hand, the project's store turn, and so the stop / close / quit (as the review says).
+
+## Imports that are not a watch's (same exposure)
+Yes. A drag-and-drop attach of a file on a mount that stops answering reads it inside the project's store turn
+(`serialStore`, attach.ts:474; "once its turn has begun it is awaited", attach.ts:467-470): stat :423, sniff :435, hash
+:446, metadata :297/:335, copy :361/:303 (inside a change, mutate.ts:276-287). The library's close waits for the change
+in its store turn before releasing its lock (library.ts:448-496, R247 d) and `lockProject` wipes the key only after the
+change in progress (repo/projects.ts:519-545, R379): a copy stuck inside its change holds the project's lock, the
+library's close, the service's close and the app's quit; a stuck sniff/hash/metadata holds the store turn and the
+close. Bulk Import is the same: its files are read and copied inside `serialStore` (import/bulk/run.ts:1272, :1919;
+copy inputs :1544, :2404).
+
+## NEEDS A RULING
+**What the brief says:** route every read of a watched file made for a watch through the folder's gate, per call; a
+read that never answers ends the act before any store write; stop always returns.
+**What I found:** the metadata is read by extractors and the exiftool process (not gateable per call), and the copy is
+read inside the governed change (above, file:line).
+**Options:**
+- **A. Gated staging.** Before attach, the watch reads the judged file through its gate, one chunk per call (as
+  `gatedHash`, watch.ts:698), into a staging file in the library's work folder; attach reads the stage (named and its
+  sidecars found by the watched path: one new `AttachOpts` field; other callers unchanged). A give-up ends before any
+  store write; the stage is removed (and swept by `cleanupTempFiles` after a crash). Per-call limit holds, stop always
+  returns. Costs: every watched file written twice; and in an ENCRYPTED project the stage is plaintext in the library
+  while it is extracted (exiftool reads a path) — against encryption at rest unless the stage goes elsewhere.
+- **B. Seam through the store path.** A source-reader on `Tx.copyFile`/`copyFileAtomic` (used only by the watch): each
+  copy read a gated call; a give-up throws inside the change and the existing failure path takes it back (temp removed,
+  atomic.ts catch; change rolled back as for an EIO today). Extraction gated as one call under an existing longer limit
+  (`WATCH_FETCH_TIMEOUT_MS`, 1 h). Breaks the letter of rule 3 (the copy has begun) and rule 2 for the metadata.
+- **C. Leave it** (as watch.ts:34-37 already states) and bound the app's quit in the desktop shell.
+**Recommendation:** B — smallest, no double write, no plaintext stage; the change-time give-up uses the failure path
+every change already has. If the "before any store write" letter is binding, A for unencrypted projects only.
+
+## Runs (load average 1.8-3.1)
+- FR-776 guard alone: 1 passed (1.5 s); under the review's mutation 2 (temporary): failed in 11.5 s, no hook timeout
+- `watch.test.ts`: `Tests 144 passed (144)`, 176.3 s
+- `watched-folders-routes.test.ts`: `Tests 59 passed (59)`, 135.0 s (FR-741 (2) 5.4 s)
+- `pnpm --filter @ao/library typecheck`, `pnpm --filter @ao/library-service typecheck`: exit 0
+- Not run (no product change): other watch test files, attach test files, lock tests of the service.
+- `git status --short`: empty
