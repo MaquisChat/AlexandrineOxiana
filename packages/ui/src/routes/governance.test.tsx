@@ -284,7 +284,7 @@ describe("governance routes (R113, R118)", () => {
     );
     window.history.replaceState(null, "", "/governance");
     render(<Host />);
-    expect((await screen.findByRole("alert")).textContent).toMatch(/projects could not be read|The service is not answering\./);
+    expect((await screen.findByRole("alert")).textContent).toBe("The service is not answering.");
   });
 });
 

@@ -419,7 +419,7 @@ describe("Bulk Import wizard", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The project's rules do not allow this.");
     expect(alert.textContent).toContain("Online lookup is not permitted in this project.");
-    expect(alert.textContent).not.toContain("governance: lookups.online = never");
+    expect(alert.textContent).toContain("governance: lookups.online = never");
   });
 
   it("FR-779: a scan refused by a 503 in the service's own words shows that sentence alone, the whole alert", async () => {

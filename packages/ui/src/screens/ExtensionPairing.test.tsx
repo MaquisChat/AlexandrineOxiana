@@ -1286,7 +1286,11 @@ describe("the list of paired browsers cannot be read (Task 68, Task 66 M8)", () 
   });
 
   it("FR-779: a reset the service refused in its own words (503) says them alone: no “could not be reached”, no reason word", async () => {
-    server.use(...pairingService({ unreadable: true, resetFails: true }).handlers);
+    // The refusal as the service sends it, with its reason naming the file (R718: the reason must not come back).
+    const refused = http.post(url("/settings/reset"), () =>
+      HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The list of paired browsers could not be set aside, so it was not reset.", reason: "extension-pairings" } }, { status: 503 }),
+    );
+    server.use(refused, ...pairingService({ unreadable: true }).handlers);
     const user = userEvent.setup();
     render(<ExtensionPairing api={makeApi()} />);
     await user.click(await screen.findByRole("button", { name: RESET }));

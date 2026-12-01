@@ -738,7 +738,8 @@ describe("keeping the Mac awake, on the optional tools screen (whole channels, T
     });
 
     it("FR-779: a change refused by another 503 in the service's own words shows that sentence alone, the whole alert", async () => {
-      const answer = () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The appearance settings could not be read, so they were not changed.", reason: "appearance" } }, { status: 503 });
+      // A reason the message does not contain (R718), so that a returning reason shows in the alert.
+      const answer = () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The appearance settings could not be read, so they were not changed.", reason: "closed" } }, { status: 503 });
       const m = mockBackground({ noEvents: true, settingsAnswer: answer }, BASE);
       server.use(...m.handlers);
       await shown(toolsService(), { background: backgroundApi(makeClient()) });
