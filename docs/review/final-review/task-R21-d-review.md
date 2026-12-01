@@ -177,3 +177,103 @@ Typecheck is clean for `@ao/shared`, `@ao/library`, `@ao/ui` and `@ao/library-se
   - whether `statfs` on a real nearly full disk answers as the seams do.
 - The full service `server.test.ts`, `bulk.scale.test.ts` and the e2e scenarios were not run.
 - The cost of FR-660's per-item governance read on a 3,000-item batch was judged by reading, not timed.
+
+---
+
+# Second look (fix round 439554c..d33cdc9, Ruling R781)
+
+## Verdict: READY
+
+No Critical and no Important finding. Two Minors are left, each a test that is owed; neither blocks the join.
+
+## 1. A full disk is no longer called an unsafe archive (d33cdc9)
+- **Can an unsafe archive now slip through, or be reported as a full disk?** No. Every unsafe check runs before anything is written, and throws `UnsafeFileError` before any write can fail:
+  - names, links and limits in the first pass;
+  - the duplicate and case-fold sets;
+  - the per-entry traversal check (`zip.ts`, before `pipeline`).
+
+  The archive cannot make up an ENOSPC: the code comes only from file-system calls, and yauzl's errors carry no `code` and no `cause`. The guards in `zip.test.ts` pass with the full disk armed: an escaping path, a link and two entries on one file are still refused as unsafe.
+- **The one way an archive can now be "a full disk":** a "bomb" entry on a disk that really fills before yauzl's too-many-bytes check fires. The batch then stops, resumable, and a resume with room meets the bomb check. That is right.
+- **What is left on disk:**
+  - The bulk import removes `zip-N` (`scan.ts:327`). The real-unpack test asserts that `.tmp` is empty.
+  - Zotero Web: `<file>.d` (`zotero-web.ts:642`) stays until the run's work-folder clean-up (`run.ts:1280`).
+  - The restore removes `.creating-…` (`backup.ts:2193`).
+  - After a kill at that moment, nothing stays for good. `batch-*` folders under `.tmp` and `Projects/.creating-*` are both swept when the repository opens (`tmp-registry.ts:13`, `repo.ts:571`).
+- **The restore's report changed in one way only, for the better:** a full disk mid-restore used to be `UnsafeFileError`, so `notABackup` recorded the backup in the audit log as unreadable (`backup.ts:2014, 2030`), which was wrong. It is now a raw ENOSPC, and the service answers DISK_FULL ("The disk is full. Free some space and try again.", `errors.ts:222`). Every other refusal is unchanged; `export/backup` passes 23.
+- **The move of `isDiskFull`:** every import goes through `space.ts`'s re-export or the package index. Typechecks are clean for `@ao/shared`, `@ao/core`, `@ao/library`, `@ao/ui`, `@ao/library-service` and `@ao/cli`.
+
+## 2. Resume for a failed batch
+- **Where it is offered:**
+  - the report (`StepReport.tsx:403`);
+  - the run's end lands there (`ImportWizard.tsx` `ended`);
+  - so do the address (D1) and the recent list, which links through the address.
+- **Where it is refused, and why:**
+  - A sync's batch: the service answers 409 `belongsToSync` (`routes/import.ts:148, 164`). The screen hides the button by `origin` (`ImportWizard.tsx:182`; test 5).
+  - `profile-capture`: the engine refuses it, "Profile captures are resumed by capturing the profile again." (`run.ts:2921`).
+- **A double click sends one request.** The button's `disabled` state alone holds this: with the ref guard broken, the six tests still pass, so the ref is a second, redundant guard.
+- **After a resume**, the run screen follows the batch and its heading takes focus (test 1).
+- **A failure that cannot be resumed** (the source gone, the rules, a lock, a project refusing writes): the service answers with its own sentence, the report shows it through `ErrorNote`, and the button comes back (test 6, a 423).
+- **A finished batch:** no button. Breaking this (offering Resume for `finished` too) fails test 3.
+
+## 3. The sync's `disk-full`
+- **The sentence:** "The sync stopped because the disk is full. Free some space, then sync again." It is word for word in the shared table and in the test's `want`. It is shown through `zoteroSyncReasonText`, like the other reasons.
+- **The history:** its reason list gained `disk-full` (`zotero-sync-settings.ts:109`).
+- **Other enumerations:** the screen, the CLI and the service route have no per-reason lists; the CLI's exit codes test `rules-denied` only.
+- **The scheduler:** it has no retry rule per reason. A failed automatic sync runs again at the next interval only (30–240 min) and resumes its batch, so a `disk-full` sync does not loop. The scheduler tests pass 43.
+- **Another cause** keeps "Something went wrong during the sync." (tested).
+- **The one existing test changed** (21 → 22) is right.
+
+## Findings
+
+### Minor
+1. **The sync's in-memory branch is unpinned.** In `zotero-sync.ts:558`, `unsavedStops.get(result.batchId)?.note === DISK_FULL_NOTE` survives mutation: 80 tests pass. On a full disk the batch record often cannot be saved either, so this is the likely real case.
+   - Fix: one test that fails the record's save as well (the `disk-full.test.ts` faults `record: 99, journal: 99`) and expects `failed / disk-full`.
+2. **`profile-capture` is unpinned.** `NOT_RESUMED_HERE` (`StepReport.tsx:151`) has no test: a failed `profile-capture` report should show no Resume. Without the check, pressing Resume only shows the engine's refusal sentence.
+   - Fix: one guard test in the R781 describe.
+
+## Tests owed by the first look: present, not loosened
+The tests owed by the first look are all present. The test diff removes only helpers that were then rewritten and the 21 → 22 count; nothing was loosened or deleted.
+
+## Mutations (second look)
+
+| What was broken | Result |
+|---|---|
+| `zip.ts`: both `isDiskFull` rethrows removed | 3 zip tests and the real-unpack test in `disk-full` failed |
+| `zip.ts`: the outer rethrow only | the same 4 failed (the inner one alone is not enough, so both lines are pinned) |
+| `zotero-web.ts:661`: unpack rethrow removed | the compressed-unpack test failed |
+| `zotero-sync.ts`: `disk-full` → `error` | the R781 sync test failed |
+| `zotero-sync.ts`: `unsavedStops` branch off | **survived** (Minor 1) |
+| `StepReport`: ref guard off (disabled kept) | survived; `disabled` still guards the double click |
+| `StepReport`: Resume also for `finished` | test 3 failed |
+
+I did not repeat the mutations for Minor 1 (the ordering), Minor 4 (`skip` twice) and Minor 5 (fail closed); the fix report records each as failing under its mutation. All files were restored, and `git status --short` is empty.
+
+## Runs (single files, `nice -n 10`)
+
+Library:
+- zip 11
+- disk-full 21
+- bulk 113
+- bulk-abandon 50
+- zotero-web 99
+- zotero-sync 80
+- export/backup 23
+- extract 43 passed / 2 skipped
+
+Shared:
+- zotero-sync 20
+
+UI:
+- ImportWizard 64
+- StepReport 25
+- ZoteroSync 62
+
+Service:
+- zotero-sync-scheduler 43
+- import-disk-full 2
+
+Typecheck is clean for six packages: `@ao/shared`, `@ao/core`, `@ao/library`, `@ao/ui`, `@ao/library-service`, `@ao/cli`.
+
+## Could not check
+- A real full disk on a Mac (all ENOSPC here comes from seams).
+- `server.test.ts`, the e2e scenarios, and `desktop` and `browser-extension` (not typechecked: they do not import the moved function).
