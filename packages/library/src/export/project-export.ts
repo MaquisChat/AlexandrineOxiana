@@ -191,6 +191,14 @@ const DESTROYED_NOTE: Record<DestroyedBasis, (n: number, on: string) => string> 
  * at or after that time, and so could have left it out; otherwise it gets the unverified one. (A later
  * restore's verified files are not named by it, so one of them destroyed at or before the earlier
  * entry's time still gets the unverified sentence: never stated as fact.)
+ *
+ * FR-743 (R505 d): a restore now also names the files it left out on a verified record (`destroyedVerifiedAssetIds`, ids
+ * only, an empty list too). A file so named gets the verified sentence. The window of FR-732 (3) is then closed: only a
+ * later restore that left files out on a verified record WITHOUT naming them (an older entry) can stand for a file of a
+ * count-only restore; one that names them does not. And where every restore in the log names its files both ways, a
+ * file matched only by the moment of a destruction recorded before a restore was named by none of them, so it was
+ * destroyed before the backup under the project's own rule (in the project the copy was restored from): it gets the
+ * own-rule sentence. Entries of the older forms keep today's sentences exactly.
  */
 function destroyedBasis(events: AuditEvent[]): (a: Asset) => DestroyedBasis {
   const namedUnverified = new Set<string>();
@@ -201,10 +209,24 @@ function destroyedBasis(events: AuditEvent[]): (a: Asset) => DestroyedBasis {
   let restored = false;
   /** The latest time of a restore entry that counted files left out on unverified records without naming them. */
   let countOnlyUntil = Number.NEGATIVE_INFINITY;
-  /** The latest time of a restore entry that names its unverified files and left files out on a verified record. */
+  /**
+   * The latest time of a restore entry that names its unverified files and left files out on a verified record without
+   * naming those (FR-743: an entry that names them stands only for the files it names).
+   */
   let verifiedLeftOutUntil = Number.NEGATIVE_INFINITY;
+  /** FR-743: the files restores named as left out on a verified record. */
+  const namedVerified = new Set<string>();
+  /** FR-743: every restore entry in the log names the files it left out, on unverified and on verified records alike. */
+  let everyRestoreNamed = true;
   for (const e of events) {
-    const d = (e.details ?? {}) as { op?: unknown; destroyedAssets?: unknown; destroyedUnverifiedAssetIds?: unknown; leftOutUnverified?: unknown; leftOutDestroyed?: unknown };
+    const d = (e.details ?? {}) as {
+      op?: unknown;
+      destroyedAssets?: unknown;
+      destroyedUnverifiedAssetIds?: unknown;
+      destroyedVerifiedAssetIds?: unknown;
+      leftOutUnverified?: unknown;
+      leftOutDestroyed?: unknown;
+    };
     if (e.action === "delete" && d.op === "retention.destroy") {
       if (Array.isArray(d.destroyedAssets)) for (const id of d.destroyedAssets) if (typeof id === "string") recordedIds.add(id);
       // Its moment counts whatever the entry's form: one of the earlier form names no files (R484 j).
@@ -215,18 +237,24 @@ function destroyedBasis(events: AuditEvent[]): (a: Asset) => DestroyedBasis {
     for (const t of recordedSince) recordedBeforeRestore.add(t);
     recordedSince = new Set();
     const t = Date.parse(e.at);
+    const verifiedNamed = Array.isArray(d.destroyedVerifiedAssetIds);
+    if (verifiedNamed) {
+      for (const id of d.destroyedVerifiedAssetIds as unknown[]) if (typeof id === "string") namedVerified.add(id);
+    } else everyRestoreNamed = false;
     if (Array.isArray(d.destroyedUnverifiedAssetIds)) {
       for (const id of d.destroyedUnverifiedAssetIds) if (typeof id === "string") namedUnverified.add(id);
     } else if (typeof d.leftOutUnverified === "number" && d.leftOutUnverified > 0) {
+      everyRestoreNamed = false;
       countOnlyUntil = Math.max(countOnlyUntil, Number.isNaN(t) ? Number.POSITIVE_INFINITY : t);
       continue;
     }
-    if (typeof d.leftOutDestroyed === "number" && d.leftOutDestroyed > 0 && !Number.isNaN(t)) verifiedLeftOutUntil = Math.max(verifiedLeftOutUntil, t);
+    if (!verifiedNamed && typeof d.leftOutDestroyed === "number" && d.leftOutDestroyed > 0 && !Number.isNaN(t)) verifiedLeftOutUntil = Math.max(verifiedLeftOutUntil, t);
   }
   return (a) => {
     if (namedUnverified.has(a.id)) return "restoredUnverified";
     if (recordedIds.has(a.id)) return "own";
-    if (a.destroyedAt !== undefined && recordedBeforeRestore.has(a.destroyedAt)) return "ownOrSameContent";
+    if (namedVerified.has(a.id)) return "restoredVerified";
+    if (a.destroyedAt !== undefined && recordedBeforeRestore.has(a.destroyedAt)) return everyRestoreNamed ? "own" : "ownOrSameContent";
     if (a.destroyedAt !== undefined && recordedSince.has(a.destroyedAt)) return "own";
     if (!restored) return "own";
     if (countOnlyUntil === Number.NEGATIVE_INFINITY) return "restoredVerified";
