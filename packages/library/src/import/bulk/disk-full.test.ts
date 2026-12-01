@@ -29,7 +29,7 @@ import { calibreAdapter } from "../calibre.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { openZip } from "../../extract/zip.js";
-import { DISK_FULL_NOTE, RECOVERY_NOTE, bulkSpaceSeams } from "./space.js";
+import { DISK_FULL_NOTE, RECOVERY_NOTE, bulkSpaceSeams, forgetLibraryScans } from "./space.js";
 
 /** Writes made to fail, each once per count, with this code. */
 const faults = vi.hoisted(() => ({
@@ -355,6 +355,53 @@ describe("a full disk during the run stops the batch at once (R413 b)", () => {
     expect(report.notes).toContain(DISK_FULL_NOTE);
     expect(report.failures).toEqual([]);
     await resumedAll(p, h, adapter(KEYS.map(item)), KEYS);
+  });
+});
+
+/**
+ * FR-701 (iii): the note kept in memory for a batch whose record could not be saved (unsavedStops) goes with every way
+ * out of it, not only a later run: the batch undone or cancelled, its project locked, its library closed (as FR-781's
+ * other memories of a project).
+ */
+describe("the stop note kept in memory goes with the batch, the project's lock and the library's close (FR-701 iii)", () => {
+  const PASS = "pw-pw-pw";
+  /** A batch stopped by a full disk whose record could not be saved: its report says why from memory. */
+  async function unsaved(encrypted = false): Promise<{ p: Project; batchId: string }> {
+    const p = encrypted
+      ? (await repo.createProject({ name: `E${Math.random().toString(36).slice(2, 7)}`, governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } })).project
+      : await project();
+    const h = await bulk.startBatch(p.id, adapter(KEYS.map(item), (n) => n === 3 && Object.assign(faults, { group: 1, record: 99, journal: 99 })));
+    expect((await h.done).state).toBe("failed");
+    Object.assign(faults, { record: 0, journal: 0 });
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(DISK_FULL_NOTE);
+    return { p, batchId: h.batchId };
+  }
+
+  it("undone: the undone batch's report no longer says it stopped", async () => {
+    const { p, batchId } = await unsaved();
+    await bulk.undoBatch(p.id, batchId);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+
+  it("cancelled: the cancelled batch's report no longer says it stopped", async () => {
+    const { p, batchId } = await unsaved();
+    await bulk.cancelSavedBatch(p.id, batchId);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+
+  it("the project locked: nothing of it is kept; unlocked again, the report no longer says it", async () => {
+    const { p, batchId } = await unsaved(true);
+    await repo.lockProject(p.id);
+    await repo.unlockProject(p.id, PASS);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+
+  it("the library closed (the service's close, forgetLibraryScans): nothing of it is kept; another library's note stays", async () => {
+    const { p, batchId } = await unsaved();
+    forgetLibraryScans("another-library");
+    expect((await bulk.batchReport(p.id, batchId)).notes).toContain(DISK_FULL_NOTE);
+    forgetLibraryScans(lib.id);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
   });
 });
 

@@ -186,7 +186,7 @@ function markdown(r: ImportReport): string {
 /** The batch's report as it stands, from its record, journal and the review queue. Writes nothing. */
 /** The stopping note of a batch not running whose record could not be saved (unsavedStops), unless the record has it. */
 function unsavedNote(notes: string[], batchId: string): string[] {
-  const n = unsavedStops.get(batchId);
+  const n = unsavedStops.get(batchId)?.note;
   return n && !activeBatches.has(batchId) && !notes.includes(n) ? [n] : [];
 }
 

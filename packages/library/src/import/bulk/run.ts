@@ -121,6 +121,7 @@ import {
   appendJournal,
   itemKeyHash,
   runListeners,
+  rememberUnsavedStop,
   unsavedStops,
   batchDirs,
   countOutcomes,
@@ -1280,8 +1281,10 @@ class Run {
       // "running" (shown as interrupted, resumable). The run's answer says no more than that: it stopped, resumable.
       if (err instanceof LibraryClosedError && state !== "failed") state = "paused";
       // R413 b, c: the report still says why the batch stopped (kept in memory until the record is saved again).
+      // FR-701 (iii): not once the library is closing (its close drops what is kept of it), nor for a locked project.
       const stop = this.rec.notes.find((n) => STOPPED_NOTE.test(n));
-      if (stop) unsavedStops.set(this.rec.id, stop);
+      const lib = repoLibrary(this.repo);
+      if (stop && !isClosed(lib)) rememberUnsavedStop(this.rec.id, stop, this.projectId, lib.id, this.lockStop ?? this.repo.lockStopOf(this.projectId));
     } finally {
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
