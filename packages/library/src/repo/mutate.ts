@@ -40,6 +40,7 @@ import type { Readable } from "node:stream";
 import { decryptStream, encryptStream } from "../crypto/format.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
+import { currentSourceStop } from "../fs/source-stop.js";
 import { scrubPaths } from "../app-settings.js";
 
 const SMALL_FILE_BYTES = 256 * 1024;
@@ -152,7 +153,12 @@ export interface Tx {
   exists(rel: string): Promise<boolean>;
   mkdir(rel: string): Promise<void>;
   writeFile(rel: string, data: Uint8Array | string, opts?: FileOptions): Promise<void>;
-  /** Copies (or encrypts) a file to a new library path; refuses to overwrite. */
+  /**
+   * FR-780 (R715): the stop a read of a source inside this change carries: the turn's own (a lock of any project, the
+   * library's close) and the caller's (`withSourceStop`). Undefined when there is neither.
+   */
+  sourceStop(): AbortSignal | undefined;
+  /** Copies (or encrypts) a file to a new library path; refuses to overwrite. Given up as `CopyOptions.stop` says (FR-780). */
   copyFile(src: string, rel: string, opts?: FileOptions): Promise<{ sha256: string; bytes: number }>;
   /** Appends one line (a newline is added) to a project file, durably; undone on rollback. */
   appendLine(rel: string, line: string, opts?: { mode?: number }): Promise<void>;
@@ -220,6 +226,10 @@ class TxImpl implements Tx {
   exists(rel: string) {
     return exists(this.core.abs(rel));
   }
+  sourceStop(): AbortSignal | undefined {
+    const stops = [this.core.turnStop(), currentSourceStop()].filter((x): x is AbortSignal => x !== undefined);
+    return stops.length <= 1 ? stops[0] : AbortSignal.any(stops);
+  }
 
   async mkdir(rel: string): Promise<void> {
     const abs = this.core.abs(rel);
@@ -279,7 +289,9 @@ class TxImpl implements Tx {
       const { key, keyId } = this.key();
       decode = (r) => r.pipe(decryptStream((id) => (id === keyId ? key : undefined)));
     }
-    const nf = opts.noFollow ? { noFollow: true } : {};
+    // FR-780: the copy reads the source inside the change: given up under a stop once its source stops answering.
+    const stop = this.sourceStop();
+    const nf = { ...(opts.noFollow ? { noFollow: true } : {}), ...(stop ? { stop } : {}) };
     let copied: { sha256: string; bytes: number; storedSha256: string };
     if (!opts.encrypt) copied = await copyFileAtomic(src, abs, { mode: opts.mode, ...nf, ...(decode ? { decode } : {}) });
     else {
