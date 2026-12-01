@@ -21,9 +21,10 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { HEARTBEAT_MS, WorkerClient, deviceDeps, watchLibraryFolder, type Deps, type FolderWatchClock } from "@ao/library";
-import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
+import { sourceTest } from "../../../packages/library/src/fs/source-stop.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import type { ServiceEvent } from "./events.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
@@ -141,6 +142,13 @@ function seam(): Pick<ServiceOptions, "watchLibraryFolder"> {
   };
 }
 
+/** Options every `start` of a describe adds (R796: the constant overridden for the cases of R759's ruling 4). */
+let startExtra: Partial<ServiceOptions> = {};
+/** The service's wall clock (`now`), moved by a test: the time the keys are kept is counted on it (R796 ruling 13). */
+let wall = Date.now();
+const KEPT_MS = GONE_KEYS_KEPT_MINUTES * 60_000;
+const zeroed = (b: Uint8Array) => b.length > 0 && b.every((x) => x === 0);
+
 async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryService> {
   const s = await createService({
     token: TOKEN,
@@ -149,7 +157,11 @@ async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryServic
     logLevel: "trace",
     logStream: new Writable({ write: (c, _e, cb) => ((logs += c.toString()), cb()) }),
     ...seam(),
+    now: () => new Date(wall),
+    ...startExtra,
     ...extra,
+    // R796: the time the keys are kept ticks on the probe's manual clock (no real timer in a test).
+    folderGone: { keysClock: probeClock, ...startExtra.folderGone, ...extra.folderGone },
   });
   s.state.events.subscribe((e) => events.push(e));
   return s;
@@ -165,6 +177,7 @@ beforeEach(async () => {
   logs = "";
   events = [];
   probe.reset();
+  wall = Date.now();
   svc = await start();
 });
 afterEach(async () => {
@@ -172,6 +185,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await svc?.close();
   svc = undefined;
+  startExtra = {};
+  sourceTest.before = undefined;
   ports.clear();
   setGlobalDispatcher(previous);
   await agent.close();
@@ -357,30 +372,38 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     await rename(away, path);
   }, 60_000);
 
-  it("an unlocked encrypted project is locked when it goes: projectsLocked true; its key is no longer in the ring; a project that is not encrypted is untouched", async () => {
+  it("R796 (ruling 13): an unlocked encrypted project STAYS unlocked when it goes: projectsKept true; its key is still in the ring; a locked one is locked again; a project that is not encrypted is untouched", async () => {
     await newLibrary();
     const plain = await newProject();
     const sealed = await newProject(SEALED, true);
+    const shut = await newProject("Closed study", true);
+    expect((await call({ method: "POST", url: `/projects/${shut}/lock` })).status).toBe(200);
+    await svc!.state.idle();
     const s = svc!.state.session!;
     const keyId = s.repo.getProject(sealed).encryption.keyId!;
     expect(s.repo.isUnlocked(sealed)).toBe(true);
-    expect(s.ring.has(keyId)).toBe(true);
+    const key = s.ring.get(keyId)!;
+    const copy = Buffer.from(key);
+    const asks = { sealed: s.repo.lockAsksOf(sealed), shut: s.repo.lockAsksOf(shut) };
     const revoked: string[] = [];
     const revoke = svc!.state.media.revokeProject.bind(svc!.state.media);
     vi.spyOn(svc!.state.media, "revokeProject").mockImplementation((id) => (revoked.push(id), revoke(id)));
     await answers(ENOENT, 2);
-    // Addition 1: ONE frame at the moment it is found gone, with every key that applies.
-    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } }]);
-    expect(stateOf()).toMatchObject({ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
-    expect(s.repo.isUnlocked(sealed)).toBe(false);
+    // ONE frame at the moment it is found gone, with every key that applies.
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } }]);
+    expect(stateOf()).toMatchObject({ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } });
     await goneSettled();
-    await until(() => !s.ring.has(keyId), 20_000, "the key to be wiped");
-    expect(s.ring.has(keyId)).toBe(false);
-    // Through the lock route's own steps: its media tickets ended; the plain project's were not touched by a lock.
-    expect(revoked).toEqual([sealed]);
+    // Kept: unlocked, the same buffer in the ring, unchanged; no lock was asked for it.
+    expect(s.repo.isUnlocked(sealed)).toBe(true);
+    expect(s.ring.get(keyId)).toBe(key);
+    expect(Buffer.from(key).equals(copy)).toBe(true);
+    expect(s.repo.lockAsksOf(sealed)).toBe(asks.sealed);
+    // The project that was locked is locked again through the lock's own steps (an unlock in flight is overtaken: R435 a).
+    expect(s.repo.lockAsksOf(shut)).toBe(asks.shut + 1);
+    expect(revoked).toEqual([shut]);
     expect(s.repo.isUnlocked(plain)).toBe(true);
     expect(s.repo.lockPending(plain)).toBe(false);
-    expect(folderFrames().at(-1)).toEqual({ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+    expect(folderFrames()).toHaveLength(1);
   }, 60_000);
 
   it("no encrypted project unlocked: projectsLocked is not said", async () => {
@@ -548,12 +571,15 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
 
   it("close while gone answers promptly, the probe is stopped after it, the closed state never carries gone; quit (svc.close) resolves", async () => {
     await newLibrary();
-    await newProject(SEALED, true);
+    const sealed = await newProject(SEALED, true);
+    const key = svc!.state.session!.ring.get(svc!.state.session!.repo.getProject(sealed).encryption.keyId!)!;
     const stream = await openStream();
     await stream.next("library.state");
     await answers(ENOENT, 2);
-    expect((await stream.next("source.wait")).data).toEqual({ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+    // R796 (ruling 13): kept, not locked, when it goes.
+    expect((await stream.next("source.wait")).data).toEqual({ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } });
     await goneSettled();
+    expect(zeroed(key)).toBe(false);
     // Addition 2: while the engine's close is held, the closed state says nothing of the folder's going.
     const lib = svc!.state.session!.lib;
     const realClose = lib.close.bind(lib);
@@ -575,6 +601,8 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     letClose();
     const closed = await within(closing, 20_000, "the close");
     expect(closed.status, closed.body).toBe(200);
+    // R796 (ruling 18): the kept key is wiped as a close wipes keys; the time's timer is gone with the probe.
+    expect(zeroed(key)).toBe(true);
     expect(probe.intervals.size).toBe(0);
     expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
     expect(stateOf()).toEqual({ open: false });
@@ -739,6 +767,291 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
   }, 60_000);
 });
 
+describe("R796 (ruling 13): with GONE_KEYS_KEPT_MINUTES at 0, exactly R759's ruling 4 (today's cases of the lock at the going, unchanged)", () => {
+  beforeEach(async () => {
+    await svc!.close();
+    startExtra = { folderGone: { keysKeptMinutes: 0 } };
+    svc = await start();
+  });
+
+  it("an unlocked encrypted project is locked when it goes: projectsLocked true; its key is no longer in the ring; a project that is not encrypted is untouched", async () => {
+    await newLibrary();
+    const plain = await newProject();
+    const sealed = await newProject(SEALED, true);
+    const s = svc!.state.session!;
+    const keyId = s.repo.getProject(sealed).encryption.keyId!;
+    expect(s.repo.isUnlocked(sealed)).toBe(true);
+    expect(s.ring.has(keyId)).toBe(true);
+    const revoked: string[] = [];
+    const revoke = svc!.state.media.revokeProject.bind(svc!.state.media);
+    vi.spyOn(svc!.state.media, "revokeProject").mockImplementation((id) => (revoked.push(id), revoke(id)));
+    await answers(ENOENT, 2);
+    // Addition 1: ONE frame at the moment it is found gone, with every key that applies.
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } }]);
+    expect(stateOf()).toMatchObject({ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+    expect(s.repo.isUnlocked(sealed)).toBe(false);
+    await goneSettled();
+    await until(() => !s.ring.has(keyId), 20_000, "the key to be wiped");
+    expect(s.ring.has(keyId)).toBe(false);
+    // Through the lock route's own steps: its media tickets ended; the plain project's were not touched by a lock.
+    expect(revoked).toEqual([sealed]);
+    expect(s.repo.isUnlocked(plain)).toBe(true);
+    expect(s.repo.lockPending(plain)).toBe(false);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+  }, 60_000);
+
+  it("close while gone answers promptly, the probe is stopped after it, the closed state never carries gone; quit (svc.close) resolves", async () => {
+    await newLibrary();
+    await newProject(SEALED, true);
+    const stream = await openStream();
+    await stream.next("library.state");
+    await answers(ENOENT, 2);
+    expect((await stream.next("source.wait")).data).toEqual({ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+    await goneSettled();
+    // Addition 2: while the engine's close is held, the closed state says nothing of the folder's going.
+    const lib = svc!.state.session!.lib;
+    const realClose = lib.close.bind(lib);
+    let letClose!: () => void;
+    const closeGate = new Promise<void>((r) => (letClose = r));
+    let inClose!: () => void;
+    const closeReached = new Promise<void>((r) => (inClose = r));
+    letGoBeforeClose.push(() => letClose());
+    onTestFinished(() => letClose());
+    vi.spyOn(lib, "close").mockImplementation(async (o) => {
+      inClose();
+      await closeGate;
+      return realClose(o);
+    });
+    const closing = call({ method: "POST", url: "/libraries/close" });
+    await within(closeReached, 20_000, "the engine's close");
+    expect(stateOf()).toEqual({ open: false });
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    letClose();
+    const closed = await within(closing, 20_000, "the close");
+    expect(closed.status, closed.body).toBe(200);
+    expect(probe.intervals.size).toBe(0);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    expect(stateOf()).toEqual({ open: false });
+    let closedState = await stream.next("library.state");
+    while (closedState.data.open !== false) closedState = await stream.next("library.state");
+    expect(closedState.raw).not.toContain("gone");
+    const stats = probe.stats;
+    await tick();
+    expect(probe.stats).toBe(stats);
+    await within(svc!.close(), 20_000, "the quit");
+    svc = undefined;
+  }, 60_000);
+});
+
+describe("R796 (rulings 13 to 15, 18): the keys of the projects unlocked when the folder went are kept for a limited time", () => {
+  /** An unlocked sealed project: its id, its key's buffer in the ring (kept by reference, to see it zeroed), and a copy. */
+  async function sealedProject(name = SEALED) {
+    const id = await newProject(name, true);
+    const s = svc!.state.session!;
+    const keyId = s.repo.getProject(id).encryption.keyId!;
+    const key = s.ring.get(keyId)!;
+    return { id, keyId, key, copy: Buffer.from(key) };
+  }
+  const lockedFrame = { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } };
+  const keptFrame = { libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };
+
+  it("the time runs out with the folder still gone: every kept key is wiped through the lock's own steps ('gone'); ONE frame with projectsLocked and no projectsKept", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    const b = await sealedProject("Second sealed study");
+    const s = svc!.state.session!;
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    const locks = vi.spyOn(svc!.state, "lockEncryptedNow");
+    // Counted from the going on the service's wall clock: one millisecond short, nothing.
+    wall += KEPT_MS - 1;
+    await answers(ENOENT, 1);
+    expect(locks).not.toHaveBeenCalled();
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    expect(folderFrames()).toEqual([keptFrame]);
+    wall += 1;
+    await answers(ENOENT, 1);
+    expect(locks.mock.calls.map((c) => [c[1], c[2]]).sort()).toEqual([[a.id, "gone"], [b.id, "gone"]].sort());
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    expect(stateOf()).toMatchObject({ libraryFolder: lockedFrame.libraryFolder });
+    expect((stateOf() as { libraryFolder: unknown }).libraryFolder).toEqual(lockedFrame.libraryFolder);
+    await until(() => zeroed(a.key) && zeroed(b.key), 20_000, "the keys to be wiped");
+    expect(s.repo.isUnlocked(a.id)).toBe(false);
+    expect(s.repo.isUnlocked(b.id)).toBe(false);
+    // Once: later ticks change nothing, and the timer is gone (only the probe's interval is left).
+    wall += KEPT_MS;
+    await answers(ENOENT, 2);
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    expect(probe.intervals.size).toBe(1);
+  }, 60_000);
+
+  it("by wall time: a machine that slept through the time locks them on its first tick after waking", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    // Asleep for an hour: the probe's clock did not move, the wall clock did. The first tick after waking locks.
+    wall += 60 * 60_000;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped");
+  }, 60_000);
+
+  it("a lock asked while it is gone for a kept key: wiped at once, nothing written, answered as a lock; the last one takes projectsKept away (one frame); a lock of a locked project answers as today; a lock of a plain project, and an unlock, answer S6", async () => {
+    const path = await newLibrary();
+    const plain = await newProject();
+    const a = await sealedProject();
+    const b = await sealedProject("Second sealed study");
+    const s = svc!.state.session!;
+    const away = join(tmp, "Away");
+    await rename(path, away);
+    await answers("real", 2);
+    await goneSettled();
+    await svc!.state.idle();
+    const before = await snapshot(away);
+    expect(folderFrames()).toEqual([keptFrame]);
+    const first = await call({ method: "POST", url: `/projects/${a.id}/lock` });
+    expect(first.status, first.body).toBe(200);
+    expect(first.json).toEqual({ unlocked: false });
+    expect(zeroed(a.key)).toBe(true);
+    expect(s.repo.isUnlocked(a.id)).toBe(false);
+    expect(s.repo.isUnlocked(b.id)).toBe(true);
+    expect(folderFrames()).toEqual([keptFrame]);
+    // An unlock while gone stays refused (S6), for a kept project too.
+    for (const id of [a.id, b.id]) {
+      const r = await call({ method: "POST", url: `/projects/${id}/unlock`, body: { secret: PASS } });
+      expect(r.status, r.body).toBe(503);
+      expect(r.json.error).toEqual({ code: "LIBRARY_OFFLINE", message: S6, reason: "offline" });
+    }
+    // A lock of a project already locked (the screen may still offer it) answers as a lock of a locked project answers
+    // today; one of a project that is not encrypted (nothing to lock) is S6, as every other request while gone.
+    const again = await call({ method: "POST", url: `/projects/${a.id}/lock` });
+    expect(again.status, again.body).toBe(200);
+    expect(again.json).toEqual({ unlocked: false });
+    expect(s.repo.isUnlocked(b.id)).toBe(true);
+    expect(folderFrames()).toEqual([keptFrame]);
+    const plainLock = await call({ method: "POST", url: `/projects/${plain}/lock` });
+    expect(plainLock.status, plainLock.body).toBe(503);
+    expect(plainLock.json.error.message).toBe(S6);
+    const last = await call({ method: "POST", url: `/projects/${b.id}/lock` });
+    expect(last.status, last.body).toBe(200);
+    expect(last.json).toEqual({ unlocked: false });
+    expect(zeroed(b.key)).toBe(true);
+    expect(folderFrames()).toEqual([keptFrame, { libraryFolder: { lockWaiting: false, gone: true } }]);
+    // The time's end then does nothing more; the timer is gone.
+    wall += KEPT_MS;
+    await answers("real", 2);
+    expect(folderFrames()).toHaveLength(2);
+    expect(probe.intervals.size).toBe(1);
+    // Nothing written in the folder that went.
+    await svc!.state.idle();
+    expect(await snapshot(away)).toEqual(before);
+    await rename(away, path);
+  }, 60_000);
+
+  it("a different library at the place: the kept keys stay until the time runs out, then wiped (ruling 18)", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const away = join(tmp, "Away");
+    await rename(path, away);
+    await answers("real", 2);
+    await goneSettled();
+    await mkdir(path);
+    const meta = JSON.parse(await readFile(join(away, "library.json"), "utf8")) as Record<string, unknown>;
+    await writeFile(join(path, "library.json"), JSON.stringify({ ...meta, libraryId: "another-library-0001", name: "Someone else's" }));
+    await answers("real", 1);
+    await until(() => folderFrames().length === 2, 20_000, "otherLibrary to be said");
+    expect(folderFrames()[1]).toEqual({ libraryFolder: { lockWaiting: false, gone: true, otherLibrary: true, projectsKept: true } });
+    expect(zeroed(a.key)).toBe(false);
+    expect(svc!.state.session!.repo.isUnlocked(a.id)).toBe(true);
+    wall += KEPT_MS;
+    await answers("real", 1);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: { lockWaiting: false, gone: true, otherLibrary: true, projectsLocked: true } });
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped");
+    await rm(path, { recursive: true, force: true });
+    await rename(away, path);
+  }, 60_000);
+
+  it("R379: at the time's end, a key under a change that is stuck is wiped only once that change returns", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const s = svc!.state.session!;
+    const folder = s.repo.getProject(a.id).folder;
+    const src = join(tmp, "held.bin");
+    await writeFile(src, "bytes of a held copy");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    letGoBeforeClose.push(() => release());
+    onTestFinished(() => release());
+    sourceTest.before = async (_step, p) => {
+      if (p !== src) return;
+      reach();
+      await gate;
+    };
+    const change = s.repo
+      .mutate(a.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (tx) => {
+        await tx.copyFile(src, `${folder}/held.bin`);
+      })
+      .then(
+        () => "done",
+        (e: unknown) => e,
+      );
+    await within(reached, 30_000, "the change to be stuck");
+    await rename(path, join(tmp, "Away"));
+    await answers("real", 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    wall += KEPT_MS;
+    await answers("real", 1);
+    // Locked for everyone at once (R386 b), the frame said; the key itself is not wiped under the change (R379).
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    expect(s.repo.isUnlocked(a.id)).toBe(false);
+    await svc!.state.idle();
+    expect(zeroed(a.key)).toBe(false);
+    expect(Buffer.from(a.key).equals(a.copy)).toBe(true);
+    release();
+    await within(change, 30_000, "the stuck change");
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped once the change returned");
+    await rename(join(tmp, "Away"), path);
+  }, 60_000);
+
+  it("quit, and another library opened, while it is gone: the kept keys are wiped as a close wipes them (ruling 18)", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    const opened = await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Second shelf"), name: "Second" } });
+    expect(opened.status, opened.body).toBe(200);
+    expect(zeroed(a.key)).toBe(true);
+    const c = await sealedProject("Study on the second shelf");
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(zeroed(c.key)).toBe(false);
+    await within(svc!.close(), 20_000, "the quit");
+    svc = undefined;
+    expect(zeroed(c.key)).toBe(true);
+    expect(probe.intervals.size).toBe(0);
+  }, 60_000);
+
+  it("with GONE_KEYS_KEPT_MINUTES at Infinity no lock comes from a lost folder (and no timer runs)", async () => {
+    await svc!.close();
+    svc = await start({ folderGone: { keysKeptMinutes: Number.POSITIVE_INFINITY } });
+    await newLibrary();
+    const a = await sealedProject();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    expect(probe.intervals.size).toBe(1);
+    wall += 1000 * KEPT_MS;
+    await answers(ENOENT, 2);
+    expect(folderFrames()).toEqual([keptFrame]);
+    expect(zeroed(a.key)).toBe(false);
+  }, 60_000);
+});
+
 // ---- a download run cut when the folder goes (the media worker's in-process stand-in, as downloads-routes.test.ts) ----
 
 const DANCER = "https://www.tiktok.com/@fake.dancer";
@@ -827,13 +1140,51 @@ describe("a download run when the folder goes (FR-795, R759 5; R668)", () => {
     await within(reached, 30_000, "the second download");
     expect(svc!.state.downloads.held(runId)).toBe(true);
     await answers(ENOENT, 2);
-    // Addition 1: one frame, every key that applies.
-    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true, downloadsStopped: true } }]);
+    // Addition 1: one frame, every key that applies (R796 ruling 13: the unlocked project's key is kept).
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true, downloadsStopped: true } }]);
     expect(svc!.state.downloads.held(runId)).toBe(false);
     expect(svc!.state.downloads.memory()).toEqual([]);
     release();
     await goneSettled();
     expect(svc!.state.downloads.memory()).toEqual([]);
-    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true, downloadsStopped: true } }]);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true, downloadsStopped: true } }]);
   }, 90_000);
+
+  // R796 (ruling 13): the constant at 0 gives exactly R759's ruling 4: today's case, unchanged.
+  describe("with GONE_KEYS_KEPT_MINUTES at 0 (R759 ruling 4, as first built)", () => {
+    beforeEach(() => {
+      startExtra = { folderGone: { keysKeptMinutes: 0 } };
+    });
+
+    it("a download run is cut: downloadsStopped true; the run's handle is forgotten", async () => {
+      // The worker stand-in answers on this machine; nothing else reaches the network.
+      agent.enableNetConnect(new URL(tw.baseUrl).host);
+      await svc!.close();
+      svc = await start({ worker: provider(), autoStartWorker: false, closeGraceMs: 2_000, downloadSleep: async () => {}, downloadFreeBytes: async () => null });
+      await newLibrary();
+      const pid = await newProject();
+      await newProject(SEALED, true);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      let reach!: () => void;
+      const reached = new Promise<void>((r) => (reach = r));
+      gates.push({ pred: (j) => j.input.includes(`/video/${idA(2)}`), used: false, reach, gate });
+      letGoBeforeClose.push(() => release());
+      onTestFinished(() => release());
+      const run = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: DANCER } });
+      expect(run.status, run.body).toBe(200);
+      const runId = run.json.queueId as string;
+      await within(reached, 30_000, "the second download");
+      expect(svc!.state.downloads.held(runId)).toBe(true);
+      await answers(ENOENT, 2);
+      // Addition 1: one frame, every key that applies.
+      expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true, downloadsStopped: true } }]);
+      expect(svc!.state.downloads.held(runId)).toBe(false);
+      expect(svc!.state.downloads.memory()).toEqual([]);
+      release();
+      await goneSettled();
+      expect(svc!.state.downloads.memory()).toEqual([]);
+      expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true, downloadsStopped: true } }]);
+    }, 90_000);
+  });
 });

@@ -93,8 +93,8 @@ import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@a
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
-import { markOffline, type FolderAnswer } from "@ao/library";
-import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { LIBRARY_PROBE_EVERY_MS, markOffline, type FolderAnswer, type FolderWatchClock } from "@ao/library";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 
 import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
 
@@ -306,6 +306,10 @@ export interface StateOptions {
 export interface FolderGoneSeams {
   readLibraryJson?: (path: string) => Promise<string>;
   readTimer?: (fire: () => void, ms: number) => () => void;
+  /** R796 ruling 13: GONE_KEYS_KEPT_MINUTES overridden (0: locked at once, as R759's ruling 4; Infinity: never). */
+  keysKeptMinutes?: number;
+  /** R796 ruling 13: the interval the time the keys are kept is checked on (default: an unref'd timer, every 5 s). */
+  keysClock?: Pick<FolderWatchClock, "setInterval" | "clearInterval">;
 }
 
 /** FR-795 (R796 ruling 20, T6 Minor 2): how long the read of `library.json` may take when the folder answers again. */
@@ -410,9 +414,13 @@ interface LibraryFolderEntry {
   watch: LibraryFolderWatch;
   repo?: Repo;
   goneRun: number;
-  gone?: { otherLibrary?: true; projectsLocked?: true; downloadsStopped?: true };
+  gone?: { otherLibrary?: true; projectsKept?: true; projectsLocked?: true; downloadsStopped?: true };
   reading?: boolean;
   stopping?: Promise<void>;
+  /** R796 (ruling 13): the projects whose keys are kept in the session's ring while the folder is gone (memory only). */
+  kept?: Set<string>;
+  /** R796 (ruling 13): cancels the one timer that wipes the kept keys when the time runs out. */
+  keysTimer?: () => void;
 }
 
 /** FR-795 (T6): the reopen of a library whose folder is back, while it runs (`ServiceState.goneReopen`). */
@@ -1651,6 +1659,9 @@ export class ServiceState {
       return;
     }
     this.session = undefined;
+    // R796 (ruling 18): the time the kept keys wait ends with the session; the keys themselves go below (`ring.clear`).
+    const goneEntry = this.libraryFolderWatches.get(s.lib);
+    if (goneEntry) this.stopKeysTimer(goneEntry);
     // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
     this.publishLibraryFolder();
     // FR-795: a stop begun when the folder went ends first (the same steps, never two at once).
@@ -2246,6 +2257,7 @@ export class ServiceState {
         ? {
             gone: true as const,
             ...(gone.otherLibrary ? { otherLibrary: true as const } : {}),
+            ...(gone.projectsKept ? { projectsKept: true as const } : {}),
             ...(gone.projectsLocked ? { projectsLocked: true as const } : {}),
             ...(gone.downloadsStopped ? { downloadsStopped: true as const } : {}),
           }
@@ -2291,6 +2303,7 @@ export class ServiceState {
     const entry = this.libraryFolderWatches.get(lib);
     if (!entry) return;
     this.libraryFolderWatches.delete(lib);
+    this.stopKeysTimer(entry);
     entry.watch.stop();
     // Said only if it changes what the screens were told (with another library open, nothing: I1).
     this.publishLibraryFolder();
@@ -2340,17 +2353,27 @@ export class ServiceState {
     const projects = s.repo.listProjects();
     const ids = new Set(projects.map((p) => p.id));
     if (this.downloads.memory().some((r) => ids.has(r.projectId))) gone.downloadsStopped = true;
-    // R789 (I1): said only for the projects that were in fact unlocked; but EVERY encrypted project is locked, so that
-    // an unlock in flight is overtaken (R435 a) and no key comes back while the folder is gone.
+    // R796 (ruling 13, replacing R759's ruling 4): the keys of the projects unlocked at this moment are KEPT in the ring
+    // for GONE_KEYS_KEPT_MINUTES (said `projectsKept`); every OTHER encrypted project is locked, so that an unlock in
+    // flight is overtaken (R435 a, R789 I1) and no key comes back while the folder is gone. With the time at 0 every
+    // encrypted project is locked at once, said `projectsLocked` if one was unlocked (R759's ruling 4 as first built).
+    const minutes = this.goneKeysKeptMinutes();
     const encrypted = projects.filter((p) => p.encryption.enabled).map((p) => p.id);
-    if (encrypted.some((id) => s.repo.isUnlocked(id))) gone.projectsLocked = true;
+    const unlocked = encrypted.filter((id) => s.repo.isUnlocked(id));
+    const kept = minutes > 0 ? new Set(unlocked) : new Set<string>();
+    if (kept.size) {
+      gone.projectsKept = true;
+      entry.kept = kept;
+    } else if (unlocked.length) gone.projectsLocked = true;
     for (const id of encrypted) {
+      if (kept.has(id)) continue;
       try {
         void this.lockEncryptedNow(s, id, "gone");
       } catch {
         // a project that cannot be found any more has nothing to lock
       }
     }
+    if (kept.size && Number.isFinite(minutes)) this.startKeysTimer(s, entry, minutes);
     // 3, 4. The work stops; what was paused is kept to resume when this library is opened again at this place.
     const root = s.lib.root;
     entry.stopping = this.stopSessionWork(s, "gone").then(
@@ -2469,6 +2492,100 @@ export class ServiceState {
     })();
     this.goneReopenDone = run.done;
     await run.done;
+  }
+
+  /** R796 (ruling 13): how long the keys are kept after the folder went, in minutes (the constant; a test may override it). */
+  private goneKeysKeptMinutes(): number {
+    const m = this.folderGoneSeams().keysKeptMinutes ?? GONE_KEYS_KEPT_MINUTES;
+    return Number.isNaN(m) || m < 0 ? 0 : m;
+  }
+
+  /**
+   * R796 (ruling 13): ONE timer per going. It ticks every LIBRARY_PROBE_EVERY_MS and compares the service's wall clock
+   * (`opts.now`) with the going's time plus the minutes kept, so that a machine that slept through the time locks the
+   * kept keys on its first tick after waking. Cancelled when the time is up, at the last kept key's lock, when a reopen
+   * begins, and at every close.
+   */
+  private startKeysTimer(s: Session, entry: LibraryFolderEntry, minutes: number): void {
+    this.stopKeysTimer(entry);
+    const clock =
+      this.folderGoneSeams().keysClock ??
+      ({
+        setInterval: (fn: () => void, ms: number) => {
+          const t = setInterval(fn, ms);
+          t.unref();
+          return t;
+        },
+        clearInterval: (h: unknown) => clearInterval(h as NodeJS.Timeout),
+      } satisfies Pick<FolderWatchClock, "setInterval" | "clearInterval">);
+    const deadline = this.opts.now().getTime() + minutes * 60_000;
+    const handle = clock.setInterval(() => {
+      try {
+        if (this.opts.now().getTime() >= deadline) this.keysTimeUp(s);
+      } catch {
+        // nothing is logged; the next tick tries again
+      }
+    }, LIBRARY_PROBE_EVERY_MS);
+    entry.keysTimer = () => clock.clearInterval(handle);
+  }
+
+  private stopKeysTimer(entry: LibraryFolderEntry): void {
+    const stop = entry.keysTimer;
+    entry.keysTimer = undefined;
+    stop?.();
+  }
+
+  /**
+   * R796 (ruling 15): the time ran out with the folder still gone: every kept key is wiped through the lock's own steps
+   * (`lockEncryptedNow(…, "gone")`: R379 and R386 b unchanged), and ONE frame says `projectsLocked` without `projectsKept`.
+   */
+  private keysTimeUp(s: Session): void {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry) return;
+    this.stopKeysTimer(entry);
+    const kept = entry.kept;
+    entry.kept = undefined;
+    if (this.session !== s || !entry.gone || !kept?.size) return;
+    for (const id of kept) {
+      try {
+        void this.lockEncryptedNow(s, id, "gone");
+      } catch {
+        // a project that cannot be found any more has nothing to lock
+      }
+    }
+    delete entry.gone.projectsKept;
+    entry.gone.projectsLocked = true;
+    this.publishLibraryFolder();
+    this.publishState();
+  }
+
+  /**
+   * R796 (ruling 14): a lock asked while the folder is gone, for an encrypted project of the open library. Every other
+   * request is answered S6, but a lock needs no disk: a kept key is wiped at once (between write turns: R379), a locked
+   * project is locked again as a lock of a locked project is today; the answer is a lock's. When the last kept key is
+   * locked so, `projectsKept` goes (one frame) and the time's timer with it. False when this is not such a lock.
+   */
+  lockWhileGone(id: string): boolean {
+    const s = this.session;
+    if (!s) return false;
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry?.gone) return false;
+    let encrypted: boolean;
+    try {
+      encrypted = s.repo.getProject(id).encryption.enabled;
+    } catch {
+      return false; // not a project of this library: answered S6 as every request
+    }
+    if (!encrypted) return false;
+    void this.lockEncryptedNow(s, id, "gone");
+    if (entry.kept?.delete(id) && entry.kept.size === 0) {
+      entry.kept = undefined;
+      this.stopKeysTimer(entry);
+      delete entry.gone.projectsKept;
+      this.publishLibraryFolder();
+    }
+    this.publishState();
+    return true;
   }
 
   /** The test seams of a library's folder gone (R47: honoured only when NODE_ENV is exactly "test"). */

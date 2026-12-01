@@ -10,7 +10,7 @@ import { basename } from "node:path";
 import { InvalidRecoveryCodeError, WrongPassphraseError, backupProject, setBackupSettings, type Repo } from "@ao/library";
 import type { AcknowledgeRequest, AcknowledgeResponse } from "@ao/shared";
 import { ApiError, badRequest } from "../errors.js";
-import { bodyAs, bodyOf, optBool, optObj, projectParam, str, strArray, type Ctx } from "./util.js";
+import { bodyAs, bodyOf, optBool, optObj, paramsOf, projectParam, str, strArray, type Ctx } from "./util.js";
 
 /**
  * The capture methods the project's rules allow; null when the rules cannot be read — missing, not openable or not
@@ -186,6 +186,10 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
   });
 
   app.post("/projects/:id/lock", async (req) => {
+    // R796 (ruling 14): while the library's folder is gone a lock of an encrypted project needs no disk and is answered
+    // as a lock (a kept key wiped at once); every other request, and a lock of anything else, is S6 below.
+    // (`lockWhileGone` checks the project is one of the open library's itself: `projectParam` would answer S6.)
+    if (state.lockWhileGone(paramsOf(req).id ?? "")) return { unlocked: false };
     const s = state.requireSession();
     const id = projectParam(ctx, req);
     // The lock's own steps (R386 b, R379, R135 2, R30, R50; FR-786's lockWaiting), factored so that the library's folder
