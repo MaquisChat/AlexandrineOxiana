@@ -1,0 +1,34 @@
+"""The shared cases of "this error text of the downloader means this failure code" (FR-773).
+
+tests/fixtures/download-error-cases.json is read here against the worker's own `map_error` and by
+packages/library/src/capture/download-error-cases.test.ts against the library's stand-in worker, so
+that the two tables cannot drift apart without a test failing."""
+import json
+from pathlib import Path
+
+import pytest
+
+from ao_worker import download
+from ao_worker.download import map_error
+
+CASES_FILE = Path(__file__).resolve().parent / "fixtures" / "download-error-cases.json"
+CASES = json.loads(CASES_FILE.read_text(encoding="utf-8"))
+# Every code the table can name, and the general code when no pattern matches.
+TABLE_CODES = {code for code, _ in download._ERROR_PATTERNS} | {"EXTRACTOR_ERROR"}
+
+
+def test_every_case_is_well_formed():
+    assert isinstance(CASES, list) and CASES
+    for case in CASES:
+        assert set(case) == {"stderr", "code", "why"}, case
+        assert all(isinstance(case[k], str) and case[k] for k in case), case
+        assert case["code"] in download.ERROR_CODES, case
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c["why"] for c in CASES])
+def test_the_worker_names_each_case(case):
+    assert map_error(case["stderr"]) == case["code"]
+
+
+def test_every_code_of_the_table_has_a_case():
+    assert TABLE_CODES - {c["code"] for c in CASES} == set()

@@ -39,7 +39,8 @@ export interface ToolWorker {
 // progress lines, the JavaScript runtime argument, and its recursive output listing.
 
 // First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
-const ERROR_PATTERNS: Array<[string, RegExp]> = [
+// Its cases, shared with the worker's tests: services/media-worker/tests/fixtures/download-error-cases.json (FR-773).
+export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["TOOL_NOT_INSTALLED", /ffmpeg not found/i],
   ["PRIVATE", /private video|this (account|profile|user) is private|is private\b|private (account|profile|post)/i],
   ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)/i],
