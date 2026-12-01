@@ -12,6 +12,7 @@
  * failure, so a run of days is not left without it.
  */
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { errorLogFields } from "./errors.js";
 
 export const CAFFEINATE = "/usr/bin/caffeinate";
 /** A caffeinate that ran at least this long before it exited is started again at once. */
@@ -93,9 +94,10 @@ export class KeepAwake {
     child.unref?.();
   }
 
-  private failed(err: unknown, msg: string): void {
+  /** `why`: the error of a start that failed (logged by its kind, never its message: FR-794), or how the child ended. */
+  private failed(why: unknown, msg: string): void {
     this.held = true;
     this.failedAt = this.now();
-    this.log?.warn({ err: err instanceof Error ? err.message : err }, msg);
+    this.log?.warn(why instanceof Error ? errorLogFields(why) : (why as object), msg);
   }
 }

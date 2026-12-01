@@ -3,6 +3,8 @@
  * absolute paths scrubbed from `message` and `reason`. Library errors are mapped to codes here, in
  * one place.
  */
+import { basename, dirname, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { CslBundleMissingError, CustomStyleSandboxError, GovernanceParseError, ParticipantCodeMissingError, UnknownStyleError } from "@ao/core";
 import { FOLDER_NOT_ANSWERING_TEXT, LIBRARY_CLOSED_TEXT, RECOVERY_PENDING_REOPEN_TEXT, RECOVERY_PENDING_TEXT, type ResettableSetting, type ServiceErrorBody, type ServiceErrorCode } from "@ao/shared";
 import {
@@ -74,6 +76,7 @@ import {
   WorkerUnavailableError,
   WrongLibraryError,
   WrongPassphraseError,
+  errorName,
   scrubPaths,
 } from "@ao/library";
 
@@ -237,6 +240,60 @@ export function toApiError(err: unknown): ApiError {
  */
 export function eventError(err: unknown, roots: Iterable<string>): ErrorBody["error"] {
   return errorBody(toApiError(err), roots).error;
+}
+
+/**
+ * The app's own folder, which each logged frame's path is made relative to: the repository (the service runs from
+ * `apps/library-service/src`), or the built service's folder (its bundle stands at the folder's top).
+ */
+const APP_ROOT = ((here: string) => (basename(here) === "src" ? resolvePath(here, "..", "..", "..") : here))(dirname(fileURLToPath(import.meta.url)));
+
+/** What a log line about a failure carries (FR-794, R755). */
+export interface ErrorLogFields {
+  /** The kind of the error: its class name (`errorName`). */
+  err: string;
+  /** The app's own code of the error, where its class has one (`err.code` is blanked by the logger's redaction). */
+  errCode?: string;
+  /** The system's code (`ENOENT`, `EACCES` …). */
+  errno?: string;
+  /** The program's stack frames, without the stack's first line (which repeats the message), relative to the app. */
+  at?: string[];
+}
+
+/** A system error's code. */
+const SYSTEM_CODE = /^E[A-Z0-9]{2,31}$/u;
+/** An app's code: one word of letters, digits, `_`, `-` or `.` (`CONFLICT`, `TOOL_FAILED`, `move-unfinished`). */
+const APP_CODE = /^[A-Za-z][\w.-]{0,63}$/u;
+/** A frame of the stack as V8 writes it. */
+const FRAME = /^\s+at \S/u;
+const MAX_FRAMES = 20;
+
+/**
+ * A failure as a log line carries it (FR-794, R755): the KIND of the error and its codes, never its message — which may
+ * hold a path inside the library, a file's name, a title, a person's name or an address with its key. The frames are
+ * the stack's lines after its message (a message's own lines are never taken for frames), each path in them made
+ * relative to the app as `scrubPaths` does (any other absolute path becomes `<path>`).
+ */
+export function errorLogFields(err: unknown): ErrorLogFields {
+  // Only an Error has a kind: anything else thrown (a string's first word may be a name) is "Error".
+  if (!(err instanceof Error)) return { err: "Error" };
+  const out: ErrorLogFields = { err: errorName(err) };
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === "string" && SYSTEM_CODE.test(code)) out.errno = code;
+  else if (typeof code === "string" && APP_CODE.test(code)) out.errCode = code;
+  if (typeof err.stack === "string") {
+    // The stack begins with the message as it was when the error was made: everything up to its end is left out.
+    const msg = typeof err.message === "string" ? err.message : "";
+    const at = msg ? err.stack.indexOf(msg) : -1;
+    const rest = at >= 0 ? err.stack.slice(at + msg.length) : err.stack.slice(err.stack.indexOf("\n") + 1 || err.stack.length);
+    const frames = rest
+      .split("\n")
+      .filter((l) => FRAME.test(l))
+      .slice(0, MAX_FRAMES)
+      .map((l) => scrubPaths(l.trim().replace(/file:\/\//gu, ""), [APP_ROOT]));
+    if (frames.length) out.at = frames;
+  }
+  return out;
 }
 
 /** The response body for an error, scrubbed of absolute paths (library-relative inside `roots`). */

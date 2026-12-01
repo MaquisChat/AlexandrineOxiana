@@ -65,7 +65,7 @@ import {
   type ZoteroSyncStateResponse,
   type ZoteroSyncStopResponse,
 } from "@ao/shared";
-import { ApiError, badRequest } from "../errors.js";
+import { ApiError, badRequest, errorLogFields } from "../errors.js";
 import type { ServiceState, Session } from "../state.js";
 import { ZoteroSyncScheduler } from "../zotero-sync-scheduler.js";
 import { bodyOf, type Ctx, type Obj, type Same } from "./util.js";
@@ -259,7 +259,7 @@ export class ZoteroSyncHolder {
           { trigger, signal: cur.ac.signal, ...(this.backoffUntil !== undefined ? { backoffUntil: this.backoffUntil } : {}) },
           );
         } catch (err) {
-          state.opts.log.info({ note: err instanceof Error ? err.name : "error" }, "zotero sync: the run stopped on an unexpected error");
+          state.opts.log.info(errorLogFields(err), "zotero sync: the run stopped on an unexpected error");
         } finally {
           release?.();
         }
@@ -565,7 +565,7 @@ export function registerZoteroSync(app: FastifyInstance, ctx: Ctx): void {
       await clearZoteroKeyPauses(dir(), s.lib.id, a);
     } catch (err) {
       // A settings file of a newer version, or one that cannot be read: left as it is; the check's answer stands.
-      state.opts.log.info({ note: err instanceof Error ? err.name : "error" }, "zotero key check: the pauses could not be cleared");
+      state.opts.log.info(errorLogFields(err), "zotero key check: the pauses could not be cleared");
     }
   }
 
@@ -587,7 +587,7 @@ export function registerZoteroSync(app: FastifyInstance, ctx: Ctx): void {
       access = await checkZoteroKey();
     } catch (err) {
       if (!(err instanceof ZoteroAccountError)) {
-        state.opts.log.info({ note: err instanceof Error ? err.name : "error" }, "zotero key check");
+        state.opts.log.info(errorLogFields(err), "zotero key check");
         throw new ApiError(500, "INTERNAL", "The key could not be checked. Try again in a moment.");
       }
       if (err.backoffUntil !== undefined) holder.noteAsked(err.backoffUntil, now().getTime());

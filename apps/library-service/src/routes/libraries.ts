@@ -34,7 +34,7 @@ import {
 } from "@ao/library";
 import type { LibraryFolderRoomRequest, LibraryFolderRoomResponse, LibrarySuggestedFolderResponse } from "@ao/shared";
 import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchReason, moveStoppedBeforeSwitchText, type OldFolderNotWritable } from "@ao/shared";
-import { ApiError, badRequest, errorBody, toApiError } from "../errors.js";
+import { ApiError, badRequest, errorBody, errorLogFields, toApiError } from "../errors.js";
 import { sseFrame } from "../events.js";
 import { cheapLocationEnv } from "./watched-folders.js";
 import { ndjsonWriter, sseWriter } from "../streams.js";
@@ -116,7 +116,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     // while it still runs, name it as `reopening` (I1).
     await state.waitForStartup();
     // A damaged list is set aside now, with its notice, so the chooser does not just look empty (R181 a).
-    await settleDamagedRegistry(state.deps).catch((err: unknown) => state.opts.log.warn({ err: err instanceof Error ? err.name : "error" }, "the list of libraries could not be set aside"));
+    await settleDamagedRegistry(state.deps).catch((err: unknown) => state.opts.log.warn(errorLogFields(err), "the list of libraries could not be set aside"));
     const known = await listLibraries(state.deps).catch(() => []);
     // This computer's own notices, for the chooser too (Task 68 fix round 1, M1).
     await state.refreshNotices();
@@ -378,7 +378,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
           state.resumeWhenOpened(dest, paused, oldRoot);
           await state.closeLibrary();
           state.moving = false;
-          state.opts.log.warn({ err: state.describe(err) }, "the move did not finish after the old copy was closed");
+          state.opts.log.warn(errorLogFields(err), "the move did not finish after the old copy was closed");
           const split = (excludeProjectIds?.length ?? 0) > 0;
           const body = errorBody(
             split ? new ApiError(503, "UNAVAILABLE", moveNotFinishedSplitText(), MOVE_NOT_FINISHED_SPLIT_REASON) : new ApiError(503, "UNAVAILABLE", moveNotFinishedText(), MOVE_NOT_FINISHED_REASON),
@@ -426,7 +426,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         try {
           lib = await state.openLibrary(r.newRoot);
         } catch (err) {
-          state.opts.log.warn({ err: state.describe(err), attempt }, "the moved library could not be opened");
+          state.opts.log.warn({ ...errorLogFields(err), attempt }, "the moved library could not be opened");
         }
       }
       await state.closeLibrary();
