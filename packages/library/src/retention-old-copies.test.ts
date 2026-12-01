@@ -429,6 +429,33 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
     expect((await readDestruction(repo, p.id, r.certificatePath)).certificate!.oldCopies).toMatchObject({ status: "no-longer-present" });
   });
 
+  it("P5b (R772 M3): a split move, then a destruction at the new place: 'Delete the old copy' removes the verified old backup with the project's folder, the certificate says the old copy was deleted (two amendments) and the warning ends", async () => {
+    kit.clock.now = DUE;
+    const p = await makeProject(kit, GOV, false, "Interviews");
+    const sf = await rawSource(p);
+    const other = await makeProject(kit, GOV, false, "Stays");
+    const made = await backupProject(kit.repo, p.id);
+    const kept = await backupProject(kit.repo, other.id);
+    const dest = join(kit.tmp, "Moved");
+    const res = await executeMove(kit.lib, dest, { deps: deps(), env: env(), sourceRepo: kit.repo, excludeProjectIds: [other.id] });
+    const repo = await openAt(dest);
+    expect(existsSync(join(dest, "Backups", basename(made.path)))).toBe(true);
+    kit.clock.now = new Date(DUE.getTime() + 3600_000);
+    const r = await destroyRaw(repo, p.id, [sf.assets[0]!.id], "tester");
+    expect(r.original.oldCopies).toMatchObject({ status: "pending", notDestroyed: [{ movedAt: DUE.toISOString() }] });
+    expect(await projectWarnings(repo, p.id)).toContain(WARNING);
+    const out = await deleteOldCopy(kit.lib.root, res.confirmToken, { deps: deps(), destRepo: repo });
+    expect(out.kept).toEqual([]);
+    expect(existsSync(made.path)).toBe(false); // the verified old backup went with the old copy of the project
+    expect(existsSync(kept.path)).toBe(true); // the staying project's backup is not touched
+    expect(await projectWarnings(repo, p.id)).not.toContain(WARNING);
+    const rec = await readDestruction(repo, p.id, r.certificatePath);
+    expect(rec.certificate!.oldCopies).toMatchObject({ status: "deleted" });
+    expect(rec.amendments).toHaveLength(2);
+    expect((rec.amendments[0]!.content as { backups?: { removed?: Array<{ file: string }> } }).backups?.removed?.map((x) => x.file)).toEqual([`Backups/${basename(made.path)}`]);
+    expect(rec.amendments[1]!.content).toMatchObject({ oldCopies: { removed: [{ movedAt: DUE.toISOString() }], status: "deleted" } });
+  });
+
   it("an old copy whose project folder was removed by hand but whose Backups still hold the project's backup counts", async () => {
     const p = await makeProject(kit, GOV, false, "Interviews");
     const sf = await rawSource(p);
