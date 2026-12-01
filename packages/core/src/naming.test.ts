@@ -849,6 +849,19 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     expect(pseudonymize("La familia Pena; Peña y Pena", mirrorList)).toBe("La familia P-001; P-002 y P-001");
   });
 
+  it("R773 I1: a span of two words is given only to a participant whose ONE-WORD names hold its words, never pooled across several names", () => {
+    // P-002's words "Maria" (of "Maria Ruiz") and "lopez" (of a handle) are not a name "Maria Lopez".
+    const pooled = new Map([["María López", "P-001"], ["Maria Ruiz", "P-002"], ["@lopez.fan", "P-002"]]);
+    expect(pseudonymize("Entrevista a Maria Lopez", pooled)).toBe("Entrevista a P-001");
+    // "Maria Lopez" is not a run of "Maria Ruiz Lopez" (R403 c: runs are contiguous).
+    const inside = new Map([["María López", "P-001"], ["Maria Ruiz Lopez", "P-002"]]);
+    expect(pseudonymize("Entrevista a Maria Lopez", inside)).toBe("Entrevista a P-001");
+    // The other direction: separate one-word details still reach the participant they belong to (FR-698 i).
+    const sep = new Map([["María López", "P-001"], ["Maria", "P-002"], ["Lopez", "P-002"]]);
+    expect(pseudonymize("Entrevista a Maria Lopez", sep)).toBe("Entrevista a P-002");
+    expect(pseudonymize("Entrevista a María López", sep)).toBe("Entrevista a P-001");
+  });
+
   it("no name is left: a spelling exact to nobody is still replaced, by the folded match as before", () => {
     expect(pseudonymize("Entrevista a Ana Pêna", details)).toBe("Entrevista a P-002");
     expect(pseudonymize("La familia Pêña", new Map([["Ana Peña", "P-001"], ["Pena", "P-002"]]))).toBe("La familia P-002");

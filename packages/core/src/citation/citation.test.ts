@@ -1225,6 +1225,14 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     expect(story("Entrevista a Ana Peña", by, mirror).title).toBe("Entrevista a P-002");
   });
 
+  it("R773 I1: 'Maria Lopez' in a title is María López's code, not that of a participant whose words lie in several names", () => {
+    const by = [{ role: "author" as const, given: "Wei", family: "Chen" }];
+    const pooled = new Map([["María López", "P-001"], ["Maria Ruiz", "P-002"], ["@lopez.fan", "P-002"]]);
+    expect(story("Entrevista a Maria Lopez", by, pooled).title).toBe("Entrevista a P-001");
+    const inside = new Map([["María López", "P-001"], ["Maria Ruiz Lopez", "P-002"]]);
+    expect(story("Entrevista a Maria Lopez", by, inside).title).toBe("Entrevista a P-001");
+  });
+
   it("(ii) a lone family name in a source by Ana Pena: 'Peña' is Ana Peña's code, 'Pena' her own", () => {
     const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
     const item = story("La familia Peña; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Pena" }], map, { participantIds: [PARTICIPANT.id] });

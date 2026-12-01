@@ -441,7 +441,14 @@ interface Index {
    * by its folded unit: the participants whose name holds that word, with the word's strict form.
    * Only for choosing the code of a match no candidate of which is exact; never makes a match.
    */
-  words: Map<string, Candidate[]>;
+  words: Map<string, WordCand[]>;
+}
+
+/** FR-698: a word of a participant's name as written: its code, its strict form, and whether the name is that one word (R773 I1). */
+interface WordCand {
+  code: string;
+  strict: string;
+  lone: boolean;
 }
 
 /**
@@ -465,17 +472,20 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
   let maxPrefix = 0;
   let maxFirst = 0;
   const seen = new Map<string, Pattern>();
-  const wordsOf = new Map<string, Candidate[]>();
+  const wordsOf = new Map<string, WordCand[]>();
   /** FR-698: the words of a name as written, each with its strict form (when they line up). */
   const addWords = (f: NameForm) => {
     if (f.written === undefined) return;
     const sw = strictWords(f.written);
     if (sw.length !== f.words.length) return;
+    const lone = f.words.length === 1;
     f.words.forEach((w, k) => {
       const us = units(w, split);
       if (us.length !== 1) return;
       const list = wordsOf.get(us[0]!) ?? [];
-      if (!list.some((c) => c.code === f.code && c.strict === sw[k])) list.push({ code: f.code, strict: sw[k]! });
+      const had = list.find((c) => c.code === f.code && c.strict === sw[k]);
+      if (had) had.lone ||= lone;
+      else list.push({ code: f.code, strict: sw[k]!, lone });
       wordsOf.set(us[0]!, list);
     });
   };
@@ -563,13 +573,17 @@ function exactCode(text: string, p: Pattern, start: number, end: number): string
  * word for word by the strict key, a word of that participant's names as written (the match's own
  * participant first, then the others in the order found). This reaches a participant recorded by
  * separate details ("Ana", "Peña": the text "Ana Peña" is theirs, not "Ana Pena"'s) and a lone family
- * name ("Peña" is a word of "Ana Peña", not of "Ana Pena"). Only the code is chosen here: what is
- * replaced is unchanged.
+ * name ("Peña" is a word of "Ana Peña", not of "Ana Pena"). For a span of two or more words only a
+ * participant's ONE-WORD names count (separate details, lone names; R773 I1): words are never pooled
+ * across several longer names or a handle ("Maria" of "Maria Ruiz" and "lopez" of "@lopez.fan" are
+ * not "Maria Lopez"). Only the code is chosen here: what is replaced is unchanged.
  */
 function codeByWords(span: string, p: Pattern, indexes: readonly Index[]): string | undefined {
   const sw = strictWords(span);
   if (sw.length !== p.units.length) return undefined;
-  const holds = (k: number): Candidate[] => indexes.flatMap((ix) => (ix.words.get(p.units[k]!) ?? []).filter((c) => c.strict === sw[k]));
+  const several = sw.length > 1;
+  const holds = (k: number): WordCand[] =>
+    indexes.flatMap((ix) => (ix.words.get(p.units[k]!) ?? []).filter((c) => c.strict === sw[k] && (!several || c.lone)));
   const firstWord = holds(0);
   if (firstWord.length === 0) return undefined;
   const codes = [...new Set([p.code, ...firstWord.map((c) => c.code)])];
