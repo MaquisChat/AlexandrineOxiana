@@ -169,7 +169,7 @@ One commit on `r19-t3-bulk`: `fix(library): a read after a cancel runs under the
 - service lock-clears-import-memory.test.ts: 15 passed (15)
 - `@ao/library` typecheck: clean
 
-## Second fix round (Ruling R724) — head b19c2d5
+## Second fix round (Ruling R724, then R727) — head ce00278
 
 Fresh implementer. Four commits on `r19-t3-bulk` over ca356b2: 67fb9c8 (I1), b28be21 (I2), efa43b9 (I3), b19c2d5 (Minors). Not pushed. `git status --short` empty. No researcher-visible sentence new or changed. Files touched: `import/bulk/{run,scan,scan-read (new),bulk-abandon.test}.ts`, `import/{refman,calibre,zotero-local,zotero-rdf}.ts`, `fs/source-stop.ts`. Not touched: attach.ts, consent-docs.ts, watch.ts, apps/library-service.
 
@@ -226,7 +226,7 @@ Fresh implementer. Four commits on `r19-t3-bulk` over ca356b2: 67fb9c8 (I1), b28
 ### Must still hold — checked
 `bulk.test.ts` 103/103 unchanged; batch H's `lock-clears-import-memory` 15/15, `space` 18/18, `cancel-saved` 4/4; the adapters' own files `refman.test.ts` (Calibre, RIS, BibTeX, CSL, RDF) 142/142 and `zotero-local.test.ts` 85/85 unchanged; T1's `source-stop.test.ts` 11/11, `copy-abandon.test.ts` 9/9.
 
-### NEEDS A RULING
+### NEEDS A RULING (as first written; both settled by R727, see below)
 1. **The device import adapter** (`device.ts` 184/200/215-241/277) reads every file with no stop, exactly as I1 described for the four named adapters; R724 named only those four. Recommend mending it the same way (`scanRead` with the scan's signal), or listing it as an FR.
 2. **A fresh START (not a resume) on a folder with an outstanding read** still runs `refuseLibrarySource` and `preflightSpace` (realpath + stat of the folder itself) in `startBatch` before the run's I2 check stops it. Options: (a) accept; (b) skip them as the resume does (the run then stops before reading); (c) refuse the start outright with `SourceFolderNotAnsweringError` (T5 answers it with "The folder did not answer. Try again when it is reachable."). Recommend (c).
 
@@ -236,4 +236,53 @@ Fresh implementer. Four commits on `r19-t3-bulk` over ca356b2: 67fb9c8 (I1), b28
 - refman.test.ts: 142 passed (142); zotero-local.test.ts: 85 passed (85); zotero-web.test.ts: 95 passed (95); device.test.ts: 28 passed (28)
 - fs/source-stop.test.ts: 11 passed (11); repo/copy-abandon.test.ts: 9 passed (9)
 - service lock-clears-import-memory.test.ts: 15 passed (15)
+- `@ao/library` typecheck: clean
+
+### R727 (ce00278): the device adapter, a fresh start and a dry run
+One commit, `fix(library): the device scan, a new batch and a dry run let go of or leave alone a stuck folder (FR-780, R727)`.
+
+**1. The device adapter** (`import/device.ts`): every per-file read goes through `scanRead` with the scan's own signal, ending as the other four: the listing (:188, `folderListing(dir)`), the lstat/stat (:202), the duplicate hash (:244), the exiftool metadata (:220), the type sniff (:279; `scanFile`/`toItem` now take the signal). Tests: five new cases in the I1 `it.each` (`bulk-abandon.test.ts`, "the device adapter's …": listing, lstat, hash, metadata, sniff; three PNGs of one size, project with `device_import` and `locationMetadata: keep` added to the I1 governance). **Failed first:** the listing case: hold never reached; the four others: `expected 'IMG_0001.png' to be undefined` (the held read was the run's). Now they pass.
+
+**Also found while drawing up the list below, and mended in the same commit:** the run's `OutsidePolicy.create` realpaths the batch's roots and the approved folders at the start of `run()`, before the scan, with no stop. It is now one `Run.read("realpath", …)` (run.ts:1045ff), registered under each of those folders. Test: an I1 case "the run's realpath of the batch's roots". **Failed first** (hold never reached).
+
+**2. A fresh start and a dry run.** The dry run has the same shape (`refuseLibrarySource`'s realpath + stat of the folder, then the scan): both are now refused. `startBatch` (run.ts:2783) and `dryRun` (run.ts:3095, after the project's lock check) throw `SourceFolderNotAnsweringError` when `sourceFoldersNotAnswering(adapter)` (its roots and its own folder), before anything is read. No batch is made, no record and no journal written. The service's answer for that error is T5's (not in this worktree). Test: `it.each` "a new batch" / "a dry run" in describe "…(R727)": with `node:fs/promises` instrumented, zero calls on or under the folder, the thrown error, `listBatches` empty, no source; after the read settles the same call reads the folder (calls seen) and imports 3 / previews 3. **Failed first:** `expected undefined to be an instance of SourceFolderNotAnsweringError` (both).
+- One test of this round changed: the M4 planProxies test's later batch now names another folder as its own location ("Other"). Its own folder is otherwise refused at the start by R727, and the test still shows the per-file refusal in B.
+
+**Not mended, before any batch exists (no stop exists yet; each is refused first by the R727 check when a read is outstanding):** `preflightSpace`'s size of the Zotero data folder's databases (`zoteroCopyBytes`, run.ts:682) and the dry run's (run.ts:3072); `refuseLibrarySource`'s realpath and stat (run.ts:191ff).
+
+### The closed list: every adapter and every other caller that feeds Bulk Import a file to read
+| # | Who | file:line | Its own reads of the researcher's files |
+|---|---|---|---|
+| 1 | folder walk and count | bulk/scan.ts:254, :256, :262, :370, :378, :379 | wrapped |
+| 2 | ZIP inside a folder / single ZIP batch (`zipItems`, `zipAdapter`) | bulk/scan.ts:277 (`extractArchive`), :402 (`zipEntryCount`) | NOT wrapped: yauzl opens the archive itself and writes the entries into the work folder (listed under "not mended"); the unpacked entries' lstat and sniff (library's own disk) are wrapped |
+| 3 | BibTeX | refman.ts:927 → exportAdapter :453 and checkFiles :361/:385 | wrapped |
+| 4 | RIS | refman.ts:1041 → same | wrapped |
+| 5 | CSL-JSON | refman.ts:1156 → same | wrapped |
+| 6 | Zotero RDF | zotero-rdf.ts:408 → same | wrapped |
+| 7 | Calibre | calibre.ts:185, :208, :210 (+ checkFiles) | wrapped; the copy of metadata.db is then read with better-sqlite3 on the library's disk |
+| 8 | Zotero desktop | zotero-local.ts:430 (+ checkFiles :558ff) | wrapped; the copy is then read with better-sqlite3 on the library's disk |
+| 9 | Zotero Web (and the Zotero sync, zotero-sync.ts:458/:514; zotero-web.ts:1457/:1473) | zotero-web.ts:1156-1157, :1210 | reads nothing of the researcher's: only files it downloaded into the batch's work folder (out of scope, plan §2 A) |
+| 10 | Device import | device.ts:188, :202, :220, :244, :279; `importDeviceFolder` device.ts:363 | wrapped (R727) |
+| 11 | The run itself before the change (stat, realpath, in-library check, sniff, hash, metadata, planProxies, revalidate, the roots' realpath) | bulk/run.ts `Run.read`, `prepareFiles`, `revalidate`, :1045 | wrapped (cancel/lock at once; after a cancel the stall rule, R721) |
+| 12 | The run inside the change (copies, merge hash, linked stat) | Tx.copyFile; run.ts `addFiles`, `linkedAsset` | stall rule (T1) |
+| 13 | Before any batch exists: `refuseLibrarySource`, `preflightSpace`'s Zotero database size, the dry run's | run.ts:191ff, :682, :3072 | NOT wrapped (no stop exists yet); refused before them when a read is outstanding (R727) |
+| 14 | Library service routes (`routes/import.ts:97/:99/:121/:184`), its close (`state.ts:1483`) | apps/library-service | reads nothing itself: hands an adapter or a batch id to the library |
+| 15 | Command line (`apps/cli/src/commands/import.ts:40`, `:44`) | apps/cli | NOT wrapped: it stats the path given to choose the adapter (its own process; no stop to give; outside this task's files) |
+
+Fifteen entries: eleven wrapped or under the stall rule (1, 3–8, 10–12); one reads only the library's own files (9); one reads nothing itself (14); three are not wrapped, each with its reason (2, 13, 15).
+
+### For the reviewer: the extension of T1's `withSourceStop`
+- The new signature (fs/source-stop.ts): `export function withSourceStop<T>(stop: AbortSignal | (() => AbortSignal | undefined) | undefined, fn: () => Promise<T>): Promise<T>`. `currentSourceStop(): AbortSignal | undefined` is unchanged in type; when the scope holds a function it calls it (source-stop.ts:242). Callers that pass a signal behave exactly as before.
+- **Why wrapping per flush could not pass P6:** a group of up to 32 items is stored in ONE governed change, and its copies run one after another inside that change. In P6, alpha and beta are both in that change. A `withSourceStop(currentStop, flush)` entered when the flush begins would hand the withdrawn suspend's ABORTED stop to every copy of that change, beta's included: beta's copy would arm the limit and a silent beta would be cut. With the function, `Tx.sourceStop()` (called per copy, mutate.ts:293, and per merge-hash file) takes the stop at the moment each copy starts.
+- T1's three files pass unchanged: `fs/source-stop.test.ts` 11/11, `fs/atomic-abandon.test.ts` 10/10, `repo/copy-abandon.test.ts` 9/9. T2's (`import/attach-abandon.test.ts`, `consent-docs-abandon.test.ts`) and T4's (`import/watch-abandon.test.ts`) are NOT in this base (T1 only), so they cannot be run here. The coordinator runs them on the join.
+
+### NEEDS A RULING (R727 round)
+None.
+
+### Runs (R727 round)
+- bulk-abandon.test.ts: 44 passed (44)
+- bulk.test.ts: 103 passed (103)
+- device.test.ts: 28 passed (28)
+- fs/source-stop.test.ts: 11 passed (11); fs/atomic-abandon.test.ts: 10 passed (10); repo/copy-abandon.test.ts: 9 passed (9)
+- refman.test.ts: 142 passed (142); zotero-local.test.ts: 85 passed (85)
 - `@ao/library` typecheck: clean
