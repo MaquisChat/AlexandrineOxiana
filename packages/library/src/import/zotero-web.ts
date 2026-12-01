@@ -755,12 +755,18 @@ class Tree {
   }
 }
 
+/** FR-693: told the entries of the item listing read so far (0 as it begins; again from 0 when a read restarts). */
+type Listed = (read: number) => void;
+
 /** Everything in the library, the bin included. */
-async function fullTree(api: ZoteroApi, prefix: string, result: ZoteroWebScanResult): Promise<Tree> {
+async function fullTree(api: ZoteroApi, prefix: string, result: ZoteroWebScanResult, listed: Listed): Promise<Tree> {
   const tree = new Tree();
+  let read = 0;
+  listed(read);
   for await (const p of pages(api, `${prefix}/items`, WITH_BIN)) {
     result.libraryVersion ??= libraryVersionOf(p.headers);
     for (const i of p.items) tree.add(i);
+    listed((read += p.items.length));
   }
   return tree;
 }
@@ -769,15 +775,17 @@ async function fullTree(api: ZoteroApi, prefix: string, result: ZoteroWebScanRes
  * What changed since `since`: each changed item's top-level item, with all its children (and their
  * annotations), except items `skip` says the engine passes by (nothing is listed under them).
  */
-async function changedTree(api: ZoteroApi, prefix: string, since: number, result: ZoteroWebScanResult, skip: (topKey: string) => boolean): Promise<{ tree: Tree; tops: Set<string> }> {
+async function changedTree(api: ZoteroApi, prefix: string, since: number, result: ZoteroWebScanResult, skip: (topKey: string) => boolean, listed: Listed): Promise<{ tree: Tree; tops: Set<string> }> {
   const tree = new Tree();
   const changed: WebItem[] = [];
+  listed(0);
   for await (const p of pages(api, `${prefix}/items`, { since, ...WITH_BIN })) {
     result.libraryVersion ??= libraryVersionOf(p.headers);
     for (const i of p.items) {
       changed.push(i);
       tree.add(i);
     }
+    listed(changed.length);
   }
   // Parents not in the change set (a changed annotation's attachment, an attachment's item), up to two levels.
   for (let round = 0; round < 3; round++) {
@@ -996,13 +1004,22 @@ async function* scanWeb(
       // top of the new tree, where the new listing notes it anyway, so a test would need a contrived restart.
       passedTops.clear();
       try {
-        if (since === undefined) tree = await fullTree(api, prefix, result);
+        // FR-693: the listing (about one request per 100 entries) is said while it is read.
+        const listed: Listed = (n) => ctx.listing?.(n);
+        if (since === undefined) tree = await fullTree(api, prefix, result, listed);
         else
-          ({ tree, tops } = await changedTree(api, prefix, since, result, (k) => {
-            const passed = skip(`zotero:${k}`);
-            if (passed) passedTops.add(k);
-            return passed;
-          }));
+          ({ tree, tops } = await changedTree(
+            api,
+            prefix,
+            since,
+            result,
+            (k) => {
+              const passed = skip(`zotero:${k}`);
+              if (passed) passedTops.add(k);
+              return passed;
+            },
+            listed,
+          ));
         pathsOf = await collectionPaths(api, prefix);
         // A7 (R215): the key list that decides "gone by absence" is taken here, at the version the scan is pinned
         // to and again after every restart, BEFORE any file is downloaded (hours of downloads, during which the

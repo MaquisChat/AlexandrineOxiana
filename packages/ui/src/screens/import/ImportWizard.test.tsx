@@ -150,6 +150,24 @@ describe("Bulk Import wizard", () => {
     expect(bar.getAttribute("value")).toBe("97");
   });
 
+  it("FR-693: while the source reads its list the line says so, with the entries read so far; the total then takes over", async () => {
+    const { m, user } = setup();
+    await scanFolder(user);
+    await toOptions(user);
+    await user.click(screen.getByRole("button", { name: "Start import" }));
+    await screen.findByRole("heading", { name: "Run" });
+    await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+    expect(screen.getByRole("status").textContent).toBe("Starting…");
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, listing: 0 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Reading the list…"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, listing: 1200 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Reading the list… 1,200 entries so far"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, listing: 1 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Reading the list… 1 entry so far"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, total: 3412 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("0 of 3,412 items"));
+  });
+
   it("Undo asks with the real counts and calls undo on confirm", async () => {
     const { m, user } = setup();
     await scanFolder(user);

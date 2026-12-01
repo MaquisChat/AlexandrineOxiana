@@ -441,6 +441,11 @@ export interface BatchProgress {
   total?: number;
   /** The item being worked on (its key: a path relative to the import's root). */
   current?: string;
+  /**
+   * FR-693: the source is reading its list before its first item (`ScanContext.listing`): the entries read so far. Only
+   * on the events sent meanwhile (a batch that is not a resume: R433), never with a total.
+   */
+  listing?: number;
 }
 
 export interface BatchCounts {
@@ -1115,7 +1120,8 @@ class Run {
       // R433: a resumed batch (its journal holds entries) sends no opening event: it would say "0 of y" until the
       // source reaches the items it passes by. Its first event is the one sent when the total is told, or its first
       // item's, so the screen says "Starting…" meanwhile. A batch that is not a resume opens with this event.
-      if (this.latest.size === 0) this.feed.emit(progress());
+      const fresh = this.latest.size === 0;
+      if (fresh) this.feed.emit(progress());
       let knownIds: ReadonlySet<string> | undefined;
       const scan = this.adapter.scan(scanStop, {
         workDir: () => this.ensureWorkDir(),
@@ -1136,6 +1142,12 @@ class Run {
           if (!Number.isSafeInteger(n) || n < 0) return;
           total = n;
           this.feed.emit(progress());
+        },
+        // FR-693: the source says it is reading its list (a batch that is not a resume only: a resume's events never go
+        // below what its journal holds, R433), until it tells its total or yields its first item.
+        listing: (n) => {
+          if (!fresh || total !== undefined || done > 0 || !Number.isSafeInteger(n) || n < 0) return;
+          this.feed.emit({ done: 0, listing: n });
         },
         ...(this.adapter.incremental ? { knownIds: () => (knownIds ??= new Set(this.known.keys())), fileKnown: (id, att, v) => this.fileKnown(id, att, v) } : {}),
       });

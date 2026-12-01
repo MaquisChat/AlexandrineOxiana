@@ -250,6 +250,16 @@ describe("zoteroWebAdapter", () => {
     });
   });
 
+  it("FR-693: while it reads the listing, the scan tells how many entries it has read so far, before its total", async () => {
+    const items = Array.from({ length: 150 }, (_, i) => article(`LIST${String(i).padStart(4, "0")}`, `Item ${i}`));
+    serveItems(items, 900);
+    serveCollections([]);
+    serveTagColors();
+    const told: string[] = [];
+    await collect({}, { listing: (n) => told.push(`listing ${n}`), total: (n) => told.push(`total ${n}`) });
+    expect(told).toEqual(["listing 0", "listing 100", "listing 150", "total 150"]);
+  });
+
   it("honours Backoff: waits the given seconds before the next request (fake timers)", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const items = Array.from({ length: 150 }, (_, i) => article(`BACK${String(i).padStart(4, "0")}`, `Item ${i}`));

@@ -287,6 +287,8 @@ export interface ImportProgressEvent {
   state: BatchState;
   done?: number;
   total?: number;
+  /** FR-693: the source is reading its list before its first item: the entries read so far. */
+  listing?: number;
   counts?: BatchCounts;
   error?: { code?: string; message?: string } | string;
 }

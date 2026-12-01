@@ -1370,7 +1370,9 @@ export class ServiceState {
       (async () => {
         try {
           // R392: `total` only when the source told one (never a guess).
-          for await (const p of h.progress) this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "running", done: p.done, ...(p.total !== undefined ? { total: p.total } : {}) });
+          // FR-693: `listing` while the source reads its list (the entries read so far).
+          for await (const p of h.progress)
+            this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "running", done: p.done, ...(p.total !== undefined ? { total: p.total } : {}), ...(p.listing !== undefined ? { listing: p.listing } : {}) });
           const r = await h.done;
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: r.state, counts: r.counts });
         } catch (err) {

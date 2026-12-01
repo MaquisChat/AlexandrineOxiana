@@ -2169,6 +2169,44 @@ describe("FR-A21 (R392): the progress tells the truth about the total", () => {
   }
   const recPath = (p: Project) => join(lib.root, p.folder, "imports", "batch-0001", "batch.json");
 
+  it("FR-693: what a source tells while it reads its list goes out as progress (`listing`), before its total, and no later event carries it", async () => {
+    const p = await project();
+    /** Each told count waits until the event that carries it has been seen (the feed keeps only the latest event). */
+    const waits = new Map<number, () => void>();
+    const shown = (n: number) => new Promise<void>((r) => waits.set(n, r));
+    const adapter: ImportSourceAdapter = {
+      kind: "csl-json",
+      location: "synthetic-listing",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        if (!ctx?.listing) throw new Error("the scan's context has no `listing`");
+        for (const n of [0, 100, 140]) {
+          const seen = shown(n);
+          ctx.listing(n);
+          await seen;
+        }
+        ctx?.total?.(2);
+        yield meta("a");
+        yield meta("b");
+      },
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    const seen: Array<{ done: number; total?: number; listing?: number }> = [];
+    for await (const e of h.progress) {
+      seen.push({ done: e.done, ...(e.total !== undefined ? { total: e.total } : {}), ...(e.listing !== undefined ? { listing: e.listing } : {}) });
+      if (e.listing !== undefined) waits.get(e.listing)?.();
+    }
+    await h.done;
+    const listed = seen.filter((e) => e.listing !== undefined);
+    expect(listed).toEqual([
+      { done: 0, listing: 0 },
+      { done: 0, listing: 100 },
+      { done: 0, listing: 140 },
+    ]);
+    const after = seen.slice(seen.indexOf(listed.at(-1)!) + 1);
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.every((e) => e.listing === undefined && e.total === 2)).toBe(true);
+  });
+
   it("a source with neither count nor total: no progress event carries a total (never done + 1)", async () => {
     const p = await project();
     const seen = await events(await bulk.startBatch(p.id, synthetic(4)));

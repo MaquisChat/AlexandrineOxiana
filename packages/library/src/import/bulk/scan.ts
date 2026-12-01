@@ -171,6 +171,12 @@ export interface ScanContext {
    */
   total?(n: number): void;
   /**
+   * FR-693: the source is reading its list before its first item (a Zotero Web listing: one request per 100 entries):
+   * `read` entries of it so far (0 as it begins). The engine sends it with the progress (`listing`) until the scan's
+   * total or its first item; it is no count of items (a listing holds attachments and notes too).
+   */
+  listing?(read: number): void;
+  /**
    * R413 d: the room the scan's own temporary copies (the Zotero database) must leave free on the library's disk beyond
    * themselves: the files the batch will copy and the import's margin (bulk/space.ts). Absent: the margin alone.
    */
