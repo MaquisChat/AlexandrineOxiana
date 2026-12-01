@@ -118,9 +118,10 @@ function sameLine(a: PdfRectDto, b: PdfRectDto): boolean {
  * A character of Chinese or Japanese text: Han, kana, Bopomofo, and their punctuation and full-width
  * forms (FR-454, R474 M6). Such text is written without spaces, so a line break between two of them is
  * no space; nor is one between such a character and a digit ("第" / "3章"). Korean is written with
- * spaces and is not among them (nor are the half-width Hangul forms, U+FFA0–FFDC).
+ * spaces and is not among them (nor are the half-width Hangul forms, U+FFA0–FFDC). The full-width digits
+ * (U+FF10–FF19) are digits, not text (FR-725, R512): a note mark printed in them is told as one printed in plain digits.
  */
-const CJK = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Bopomofo}\\u3000-\\u303F\\u30A0-\\u30FF\\uFF00-\\uFF9F\\uFFE0-\\uFFEF";
+const CJK = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Bopomofo}\\u3000-\\u303F\\u30A0-\\u30FF\\uFF00-\\uFF0F\\uFF1A-\\uFF9F\\uFFE0-\\uFFEF";
 /** R474 M6: direction marks and zero-width characters, which do not block the join (they are kept). */
 const MARKS = "\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069";
 /**
@@ -164,10 +165,11 @@ const CJK_LINE_BREAK = new RegExp(
  */
 export function normaliseQuote(text: string): string {
   return text
+    // A word hyphenated at a line's end is joined first, white space of any kind around the break included (FR-725, R512).
+    .replace(/(\p{L})[-­‐]\s*\n\s*(?=\p{L})/gu, "$1")
     // R507 d: a line's end holding a full-width space keeps it, and only it, before any text (Latin too), and
     // also after an ordinary space; the break and the ordinary white space around it go.
     .replace(/[^\S\n]*\u3000[^\S\n]*\n[^\S\n]*/gu, (w) => w.replace(/[^\u3000]/gu, ""))
-    .replace(/(\p{L})[-­‐]\s*\n\s*(?=\p{L})/gu, "$1")
     .replace(CJK_LINE_BREAK, "")
     .replace(/­/gu, "")
     .replace(/\p{Cc}/gu, (c) => (/\s/u.test(c) ? c : " "))

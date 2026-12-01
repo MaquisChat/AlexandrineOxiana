@@ -499,6 +499,34 @@ describe("normaliseQuote (Task R10)", () => {
     expect(normaliseQuote("it was studied.1\n2020 was")).toBe("it was studied.1 2020 was");
   });
 
+  it("FR-725 (R512): a note mark in full-width digits after a sentence's end is not joined to a number starting the next line, as a plain digit is not; a split full-width number still joins", () => {
+    expect(normaliseQuote("研究した。１\n２０２０年には")).toBe("研究した。１ ２０２０年には");
+    expect(normaliseQuote("「研究した。」１２\n２０２０年")).toBe("「研究した。」１２ ２０２０年");
+    expect(normaliseQuote("研究した。１\n2020年")).toBe("研究した。１ 2020年");
+    expect(joinQuotes(["研究した。１", "２０２０年には"])).toBe("研究した。１ ２０２０年には");
+    // A number split by the break still joins, as do full-width digits beside Chinese or Japanese text.
+    expect(normaliseQuote("西暦２０\n２３年")).toBe("西暦２０２３年");
+    expect(normaliseQuote("令和５年１\n２月")).toBe("令和５年１２月");
+    expect(normaliseQuote("第\n３章")).toBe("第３章");
+    expect(normaliseQuote("２０２４\n年に")).toBe("２０２４年に");
+    expect(joinQuotes(["西暦２０", "２３年"])).toBe("西暦２０２３年");
+  });
+
+  it("FR-725 (R512): a full-width space between a hyphen and the line's end does not stop the hyphen's join; a full-width space alone is kept", () => {
+    expect(normaliseQuote("the self-　\nevident truths")).toBe("the selfevident truths");
+    expect(normaliseQuote("the self- 　 \nevident truths")).toBe("the selfevident truths");
+    // As before: the hyphen's join takes the indent of the next line too; a full-width space at a line's end with no hyphen is kept.
+    expect(normaliseQuote("the self-\n　evident truths")).toBe("the selfevident truths");
+    expect(normaliseQuote("研究　\nmethod")).toBe("研究　method");
+    expect(normaliseQuote("ends with a dash -　\n then more")).toBe("ends with a dash -　then more");
+  });
+
+  it("FR-725 (R512): a digit run after a closing bracket with no sentence's end before it is read as a number, as the rule cannot tell it from a note mark", () => {
+    // A title and its year split by the break ("『白書』2023年版") is an honest number; so it stays joined, as before.
+    expect(normaliseQuote("『白書』20\n23年版")).toBe("『白書』2023年版");
+    expect(normaliseQuote("「研究」1\n2020年")).toBe("「研究」12020年");
+  });
+
   it("FR-725 (3): a superscript digit (a note's mark) joins across the break as a digit does; Latin text keeps its space", () => {
     expect(normaliseQuote("研究者の記録¹\n本文は")).toBe("研究者の記録¹本文は");
     expect(normaliseQuote("研究²³\n方法")).toBe("研究²³方法");
