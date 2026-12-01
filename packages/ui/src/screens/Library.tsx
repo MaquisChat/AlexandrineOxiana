@@ -158,6 +158,13 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   const [attaching, setAttaching] = useState(false);
   /** FR-783: "Stop attaching" was pressed for the attach in hand (it reads "Stopping…"). */
   const [stopping, setStopping] = useState(false);
+  /**
+   * R738 M3: a failed stop's sentence, kept apart from the screen's `error` and shown only while that attach is in hand, so
+   * that it goes with its attach and can never clear a sentence that came from anything else.
+   */
+  const [stopError, setStopError] = useState<string | undefined>();
+  /** R738 M4: focus was on a control of the drop zone (which the attach disables or removes) when the attach began. */
+  const focusToStop = useRef(false);
   const attachRun = useRef<AttachRun | undefined>(undefined);
   const stopAttachButton = useRef<HTMLButtonElement>(null);
   const attachedList = useRef<HTMLUListElement>(null);
@@ -757,23 +764,33 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     if (!projectId || readOnly || locked || attachRun.current) return;
     const run: AttachRun = { projectId, attachId: newAttachId(), stopAsked: false };
     attachRun.current = run;
+    // Read now, before the render that disables the drop zone (or closes its typed paths' form) loses that focus.
+    focusToStop.current = !!document.activeElement?.closest(".ao-drop");
     setStopping(false);
+    setStopError(undefined);
     setAttaching(true);
     setError(undefined);
     let answered = false;
     try {
-      setOutcomes(await api.sources.attach(projectId, paths, undefined, run.attachId));
-      answered = true;
-      refresh();
+      const items = await api.sources.attach(projectId, paths, undefined, run.attachId);
+      // R738 M1: nothing is set once the screen has been left (the attach itself goes on in the service).
+      if (mounted.current) {
+        setOutcomes(items);
+        answered = true;
+        refresh();
+      }
     } catch (err) {
-      fail(err, "The files could not be attached.");
+      if (mounted.current) fail(err, "The files could not be attached.");
     } finally {
-      // Focus on "Stop attaching" (gone with the attach) goes to what the attach answered, not to the page's body.
-      const onStop = !!stopAttachButton.current && document.activeElement === stopAttachButton.current;
-      focusAfterAttach.current = onStop ? (answered ? "outcomes" : "drop") : undefined;
       attachRun.current = undefined;
-      setStopping(false);
-      setAttaching(false);
+      if (mounted.current) {
+        // Focus on "Stop attaching" (gone with the attach) goes to what the attach answered, not to the page's body.
+        const onStop = !!stopAttachButton.current && document.activeElement === stopAttachButton.current;
+        focusAfterAttach.current = onStop ? (answered ? "outcomes" : "drop") : undefined;
+        setStopping(false);
+        setStopError(undefined);
+        setAttaching(false);
+      }
     }
   };
 
@@ -790,24 +807,25 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     api.sources
       .stopAttach(run.projectId, run.attachId)
       .then(({ stopped }) => {
-        if (attachRun.current !== run || stopped) return;
+        if (!mounted.current || attachRun.current !== run || stopped) return;
         // The service knew no running attach by this id: nothing was stopped, so the button is offered again.
         run.stopAsked = false;
         setStopping(false);
       })
       .catch((err: unknown) => {
-        if (attachRun.current !== run) return;
+        if (!mounted.current || attachRun.current !== run) return;
         run.stopAsked = false;
         setStopping(false);
-        fail(err, "Attaching could not be stopped.");
+        fail(err, "Attaching could not be stopped.", setStopError);
       });
   };
 
   useEffect(() => {
     if (attaching) {
-      // Focus lost by the drop zone's controls (the typed paths' form closed, its buttons disabled) goes to "Stop attaching".
-      const now = document.activeElement;
-      if (!now || now === document.body || !now.isConnected || now.closest(".ao-drop")) stopAttachButton.current?.focus();
+      // R738 M4: only focus that was on a drop zone control (the typed paths' form closed, its buttons disabled) goes to
+      // "Stop attaching"; from the page's body or any other control it does not move (a key pressed next would stop it).
+      if (focusToStop.current) stopAttachButton.current?.focus();
+      focusToStop.current = false;
       return;
     }
     const target = focusAfterAttach.current;
@@ -1183,12 +1201,19 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
             <SearchBox label="Search sources" onSearch={(text) => setFilter((f) => (f.text === text ? f : { ...f, text }))} />
             <DropZone onPaths={(paths) => void attach(paths)} disabled={readOnly || attaching} disabledReason={attaching ? "Attaching…" : readOnlyReason} target={project.name} />
             {attaching && (
-              <div className="ao-row">
-                {/* FR-783: aria-disabled, not disabled, once pressed, so that focus stays on it as its words change. */}
-                <button type="button" ref={stopAttachButton} aria-disabled={stopping || undefined} onClick={stopAttach}>
-                  {stopping ? "Stopping…" : "Stop attaching"}
-                </button>
-              </div>
+              <>
+                <div className="ao-row">
+                  {/* FR-783: aria-disabled, not disabled, once pressed, so that focus stays on it as its words change. */}
+                  <button type="button" ref={stopAttachButton} aria-disabled={stopping || undefined} onClick={stopAttach}>
+                    {stopping ? "Stopping…" : "Stop attaching"}
+                  </button>
+                </div>
+                {stopError && (
+                  <p role="alert" className="ao-error">
+                    {stopError}
+                  </p>
+                )}
+              </>
             )}
             {outcomes && (
               <ul aria-label="Attached files" className="ao-plain-list ao-outcomes" ref={attachedList} tabIndex={-1}>

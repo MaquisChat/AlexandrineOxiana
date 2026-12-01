@@ -6,13 +6,36 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { ATTACH_CLOSED_TEXT, FOLDER_NOT_ANSWERING_TEXT, attachClosedSentence } from "@ao/shared";
 import type { AttachOutcome } from "../api/library";
 import { CURRENT_RW, libraryHandlers, server, serviceError, testApi, url, useMockService } from "../test/service";
 import { Library } from "./Library";
 
 useMockService();
+
+/**
+ * R738 M1: every state setter is wrapped (the same function each time, so nothing re-runs for it) and counts its calls
+ * while `armed`, so a test can see a setter called after the screen was left. The wrapper only passes the call on.
+ */
+const setters = vi.hoisted(() => ({ armed: false, calls: 0 }));
+vi.mock("react", async (importOriginal) => {
+  const real = await importOriginal<typeof import("react")>();
+  const wrapped = new WeakMap<object, unknown>();
+  const useState = ((init: unknown) => {
+    const [value, set] = real.useState(init);
+    let w = wrapped.get(set);
+    if (!w) {
+      w = (next: unknown) => {
+        if (setters.armed) setters.calls++;
+        set(next);
+      };
+      wrapped.set(set, w);
+    }
+    return [value, w];
+  }) as typeof real.useState;
+  return { ...real, useState, default: { ...real, useState } };
+});
 
 /** The route's pattern for an attach id (the plan's T2 "Produces"). */
 const ROUTE_ID = /^[A-Za-z0-9-]{8,64}$/;
@@ -306,5 +329,146 @@ describe("Library: the drop's Stop attaching (FR-783 T4)", () => {
     svc.answer([{ path: "/home/r/paper.pdf", outcome: "created", sourceId: "s9" }]);
     await itemTexts();
     expect(document.activeElement).toBe(search);
+  });
+  it("R738 M1: leaving the screen while the stop is on its way and the attach runs: once both answer, no state is set and nothing is logged", async () => {
+    const error = vi.spyOn(console, "error");
+    const warn = vi.spyOn(console, "warn");
+    onTestFinished(() => {
+      setters.armed = false;
+      error.mockRestore();
+      warn.mockRestore();
+    });
+    let answerStop: (r: Response) => void = () => {};
+    const stopAnswer = new Promise<Response>((r) => (answerStop = r));
+    onTestFinished(() => answerStop(HttpResponse.json({ stopped: false })));
+    const svc = heldAttach({ stop: () => stopAnswer });
+    const { view, zone } = await openScreen();
+    drop(zone, ["/home/r/paper.pdf"]);
+    const stop = await screen.findByRole("button", { name: "Stop attaching" });
+    await waitFor(() => expect(svc.attaches).toHaveLength(1));
+    await userEvent.click(stop);
+    await waitFor(() => expect(svc.stops).toHaveLength(1));
+    view.unmount();
+    error.mockClear();
+    warn.mockClear();
+    setters.calls = 0;
+    setters.armed = true;
+    // The stop fails (it would set the button back and say a sentence), then the attach answers.
+    answerStop(serviceError(503, "UNAVAILABLE", "The library service could not be reached."));
+    await new Promise((r) => setTimeout(r, 50));
+    svc.answer([{ path: "/home/r/paper.pdf", outcome: "cancelled" }]);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(setters.calls).toBe(0);
+    expect(error).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(svc.stops).toHaveLength(1);
+  });
+
+  it.each([
+    ["{ stopped: false }", () => HttpResponse.json({ stopped: false })],
+    ["{ stopped: true }", () => HttpResponse.json({ stopped: true })],
+    ["a 503", () => serviceError(503, "UNAVAILABLE", "The library service could not be reached.")],
+  ])("R738 M2: stop 1 answers %s after attach 1 ended and attach 2 is Stopping…: attach 2's button and the screen's sentences are unchanged", async (_name, late) => {
+    let answerStop1: (r: Response) => void = () => {};
+    const stop1 = new Promise<Response>((r) => (answerStop1 = r));
+    onTestFinished(() => answerStop1(HttpResponse.json({ stopped: false })));
+    let answerStop2: (r: Response) => void = () => {};
+    const stop2 = new Promise<Response>((r) => (answerStop2 = r));
+    onTestFinished(() => answerStop2(HttpResponse.json({ stopped: false })));
+    let calls = 0;
+    const svc = heldAttach({ stop: () => (++calls === 1 ? stop1 : stop2) });
+    const { zone } = await openScreen();
+    drop(zone, ["/home/r/first.pdf"]);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop attaching" }));
+    await waitFor(() => expect(svc.stops).toHaveLength(1));
+    svc.answer([{ path: "/home/r/first.pdf", outcome: "cancelled" }]);
+    await itemTexts();
+    await waitFor(() => expect(zone.getAttribute("aria-disabled")).toBeNull());
+    drop(zone, ["/home/r/second.pdf"]);
+    const button = await screen.findByRole("button", { name: "Stop attaching" });
+    await waitFor(() => expect(svc.attaches).toHaveLength(2));
+    await userEvent.click(button);
+    await waitFor(() => expect(svc.stops).toHaveLength(2));
+    expect(svc.stops[1]!.body.attachId).toBe(svc.attaches[1]!.body.attachId);
+    expect(button.textContent).toBe("Stopping…");
+    const sentencesBefore = screen.getByRole("main").textContent;
+    answerStop1(late());
+    await new Promise((r) => setTimeout(r, 100));
+    expect(button.isConnected).toBe(true);
+    expect(button.textContent).toBe("Stopping…");
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("main").textContent).toBe(sentencesBefore);
+  });
+
+  it("R738 M3: a failed stop's sentence goes when its attach ends", async () => {
+    const svc = heldAttach({ stop: () => serviceError(503, "UNAVAILABLE", "The library service could not be reached.") });
+    const { zone } = await openScreen();
+    drop(zone, ["/home/r/paper.pdf"]);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop attaching" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("The library service could not be reached.");
+    svc.answer([{ path: "/home/r/paper.pdf", outcome: "created", sourceId: "s9" }]);
+    expect((await itemTexts()).map((i) => i.textContent)).toEqual(["paper.pdf — Added as a new source"]);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.queryByText("The library service could not be reached.")).toBeNull();
+  });
+
+  it("R738 M3: an error from something else, said while the attach runs, stays when the attach ends", async () => {
+    const REFUSED = "Unlock every encrypted project first (Clinic interviews is locked): a workspace tag can be on sources in any project, so each one records the change.";
+    const svc = heldAttach({ stop: () => serviceError(503, "UNAVAILABLE", "The library service could not be reached.") });
+    server.use(http.delete(url("/workspace-tags/:tid"), () => HttpResponse.json({ error: { code: "CONFLICT", message: REFUSED } }, { status: 409 })));
+    const user = userEvent.setup();
+    const { zone } = await openScreen();
+    drop(zone, ["/home/r/paper.pdf"]);
+    await user.click(await screen.findByRole("button", { name: "Stop attaching" }));
+    await screen.findByText("The library service could not be reached.");
+    await user.click(screen.getByRole("button", { name: "Delete workspace tag methods" }));
+    await user.click(within(screen.getByRole("group", { name: "Delete workspace tag methods?" })).getByRole("button", { name: "Delete" }));
+    const other = `Deleting the workspace tag could not be done. ${REFUSED}`;
+    await screen.findByText(other);
+    svc.answer([{ path: "/home/r/paper.pdf", outcome: "created", sourceId: "s9" }]);
+    await itemTexts();
+    await waitFor(() => expect(screen.queryByText("The library service could not be reached.")).toBeNull());
+    expect(screen.getByRole("alert").textContent).toBe(other);
+  });
+
+  it("R738 M4: a drop with focus on the drop zone's control moves focus to Stop attaching", async () => {
+    const svc = heldAttach();
+    const { zone } = await openScreen();
+    const attachFiles = within(zone).getByRole("button", { name: "Attach files…" });
+    attachFiles.focus();
+    drop(zone, ["/home/r/paper.pdf"]);
+    const stop = await screen.findByRole("button", { name: "Stop attaching" });
+    await waitFor(() => expect(svc.attaches).toHaveLength(1));
+    await waitFor(() => expect(document.activeElement).toBe(stop));
+  });
+
+  it("R738 M4: a drop with focus on the search box leaves it there", async () => {
+    const svc = heldAttach();
+    const { zone } = await openScreen();
+    const search = screen.getByRole("searchbox", { name: "Search sources" });
+    search.focus();
+    drop(zone, ["/home/r/paper.pdf"]);
+    await screen.findByRole("button", { name: "Stop attaching" });
+    await waitFor(() => expect(svc.attaches).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("R738 M4: a drop by mouse with nothing focused leaves focus on the page's body, at the start and at the end", async () => {
+    const svc = heldAttach();
+    const { zone } = await openScreen();
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    drop(zone, ["/home/r/paper.pdf"]);
+    await screen.findByRole("button", { name: "Stop attaching" });
+    await waitFor(() => expect(svc.attaches).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(document.activeElement).toBe(document.body);
+    svc.answer([{ path: "/home/r/paper.pdf", outcome: "created", sourceId: "s9" }]);
+    await itemTexts();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(document.activeElement).toBe(document.body);
   });
 });
