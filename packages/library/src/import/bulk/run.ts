@@ -1026,6 +1026,33 @@ class Run {
     if (!this.rec.notes.includes(text)) this.rec.notes.push(text);
   }
 
+  /** FR-660: the fingerprint (governance.yaml's SHA-256) of the rules `this.lookup` was built from; undefined when unread. */
+  private lookupRules: string | undefined;
+
+  /**
+   * The run's look-up context, built from the project's rules as they are now (with the project's lock stop), and the
+   * rules' fingerprint read BEFORE them (rules changed in between are caught by the next check). R379 (ii): the report
+   * says once that title searches were withheld because the project holds identifiable data.
+   */
+  private async buildLookup(): Promise<LookupContext> {
+    this.lookupRules = (await this.repo.getGovernance(this.projectId).catch(() => undefined))?.sha256;
+    const lookup: LookupContext = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), ...(this.lockStop ? { signal: this.lockStop } : {}) };
+    this.lookup = lookup;
+    if (titlesWithheld(lookup)) this.note(TITLES_WITHHELD_NOTE);
+    return lookup;
+  }
+
+  /**
+   * FR-660 (R385 a): before each item's look-ups, the context is built again when the rules' fingerprint has changed (a
+   * project switched to "holds identifiable data" mid-run makes no more title searches from the next item on). Rules that
+   * cannot be read now are a change too: the context built from them allows nothing (fail closed).
+   */
+  private async currentLookup(): Promise<LookupContext | null> {
+    if (!this.lookup) return null;
+    const now = (await this.repo.getGovernance(this.projectId).catch(() => undefined))?.sha256;
+    return now !== undefined && now === this.lookupRules ? this.lookup : this.buildLookup();
+  }
+
   async run(): Promise<void> {
     active.add(this.rec.id);
     // A review decision on one of this run's items supersedes the outcome it recorded.
@@ -1045,15 +1072,13 @@ class Run {
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
       const lockStop = this.repo.lockStopOf(this.projectId);
-      this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: lockStop };
+      this.lockStop = lockStop;
+      await this.buildLookup();
       // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
       const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
       // FR-780 (R715): the same stop lets go at once of a read of a file before the change (a cancel, the lock).
       this.atOnce = scanStop;
-      this.lockStop = lockStop;
       if (process.env.NODE_ENV === "test") bulkRunTest.atOnce = scanStop;
-      // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
-      if (titlesWithheld(this.lookup)) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
       // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
       // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
@@ -1796,6 +1821,7 @@ class Run {
     const primaryFile = kept[0];
     const name = names[0] ? basename(names[0]) : undefined;
     const userParsedName = name && watchdog.active ? (await watchdog.match(name)).parsed : undefined;
+    const lookup = await this.currentLookup();
     const resolveIt = async () =>
       resolveItem(
         {
@@ -1805,7 +1831,7 @@ class Run {
           ...(item.doubts?.length ? { doubts: item.doubts } : {}),
           ...(userParsedName ? { userParsedName } : {}),
         },
-        { projectId: this.projectId, patterns: [], lookup: this.lookup },
+        { projectId: this.projectId, patterns: [], lookup },
       );
     // FR-780 (R715): the sidecars and the file's metadata are one read, let go at once at a cancel or the lock. An item
     // without a file reads none (its lookups end at the lock as before).

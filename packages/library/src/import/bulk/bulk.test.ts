@@ -2122,6 +2122,31 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     expect((await bulk.dryRun(none.id, folderAdapter(src))).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
   });
 
+  it("FR-660: rules changed to 'holds identifiable data' between two items: the second item makes no title search, and the report says why", async () => {
+    const p = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"), true);
+    const seen = recordSearches();
+    const src = join(tmp, "Two");
+    await mkdir(src);
+    const first = join(src, `${RECORDING}.pdf`);
+    const second = join(src, "Mendez 2023 Market days in Lagos.pdf");
+    await writeFile(first, await buildPdf({ lines: ["Transcript pages."] }));
+    await writeFile(second, await buildPdf({ lines: ["Other transcript pages."] }));
+    const adapter: ImportSourceAdapter = {
+      kind: "folder",
+      location: src,
+      roots: [src],
+      async *scan(): AsyncGenerator<ScanItem> {
+        yield { key: "one.pdf", files: [{ path: first, mime: "application/pdf", bytes: 1 }] };
+        // The engine has taken up the first item (and its look-ups) before it asks for the next one.
+        const g = await repo.getGovernance(p.id);
+        await repo.setGovernance(p.id, g.yaml.replace("containsIdentifiable: false", "containsIdentifiable: true"), { baseSha256: g.sha256 });
+        yield { key: "two.pdf", files: [{ path: second, mime: "application/pdf", bytes: 1 }] };
+      },
+    };
+    const { handle: h } = await run(p, adapter);
+    expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(NOTE);
+  });
 });
 
 describe("FR-A21 (R392): the progress tells the truth about the total", () => {
