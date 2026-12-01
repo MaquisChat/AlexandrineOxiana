@@ -79,6 +79,12 @@ export type PolicyDecision = { warnings: string[] } & (
  * `encrypt` and a `location` condition, and an unencrypted project cannot honour them.
  */
 export const LOCATION_NEEDS_ENCRYPTION = "This project hides locations, so files with a location can only be stored in an encrypted project.";
+/**
+ * R770 (FR-787): the same refusal for a file whose details could not be read (`store.locationUnread`: treated as located,
+ * R57). The decision is the same; only the words differ.
+ */
+export const LOCATION_NEEDS_ENCRYPTION_UNREAD =
+  "This file's details could not be read, so it is treated as if it had a location, and this project hides locations, so such a file can only be stored in an encrypted project.";
 
 /** The refusal of a store with location data when encryption is off and locations are not kept. */
 export const LOCATION_REFUSAL = "Location data requires encryption or locationMetadata: keep";

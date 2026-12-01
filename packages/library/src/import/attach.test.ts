@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AuditEvent, SourceFile } from "@ao/core";
 import { MockAgent } from "undici";
-import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
+import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExifTool } from "exiftool-vendored";
 import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildPdf, tinyPng } from "../../../../tests/fixtures/generate.mjs";
@@ -28,6 +28,7 @@ import { stubWorker } from "../worker-testing.js";
 import { decryptBytes } from "../repo/io.js";
 import { ACCEPTED_EXTENSIONS, LOCATION_REASON, LOCATION_UNREAD_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
 import { findSidecars } from "./sidecar.js";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { ProxyQueue } from "./proxies.js";
 import { gpsOf, locationTags, proxyStub } from "./proxy-testing.js";
 import { AUTO_ACCEPT_THRESHOLD, LOOKED_UP_FROM_TEXT, mayHaveLocation, resolveItem } from "./resolve.js";
@@ -1157,6 +1158,70 @@ processing:
       const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => e.decision?.reason);
       expect(denies).toEqual([LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, LOCATION_UNREAD_REFUSAL]);
       expect(JSON.stringify(denies)).not.toContain("timed out");
+    });
+
+    it("R770: a project that hides locations but is not encrypted (optional with coarsen or strip): an unread file is refused in its own words, a located one in today's; the audit says the same", async () => {
+      expect(LOCATION_NEEDS_ENCRYPTION_UNREAD).toBe(
+        "This file's details could not be read, so it is treated as if it had a location, and this project hides locations, so such a file can only be stored in an encrypted project.",
+      );
+      const optional = COARSEN.replace("atRest: required", "atRest: optional");
+      for (const [i, yaml] of [optional, optional.replace("coarsen", "strip")].entries()) {
+        const p = await project(yaml, false);
+        const tif = join(files, `IMG_R770_${i}.tif`);
+        await buildCameraTiff(tif);
+        expect(await attach.attachFiles(p.id, [tif])).toEqual([{ path: tif, outcome: "failed", reason: LOCATION_NEEDS_ENCRYPTION }]);
+        setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+        try {
+          const png = await put(`r770-${i}.png`, Buffer.concat([tinyPng(), Buffer.from(`r770-${i}`)]));
+          expect(await attach.attachFiles(p.id, [png])).toEqual([{ path: png, outcome: "failed", reason: LOCATION_NEEDS_ENCRYPTION_UNREAD }]);
+        } finally {
+          setExifReaderForTests(undefined);
+        }
+        expect(repo.listSourceIds(p.id)).toEqual([]);
+        const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => [e.action, e.decision?.reason]);
+        expect(denies).toEqual([
+          ["store", LOCATION_NEEDS_ENCRYPTION],
+          ["store", LOCATION_NEEDS_ENCRYPTION_UNREAD],
+        ]);
+        expect(JSON.stringify(denies)).not.toContain("timed out");
+      }
+    });
+
+    it("R770: `atRest: required` in a project that is not encrypted: a store of an unread file is refused in its own words, of a located one in today's (the location refusal comes before the encryption one)", async () => {
+      // A project that is not encrypted cannot be made with `atRest: required`: its rules file is changed afterwards.
+      const p = await project(COARSEN.replace("atRest: required", "atRest: optional"), false);
+      await writeFile(join(lib.root, p.folder, "governance.yaml"), COARSEN);
+      const draft = {
+        projectIds: [],
+        type: "other" as const,
+        title: { variants: [{ lang: "en", kind: "original" as const, value: "Photo" }] },
+        creators: [],
+        identifiers: {},
+        caseAttributes: {},
+        collectionIds: [],
+        tagIds: [],
+        participantIds: [],
+        availability: { status: "available" as const },
+      };
+      const provenance = { captureMethod: "manual_upload" as const, capturedAt: "2026-03-14T10:00:00Z", tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" as const }, identifiable: false };
+      const png = await put("r770-required.png", tinyPng());
+      const store = (opts: { hasLocation: boolean; locationUnread?: boolean }) => repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy" }], { provenance, ...opts });
+      await expect(store({ hasLocation: true })).rejects.toThrow(LOCATION_NEEDS_ENCRYPTION);
+      await expect(store({ hasLocation: true, locationUnread: true })).rejects.toThrow(LOCATION_NEEDS_ENCRYPTION_UNREAD);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => [e.action, e.decision?.reason]);
+      expect(denies).toEqual([
+        ["store", LOCATION_NEEDS_ENCRYPTION],
+        ["store", LOCATION_NEEDS_ENCRYPTION_UNREAD],
+      ]);
+      // Attaching never gets that far there: its first check of the store (no location yet) is refused for encryption.
+      setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+      try {
+        const other = await put("r770-required-2.png", Buffer.concat([tinyPng(), Buffer.from("two")]));
+        expect(await attach.attachFiles(p.id, [other])).toEqual([{ path: other, outcome: "failed", reason: GOVERNANCE_NEEDS_ENCRYPTION_REASON }]);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
     });
 
     it("encrypted coarsen project: a located file keeps today's note; an unread one gets its own", async () => {
