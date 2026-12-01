@@ -794,10 +794,16 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
     "many entries": "@misc{k, title={x}}\n".repeat(N / 20),
     "spaces": `@article{k, title={${" ".repeat(N)}x}}`,
   };
+  /**
+   * R776: "unterminated entries" failed from load alone (1.1 to 2.2 s at a load of 12 on 4 cores). It guards that the
+   * scan of an entry that is never closed does not go back over the rest of the file for each "@a{": on these 350 000
+   * openings that would take minutes, so 5 s still catches it, and a busy shared machine does not fail it.
+   */
+  const BIB_LIMIT: Record<string, number> = { "unterminated entries": 5000 };
   for (const [name, text] of Object.entries(bib)) {
     it(`BibTeX: ${name}`, async () => {
       const p = await writeExport("adv.bib", text);
-      expect(await timed(() => collect(bibtexAdapter(p)))).toBeLessThan(LIMIT);
+      expect(await timed(() => collect(bibtexAdapter(p)))).toBeLessThan(BIB_LIMIT[name] ?? LIMIT);
     });
   }
   const ris: Record<string, string> = {
