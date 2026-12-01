@@ -145,3 +145,61 @@ Nothing is left there for this batch.
 - Typechecks: `pnpm --filter @ao/library typecheck` and `pnpm --filter @ao/ui typecheck` both finished with no errors (`tsc -p tsconfig.json`).
 - No CSS was touched (no lint:css or lint:colours needed). No Rust was touched (no cargo run).
 - `git status --short` is empty. Nothing was pushed and nothing is left running.
+
+## Fix round (R767)
+
+Fresh implementer, branch `r21-g-find-screens`, worktree kg-6, from e10a394. Six commits, one per finding: 02b766f (Minor 2), 4bafb94 (Important 1), 14cc6c8 (Minor 1), 81da29b (Minor 3), acb591e (Minor 4), 409910d (Minor 6). Head 409910d. Minor 5 and Minor 4's second part were not mine, and I did not touch them. No sentence a researcher sees is new or changed.
+
+### Important 1 (FR-734): a press is numbered at the press
+- `packages/ui/src/screens/FindAcquire.tsx:283–300`: the per-entry map `currentStarts` (id set at the start's answer) and `newStartId` are replaced by `startPresses`. Per key (project, entry) it holds:
+  - `last`: the press counter;
+  - `answered`: the newest press whose start was answered, raised only by `Math.max` (:1900), so an older press's late answer never lowers it;
+  - `pending`: the presses whose start has no answer yet, each with a promise settled at the answer or at the refusal;
+  - `inFlight`: the presses still running. The key is dropped when this reaches 0 (:1979).
+- In `startWindow`:
+  - the number is taken at the press (:1873);
+  - `startSettled()` runs in the start's catch, after the answer, and again in `finally`;
+  - before its own cancel (:1960), a press runs `newerAnswered()` (:1882). This waits, in a loop, for every newer press still pending. If any newer start was answered, nothing is sent; if all were refused, the cancel is sent (R510 I1).
+- The researcher's own "Cancel" (`cancelLibrary`) and `windowClosed` are unchanged.
+- Tests (`FindAcquire.test.tsx` :3887–4025, with the helper `holdStarts`). Each failed against e10a394's logic, then passed:
+  1. "the first open held, … one cancel in all, and the new start waits". Before: 3 cancels (the first run), and 2 with the close made silent. Now: 1, and the entry stays `waiting-sign-in`.
+  2. "the first press's own start answers late …". Before: the first press's cancel was sent (2 where 1 was expected). Now: it is not sent; then the second open is refused twice and its own cancel is sent (2 in all, `no-open-copy`).
+  3. "every newer start refused …". Before: the older press's cancel was sent while the newer start was still out. Now: it waits for the refusal (the `library-busy` sentence shows on the row), and then it is sent.
+- Held promises are released in `onTestFinished`. The page holds no real timer. The tests use the file's own `quiet()` (300 ms) to show that nothing more was sent, as the sibling FR-734 tests do.
+- **Concern, outside this mend (the review table's last row).** In tests 1 and 3 the shell's `closeLibraryWindow` is mocked silent. The first run showed why. When the old press closes ticket 1's window (FR-734 (2)), the shell reports `closed`. On the page opened again, `heldATicket` stays false until the new start's answer, and there is one waiting row, so R342 d routes that `closed` event to the row. `windowClosed` then sends a cancel, which undoes the new start. The real shell would report that close, so the hole is still open on that path. It depends on timing: whether the page has read the row as waiting before the event arrives. Closing it needs `windowClosed`, or R342 d's routing, to take part in the press numbers. I left it for a ruling.
+- Test isolation: when test 1 failed, its held presses carried on into the next test, because the module-scope state is shared and entry ids repeat across tests. This cascades only after a failure; while all pass there is none.
+
+### Minor 1: the retry test
+- `FindAcquire.test.tsx:3030`: the retry handler now also sets `queues[PID]` to the "looking-for-copy" view, so later reads agree.
+- I could not make it fail first: the review showed the fault by construction, under load.
+
+### Minor 2: the doc comment
+`sentenceOf`'s comment is back over `sentenceOf` (:302–303), and the presses' block sits above it.
+
+### Minor 3: the condition
+- `runner.ts:1780`: the condition is now the plain `!providerAllowed(ctx, "openalex")`. It is the same because `allowed = on.filter(providerAllowed)`, so for an `on` source `allowed.includes(x) ⇔ providerAllowed(ctx, x)`. The existing tests prove it: all 319 runner tests pass.
+- New tests `runner.test.ts:2519`: "a work added from a person's list, then OpenAlex forbidden by both / the rules alone / the settings alone" (3 cases). They pass on the old code too, since the test was missing, not a fault. Mutation check: with the settings named first (`on.includes("openalex") && !providerAllowed(...)`), the "both" case fails.
+
+### Minor 4, first part: the rules before "needs a key"
+- `runner.ts:1774–1783`: `addedWork` and `chosenPerson` are now computed right after the `allowed` check. The OpenAlex rules check for them comes there, before the Elicit key is read and before `NEEDS_KEY`.
+- The settings check for them stays after `NEEDS_KEY` (:1806), so "only the key missing" is unchanged.
+- New tests `runner.test.ts:2541`, for a person chosen and for a work added. Elicit is the only source on, there is no key, and:
+  - the rules forbid OpenAlex: `not-allowed by rules`. Failed first: it was `needs-key`.
+  - the rules allow OpenAlex: `needs-key by settings`, as before.
+
+### Minor 6: RecheckProject
+- `RecheckProject.tsx:43–48`: `apply()`'s finished branch sets `jobsRef.current` before `setJobs`.
+- New file `packages/ui/src/components/RecheckProject.test.tsx` (hook-level): "a finish event and the reconnect's answer that none runs, handled before a render: the finish with its tallies stays". Both are handled inside one `act`. It failed first (`{ state: "ended" }`).
+
+### Existing tests changed
+- Only Minor 1's test, as ruled. Nothing was loosened.
+
+### Runs (nice -n 10, one at a time)
+- FindAcquire.test.tsx ×3: 242 passed each time.
+- runner.test.ts: 319 passed.
+- runner.linked-missing.test.ts: 62 passed.
+- RecheckProject.test.tsx: 1 passed.
+- Library.recheck.test.tsx: 13 passed.
+- Library.firstReads.test.tsx: 18 passed.
+- `@ao/ui` and `@ao/library` typecheck: clean.
+- `git status --short`: empty.

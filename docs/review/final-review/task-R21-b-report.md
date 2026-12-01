@@ -142,3 +142,88 @@ None blocking. Two choices of mine for the coordinator to confirm:
 - repo/restore-sealed-purposes.test.ts: 12 passed
 - `@ao/library-service` move-finish.test.ts: 48 passed; device-notices.test.ts: 17 passed; server.test.ts: 166 passed, 1 skipped
 - `pnpm --filter @ao/library typecheck`: clean
+
+## Fix round (R772)
+
+A fresh implementer, on `r21-b-move-restore` in `.claude/worktrees/kg-2`, from ccb8329. One commit per finding, not pushed:
+- 2d13d46 I1
+- 100b364 M2
+- e5f9587 M3
+- d074d87 M4
+- ff1f655 M1 (head)
+
+`git status --short` is empty. Nothing was refused by a permission check. My only scratch files were two patch files in my own session scratchpad, removed by exact name.
+
+### I1: a torn Backups manifest or state file at the old place stopped every split move
+- **What changed:** `packages/library/src/move.ts:553`, `readJsonMaybe`. It now ends in `.catch(() => undefined)`, so a parse error is treated like an absent file, as the comment already promised.
+- **Tests** (`move.test.ts`, FR-682 describe, helper `tornSplit` at :2513). Both failed first with `SyntaxError: Expected property name or '}' in JSON at position 2` thrown at move.ts:552.
+  - "R772 I1: a torn Backups manifest at the old place does not stop the split …" (:2533). A's backups go through the state's `owners`. No manifest is written at the new place. The new library lists A's backups after its own rebuild. "Delete the old copy" removes A's backups and keeps B's.
+  - "R772 I1: a torn Backups state file at the old place does not stop the split …" (:2539). A's backups go through the manifest. No state file is written at the new place. The delete removes and keeps the same files.
+
+### M2: P5 made exact
+- **What changed:** `retention-old-copies.test.ts:420-425`. P5 now asserts exactly one amendment. Its `backups.removed` names `Backups/<the moved backup>` at the new place, and it carries no `oldCopies`.
+- **Did it fail first?** No. This tightens the test of behaviour that was already right, so it passed once my own first draft was corrected (I had expected a bare file name, but the amendment names the file relative to the library).
+- **The first report's sentence, corrected:** "It now asserts that there is exactly one amendment, the new place's removal of the moved backup (`backups.removed` = `Backups/<that backup>`), and that it records nothing of the old copy." The first report said "the only amendment"; the test only checked that no amendment carried `oldCopies`.
+
+### M3: the ordinary R409 (c) case is tested
+- **Test:** `retention-old-copies.test.ts:432`, "P5b (R772 M3): …". The steps:
+  - a split move, with the staying project's backup next to the moved one;
+  - a destruction at the new place, which raises the warning;
+  - "Delete the old copy": nothing is kept, the verified old backup is gone and the staying project's backup is still there;
+  - the warning has ended;
+  - the certificate's `oldCopies.status` is "deleted";
+  - exactly two amendments: [0] `backups.removed` = `Backups/<moved backup>`, and [1] `oldCopies: { removed: [{ movedAt }], status: "deleted" }`.
+- **Did it fail first?** No. It guards behaviour that already works. To prove it guards anything, I made a mutation: `movedBackup` in `deleteOldCopy` always false. P5b then failed ("expected true to be false": the old backup was still there). The file was restored with `git checkout`.
+
+### M4: backups that cannot be matched to a project are now reported
+- **What changed:**
+  - `move.ts:564`: a new read-only helper, `backupOwnersAt(root)`. It finds each backup's project by the manifest entry, or else by the state's `owners`; a torn file counts as absent. It holds the code that `backupsSplit` used before, and `backupsSplit` (:589) now calls it. Behaviour is unchanged.
+  - `move.ts:1782-1792` (`deleteOldCopy`, split only, after the deletions): it counts the backup-named regular files left in the old `Backups` that have no owner by either rule, and pushes one sentence into the `warnings` the result already carries. Nothing else is touched.
+- **Where the researcher sees it:** the Move screen already appends `r.warnings` to "The old copy was deleted." (`packages/ui/src/screens/MoveLibrary.tsx:253`). The service passes the warnings through `scrubPaths`, and the sentence contains no path. The same warnings also go into the `library.old-copy-deleted` audit entry.
+- **Tests** (`move.test.ts`). The first and third failed first with `expected [] to deeply equal [ Array(1) ]`.
+  - "R772 M4: 'Delete the old copy' says that one backup it could not match …" (:2471). The singular sentence appears, and the file's bytes are still there afterwards.
+  - "R772 M4: with every backup matched, 'Delete the old copy' says nothing of it" (:2482). This is a guard and passed before the change.
+  - "R772 M4: two such backups are said in the plural form …" (:2489). One `.zip` and one `.zip.enc`: the plural sentence with "2", and both files are kept byte for byte.
+
+### M1: stale entries in the remaining library's Backups bookkeeping after "Delete the old copy"
+- **Which case is usual:** the remaining library is normally NOT open in this process. After a move, the service's single session is the library at its new place: `state.adopt(lib)` in the move route (`apps/library-service/src/routes/libraries.ts`, about :444). The remaining library is open in the service only if the researcher opened it before confirming the delete. The move's token stays valid for 15 minutes across opening another library.
+- **(a) What was built:**
+  - `deleteOldCopy` has a new option, `remainingRepo?: Repo` (`move.ts:1647`).
+  - `deleteVerified` collects the names of the `Backups/<name>` files it actually unlinked (`move.ts:1755`).
+  - After the deletion (`move.ts:1798-1806`), if the move was a split, `remainingRepo` is the library at the old root (same resolved root, a different library id from the moved one), and something was removed, it calls the new `forgetMovedAwayBackups(remainingRepo, names, rec.movedProjectIds)` (`export/backup.ts:1606`).
+  - That function runs only in a library this computer holds for writing. It calls the existing `forgetMissingBackups`, which forgets only files that are really absent, through the library's manifest writer. Then, through `withState` (the state's own writer, in the manifest's queue), it drops the moved projects' `failures`, `undestroyed`, `destructionProblems`, `oldCopiesUndestroyed` and `retries` (`<id>:…`), only for projects that library does not hold. It writes nothing when there is nothing to drop.
+  - `owners` are kept, as a prune keeps them.
+  - A failure is swallowed: the bookkeeping only stays as it was, and there is no new sentence.
+  - The move never writes these files itself.
+- **Service** (`routes/libraries.ts:472-474`): the open session's repo is passed as both `destRepo` and `remainingRepo`. `deleteOldCopy` uses each only where it matches.
+- **(b) Not built.** An at-open pass over the backups' bookkeeping does exist: `onProjectOpened(settlePending)`, `export/backup.ts` (the hook near the file's end). But it settles only `pending` records that the library itself wrote, and it has no way to know which backups a move deleted.
+  - The names live only in this computer's record of the move (app config) and in the move's verified hashes. Neither is the library's own.
+  - Giving the remaining library's next opening those names would need a new record. Either the move writes it into that library's state, which is forbidden, or a new rule infers the names (for example "every entry of a project this library does not hold whose file is gone"). Neither is one call into the existing pass.
+  - So nothing was built for (b). In the usual case the stale manifest entries and the moved projects' state keys are left. Nothing lists them (`listBackups` lists only existing files, and prune and the destruction lists work per project), and a later backup of the same name replaces the entry. **The coordinator lists it.**
+- **Tests.** Both (a) tests failed first: `move.test.ts` :2425 with the stale entries still in the manifest; the service test with two manifest entries where one was expected, seen with the route's `remainingRepo` taken out and then put back.
+  - `move.test.ts:2425`, "R772 M1 (a): with the remaining library open here …". The moved backups are forgotten in the old manifest, and A's five keys are gone. B's manifest entries and B's keys are exactly as before. `owners` are unchanged. `listBackups` of B still lists B's backups.
+  - `move.test.ts:2452`, "R772 M1: without the remaining library open here (the service's usual case), or given another library …". Passing the new place's repo as `remainingRepo` leaves the old manifest and state byte for byte unchanged. This is a guard and passed before the change.
+  - `apps/library-service/src/move-finish.test.ts:570`, "R772 M1: after a split, with the library that stayed open in the service …". With the remaining library opened in the service and then delete-old, the old manifest lists only Kept's backup. With the service left at the new place (the usual case), the old manifest is byte for byte unchanged and still lists both.
+
+### Sentences a researcher sees that are new, word for word
+- "1 backup in the old library's Backups folder could not be matched to a project and was left where it is."
+- "N backups in the old library's Backups folder could not be matched to a project and were left where they are." (N in digits)
+
+Each appears only when the count is above zero, after "The old copy was deleted." on the Move screen. There are no other new or changed sentences.
+
+### Existing tests changed
+- `retention-old-copies.test.ts`, P5: the amendments assertion is now exact (M2). It is stricter, not looser.
+- No other existing test was changed. The `backupsSplit` refactor into `backupOwnersAt` changes no behaviour, and all of move.test.ts passes.
+
+### NEEDS A RULING
+None. M1 (b) is listed above as not built, as R772 directs.
+
+### Runs (single files, `nice -n 10`; last summary line)
+- `@ao/library` move.test.ts: Tests 170 passed (170)
+- retention-old-copies.test.ts: Tests 41 passed (41)
+- export/restore-governed.test.ts: Tests 77 passed (77)
+- export/backup.test.ts: 23 passed; export/backup-governed.test.ts: 23 passed; export/backup-r138.test.ts: 20 passed; retention.test.ts: 23 passed
+- `@ao/library-service` move-finish.test.ts: Tests 49 passed (49); library-audit.test.ts: Tests 11 passed (11)
+- `pnpm --filter @ao/library typecheck`: clean. The first run caught a type error in my M1 test helper, which I fixed before the commit.
+- `pnpm --filter @ao/library-service typecheck`: clean
+- `@ao/library-service` server.test.ts: Tests 166 passed | 1 skipped (167)
