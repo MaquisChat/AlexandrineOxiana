@@ -32,8 +32,8 @@ export function sourceWaitOf(data: unknown): SourceWaitView | undefined {
 
 /**
  * FR-786: the library folder's state as the service sends it (`{ lockWaiting: boolean }`); anything else is null.
- * FR-795: with its optional keys `gone`, `otherLibrary`, `projectsLocked`, `downloadsStopped`, each kept only when it is
- * exactly true.
+ * FR-795: with its optional keys `gone`, `otherLibrary`, `projectsKept` (R796), `projectsLocked`, `downloadsStopped`,
+ * each kept only when it is exactly true.
  */
 export function libraryFolderOf(data: unknown): LibraryFolderView | null {
   if (!data || typeof data !== "object") return null;
@@ -43,6 +43,7 @@ export function libraryFolderOf(data: unknown): LibraryFolderView | null {
     lockWaiting: d.lockWaiting,
     ...(d.gone === true ? { gone: true as const } : {}),
     ...(d.otherLibrary === true ? { otherLibrary: true as const } : {}),
+    ...(d.projectsKept === true ? { projectsKept: true as const } : {}),
     ...(d.projectsLocked === true ? { projectsLocked: true as const } : {}),
     ...(d.downloadsStopped === true ? { downloadsStopped: true as const } : {}),
   };

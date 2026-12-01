@@ -7,7 +7,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { LIBRARY_FOLDER_GONE_TEXT, type SourceWaitView } from "@ao/shared";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT, type SourceWaitView } from "@ao/shared";
 import { ApiClientError, SERVICE_UNREACHABLE, STREAM_LISTEN_AGAIN_MS, type ApiClient } from "../api/client";
 import { errorText } from "../api/library";
 import { server, serviceError, testClient, url, useMockService } from "../test/service";
@@ -22,7 +22,10 @@ import {
   n2Text,
   S1_TEXT,
   S2_TEXT,
-  S3_TEXT,
+  S3A_TEXT,
+  S3B_TEXT,
+  s3aText,
+  s3bText,
   S4_TEXT,
   S5_TEXT,
   S6_TEXT,
@@ -879,7 +882,19 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
       "The folder your library is kept in cannot be found. If it is on an external disk, check that the disk is plugged in and switched on; if it is on a network drive, check that you are connected to it. Until the folder is back, nothing can be saved, and screens cannot load anything from the library. The app opens the library again by itself when the folder is back in its place.",
     );
     expect(S2_TEXT).toBe("If you renamed or moved the folder, or the disk now has a different name, use \u201cSwitch library\u201d on the Library screen and open the library from where it is now.");
-    expect(S3_TEXT).toBe("The projects you had unlocked were locked when the folder went; you will need their passphrases again.");
+    // R796 ruling 19: S3 is replaced by S3a (`projectsKept`) and S3b (`projectsLocked`), the number from the constant.
+    expect(GONE_KEYS_KEPT_MINUTES).toBe(10);
+    expect(S3A_TEXT).toBe(
+      "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, quit the app.",
+    );
+    expect(S3B_TEXT).toBe(
+      "The projects you had unlocked were locked, because the folder was gone for more than 10 minutes; you will need their passphrases again. If you were typing in one of them, copy your text somewhere else now: it cannot be saved here.",
+    );
+    // The number is never typed into the sentence: another constant gives another number, and nothing else changes.
+    expect(s3aText(25)).toBe(S3A_TEXT.replace("10 minutes", "25 minutes"));
+    expect(s3bText(25)).toBe(S3B_TEXT.replace("10 minutes", "25 minutes"));
+    expect(s3aText(GONE_KEYS_KEPT_MINUTES)).toBe(S3A_TEXT);
+    expect(s3bText(GONE_KEYS_KEPT_MINUTES)).toBe(S3B_TEXT);
     // R776 (amends R759 ruling 6): S4 names the button a cut run offers after the reopen.
     expect(S4_TEXT).toBe("Downloads that were running stopped when the folder went; once the library is open, press \u201cResume downloads\u201d to start them again.");
     expect(S5_TEXT).toBe("A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder.");
@@ -912,12 +927,17 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
   );
 
   it.each([
-    [{ projectsLocked: true }, () => [S3_TEXT]],
+    [{ projectsLocked: true }, () => [S3B_TEXT]],
+    [{ projectsKept: true }, () => [S3A_TEXT]],
     [{ downloadsStopped: true }, () => [S4_TEXT]],
     [{ otherLibrary: true }, () => [S5_TEXT]],
-    [{ projectsLocked: true, downloadsStopped: true, otherLibrary: true }, () => [S3_TEXT, S4_TEXT, S5_TEXT]],
-    [{ otherLibrary: true, projectsLocked: true }, () => [S3_TEXT, S5_TEXT]],
-  ] as const)("projectsLocked / downloadsStopped / otherLibrary add S3 / S4 / S5, in that order (%o)", async (keys, more) => {
+    [{ projectsLocked: true, downloadsStopped: true, otherLibrary: true }, () => [S3B_TEXT, S4_TEXT, S5_TEXT]],
+    [{ projectsKept: true, downloadsStopped: true, otherLibrary: true }, () => [S3A_TEXT, S4_TEXT, S5_TEXT]],
+    [{ otherLibrary: true, projectsLocked: true }, () => [S3B_TEXT, S5_TEXT]],
+    [{ otherLibrary: true, projectsKept: true }, () => [S3A_TEXT, S5_TEXT]],
+    // Never both (R796 ruling 19): a frame that says both says the later state, locked.
+    [{ projectsKept: true, projectsLocked: true, downloadsStopped: true }, () => [S3B_TEXT, S4_TEXT]],
+  ] as const)("projectsKept or projectsLocked / downloadsStopped / otherLibrary add S3a or S3b / S4 / S5, in that order (%o)", async (keys, more) => {
     const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: GONE } });
     server.use(ev.handler);
     render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
@@ -938,6 +958,8 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     [{ lockWaiting: false, gone: 1 }, L1_TEXT],
     [{ lockWaiting: false, gone: "true", projectsLocked: true }, L1_TEXT],
     [{ lockWaiting: false, gone: true, projectsLocked: 1, downloadsStopped: "true", otherLibrary: "yes" }, S12()],
+    [{ lockWaiting: false, gone: true, projectsKept: "yes" }, S12()],
+    [{ lockWaiting: false, gone: "yes", projectsKept: true }, L1_TEXT],
     [{ lockWaiting: false, gone: true, foldersGone: true, unknown: "x" }, S12()],
   ] as const)("only an exact true counts: %o", async (libraryFolder, text) => {
     const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder } });
@@ -947,10 +969,43 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
   });
 
   it("a key that is not exactly true adds nothing", async () => {
-    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: { ...GONE, projectsLocked: "yes", downloadsStopped: 1, otherLibrary: false } } });
+    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: { ...GONE, projectsLocked: "yes", projectsKept: 1, downloadsStopped: 1, otherLibrary: false } } });
     server.use(ev.handler);
     render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
     await waitFor(() => expect(region().textContent).toBe(S12()));
+  });
+
+  // R796 ruling 19: the time runs out with the folder still gone. The service sends one frame in which `projectsKept`
+  // goes and `projectsLocked` comes; S3a becomes S3b in place, in the same live region, heard once.
+  it("projectsKept then projectsLocked: S3a becomes S3b in place, one change in the same live region", async () => {
+    const ev = eventsService({ state: { ...OPEN, mode: "read-only", readOnlyReason: "offline", sourceWait: null, libraryFolder: { ...GONE, projectsKept: true, downloadsStopped: true } } });
+    server.use(ev.handler);
+    render(
+      <>
+        <button type="button">Elsewhere</button>
+        <SourceWaitNotice client={testClient()} loc={ABOUT} />
+      </>,
+    );
+    const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+    elsewhere.focus();
+    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S3A_TEXT} ${S4_TEXT}`));
+    const live = region();
+    expect(live.getAttribute("role")).toBe("status");
+    const seen = regionHistory();
+    act(() => ev.push("source.wait", { libraryFolder: { ...GONE, projectsLocked: true, downloadsStopped: true } }));
+    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S3B_TEXT} ${S4_TEXT}`));
+    // The same region (T7's, unchanged), the sentence changed where S3a was, and one change heard.
+    expect(region()).toBe(live);
+    expect([...region().children].map((e) => e.textContent)).toEqual([S1_TEXT, S2_TEXT, S3B_TEXT, S4_TEXT]);
+    expect(seen).toEqual([`${S12()} ${S3A_TEXT} ${S4_TEXT}`, `${S12()} ${S3B_TEXT} ${S4_TEXT}`]);
+    // The same frame again changes nothing, so nothing is heard again (a later, different frame marks where they ended).
+    act(() => ev.push("source.wait", { libraryFolder: { ...GONE, projectsLocked: true, downloadsStopped: true } }));
+    act(() => ev.push("source.wait", { libraryFolder: { ...GONE, projectsLocked: true, downloadsStopped: true } }));
+    act(() => ev.push("source.wait", { libraryFolder: { ...GONE, projectsLocked: true } }));
+    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S3B_TEXT}`));
+    expect(seen).toEqual([`${S12()} ${S3A_TEXT} ${S4_TEXT}`, `${S12()} ${S3B_TEXT} ${S4_TEXT}`, `${S12()} ${S3B_TEXT}`]);
+    expect(region().querySelector("button")).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
   });
 
   it("S over L1; L2 over S; while S shows, round 20's N1 and its button are not shown", async () => {
@@ -966,7 +1021,7 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     const seen = regionHistory();
     // Gone: S alone, over L1 and its lock sentence, and over N1 and its button.
     act(() => s.at(1).frame("source.wait", { libraryFolder: { lockWaiting: true, gone: true, projectsLocked: true } }));
-    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S3_TEXT}`));
+    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S3B_TEXT}`));
     expect(region().textContent).not.toContain(L1_TEXT);
     expect(region().textContent).not.toContain(L1_LOCK_TEXT);
     expect(screen.queryByRole("button")).toBeNull();
@@ -974,7 +1029,7 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     clock += 60_000;
     act(() => s.at(1).noAnswer());
     await waitFor(() => expect(s.attempts()).toBe(2));
-    expect(region().textContent).toBe(`${S12()} ${S3_TEXT}`);
+    expect(region().textContent).toBe(`${S12()} ${S3B_TEXT}`);
     // The second in a row, past the minute: L2 over S.
     clock += 22_000;
     act(() => s.at(2).noAnswer());
@@ -995,7 +1050,7 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
     expect(screen.getByRole("button", { name: stopWaitingName("Clinic interviews") }).textContent).toBe(STOP_WAITING);
     expect(seen.filter((t) => t.includes(n1Text("Clinic interviews")))).toHaveLength(1);
-    expect(seen.slice(0, 4)).toEqual([`${L1_TEXT} ${L1_LOCK_TEXT}`, `${S12()} ${S3_TEXT}`, L2_TEXT, S12()]);
+    expect(seen.slice(0, 4)).toEqual([`${L1_TEXT} ${L1_LOCK_TEXT}`, `${S12()} ${S3B_TEXT}`, L2_TEXT, S12()]);
   });
 
   // R776 point 4: a closed library has no folder to miss. (L1 is not changed: it stays through open: false while
