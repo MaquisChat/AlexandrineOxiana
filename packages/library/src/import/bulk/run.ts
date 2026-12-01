@@ -930,7 +930,9 @@ class Run {
         // Also withdraws a suspend that has not taken effect yet (the run carries on). R724 I3: its stop is replaced, so
         // every read that starts from here on runs with no stop armed. A copy already in flight keeps the stop it started
         // with until it ends: its stall limit, once armed, cannot be un-armed (it is given up only if its source then
-        // gives nothing for SOURCE_STALL_MS).
+        // gives nothing for SOURCE_STALL_MS). R729 M1: if that one copy is then given up, its change fails with
+        // BatchSuspendedError, a closing cut, so the batch ends `paused` (resumable; nothing of the item kept) although
+        // the suspend was withdrawn.
         if (this.suspendStop.signal.aborted) this.suspendStop = new AbortController();
         this.suspending = false;
         this.paused = false;
@@ -977,8 +979,10 @@ class Run {
   }
 
   private async cleanup(): Promise<void> {
-    if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
+    // R729 N2: the name is dropped BEFORE the folder is removed, so that an unpacking given up and answering late (it
+    // may write into this folder after this removal) removes what it wrote, and the folder once empty, itself.
     activeTemp.delete(this.workName);
+    if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
   }
 
   private counts(): BatchCounts {
@@ -1040,12 +1044,14 @@ class Run {
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
       if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
-      // FR-780 (R727): the realpath of the batch's roots and of the approved folders is one read before the scan, let go at
-      // once at a cancel or the lock (registered under each of those folders when given up).
-      const allowedFolders = [join(repoLibrary(this.repo).root, ".tmp", this.workName), ...(await approvedFolders(repoLibrary(this.repo)))];
-      const roots = this.adapter.roots;
-      this.outside = await this.read("realpath", [...(roots ?? []), ...(roots ? allowedFolders.slice(1) : [])].map(folderListing), () =>
-        OutsidePolicy.create(roots, allowedFolders, this.rec.secret, this.rec.outsideApprovals ?? []),
+      // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
+      // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
+      // folder only, until it answers (never under a folder whose realpath had already answered). The work folder is the
+      // library's own.
+      const workFolder = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+      const allowedFolders = [workFolder, ...(await approvedFolders(repoLibrary(this.repo)))];
+      this.outside = await OutsidePolicy.create(this.adapter.roots, allowedFolders, this.rec.secret, this.rec.outsideApprovals ?? [], (f) =>
+        f === workFolder ? realOrNearest(f) : this.read("realpath", folderListing(f), () => realOrNearest(f)),
       );
       this.inLibrary = await libraryFileTest(this.repo, join(repoLibrary(this.repo).root, ".tmp", this.workName), this.rec.source.kind);
       if (this.adapter.incremental) {
@@ -3230,8 +3236,9 @@ export async function dryRun(
     if (lockStop.aborted) throw locked();
     throw err;
   } finally {
-    if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    // R729 N2: the name first, then the folder (as `Run.cleanup`).
     activeTemp.delete(name);
+    if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
   return summary;
 }

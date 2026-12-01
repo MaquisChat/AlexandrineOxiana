@@ -8,13 +8,13 @@
  * manual clock; every hold is let go before `afterEach` closes anything (R706).
  */
 import { getEventListeners } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ImportOptionsInput, Project } from "@ao/core";
-import { buildCameraTiff, buildPdf, tinyPng } from "../../../../../tests/fixtures/generate.mjs";
+import { buildCameraTiff, buildPdf, buildZip, tinyPng } from "../../../../../tests/fixtures/generate.mjs";
 import { buildCalibreLibrary } from "../../../tests/fixtures/refman/calibre.mjs";
 import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture.mjs";
 import { KeyRing } from "../../crypto/keys.js";
@@ -29,12 +29,13 @@ import type { Repo } from "../../repo/repo.js";
 import { projectDataKey } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { pendingMarkers } from "../../repo/txn.js";
+import { rememberApprovedFolders } from "../approved-folders.js";
 import { calibreAdapter } from "../calibre.js";
 import { deviceAdapter } from "../device.js";
 import { referenceMetadata, risAdapter } from "../refman.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { batchDirs, readJournal } from "./batch.js";
-import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
+import { createBulkImport, folderAdapter, zipAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { bulkRunTest } from "./run.js";
 import { folderListing } from "./scan-read.js";
 
@@ -606,6 +607,16 @@ processing:
         return { adapter: folderAdapter(dir), held: ["realpath", folderListing(dir), 1], under: dir, items: 3 };
       },
     ],
+    [
+      "the ZIP adapter's count of its archive (R729 N2)",
+      async () => {
+        const dir = join(tmp, "Zips");
+        await mkdir(dir);
+        const zip = join(dir, "papers.zip");
+        await writeFile(zip, buildZip(await Promise.all(TITLES.map(async (t, i) => ({ name: `${i}.pdf`, data: await buildPdf({ title: t, author: "Ana Souza", lines: [`${t}.`] }) })))));
+        return { adapter: zipAdapter(zip), held: ["open", zip, 1], under: dir, items: 3 };
+      },
+    ],
     ["the device adapter's listing of the folder", device("stat", 1, "listing")],
     ["the device adapter's lstat of a photo", device("stat", 1, "file")],
     ["the device adapter's hash of a photo (its duplicate check)", device("hash", 1, "file")],
@@ -1077,6 +1088,23 @@ describe("the reads of the run, each pinned (R724 M1–M5)", () => {
     expect(sourceFolderOutstanding(join(b, "x.tif"))).toBe(false);
   }, 120_000);
 
+  it("R729 M3: the run's realpath of a root held and given up: only that root is outstanding, not an approved folder whose realpath answered", async () => {
+    const p = await project();
+    const { dir } = await pdfFolder();
+    const approved = join(tmp, "Approved");
+    await mkdir(approved);
+    await rememberApprovedFolders(lib, [approved]);
+    const hold = holdAt("realpath", folderListing(dir), 1);
+    const h = await start(p, dir);
+    await within(hold.reached, 30_000, "the roots' realpath to be held");
+    h.cancel();
+    expect((await within(h.done, 30_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceFolderOutstanding(join(dir, "other.pdf"))).toBe(true);
+    expect(sourceReadsOutstandingUnder(approved)).toBeUndefined();
+    hold.release();
+    await within(sourceReadsOutstandingUnder(tmp) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+  }, 120_000);
+
   /** M5: two batches; the second's item has the same DOI as the first's source, so it is merged: its file is added in the change. */
   async function mergeSetup(link: boolean) {
     const p = await project();
@@ -1211,5 +1239,89 @@ processing:
     expect(new Set(keys).size).toBe(3);
     expect(keys).toHaveLength(3);
     expect((await bulk.batchReport(p.id, h.batchId)).notes).not.toContain(FOLDER_SENTENCE);
+  }, 120_000);
+});
+
+/**
+ * R729 N2: unpacking a ZIP (yauzl, into the batch's work folder) is one scan read, let go at once at a cancel or the
+ * project's lock. When the abandoned unpacking answers late, or fails late, whatever it wrote into the work folder is
+ * removed, and nothing of it reaches the library.
+ */
+describe("unpacking a ZIP lets go at a cancel or the lock (R729 N2)", () => {
+  async function zipOf(n: number): Promise<string> {
+    const dir = join(tmp, "Zips");
+    await mkdir(dir, { recursive: true });
+    const zip = join(dir, "papers.zip");
+    const entries = await Promise.all(Array.from({ length: n }, async (_, i) => ({ name: `${i}.pdf`, data: await buildPdf({ title: TITLES[i]!, author: "Ana Souza", lines: [`${TITLES[i]}.`] }) })));
+    await writeFile(zip, buildZip(entries));
+    return zip;
+  }
+  /** What this batch has in the library's work folder (`<Library>/.tmp/batch-<id>…`). */
+  const workLeft = async (batchId: string) => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith(`batch-${batchId}`));
+
+  it.each([
+    ["three PDFs", 3],
+    ["an empty archive (its late unpacking answers)", 0],
+  ])("cancel while a ZIP batch's unpacking of %s is held: the batch ends cancelled before release; after release nothing of the batch is left in the work folder; a resume imports each entry once", async (_name, n) => {
+    const p = await project();
+    const zip = await zipOf(n);
+    const hold = holdAt("open", zip, 2); // the first "open" is the count's
+    const h = await start(p, zipAdapter(zip));
+    await within(hold.reached, 30_000, "the unpacking to be held");
+    expect(await runOn(h)).toBeUndefined();
+    h.cancel();
+    const r = await within(h.done, 30_000, "the cancelled batch to end");
+    expect(r.state).toBe("cancelled");
+    expect(r.counts.failed).toBe(0);
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await journalKeys(p)).toEqual([]);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dirname(zip)) ?? Promise.resolve(), 30_000, "the abandoned unpacking to settle");
+    expect(await workLeft(h.batchId)).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.failed).toBe(0);
+    expect(again.counts.created + again.counts.needsReview).toBe(n);
+    expect(repo.listSourceIds(p.id)).toHaveLength(n);
+    const keys = await journalKeys(p);
+    expect(keys).toHaveLength(n);
+    expect(new Set(keys).size).toBe(n);
+    expect(await workLeft(h.batchId)).toEqual([]);
+  }, 120_000);
+
+  it("the project's lock while a ZIP batch's unpacking is held (encrypted project): the batch stops on the lock before release; the key is wiped; nothing stored; after release nothing is left in the work folder; a resume after the unlock imports each entry once", async () => {
+    const p = await project(true);
+    const zip = await zipOf(3);
+    const hold = holdAt("open", zip, 2);
+    const h = await start(p, zipAdapter(zip));
+    await within(hold.reached, 30_000, "the unpacking to be held");
+    const key = projectDataKey(repo, p.id)!.key;
+    await within(repo.lockProject(p.id), 30_000, "the lock");
+    expect(key.every((b) => b === 0)).toBe(true);
+    const r = await within(h.done, 30_000, "the batch to stop at the lock");
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    // The lock's own path (its note cannot be saved while the project is locked, R706), never "unreadable".
+    expect(debugNotes.filter((x) => x.startsWith("bulk import stopped:")).map((x) => x.split("\n")[0])).toEqual(["bulk import stopped: kind=ProjectLockedError class=ProjectLockedError"]);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dirname(zip)) ?? Promise.resolve(), 30_000, "the abandoned unpacking to settle");
+    expect(await workLeft(h.batchId)).toEqual([]);
+    await repo.unlockProject(p.id, PASS);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.failed).toBe(0);
+    expect(again.counts.created + again.counts.needsReview).toBe(3);
+    const keys = await journalKeys(p);
+    expect(new Set(keys).size).toBe(3);
+    expect(keys).toHaveLength(3);
   }, 120_000);
 });

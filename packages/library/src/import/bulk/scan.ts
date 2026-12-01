@@ -16,12 +16,14 @@
  */
 import type { Dirent } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import yauzl from "yauzl";
 import { fileTypeFromFile } from "file-type";
 import type { Asset, FieldEvidence, ImportBatch, SourceDraft } from "@ao/core";
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractArchive } from "../../extract/zip.js";
+import { SourceFolderNotAnsweringError } from "../../fs/source-stop.js";
+import { activeTemp } from "../../tmp-registry.js";
 import { calibreAdapter } from "../calibre.js";
 import { deviceAdapter } from "../device.js";
 import { bibtexAdapter, cslJsonAdapter, risAdapter } from "../refman.js";
@@ -265,6 +267,19 @@ async function readDirSorted(dir: string, signal: AbortSignal): Promise<Dirent[]
 
 let zipCounter = 0;
 
+/**
+ * R729 N2: what an unpacking that was given up wrote, removed once it has answered (or failed) late: its own folder, then
+ * the batch's work folder when it is left empty and no run holds it any more (`activeTemp`; the run's own cleanup drops
+ * its name BEFORE it removes the folder, so a late writer that came after that removal is cleaned up here, and one that
+ * came before it is removed by that removal). A run that holds the folder (a resume, under its own unique `zip-<n>`) is
+ * left alone.
+ */
+async function removeLateUnpacking(dest: string): Promise<void> {
+  await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+  const work = dirname(dest);
+  if (!activeTemp.has(basename(work))) await fsp.rmdir(work).catch(() => {});
+}
+
 /** Items of one archive (unpacked into the work folder), or one unreadable item. */
 async function* zipItems(zipPath: string, key: string, folderPath: string[], signal: AbortSignal, ctx: ScanContext | undefined): AsyncGenerator<ScanItem> {
   if (!ctx) {
@@ -273,11 +288,37 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
   }
   const dest = join(await ctx.workDir(), `zip-${++zipCounter}`);
   let entries;
+  // R729 N2: the unpacking is one read of the archive, let go at once at the scan's stop (a cancel, the project's lock):
+  // yauzl's own reads cannot be stopped, and it checks the signal only between entries. Given up, it starts no new entry
+  // (the signal has aborted); whatever it writes until it answers, or fails, late is removed (`removeLateUnpacking`, by
+  // `onLate` and by its own failure, as the database copies remove their folder) and its entries are dropped.
+  let abandoned = false;
   try {
-    entries = await extractArchive(zipPath, dest, undefined, signal);
+    entries = await scanRead(
+      signal,
+      "open",
+      zipPath,
+      async () => {
+        try {
+          return await extractArchive(zipPath, dest, undefined, signal);
+        } catch (err) {
+          if (abandoned) await removeLateUnpacking(dest);
+          throw err;
+        }
+      },
+      {
+        onAbandon: () => {
+          abandoned = true;
+        },
+        onLate: () => removeLateUnpacking(dest),
+      },
+    );
   } catch (err) {
     await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-    if ((err as Error)?.name === "AbortError") throw err;
+    // The scan's stop (a cancel, the project's lock; also when it came between two entries), never "unreadable".
+    if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.aborted ? signal.reason : err;
+    // R729 N1: a folder with a read still outstanding is the batch's condition.
+    if (err instanceof SourceFolderNotAnsweringError) throw err;
     // R436 a: a full disk (or a quota) while unpacking is the batch's condition, not the archive's: it ends the scan
     // (the run stops the batch, resumable, nothing recorded as failed) instead of making the archive "unreadable".
     if (isDiskFull(err)) throw err;
@@ -399,7 +440,8 @@ export function zipAdapter(zipPath: string): ImportSourceAdapter {
     location: zipPath,
     roots: [], // its files are unpacked into the batch work folder, which is always allowed
     scan: (signal, ctx) => zipItems(zipPath, basename(zipPath), [], signal, ctx),
-    count: () => zipEntryCount(zipPath),
+    // R729 N2: the count's read of the archive, too, is let go at once at the scan's stop.
+    count: (signal) => scanRead(signal, "open", zipPath, () => zipEntryCount(zipPath)),
   };
 }
 
