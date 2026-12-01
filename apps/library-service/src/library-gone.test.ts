@@ -454,31 +454,34 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     await rename(join(tmp, "Away"), path);
   }, 60_000);
 
-  it("a different library's library.json at the place: otherLibrary true; not opened (the same library: nothing yet, T6)", async () => {
+  it("a different library's library.json at the place: otherLibrary true; not opened (the same library back: opened again, T6)", async () => {
     const path = await newLibrary();
-    const id = svc!.state.session!.lib.id;
+    const first = svc!.state.session!.lib;
+    const id = first.id;
     const away = join(tmp, "Away");
     await rename(path, away);
     await answers("real", 2);
     await goneSettled();
-    // The same library back: in this task, nothing changes.
+    // T6: the same library back is opened again (library-back.test.ts says how).
     await rename(away, path);
-    await answers("real", 2);
-    expect(stateOf()).toMatchObject({ libraryId: id, mode: "read-only", readOnlyReason: "offline" });
-    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true } }]);
+    await answers("real", 1);
+    await until(() => svc!.state.session !== undefined && svc!.state.session.lib !== first && !svc!.state.folderBackRunning(), 20_000, "the reopen");
+    expect(stateOf()).toMatchObject({ libraryId: id, mode: "read-write" });
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true } }, { libraryFolder: null }]);
     // Gone again, then another library at the place.
     await rename(path, away);
     await answers("real", 2);
+    await goneSettled();
     await mkdir(path);
     const meta = JSON.parse(await readFile(join(away, "library.json"), "utf8")) as Record<string, unknown>;
     await writeFile(join(path, "library.json"), JSON.stringify({ ...meta, libraryId: "another-library-0001", name: "Someone else's" }));
     const otherBefore = await snapshot(path);
     await answers("real", 1);
-    await until(() => folderFrames().length === 2, 20_000, "otherLibrary to be said");
-    expect(folderFrames()[1]).toEqual({ libraryFolder: { lockWaiting: false, gone: true, otherLibrary: true } });
+    await until(() => folderFrames().length === 4, 20_000, "otherLibrary to be said");
+    expect(folderFrames()[3]).toEqual({ libraryFolder: { lockWaiting: false, gone: true, otherLibrary: true } });
     expect(stateOf()).toMatchObject({ libraryId: id, mode: "read-only", readOnlyReason: "offline", libraryFolder: { otherLibrary: true } });
     await answers("real", 2);
-    expect(folderFrames()).toHaveLength(2);
+    expect(folderFrames()).toHaveLength(4);
     // Not opened: nothing written there (no lock taken), the open library is still this one.
     expect(await snapshot(path)).toEqual(otherBefore);
     expect(svc!.state.session!.lib.id).toBe(id);

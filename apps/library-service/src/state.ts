@@ -396,6 +396,18 @@ interface LibraryFolderEntry {
   stopping?: Promise<void>;
 }
 
+/** FR-795 (T6): the reopen of a library whose folder is back, while it runs (`ServiceState.goneReopen`). */
+interface GoneReopen {
+  superseded: boolean;
+  /** What the going did, still said until the adoption (a different library is no longer at the place). */
+  gone: NonNullable<LibraryFolderEntry["gone"]>;
+  /** The open state as it was when the reopen began: what a stream opened meanwhile is told. */
+  state: Record<string, unknown>;
+  /** The reopen's quiet close, once begun: a close that supersedes the reopen waits for it. */
+  closing?: Promise<void>;
+  done?: Promise<void>;
+}
+
 export class ServiceState {
   session: Session | undefined;
   readonly events = new EventBus();
@@ -903,6 +915,8 @@ export class ServiceState {
 
   requireSession(): Session {
     const s = this.session;
+    // FR-795 (T6): during the reopen of a library whose folder is back, from its quiet close to its adoption: S6.
+    if (!s && this.goneReopen) throw new ApiError(503, "LIBRARY_OFFLINE", LIBRARY_FOLDER_GONE_TEXT, "offline");
     if (!s) throw new ApiError(503, "LIBRARY_OFFLINE", "No library is open.");
     // R573 Minor 2: once a move has closed the old copy (its library and its index), until the service has switched to
     // the new place, a read is refused as every change is, rather than meeting the closed index.
@@ -1578,12 +1592,27 @@ export class ServiceState {
    * Closes the open library. Every request that opens, creates, reconnects or closes a library calls
    * this first, so it is also where the reopen at start is superseded (I1).
    */
-  async closeLibrary(): Promise<void> {
+  async closeLibrary(opts: { quiet?: boolean } = {}): Promise<void> {
     this.supersedeReopen();
+    // FR-795 (T6): a close, a switch or another library's opening during the reopen of a library whose folder is back
+    // supersedes it (nothing is adopted afterwards); the reopen's own quiet close, if under way, is this close's work.
+    const reopen = opts.quiet ? undefined : this.goneReopen;
+    if (reopen) {
+      reopen.superseded = true;
+      this.goneReopen = undefined;
+      await reopen.closing?.catch(() => {});
+    }
     // Media tickets end with the library (R135 2), and so do their streams.
     this.media.revokeAll();
     const s = this.session;
-    if (!s) return;
+    if (!s) {
+      // Superseded between the quiet close and the adoption: the library is closed now, and said so.
+      if (reopen) {
+        this.publishLibraryFolder();
+        this.publishState();
+      }
+      return;
+    }
     this.session = undefined;
     // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
     this.publishLibraryFolder();
@@ -1612,7 +1641,8 @@ export class ServiceState {
     // R715 (FR-781): a close is at least a lock of every project in the library: what the import remembered of them goes
     // with the keys (its dry runs, kept under their folders' and approved files' paths).
     forgetLibraryScans(s.lib.id);
-    this.publishState();
+    // FR-795 (T6): the reopen's quiet close says nothing: the screens stay where they are until the adoption.
+    if (!opts.quiet) this.publishState();
   }
 
   /**
@@ -2059,6 +2089,12 @@ export class ServiceState {
     // FR-786: whether the library's own folder answers, present only while it does not (a close may still wait on it).
     const folder = this.libraryFolderView();
     const libraryFolder = folder ? { libraryFolder: folder } : {};
+    if (!s && this.goneReopen) {
+      // FR-795 (T6): during the reopen of a library whose folder is back, a stream is told the open state as it was when
+      // the reopen began (read-only, offline), never `open: false`: the screens stay where they are.
+      const { libraryFolder: _said, ...was } = this.goneReopen.state;
+      return { ...was, ...libraryFolder };
+    }
     if (!s) return { open: false, ...libraryFolder };
     const names = new Map(s.repo.listProjects().map((p) => [p.id, p.name]));
     return {
@@ -2103,6 +2139,15 @@ export class ServiceState {
 
   /** The probes of the opened libraries; `repo` once the library's repository is open (for `lockWaiting`). */
   private readonly libraryFolderWatches = new Map<Library, LibraryFolderEntry>();
+  /**
+   * FR-795 (R759 1), T6: the reopen of the same library back in its place, while it runs (one at a time). From the quiet
+   * close to the adoption there is no session: `gone` (what the going did) is still said, `state` (the open state as it
+   * was when the reopen began) is what a stream is told, and `requireSession` answers S6. A close, a switch or another
+   * library's opening supersedes it (`superseded`): nothing is adopted afterwards.
+   */
+  private goneReopen: GoneReopen | undefined;
+  /** The last such reopen's end, superseded or not (diagnostics, tests). */
+  private goneReopenDone: Promise<void> | undefined;
   /** The view the last `libraryFolder` frame said (null: none, or the folder answered): a frame goes only on a change. */
   private libraryFolderSaid: LibraryFolderView | null = null;
 
@@ -2127,7 +2172,8 @@ export class ServiceState {
     let silent = false;
     let lockWaiting = false;
     // FR-795 (R759): what the folder's going did, said only while its library is open (a closed state never says "gone").
-    const gone = this.session ? this.libraryFolderWatches.get(this.session.lib)?.gone : undefined;
+    // T6: from the reopen's quiet close to its adoption there is no session, and the going is still said.
+    const gone = this.session ? this.libraryFolderWatches.get(this.session.lib)?.gone : this.goneReopen?.gone;
     for (const { watch, repo } of this.libraryFolderSpeakers()) {
       if (!watch.silent()) continue;
       silent = true;
@@ -2267,9 +2313,9 @@ export class ServiceState {
   }
 
   /**
-   * A "there" answer while the folder is gone. In this task it only reads `library.json` at the place: a different
-   * library's id is said (`otherLibrary`) and that library is not opened; the same id does nothing yet (T6 reopens).
-   * One read at a time; nothing is written; nothing is logged.
+   * A "there" answer while the folder is gone: `library.json` at the place is read. A different library's id is said
+   * (`otherLibrary`) and that library is not opened; the same id is opened again (`reopenAfterGone`, T6).
+   * One read at a time; nothing is written by the read; nothing is logged.
    */
   onFolderBack(s: Session): void {
     const entry = this.libraryFolderWatches.get(s.lib);
@@ -2285,15 +2331,79 @@ export class ServiceState {
       const gone = entry.gone;
       if (this.session !== s || !gone) return;
       const other = id !== s.lib.id;
-      if (other === (gone.otherLibrary === true)) return;
-      if (other) gone.otherLibrary = true;
-      else delete gone.otherLibrary;
+      // T6: the same library back in its place is opened again, in full.
+      if (!other) {
+        void this.reopenAfterGone(s).catch(() => {});
+        return;
+      }
+      if (gone.otherLibrary) return;
+      gone.otherLibrary = true;
       this.publishLibraryFolder();
     })()
       .catch(() => {})
       .finally(() => {
         entry.reading = false;
       });
+  }
+
+  /**
+   * FR-795 (R759 1, 7), T6: the same library is back in its place (its id checked): it is opened again in full, never
+   * "online again in place". One at a time. A quiet close (it ends what a close ends — keys, media tickets, move tokens,
+   * download runs — and publishes nothing: no `open: false`, the going still said, every request answered S6), then the
+   * ordinary open and adoption at the same place: the lock taken again (held by another device: read-only), an
+   * interrupted change rolled back and said once, the index checked; the adoption publishes the open state with no
+   * `libraryFolder` and resumes the imports kept paused (`pendingResume`). A different library found by the open is not
+   * adopted, and neither is anything once a close, a switch or another library's opening has superseded the reopen (its
+   * lock is released). A reopen that fails leaves the library closed (`open: false`) and named in `notFound`, for the
+   * "Library not found" screen. Never throws; nothing identifying is logged.
+   */
+  async reopenAfterGone(s: Session): Promise<void> {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (this.goneReopen || this.session !== s || !entry?.gone || this.shuttingDown) return;
+    const { root, id: libraryId, name } = s.lib;
+    const { otherLibrary: _other, ...gone } = entry.gone;
+    const run: GoneReopen = { superseded: false, gone, state: this.libraryState() };
+    this.goneReopen = run;
+    const dropped = () => run.superseded || this.shuttingDown;
+    run.done = (async () => {
+      try {
+        run.closing = this.closeLibrary({ quiet: true });
+        await run.closing;
+        if (dropped()) return;
+        const lib = await this.openLibrary(root);
+        if (dropped()) {
+          await lib.close().catch(() => {});
+          return;
+        }
+        if (lib.id !== libraryId) {
+          await lib.close().catch(() => {});
+          throw new Error("another library is at the library's place");
+        }
+        this.roots.add(lib.root);
+        await this.adopt(lib, { stillWanted: () => !dropped() });
+      } catch (err) {
+        if (dropped()) return; // superseded meanwhile: nothing to report
+        this.goneReopen = undefined;
+        this.notFound = { libraryId, name };
+        this.opts.log.warn({ err: this.describe(err) }, "the library could not be opened again when its folder was back");
+        this.publishLibraryFolder();
+        this.publishState();
+      } finally {
+        if (this.goneReopen === run) this.goneReopen = undefined;
+      }
+    })();
+    this.goneReopenDone = run.done;
+    await run.done;
+  }
+
+  /** Whether a reopen begun by the folder back in its place is under way (diagnostics, tests). */
+  folderBackRunning(): boolean {
+    return this.goneReopen !== undefined;
+  }
+
+  /** Settles once the reopen begun by the folder back in its place, if any, has ended (diagnostics, tests). */
+  async folderBackSettled(): Promise<void> {
+    await this.goneReopenDone;
   }
 
   /** Settles once every stop the folder's going began has ended (diagnostics, tests). */
