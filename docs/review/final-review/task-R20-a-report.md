@@ -248,3 +248,67 @@ None new and none changed.
 - `pnpm --filter @ao/library typecheck`: tsc -p tsconfig.json (no errors)
 
 Not run (too large for this shared machine, one at a time): `import/watch.test.ts` and `import/bulk/bulk.test.ts`, which make their own exiftool or call `extractMetadata`. Nothing in them names exiftool's limit. No permission check refused anything. `git status --short` is empty.
+
+---
+
+## Fix round (R743)
+
+Same worktree and branch. Seven commits on 677779c; the head is **5586a0d**. Not pushed. `git status --short` is empty.
+
+1. **I1: the roll-back's sweep is best effort (commit 209132f).**
+   - What changed: `repo/txn.ts:692-695`. `undoEntries` calls `removeTempFilesNamed` and ignores what it finds. A leftover that cannot be looked at or removed no longer sets `stepFailed`. It stays, nothing is said about it, and the next roll-back that names the same destination tries again. The function now returns nothing (`txn.ts:705`).
+   - Unchanged, as ruled: the key-file sweep (strict), the marker's scratch files and the root's fixed names.
+   - **Existing test changed:**
+     - Old: `txn-temp-sweep.test.ts:272`, *"a leftover that cannot be removed: the open still succeeds, the roll-back is said to be incomplete …, the marker is kept; the next open completes it"*.
+     - New name: *"a leftover that cannot be removed does not hold the roll-back up (R743): the change is rolled back completely, the project takes a new change, the leftover stays and nothing names it"*.
+     - It now asserts:
+       - the marker is gone;
+       - there is one warning, the plain "a change interrupted before it was audited was rolled back" one that any roll-back gives (as at ed9d4b6), with no `rollback` state and no causes;
+       - `pendingWrites()` is empty;
+       - no console line and no warning names the leftover;
+       - the leftover is still there;
+       - `addOriginalAsset` then succeeds.
+   - **New test** `:300`: the leftover kept by that roll-back goes at the next roll-back naming the same destination. The marker's copy is written back into `.tmp/` and the library reopened.
+   - Both tests failed against the old `txn.ts` (checked by restoring it).
+2. **Minor 1: the containment check gets a unit test (commit 750973d).**
+   - `removeTempFilesNamed` is exported from `txn.ts`, but not from the package.
+   - New test `repo/txn-temp-sweep-unit.test.ts:38`: a named folder that is a link to a folder outside the library keeps its leftover, and an inside folder is swept.
+   - With `|| !dir.startsWith(realRoot + sep)` removed, it failed: `expected [] to deeply equal [ 'x.pdf.tmp-0123456789abcdef' ]`.
+   - A comment at `txn.ts:724-725` says which path the check guards.
+3. **Minor 3: one read per folder (commit 9ddd32f).**
+   - `removeTempFilesNamed` groups the destinations by folder (`txn.ts:707-716`).
+   - New `removeTempFilesIn(dir, names)` (`fs/atomic.ts:396`); `removeTempFilesOf` is now this function for one name (`:391`).
+   - Test `txn-temp-sweep-unit.test.ts:52`: the test wraps `node:fs/promises`' `readdir` and checks that four created files and one replaced file in one folder make one read. It failed first with `expected [ …(4) ] to have a length of 1 but got 4`.
+4. **Minor 4 (commit 5a8c4c4):** the doc comment of `undoEntries` (`txn.ts:467-469`) states the exception: a regular file named `<destination>.tmp-<16 lowercase hex>` beside a destination the change names is taken as the app's own leftover.
+5. **Minor 2 (commit d3faa7e):** `extract/exif.ts:17` now reads "… still lets go of a source file's read at once."
+6. **The new recovery code dialog (commit 5586a0d).**
+   - Where: `packages/ui/src/screens/NewRecoveryCode.tsx:178`. It is the one constant `backups`, shown in two places:
+     - where the code is asked for (`:210`), followed by the existing " Keep the old code if you keep those backups.";
+     - where the code is shown (`:201`).
+   - The service and `packages/shared` do not hold these words.
+   - **New words, as given:** "Backups made before now still open with the old recovery code or the passphrase, not with the new code; they are not changed. The project's key itself stays the same, so someone who has the old recovery code and a copy of such a backup could still read this project, including what you add later."
+   - **Existing test changed:** `NewRecoveryCode.test.tsx` *"explains, asks for the passphrase, then shows the new code once with the same saved-it step"*. Its two `/backups made before now/i` matches became exact matches of the new words: with the suffix in the asking step, without it in the shown step. It failed first: the words were not found.
+   - Nothing changed in the backups, the manifest, or `recovery-code.test.ts:471`.
+
+**Runs** (single files, `nice -n 10`):
+
+| File | Tests passed |
+|---|---|
+| txn-temp-sweep | 11 |
+| txn-temp-sweep-unit | 2 |
+| fs/atomic | 25 |
+| rollback-hand-put | 42 |
+| rollback-own-writes | 14 |
+| rollback-rerun | 30 |
+| rollback-words | 20 |
+| txn-completion | 9 |
+| pending-writes | 22 |
+| pending-writes-close | 14 |
+| recovery-code | 31 |
+| repo/repo | 61 |
+| copy-abandon | 9 |
+| extract/exif-limit | 1 |
+| ui NewRecoveryCode | 12 |
+| ui dialogs.r145 | 42 |
+
+Checks: `@ao/library typecheck` and `@ao/ui typecheck` found no errors; `lint:css` passed; `lint:colours` gave "ok: no hard-coded colours".
