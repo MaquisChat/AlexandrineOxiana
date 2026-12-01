@@ -168,3 +168,72 @@ One commit on `r19-t3-bulk`: `fix(library): a read after a cancel runs under the
 - bulk-closing.test.ts: 2 passed (2)
 - service lock-clears-import-memory.test.ts: 15 passed (15)
 - `@ao/library` typecheck: clean
+
+## Second fix round (Ruling R724) — head b19c2d5
+
+Fresh implementer. Four commits on `r19-t3-bulk` over ca356b2: 67fb9c8 (I1), b28be21 (I2), efa43b9 (I3), b19c2d5 (Minors). Not pushed. `git status --short` empty. No researcher-visible sentence new or changed. Files touched: `import/bulk/{run,scan,scan-read (new),bulk-abandon.test}.ts`, `import/{refman,calibre,zotero-local,zotero-rdf}.ts`, `fs/source-stop.ts`. Not touched: attach.ts, consent-docs.ts, watch.ts, apps/library-service.
+
+### I1 — the adapters' scans (67fb9c8)
+- New `import/bulk/scan-read.ts`: `scanRead(signal, step, path, op, hooks)` = `abandonable` whose `SourceAbandonedError` becomes `abandonReason(err)` — the stop's own reason, exactly what `signal.throwIfAborted()` throws between entries (the cancel's AbortError → `cancelled`; the lock's ProjectLockedError → the lock path). Other rejections pass unchanged. `folderListing(dir)` = `join(dir, "*")`: the key under which a folder's `readdir` is seen at the seam and registered, so the folder itself counts as outstanding (a key equal to the folder would register its PARENT).
+- Every read now wrapped, with the scan's own `signal` (see the table).
+- Behaviour change beyond the plan, for the lock only: Calibre's copy-catch (`calibre.ts:219`) now rethrows `signal.reason` when the signal aborted, so a lock during the copy of metadata.db takes the lock's path instead of "unreadable"; the RIS/BibTeX/CSL/RDF export catch (`refman.ts` exportAdapter) likewise never turns the stop into an "unreadable" item.
+- Threading: `checkFiles(links, signal?)` (refman.ts:347), `recordItem` `extra.signal`, `exportAdapter`'s `toItem(record, keys, baseDir, signal)`; the four export adapters (BibTeX, RIS, CSL-JSON, Zotero RDF at zotero-rdf.ts:410) forward it. Zotero Web's `checkFiles` call passes none (its files are the library's own work folder; unchanged).
+
+**Table of every scan read and its rule** (all "at once" with the scan's signal = cancel + lock):
+| Read | file:line | step / seam path |
+|---|---|---|
+| folder walk: listing (`readDirSorted`) | scan.ts:262 | stat, `folderListing(dir)` |
+| folder walk: lstat / stat (a link) of each entry | scan.ts:254 | stat, the file |
+| folder walk: type sniff of each file | scan.ts:256 | sniff, the file |
+| folder count: listing, a link's stat, a ZIP's entry count | scan.ts:370, :379, :378 | stat / stat / open |
+| ZIP entries unpacked into the work folder: lstat + sniff | scan.ts `zipItems` → `sniff` | stat, sniff (library's own disk; harmless) |
+| exports (RIS, BibTeX, CSL-JSON, Zotero RDF): the export file (stat + readFile) | refman.ts:453 | open, the export |
+| exports, Zotero desktop, Calibre: each linked file's stat (every candidate path) | refman.ts:361 | stat |
+| … its type sniff | refman.ts:385 | sniff |
+| Calibre: the library folder's realpath | calibre.ts:208 | realpath, `folderListing(root)` |
+| Calibre: copy of metadata.db (+ -wal/-shm, journal) | calibre.ts:210 | open, `metadata.db`; a late copy is removed (`onLate`) |
+| Calibre: realpath of each book file (`locate`) | calibre.ts:185 | realpath |
+| Zotero desktop: copy of zotero.sqlite (+ better-bibtex.sqlite) | zotero-local.ts:430 | open, `zotero.sqlite`; a late copy is removed |
+
+**Not mended (with reason):**
+- `extractArchive` of a ZIP (scan.ts:277): yauzl opens the archive itself and writes the entries into the work folder; giving it up would leave a late writer in the work folder. It keeps its own signal check between entries.
+- `zipAdapter.count` (scan.ts:402) and `zipItems` of a single-ZIP batch: same library; the ZIP adapter was not in the ruling.
+- After a copy is made, Calibre and Zotero open their LOCAL copies with better-sqlite3 (calibre.ts:100, zotero-local.ts:457/461), synchronously: nothing of the source drive.
+- The device import adapter (`device.ts:184` readdir, `:200` stat, `:215-241` exiftool metadata and duplicate hashing, `:277` sniff) reads every file the same unwrapped way. Not named in R724; see NEEDS A RULING.
+
+**Tests (`bulk-abandon.test.ts:557`, describe "…(R724 I1)")** — `it.each` over 11 holds: the walk's listing (2nd listing: the count's is 1st), lstat, sniff; RIS export file, a linked file's stat, sniff; Calibre's metadata.db copy, a book file's realpath; Zotero's zotero.sqlite copy, an attachment's stat, sniff. Each: held → `runOn(h)` is undefined (the run's last progress names no item, so the held read is the SCAN's, not the run's later read of the same path) → cancel → `cancelled` before release, no limit armed, no source, no line, no marker → release → resume finishes, each key once, sources = created + needs-review (3 / 3 / 5 where known). Plus "the project's lock while the folder walk's lstat is held" (encrypted): key wiped, batch stops with `bulk import stopped: kind=ProjectLockedError` before release, nothing stored, resume after unlock imports 3.
+- **Failed first:** a first draft passed before the mend (the held "stat #1" was then the run's own stat of the same file); the `runOn` assertion was added. Then all 12 were run with the five adapter files restored to HEAD: **12 failed** (the listing and the "open" cases: hold never reached; the others: `expected '000-alpha.pdf' / 'zotero:AAAA1111' / … to be undefined`). With the mend: 12 passed.
+
+### I2 — a resume touches nothing of a stuck folder (b28be21)
+- `sourceFolders(adapter)` (run.ts:204): the adapter's `roots` plus its own folder (a folder kind's location, Zotero's data folder without `#library=`, an export file's folder). Zotero Web: none. `sourceFoldersNotAnswering` (run.ts:217).
+- `Run.run` (run.ts:1026): first thing in the `try`, before lookups, `OutsidePolicy.create` (which realpaths the roots), the count and the scan: `throw new SourceFolderNotAnsweringError()` → the existing path: `failed`, ruling 5's sentence, resumable, STOPPED_NOTE drops it on resume.
+- `resumeBatch` (run.ts:2853): `refuseLibrarySource` (realpath + stat of the folder itself) is skipped when the folders are not answering — the run then stops before reading anything, so there is nothing for that check to guard. The per-file checks in `prepareFiles` and `revalidate` stay.
+- **Test** (`bulk-abandon.test.ts:753`, P5): `node:fs/promises` instrumented with a pass-through `vi.mock` (records access/lstat/open/opendir/readFile/readdir/realpath/stat; file-type's own open is not seen). Cancel while alpha's hash is held, then resume: ZERO calls under or on the folder, state failed, the sentence; after release a resume imports the three once and the sentence is gone. **Failed first** (run.ts at HEAD): 7 calls — `realpath <dir>`, `stat <dir>` ×2, `realpath <dir>`, `readdir <dir>` ×2, `lstat <dir>/000-alpha.pdf`.
+
+### I3 — a withdrawn suspend leaves nothing armed (efa43b9)
+- `Run.suspendStop` is no longer readonly (run.ts:808); `resume()` replaces it when aborted (run.ts:933), with the comment that a copy in flight keeps its armed limit (cannot be un-armed).
+- `ownStop` is now a function (run.ts:823) returning `AbortSignal.any([abort, current suspendStop])`, made once per controller.
+- To make "every copy that STARTS after the withdrawal runs with no stop" hold INSIDE one group change (alpha and beta are copied in the same change), `withSourceStop` in `fs/source-stop.ts` now also accepts a function, which `currentSourceStop()` calls (source-stop.ts:242); `Tx.sourceStop()` is evaluated per copy and per merge-hash file. So the stop is taken per in-change read from the current controller, which is finer than "per flush". (A per-flush `withSourceStop` would NOT pass P6: both copies are in one change.) T1's signature is extended, not changed; source-stop.test.ts 11/11 unchanged.
+- **Test** (`bulk-abandon.test.ts:797`, P6): alpha's copy held, `suspend()` (1 limit), `resume()`, alpha released, beta's copy held: `armed()` 0; `fire()`; still running; beta released → `finished`, 3 stored, one copy of beta. **Failed first:** `expected 1 to be +0` at the "nothing armed" line. Existing suspend tests (test 3, bulk-closing 2/2, service lock-clears-import-memory 15/15) pass unchanged.
+
+### Minors (b19c2d5)
+- **M1** (`:842`): alpha, beta queued; gamma in `zz/` held in the walk; meanwhile an abandoned read is registered in their folder (`noteAbandonedRead`); released → the group's store starts no read of alpha or beta, `failed` with the sentence, nothing stored; resume once it answers imports 3. A guard: **fails under the mutation "drop `Run.notAnswering` in revalidate"** (`expected [['realpath', …], …(5)] to deeply equal []`); restored.
+- **M2** (`:890`, `it.each`): stat (2nd on the file: the walk's is 1st), realpath, the in-library check (realpath #2), sniff (2nd), metadata, `planProxies` (a camera TIFF, project with `locationMetadata: keep`). Each: held, `runOn(h)` is that item, cancel → `cancelled` before release, no limit, nothing stored; resume imports everything once. Guards: **under "unwrap the in-library check" its case fails** (a first draft did not: the hold landed on the group store's later realpath — hence the `runOn` assertion); "unwrap the sniff" → hold never reached. Restored.
+- **M3**: `export const bulkRunTest: { atOnce?: AbortSignal }` (run.ts:731), set only under `NODE_ENV === "test"` (run.ts:1038). The 200-item test now also asserts 0 abort listeners on that composite after the run. **Under the mutation "one never-removed listener on atOnce per read": `expected 1000 to be +0`**; restored. (This extends the T3 test "a 200-item run leaves no abort listener behind…"; named here as the one existing test changed.)
+- **M4**: `Run.read(step, at: string | string[], op)` (run.ts:1301): the first path is the seam's and `abandonable`'s; the others are registered with `noteAbandonedRead` on give-up (`onAbandon`, and in the after-cancel lock race), with a promise that settles when the op settles. `planProxies` passes every media path (run.ts:1739); the metadata read passes the real path and the path as found (run.ts:1789: its sidecars' folder). Tests (`:922`, `:941`): a linked file's metadata held → both the real folder and the found folder outstanding; two photos in A and B, planProxies held on A → B outstanding, and a later batch's item in B is refused with the sentence, reading nothing in B. **Failed first** (`expected false to be true`, both).
+- **M5** (`:1014`, `:1034`, `it.each` × merge hash, linked file's stat): two batches with the same DOI, the second merged (`duplicates: "merge"`, and `fileHandling: "link"` for the stat). The in-change read held (2nd hash / 2nd stat of the file) → cancel → one limit armed, not let go at once → (a) released: merge finished, 2 originals, no limit left; (b) `fire()`: `cancelled`, 1 original, no marker, release, resume merges once. Guards: **under "addFiles hash and linkedAsset's stat without a stop" all four fail** (no stop → no seam → hold never reached). Restored.
+
+### Must still hold — checked
+`bulk.test.ts` 103/103 unchanged; batch H's `lock-clears-import-memory` 15/15, `space` 18/18, `cancel-saved` 4/4; the adapters' own files `refman.test.ts` (Calibre, RIS, BibTeX, CSL, RDF) 142/142 and `zotero-local.test.ts` 85/85 unchanged; T1's `source-stop.test.ts` 11/11, `copy-abandon.test.ts` 9/9.
+
+### NEEDS A RULING
+1. **The device import adapter** (`device.ts` 184/200/215-241/277) reads every file with no stop, exactly as I1 described for the four named adapters; R724 named only those four. Recommend mending it the same way (`scanRead` with the scan's signal), or listing it as an FR.
+2. **A fresh START (not a resume) on a folder with an outstanding read** still runs `refuseLibrarySource` and `preflightSpace` (realpath + stat of the folder itself) in `startBatch` before the run's I2 check stops it. Options: (a) accept; (b) skip them as the resume does (the run then stops before reading); (c) refuse the start outright with `SourceFolderNotAnsweringError` (T5 answers it with "The folder did not answer. Try again when it is reachable."). Recommend (c).
+
+### Runs (single files, `nice -n 10`)
+- bulk-abandon.test.ts: 36 passed (36)
+- bulk.test.ts: 103 passed (103); bulk-closing: 2 passed (2); disk-full: 14 passed (14); space: 18 passed (18); cancel-saved: 4 passed (4)
+- refman.test.ts: 142 passed (142); zotero-local.test.ts: 85 passed (85); zotero-web.test.ts: 95 passed (95); device.test.ts: 28 passed (28)
+- fs/source-stop.test.ts: 11 passed (11); repo/copy-abandon.test.ts: 9 passed (9)
+- service lock-clears-import-memory.test.ts: 15 passed (15)
+- `@ao/library` typecheck: clean
