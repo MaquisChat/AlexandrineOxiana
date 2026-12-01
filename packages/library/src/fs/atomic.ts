@@ -19,7 +19,8 @@ const TEMP_RANDOM_BYTES = 8;
 /** The suffix every writer here gives its temporary file, `.tmp-` and the hex digits: the one pattern the sweep matches. */
 const TEMP_SUFFIX = new RegExp(`^\\.tmp-[0-9a-f]{${TEMP_RANDOM_BYTES * 2}}$`, "u");
 
-function tempPathFor(dest: string): string {
+/** The temporary name the writers here give a file on its way to `dest`: `<dest>.tmp-<16 hex>` (`isTempNameOf`). */
+export function tempPathFor(dest: string): string {
   return `${dest}.tmp-${randomBytes(TEMP_RANDOM_BYTES).toString("hex")}`;
 }
 

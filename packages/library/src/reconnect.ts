@@ -2,7 +2,7 @@
  * Reconnecting to a library moved or renamed outside the app, checking its files, relinking missing
  * ones, cloud placeholder files, and offline drives (spec 4.5, ADR 0010).
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { constants as fsConstants, createReadStream, type Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import path, { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -11,7 +11,7 @@ import { LibraryRelativePath, type Asset } from "@ao/core";
 import { CHUNK_SIZE, HEADER_LEN, TAG_LEN, decryptStream, readKeyId } from "./crypto/format.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
-import { copyFileAtomic } from "./fs/atomic.js";
+import { copyFileAtomic, isTempNameOf, removeTempFilesIn, tempPathFor } from "./fs/atomic.js";
 import { listProjectEntries, projectKey, type ProjectEntry } from "./index/changes.js";
 import { readSource } from "./index/load.js";
 import { openIndexChecked, rebuildIndexIfNeeded } from "./index/rebuild.js";
@@ -43,6 +43,7 @@ import {
   repoLibrary,
   repoProjectInfo,
   writeProjectAttention,
+  writeQueueTurn,
   type Repo,
 } from "./repo/repo.js";
 import { SimulatedCrash } from "./repo/seams.js";
@@ -1093,6 +1094,9 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
     return rec;
   };
   const placeholderOfSize = (size: number) => found.placeholders.some((c) => c.size === size);
+  /** FR-789: missing files found restored, by the time this run's copy had its turn (another relink restored them). */
+  let restoredMeanwhile = 0;
+  const inTurn = writeQueueTurn(repo);
 
   for (const f of missing) {
     opts.signal?.throwIfAborted();
@@ -1172,7 +1176,11 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
       const planned = [...(copied.get(f.projectId) ?? []), a.id];
       intent.details = { files: planned.length, assetIds: planned };
       await writeProjectAttention(repo, f.projectId, intent);
-      const placed = await copyBack(lib.root, src.abs, target, mode, verify);
+      const placed = await copyBack(lib.root, src.abs, target, mode, verify, inTurn);
+      if (placed === "restored-meanwhile") {
+        restoredMeanwhile++;
+        continue;
+      }
       if (placed !== "ok" && placed !== "ok-mode-not-set") {
         result.skipped.push({ path: f.path, reason: placed });
         continue;
@@ -1208,7 +1216,7 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
       else result.warnings.push(`${f.path}: ${msg(err)}`);
     }
   }
-  result.stillMissing = missing.length - result.relinked;
+  result.stillMissing = missing.length - result.relinked - restoredMeanwhile;
 
   if (relinkSeams.crashBeforeAudit) {
     relinkSeams.crashBeforeAudit = undefined;
@@ -1248,6 +1256,8 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
 export const relinkSeams: {
   /** Runs after the target was found absent, right before the copy. */
   beforeCopy?: (src: string, target: string) => Promise<void>;
+  /** FR-789: runs right before a copy asks for its turn of the write queue. */
+  awaitingTurn?: (target: string) => void;
   /** Runs after a linked asset's new file was matched, right before the repo update. */
   beforeLinkedUpdate?: (abs: string) => Promise<void>;
   /** Behave as on a file system without hard links (FAT/exFAT). */
@@ -1270,11 +1280,36 @@ async function fsyncDir(dir: string): Promise<void> {
   }
 }
 
+/** The length of one writer's suffix, `.tmp-` and 16 hex digits (fs/atomic.ts). */
+const TEMP_SUFFIX_LEN = tempPathFor("").length;
+
+/**
+ * FR-789: removes the leftovers a kill during a copy back left beside `target`: the staged copy (`<target>.tmp-<hex>`)
+ * and the copy's own temporary file of it (`<target>.tmp-<hex>.tmp-<hex>`). Only those names, only regular files, only
+ * in `target`'s folder. Best effort: a leftover that cannot be removed stays for the next relink of this file.
+ */
+async function removeStagedLeftovers(target: string): Promise<void> {
+  const dir = dirname(target);
+  const name = basename(target);
+  try {
+    const names = await fsp.readdir(dir);
+    const staged = names.map((n) => n.slice(0, n.length - TEMP_SUFFIX_LEN)).filter((p) => isTempNameOf(p, name));
+    await removeTempFilesIn(dir, [name, ...staged]);
+  } catch {
+    // Stays: removed by the next relink of this file.
+  }
+}
+
 /**
  * Copies `src` to a staging name next to `target` (copyFileAtomic), verifies the staged copy, then
  * places it at `target` without ever replacing anything there: a hard link, which fails if `target`
  * exists; where hard links are unsupported (e.g. FAT/exFAT), an exclusive copy
  * (`COPYFILE_EXCL`). The parent folder is synced afterwards (best effort).
+ *
+ * FR-789: all of it runs in one turn of the library's write queue (`inTurn`), so two relinks never copy the same file
+ * at once: a target that another relink restored meanwhile with the right content is `restored-meanwhile`. Relink as
+ * a whole is not one turn: it searches and hashes a folder of any size, and its audit events and linked updates take
+ * turns of their own (the queue is not re-entrant). The target's leftovers are removed before and after the copy.
  */
 async function copyBack(
   root: string,
@@ -1282,43 +1317,49 @@ async function copyBack(
   target: string,
   mode: number | undefined,
   verify: (staged: string) => Promise<boolean>,
-): Promise<"ok" | "ok-mode-not-set" | "verify-failed" | "target-exists"> {
-  if (await pathExists(target)) return "target-exists";
-  await assertContained(root, target);
-  await fsp.mkdir(dirname(target), { recursive: true });
-  await assertContained(root, target);
-  const staged = `${target}.tmp-${randomBytes(8).toString("hex")}`;
-  try {
-    await relinkSeams.beforeCopy?.(src, target);
-    await copyFileAtomic(src, staged, mode === undefined ? {} : { mode });
-    if (!(await verify(staged))) return "verify-failed";
+  inTurn: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<"ok" | "ok-mode-not-set" | "verify-failed" | "target-exists" | "restored-meanwhile"> {
+  relinkSeams.awaitingTurn?.(target);
+  return inTurn(async () => {
+    if (await pathExists(target)) return (await verify(target)) ? "restored-meanwhile" : "target-exists";
+    await assertContained(root, target);
+    await fsp.mkdir(dirname(target), { recursive: true });
+    await assertContained(root, target);
+    await removeStagedLeftovers(target);
+    const staged = tempPathFor(target);
     try {
-      if (relinkSeams.noHardLinks) throw Object.assign(new Error("hard links not supported (simulated)"), { code: "EPERM" });
-      await fsp.link(staged, target);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") return "target-exists";
+      await relinkSeams.beforeCopy?.(src, target);
+      await copyFileAtomic(src, staged, mode === undefined ? {} : { mode });
+      if (!(await verify(staged))) return "verify-failed";
       try {
-        await fsp.copyFile(staged, target, fsConstants.COPYFILE_EXCL);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "EEXIST") return "target-exists";
-        throw e;
-      }
-      if (mode !== undefined && process.platform !== "win32") {
+        if (relinkSeams.noHardLinks) throw Object.assign(new Error("hard links not supported (simulated)"), { code: "EPERM" });
+        await fsp.link(staged, target);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") return "target-exists";
         try {
-          if (relinkSeams.failChmod) throw Object.assign(new Error("permission change refused (simulated)"), { code: "EPERM" });
-          await fsp.chmod(target, mode);
-        } catch {
-          // The verified file stays; the caller counts, audits and marks it (never silent).
-          await fsyncDir(dirname(target));
-          return "ok-mode-not-set";
+          await fsp.copyFile(staged, target, fsConstants.COPYFILE_EXCL);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === "EEXIST") return "target-exists";
+          throw e;
+        }
+        if (mode !== undefined && process.platform !== "win32") {
+          try {
+            if (relinkSeams.failChmod) throw Object.assign(new Error("permission change refused (simulated)"), { code: "EPERM" });
+            await fsp.chmod(target, mode);
+          } catch {
+            // The verified file stays; the caller counts, audits and marks it (never silent).
+            await fsyncDir(dirname(target));
+            return "ok-mode-not-set";
+          }
         }
       }
+      await fsyncDir(dirname(target));
+      return "ok";
+    } finally {
+      await fsp.unlink(staged).catch(() => {});
+      await removeStagedLeftovers(target);
     }
-    await fsyncDir(dirname(target));
-    return "ok";
-  } finally {
-    await fsp.unlink(staged).catch(() => {});
-  }
+  });
 }
 
 // ---------------------------------------------------------------------------------------------

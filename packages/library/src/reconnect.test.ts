@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import type { AuditEvent, Provenance, SourceDraft } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { IndexHandle, getMeta, setMeta } from "./index/db.js";
@@ -1163,5 +1163,72 @@ describe("Task 50: reconnect and relink are never silent when an audit entry can
     expect(fixed).toHaveLength(1);
     expect(fixed[0]!.details).toMatchObject({ sources: 1, changed: 1, mode: "600", after: "library.relink" });
     expect(again.repo.integrityWarnings).toContainEqual(expect.objectContaining({ projectId: p.id, kind: "audit-recorded-late" }));
+  });
+});
+
+describe("FR-789: one relink at a time, the shared staged name, and the target's leftovers swept in its turn", () => {
+  afterEach(() => {
+    relinkSeams.awaitingTurn = undefined;
+  });
+
+  it("two relinks of the same file started together: one copy is made, and the second sees the first's result", async () => {
+    const { lib, repo, assets, folder } = await fixture();
+    const target = join(lib.root, assets[0]!.path);
+    const content = await readFile(target);
+    await unlink(target);
+    await mkdir(join(tmp, "Found"));
+    await writeFile(join(tmp, "Found", "copy.pdf"), content);
+
+    // The first relink is held right before its copy; it is let go once the second has reached the same point (with
+    // nothing serialising them: its own copy) or is waiting for its turn to copy (serialised).
+    let releaseFirst!: () => void;
+    const firstMayGo = new Promise<void>((r) => (releaseFirst = r));
+    onTestFinished(() => releaseFirst());
+    let firstHeld!: () => void;
+    const firstAtCopy = new Promise<void>((r) => (firstHeld = r));
+    let copies = 0;
+    relinkSeams.beforeCopy = async () => {
+      copies++;
+      if (copies === 1) {
+        firstHeld();
+        await firstMayGo;
+      } else releaseFirst();
+    };
+    relinkSeams.awaitingTurn = () => releaseFirst();
+    const first = relinkMissing(lib, join(tmp, "Found"), repo, { keyRing: ring });
+    await firstAtCopy;
+    const second = relinkMissing(lib, join(tmp, "Found"), repo, { keyRing: ring });
+    const [r1, r2] = await Promise.all([first, second]);
+
+    expect(copies).toBe(1);
+    expect(r1).toMatchObject({ relinked: 1, stillMissing: 0, relinkedPaths: [assets[0]!.path], skipped: [], warnings: [] });
+    expect(r2).toMatchObject({ relinked: 0, stillMissing: 0, relinkedPaths: [], skipped: [], warnings: [] });
+    expect((await readFile(target)).equals(content)).toBe(true);
+    expect((await auditOf(lib.root, folder)).filter((e) => e.action === "library.relink")).toHaveLength(1);
+    expect(await readdir(join(lib.root, folder, "attention")).catch(() => [] as string[])).toEqual([]);
+    expect((await readdir(join(target, ".."))).filter((n) => n.includes(".tmp-"))).toEqual([]);
+  });
+
+  it("a leftover of either form beside the target is gone after a relink; one beside a file not relinked is untouched", async () => {
+    const { lib, repo, assets } = await fixture();
+    const target = join(lib.root, assets[0]!.path);
+    const content = await readFile(target);
+    await unlink(target);
+    await mkdir(join(tmp, "Found"));
+    await writeFile(join(tmp, "Found", "copy.pdf"), content);
+    const hex = (c: string) => c.repeat(16);
+    const single = `${target}.tmp-${hex("a")}`;
+    const double = `${target}.tmp-${hex("b")}.tmp-${hex("c")}`;
+    const other = `${join(lib.root, assets[1]!.path)}.tmp-${hex("d")}`;
+    for (const p of [single, double, other]) await writeFile(p, "left by a kill");
+
+    // Planted again during the relink's own copy: the sweep after it removes them too.
+    const during = `${target}.tmp-${hex("e")}`;
+    relinkSeams.beforeCopy = async () => writeFile(during, "left by a kill");
+    const r = await relinkMissing(lib, join(tmp, "Found"), repo, { keyRing: ring });
+    expect(r).toMatchObject({ relinked: 1, stillMissing: 0, warnings: [] });
+    for (const p of [single, double, during]) await expect(stat(p)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(other, "utf8")).toBe("left by a kill");
+    expect((await readFile(target)).equals(content)).toBe(true);
   });
 });
