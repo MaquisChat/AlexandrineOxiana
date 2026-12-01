@@ -1066,11 +1066,19 @@ class Run {
         if (this.paused) {
           await this.checkpoint("paused");
           if (!this.suspending) {
+            let wake = () => {};
             await new Promise<void>((r) => {
+              wake = () => r();
               this.gate = r;
-              if (!this.paused || this.cancelled || this.suspending) r();
+              if (!this.paused || this.cancelled || this.suspending || lockStop.aborted) r();
+              // FR-781: the project's lock wakes a paused run too (its stop never ends for a project that is not encrypted).
+              else lockStop.addEventListener("abort", wake, { once: true });
             });
+            lockStop.removeEventListener("abort", wake);
           }
+          // FR-781 (R30, R50): locked while paused — nothing of the project stays in memory, so the run ends here, left
+          // paused on disk exactly as a suspend leaves it (just checkpointed; nothing more written); resumed from its record.
+          if (lockStop.aborted) this.suspending = true;
           if (this.suspending) {
             // Left paused on disk (just checkpointed); this run writes nothing more.
             state = "paused";
@@ -2751,8 +2759,9 @@ async function dryRunPolicy(repo: Repo, projectId: string, kind: ImportBatch["so
  * the library's disk and, when they do not fit (with the margin and a Zotero local import's database copy), the
  * sentence the start would be refused with. The scan's numbers are remembered for a start from the same source.
  */
-async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceAdapter, summary: ScanSummary, linkedBytes: number, approvals: ScanApprovals | undefined): Promise<void> {
-  rememberScan(projectId, adapter, approvals, { totalBytes: summary.totalBytes, linkedBytes }, repoClock(repo)().getTime());
+async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceAdapter, summary: ScanSummary, linkedBytes: number, approvals: ScanApprovals | undefined, lockStop: AbortSignal): Promise<void> {
+  // FR-781: remembered under the dry run's own lock stop: dropped at the project's lock, never kept once it is locked.
+  rememberScan(projectId, adapter, approvals, { totalBytes: summary.totalBytes, linkedBytes }, repoClock(repo)().getTime(), lockStop);
   const linkRefused = await preflightLink(repo, projectId);
   const copy = Math.max(0, summary.totalBytes - (linkRefused ? 0 : linkedBytes));
   summary.copyBytes = copy;
@@ -2912,7 +2921,7 @@ export async function dryRun(
     // FR-132 (R474 I1, M5): the wizard's summary of either Zotero import says what an import does not take away,
     // when an item would come in again (not before a first import).
     if ((adapter.kind === "zotero-local" || adapter.kind === "zotero-web") && (await anyImportedBefore(repo, projectId, adapter.kind, versionIds))) summary.notes.push(ZOTERO_NOTES.removalsKept(adapter.kind));
-    await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside);
+    await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside, lockStop);
     if (lockStop.aborted) throw locked();
   } catch (err) {
     if (lockStop.aborted) throw locked();

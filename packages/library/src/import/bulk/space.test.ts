@@ -23,7 +23,7 @@ import type { Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { ZOTERO_REASONS, zoteroLocalAdapter } from "../zotero-local.js";
 import { createBulkImport, folderAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
-import { DISK_FULL_NOTE, bulkSpaceSeams, fitSentence, sizeWords, zoteroCopyBytes } from "./space.js";
+import { DISK_FULL_NOTE, bulkSpaceSeams, fitSentence, rememberScan, rememberedScanKeysOf, sizeWords, zoteroCopyBytes } from "./space.js";
 
 const GOV = `identifiability:
   containsIdentifiable: false
@@ -324,5 +324,30 @@ describe("the dry run (R413 a)", () => {
     const ok = await bulk.dryRun(p.id, zoteroLocalAdapter(dataDir, { freeSpace: async () => db + 500e6 }));
     expect(ok.unreadable.map((u) => u.reason)).not.toContain(ZOTERO_REASONS.noSpace);
     expect(sizeWords(500e6)).toBe("500 MB");
+  });
+});
+
+describe("FR-781: a remembered dry run and its project's lock stop", () => {
+  const folder = (location: string) => ({ kind: "folder" as const, location });
+  const est = { totalBytes: 10, linkedBytes: 0 };
+
+  it("a scan whose project is already locked (its stop ended) is not remembered", () => {
+    const stop = AbortSignal.abort();
+    rememberScan("fr781-locked", folder("/Users/r/Maria Lopez interviews"), { files: ["/Users/r/Maria Lopez notes.pdf"] }, est, 1, stop);
+    expect(rememberedScanKeysOf("fr781-locked")).toEqual([]);
+  });
+
+  it("the end of a project's stop drops every scan remembered for it, and no other project's", () => {
+    const a = new AbortController();
+    const b = new AbortController();
+    rememberScan("fr781-a", folder("/Users/r/A one"), undefined, est, 1, a.signal);
+    rememberScan("fr781-a", folder("/Users/r/A two"), { folders: ["/Users/r/A approved"] }, est, 1, a.signal);
+    rememberScan("fr781-b", folder("/Users/r/B one"), undefined, est, 1, b.signal);
+    expect(rememberedScanKeysOf("fr781-a")).toHaveLength(2);
+    a.abort();
+    expect(rememberedScanKeysOf("fr781-a")).toEqual([]);
+    expect(rememberedScanKeysOf("fr781-b")).toHaveLength(1);
+    b.abort();
+    expect(rememberedScanKeysOf("fr781-b")).toEqual([]);
   });
 });
