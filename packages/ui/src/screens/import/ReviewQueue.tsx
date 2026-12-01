@@ -61,6 +61,7 @@ import {
 } from "../../api/import";
 import {
   HELD_FILE_WHY_TEXT,
+  IMPORT_RULES_UNREADABLE_TEXT,
   LOOKUP_WAITING_TEXT,
   LOOK_UP_AGAIN_TEXT,
   PROJECT_REVIEW_PAGE_MAX,
@@ -346,7 +347,8 @@ export function ReviewQueue({ client, projectId, batchId, sourceId, pageSize = P
   /** Read by each answer: clearing a failure that is not there would re-render the whole queue. */
   const failedRef = useRef(failed);
   failedRef.current = failed;
-  const [policy, setPolicy] = useState<ImportPolicy | null>(null);
+  /** `readable: false`: the service cannot read the rules, and the strict ones are used (FR-673 says so). */
+  const [policy, setPolicy] = useState<(ImportPolicy & { readable?: boolean }) | null>(null);
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   /** The list of imports has been read for this project (R463 M1). */
   const [batchesKnown, setBatchesKnown] = useState(false);
@@ -1298,6 +1300,8 @@ export function ReviewQueue({ client, projectId, batchId, sourceId, pageSize = P
         </p>
       ) : null}
       <ErrorNote error={error} />
+      {/* FR-673 (R397 g): the rules cannot be read; said as the import wizard says it (FR-A18). */}
+      {policy?.readable === false && <ErrorNote error={IMPORT_RULES_UNREADABLE_TEXT} />}
       {unanswered && !yields && (
         <>
           <p className="ao-import__error" role="alert">

@@ -19,7 +19,7 @@
  * sentence (R357 d). Nothing waiting, or the list not readable: the popup is exactly as before.
  */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { ApiError, type Api, type LocalStorageArea, type Pairing } from "../api.js";
+import { ApiError, CAPTURE_RULES_UNREADABLE_TEXT, type Api, type LocalStorageArea, type Pairing } from "../api.js";
 import { FIND_TEXT, FIND_TICKET, parseFindReply, parseFindResult, parseWaitingRead, placeOfKept, sentenceAfterNoAnswer, ticketHash, type FindResult, type Waiting } from "../find.js";
 import type { PendingByProject } from "../pending.js";
 import type { BackgroundRequest, CaptureReply, ProfileStatus, ProjectChoice } from "../types.js";
@@ -61,6 +61,8 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
   const [port, setPort] = useState("");
   const [code, setCode] = useState("");
   const [projects, setProjects] = useState<ProjectChoice[] | undefined>();
+  /** FR-673 (R397 g): projects whose rules the app cannot read (they allow nothing): named, with the Capture screen's sentence. */
+  const [rulesUnreadable, setRulesUnreadable] = useState<ProjectChoice[]>([]);
   const [projectId, setProjectId] = useState("");
   const [alsoDownload, setAlsoDownload] = useState(true);
   /** The researcher changed the box in this opening: a stored value read late must not undo it. */
@@ -145,13 +147,16 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
     setTabId(tab);
     if (!pairing) return;
     try {
-      const list = (await bridge.api.listProjects()).filter((p) => p.captureMethods.includes("browser_capture"));
+      const all = await bridge.api.listProjects();
+      const list = all.filter((p) => p.captureMethods.includes("browser_capture"));
       setProjects(list);
+      setRulesUnreadable(all.filter((p) => p.rulesUnreadable === true));
       setProjectId((cur) => (list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? "")));
       setUnreachable(false);
       setNoLibrary(false);
     } catch (e) {
       setProjects([]);
+      setRulesUnreadable([]);
       setNoLibrary(e instanceof ApiError && e.code === "LIBRARY_OFFLINE");
       // Not answering: said once, with both causes and what to do, in its own notice (R171).
       // No library open: said once, in the list area (re-review M9).
@@ -340,6 +345,7 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
       const list = (r.projects ?? []).filter((p) => p.captureMethods.includes("browser_capture"));
       setLoad({ state: "paired", pairing: r.pairing });
       setProjects(list);
+      setRulesUnreadable((r.projects ?? []).filter((p) => p.rulesUnreadable === true));
       setProjectId((cur) => (list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? "")));
       setUnreachable(false);
       setNoLibrary(r.projects === null);
@@ -367,6 +373,7 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
     setUnreachable(false);
     await bridge.api.unpair();
     setProjects(undefined);
+    setRulesUnreadable([]);
     setStatus("Unpaired. The desktop app's list of paired extensions can remove it there too.");
     setLoad({ state: "unpaired" });
   }
@@ -514,7 +521,14 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
         <p className="hint">No library is open in the desktop app. Open one, then open this popup again.</p>
       ) : projects.length === 0 ? (
         <p className="hint">No project allows browser capture. Allow it in a project's rules in the desktop app.</p>
-      ) : (
+      ) : null}
+      {projects !== undefined &&
+        rulesUnreadable.map((p) => (
+          <p key={p.id} className="hint" data-rules-unreadable="">
+            <span dir="auto">{p.name}</span>: {CAPTURE_RULES_UNREADABLE_TEXT}
+          </p>
+        ))}
+      {projects === undefined || projects.length === 0 ? null : (
         <>
           <label>
             Project

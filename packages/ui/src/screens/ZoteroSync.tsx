@@ -28,6 +28,7 @@
  * or to "Check the key" — never to the page.
  */
 import {
+  IMPORT_RULES_UNREADABLE_TEXT,
   ZOTERO_SYNC_EVERY_MINUTES,
   ZOTERO_SYNC_REASON_TEXT,
   ZOTERO_SYNC_SENTENCES,
@@ -154,6 +155,11 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
   const appliedWaiting = useRef(0);
   const [checking, setChecking] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
+  /**
+   * FR-673 (R397 g): the links whose project's rules the service could not read when a save took that project's
+   * defaults (the strict ones were taken): each row says so until it is moved to another project.
+   */
+  const [rulesUnreadable, setRulesUnreadable] = useState<ReadonlySet<string>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | undefined>();
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -524,6 +530,11 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
     setDraft((d) => fn(d ?? fromState()));
   };
   const editRow = (ref: string, patch: Partial<RowDraft>) => edit((d) => ({ ...d, rows: { ...d.rows, [ref]: { ...(d.rows[ref] ?? stored(ref)), ...patch } } }));
+  const moveRow = (ref: string, projectId: string) => {
+    if (saveBusy.current) return;
+    setRulesUnreadable((s) => (s.has(ref) ? new Set([...s].filter((x) => x !== ref)) : s));
+    editRow(ref, { projectId });
+  };
 
   /**
    * The whole request: every row kept, in the order shown. A stored link's structure and duplicates go back unchanged;
@@ -533,6 +544,7 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
   const request = async (d: { automatic: boolean; everyMinutes: ZoteroSyncEveryMinutes; rows: Array<{ ref: string } & RowDraft> }): Promise<ZoteroSyncSettingsRequest> => {
     const out: ZoteroSyncSettingsRequest["links"] = [];
     const confirmed = stateRef.current?.links ?? [];
+    const looked = new Map<string, boolean>();
     for (const r of d.rows) {
       if (!r.keep) continue;
       const was = confirmed.find((l) => l.ref === r.ref);
@@ -542,10 +554,14 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
         out.push({ ref: r.ref, projectId: r.projectId, structure: was.structure, duplicates: was.duplicates });
         continue;
       }
-      const policy = isValidId(r.projectId) ? await imp.policy(r.projectId).catch(() => ({ pseudonymizeNames: true, encryptionRequired: true })) : { pseudonymizeNames: true, encryptionRequired: true };
+      const policy: { pseudonymizeNames: boolean; encryptionRequired: boolean; readable?: boolean } = isValidId(r.projectId)
+        ? await imp.policy(r.projectId).catch(() => ({ pseudonymizeNames: true, encryptionRequired: true }))
+        : { pseudonymizeNames: true, encryptionRequired: true };
+      looked.set(r.ref, policy.readable === false);
       const o = defaultOptions(policy);
       out.push({ ref: r.ref, projectId: r.projectId, structure: o.structure, duplicates: o.duplicates });
     }
+    if (looked.size) setRulesUnreadable((s) => new Set([...[...s].filter((x) => !looked.has(x)), ...[...looked].filter(([, u]) => u).map(([x]) => x)]));
     return { automatic: d.automatic, everyMinutes: d.everyMinutes, links: out };
   };
 
@@ -748,7 +764,8 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
               saving={saving}
               waitingNow={reviewWaiting[r.link?.projectId ?? ""] ?? 0}
               onKeep={(keep) => editRow(r.ref, { keep })}
-              onProject={(projectId) => editRow(r.ref, { projectId })}
+              rulesUnreadable={rulesUnreadable.has(r.ref)}
+              onProject={(projectId) => moveRow(r.ref, projectId)}
               onResume={() => void save({ resume: r.ref })}
               onCheck={() => void checkKey()}
             />
@@ -886,6 +903,8 @@ interface RowProps {
   saving: boolean;
   /** How many entries wait in this link's project's review queue now (R268 M3). */
   waitingNow: number;
+  /** FR-673: this link's project's rules could not be read when its defaults were taken (the strict ones were). */
+  rulesUnreadable: boolean;
   onKeep(keep: boolean): void;
   onProject(projectId: string): void;
   onResume(): void;
@@ -901,7 +920,7 @@ function ForName({ label }: { label: string }) {
   );
 }
 
-function LibraryRow({ ids, refName, label, link, listed, readOnly, value, projects, errors, busy, saving, waitingNow, onKeep, onProject, onResume, onCheck }: RowProps) {
+function LibraryRow({ ids, refName, label, link, listed, readOnly, value, projects, errors, busy, saving, waitingNow, rulesUnreadable, onKeep, onProject, onResume, onCheck }: RowProps) {
   const headingId = `${ids}-h`;
   const keepErr = errors[`keep:${refName}`];
   const projectErr = errors[`project:${refName}`];
@@ -962,6 +981,12 @@ function LibraryRow({ ids, refName, label, link, listed, readOnly, value, projec
       )}
       {unknownPause && <p className="ao-zotero__pause">{ZOTERO_TEXT.pausedUnknown}</p>}
       {link?.waitingFor === "project-locked" && <p className="ao-zotero__pause">{ZOTERO_TEXT.locked}</p>}
+      {/* FR-673 (R397 g): said as the import wizard says it (FR-A18). */}
+      {rulesUnreadable && (
+        <p role="status" className="ao-zotero__pause">
+          {IMPORT_RULES_UNREADABLE_TEXT}
+        </p>
+      )}
       {!readOnly && (
         <div className="ao-zotero__controls">
           <label className="ao-zotero__option">

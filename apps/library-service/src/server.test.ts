@@ -764,6 +764,19 @@ describe("browser extension pairing (R96)", () => {
     expect(stored).not.toContain(token);
   });
 
+  it("FR-673 (R397 g): a project whose rules cannot be read is listed for the extension with nothing allowed and one field that says so; a readable one has no such field", async () => {
+    await openNewLibrary();
+    const bad = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`, false, "Broken");
+    const good = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`, false, "Fine");
+    const folder = ((await call({ url: "/projects" })).json.projects as Array<{ id: string; folder: string }>).find((p) => p.id === bad)!.folder;
+    await writeFile(join(tmp, "Lib", folder, "governance.yaml"), "encryption: {atRest: optional}\nresidencey: {allowed: [local]}\n");
+    const token = await pair();
+    const listed = await svc.app.inject({ method: "GET", url: "/projects", headers: { authorization: `Bearer ${token}`, origin: EXT } });
+    const projects = listed.json().projects as Array<Record<string, unknown>>;
+    expect(projects.find((p) => p.id === bad)).toEqual({ id: bad, name: "Broken", captureMethods: [], rulesUnreadable: true });
+    expect(projects.find((p) => p.id === good)).toEqual({ id: good, name: "Fine", captureMethods: expect.arrayContaining(["browser_capture"]) });
+  });
+
   it("POST /capture/browser stores the screenshot and HTML with page-dom evidence (extension token)", async () => {
     await openNewLibrary();
     const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`);

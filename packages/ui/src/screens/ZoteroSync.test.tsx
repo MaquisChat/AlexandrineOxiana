@@ -5,6 +5,7 @@
  * reaches a real host.
  */
 import {
+  IMPORT_RULES_UNREADABLE_TEXT,
   ZOTERO_SYNC_REASON_TEXT,
   ZOTERO_SYNC_SENTENCES,
   zoteroNextSyncLine,
@@ -1148,6 +1149,28 @@ describe("ZoteroSync", () => {
       { ref: "group:8", projectId: P1, structure: "none", duplicates: "skip" },
     ]);
     expect(svc.calls.filter((c) => c.path.endsWith("/governance")).map((c) => c.path).sort()).toEqual([`/projects/${P3}/governance`, `/projects/${P4}/governance`]);
+  });
+
+  it("FR-673 (R397 g): a link moved into a project whose rules the service cannot read takes the strict defaults and says why, with the import's words, on its row; a readable one says nothing", async () => {
+    const svc = useSvc({ links: [{ ref: "user:42", projectId: P1, structure: "tags", duplicates: "skip" }, { ref: "group:7", projectId: P1, structure: "tags", duplicates: "skip" }] });
+    server.use(
+      http.get(url(`/projects/${P3}/governance`), () => HttpResponse.json({ yaml: OPEN_GOVERNANCE, sha256: "a".repeat(64), violations: [], readable: false, issues: ["residencey: unknown key"], warnings: [] })),
+    );
+    await show(svc);
+    const user = userEvent.setup();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Into project for “Zotero library user:42”" }), P3);
+    await user.selectOptions(screen.getByRole("combobox", { name: "Into project for “Zotero group 7”" }), P4);
+    expect(screen.queryByText(IMPORT_RULES_UNREADABLE_TEXT)).toBeNull();
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.click(save);
+    await waitFor(() => expect(svc.count("PUT", "/zotero/sync/settings")).toBe(1));
+    // The strict defaults, as before (names pseudonymised: no structure); now said.
+    expect(JSON.parse(svc.bodies("PUT", "/zotero/sync/settings")[0]!).links[0]).toEqual({ ref: "user:42", projectId: P3, structure: "none", duplicates: "merge" });
+    const note = await within(row("Zotero library user:42")).findByText(IMPORT_RULES_UNREADABLE_TEXT);
+    expect(note.getAttribute("role")).toBe("status");
+    expect(screen.getAllByText(IMPORT_RULES_UNREADABLE_TEXT)).toHaveLength(1);
+    expect(within(row("Zotero group 7")).queryByText(IMPORT_RULES_UNREADABLE_TEXT)).toBeNull();
+    expect(document.activeElement).toBe(save);
   });
 
   it("R268 M5: a link whose project does not change keeps its options exactly", async () => {

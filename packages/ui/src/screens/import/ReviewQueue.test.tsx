@@ -5,7 +5,7 @@ import type { ImportApi, ReviewItem, SourceFile } from "../../api/import";
 import { http, HttpResponse } from "msw";
 import { BASE as SERVICE, mockService, PSEUDONYMISING_GOVERNANCE, server, type ServiceSetup, B1, P1 } from "../../test/importService";
 import { renderToStaticMarkup } from "react-dom/server";
-import { HELD_FILE_LOOKS_RIGHT_TEXT, HELD_FILE_WHY_TEXT } from "@ao/shared";
+import { HELD_FILE_LOOKS_RIGHT_TEXT, HELD_FILE_WHY_TEXT, IMPORT_RULES_UNREADABLE_TEXT } from "@ao/shared";
 import { FilePreview } from "./FilePreview";
 import { DECIDE_SETTLE_MS, FOUND_FILES_TEXT, HELD_DECISION_TIMEOUT_MS, HELD_NO_ANSWER_TEXT, ReviewQueue } from "./ReviewQueue";
 import { FIRST_READ_TIMEOUT_MS } from "../../api/firstRead";
@@ -350,6 +350,23 @@ describe("Review queue", () => {
       await within(preview).findByText("Interview Amina Rahimi 2024");
       expect(within(preview).queryByText(/title was taken from the file name/i)).toBeNull();
     });
+  });
+
+  it("FR-673 (R397 g): rules the service cannot read are said with the import's words, once, without taking focus", async () => {
+    setup({ ...BASE, governanceUnreadable: true });
+    const note = await screen.findByText(IMPORT_RULES_UNREADABLE_TEXT);
+    expect(note.getAttribute("role")).toBe("alert");
+    expect(screen.getAllByText(IMPORT_RULES_UNREADABLE_TEXT)).toHaveLength(1);
+    await screen.findByRole("region", { name: "Imported record" });
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("FR-673: readable rules: no such note", async () => {
+    const { m } = setup();
+    await screen.findByRole("region", { name: "Imported record" });
+    await waitFor(() => expect(m.calls.some((c) => c.path.endsWith("/governance"))).toBe(true));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByText(IMPORT_RULES_UNREADABLE_TEXT)).toBeNull();
   });
 
   it("shows the titles the service sends at once; only the shown item's record is fetched (R118)", async () => {

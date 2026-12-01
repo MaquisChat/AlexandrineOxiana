@@ -7,7 +7,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApi, unreachable, type LocalStorageArea } from "../api.js";
+import { CAPTURE_RULES_UNREADABLE_TEXT as EXT_RULES_UNREADABLE, createApi, unreachable, type LocalStorageArea } from "../api.js";
+import { CAPTURE_RULES_UNREADABLE_TEXT } from "../../../../packages/shared/src/index.js";
 import { ticketHash, type FindResult } from "../find.js";
 import type { BackgroundRequest } from "../types.js";
 import { Popup, type PopupBridge } from "./Popup.js";
@@ -838,5 +839,34 @@ describe("Find and acquire: a work waiting for a PDF from this browser (R348 i)"
     const { send } = fakeBackground({ waiting: [{ ticket: TICKET, label: LABEL }] });
     await mountWith(send, { tab: undefined });
     expect(button("Send this tab's PDF")?.disabled).toBe(true);
+  });
+});
+
+describe("FR-673 (R397 g): a project whose rules the desktop app cannot read", () => {
+  const answers = (body: unknown) => fakeNet((port) => (port === OLD ? { status: 200, body } : null));
+  const notes = () => [...host.querySelectorAll("[data-rules-unreadable]")].map((n) => n.textContent ?? "");
+
+  it("the sentence is the desktop app's own (packages/shared)", () => {
+    expect(EXT_RULES_UNREADABLE).toBe(CAPTURE_RULES_UNREADABLE_TEXT);
+  });
+
+  it("is not offered for capture, and is named with the Capture screen's sentence, once; the others are offered as before", async () => {
+    await mount(answers({ projects: [...PROJECTS.projects, { id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }] }));
+    expect([...host.querySelectorAll("option")].map((o) => o.value)).toEqual(["p1"]);
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+    expect(host.querySelector("[data-rules-unreadable] [dir=auto]")?.textContent).toBe("Broken rules");
+    expect(button("Capture this page")).toBeDefined();
+  });
+
+  it("the only project: named so, beside the line that no project allows capture", async () => {
+    await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }] }));
+    expect(host.textContent).toContain("No project allows browser capture.");
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+  });
+
+  it("readable rules: no such note", async () => {
+    await mount(answers({ projects: [...PROJECTS.projects, { id: "p2", name: "No capture", captureMethods: ["manual_upload"] }] }));
+    expect(notes()).toEqual([]);
+    expect(host.textContent).not.toContain(CAPTURE_RULES_UNREADABLE_TEXT);
   });
 });

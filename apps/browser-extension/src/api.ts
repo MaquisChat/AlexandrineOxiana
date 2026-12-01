@@ -64,12 +64,24 @@ function asPairing(v: unknown): Pairing | undefined {
 export const unreachable = (port: number) =>
   `The desktop app is not answering on port ${port}. Either the app is closed (open it and try again), or the app's port changed when it was reopened: its “Browser extension” page, at the top of its library window, shows the port it uses now.`;
 
+/**
+ * FR-673 (R397 g): the desktop app's Capture screen's sentence for a project whose rules cannot be read
+ * (CAPTURE_RULES_UNREADABLE_TEXT of packages/shared). The extension does not depend on @ao/shared, so it is written here
+ * and pinned to the shared one by a test (Popup.test.tsx).
+ */
+export const CAPTURE_RULES_UNREADABLE_TEXT = "This project's rules cannot be read, so nothing can be captured here. Correct them on the Governance screen.";
+
 function projectsOf(r: unknown): ProjectChoice[] | undefined {
   const list = (r as { projects?: unknown } | undefined)?.projects;
   if (!Array.isArray(list)) return undefined;
   return list
     .filter((p): p is ProjectChoice => typeof p?.id === "string" && typeof p?.name === "string")
-    .map((p) => ({ id: p.id, name: p.name, captureMethods: Array.isArray(p.captureMethods) ? p.captureMethods.filter((m): m is string => typeof m === "string") : [] }));
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      captureMethods: Array.isArray(p.captureMethods) ? p.captureMethods.filter((m): m is string => typeof m === "string") : [],
+      ...(p.rulesUnreadable === true ? { rulesUnreadable: true as const } : {}),
+    }));
 }
 
 export interface ApiDeps {
