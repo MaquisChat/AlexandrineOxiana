@@ -6,7 +6,7 @@ import type { KeyRing } from "../crypto/keys.js";
 import { renameWithRetry } from "../fs/atomic.js";
 import type { Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
-import { readMaybe } from "../repo/io.js";
+import { maySourceFolder, readMaybe } from "../repo/io.js";
 import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../repo/review.js";
 import type { Manifest } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
@@ -295,7 +295,7 @@ async function populate(
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     for (const name of names.sort()) {
-      if (name.startsWith(".")) continue;
+      if (!maySourceFolder(name)) continue; // the app's own staging folder (FR-792: the repo's rule)
       const folder = `${e.rel}/Sources/${name}`;
       jobs.push(async () => {
         try {

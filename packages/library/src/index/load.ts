@@ -1,7 +1,7 @@
 /** Reading sources (and their extracted text) from the library's files for indexing. */
 import { join } from "node:path";
 import { Annotation, SourceFile } from "@ao/core";
-import { decryptBytes, readMaybe } from "../repo/io.js";
+import { decryptBytes, readMaybe, readSourceRecord } from "../repo/io.js";
 
 export type ProjectKey = { key: Uint8Array; keyId: string };
 
@@ -12,12 +12,12 @@ export type ProjectKey = { key: Uint8Array; keyId: string };
 export async function readSource(dir: string, k: ProjectKey | null | undefined, opts: { annotations?: boolean } = {}): Promise<SourceFile | null> {
   let sf: SourceFile;
   if (k) {
-    const raw = await readMaybe(join(dir, "source.json.enc"));
+    const raw = await readSourceRecord(join(dir, "source.json.enc"));
     if (!raw) return null;
     const text = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
     sf = SourceFile.parse(JSON.parse(text.toString("utf8")));
   } else {
-    const raw = await readMaybe(join(dir, "source.json"));
+    const raw = await readSourceRecord(join(dir, "source.json"));
     if (!raw) return null;
     sf = SourceFile.parse(JSON.parse(raw.toString("utf8")));
   }

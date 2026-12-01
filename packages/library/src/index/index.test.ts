@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -284,6 +284,31 @@ describe("rebuildIndex", () => {
     expect(res.errors[0]!.message).toBeTruthy();
     expect(search(handle.db, { text: "cooking" }).items.map((i) => i.id)).toEqual([a.source.id]);
     expect(search(handle.db, { text: "broken" }).total).toBe(0);
+  });
+
+  it("FR-792: a source folder whose name begins with a dot is found by search after a rebuild, as the repo loads it; the app's own staging folder is still skipped", async () => {
+    const { pid, b } = await seed();
+    const sources = join(lib.root, b.source.folder, "..");
+    const projectRel = b.source.folder.slice(0, b.source.folder.lastIndexOf("/Sources/"));
+    // Made by hand (or by an early version): the folder renamed to begin with a dot, its record saying so.
+    const handMade = `${projectRel}/Sources/.hand-made`;
+    await rename(join(lib.root, b.source.folder), join(lib.root, handMade));
+    const sj = JSON.parse(await readFile(join(lib.root, handMade, "source.json"), "utf8")) as { source: { folder: string } };
+    sj.source.folder = handMade;
+    await writeFile(join(lib.root, handMade, "source.json"), JSON.stringify(sj));
+    // The app's own staging folder, holding a valid record of another source: never read as a source.
+    const staged = await repo.createSource(pid, draft("Staged tamarind"), files(), { provenance: prov() });
+    await rename(join(lib.root, staged.source.folder), join(sources, ".creating-0123"));
+    // The Finder's own file in Sources/: not a source folder, and not an error.
+    await writeFile(join(sources, ".DS_Store"), "the Finder's own file\n");
+
+    // The repo, opened again, loads the dotted source.
+    const again = await mkRepo(false);
+    expect((await again.getSource(pid, b.source.id)).source.title.variants[0]!.value).toBe("Un Café");
+    const res = await rebuildIndex(handle, ring, lib);
+    expect(res).toEqual({ indexed: 2, lockedProjects: [], errors: [] });
+    expect(ids(search(handle.db, { text: "cafe" }))).toEqual([b.source.id]);
+    expect(search(handle.db, { text: "tamarind" }).total).toBe(0);
   });
 
   it("refuses to rebuild a read-only library", async () => {

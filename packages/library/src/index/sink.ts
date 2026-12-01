@@ -10,6 +10,7 @@ import {
 import { readExtractedText, readSource, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js";
 import { isLockedRefusal } from "../repo/errors.js";
+import { maySourceFolder } from "../repo/io.js";
 
 /**
  * (Re)loads an unlocked encrypted project's content into the in-memory TEMP schema: every source
@@ -41,7 +42,7 @@ export async function indexUnlockedProject(
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   for (const name of names.sort()) {
-    if (name.startsWith(".")) continue;
+    if (!maySourceFolder(name)) continue; // the app's own staging folder (FR-792: the repo's rule)
     const folder = `${entry.rel}/Sources/${name}`;
     try {
       const sf = await readSource(join(root, folder), k);

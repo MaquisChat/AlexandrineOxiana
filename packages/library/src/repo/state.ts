@@ -20,7 +20,7 @@ import { SourceWaitStoppedError, sourceWaitTracker, type SilentRead, type Source
 import { closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
 import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning } from "./audit-store.js";
 import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
-import { absPath, readMaybe } from "./io.js";
+import { absPath, maySourceFolder, readMaybe, readSourceRecord } from "./io.js";
 import type { InternalOptions } from "./seams.js";
 import type { UndoCause } from "./txn.js";
 import type { ReviewItemRow } from "./review.js";
@@ -602,7 +602,9 @@ async function loadSourceIndex(core: RepoCore, st: ProjectState): Promise<void> 
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   for (const name of names) {
-    const raw = await readMaybe(core.abs(`${st.rel}/Sources/${name}/source.json`));
+    // FR-792: the one rule of which entries are read as a source folder, shared with the index rebuild.
+    if (!maySourceFolder(name)) continue;
+    const raw = await readSourceRecord(core.abs(`${st.rel}/Sources/${name}/source.json`));
     if (!raw) continue;
     try {
       const j = JSON.parse(raw.toString("utf8")) as { source?: { id?: unknown } };
