@@ -149,3 +149,92 @@ I also agree with keeping the unreachable variant until the clean-up.
 - The state of a run cut by T5.
 - `Library.dismiss` and `Library.recheck` were not run. They are unchanged code paths.
 - Anything on a real Mac or a real disk.
+
+## Second look (fix round ede9324..e3edbdc, R776)
+
+**Verdict: READY.** There are no Critical or Important findings, and two Minor ones.
+
+### The eight points, checked
+
+1. **S4.**
+   - `SourceWaitNotice.tsx:88` matches the ruled sentence character for character, with U+201C/U+201D (checked by script).
+   - The constant lives once; tests use `S4_TEXT` and one word-for-word pin.
+2. **The drop zone.**
+   - `Library.tsx:848` reads "Nothing can be attached until the library's folder is back." for `offline`, and "This library is read-only." for every other reason (tested for not-writable and locked-by-other-device).
+   - **A drop while gone is refused before any request**, at three guards:
+     - `DropZone.tsx` `onDrop` returns when `disabled`;
+     - the shell's `dropTarget.onPaths` checks `latest.current.disabled`, and so do the picker and the typed paths;
+     - `Library.tsx:762` `attach` returns when `readOnly`.
+   - No request is sent, so S6 never comes into it.
+3. **Only an exact `true` counts.**
+   - `gone: "yes" | 1 | "true"` shows L1. The other keys must be exactly `true`, and unknown keys are dropped.
+   - Tested by `it.each` "only an exact true counts".
+4. **Closed state.**
+   - `shownFolder = folder?.gone && closed ? null : folder`. `closed` is set from every `library.state`.
+   - The new test runs open+gone, then `open: false` with gone (empty), then a `source.wait` gone while closed (still empty), then `open: false` with L1 (L1), then open and gone again (S). The history is exactly `[S, "", L1, S]`.
+   - The existing L1 test "library.state open: false with libraryFolder: L1 stays; without it: cleared" passes unchanged.
+   - **The coordinator's sequence, by reading:**
+     - open (no `libraryFolder`): empty;
+     - gone: S;
+     - `open: false`: empty, whether or not the frame carries `libraryFolder`;
+     - reopened, with `library.state` open and no `libraryFolder`: empty, with no sentence;
+     - reopened but still gone: S.
+   - A lost stream after `open: false` keeps `closed`, so S stays away until a `library.state` says open.
+5. **Import screens.**
+   - `import/shared.tsx:75`: a `LIBRARY_OFFLINE` with a message gives that message alone. An empty or blank message gives the old lead.
+   - The other codes take the same path as before; only lines were reordered.
+6. **Extension.**
+   - The popup renders `{noLibrary}` as a React text child (`Popup.tsx:539`), never as markup.
+   - It shows the service's own message unless that is "No library is open." or blank; in those cases, or when the answer is not in the service's shape, it shows its own sentence.
+   - The load path and "Use a different port" are both tested.
+7. **Dead code.**
+   - `BannerContext.volume` (`StatusBanner.tsx:415`) is read by nothing. `ctx.volume` is gone from `bannersFor`, and the only users of `volumeOf` are `LibraryNotFound.tsx:56` and the package's export.
+   - `libraryPath`, `known` and the view's `path` are removed, and nothing else refers to them (searched; the e2e `libraryPath` is a local of its own).
+   - The only stale item left is the doc comment in M-a below.
+
+### Minor
+- **M-a. `apps/browser-extension/src/popup/Popup.tsx:59`: a detached doc comment.** The `/** R745 7: a project the app can read the rules of… */` comment now sits above the new `NO_LIBRARY_TEXT` doc and constant, not above `readableWithoutCapture` (:63), which it describes. **Fix:** move that line down to sit directly above `readableWithoutCapture`.
+- **M-b. `Popup.tsx:62`: the service's sentence is copied as a literal.**
+  - The extension tells "none open" from "folder gone" by comparing with the literal "No library is open.", which is copied from the service's sentence (svc/state.ts).
+  - If the service rewords it, the popup shows the service's words verbatim, which is harmless but a second copy of the string.
+  - **Fix (optional):** put the sentence in `@ao/shared` beside `LIBRARY_FOLDER_GONE_TEXT` and compare with that, or let the service send a `reason` for it.
+
+### Mutations (each restored; `git status --short` is empty)
+
+| Mutation | Result |
+|---|---|
+| Point 2: the old drop-zone sentence (together with the banner pushed again) | "…the drop zone says nothing can be attached until the folder is back" × |
+| Point 2: the offline sentence for every reason (`true ?`) | Both `it.each` "the other read-only reasons keep their drop zone sentence" × |
+| Point 3: `d.gone === true` changed to `d.gone` | The three `gone` cases of "only an exact true counts" × |
+| Point 4: `shownFolder = folder` (no closed guard) | "library.state open: false carrying libraryFolder gone shows no S; L1 still stays…" × |
+| Point 4: `shownFolder = closed ? null : folder` (L1 dropped too) | The existing FR-786 test "…open: false with libraryFolder: L1 stays…" × and the new test × |
+| Point 5, confirmed alone: `bannersFor` pushes the offline banner again | "…no Offline banner; edits disabled as for any read-only library" × (only that test) |
+
+### Runs (each alone, `nice -n 10`)
+
+**`@ao/ui`:**
+- `SourceWaitNotice.test.tsx`: 71, 71, 71.
+- `Library.test.tsx`: 57.
+- `routes/library.test.tsx`: 15.
+- `StatusBanner.test.tsx`: 82.
+- `import/shared.test.ts`: 9.
+- `ImportWizard.test.tsx`: 57.
+- `StepScan`: 3.
+- `StepReport`: 25.
+- `ReviewQueue.test.tsx`: 130.
+- `ProjectReviewQueue`: 26.
+- `StepSource.shell`: 7.
+- `KeyField.test.tsx`: 6.
+
+**Extension:**
+- `api.test.ts`: 30.
+- `popup/Popup.test.tsx`: 63.
+
+**Typechecks and lints:**
+- Typecheck clean for `@ao/ui`, `@ao/shared` and the extension.
+- `lint:css` clean; `lint:colours` ok.
+
+### Not checked
+- The import screens' `.firstReads`, `.look` and `.lookUp` files and the extension's other test files: not run, and they are not in the changed paths.
+- What T5 will actually send. The UI now drops S on a closed state whatever T5 sends.
+- A real screen reader, a real Mac, a real disk.
