@@ -144,10 +144,36 @@ export function descendants(root: number): number[] {
 export function processesMarkedBy(marker: string, except: number[]): number[] {
   return allPids().filter((p) => p !== process.pid && !except.includes(p) && running(p) && readProc(p, "environ").includes(marker));
 }
-/** homeEnvProblems for a running process, from its environment in /proc ("gone" when it has exited). */
-export function processEnvProblems(pid: number, root: string): string[] {
-  const raw = readProc(pid, "environ");
-  if (!raw) return running(pid) ? ["its environment cannot be read"] : [];
+/** What processEnvProblems reads: a process's environment ("" when unreadable), its state letter (null when gone), and a pause. */
+export interface ProcessReaders {
+  environ(pid: number): string;
+  state(pid: number): string | null;
+  wait(ms: number): void;
+}
+const pause = new Int32Array(new SharedArrayBuffer(4));
+const procReaders: ProcessReaders = {
+  environ: (pid) => readProc(pid, "environ"),
+  state: (pid) => stat(pid)?.[0] ?? null,
+  wait: (ms) => void Atomics.wait(pause, 0, 0, ms),
+};
+/**
+ * homeEnvProblems for a running process, from its environment in /proc (none when it has exited).
+ * A process caught in the act of ending can have an unreadable environment while not yet a zombie
+ * (FR-712): it is looked at again a moment later, and reported only if it still runs and still
+ * cannot be read.
+ */
+export function processEnvProblems(pid: number, root: string, readers: ProcessReaders = procReaders): string[] {
+  const alive = () => {
+    const s = readers.state(pid);
+    return s !== null && s !== "Z" && s !== "X";
+  };
+  let raw = readers.environ(pid);
+  if (!raw) {
+    if (!alive()) return [];
+    readers.wait(200);
+    raw = readers.environ(pid);
+    if (!raw) return alive() ? ["its environment cannot be read"] : [];
+  }
   const env: Record<string, string> = {};
   for (const kv of raw.split("\0")) {
     const i = kv.indexOf("=");
