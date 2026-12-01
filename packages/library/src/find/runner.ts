@@ -1772,6 +1772,15 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
       return;
     }
+    // Task F8: a work added from a person's list, or a person chosen. Both are OpenAlex's alone.
+    const addedWork = workOfAdded(entry);
+    const chosenPerson = !addedWork && isPersonId(entry.chosen) && !!entry.people?.some((x) => x.id === entry.chosen);
+    // FR-709: the rules first, then the settings (as in the copy part) — and (R767) before "needs a key" too, so that
+    // the researcher is not sent to save a key only to be told then that the rules forbid the step.
+    if ((addedWork || chosenPerson) && !providerAllowed(ctx, "openalex")) {
+      await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
+      return;
+    }
     // Elicit only with a stored key, read only now that it is on and allowed (never for a source that is off).
     let elicitKey: string | undefined;
     if (allowed.includes("elicit") && deps.elicitKey) {
@@ -1793,20 +1802,10 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       return;
     }
 
-    // Task F8: a work added from a person's list, or a person chosen. Both are OpenAlex's alone.
-    const addedWork = workOfAdded(entry);
-    const chosenPerson = !addedWork && isPersonId(entry.chosen) && !!entry.people?.some((x) => x.id === entry.chosen);
-    if (addedWork || chosenPerson) {
-      // FR-709: the rules first, then the settings (as in the copy part).
-      // R767: `allowed` is `on` narrowed by `providerAllowed`, so for a source that is on the two say the same.
-      if (!providerAllowed(ctx, "openalex")) {
-        await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
-        return;
-      }
-      if (!on.includes("openalex")) {
-        await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
-        return;
-      }
+    // Task F8: OpenAlex switched off (its rules were checked above).
+    if ((addedWork || chosenPerson) && !on.includes("openalex")) {
+      await finish({ state: "failed", reason: SETTINGS }, ["nextTryAt"]);
+      return;
     }
     if (addedWork) {
       // Its record is made from a fresh request for that one work by its OpenAlex id (free of the allowance), checked

@@ -2538,6 +2538,32 @@ describe("F8: an author alone — the person, then their works", () => {
     });
   }
 
+  // R767 (Minor 4): Elicit the only source on and allowed, and no key saved — for a person chosen or a work added, the
+  // rules forbidding OpenAlex are named before the missing key (the researcher is not sent to save a key first).
+  for (const kind of ["person", "added"] as const) {
+    for (const rules of ["forbid", "allow"] as const) {
+      it(`FR-709 (R767): ${kind === "person" ? "a person chosen" : "a work added"}, Elicit the only source on, no key, the rules ${rules === "forbid" ? "forbidding OpenAlex: the rules are named" : "allowing OpenAlex: the key is named, as before"}`, async () => {
+        if (kind === "person") twoPeople();
+        else {
+          onePerson(5);
+          singlesFor("A5001");
+        }
+        const p = await project();
+        const r = runner();
+        const { added } = await r.add(p.id, [NAME]);
+        await stateIs(p, added[0]!.id, kind === "person" ? "choose-person" : "choose-works");
+        const list = rules === "forbid" ? "[crossref, elicit]" : "[crossref, openalex, elicit]";
+        await writeFile(join(lib.root, p.folder, "governance.yaml"), GOV("vendors:\n  - id: elicit\n").replace("[crossref, openalex]", list));
+        settings = { record: DEFAULT_SEARCH_SETTINGS.record.map((s) => ({ ...s, on: s.id === "elicit" })) };
+        const id = kind === "person" ? (await r.choosePerson(p.id, added[0]!.id, "A5003"), added[0]!.id) : (await r.chooseWorks(p.id, added[0]!.id, ["W1000"])).added[0]!.id;
+        await stateIs(p, id, "failed");
+        expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: rules === "forbid" ? { code: "not-allowed", by: "rules" } : { code: "needs-key", by: "settings" } });
+        if (kind === "person") expect(askedWorks).toEqual([]);
+        expect(askedSingle).toEqual([]);
+      });
+    }
+  }
+
   it("OpenAlex refused by the rules or switched off: no people request, the works search decides as before", async () => {
     know(NAME, cr(), OA_EMPTY);
     peopleAnswers.set(NAME, peopleOf([oaPerson(5001, NAME)]));
