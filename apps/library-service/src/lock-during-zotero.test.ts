@@ -300,7 +300,10 @@ describe("FR-771: at a project's lock, a Zotero Web import's own requests to Zot
     batchId = r.json.batchId as string;
     await held.atGate;
     const signal = held.heldRequest!.signal!;
-    await call({ method: "POST", url: `/projects/${pid}/lock` });
+    // A project that is not encrypted has no key to drop: its lock answers that it is still open, and nothing stops.
+    const locked = await call({ method: "POST", url: `/projects/${pid}/lock` });
+    expect(locked.status, locked.body).toBe(200);
+    expect(locked.json).toEqual({ unlocked: false });
     expect(signal.aborted).toBe(false);
     held.release();
     expect((await ended).data.state).toBe("finished");
@@ -360,10 +363,209 @@ describe("FR-771: at a project's lock, a Zotero sync's own requests to Zotero st
     await svc!.state.idle();
     expect(toZotero(held.sent.slice(before))).toEqual([]);
     const runs = (await call({ url: "/zotero/sync/history" })).json.runs as Array<{ outcome: string; reason?: string }>;
-    // As a lock before its batch: failed, project-locked, and no batch.
-    expect(runs[0]).toMatchObject({ outcome: "failed", reason: "project-locked" });
+    // R708 I2 (b): one cause, one record, wherever the lock landed: stopped, project-locked (and no batch here).
+    expect(runs[0]).toMatchObject({ outcome: "stopped", reason: "project-locked" });
     expect((runs[0] as { batchId?: string }).batchId).toBeUndefined();
     expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
     expect(await sourceCount(pid)).toBe(0);
+  });
+
+  it("the sync's question whether anything changed, in the air at the lock, is cut; nothing more is asked of Zotero", async () => {
+    await library();
+    const pid = await project("Sealed", true);
+    z.addItem(U, { itemType: "journalArticle", title: "Harbour interview" });
+    await linkAndRun(pid);
+    await svc!.state.zoteroSync.idle();
+    await svc!.state.idle();
+    // A full run is done: the next run first asks whether anything changed since.
+    held.arm((origin, path) => origin.startsWith(ZOTERO_API) && path.startsWith("/users/42/items/top?limit=1&format=keys"));
+    onTestFinished(() => held.release());
+    expect((await call({ method: "POST", url: "/zotero/sync/run", body: {} })).status).toBe(202);
+    await held.atGate;
+    const signal = held.heldRequest!.signal!;
+    const before = held.sent.length;
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(signal.aborted).toBe(true);
+    held.release();
+    await svc!.state.zoteroSync.idle();
+    await svc!.state.idle();
+    expect(toZotero(held.sent.slice(before))).toEqual([]);
+    const runs = (await call({ url: "/zotero/sync/history" })).json.runs as Array<{ outcome: string; reason?: string }>;
+    expect(runs[0]).toMatchObject({ outcome: "stopped", reason: "project-locked" });
+  });
+
+  it("a group's key asked about again after Zotero refused the group, in the air at the lock, is cut; the link is not paused", async () => {
+    await library();
+    const pid = await project("Sealed", true);
+    z.addGroup(9, "Team");
+    z.addItem("group:9", { itemType: "book", title: "Team book" });
+    const orig = z.serve.bind(z);
+    z.serve = (req, host) => (req.path.startsWith("/groups/9/items") ? { status: 403, headers: {}, body: "Forbidden" } : orig(req, host));
+    // The first question about the key is the run's own; the second is the one asked after the refusal.
+    let keys = 0;
+    held.arm((origin, path) => origin.startsWith(ZOTERO_API) && path.startsWith("/keys/") && ++keys === 2);
+    onTestFinished(() => held.release());
+    const saved = await call({ method: "PUT", url: "/zotero/sync/settings", body: { automatic: false, everyMinutes: 60, links: [{ ref: "group:9", projectId: pid, structure: "collections", duplicates: "merge" }] } });
+    expect(saved.status, saved.body).toBe(200);
+    expect((await call({ method: "POST", url: "/zotero/sync/run", body: {} })).status).toBe(202);
+    await held.atGate;
+    const signal = held.heldRequest!.signal!;
+    const before = held.sent.length;
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(signal.aborted).toBe(true);
+    held.release();
+    await svc!.state.zoteroSync.idle();
+    await svc!.state.idle();
+    expect(toZotero(held.sent.slice(before))).toEqual([]);
+    const runs = (await call({ url: "/zotero/sync/history" })).json.runs as Array<{ outcome: string; reason?: string }>;
+    expect(runs[0]).toMatchObject({ outcome: "stopped", reason: "project-locked" });
+    // Not taken for a group the key lost: the link is not paused.
+    const st = (await call({ url: "/zotero/sync" })).json as { links: Array<{ ref: string; paused?: string }> };
+    expect(st.links.find((l) => l.ref === "group:9")?.paused).toBeUndefined();
+  });
+});
+
+describe("FR-771 (R708 I2): in a sync of several links, one project's lock stops only that project's link", () => {
+  const T = "group:7";
+  /** Project A (encrypted) linked to the personal library, project B to a group; A first. */
+  async function twoLinks(): Promise<{ a: string; b: string; att: string }> {
+    await library();
+    const a = await project("Sealed", true);
+    const b = await project("Team", true);
+    const att = await zoteroLibrary();
+    z.addGroup(7, "Team");
+    z.addItem(T, { itemType: "book", title: "Team book one" });
+    z.addItem(T, { itemType: "book", title: "Team book two" });
+    const saved = await call({
+      method: "PUT",
+      url: "/zotero/sync/settings",
+      body: { automatic: false, everyMinutes: 60, links: [{ ref: U, projectId: a, structure: "collections", duplicates: "merge" }, { ref: T, projectId: b, structure: "collections", duplicates: "merge" }] },
+    });
+    expect(saved.status, saved.body).toBe(200);
+    return { a, b, att };
+  }
+
+  async function lockAndFinish(a: string): Promise<Array<{ ref: string; projectId: string; outcome: string; reason?: string; batchId?: string }>> {
+    await held.atGate;
+    const signal = held.heldRequest!.signal!;
+    expect((await call({ method: "POST", url: `/projects/${a}/lock` })).status).toBe(200);
+    expect(signal.aborted).toBe(true);
+    held.release();
+    await svc!.state.zoteroSync.idle();
+    await svc!.state.idle();
+    return (await call({ url: "/zotero/sync/history" })).json.runs;
+  }
+
+  it("A locked while its file download is held: A stopped / project-locked; B runs to its end with its sources and its record", async () => {
+    const { a, b, att } = await twoLinks();
+    held.arm(isFile(att));
+    onTestFinished(() => held.release());
+    expect((await call({ method: "POST", url: "/zotero/sync/run", body: {} })).status).toBe(202);
+    const runs = await lockAndFinish(a);
+    expect(runs.map((r) => [r.ref, r.projectId, r.outcome, r.reason])).toEqual([
+      [T, b, "finished", undefined],
+      [U, a, "stopped", "project-locked"],
+    ]);
+    expect(await sourceCount(b)).toBe(2);
+  });
+
+  it("A locked while its key question is held: the same two records", async () => {
+    const { a, b } = await twoLinks();
+    held.arm((origin, path) => origin.startsWith(ZOTERO_API) && path.startsWith("/keys/"));
+    onTestFinished(() => held.release());
+    expect((await call({ method: "POST", url: "/zotero/sync/run", body: {} })).status).toBe(202);
+    const runs = await lockAndFinish(a);
+    expect(runs.map((r) => [r.ref, r.projectId, r.outcome, r.reason])).toEqual([
+      [T, b, "finished", undefined],
+      [U, a, "stopped", "project-locked"],
+    ]);
+    expect(await sourceCount(b)).toBe(2);
+  });
+
+  it("a stop by the person still ends the whole Sync now: B is not run", async () => {
+    const { att } = await twoLinks();
+    held.arm(isFile(att));
+    onTestFinished(() => held.release());
+    expect((await call({ method: "POST", url: "/zotero/sync/run", body: {} })).status).toBe(202);
+    await held.atGate;
+    const stopped = call({ method: "POST", url: "/zotero/sync/stop", body: {} });
+    held.release();
+    expect((await stopped).status).toBe(200);
+    await svc!.state.zoteroSync.idle();
+    await svc!.state.idle();
+    const runs = (await call({ url: "/zotero/sync/history" })).json.runs as Array<{ ref: string; outcome: string; reason?: string }>;
+    expect(runs.map((r) => [r.ref, r.outcome, r.reason])).toEqual([[U, "stopped", "stopped-by-you"]]);
+  });
+});
+
+describe("FR-771 (R708 I1): the Zotero Web import's preview (dry run) and a project's lock", () => {
+  const LOCKED_REASON = "The project is locked. Unlock it, then try again.";
+  const dryRun = (pid: string) => call({ method: "POST", url: `/projects/${pid}/import/dry-run`, body: { adapter: ZOTERO } });
+
+  it("the preview's listing in the air is cut at the lock; nothing more is asked of Zotero; the answer is the locked refusal, not a summary", async () => {
+    await library();
+    const pid = await project("Sealed", true);
+    await zoteroLibrary();
+    held.arm(isListing);
+    onTestFinished(() => held.release());
+    const answer = dryRun(pid);
+    await held.atGate;
+    const signal = held.heldRequest!.signal!;
+    const before = held.sent.length;
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(signal.aborted).toBe(true);
+    held.release();
+    const r = await answer;
+    expect(toZotero(held.sent.slice(before))).toEqual([]);
+    expect(r.status, r.body).toBe(423);
+    expect(r.json.error).toMatchObject({ code: "PROJECT_LOCKED", reason: LOCKED_REASON });
+    expect(r.body).not.toContain("Harbour");
+  });
+
+  it("a preview asked for a locked project is refused before any request to Zotero", async () => {
+    await library();
+    const pid = await project("Sealed", true);
+    await zoteroLibrary();
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    const before = held.sent.length;
+    const r = await dryRun(pid);
+    expect(toZotero(held.sent.slice(before))).toEqual([]);
+    expect(r.status, r.body).toBe(423);
+    expect(r.json.error).toMatchObject({ code: "PROJECT_LOCKED", reason: LOCKED_REASON });
+  });
+
+  it("another project's preview is not stopped by this project's lock", async () => {
+    await library();
+    const pid = await project("Sealed", true);
+    const oid = await project("Other", true);
+    await zoteroLibrary();
+    held.arm(isListing);
+    onTestFinished(() => held.release());
+    const answer = dryRun(oid);
+    await held.atGate;
+    const signal = held.heldRequest!.signal!;
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(signal.aborted).toBe(false);
+    held.release();
+    const r = await answer;
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.items).toBe(GROUP + 1);
+  });
+
+  it("a project that is not encrypted: its preview is unchanged by a lock", async () => {
+    await library();
+    const pid = await project("Open", false);
+    await zoteroLibrary();
+    held.arm(isListing);
+    onTestFinished(() => held.release());
+    const answer = dryRun(pid);
+    await held.atGate;
+    const signal = held.heldRequest!.signal!;
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(signal.aborted).toBe(false);
+    held.release();
+    const r = await answer;
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.items).toBe(GROUP + 1);
   });
 });

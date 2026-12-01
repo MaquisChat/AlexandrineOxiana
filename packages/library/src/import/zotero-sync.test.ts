@@ -1206,7 +1206,7 @@ describe("R244 (d) M8: endings that had no test", () => {
     expect((await readdir(join(config, ZOTERO_SYNC_FILE))).length).toBe(0);
   });
 
-  it("startBatch refused because the project was locked meanwhile is failed / project-locked, with no batch", async () => {
+  it("locked while Zotero answers the key question: stopped / project-locked (R708 I2 b), with no batch", async () => {
     const p = await project({ encrypted: true });
     await articles(1);
     await linked(linkOf(p));
@@ -1216,7 +1216,39 @@ describe("R244 (d) M8: endings that had no test", () => {
       return orig(req, host);
     };
     const r = await sync(await stored());
-    expect(r).toMatchObject({ outcome: "failed", reason: "project-locked" });
+    expect(r).toMatchObject({ outcome: "stopped", reason: "project-locked" });
+    await repo.unlockProject(p.id, "pw");
+    expect(await batchDirs(repo, p.id)).toEqual([]);
+  });
+
+  it("startBatch refused because the project was locked after the key question: stopped / project-locked (R708 I2 b), with no batch", async () => {
+    const p = await project({ encrypted: true });
+    await articles(1);
+    await linked(linkOf(p));
+    let armed = false;
+    const orig = z.serve.bind(z);
+    z.serve = (req, host) => {
+      if (req.path.startsWith("/keys/current")) armed = true;
+      return orig(req, host);
+    };
+    const getProject = repo.getProject.bind(repo);
+    repo.getProject = ((id: string) => {
+      if (armed && id === p.id) {
+        armed = false;
+        void repo.lockProject(p.id);
+      }
+      return getProject(id);
+    }) as typeof repo.getProject;
+    try {
+      const n = z.requests.length;
+      const r = await sync(await stored());
+      expect(r).toMatchObject({ outcome: "stopped", reason: "project-locked" });
+      expect(r.batchId).toBeUndefined();
+      // Nothing was asked of Zotero but the key question (the key, then the groups it reads).
+      expect(z.requests.slice(n).map((q) => q.path.replace(/\?.*$/u, ""))).toEqual(["/keys/current", "/users/42/groups"]);
+    } finally {
+      repo.getProject = getProject;
+    }
     await repo.unlockProject(p.id, "pw");
     expect(await batchDirs(repo, p.id)).toEqual([]);
   });

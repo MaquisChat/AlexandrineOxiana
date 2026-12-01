@@ -392,7 +392,7 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
     const [type, id] = link.ref.split(":") as ["user" | "group", string];
     const seams = { ...(deps.dispatcher ? { dispatcher: deps.dispatcher } : {}), ...(deps.sleep ? { sleep: deps.sleep } : {}) };
     // FR-771: the project's lock stop (FR-769) ends the sync's own questions to Zotero too; its batch carries it itself.
-    // A question cut by it ends the run as a lock before its batch does (failed, project-locked).
+    // A question cut by it ends the run as a lock during its batch does (stopped, project-locked; R708 I2 b).
     const lockStop = deps.repo.lockStopOf(link.projectId);
     const callStop = AbortSignal.any([o.signal, lockStop]);
     /**
@@ -405,7 +405,8 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
         await checkZoteroKey({ signal: callStop, ...seams });
         return "library-gone";
       } catch (err) {
-        if (lockStop.aborted) throw new Ending("failed", "project-locked");
+        // Cut by the lock: not a group the key lost (which would pause the link); the run ends as at the lock.
+        if (lockStop.aborted) throw new Ending("stopped", "project-locked");
         if (isAbort(err, o.signal)) throw new Ending("stopped", stopReason(o.signal));
         return err instanceof ZoteroAccountError && err.reason === "key-refused" ? "key-refused" : "library-gone";
       }
@@ -414,7 +415,6 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
       try {
         return await fn();
       } catch (err) {
-        if (lockStop.aborted) throw new Ending("failed", "project-locked");
         if (isAbort(err, o.signal)) throw new Ending("stopped", stopReason(o.signal));
         if (!(err instanceof ZoteroAccountError)) throw err;
         ask(err.backoffUntil);
@@ -589,6 +589,9 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
       deps.debug?.(`zotero sync: the run stopped on an unexpected error (${debugName(err)})`);
       end = new Ending("failed", "error");
     }
+    // R708 I2 (b): a run its project's lock ended once it had started is one record wherever the lock landed (a question
+    // to Zotero, the batch's start or the batch itself): stopped, project-locked. A lock before the start is a refusal.
+    if (started && end.reason === "project-locked") end = new Ending("stopped", "project-locked");
     run.outcome = end.outcome;
     if (end.reason) run.reason = end.reason;
     else delete run.reason;

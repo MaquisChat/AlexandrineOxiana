@@ -654,6 +654,9 @@ async function preflightSpace(repo: Repo, projectId: string, adapter: ImportSour
   return reserve;
 }
 
+/** The refusal of a batch, or of a dry run, for a project that is locked. */
+const LOCKED_REFUSAL = "The project is locked. Unlock it, then try again.";
+
 /** Policy and option checks a batch must pass before it starts (or resumes). */
 async function preflight(repo: Repo, projectId: string, kind: ImportBatch["source"]["kind"], options: ImportOptions): Promise<GovernanceNote[]> {
   repo.getProject(projectId); // NotFoundError for an unknown project
@@ -671,7 +674,7 @@ async function preflight(repo: Repo, projectId: string, kind: ImportBatch["sourc
     );
   } catch (err) {
     if (err instanceof PolicyDeniedError) throw new BatchRefusedError(err.reason, true);
-    if (err instanceof ProjectLockedError) throw new BatchRefusedError("The project is locked. Unlock it, then try again.", false, "locked");
+    if (err instanceof ProjectLockedError) throw new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
     throw err;
   }
   return notes;
@@ -2773,6 +2776,11 @@ export async function dryRun(
 ): Promise<ScanSummary> {
   const repo = deps.repo;
   repo.getProject(projectId);
+  // R708 I1: a project that is locked is refused before anything is asked of the source; one locked while the scan runs
+  // ends it there (the project's lock stop, FR-769) and gets the same refusal, never a summary.
+  const lockStop = repo.lockStopOf(projectId);
+  const locked = () => new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
+  if (lockStop.aborted) throw locked();
   await refuseLibrarySource(repo, adapter);
   await dryRunPolicy(repo, projectId, adapter.kind);
   const dedupe = new BatchDedupe(deps.index.db, projectId, (id) => hasSource(repo, projectId, id));
@@ -2794,7 +2802,7 @@ export async function dryRun(
   };
   const ac = new AbortController();
   try {
-    const scan = adapter.scan(ac.signal, {
+    const scan = adapter.scan(AbortSignal.any([ac.signal, lockStop]), {
       workDir: async () => {
         if (!made) {
           activeTemp.add(name);
@@ -2905,6 +2913,10 @@ export async function dryRun(
     // when an item would come in again (not before a first import).
     if ((adapter.kind === "zotero-local" || adapter.kind === "zotero-web") && (await anyImportedBefore(repo, projectId, adapter.kind, versionIds))) summary.notes.push(ZOTERO_NOTES.removalsKept(adapter.kind));
     await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside);
+    if (lockStop.aborted) throw locked();
+  } catch (err) {
+    if (lockStop.aborted) throw locked();
+    throw err;
   } finally {
     if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     activeTemp.delete(name);
