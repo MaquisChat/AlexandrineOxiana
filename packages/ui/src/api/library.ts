@@ -484,16 +484,32 @@ const CODE_LEAD: Partial<Record<string, string>> = {
   WORKER_UNAVAILABLE: "The media helper is not running yet.",
 };
 
-/** What to show for a failed call: plain words for the code, then the service's message and reason. */
+/**
+ * FR-779: an UNAVAILABLE the service itself answered with a sentence of its own (an unreadable settings file, a missing
+ * resource): it WAS reached, so the sentence is said alone, never led by "could not be reached". The client's own
+ * "no answer" errors have status 0 (`unreachable`, `noAnswerInTime`).
+ */
+export const answeredUnavailable = (err: ApiClientError): boolean => err.code === "UNAVAILABLE" && err.status !== 0 && !!err.message;
+
+/**
+ * FR-779: the error's reason when it is a sentence for people (a project's rule, a move's refusal: a capital letter and
+ * more than one word); a code word (`background`, `finished`, `allowed: none`, an internal note) is never shown.
+ */
+export const reasonForPeople = (err: ApiClientError): string | undefined =>
+  err.reason && /^[A-Z]/.test(err.reason) && /\s/.test(err.reason.trim()) ? err.reason : undefined;
+
+/** What to show for a failed call: plain words for the code, then the service's message and a reason meant for people. */
 export function errorText(err: unknown, fallback: string): string {
   if (!(err instanceof ApiClientError)) return fallback;
   const parts: string[] = [];
   // A rate limit the service explains itself is said once, in its words.
   // So is a closed library's refusal: its own sentence (a cancelled backup's names the project), else the lead (R551 M5).
-  const lead = (err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && err.message ? undefined : CODE_LEAD[err.code];
+  // So is an unavailable service that answered in its own words (FR-779).
+  const lead = ((err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && err.message) || answeredUnavailable(err) ? undefined : CODE_LEAD[err.code];
   if (lead) parts.push(lead);
   if (err.message && !parts.includes(err.message) && !(err.code === "PROJECT_LOCKED" || err.code === "READ_ONLY")) parts.push(err.message);
-  if (err.reason && !parts.some((p) => p.includes(err.reason!))) parts.push(err.reason);
+  const reason = reasonForPeople(err);
+  if (reason && !parts.some((p) => p.includes(reason))) parts.push(reason);
   return parts.join(" ") || fallback;
 }
 

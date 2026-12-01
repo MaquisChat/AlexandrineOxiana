@@ -23,3 +23,69 @@ describe("errorText (R441 a)", () => {
     );
   });
 });
+
+describe("errorText: the lead for an unavailable service only where it was not reached (FR-779)", () => {
+  const LEAD = "The library service could not be reached.";
+  const SETTINGS = "The setting for keeping this Mac awake could not be read, so it was not changed.";
+
+  it.each([
+    ["not reached (no answer at all)", new ApiClientError(0, { code: "UNAVAILABLE", message: LEAD }), LEAD],
+    ["not reached (given up at its time limit)", new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service did not answer in time." }), `${LEAD} The library service did not answer in time.`],
+    ["reached, with a sentence of its own", new ApiClientError(503, { code: "UNAVAILABLE", message: SETTINGS, reason: "background" }), SETTINGS],
+    ["reached, a missing resource", new ApiClientError(503, { code: "UNAVAILABLE", message: "The citation styles are not installed." }), "The citation styles are not installed."],
+    ["reached, with no message", new ApiClientError(503, { code: "UNAVAILABLE", message: "" }), LEAD],
+    ["reached, with no message and a reason code", new ApiClientError(503, { code: "UNAVAILABLE", message: "", reason: "closed" }), LEAD],
+  ])("%s", (_name, err, shown) => {
+    expect(errorText(err, "fallback")).toBe(shown);
+  });
+
+  it("a reason that is a code word is never shown, whatever the code", () => {
+    const codes: Array<[string, string, string]> = [
+      ["UNAVAILABLE", "The citation styles are not installed.", "background"],
+      ["CONFLICT", "This import is not running.", "finished"],
+      ["CONFLICT", "That change can no longer be chosen.", "allowed: none"],
+      ["READ_ONLY", "This library is open read-only, so nothing can be changed.", "locked-by-other-device"],
+      ["WORKER_UNAVAILABLE", "The media helper is not running.", "the media worker is not reachable (connect ECONNREFUSED)"],
+      ["TOOL_FAILED", "The tool could not be installed or updated.", "TOOL_INSTALL_FAILED"],
+      ["INTERNAL", "The media helper could not finish the job.", "speech-small"],
+    ];
+    for (const [code, message, reason] of codes) {
+      const shown = errorText(new ApiClientError(409, { code, message, reason }), "fallback");
+      expect(shown).not.toContain(reason);
+      expect(shown).toBe(errorText(new ApiClientError(409, { code, message }), "fallback"));
+    }
+  });
+
+  it("a reason that is a sentence for people is kept (a project's rule, a move's refusal)", () => {
+    const rule = "Capture method browser is not enabled for this project";
+    expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "This project's rules do not allow that.", reason: rule }), "fallback")).toBe(
+      `The project's rules don't allow this. This project's rules do not allow that. ${rule}`,
+    );
+    const move = "The destination folder is not empty; choose an empty folder";
+    expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "The library cannot be moved there.", reason: move }), "fallback")).toBe(
+      `The project's rules don't allow this. The library cannot be moved there. ${move}`,
+    );
+  });
+
+  // Every other code's lead as before: only UNAVAILABLE (reached, with a message) changed.
+  it.each([
+    ["POLICY_DENIED", "No.", "The project's rules don't allow this. No.", "The project's rules don't allow this."],
+    ["READ_ONLY", "No.", "This library is read-only, so nothing was changed.", "This library is read-only, so nothing was changed."],
+    ["LIBRARY_OFFLINE", "No.", "The library is offline, so nothing was changed. It reconnects when its drive returns. No.", "The library is offline, so nothing was changed. It reconnects when its drive returns."],
+    ["LIBRARY_CLOSED", "No.", "No.", LIBRARY_CLOSED_TEXT],
+    ["PROJECT_LOCKED", "No.", "This project is locked. Unlock it to continue.", "This project is locked. Unlock it to continue."],
+    ["UNAVAILABLE", "No.", "No.", "The library service could not be reached."],
+    ["RATE_LIMITED", "No.", "No.", "Too many attempts. Wait a moment, then try again."],
+    ["CONFLICT", "No.", "Something changed in the meantime. No.", "Something changed in the meantime."],
+    ["WORKER_UNAVAILABLE", "No.", "The media helper is not running yet. No.", "The media helper is not running yet."],
+    ["VALIDATION", "No.", "No.", "fallback"],
+    ["INTERNAL", "No.", "No.", "fallback"],
+  ])("%s, answered with and without a message", (code, message, withMessage, without) => {
+    expect(errorText(new ApiClientError(503, { code, message }), "fallback")).toBe(withMessage);
+    expect(errorText(new ApiClientError(503, { code, message: "" }), "fallback")).toBe(without);
+  });
+
+  it("anything that is not the service's error is the fallback", () => {
+    expect(errorText(new Error("boom"), "fallback")).toBe("fallback");
+  });
+});

@@ -1284,6 +1284,16 @@ describe("the list of paired browsers cannot be read (Task 68, Task 66 M8)", () 
     expect(await within(dialog).findByRole("alert")).toBeTruthy();
     expect(within(dialog).getByRole("alert").textContent).toMatch(/could not be set aside/);
   });
+
+  it("FR-779: a reset the service refused in its own words (503) says them alone: no “could not be reached”, no reason word", async () => {
+    server.use(...pairingService({ unreadable: true, resetFails: true }).handlers);
+    const user = userEvent.setup();
+    render(<ExtensionPairing api={makeApi()} />);
+    await user.click(await screen.findByRole("button", { name: RESET }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Reset the list" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("The list of paired browsers could not be set aside, so it was not reset.");
+  });
 });
 
 describe("the pairing screen: a first read of the list that never settles (FR-756, R584, R586)", () => {

@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 /** A service double: `appearanceUnreadable` / `fontsUnreadable` until the file is reset. */
-function setup(o: { appearanceUnreadable?: boolean; fontsUnreadable?: boolean; otherSaveError?: boolean; resetFails?: boolean } = {}) {
+function setup(o: { appearanceUnreadable?: boolean; fontsUnreadable?: boolean; otherSaveError?: boolean; resetFails?: boolean; resetReason?: string } = {}) {
   let cur: AppearanceSettings = structuredClone(DEFAULT_APPEARANCE);
   const state = { appearanceUnreadable: !!o.appearanceUnreadable, fontsUnreadable: !!o.fontsUnreadable, list: [BRILL] as Array<typeof BRILL>, resets: [] as unknown[] };
   const put = vi.fn(async (patch: Partial<AppearanceSettings>) => {
@@ -52,7 +52,7 @@ function setup(o: { appearanceUnreadable?: boolean; fontsUnreadable?: boolean; o
     if (method === "POST" && path === "/settings/reset") {
       state.resets.push(opts?.body);
       await new Promise((r) => setTimeout(r, 20));
-      if (o.resetFails) throw new ApiClientError(503, { code: "UNAVAILABLE", message: "The file could not be set aside, so nothing was reset." });
+      if (o.resetFails) throw new ApiClientError(503, { code: "UNAVAILABLE", message: "The file could not be set aside, so nothing was reset.", ...(o.resetReason ? { reason: o.resetReason } : {}) });
       if (opts?.body?.file === "fonts") {
         state.fontsUnreadable = false;
         state.list = [];
@@ -158,6 +158,16 @@ describe("the appearance settings cannot be read (Task 68)", () => {
     await user.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
     expect((await within(dialog).findByRole("alert")).textContent).toMatch(/could not be set aside/);
   });
+
+  it("FR-779: a reset the service refused in its own words (503) says them alone: no “could not be reached”, no reason word", async () => {
+    setup({ appearanceUnreadable: true, resetFails: true, resetReason: "appearance" });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("radio", { name: "Dark" }));
+    await user.click(await screen.findByRole("button", { name: RESET }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("The file could not be set aside, so nothing was reset.");
+  });
 });
 
 describe("the list of added fonts cannot be read (Task 68)", () => {
@@ -229,5 +239,14 @@ describe("the list of added fonts cannot be read (Task 68)", () => {
     await waitFor(() => expect(within(r).queryByRole("button", { name: RESET })).toBeNull());
     expect(within(r).getByRole("status").textContent).toMatch(/reset.*add your font files again/i);
     expect(document.activeElement).toBe(within(r).getByRole("heading", { name: "Your own font files" }));
+  });
+
+  it("FR-779: a list reset the service refused in its own words (503) says them alone: no “could not be reached”, no reason word", async () => {
+    setup({ fontsUnreadable: true, resetFails: true, resetReason: "fonts" });
+    const user = userEvent.setup();
+    await user.click(await within(await region()).findByRole("button", { name: RESET }));
+    const dialog = await screen.findByRole("dialog", { name: "Reset the list of added fonts?" });
+    await user.click(within(dialog).getByRole("button", { name: "Reset the list" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("The file could not be set aside, so nothing was reset.");
   });
 });

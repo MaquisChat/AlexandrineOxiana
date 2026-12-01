@@ -15,3 +15,28 @@ describe("errorText of the import screens (R441 a)", () => {
     expect(errorText(err)).toBe("That library has been closed, so nothing was changed.");
   });
 });
+
+describe("errorText of the import screens follows the one rule for an unavailable service (FR-779)", () => {
+  const LEAD = "The library service could not be reached.";
+
+  it.each([
+    ["not reached", new ApiClientError(0, { code: "UNAVAILABLE", message: LEAD }), LEAD],
+    ["given up at its time limit", new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service did not answer in time." }), `${LEAD} The library service did not answer in time.`],
+    ["reached, in its own words", new ApiClientError(503, { code: "UNAVAILABLE", message: "The folder did not answer. Try again when it is reachable." }), "The folder did not answer. Try again when it is reachable."],
+    ["reached, with no message", new ApiClientError(503, { code: "UNAVAILABLE", message: "" }), LEAD],
+  ])("%s", (_name, err, shown) => {
+    expect(errorText(err)).toBe(shown);
+  });
+
+  it("a reason that is a code word is never shown; one that is a sentence for people is", () => {
+    expect(errorText(new ApiClientError(409, { code: "CONFLICT", message: "This import is not running.", reason: "finished" }))).toBe(
+      "This cannot be done in the import's current state. This import is not running.",
+    );
+    expect(errorText(new ApiClientError(503, { code: "UNAVAILABLE", message: "The list of paired browsers could not be read, so it was not changed.", reason: "extension-pairings" }))).toBe(
+      "The list of paired browsers could not be read, so it was not changed.",
+    );
+    expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "This project's rules do not allow that.", reason: "Record a legal basis for identifiable data before storing it" }))).toBe(
+      "The project's rules do not allow this. This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)",
+    );
+  });
+});

@@ -419,7 +419,19 @@ describe("Bulk Import wizard", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The project's rules do not allow this.");
     expect(alert.textContent).toContain("Online lookup is not permitted in this project.");
-    expect(alert.textContent).toContain("governance: lookups.online = never");
+    expect(alert.textContent).not.toContain("governance: lookups.online = never");
+  });
+
+  it("FR-779: a scan refused by a 503 in the service's own words shows that sentence alone, the whole alert", async () => {
+    const { http, HttpResponse } = await import("msw");
+    const { user } = setup({
+      extra: [http.post("http://127.0.0.1:4100/projects/:id/import/dry-run", () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The folder did not answer. Try again when it is reachable.", reason: "closed" } }, { status: 503 }))],
+    });
+    await screen.findByRole("option", { name: "Thesis" });
+    await user.click(screen.getByRole("radio", { name: "Folder" }));
+    await user.type(screen.getByRole("textbox", { name: "Folder path" }), "/data/papers");
+    await user.click(screen.getByRole("button", { name: "Scan" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("The folder did not answer. Try again when it is reachable.");
   });
 
   describe("the scanned choice (R115 I2)", () => {

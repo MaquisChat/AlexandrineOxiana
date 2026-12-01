@@ -727,6 +727,29 @@ describe("keeping the Mac awake, on the optional tools screen (whole channels, T
       expect(document.activeElement).toBe(within(section).getByRole("button", { name: OPENER }));
       expect(within(section).queryByText("The setting for keeping this Mac awake was reset.")).toBeNull();
     });
+
+    it("FR-779: a reset the service refused in its own words (503) says them alone: no “could not be reached”, no reason word", async () => {
+      const route = resetRoute(() => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The setting could not be set aside, so it was not reset.", reason: "background" } }, { status: 503 }));
+      const { section } = await refusedOnce([route.handler]);
+      await userEvent.click(within(section).getByRole("button", { name: OPENER }));
+      const dialog = await screen.findByRole("dialog", { name: DIALOG });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Reset the setting" }));
+      expect((await within(dialog).findByRole("alert")).textContent).toBe("The setting could not be set aside, so it was not reset.");
+    });
+
+    it("FR-779: a change refused by another 503 in the service's own words shows that sentence alone, the whole alert", async () => {
+      const answer = () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The appearance settings could not be read, so they were not changed.", reason: "appearance" } }, { status: 503 });
+      const m = mockBackground({ noEvents: true, settingsAnswer: answer }, BASE);
+      server.use(...m.handlers);
+      await shown(toolsService(), { background: backgroundApi(makeClient()) });
+      const section = screen.getByRole("region", { name: SECTION });
+      const box = (await within(section).findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+      await waitFor(() => expect(box.disabled).toBe(false));
+      await userEvent.click(box);
+      const alert = await within(section).findByRole("alert");
+      await waitFor(() => expect(box.disabled).toBe(false));
+      expect(alert.textContent).toBe("The appearance settings could not be read, so they were not changed.");
+    });
   });
 
   it("each group of tools is a region named by its heading (its label points at an id without spaces) (R684)", async () => {
