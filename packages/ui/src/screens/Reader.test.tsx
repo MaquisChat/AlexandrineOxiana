@@ -1694,3 +1694,218 @@ describe("ReaderScreen: highlights drawn in place (Task R8)", () => {
     });
   });
 });
+
+/**
+ * FR-795 (R796 ruling 21): the library's folder gone while the reader is shown. The service answers every request 503
+ * LIBRARY_OFFLINE (S6) and says the folder gone in `library.state`'s `libraryFolder`; once the same library is open
+ * again, its state comes with the same id, read-write, and no `libraryFolder`.
+ */
+describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 ruling 21)", () => {
+  const LIB = { libraryId: "lib-1", name: "Thesis library", mode: "read-write" };
+  const OPEN_STATE = { open: true, ...LIB, integrityWarnings: [], projectWarnings: {} };
+  const GONE_STATE = { ...OPEN_STATE, mode: "read-only", readOnlyReason: "offline", libraryFolder: { lockWaiting: false, gone: true } };
+  const S6 = "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.";
+  const offline = () => serviceError(503, "LIBRARY_OFFLINE", S6) as unknown as Response;
+  /** The part of the file only fetched later (the pages from `LATE_PAGE` on need it). */
+  const LATE = 2048;
+  const LATE_PAGE = 6;
+  const note: AnnotationRecord = {
+    id: "n1",
+    sourceId: "s1",
+    kind: "highlight",
+    pdfAnchors: [{ id: "n1-a", assetId: "a1", page: 1, rects: [{ x: 50, y: 698, w: 100, h: 10 }], sortIndex: "00000|000000|00000", sortIndexDerived: false }],
+    otherAnchorKinds: [],
+    quote: "Words of page 1",
+    colorName: "blue",
+    imported: false,
+    author: "me",
+    createdAt: "2026-11-13T10:00:00Z",
+  };
+
+  /**
+   * The service: the document's first part always; its later part as `late()` says (a 206, or a refusal). GET /projects
+   * as `projects()` says. Every request for the later part and every note saved are counted.
+   */
+  function serveGone(o: { late: () => "ok" | Response; projects: () => Response }) {
+    const events = eventStream();
+    const lateAsked: number[] = [];
+    const saved: unknown[] = [];
+    server.use(
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: LIB })),
+      http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(SOURCE_FILE)),
+      http.get(url("/projects"), () => o.projects()),
+      http.get(url("/events"), () => events.response()),
+      http.get(url(DOC), ({ request }) => {
+        const m = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "")!;
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), 4095);
+        if (start >= LATE) {
+          lateAsked.push(start);
+          const answer = o.late();
+          if (answer !== "ok") return answer;
+        }
+        return new HttpResponse(new Uint8Array(end - start + 1), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-${end}/4096` } });
+      }),
+      http.patch(url("/projects/:id/sources/:sid/annotations/:aid"), async ({ request }) => {
+        const body = (await request.json()) as { body: string | null };
+        saved.push(body);
+        return HttpResponse.json({ ...note, body: body.body });
+      }),
+    );
+    serveAnnotations([note]);
+    return { events, lateAsked, saved };
+  }
+
+  const plainProject = () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted: false, unlocked: true }] }) as unknown as Response;
+
+  /**
+   * A stand-in document of 10 pages whose pages from LATE_PAGE on need the later part of the file, as pdf.js would: the
+   * first time such a page is asked for, the transport is asked for that part, and the page waits until it is handed.
+   */
+  function openGoneRoute() {
+    const f = fakeHandle(10, {
+      text: (n) => [{ str: `Words of page ${n}`, dir: "ltr", transform: [10, 0, 0, 10, 50, 700], width: 100, height: 10, fontName: "f1", hasEOL: false }],
+    });
+    const handed: number[] = [];
+    let transport: { requestDataRange(b: number, e: number): void } | undefined;
+    let lateIn: () => void = () => {};
+    const lateHanded = new Promise<void>((r) => (lateIn = r));
+    let lateWanted = false;
+    const doc = f.handle.doc as unknown as { getPage(n: number): Promise<unknown> };
+    const getPage = doc.getPage.bind(doc);
+    doc.getPage = async (n: number) => {
+      if (n >= LATE_PAGE) {
+        if (!lateWanted) {
+          lateWanted = true;
+          transport!.requestDataRange(LATE, 4096);
+        }
+        await lateHanded;
+      }
+      return getPage(n);
+    };
+    openPdf.mockImplementationOnce(async (o: { transport: { requestDataRange(b: number, e: number): void; onDataRange(b: number, c: Uint8Array): void } }) => {
+      // As openPdf does: the transport's first failed range fails the handle.
+      onRangeFailure(o.transport as never, (e) => f.fail(toPdfOpenError(e)));
+      transport = o.transport;
+      o.transport.onDataRange = (begin: number) => {
+        handed.push(begin);
+        if (begin === LATE) lateIn();
+      };
+      return f.handle;
+    });
+    window.history.replaceState(null, "", "/reader?project=p1&source=s1");
+    const r = render(<ReaderRoute client={testClient()} loc={{ pathname: "/reader", search: "?project=p1&source=s1" }} />);
+    return { f, r, handed, askLate: () => transport!.requestDataRange(LATE, 4096) };
+  }
+
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("a range refused LIBRARY_OFFLINE while the folder is said gone keeps the reader and the note being typed, with its focus; once the library is open again the range is read and the note can be saved", async () => {
+    let gone = false;
+    const svc = serveGone({ late: () => (gone ? offline() : "ok"), projects: () => (gone ? offline() : plainProject()) });
+    const { f, r, handed, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    svc.events.send("library.state", OPEN_STATE);
+    // The note is being typed.
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+    const area = screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement;
+    await user.type(area, "Half a thought about page 1");
+    expect(document.activeElement).toBe(area);
+
+    // The folder goes: the state says so, and a later part of the file is refused with S6.
+    gone = true;
+    svc.events.send("library.state", GONE_STATE);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+    await flush();
+    // Nothing ended: the reader, its drawn page, the note and its focus are all there.
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(screen.getByRole("region", { name: "Page 1 of 10" })).toBeTruthy();
+    expect(r.container.querySelector('[data-page-number="1"] canvas')).not.toBeNull();
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Note" }));
+    expect(screen.queryByText(S6)).toBeNull();
+    expect(handed).not.toContain(LATE);
+    // Typing goes on while it is gone; nothing is asked again of the file meanwhile.
+    await user.type(screen.getByRole("textbox", { name: "Note" }), ", and more");
+    expect(svc.lateAsked).toHaveLength(1);
+
+    // The same library open again (T6's adoption: same id, read-write, no libraryFolder).
+    gone = false;
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(LATE));
+    expect(svc.lateAsked).toHaveLength(2);
+    await waitFor(() => expect(screen.queryByText(SENTENCES.readOnly)).toBeNull());
+    expect(f.destroy).not.toHaveBeenCalled();
+    const kept = screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement;
+    expect(kept.value).toBe("Half a thought about page 1, and more");
+    expect(document.activeElement).toBe(kept);
+    // And it can be saved.
+    await user.click(screen.getByRole("button", { name: "Save note" }));
+    await waitFor(() => expect(svc.saved).toEqual([{ body: "Half a thought about page 1, and more" }]));
+  });
+
+  it("a page that cannot be drawn while the folder is gone stays an empty page box, with nothing new said; once the library is open again it is drawn, at the page where the person was", async () => {
+    let gone = false;
+    const svc = serveGone({ late: () => (gone ? offline() : "ok"), projects: () => (gone ? offline() : plainProject()) });
+    const { f, r } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    gone = true;
+    // Here the folder is said gone by a `source.wait` frame of its own (as T5 sends it), after the read-only state.
+    const { libraryFolder: _folder, ...readOnlyState } = GONE_STATE;
+    svc.events.send("library.state", readOnlyState);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    svc.events.send("source.wait", { libraryFolder: GONE_STATE.libraryFolder });
+    await flush();
+    const text = () => r.container.querySelector(".ao-reader-area")!.textContent;
+    // The person goes to a page whose part of the file has not been read.
+    const field = screen.getByRole("spinbutton", { name: "Page" }) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: String(LATE_PAGE) } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+    await flush();
+    const box = r.container.querySelector<HTMLElement>(`[data-page-number="${LATE_PAGE}"]`)!;
+    expect(box.getAttribute("role")).toBe("group");
+    expect(box.querySelector("canvas")).toBeNull();
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(f.destroy).not.toHaveBeenCalled();
+    // Nothing new is said: the area holds only the words of the pages drawn (the far ones let go as ever).
+    expect(text()).toMatch(/^(Words of page \d+)*$/);
+    expect(screen.queryByText(S6)).toBeNull();
+
+    gone = false;
+    svc.events.send("library.state", OPEN_STATE);
+    await screen.findByRole("region", { name: `Page ${LATE_PAGE} of 10` });
+    expect((screen.getByRole("spinbutton", { name: "Page" }) as HTMLInputElement).value).toBe(String(LATE_PAGE));
+    expect(f.destroy).not.toHaveBeenCalled();
+  });
+
+  it("LIBRARY_OFFLINE while the folder is NOT said gone ends the document as before", async () => {
+    const svc = serveGone({ late: () => offline(), projects: plainProject });
+    const { f, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    svc.events.send("library.state", OPEN_STATE);
+    // Read-only for another reason: no `libraryFolder`.
+    svc.events.send("library.state", { ...OPEN_STATE, mode: "read-only", readOnlyReason: "offline" });
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await expectState("PDF not shown", "This PDF could not be opened.");
+    expect(f.destroy).toHaveBeenCalled();
+  });
+
+  it("any other failure while the folder is said gone ends the document as before", async () => {
+    let gone = false;
+    const svc = serveGone({ late: () => (gone ? (HttpResponse.error() as unknown as Response) : "ok"), projects: () => (gone ? offline() : plainProject()) });
+    const { f, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    gone = true;
+    svc.events.send("library.state", GONE_STATE);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await expectState("Library service not reachable", SENTENCES.unreachable);
+    expect(f.destroy).toHaveBeenCalled();
+  });
+});

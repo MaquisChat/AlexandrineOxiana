@@ -19,6 +19,9 @@
  * the failure's sentence and "Open again", which opens the file from its first byte. Leaving the
  * screen destroys the document too; an answer that arrives after the screen moved on (another
  * opening, unmounted) is dropped (a document opened late is destroyed at once).
+ * FR-795 (R796 ruling 21): the one exception is a range refused 503 LIBRARY_OFFLINE while the route says the library's
+ * folder is gone (`folderGone`): it is not a failure; it waits for the folder to be back and is then asked for again,
+ * so the document, what is drawn, the annotation list and a note being typed stay as they are.
  *
  * Read-only library: a notice says so; no control that makes or changes anything is enabled (the
  * making controls come with Tasks R9 to R11 and read `readOnly`).
@@ -195,6 +198,12 @@ export interface ReaderScreenProps {
    * opening is given up ("did not answer in time"); an answer that has begun is never cut, however slowly it arrives.
    */
   firstReadMs?: number;
+  /**
+   * FR-795 (R796 ruling 21): the service says the library's folder is gone (`libraryFolder.gone`). While it does, a part
+   * of the open document refused 503 LIBRARY_OFFLINE does not end the document: it waits, and is asked for again once
+   * this turns false (the same library open again); what is drawn, the annotation list and a note being typed stay.
+   */
+  folderGone?: boolean;
 }
 
 type Phase =
@@ -204,6 +213,8 @@ type Phase =
   | { kind: "failed"; state: ReaderStateKind; sentence: string; attempt: number };
 
 const isAbort = (e: unknown) => e instanceof Error && e.name === "AbortError";
+/** FR-795: the service's refusal while the library's folder is gone (S6). */
+const isLibraryOffline = (e: unknown) => e instanceof ApiClientError && e.code === "LIBRARY_OFFLINE";
 /**
  * A range that never got an answer: the client's own "could not be reached" (status 0, UNAVAILABLE).
  * A range whose answer began and then broke off (status 0, INTERNAL: the same test as the move's
@@ -241,7 +252,7 @@ export const FIND_NOT_CARRIED = "Your search was not carried over, so all annota
 /** Said when the annotation the address names is not in the source (Task R12). */
 export const ANNOTATION_GONE = "That highlight or note is no longer there.";
 
-export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, firstReadMs = FIRST_READ_TIMEOUT_MS }: ReaderScreenProps) {
+export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, firstReadMs = FIRST_READ_TIMEOUT_MS, folderGone = false }: ReaderScreenProps) {
   // R470 b: a look makes nothing — every making path sees a read-only reader with no file of the source.
   const assetId = look ? undefined : storedAssetId;
   const readOnly = libraryReadOnly || look !== undefined;
@@ -278,6 +289,35 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
     b === prevButton.current ? nextButton.current : b === nextButton.current ? prevButton.current : b === zoomOutButton.current ? zoomInButton.current : b === zoomInButton.current ? zoomOutButton.current : null;
   const apiRef = useRef(api);
   apiRef.current = api;
+  /** FR-795: whether the folder is said gone now, and the parts of the file waiting for it to be back. */
+  const goneRef = useRef(folderGone);
+  goneRef.current = folderGone;
+  const waitingForFolder = useRef(new Set<() => void>());
+  useEffect(() => {
+    if (folderGone) return;
+    const waiting = [...waitingForFolder.current];
+    waitingForFolder.current.clear();
+    for (const w of waiting) w();
+  }, [folderGone]);
+  /** Settles once the folder is no longer said gone; rejects (AbortError) if `signal` aborts first (the document ended). */
+  const folderBack = useCallback(
+    (signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) return reject(new DOMException("The document ended.", "AbortError"));
+        if (!goneRef.current) return resolve();
+        const back = () => {
+          signal?.removeEventListener("abort", stop);
+          resolve();
+        };
+        const stop = () => {
+          waitingForFolder.current.delete(back);
+          reject(new DOMException("The document ended.", "AbortError"));
+        };
+        waitingForFolder.current.add(back);
+        signal?.addEventListener("abort", stop, { once: true });
+      }),
+    [],
+  );
   /** The source's annotations, as listed for the document open now (R8); none before the answer. */
   const [annotations, setAnnotations] = useState<AnnotationRecord[] | undefined>(undefined);
   const [annotationsError, setAnnotationsError] = useState<string | undefined>(undefined);
@@ -356,7 +396,20 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       // FR-756: while the document opens ("Opening the PDF…"), each part asked for is given up if its answer has not
       // BEGUN within the limit; one whose answer has begun is never cut (a large file may arrive slowly). Once open, no limit.
       let opening = true;
-      const range = (start: number, end: number, signal?: AbortSignal) => (opening ? answerWithin((s, answered) => ask(start, end, s, answered), firstReadMs, signal) : ask(start, end, signal));
+      // FR-795 (R796 ruling 21): once open, a part refused LIBRARY_OFFLINE while the folder is said gone waits for it to be
+      // back, then is asked for again; pdf.js meanwhile only waits (a page that needs it stays an empty box). Any other
+      // failure, or that refusal with the folder not said gone, fails the range as before.
+      const askOpen = async (start: number, end: number, signal?: AbortSignal) => {
+        for (;;) {
+          try {
+            return await ask(start, end, signal);
+          } catch (e) {
+            if (!isLibraryOffline(e) || !goneRef.current || signal?.aborted) throw e;
+            await folderBack(signal);
+          }
+        }
+      };
+      const range = (start: number, end: number, signal?: AbortSignal) => (opening ? answerWithin((s, answered) => ask(start, end, s, answered), firstReadMs, signal) : askOpen(start, end, signal));
       const g = ++gen.current;
       abort.current?.abort();
       close();
@@ -398,7 +451,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
         fail(stateOf(err, lastRangeError));
       }
     },
-    [assetId, projectId, sourceId, close, fail, firstReadMs],
+    [assetId, projectId, sourceId, close, fail, firstReadMs, folderBack],
   );
 
   // Letting go of the document (the screen goes, the file changes) happens in a LAYOUT effect's

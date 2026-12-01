@@ -32,6 +32,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { allOrCancel, FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { libraryApi, type Asset, type LibraryState, type ProjectSummary, type SourceAvailability } from "../api/library";
+import { libraryFolderOf } from "../api/sourceWait";
 import { readerApi, type AnnotationRecord } from "../api/reader";
 import { isReadablePdf } from "../components/ReaderLink";
 import { UserText } from "../components/UserText";
@@ -142,6 +143,12 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   const words = find?.key === key ? find.words : undefined;
   /** Moves on with "Open again" on the route's own failure: the source is read again. */
   const [attempt, setAttempt] = useState(0);
+  /**
+   * FR-795 (R796 ruling 21): the service says the library's folder is gone (`libraryFolder.gone`, in `library.state` and
+   * in `source.wait` frames of its own); the screen then keeps the document while a part of it is refused. Kept through a
+   * lost stream: the next stream's first state says it again.
+   */
+  const [folderGone, setFolderGone] = useState(false);
   /** Asks, while the reader is shown, whether its project is still there and unlocked (R8: the screen's list answered 404). */
   const askNow = useRef<(() => void) | undefined>(undefined);
 
@@ -312,8 +319,15 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           // FR-756 (R597): a stream not opened within the limit is closed and, after the pause below, opened afresh; the
           // service sends the library's state first on every opening, which asks the project question again.
           for await (const e of library.events({ signal: ac.signal, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
-            if (e.type !== "library.state" || !e.data || typeof e.data !== "object") continue;
-            const d = e.data as LibraryState;
+            if (!e.data || typeof e.data !== "object") continue;
+            if (e.type === "source.wait") {
+              const w = e.data as { libraryFolder?: unknown };
+              if ("libraryFolder" in w) setFolderGone(libraryFolderOf(w.libraryFolder)?.gone === true);
+              continue;
+            }
+            if (e.type !== "library.state") continue;
+            const d = e.data as LibraryState & { libraryFolder?: unknown };
+            setFolderGone(d.open !== false && libraryFolderOf(d.libraryFolder)?.gone === true);
             if (d.open === false || (d.libraryId !== undefined && d.libraryId !== watching)) return end("closed");
             if (d.mode) {
               const readOnly = d.mode !== "read-write";
@@ -446,6 +460,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           {...(availability ? { availability } : {})}
           onProjectInDoubt={() => askNow.current?.()}
           firstReadMs={firstReadMs}
+          folderGone={folderGone}
         />
       ) : (
         <ReaderStateView heading="No PDF" sentence="This source has no PDF that can be shown here." />
