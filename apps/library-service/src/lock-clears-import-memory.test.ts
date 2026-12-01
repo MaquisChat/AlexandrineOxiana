@@ -18,6 +18,7 @@ import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { bulkSpaceSeams, deviceDeps, folderAdapter, rememberedScanKeysOf, type BatchHandle, type Deps } from "@ao/library";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import { findBatch, type BatchRecord } from "../../../packages/library/src/import/bulk/batch.js";
 import { createService, type LibraryService } from "./server.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -395,4 +396,231 @@ describe("R715: at a close of the library, its projects' remembered dry runs are
     expect(again.status, again.body).toBe(200);
     expect(rememberedScanKeysOf(c)).toHaveLength(1);
   });
+});
+
+/**
+ * R716 (I1): "Cancel import" on a batch the screen shows as "Paused." that has no run in memory (its run was let go at
+ * the project's lock, or at a close of the library) is answered as a cancel of a running batch is answered, and leaves
+ * the batch's record exactly as that cancel leaves it — a governed, audited change from the saved record.
+ */
+describe("R716: a paused batch with no run in memory is cancelled from its record", () => {
+  const repoOf = () => svc.state.session!.repo as unknown as Parameters<typeof findBatch>[0];
+  /** No approvals outside the folder: the record then holds nothing keyed by the batch's own secret. */
+  const plainSrc = (src: Awaited<ReturnType<typeof papers>>) => ({ ...src, approveOutside: { folders: [], files: [] } });
+  const cancel = (batchId: string) => call({ method: "POST", url: `/imports/${batchId}/cancel` });
+  const resume = (batchId: string) => call({ method: "POST", url: `/imports/${batchId}/resume` });
+  const record = async (pid: string, batchId: string): Promise<BatchRecord> => (await findBatch(repoOf(), pid, batchId))!;
+  /** A record with only its ids and times left out (the created sources are ids: their number is kept). */
+  const comparable = (r: BatchRecord) => {
+    const { id: _id, projectId: _p, startedAt: _s, finishedAt, secret: _secret, createdSourceIds, ...rest } = r;
+    return { ...rest, finished: typeof finishedAt === "string", created: createdSourceIds.length };
+  };
+  /** The report with only its ids and times left out. */
+  const reportOf = async (batchId: string) => {
+    const r = await call({ url: `/imports/${batchId}/report` });
+    expect(r.status, r.body).toBe(200);
+    const { batchId: _b, startedAt: _s, finishedAt, pendingReview, ...rest } = r.json;
+    return { ...rest, finished: typeof finishedAt === "string", pendingReview: (pendingReview as Array<{ reasons: unknown }>).map((p) => p.reasons) };
+  };
+  const auditOf = async (pid: string) => (await svc.state.session!.repo.readAudit(pid, { limit: 1000 })).events;
+
+  /** Holds the project's next save of a batch record until released (the save a cancel or a resume makes first). */
+  function holdSave(pid: string): { reached: Promise<void>; release: () => void } {
+    const repo = svc.state.session!.repo as unknown as { mutate: (...a: unknown[]) => Promise<unknown> };
+    const own = Object.hasOwn(repo, "mutate");
+    const orig = repo.mutate;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    const restore = () => {
+      if (own) repo.mutate = orig;
+      else delete (repo as { mutate?: unknown }).mutate;
+    };
+    onTestFinished(() => {
+      release();
+      restore();
+    });
+    repo.mutate = function (this: unknown, ...a: unknown[]) {
+      if ((a[3] as { op?: string } | undefined)?.op !== "import.batch.save" || a[0] !== pid) return orig.apply(this, a);
+      restore();
+      reach();
+      return gate.then(() => orig.apply(this, a));
+    };
+    return { reached, release };
+  }
+
+  it(
+    "encrypted project: paused after an item, locked and unlocked, Cancel answers as for a running batch; the record is the one a running batch's cancel leaves; audited",
+    async () => {
+      await library();
+      const a = await project("Sealed A", true);
+      const b = await project("Sealed B", true);
+      const src = plainSrc(await papers("Maria Lopez", 3));
+      // B: the same folder, paused, cancelled with its run in memory (the running batch's own cancel).
+      const hB = await pausedBatch(b, src);
+      const endB = batchEnd(hB.batchId);
+      const cancelB = await cancel(hB.batchId);
+      expect(cancelB.status, cancelB.body).toBe(200);
+      expect(cancelB.json).toEqual({ batchId: hB.batchId, action: "cancel" });
+      const eventB = await endB;
+      expect(eventB.data.state).toBe("cancelled");
+
+      // A: paused, its run let go at the lock, then unlocked.
+      const hA = await pausedBatch(a, src);
+      await lock(a);
+      expect((await hA.done).state).toBe("paused");
+      await unlock(a);
+      expect(svc.state.session!.batches.has(hA.batchId)).toBe(false);
+      expect(await listed(a, hA.batchId)).toBe("paused");
+      const auditBefore = (await auditOf(a)).length;
+      // Pause keeps today's answer (the screen offers no Pause for a paused batch), and writes nothing.
+      const pause = await call({ method: "POST", url: `/imports/${hA.batchId}/pause` });
+      expect(pause.status).toBe(409);
+      expect(pause.json.error).toEqual({ code: "CONFLICT", message: "This import is not running.", reason: "paused" });
+      expect((await auditOf(a)).length).toBe(auditBefore);
+
+      const cancelA = await cancel(hA.batchId);
+      expect(cancelA.status, cancelA.body).toBe(200);
+      expect(cancelA.json).toEqual({ batchId: hA.batchId, action: "cancel" });
+      expect(await listed(a, hA.batchId)).toBe("cancelled");
+
+      const recA = await record(a, hA.batchId);
+      const recB = await record(b, hB.batchId);
+      expect(recA.state).toBe("cancelled");
+      expect(comparable(recA)).toEqual(comparable(recB));
+      expect(recA.counts.created + recA.counts.needsReview).toBe(1);
+      expect(await reportOf(hA.batchId)).toEqual(await reportOf(hB.batchId));
+      expect(await sourceCount(a)).toBe(await sourceCount(b));
+      // Audited: the batch's end, as a run's end records it.
+      const events = await auditOf(a);
+      expect(events.length).toBeGreaterThan(auditBefore);
+      expect(events.find((e) => e.action === "import.batch")?.details).toMatchObject({ batchId: hA.batchId, state: "cancelled" });
+      // Still resumable, as a cancelled run's batch is.
+      expect(await listed(b, hB.batchId)).toBe("cancelled");
+    },
+    60_000,
+  );
+
+  it(
+    "Cancel's answer and event are those of a running batch's cancel",
+    async () => {
+      await library();
+      const a = await project("Sealed A", true);
+      const b = await project("Sealed B", true);
+      const src = plainSrc(await papers("Maria Lopez", 3));
+      const hB = await pausedBatch(b, src);
+      const endB = batchEnd(hB.batchId);
+      expect((await cancel(hB.batchId)).status).toBe(200);
+      const eventB = await endB;
+      const hA = await pausedBatch(a, src);
+      await lock(a);
+      await hA.done;
+      await unlock(a);
+      const endA = batchEnd(hA.batchId);
+      const r = await cancel(hA.batchId);
+      expect(r.status, r.body).toBe(200);
+      expect(r.json).toEqual({ batchId: hA.batchId, action: "cancel" });
+      const eventA = await endA;
+      expect({ ...eventA.data, batchId: "", projectId: "" }).toEqual({ ...eventB.data, batchId: "", projectId: "" });
+    },
+    60_000,
+  );
+
+  it(
+    "after a close and reopen of the library (the older gap): the same answer, the same record, audited",
+    async () => {
+      await library();
+      const c = await project("Open C", false);
+      const d = await project("Open D", false);
+      const src = plainSrc(await papers("Ana Silva", 3));
+      const hD = await pausedBatch(d, src);
+      const endD = batchEnd(hD.batchId);
+      expect((await cancel(hD.batchId)).status).toBe(200);
+      expect((await endD).data.state).toBe("cancelled");
+      const hC = await pausedBatch(c, src);
+      expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      expect((await hC.done).state).toBe("paused");
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+      expect(await listed(c, hC.batchId)).toBe("paused");
+      const auditBefore = (await auditOf(c)).length;
+      const endC = batchEnd(hC.batchId);
+      const r = await cancel(hC.batchId);
+      expect(r.status, r.body).toBe(200);
+      expect(r.json).toEqual({ batchId: hC.batchId, action: "cancel" });
+      expect((await endC).data.state).toBe("cancelled");
+      expect(await listed(c, hC.batchId)).toBe("cancelled");
+      expect(comparable(await record(c, hC.batchId))).toEqual(comparable(await record(d, hD.batchId)));
+      expect(await reportOf(hC.batchId)).toEqual(await reportOf(hD.batchId));
+      const events = await auditOf(c);
+      expect(events.length).toBeGreaterThan(auditBefore);
+      expect(events.find((e) => e.action === "import.batch")?.details).toMatchObject({ batchId: hC.batchId, state: "cancelled" });
+    },
+    60_000,
+  );
+
+  it(
+    "a locked project's paused batch: the cancel is refused as every request about a locked project's batch is, and nothing is written",
+    async () => {
+      await library();
+      const a = await project("Sealed A", true);
+      const hA = await pausedBatch(a, plainSrc(await papers("Maria Lopez", 3)));
+      await lock(a);
+      expect((await hA.done).state).toBe("paused");
+      const r = await cancel(hA.batchId);
+      expect(r.status, r.body).toBe(404);
+      expect(r.json.error).toEqual({ code: "NOT_FOUND", message: "That import was not found." });
+      await unlock(a);
+      expect(await listed(a, hA.batchId)).toBe("paused");
+      expect((await record(a, hA.batchId)).state).toBe("paused");
+    },
+    60_000,
+  );
+
+  it(
+    "a cancel and a resume at once: the one that comes first wins, the other is refused; nothing is imported after a cancel that won",
+    async () => {
+      await library();
+      const a = await project("Sealed A", true);
+      const b = await project("Sealed B", true);
+      const src = plainSrc(await papers("Maria Lopez", 3));
+
+      // The cancel first: held at its save, the resume comes.
+      const hA = await pausedBatch(a, src);
+      await lock(a);
+      await hA.done;
+      await unlock(a);
+      const heldA = holdSave(a);
+      const cancelling = cancel(hA.batchId);
+      await heldA.reached;
+      const lost = await resume(hA.batchId);
+      expect(lost.status, lost.body).toBe(409);
+      expect(lost.json.error).toEqual({ code: "CONFLICT", message: "This import is already running." });
+      heldA.release();
+      const won = await cancelling;
+      expect(won.status, won.body).toBe(200);
+      expect(won.json).toEqual({ batchId: hA.batchId, action: "cancel" });
+      expect(await listed(a, hA.batchId)).toBe("cancelled");
+      expect(svc.state.session!.batches.has(hA.batchId)).toBe(false);
+      expect(await sourceCount(a)).toBe(1);
+
+      // The resume first: held at its save, the cancel comes.
+      const hB = await pausedBatch(b, src);
+      await lock(b);
+      await hB.done;
+      await unlock(b);
+      const heldB = holdSave(b);
+      const resuming = resume(hB.batchId);
+      await heldB.reached;
+      const lostB = await cancel(hB.batchId);
+      expect(lostB.status, lostB.body).toBe(409);
+      expect(lostB.json.error).toEqual({ code: "CONFLICT", message: "This import is already running." });
+      const endB = batchEnd(hB.batchId);
+      heldB.release();
+      expect((await resuming).status).toBe(200);
+      expect((await endB).data.state).toBe("finished");
+      expect(await sourceCount(b)).toBe(3);
+    },
+    60_000,
+  );
 });

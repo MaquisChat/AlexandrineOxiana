@@ -162,6 +162,15 @@ export function registerImport(app: FastifyInstance, ctx: Ctx): void {
       const listed = (await s.bulk.listBatches(projectId)).find((b) => b.batchId === batchId);
       const shown = listed?.state;
       if (action !== "cancel" && listed?.origin === "zotero-sync") throw new ApiError(409, "CONFLICT", ZOTERO_SYNC_SENTENCES.belongsToSync);
+      // R716 (I1): a batch the screen shows as paused (paused or interrupted on disk) with no run in memory — let go at
+      // its project's lock, or at a close of the library — is cancelled from its record, ending as a running batch's
+      // own cancel ends it; answered, and told to the screen, as that cancel is.
+      if (action === "cancel" && (shown === "paused" || shown === "interrupted")) {
+        const r = await s.bulk.cancelSavedBatch(projectId, batchId);
+        state.events.publish("import.progress", { batchId, projectId, state: r.state, counts: r.counts });
+        if (state.session === s) state.publishState();
+        return { batchId, action };
+      }
       if (action !== "resume") throw new ApiError(409, "CONFLICT", "This import is not running.", shown);
       if (shown === "finished" || shown === "undone") throw new ApiError(409, "CONFLICT", "This import has already finished.", shown);
       // Not while an import or sync of the same Zotero library runs (R250 a): claimed in this same step.
