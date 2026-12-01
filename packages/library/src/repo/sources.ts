@@ -957,7 +957,8 @@ export async function relinkLinkedAsset(
       // Re-check inside the mutation: the file may have changed since the caller matched it.
       const abs = core.abs(libraryRelativePath);
       const fst = await fsp.lstat(abs).catch(() => null);
-      if (!fst?.isFile() || (await sha256File(abs)).sha256 !== before.sha256) throw new LinkedContentChangedError(libraryRelativePath);
+      // FR-780 (R717): read inside the change, so given up under a stop once the file has given nothing for the limit.
+      if (!fst?.isFile() || (await sha256File(abs, { stop: tx.sourceStop(), rule: "when-stalled" })).sha256 !== before.sha256) throw new LinkedContentChangedError(libraryRelativePath);
       const after: Asset = {
         ...before,
         path: libraryRelativePath,

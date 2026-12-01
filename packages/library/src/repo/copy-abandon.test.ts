@@ -5,17 +5,17 @@
  * destination, no marker, no audit event. The copy is held by the seam `sourceTest.before("copy")`; the stall limit
  * runs on a manual clock. A change with no source read is never cut (R379, R247 d).
  */
-import { readFile, readdir } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import type { Project } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
-import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "../export/test-kit.js";
-import { SourceAbandonedError, currentSourceStop, sourceTest, withSourceStop, type SourceClock } from "../fs/source-stop.js";
+import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../export/test-kit.js";
+import { SourceAbandonedError, currentSourceStop, sourceTest, withSourceStop, type SourceClock, type SourceStep } from "../fs/source-stop.js";
 import { openLibrary } from "../library.js";
 import { LibraryClosedError, ProjectLockedError } from "./errors.js";
 import { openLine } from "./io.js";
-import { importChange, projectDataKey } from "./repo.js";
+import { importChange, projectDataKey, relinkLinkedAsset } from "./repo.js";
 import { PURPOSE_CHANGES } from "./sealed-purposes.js";
 import { openTestRepo } from "./testing.js";
 import { pendingMarkers } from "./txn.js";
@@ -73,19 +73,34 @@ afterEach(async () => {
  * it go (also when the test ends, and before `afterEach` closes the library).
  */
 function holdCopyOf(path: string): { reached: Promise<void>; release: () => void; released: () => boolean } {
+  return holdAt("copy", path);
+}
+
+/** As `holdCopyOf`, for any step of the seam. */
+function holdAt(step: SourceStep, path: string): { reached: Promise<void>; release: () => void; released: () => boolean } {
   let release!: () => void;
   let wasReleased = false;
   const gate = new Promise<void>((r) => (release = () => ((wasReleased = true), r())));
   let reach!: () => void;
   const reached = new Promise<void>((r) => (reach = r));
-  sourceTest.before = async (step, p) => {
-    if (step !== "copy" || p !== path) return;
+  sourceTest.before = async (st, p) => {
+    if (st !== step || p !== path) return;
     reach();
     await gate;
   };
   onTestFinished(() => release());
   letGoBeforeClose.push(() => release());
   return { reached, release: () => release(), released: () => wasReleased };
+}
+
+/** Rejects (a failure bound only) if `p` does not settle within `ms`. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`${what} did not happen within ${ms} ms`)), ms)))]);
+  } finally {
+    clearTimeout(t);
+  }
 }
 
 const folderOf = (p: Project) => join(kit.lib.root, kit.repo.getProject(p.id).folder);
@@ -180,8 +195,9 @@ describe("a change whose copy stops answering (FR-780)", () => {
     expect(hold.released()).toBe(false);
   });
 
-  it("locking project B while a change of project A holds its copy arms A's stall rule; B's key is wiped once it fires; A's change is taken back", async () => {
-    const a = await makeProject(kit, GOV);
+  it("locking project B while a change of project A holds its copy arms A's stall rule; B's key is wiped once it fires; A's change is taken back; A's key is untouched", async () => {
+    const a = await makeProject(kit, GOV, true);
+    const aKey = Buffer.from(projectDataKey(kit.repo, a.id)!.key);
     const b = await makeProject(kit, GOV, true);
     const file = await scratchFile(kit, "paper.pdf", "%PDF-1.4 A");
     const before = await walk(folderOf(a));
@@ -204,6 +220,61 @@ describe("a change whose copy stops answering (FR-780)", () => {
     expect(await walk(folderOf(a))).toEqual(before);
     expect(await pendingMarkers(kit.lib.root)).toBe(0);
     expect(kit.repo.isUnlocked(a.id)).toBe(true);
+    expect(hold.released()).toBe(false);
+    // A's key is untouched: still in the ring, the same bytes, and A's next change seals and opens with it.
+    expect(Buffer.from(projectDataKey(kit.repo, a.id)!.key).equals(aKey)).toBe(true);
+    const next = await addSource(kit, a, { title: "After", ...withFile(await scratchFile(kit, "next.pdf", "%PDF-1.4 next")) });
+    expect(next.assets[0]!.path.endsWith(".enc")).toBe(true);
+    expect((await plainOf(kit, a, next.assets[0]!.path)).toString("utf8")).toBe("%PDF-1.4 next");
+  });
+
+  it("a lock asked of a project that is NOT encrypted arms nothing: the change holding its copy goes on waiting, and the lock settles as before, after it", async () => {
+    const a = await makeProject(kit, GOV);
+    const u = await makeProject(kit, GOV);
+    const file = await scratchFile(kit, "paper.pdf", "%PDF-1.4 U");
+    const hold = holdCopyOf(file);
+    const change = errOf(addSource(kit, a, { title: "Held", ...withFile(file) }));
+    await hold.reached;
+    const locking = kit.repo.lockProject(u.id);
+    const s = settledFlag(locking);
+    await turns();
+    expect(clock.armed()).toBe(0); // the turn's stop was not aborted: no limit runs
+    expect(s.settled).toBe(false); // as before: it waits for the change in progress
+    clock.fire(); // nothing armed: nothing is cut
+    await turns();
+    hold.release();
+    const out = await change;
+    expect(out).toBe("resolved");
+    await locking;
+    expect(kit.repo.isUnlocked(u.id)).toBe(true);
+    expect(kit.repo.isUnlocked(a.id)).toBe(true);
+  });
+
+  it("re-checking a linked file inside the relink change is given up under a stop once it stops answering", async () => {
+    const a = await makeProject(kit, GOV);
+    const b = await makeProject(kit, GOV, true);
+    const linkedAt = await scratchFile(kit, "linked.pdf", "%PDF-1.4 linked");
+    const sf = await addSource(kit, a, { title: "Linked", files: [{ path: linkedAt, role: "original", handling: "link" }] });
+    const asset = sf.assets[0]!;
+    expect(asset.linked).toBeDefined();
+    const moved = join(kit.lib.root, "Relinked", "linked.pdf");
+    await mkdir(join(kit.lib.root, "Relinked"), { recursive: true });
+    await rename(linkedAt, moved);
+    const before = await walk(folderOf(a));
+    const hold = holdAt("hash", moved);
+    const relink = errOf(relinkLinkedAsset(kit.repo, a.id, sf.source.id, asset.id, "Relinked/linked.pdf"));
+    await within(hold.reached, 10_000, "the relink's hash to reach the seam");
+    const locking = kit.repo.lockProject(b.id);
+    const s = settledFlag(locking);
+    await turns();
+    expect(s.settled).toBe(false);
+    expect(clock.armed()).toBe(1);
+    clock.fire();
+    await locking;
+    const err = await relink;
+    expect(err).toMatchObject({ name: "SourceAbandonedError", step: "hash" });
+    expect(await walk(folderOf(a))).toEqual(before);
+    expect(await pendingMarkers(kit.lib.root)).toBe(0);
     expect(hold.released()).toBe(false);
   });
 

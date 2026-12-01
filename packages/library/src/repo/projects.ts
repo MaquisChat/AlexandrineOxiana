@@ -571,12 +571,15 @@ function lockAtOnce(core: RepoCore, projectId: string, st: ProjectState): Promis
     lock();
     return Promise.resolve();
   }
+  // FR-780 (R717): only a lock with a key to wipe (an encrypted project whose key is in memory) asks the change in
+  // progress to end; a lock of any other project arms nothing (asked before the key is marked, which hides it).
+  const hasKey = keyId !== undefined && core.encrypted(st) && core.keyRing.has(keyId);
   // Locked for everyone at once but the turn running now, which may still be sealing with the key.
   if (keyId) core.keyRing.markLocking(keyId, core.admitsOnlyRunningTurn());
   purge();
-  // FR-780 (R715): the change in progress (of any project) is asked to end: a copy in it whose source stopped answering
-  // is given up after SOURCE_STALL_MS without a chunk; a change that answers finishes first, as R379 says.
-  core.askRunningTurnToEnd(new ProjectLockedError(projectId));
+  // FR-780 (R715): the change in progress (of any project: the queue is library-wide) is asked to end: a copy in it whose
+  // source stopped answering is given up after SOURCE_STALL_MS without a chunk; a change that answers finishes first (R379).
+  if (hasKey) core.askRunningTurnToEnd(new ProjectLockedError(projectId));
   const done = core.serialNext(async () => lock()).finally(() => core.pendingLocks.delete(projectId));
   core.pendingLocks.set(projectId, done);
   return done;

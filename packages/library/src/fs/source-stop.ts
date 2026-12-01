@@ -157,6 +157,8 @@ function giveUp<T>(path: string, run: Promise<T>, hooks: AbandonHooks<T> | undef
 export function abandonable<T>(stop: AbortSignal | undefined, step: SourceStep, path: string, op: () => Promise<T>, hooks?: AbandonHooks<T>): Promise<T> {
   if (stop?.aborted) return Promise.reject(new SourceAbandonedError(stop.reason, step));
   const run = (async () => {
+    // R717 (accepted): a read held by the test seam and given up meanwhile still starts `op` once released (test only:
+    // production has no hook, so there the read is already under way when the stop comes).
     await seamBefore(step, path);
     return op();
   })();

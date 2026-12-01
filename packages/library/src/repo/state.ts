@@ -257,6 +257,7 @@ export class RepoCore {
    * its stop is aborted with `reason`, which arms the stall limit of a source read inside its change. No-op when idle.
    */
   askRunningTurnToEnd(reason: Error): void {
+    // R717 (accepted): an AbortController keeps the FIRST reason it was given; a later lock or close leaves it as it is.
     this.running?.stop.abort(reason);
   }
 

@@ -6,13 +6,16 @@
  * them. The writer is always closed in the end (in a `finally` and when the test ends), which lets the stuck read go.
  */
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { PassThrough, type Readable } from "node:stream";
+import { encryptStream } from "../crypto/format.js";
 import { sha256File } from "../import/common.js";
+import { decryptBytes } from "../repo/io.js";
 import { copyFileAtomic } from "./atomic.js";
 import { SourceAbandonedError, sourceReadsOutstandingUnder, sourceTest, type SourceClock } from "./source-stop.js";
 
@@ -39,6 +42,35 @@ function manualClock(): SourceClock & { fire(): void; armed(): number; made(): n
     armed: () => timers.size,
     made: () => n,
     cleared: () => cleared,
+  };
+}
+
+/**
+ * A clock with virtual time: `advance(ms)` runs every armed timer whose time has come. It models a source that answers
+ * every `ms`: only a limit that is NOT re-armed by each answer runs out.
+ */
+function virtualClock(): SourceClock & { advance(ms: number): void; made(): number; armed(): number } {
+  let now = 0;
+  let n = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  return {
+    setTimeout(fn, ms) {
+      timers.set(++n, { at: now + ms, fn });
+      return n;
+    },
+    clearTimeout(h) {
+      timers.delete(h as number);
+    },
+    advance(ms) {
+      now += ms;
+      for (const [id, t] of [...timers]) {
+        if (t.at > now) continue;
+        timers.delete(id);
+        t.fn();
+      }
+    },
+    made: () => n,
+    armed: () => timers.size,
   };
 }
 
@@ -259,5 +291,78 @@ describe("copyFileAtomic and sha256File let go of a source that stops answering 
     await writeFile(src, "abc");
     expect(await sha256File(src, { stop: AbortSignal.abort(), rule: "when-stalled" })).toBe(createHash("sha256").update("abc").digest("hex"));
     expect(await sha256File(src)).toBe(createHash("sha256").update("abc").digest("hex"));
+  });
+  it.skipIf(!posix)(
+    "copyFileAtomic through the encryption stream: a source that keeps answering in small chunks after the stop finishes whole, though nothing is written for many limits (R379, R247 d)",
+    async () => {
+      const vclock = virtualClock();
+      sourceTest.clock = vclock;
+      const fifo = makeFifo();
+      const dest = join(destDir, "secret.pdf.enc");
+      const key = randomBytes(32);
+      const keyId = randomUUID();
+      let received = 0;
+      // A pass-through before the hasher, only to see when each chunk has arrived.
+      const decode = (r: Readable) =>
+        r.pipe(
+          new PassThrough({
+            transform(chunk: Buffer, _e, cb) {
+              received++;
+              cb(null, chunk);
+            },
+          }),
+        );
+      const copy = copyFileAtomic(fifo, dest, { stop: AbortSignal.abort(new Error("locked")), decode, transform: (r) => r.pipe(encryptStream(key, keyId)) });
+      const s = settledFlag(copy);
+      const w = await openWriter(fifo);
+      await until(() => vclock.armed() === 1, "the limit armed at the start");
+      const written: Buffer[] = [];
+      // Ten chunks of 20 KB, one every 20 s of the virtual clock: 200 s in all, far under the encryption stream's 1 MiB
+      // hold-back, so the only re-arm between them is the source's own chunk.
+      for (let i = 0; i < 10; i++) {
+        const chunk = Buffer.alloc(20_000, i + 1);
+        written.push(chunk);
+        const before = received;
+        await w.write(chunk);
+        await until(() => received > before, `chunk ${i} to arrive`);
+        await new Promise((r) => setImmediate(r));
+        vclock.advance(20_000);
+        expect(s.settled).toBe(false);
+      }
+      await closeWriter(w);
+      const all = Buffer.concat(written);
+      const r = await within(copy, 10_000, "the answering encrypted copy");
+      expect(r.sha256).toBe(createHash("sha256").update(all).digest("hex"));
+      expect(r.bytes).toBe(all.length);
+      const stored = await readFile(dest);
+      expect(r.storedSha256).toBe(createHash("sha256").update(stored).digest("hex"));
+      const plain = await decryptBytes((id) => (id === keyId ? key : undefined), stored);
+      expect(Buffer.compare(plain, all)).toBe(0);
+      expect(vclock.armed()).toBe(0);
+    },
+  );
+
+  it.skipIf(!posix)("sha256File when-stalled: a hash whose source keeps answering after the stop finishes, every chunk re-arming the limit", async () => {
+    const vclock = virtualClock();
+    sourceTest.clock = vclock;
+    const fifo = makeFifo();
+    const hashing = sha256File(fifo, { stop: AbortSignal.abort(new Error("locked")), rule: "when-stalled" });
+    const s = settledFlag(hashing);
+    const w = await openWriter(fifo);
+    await until(() => vclock.armed() === 1, "the limit armed at the start");
+    const written: Buffer[] = [];
+    for (let i = 0; i < 6; i++) {
+      const chunk = Buffer.alloc(5_000, i + 1);
+      written.push(chunk);
+      const made = vclock.made();
+      await w.write(chunk);
+      await until(() => vclock.made() > made, `chunk ${i} to re-arm the limit`, 3_000);
+      expect(vclock.armed()).toBe(1);
+      vclock.advance(20_000);
+      expect(s.settled).toBe(false);
+    }
+    await closeWriter(w);
+    expect(await within(hashing, 10_000, "the answering hash")).toBe(createHash("sha256").update(Buffer.concat(written)).digest("hex"));
+    expect(vclock.armed()).toBe(0);
   });
 });
