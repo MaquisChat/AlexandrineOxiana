@@ -393,6 +393,60 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true } }]);
   }, 60_000);
 
+  it("R789 I1: an unlock in flight when it goes is overtaken: answered as a lock overtakes it (423), no key in the ring, locked; projectsLocked not said", async () => {
+    await newLibrary();
+    const sealed = await newProject(SEALED, true);
+    expect((await call({ method: "POST", url: `/projects/${sealed}/lock` })).status).toBe(200);
+    await svc!.state.idle();
+    const s = svc!.state.session!;
+    const keyId = s.repo.getProject(sealed).encryption.keyId!;
+    expect(s.repo.isUnlocked(sealed)).toBe(false);
+    expect(s.ring.has(keyId)).toBe(false);
+    // The unlock is held in flight: past `requireSession`, its count of locks noted as it arrived (R443 a), its key not
+    // yet derived. Released once the folder has been found gone.
+    const realUnlock = s.repo.unlockProject.bind(s.repo);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    letGoBeforeClose.push(() => release());
+    onTestFinished(() => release());
+    vi.spyOn(s.repo, "unlockProject").mockImplementation(async (id, secret, asks) => {
+      reach();
+      await gate;
+      return realUnlock(id, secret, asks);
+    });
+    const unlocking = call({ method: "POST", url: `/projects/${sealed}/unlock`, body: { secret: PASS } });
+    await within(reached, 20_000, "the unlock in flight");
+    await answers(ENOENT, 2);
+    expect(stateOf()).toMatchObject({ mode: "read-only", readOnlyReason: "offline" });
+    release();
+    const r = await within(unlocking, 60_000, "the unlock's answer");
+    expect(r.status, r.body).toBe(423);
+    expect(r.json.error.code).toBe("PROJECT_LOCKED");
+    await goneSettled();
+    expect(s.ring.has(keyId)).toBe(false);
+    expect(s.repo.isUnlocked(sealed)).toBe(false);
+    // No project was unlocked when it went: projectsLocked is not said.
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true } }]);
+  }, 90_000);
+
+  it("R789 I1: an unlock asked while it is gone answers 503 LIBRARY_OFFLINE with S6; no key in the ring", async () => {
+    await newLibrary();
+    const sealed = await newProject(SEALED, true);
+    expect((await call({ method: "POST", url: `/projects/${sealed}/lock` })).status).toBe(200);
+    await svc!.state.idle();
+    const s = svc!.state.session!;
+    const keyId = s.repo.getProject(sealed).encryption.keyId!;
+    await answers(ENOENT, 2);
+    await goneSettled();
+    const r = await call({ method: "POST", url: `/projects/${sealed}/unlock`, body: { secret: PASS } });
+    expect(r.status, r.body).toBe(503);
+    expect(r.json.error).toEqual({ code: "LIBRARY_OFFLINE", message: S6, reason: "offline" });
+    expect(s.ring.has(keyId)).toBe(false);
+    expect(s.repo.isUnlocked(sealed)).toBe(false);
+  }, 60_000);
+
   it("a Bulk Import batch running when it goes is paused and kept in pendingResume for that root", async () => {
     const path = await newLibrary();
     const pid = await newProject(PROJECT, false, LOOKUP_GOV);

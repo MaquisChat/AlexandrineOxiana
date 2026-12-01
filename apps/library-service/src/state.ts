@@ -2221,7 +2221,7 @@ export class ServiceState {
 
   /**
    * The open library's folder is gone (R759 1, 3, 4, 5): every write is refused from here on and the heartbeat stops
-   * (`markOffline`); every unlocked encrypted project is locked through the lock route's own steps; the session's work
+   * (`markOffline`); every encrypted project is locked through the lock route's own steps (R789); the session's work
    * stops as a close stops it, the session itself kept (T6 reopens it); the imports left paused are kept for the reopen.
    * Said in ONE frame carrying everything that is so (the coordinator's addition 1), never through `publishState`.
    * Nothing is logged with a path or a name.
@@ -2236,13 +2236,15 @@ export class ServiceState {
     void markOffline(s.lib).catch(() => {});
     // Media tickets end with the library (R135 2), as at a close.
     this.media.revokeAll();
-    // 2. Every encrypted project that holds a key is locked; a download run held for any project is cut (step 3).
+    // 2. Every encrypted project is locked (one that holds a key is said); a download run held for any project is cut (step 3).
     const projects = s.repo.listProjects();
     const ids = new Set(projects.map((p) => p.id));
     if (this.downloads.memory().some((r) => ids.has(r.projectId))) gone.downloadsStopped = true;
-    const unlocked = projects.filter((p) => p.encryption.enabled && s.repo.isUnlocked(p.id)).map((p) => p.id);
-    if (unlocked.length) gone.projectsLocked = true;
-    for (const id of unlocked) {
+    // R789 (I1): said only for the projects that were in fact unlocked; but EVERY encrypted project is locked, so that
+    // an unlock in flight is overtaken (R435 a) and no key comes back while the folder is gone.
+    const encrypted = projects.filter((p) => p.encryption.enabled).map((p) => p.id);
+    if (encrypted.some((id) => s.repo.isUnlocked(id))) gone.projectsLocked = true;
+    for (const id of encrypted) {
       try {
         void this.lockEncryptedNow(s, id, "gone");
       } catch {
