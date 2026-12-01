@@ -53,3 +53,29 @@ None.
 - `vitest run src/fs/source-stop.test.ts`: Tests 12 passed (12)
 - `vitest run src/reconnect.test.ts`: Tests 58 passed (58)
 - `pnpm --filter @ao/library typecheck`: clean (tsc, no output)
+
+## Fix round (after the review `task-R21-T1-review.md`)
+
+Head commit **48d5a82** `fix(library): the folder probe never crashes the service on a listener's throw (FR-786)`. It is one commit on top of a03b8a9, not pushed, and `git status --short` is empty.
+
+### What changed
+- **I1:** `packages/library/src/fs/library-folder-watch.ts:69-81`. The helper `tell(now)` calls `onChange` and swallows a throw. Nothing is logged. It is used in the settle (:91) and in the deferred check (:115). The state (`silent`, `inflight`, `checking`) is already set before the call, so the watch goes on as if `onChange` had returned.
+- **M3 (the coordinator's ruling):** `stop()` sets `silent = false` without a call (:125). The doc comments of `silent()` and `stop()` say so.
+- **M2:** a test only. The branch at :94-98 is unchanged.
+
+### Tests (in `library-folder-watch.test.ts`; now 15)
+- `strayErrors()` (:121) records every `uncaughtException` and `unhandledRejection` while the test runs. Its listeners are removed by `onTestFinished`. Vitest's own handlers still see such an error as well.
+- **"an onChange(true) that throws escapes not the deferred check; the watch goes on (manual clock)"** (:356). It failed first: the manual clock's `tick()` runs the deferred check, and the throw failed the test with `Error: listener fault`. It asserts `silent()` true; the later answer still gives `[true, false]`; no stray errors.
+- **"an onChange(false) that throws in the settle is no unhandled rejection; the next tick probes again"** (:386). It failed first: `strays` held `[Error: listener fault]` from the `unhandledRejection` event. It asserts `silent()` false, a second `stat` at the next tick, and no stray errors.
+- **"without a clock, a throwing onChange escapes neither the setImmediate check nor the settle"** (:418). The default clock is used, with a real `setImmediate` (only the interval and `performance` are faked). It failed first: `strays` held two errors, the `uncaughtException` from the `setImmediate` check and the `unhandledRejection` from the settle.
+- **"a stat that throws at once is an answer: no silence, and the next tick probes again"** (:330). It passed on the code as it was, because it pins the existing branch. Against the reviewer's mutant, the throw would leave the tick inside `c.tick()` and fail the test. That is by reading only: the mutation run was refused (see below).
+- **M3 assertions:** `expect(w.silent()).toBe(false)` was added to "stop(): …" (:298, after stop while silent, and again after the stray tick) and to "stop() between the 30 s tick and its deferred check…". The first failed first (`expected true to be false`). In the second, the watch was never silent, so it passed before the fix. No existing assertion was loosened.
+
+### Refused
+- **A mutation run, refused by a permission check:** one Bash command that would have planted the sync-throw mutant, run the file, then restored it with `git checkout --`. It was not tried again in another spelling. The file was checked afterwards and is intact. So the M2 test's catch of the mutant is shown by reading only.
+
+### Runs (each alone, `nice -n 10`)
+- `library-folder-watch.test.ts`: Tests 15 passed (15)
+- `source-stop.test.ts`: Tests 12 passed (12)
+- `reconnect.test.ts`: Tests 58 passed (58)
+- `pnpm --filter @ao/library typecheck`: clean (tsc, no output)
