@@ -892,13 +892,6 @@ async function walkFiles(dir: string): Promise<string[]> {
   return out.sort();
 }
 
-/** Moves (or encrypts) every file under `from` to the same relative path under `to`. */
-/**
- * R400 (b): whether a job's output lies in the library's own work folder: the folder its files are
- * published into (the output for a folder output, else the output's parent) is, by real path, a
- * folder below `<root>/.tmp` — not `.tmp` itself, and not through a link that leads elsewhere.
- * Every caller's output is there (proxies, text recognition, transcriptions, captures).
- */
 /**
  * R400 (c): an error safe to hand back from a resubmission: one whose message or `path` names a
  * path (Node's file-system errors quote the path they failed on) is replaced by a WorkerJobError
@@ -910,6 +903,12 @@ function pathless(error: unknown, root: string): unknown {
   return quoted ? new WorkerJobError(error instanceof WorkerJobError ? error.code : "FAILED", "the job failed") : error;
 }
 
+/**
+ * R400 (b): whether a job's output lies in the library's own work folder: the folder its files are
+ * published into (the output for a folder output, else the output's parent) is, by real path, a
+ * folder below `<root>/.tmp` — not `.tmp` itself, and not through a link that leads elsewhere.
+ * Every caller's output is there (proxies, text recognition, transcriptions, captures).
+ */
 async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output">): Promise<boolean> {
   const base = DIR_OUTPUTS.has(job.type) ? job.output : dirname(job.output);
   const work = join(await libraryRealRoot(root), ".tmp");
@@ -917,6 +916,7 @@ async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output"
   return real !== work && insideFolder(work, real);
 }
 
+/** Moves (or encrypts) every file under `from` to the same relative path under `to`. */
 async function publish(from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null): Promise<string[]> {
   const written: string[] = [];
   for (const src of await walkFiles(from)) {
