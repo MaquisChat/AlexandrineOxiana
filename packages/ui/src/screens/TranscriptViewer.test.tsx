@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MEDIA_TICKET_IDLE_MS } from "@ao/shared";
 import { MEDIA_FILE_CHANGED_SENTENCE, NO_RECORDING_SENTENCE, REVOKE_WAIT_MS } from "../components/MediaTicketPlayer";
 import { transcriptApi } from "../api/transcripts";
+import { FIRST_READ_TIMEOUT_MS } from "../api/firstRead";
 import { setMedia } from "../test/media";
 import { navigate } from "../navigation";
 import { BASE, server, testClient, url, useMockService } from "../test/service";
@@ -752,6 +753,197 @@ describe("TranscriptViewer — the player and its media ticket", () => {
   it("an audio recording plays in an audio element", async () => {
     await open({ media: "audio" });
     await waitFor(() => expect(media()?.tagName).toBe("AUDIO"));
+  });
+});
+
+/**
+ * FR-782: a load that neither becomes ready nor fails (WebKit's loader in round 18: `loadstart`, one `progress`,
+ * `stalled`, then nothing) has a time limit, counted from its last sign of life; when it passes, the load is treated
+ * as an error of that attempt. The limit is the app's own for "no answer in time" from the service on this machine.
+ */
+describe("TranscriptViewer — a load that only stalls (FR-782)", () => {
+  const LIMIT = FIRST_READ_TIMEOUT_MS;
+  afterEach(() => void vi.useRealTimers());
+  /**
+   * Opens the viewer with real timers (the testing library's own waits need them), holding the first ticket's answer;
+   * then the clock is faked and the ticket let through, so the first load's limit runs on the fake clock.
+   */
+  const openFaked = async () => {
+    const svc = transcriptService();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    server.use(
+      http.post(url("/projects/:id/sources/:sid/assets/:aid/media-ticket"), async () => {
+        await gate;
+      }),
+      ...svc.handlers,
+    );
+    const view = render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" />);
+    await screen.findByText("Hello and welcome.");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    release();
+    return { svc, view };
+  };
+  const note = () => document.querySelector<HTMLElement>(".ao-tx__player-note")!;
+  /** What the Recording region shows the person in words: the alert with its button, a status line, or nothing. */
+  const shown = (): "given up" | "words" | "nothing" => {
+    if (within(note()).queryByRole("alert") && within(note()).queryByRole("button", { name: "Try the recording again" })) return "given up";
+    if (within(note()).queryByRole("status")) return "words";
+    return "nothing";
+  };
+  /** What WebKit's loader reported for the load after "Try the recording again" in round 18, and then nothing more. */
+  const stall = (el: HTMLMediaElement) => {
+    fireEvent(el, new Event("loadstart"));
+    fireEvent(el, new Event("progress"));
+    fireEvent(el, new Event("stalled"));
+  };
+  const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  /** The `n`-th ticket was asked for and is in the element. */
+  const loaded = async (svc: ReturnType<typeof transcriptService>, n: number) => {
+    await vi.waitFor(() => expect(svc.log.tickets).toHaveLength(n));
+    await vi.waitFor(() => expect(media()!.getAttribute("src")).toBe(`${BASE}${svc.log.tickets[n - 1]!.path}`));
+  };
+  /**
+   * Each of `count` loads only stalls: until its limit nothing is decided and the person sees words or the load is
+   * still within its limit; at the limit it fails like an error. The third failure in a row gives up with the alert.
+   * Returns what was shown once each limit had passed.
+   */
+  const stallThrough = async (svc: ReturnType<typeof transcriptService>, first: number, count: number) => {
+    const after: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const n = first + i;
+      await loaded(svc, n);
+      stall(media()!);
+      await advance(LIMIT - 1);
+      expect(svc.log.tickets).toHaveLength(n);
+      expect(shown()).not.toBe("given up");
+      await advance(1);
+      if (i < count - 1) await vi.waitFor(() => expect(svc.log.tickets).toHaveLength(n + 1));
+      else await vi.waitFor(() => expect(shown()).not.toBe("nothing"));
+      after.push(shown());
+    }
+    return after;
+  };
+
+  it("a first load that fires nothing more after it stalls fails at the limit: renewed twice like an error, then the alert and its button", async () => {
+    const { svc } = await openFaked();
+    const after = await stallThrough(svc, 1, 3);
+    expect(after.at(-1)).toBe("given up");
+    expect(within(note()).getByRole("alert").textContent).toMatch(/^The recording could not be played: it stopped at the same place again\./);
+    expect(svc.log.tickets).toHaveLength(3);
+    expect(media()!.getAttribute("src")).toBeNull();
+    await vi.waitFor(() => expect([...svc.log.revoked].sort()).toEqual(svc.log.tickets.map((t) => t.path).sort()));
+  });
+
+  it("after “Try the recording again” a load that only stalls is never a dead end: at every step words or the alert are shown, and the alert and its button come back by themselves", async () => {
+    const { svc } = await openFaked();
+    await loaded(svc, 1);
+    const el = media()!;
+    // Given up the first time by errors (as Chromium reports them).
+    for (let n = 1; n <= 3; n++) {
+      fireEvent(el, new Event("error"));
+      if (n < 3) await loaded(svc, n + 1);
+    }
+    await vi.waitFor(() => expect(shown()).toBe("given up"));
+    fireEvent.click(within(note()).getByRole("button", { name: "Try the recording again" }));
+    // The round-18 dead end: every load after the press only stalls. Each passes its limit and counts as a failure.
+    const after = await stallThrough(svc, 4, 3);
+    expect(after.at(-1)).toBe("given up");
+    expect(svc.log.tickets).toHaveLength(6);
+    // And it is no dead end after the second press either.
+    fireEvent.click(within(note()).getByRole("button", { name: "Try the recording again" }));
+    expect((await stallThrough(svc, 7, 3)).at(-1)).toBe("given up");
+    // Long after, it still rests there: the button is in the region and nothing else was asked for.
+    await advance(10 * LIMIT);
+    expect(shown()).toBe("given up");
+    expect(svc.log.tickets).toHaveLength(9);
+  });
+
+  it("a slow load that keeps showing signs of life is not cut: the limit runs from the last `progress` or growth of what is buffered", async () => {
+    const { svc } = await openFaked();
+    await loaded(svc, 1);
+    const el = media()!;
+    fireEvent(el, new Event("loadstart"));
+    // A large recording from a slow disk: a `progress` now and then, each within the limit, for five limits in all.
+    for (let i = 0; i < 6; i++) {
+      await advance(LIMIT - 1_000);
+      fireEvent(el, new Event("progress"));
+    }
+    expect(svc.log.tickets).toHaveLength(1);
+    expect(shown()).toBe("nothing");
+    // Then only what is buffered grows, with no event: still alive at each limit.
+    let end = 0;
+    Object.defineProperty(el, "buffered", { configurable: true, get: () => ({ length: end > 0 ? 1 : 0, start: () => 0, end: () => end }) });
+    for (let i = 0; i < 3; i++) {
+      end += 0.5;
+      await advance(LIMIT);
+      expect(svc.log.tickets).toHaveLength(1);
+    }
+    // Nothing more grows: one limit later it is treated as failed and renewed.
+    await advance(LIMIT - 1);
+    expect(svc.log.tickets).toHaveLength(1);
+    await advance(1);
+    await loaded(svc, 2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each(["loadedmetadata", "loadeddata", "canplay"])("a load that becomes ready (%s) just before the limit is not cut, and its limit is cleared", async (ready) => {
+    const { svc } = await openFaked();
+    await loaded(svc, 1);
+    const el = media()!;
+    stall(el);
+    await advance(LIMIT - 1);
+    const running = vi.getTimerCount();
+    fireEvent(el, new Event(ready));
+    expect(vi.getTimerCount()).toBe(running - 1);
+    await advance(10 * LIMIT);
+    expect(svc.log.tickets).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(media()!.getAttribute("src")).toBe(`${BASE}${svc.log.tickets[0]!.path}`);
+  });
+
+  it("a change of source while the limit runs: the old limit changes nothing; the new recording's load has its own", async () => {
+    const { svc, view } = await openFaked();
+    await loaded(svc, 1);
+    stall(media()!);
+    await advance(LIMIT / 2);
+    view.rerender(<TranscriptViewer api={api()} projectId="p1" sourceId="s2" />);
+    await loaded(svc, 2);
+    expect(svc.log.tickets[1]).toMatchObject({ sid: "s2" });
+    stall(media()!);
+    // The first source's limit would have passed here.
+    await advance(LIMIT / 2);
+    expect(svc.log.tickets).toHaveLength(2);
+    expect(media()!.getAttribute("src")).toBe(`${BASE}${svc.log.tickets[1]!.path}`);
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The second source's own limit, from its own last sign of life.
+    await advance(LIMIT / 2 - 1);
+    expect(svc.log.tickets).toHaveLength(2);
+    await advance(1);
+    await loaded(svc, 3);
+    expect(svc.log.tickets[2]).toMatchObject({ sid: "s2" });
+  });
+
+  it("closing the player while the limit runs leaves no timer and changes nothing", async () => {
+    const { svc, view } = await openFaked();
+    await loaded(svc, 1);
+    stall(media()!);
+    await advance(LIMIT);
+    await loaded(svc, 2);
+    stall(media()!);
+    await advance(LIMIT / 2);
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(10 * LIMIT);
+    expect(svc.log.tickets).toHaveLength(2);
+    await vi.waitFor(() => expect([...svc.log.revoked].sort()).toEqual(svc.log.tickets.map((t) => t.path).sort()));
+  });
+
+  it("the given-up sentence can be reached by keyboard, so a sentence that scrolls in its paragraph can be scrolled (FR-782, Minor 1 of round 18)", async () => {
+    const { svc } = await openFaked();
+    expect((await stallThrough(svc, 1, 3)).at(-1)).toBe("given up");
+    expect(within(note()).getByRole("alert").tabIndex).toBe(0);
   });
 });
 

@@ -29,6 +29,13 @@
  * reports is the researcher's; after it, a pause is the browser's own (the source changed) unless the
  * researcher pressed play since.
  *
+ * A load that neither becomes ready nor fails (FR-782: WebKit's loader was seen to start, read once, report `stalled`
+ * and then nothing, with no `error`) would leave the player with no words and no button. So every load — the first, a
+ * renewal, and each one after "Try the recording again" — has a limit, MEDIA_LOAD_QUIET_MS, counted from its last sign
+ * of life (`progress`, or more of the recording buffered than at the last look): a slow load that is moving is not cut.
+ * It ends when the element has the recording's metadata (`loadedmetadata`, `loadeddata` or `canplay`). A load that
+ * passes it is treated exactly as an error of that attempt: renewed, then given up with "Try the recording again".
+ *
  * The ticket address is a secret (R135 5): it goes to the element only — never shown as text,
  * logged, stored, or put in the page address. No `crossorigin` attribute: the service expects the
  * element's plain (no-cors) range reads.
@@ -36,6 +43,7 @@
 import { MEDIA_FILE_CHANGED, MEDIA_FILE_DESTROYED, MEDIA_TICKET_IDLE_MS, MEDIA_TICKET_LIFETIME_MS, type MediaTicketResponse } from "@ao/shared";
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { ApiClientError } from "../api/client";
+import { FIRST_READ_TIMEOUT_MS } from "../api/firstRead";
 import { errorText, isProjectLocked } from "../api/library";
 import type { TranscriptApi } from "../api/transcripts";
 
@@ -98,6 +106,28 @@ export const NO_RECORDING_SENTENCE = "This source has no recording to play. Its 
 export const REVOKE_WAIT_MS = 10_000;
 
 const RETRY = "Try the recording again";
+
+/**
+ * FR-782: how long a load may go without a sign of life before it is treated as failed. The app's own limit for the
+ * service on this machine not answering in time (FIRST_READ_TIMEOUT_MS, FR-750): the recording is read from the same
+ * service, and the limit runs from the last sign of life, not from the start, so a long recording from a slow disk
+ * still loads.
+ */
+export const MEDIA_LOAD_QUIET_MS = FIRST_READ_TIMEOUT_MS;
+/** HTMLMediaElement.HAVE_METADATA: the element knows the recording's length and can be played or sought. */
+const HAVE_METADATA = 1;
+/** The element's reports that a load is ready: its limit ends. */
+const READY_EVENTS = ["loadedmetadata", "loadeddata", "canplay"] as const;
+
+/** How far the element has buffered (the end of its last buffered range), 0 when it has nothing or cannot say. */
+function bufferedEnd(el: HTMLMediaElement): number {
+  try {
+    const b = el.buffered;
+    return b && b.length > 0 ? b.end(b.length - 1) : 0;
+  } catch {
+    return 0;
+  }
+}
 
 /**
  * How long the service lets this ticket go unused before it ends (R135 2), from its answer:
@@ -171,13 +201,44 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
      */
     let ticketAt = 0;
     let ticketIdleMs = MEDIA_TICKET_IDLE_MS;
+    /** FR-782: the limit of the load in hand (none once it is ready, failed or let go), and how far it had buffered. */
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    let buffered = 0;
 
     const revoke = (path: string) => {
       void api.revokeTicket(path).catch(() => {});
     };
 
+    const unwatch = () => {
+      clearTimeout(quiet);
+      quiet = undefined;
+    };
+    /**
+     * FR-782: (re)starts the load's limit. When it passes, a load that has buffered more since the last look is still
+     * alive and gets another; one that has its metadata is ready; any other has failed, as if the element said so.
+     */
+    const watch = () => {
+      unwatch();
+      quiet = setTimeout(() => {
+        quiet = undefined;
+        if (!live || halted || !ticket || el.readyState >= HAVE_METADATA) return;
+        const now = bufferedEnd(el);
+        if (now > buffered) {
+          buffered = now;
+          watch();
+          return;
+        }
+        onError();
+      }, MEDIA_LOAD_QUIET_MS);
+    };
+    /** A sign of life of the load in hand: its limit starts again. */
+    const onLoading = () => {
+      if (quiet !== undefined) watch();
+    };
+
     /** Lets go of the ticket and stops the element reading. */
     const release = () => {
+      unwatch();
       if (ticket) revoke(ticket);
       ticket = null;
       el.removeAttribute("src");
@@ -223,6 +284,8 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
       ticket = path;
       if (old && old !== path) revoke(old);
       el.src = address;
+      buffered = 0;
+      watch();
       ticketAt = Date.now();
       ticketIdleMs = idleLifetime(answer);
       if (pending) pending.srcSet = true;
@@ -231,6 +294,7 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
 
     const onError = () => {
       if (!ticket || !live || halted) return;
+      unwatch();
       const at = pending ? pending.at : position;
       const play = pending ? pending.play : wantPlay;
       const idleExpiry = Date.now() - ticketAt >= ticketIdleMs;
@@ -339,6 +403,8 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
     el.addEventListener("pause", onPause);
     el.addEventListener("seeking", onSeeking);
     el.addEventListener("loadedmetadata", onMetadata);
+    el.addEventListener("progress", onLoading);
+    for (const ready of READY_EVENTS) el.addEventListener(ready, unwatch);
     setPhase({ kind: "loading" });
     void attach(false);
 
@@ -378,6 +444,8 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
       el.removeEventListener("pause", onPause);
       el.removeEventListener("seeking", onSeeking);
       el.removeEventListener("loadedmetadata", onMetadata);
+      el.removeEventListener("progress", onLoading);
+      for (const ready of READY_EVENTS) el.removeEventListener(ready, unwatch);
       if (control) control.current = null;
       release();
     };
@@ -403,7 +471,8 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
         )}
         {phase.kind === "failed" && (
           <div className="ao-row">
-            <p className="ao-error" role="alert">
+            {/* Its sentence may scroll in a narrow window at a large text size: it takes focus so a keyboard can scroll it (FR-782). */}
+            <p className="ao-error" role="alert" tabIndex={0}>
               {phase.message}
             </p>
             {phase.retry && (
