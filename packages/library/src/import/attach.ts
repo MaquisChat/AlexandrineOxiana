@@ -60,7 +60,7 @@ import { LookupCancelledError } from "../lookup/http.js";
 import { kindFor, mimeFor } from "../repo/io.js";
 import { storeRequest } from "../repo/sources.js";
 import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, projectCollectionsAndTags, repoLibrary, type Repo } from "../repo/repo.js";
-import { IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
+import { FOLDER_NOT_ANSWERING_TEXT, IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
 import { realInsideLibrary, realOrNearest } from "../fs/inside-library.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonable, sourceFolderOutstanding, withSourceStop } from "../fs/source-stop.js";
 import type { CreateInTx } from "../repo/sources.js";
@@ -159,7 +159,7 @@ export const ATTACH_REASONS = {
   noSource: "The source to attach to could not be found.",
   failed: "The file could not be attached.",
   /** FR-780: a read of the file (or of another file of its folder) was let go before it answered. */
-  notAnswering: "The folder did not answer. Try again when it is reachable.",
+  notAnswering: FOLDER_NOT_ANSWERING_TEXT,
   ...ITEM_REASONS,
 };
 const REASONS = ATTACH_REASONS;

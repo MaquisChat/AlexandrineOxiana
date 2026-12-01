@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { tinyPng } from "../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { attachConsentDocument } from "./consent-docs.js";
@@ -147,6 +148,27 @@ describe("a consent form that stops answering (FR-780)", () => {
     expect(hold.released()).toBe(false);
     expect(repo.listSourceIds(pid)).toEqual([]);
     expect(await pendingMarkers(lib.root)).toBe(0);
+    expect(await snapshot(lib.root)).toEqual(before);
+  });
+
+  it.each(["stat", "sniff", "metadata"] as const)("a lock while the consent form's %s is held rejects ProjectLockedError; nothing stored", async (step) => {
+    const { pid, cid } = await consentIn(true);
+    const path = join(tmp, "Share", "consent.png");
+    await mkdir(join(tmp, "Share"), { recursive: true });
+    await writeFile(path, tinyPng()); // an image: its location metadata is read too
+    const before = await snapshot(lib.root);
+    const hold = holdAt(step, path);
+    const attaching = attachConsentDocument(repo, pid, cid, path).then(
+      () => "resolved" as const,
+      (e: unknown) => e,
+    );
+    await within(hold.reached, 20_000, `the ${step} to reach the seam`);
+    await within(repo.lockProject(pid), 10_000, "the lock");
+    const err = await within(attaching, 10_000, "the consent form to answer");
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect((err as ProjectLockedError).projectId).toBe(pid);
+    expect(hold.released()).toBe(false);
+    expect(repo.listSourceIds(pid)).toEqual([]);
     expect(await snapshot(lib.root)).toEqual(before);
   });
 

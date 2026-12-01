@@ -8,13 +8,13 @@
  * `afterEach` closes anything (R706).
  */
 import { createHash } from "node:crypto";
-import { readdirSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { readFileSync, readdirSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { MockAgent } from "undici";
+import { Dispatcher, MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import { attachClosedSentence } from "@ao/shared";
+import { FOLDER_NOT_ANSWERING_TEXT, attachClosedSentence } from "@ao/shared";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -184,6 +184,14 @@ async function snapshot(root: string): Promise<string[]> {
     }
     out.push(`${rel} ${digest}`);
   }
+  return out;
+}
+
+/** The project's audit events, in order (an unencrypted project's lines are plain JSON). */
+async function auditOf(pid: string): Promise<Array<Record<string, unknown>>> {
+  const dir = join(lib.root, repo.getProject(pid).folder, "audit");
+  const out: Array<Record<string, unknown>> = [];
+  for (const f of (await readdir(dir)).sort()) for (const line of (await readFile(join(dir, f), "utf8")).split("\n")) if (line.trim()) out.push(JSON.parse(line) as Record<string, unknown>);
   return out;
 }
 
@@ -379,24 +387,168 @@ describe("a dropped file that stops answering lets go at a stop (FR-780)", () =>
     expect(await pendingMarkers(lib.root)).toBe(0);
   });
 
-  it("a read held and then released with no stop asked: created as before", async () => {
+  it("reads held and then released with no stop asked: the same audit entries and source.json as an unheld drop", async () => {
     const p = await project();
     const q = await project();
-    const twin = await put("twin.pdf", "A paper that answers late", "Twin");
-    const unheld = await attachWith().attachFiles(q.id, [twin]);
-    const path = await put("late.pdf", "A paper that answers late");
-    const hold = holdAt("hash", path);
+    const bytes = await buildPdf({ title: "A paper that answers late", author: "Ana Souza", lines: ["A paper that answers late."] });
+    const twin = join(tmp, "Twin", "paper.pdf");
+    const path = join(tmp, "Share", "paper.pdf");
+    for (const f of [twin, path]) {
+      await mkdir(dirname(f), { recursive: true });
+      await writeFile(f, bytes);
+    }
+    const auditFrom = { [p.id]: (await auditOf(p.id)).length, [q.id]: (await auditOf(q.id)).length };
+    const [unheld] = await attachWith().attachFiles(q.id, [twin]);
+    // The hash, the metadata and the copy are each held, then let go with no stop asked.
+    const steps = ["hash", "metadata", "copy"] as const;
+    const held = steps.map((step) => holdAt(step, path));
     const outcome = attachWith().attachFiles(p.id, [path]);
     const s = settledFlag(outcome);
-    await within(hold.reached, 20_000, "the hash to reach the seam");
+    for (const h of held) {
+      await within(h.reached, 20_000, "a held read to reach the seam");
+      await turns();
+      expect(s.settled).toBe(false);
+      h.release();
+    }
+    const [r] = await within(outcome, 20_000, "the attach to answer");
+    expect(["created", "needs-review"]).toContain(r!.outcome);
+    expect({ outcome: r!.outcome, reason: r!.reason }).toEqual({ outcome: unheld!.outcome, reason: unheld!.reason });
+    expect(clock.armed()).toBe(0);
+    const norm = async (pid: string, sourceId: string) => {
+      const proj = repo.getProject(pid);
+      const sf = await repo.getSource(pid, sourceId);
+      const srcDir = (await walk(join(lib.root, proj.folder))).find((x) => x.startsWith("Sources/") && x.endsWith("/source.json"))!;
+      const ids = [pid, sourceId, proj.folder, dirname(srcDir), ...sf.assets.map((a) => a.id)];
+      const clean = (text: string) => {
+        let t = text;
+        for (const [i, id] of ids.entries()) t = t.split(id).join(`<id${i}>`);
+        return JSON.parse(t, (k, v: unknown) =>
+          ["at", "seq", "hash", "prevHash", "txn", "capturedAt", "createdAt", "updatedAt", "addedAt"].includes(k) ? "<x>" : typeof v === "string" && /^\d{4}-\d\d-\d\dT/u.test(v) ? "<time>" : v,
+        ) as unknown;
+      };
+      return {
+        audit: (await auditOf(pid)).slice(auditFrom[pid]).map((e) => clean(JSON.stringify(e))),
+        source: clean(await readFile(join(lib.root, proj.folder, srcDir), "utf8")),
+      };
+    };
+    const a = await norm(p.id, r!.sourceId!);
+    const b = await norm(q.id, unheld!.sourceId!);
+    expect(a.audit.length).toBeGreaterThan(0);
+    expect(a.audit).toEqual(b.audit);
+    expect(a.source).toEqual(b.source);
+  });
+
+  it.each([
+    ["the real path", "link"],
+    ["the in-library check", "real"],
+  ] as const)("the library's closing while %s is held answers cancelled at once; nothing written; the store turn is free", async (_what, which) => {
+    const p = await project();
+    const real = await put("paper.pdf", "A paper behind a link");
+    const link = join(tmp, "Elsewhere", "link.pdf");
+    await mkdir(dirname(link), { recursive: true });
+    await symlink(real, link);
+    const before = await snapshot(lib.root);
+    // The real path is read for the link as given; the in-library check for the file it leads to.
+    const hold = holdAt("realpath", which === "link" ? link : real);
+    const closing = new AbortController();
+    const outcome = attachWith({ closing: closing.signal }).attachFiles(p.id, [link]);
+    await within(hold.reached, 20_000, "the read to reach the seam");
+    closing.abort();
+    expect(await within(outcome, 10_000, "the attach to answer")).toEqual([{ path: link, outcome: "cancelled", reason: attachClosedSentence("link.pdf") }]);
+    expect(hold.released()).toBe(false);
+    expect(await within(serialStore(repo, p.id, async () => 1), 10_000, "the next store turn")).toBe(1);
+    expect(await snapshot(lib.root)).toEqual(before);
+    expect(readsOf(real).filter(([st]) => st !== "realpath")).toEqual([]);
+  });
+
+  it("the caller's own stop while the copy is held: after the clock fires, 'The folder did not answer…' (the plan's rule 3); no source, no marker, no temp file", async () => {
+    const p = await project();
+    const path = await put("paper.pdf", "A paper whose copy stops");
+    const before = await snapshot(lib.root);
+    const hold = holdAt("copy", path);
+    const stop = new AbortController();
+    const outcome = attachWith().attachFiles(p.id, [path], { stop: stop.signal });
+    const s = settledFlag(outcome);
+    await within(hold.reached, 20_000, "the copy to reach the seam");
+    expect(clock.armed()).toBe(0);
+    stop.abort();
+    expect(clock.armed()).toBe(1);
     await turns();
     expect(s.settled).toBe(false);
-    hold.release();
-    const out = await within(outcome, 20_000, "the attach to answer");
-    expect(["created", "needs-review"]).toContain(out[0]!.outcome);
-    expect({ outcome: out[0]!.outcome, reason: out[0]!.reason }).toEqual({ outcome: unheld[0]!.outcome, reason: unheld[0]!.reason });
-    expect(repo.listSourceIds(p.id)).toHaveLength(1);
-    expect(clock.armed()).toBe(0);
+    clock.fire();
+    expect(await within(outcome, 10_000, "the attach to answer")).toEqual([{ path, outcome: "failed", reason: NOT_ANSWERING }]);
+    expect(hold.released()).toBe(false);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+    expect(noTemp(await walk(lib.root))).toEqual([]);
+    expect(await snapshot(lib.root)).toEqual(before);
+  });
+
+  it("the library's closing and the project's lock asked together while the hash is held: the closing's answer, not 'locked'", async () => {
+    const p = await project(true);
+    const path = await put("paper.pdf", "A paper closed and locked");
+    const hold = holdAt("hash", path);
+    const closing = new AbortController();
+    const outcome = attachWith({ closing: closing.signal }).attachFiles(p.id, [path]);
+    await within(hold.reached, 20_000, "the hash to reach the seam");
+    const locking = repo.lockProject(p.id); // the lock is asked first: its reason is the read's
+    closing.abort();
+    expect(await within(outcome, 10_000, "the attach to answer")).toEqual([{ path, outcome: "cancelled", reason: attachClosedSentence("paper.pdf") }]);
+    await locking;
+    expect(hold.released()).toBe(false);
+  });
+
+  it("the caller's own stop ends the attach's lookups: the request in the air is aborted", async () => {
+    const p = (await repo.createProject({ name: "Looked up", governanceYaml: GOV.replace("processing:\n  metadata_lookup: []\n", ""), encryption: { enabled: false } })).project;
+    const path = await put("tide.pdf", "Notes from the tide-line interviews");
+    const signals: AbortSignal[] = [];
+    let arrived!: () => void;
+    const asked = new Promise<void>((r) => (arrived = r));
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (x) => x.startsWith("/works"), method: "GET" })
+      .reply(() => ({ statusCode: 404, data: "" }))
+      .delay(600_000)
+      .persist();
+    const inner = agent;
+    class Seeing extends Dispatcher {
+      override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
+        const signal = (opts as { signal?: AbortSignal }).signal;
+        if (signal && String(opts.path).startsWith("/works")) {
+          signals.push(signal);
+          arrived();
+        }
+        return inner.dispatch(opts, handler);
+      }
+      override close(): Promise<void> {
+        return Promise.resolve();
+      }
+      override destroy(): Promise<void> {
+        return Promise.resolve();
+      }
+    }
+    const stop = new AbortController();
+    const attach = createAttach({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: new Seeing() }) });
+    const outcome = attach.attachFiles(p.id, [path], { stop: stop.signal });
+    await within(asked, 20_000, "the lookup's request");
+    expect(signals.some((x) => x.aborted)).toBe(false);
+    stop.abort();
+    expect(await within(outcome, 10_000, "the attach to answer")).toEqual([{ path, outcome: "cancelled" }]);
+    expect(signals.length).toBeGreaterThan(0);
+    expect(signals.every((x) => x.aborted)).toBe(true);
+    // The metadata read let go settles once its lookups are cut: the folder is not left "outstanding".
+    await within(sourceReadsOutstandingUnder(dirname(path)) ?? Promise.resolve(), 10_000, "the given-up metadata read to settle");
+  });
+
+  it("the sentence of a folder that did not answer has one home, shared with the service", () => {
+    expect(ATTACH_REASONS.notAnswering).toBe(FOLDER_NOT_ANSWERING_TEXT);
+    expect(FOLDER_NOT_ANSWERING_TEXT).toBe(NOT_ANSWERING);
+    // Neither attach nor the service writes the sentence out itself: both take it from @ao/shared.
+    for (const file of [new URL("./attach.ts", import.meta.url), new URL("../../../../apps/library-service/src/errors.ts", import.meta.url)]) {
+      const text = readFileSync(file, "utf8");
+      expect(text).not.toContain(NOT_ANSWERING);
+      expect(text).toMatch(/import \{[^}]*\bFOLDER_NOT_ANSWERING_TEXT\b[^}]*\} from "@ao\/shared"/u);
+    }
   });
 
   it.skipIf(process.platform === "win32")("a metadata read abandoned and answered late leaves no open descriptor and no source", async () => {
