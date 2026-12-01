@@ -286,8 +286,8 @@ The helper calls a value may hold are `errorLogFields`, `kindNote` and `errorNam
 
 ### Minor 5 — where the service's stderr goes (found out, not mended)
 1. The shell pipes the service's stdout and stderr (`apps/desktop/src-tauri/src/service.rs:214-262`). It echoes every line (pino's JSON lines included) to its own stderr as `[service] …` (`lib.rs:97-98`). No file is written. From Finder, a Mac app's stderr is not kept by the app; I could not check what macOS keeps.
-2. A stderr line that starts "The library service could not start:" is also taken as the start-up reason (`service.rs:165-167`, `plain_reason`). Only its absolute, home-relative or Windows paths are replaced by "[a folder]". It is then SHOWN in the shell's error window (`lib.rs:168-170` → `fail`, `user_message`).
-3. `startupErrorMessage` (`startup-token.ts:265`) is the raw message, with the token replaced. It can carry a library's path (scrubbed only if it is absolute) and a library's or a file's name or other text quoted in the error (not scrubbed). So it can reach the error window and the shell's stderr.
+2. A stderr line that starts "The library service could not start:" is also taken as the start-up reason (`service.rs:165-167`, `plain_reason`). Only its absolute, home-relative or Windows paths are replaced by "[a folder]". A quoted path is replaced whole, but an unquoted path that contains a space is only partly hidden, so a folder's later words can still show (corrected in R786). It is then SHOWN in the shell's error window (`lib.rs:168-170` → `fail`, `user_message`).
+3. `startupErrorMessage` (`startup-token.ts:265`) is the raw message, with the token replaced. It can carry a path and other text quoted in the error, and that text can reach the error window and the shell's stderr. Corrected in R786: in the built app a start-up error comes before any library is opened. The shell passes no `AO_LIBRARY`, and `reopenLast` is not awaited. So a library's path reaches this message only in a development run with `AO_LIBRARY`; the app's settings paths can reach it in the product.
 
 ### Known limits
 - Minor 2 (accepted): a frame carries its function's name. The app has no computed function names.
@@ -321,3 +321,63 @@ Each command was `NODE_OPTIONS="--use-openssl-ca" nice -n 10 pnpm --filter @ao/l
 | main | Tests 15 passed (15) |
 
 `pnpm --filter @ao/library-service typecheck` passed. `server.test.ts` was not run (very long); the coordinator's full run covers it.
+
+## Second fix (R786)
+
+One commit: 8c073eb (head), on 6f4760b. Not pushed. `git status --short` is empty.
+
+### What changed
+All of it is in `apps/library-service/src/log-fields.test.ts`, except the helper's run-time check (3).
+
+1. **I3: a logger is read however it is reached.**
+   - **Every level call is checked.** Every call of `<anything>.<level>(…)` or `<anything>["<level>"](…)` is held to the rule, whatever its receiver. The levels are trace, debug, info, warn, error and fatal. `skip()` now also looks through `as`, `<T>` and `satisfies`, as well as parentheses and `!`.
+   - **A logger used as a value is refused.** A logger is an identifier `log` or `logger`, `.log` / `.logger`, or `["log"]`. It is allowed only as:
+     - the receiver of a level call or of `.child(…)`;
+     - the value of a property named `log` (`{ log: app.log }`, `{ log }`);
+     - either side of an assignment to a member named `log` (`this.log = opts.log`, `keep-awake.ts`).
+   - **Declarations and types are not values.** Names being declared, properties' names and types are not counted as uses.
+   - **`<logger>.child(…)`:** its single argument is held to the rule for fields.
+   - **A level method taken as a value** is refused when its receiver is a logger. A property of that name read from anything else is data. For example, `errorBody(…).error` appears three times in today's sources.
+   - **Two short named lists, each entry with a reason:**
+     - `RECEIVERS`: `port-memory.ts: opts`. This is `ListenOptions.warn`, a sink that is handed only the fixed `PORT_NOT_REMEMBERED`; `main.ts` turns it into a log call with a literal. Under my rule it would fail, because its message is a constant, not a literal.
+     - `LOGGER_VALUE_FILES`: `end-process.ts`. It reads the logger's destination stream (pino's symbol) to wait for its last write before the exit, and writes nothing to the logger. The ruling named only a list of receivers, so this second list is mine. The only other way was to rename the product's parameter just to avoid the guard.
+   - **Confirmed:** today's level calls on other receivers are `zotero-sync-scheduler.ts:161,189` (`this.o.debug?.("…")`, literals: these pass the rule) and `port-memory.ts:86` (named above).
+2. **A computed key in the fields object is refused** (`{ [k]: v }`).
+3. **An empty `kindNote` prefix.**
+   - The helper (`errors.ts:309`) ignores an empty beginning, so `[""]` keeps nothing.
+   - The guard refuses a `kindNote` call whose array of beginnings holds an empty literal, or that has no second argument.
+   - Tests:
+     - "kindNote (R775) > an empty beginning keeps nothing (R786)". Seen failing first: it kept the look-up note.
+     - The "refuses" row `{ note: kindNote(err.message, [""]) }`.
+4. **`console` is refused wherever it is reached:** bare, as any member's name (`globalThis.console`, `window.console`), or as `x["console"]`. Only a property assignment's own key is exempt.
+- **Known limits.** A comment at the top of the guard says what it does not catch:
+  - a variable whose NAME is on the allow-list can still hold anything;
+  - `err.code` taken from another library's error.
+
+### Tables
+- **"refuses": 68 rows, each with at least one finding.**
+  - The 45 earlier rows.
+  - The second look's 22 shapes less the 3 of the known limits: 19 rows. These are the 11 refused before, the 5 of I3, the computed key, the empty prefix and `globalThis.console`.
+  - 4 neighbours: `log.child(fieldsOf(err))`, `window.console.error`, `globalThis["console"]`, and a logger handed on under another name (`start({ sink: this.opts.log })`).
+  - **All 19 of the 22 shapes that should be refused are now refused.**
+- **"lets through": 20 rows.** The earlier 16, plus:
+  - `new KeepAwake({ log: this.opts.log, … })`;
+  - `this.log = opts.log`;
+  - `log.child({ attempt }).info({}, "x")`;
+  - the scheduler's `this.o.debug?.("…")`.
+- **"passes, known limits": 3 rows.**
+  - `function n(kind) { log.warn({ kind }) } n(err.message)`;
+  - `const what = err.message; log.warn({ what })`;
+  - `{ errCode: err.code }`.
+
+### Real files
+- No product call had to change. The two named entries above are what today's sources needed.
+- The real-files test passes on today's sources.
+- **Proof that it fails on a planted I3 call.** I created `apps/library-service/src/r786-guard-probe.ts` (`const l = opts.log; l.warn({ reason: err }, "probe")`). The test failed with 2 findings ("logger as a value: opts.log", "field: reason: err"), and the file was then removed by its exact name. No permission check refused this.
+
+### Runs
+Each one alone, `nice -n 10`, at 8c073eb:
+- log-fields: Tests 13 passed (13)
+- import-log: Tests 2 passed (2)
+- keep-awake: Tests 6 passed (6)
+- `pnpm --filter @ao/library-service typecheck`: exit 0. A first run found one type error in the guard (`QualifiedName.right`), which I fixed before the commit.
