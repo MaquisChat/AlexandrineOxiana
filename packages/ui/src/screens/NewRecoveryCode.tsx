@@ -9,7 +9,7 @@
  *
  * An answer lost after sending (the service unreachable, a 5xx, an unreadable answer) is the same
  * hazard as at creation: the service may have issued a code that could not be shown. The dialog says
- * so plainly, and that the old code then no longer works, and asks the researcher to ask again:
+ * so plainly, and that the old code then no longer unlocks the project, and asks the researcher to ask again:
  * issuing another is safe, and only the newest code works. It never resends by itself.
  *
  * A library closed while the request is in flight waits for its answer as it waits for a code on
@@ -37,7 +37,7 @@ const FOCUSABLE = "input:not(:disabled), button:not(:disabled), [tabindex='-1']"
 const outcomeUnknown = (err: unknown) => !(err instanceof ApiClientError) || err.status < 400 || err.status >= 500;
 
 export const LOST_ANSWER =
-  "The library service's answer was lost, so the new recovery code could not be shown. A new code may already have been issued: if it was, the old recovery code no longer works, and the code that replaced it was never shown. Ask again for a new recovery code. Issuing another is safe, and only the newest code works; the passphrase keeps working throughout.";
+  "The library service's answer was lost, so the new recovery code could not be shown. A new code may already have been issued: if it was, the old recovery code no longer unlocks the project, and the code that replaced it was never shown. Ask again for a new recovery code. Issuing another is safe, and only the newest code unlocks the project; the passphrase keeps working throughout.";
 
 export interface NewRecoveryCodeProps {
   api: Pick<LibraryApi, "projects">;
@@ -176,7 +176,7 @@ export function NewRecoveryCode({ api, project, onClose, onLocked, returnFocusTo
   const errId = `${id}-err`;
   // R743 (6): the project's key is never changed by a new code, so an older copy of the key file opens the live project.
   const backups =
-    "Backups made before now still open with the old recovery code or the passphrase, not with the new code; they are not changed. The project's key itself stays the same, so someone who has the old recovery code and a copy of such a backup could still read this project, including what you add later.";
+    "Backups made before now still open with the old recovery code or the passphrase, not with the new code; they are not changed. The project's key itself stays the same, so someone who has the old recovery code and a copy of this library's folder or of such a backup could still read this project, including what you add later.";
 
   return createPortal(
     <div className="ao-newproject-backdrop">
@@ -196,7 +196,7 @@ export function NewRecoveryCode({ api, project, onClose, onLocked, returnFocusTo
             }
           >
             <p>
-              This is the new recovery code for <UserText>{project.name}</UserText>. The old recovery code no longer works. This is the only time this code is shown: the app does not keep a copy.
+              This is the new recovery code for <UserText>{project.name}</UserText>. The old recovery code no longer unlocks this project in the app. This is the only time this code is shown: the app does not keep a copy.
             </p>
             <p className="ao-newproject__warning">{backups}</p>
           </RecoveryCodeStep>
@@ -205,7 +205,7 @@ export function NewRecoveryCode({ api, project, onClose, onLocked, returnFocusTo
             <h2 id={titleId}>New recovery code</h2>
             <form onSubmit={submit} noValidate>
               <p>
-                A new recovery code for <UserText>{project.name}</UserText> replaces the current one. The current recovery code stops working for this project; the passphrase keeps working.
+                A new recovery code for <UserText>{project.name}</UserText> replaces the current one. The current recovery code will no longer unlock this project in the app; the passphrase keeps working.
               </p>
               <p className="ao-newproject__warning">{backups} Keep the old code if you keep those backups.</p>
               <p className="ao-muted">The new code is shown once, and you confirm that you have saved it.</p>
