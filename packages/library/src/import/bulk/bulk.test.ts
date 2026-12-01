@@ -2034,6 +2034,25 @@ processing:
     for (const s of all) expect(s.assets.length).toBe(1);
   });
 
+  it("R721: a cancel that lands inside a file's download stores the group in hand WITH its files (the work folder goes after that store)", async () => {
+    const p = await project(ZGOV);
+    const { att: last } = await addWithFile("One");
+    await addWithFile("Two");
+    await addWithFile("Three");
+    let h: Awaited<ReturnType<typeof startZoteroWebImport>> | undefined;
+    // Newest first: Three and Two are queued with their files when One's download is asked for room; the cancel lands there.
+    const freeSpace = async (dir: string) => {
+      if (dir.endsWith(last)) h?.cancel();
+      return 1e12;
+    };
+    h = await startZoteroWebImport(deps(), p.id, { ...web(), freeSpace });
+    const res = await h.done;
+    expect(res.state).toBe("cancelled");
+    const stored = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(stored.map((s) => primary(s.source.title)).sort()).toEqual(["Three", "Two"]);
+    for (const s of stored) expect(s.assets.length).toBe(1);
+  });
+
   it("an update adds a new Zotero collection membership and removes none (Z6)", async () => {
     const p = await project(ZGOV);
     const a = z.addCollection(U, "Fieldwork");
