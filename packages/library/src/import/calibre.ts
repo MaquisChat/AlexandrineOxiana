@@ -25,6 +25,7 @@ import type { Creator } from "@ao/core";
 import { parseName } from "../extract/names.js";
 import type { ImportSourceAdapter, ScanContext, ScanItem } from "./bulk/scan.js";
 import { folderListing, scanRead } from "./bulk/scan-read.js";
+import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { isDiskFull } from "./bulk/space.js";
 import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
 import { exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
@@ -216,6 +217,8 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
   } catch (err) {
     // The scan's stop (a cancel, the project's lock), never "missing or damaged".
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.aborted ? signal.reason : err;
+    // R729 N1: a folder with a read still outstanding is the batch's condition, never "missing or damaged".
+    if (err instanceof SourceFolderNotAnsweringError) throw err;
     // R439 (4), as R436 a: a full disk (or a quota) while copying the database ends the scan: the run stops the batch,
     // resumable (copyDatabases has removed its folder). Never "missing or damaged".
     if (isDiskFull(err)) throw err;

@@ -1151,3 +1151,65 @@ describe("the reads of the run, each pinned (R724 M1–M5)", () => {
     expect(await m.originals()).toBe(2);
   }, 120_000);
 });
+
+/**
+ * R729 N1: a reference-manager export links files anywhere on the Mac. A linked file outside the batch's own folders
+ * whose read was given up and is still outstanding is not read again by a resume (its scan's stat would be a second
+ * stuck read on the same dead folder): the batch stops with ruling 5's sentence, resumable.
+ */
+describe("a file linked from outside the batch's folders is not read again while its read is outstanding (R729 N1)", () => {
+  const REFMAN_GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+captureMethods: [manual_upload, refman_import]
+processing:
+  metadata_lookup: []
+`;
+
+  it("a RIS batch whose linked file outside the export's folder is held, cancelled, then resumed while the read is outstanding: the batch stops with the sentence and that file is not read again; after it settles a resume imports each item once", async () => {
+    const p = await project(false, REFMAN_GOV);
+    const { dir: elsewhere, files } = await pdfFolder(3, "Elsewhere");
+    const exportDir = join(tmp, "Export");
+    await mkdir(exportDir);
+    const ris = join(exportDir, "export.ris");
+    await writeFile(ris, files.map((f, i) => `TY  - JOUR\nTI  - ${TITLES[i]}\nAU  - Souza, Ana\nPY  - 2020\nL1  - ${f}\nER  - \n`).join(""));
+    const hold = holdAt("stat", files[0]!, 1);
+    const h = await start(p, risAdapter(ris), { approveOutside: { folders: [elsewhere] } });
+    await within(hold.reached, 30_000, "the scan's stat of the linked file to be held");
+    expect(await runOn(h)).toBeUndefined(); // the scan's stat (checkFiles), not the run's
+    h.cancel();
+    expect((await within(h.done, 30_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceFolderOutstanding(files[0]!)).toBe(true);
+
+    seen = [];
+    fsCalls.made = [];
+    fsCalls.on = true;
+    let r;
+    try {
+      r = await within((await resume(p, h.batchId)).done, 30_000, "the resumed batch to stop");
+    } finally {
+      fsCalls.on = false;
+    }
+    expect(seen.filter(([, x]) => x.startsWith(`${elsewhere}${sep}`))).toEqual([]); // no second read at the seam
+    expect(fsCalls.made.filter((c) => c.slice(c.indexOf(" ") + 1).startsWith(`${elsewhere}${sep}`))).toEqual([]); // nor a real call
+    expect(hold.released()).toBe(false);
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(FOLDER_SENTENCE);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await journalKeys(p)).toEqual([]);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(elsewhere) ?? Promise.resolve(), 30_000, "the abandoned stat to settle");
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the batch resumed again");
+    expect(again.state).toBe("finished");
+    expect(again.counts.failed).toBe(0);
+    expect(again.counts.created + again.counts.needsReview).toBe(3);
+    expect(repo.listSourceIds(p.id)).toHaveLength(3);
+    const keys = await journalKeys(p);
+    expect(new Set(keys).size).toBe(3);
+    expect(keys).toHaveLength(3);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).not.toContain(FOLDER_SENTENCE);
+  }, 120_000);
+});

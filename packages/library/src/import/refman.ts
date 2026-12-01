@@ -33,6 +33,7 @@ import { clean, normalizeDate, parseName } from "../extract/names.js";
 import { BibBlocks, TooManyBibBlocks, bibDoubt, type BibBlock } from "./bib-blocks.js";
 import type { ImportSourceAdapter, ScanFile, ScanItem } from "./bulk/scan.js";
 import { scanRead } from "./bulk/scan-read.js";
+import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { bibtexBiblio, cslBiblio, risPages } from "./sidecar.js";
 
 export const MAX_EXPORT_BYTES = 100 * 1024 * 1024;
@@ -460,6 +461,7 @@ export function exportAdapter<R>(
         if (legacy) ctx?.note?.(LEGACY_ENCODING_NOTE);
       } catch (err) {
         if (signal.aborted) throw signal.reason; // the scan's stop, never "unreadable"
+        if (err instanceof SourceFolderNotAnsweringError) throw err; // R729 N1: the batch's condition, never "unreadable"
         ctx?.total?.(1); // R392: the one unreadable item
         yield { key: `${prefix}#`, files: [], unreadable: err instanceof ExportUnreadable ? err.reason : REFMAN_REASONS.unreadable };
         return;

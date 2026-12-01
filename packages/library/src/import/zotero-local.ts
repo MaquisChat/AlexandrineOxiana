@@ -49,6 +49,7 @@ import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanIt
 import { MAX_NOTE_CHARS, noteToMarkdown } from "./note-html.js";
 import { checkFiles, referenceMetadata, text } from "./refman.js";
 import { scanRead } from "./bulk/scan-read.js";
+import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
 
 export { ITEM_TYPES, zoteroAnnotation, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
@@ -442,6 +443,8 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
     );
   } catch (err) {
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
+    // R729 N1: a folder with a read still outstanding is the batch's condition, never "missing or damaged".
+    if (err instanceof SourceFolderNotAnsweringError) throw err;
     // R436 a: a full disk (or a quota) during the copy, after its own check of the room passed, ends the scan: the run
     // stops the batch, resumable (copyDatabases has removed its folder). Never "missing or damaged".
     if (isDiskFull(err)) throw err;
