@@ -304,8 +304,26 @@ describe("Recheck project (R99)", () => {
       // The screen connects again by itself (after its own pause), and asks once more.
       await waitFor(() => expect(button.disabled).toBe(false), { timeout: 10_000 });
       expect(asked).toEqual(["p1", "p1"]);
-      expect(status.textContent).toBe("");
+      // FR-717: the status line is not left blank. How the job ended is not known here (its end event, with the tallies,
+      // was lost; it may also have been stopped for a move), so it says only that the recheck is no longer running.
+      expect(status.textContent).toBe("The project recheck is no longer running.");
       expect(screen.queryByText("3 of 10")).toBeNull();
+    });
+
+    it("FR-717: after the line says the recheck is no longer running, a later recheck's events are followed again", async () => {
+      let running: { jobId: string; done: number; total: number } | null = { jobId: "job-old", done: 3, total: 10 };
+      const { ev, button, status } = await reconnectWith(() => ({ running }));
+      running = null;
+      ev.drop();
+      ev.send("library.state", fresh);
+      await waitFor(() => expect(status.textContent).toBe("The project recheck is no longer running."), { timeout: 10_000 });
+      ev.send("job.progress", progress(1, 5));
+      await screen.findByText("1 of 5");
+      expect(button.disabled).toBe(true);
+      expect(status.textContent).toBe("Rechecking the project's sources.");
+      ev.send("job.progress", progress(5, 5, { finished: true, changed: 0, failed: 0 }));
+      await waitFor(() => expect(status.textContent).toBe("Recheck finished: 0 sources changed."));
+      expect(button.disabled).toBe(false);
     });
 
     it("a job still running when the stream comes back: the button stays off, and its progress is brought up to date", async () => {
