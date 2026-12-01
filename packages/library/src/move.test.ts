@@ -26,6 +26,7 @@ import {
   planMove,
 } from "./move.js";
 import { acquireLock, releaseLock } from "./lock.js";
+import { backupProject, listBackups } from "./export/backup.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
 import { listLibraries } from "./registry.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
@@ -2331,5 +2332,96 @@ describe("FR-729: a split move takes the kept warnings of the moved projects wit
     const dest = join(tmp, "Dest");
     await executeMove(f.lib, dest, { deps: mkDeps(), env });
     expect(await readFile(join(dest, FILE), "utf8")).toBe(text);
+  });
+});
+
+describe("FR-682: a split move takes the moved projects' backups with them", () => {
+  const backupsOf = async (root: string) => (await walkFiles(join(root, "Backups"))).filter((n) => / - backup - modified /u.test(n)).sort();
+  const manifestOf = async (root: string) =>
+    JSON.parse(await readFile(join(root, "Backups", "backups-manifest.json"), "utf8")) as { backups: Array<{ file: string; projectId: string }> };
+  const stateOf = async (root: string) => JSON.parse(await readFile(join(root, "Backups", "backups-state.json"), "utf8")) as Record<string, Record<string, unknown>>;
+  /** Two backups of A and one of B, made an hour apart; a failure recorded for each project in the state file. */
+  async function withBackups(f: Fixture, e: LocationEnv = env) {
+    const made: Record<string, string[]> = { a: [], b: [] };
+    for (const [k, id] of [["a", f.a.id], ["b", f.b.id], ["a", f.a.id]] as const) {
+      now = new Date(now.getTime() + 3_600_000);
+      const r = await backupProject(f.repo, id, { locationEnv: e });
+      made[k]!.push(r.path.slice(r.path.lastIndexOf("/") + 1));
+    }
+    const statePath = join(f.lib.root, "Backups", "backups-state.json");
+    const st = JSON.parse(await readFile(statePath, "utf8")) as Record<string, Record<string, unknown>>;
+    st.failures = { [f.a.id]: { at: NOW, reason: "A's failure" }, [f.b.id]: { at: NOW, reason: "B's failure" } };
+    await writeFile(statePath, JSON.stringify(st));
+    return made;
+  }
+
+  it("the moved project's backups are copied and verified at the new place, listed there with their state; the other project's stay; deleting the old copy removes the moved ones only", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    // At the new place: A's backups, byte for byte, and a manifest and state that speak of A alone.
+    expect(await backupsOf(dest)).toEqual([...made.a!].sort());
+    for (const n of made.a!) expect(await sha(join(dest, "Backups", n))).toBe(before[n]);
+    expect((await manifestOf(dest)).backups.map((b) => [b.file, b.projectId]).sort()).toEqual(made.a!.map((n) => [n, f.a.id]).sort());
+    const st = await stateOf(dest);
+    expect(Object.keys(st.owners!).sort()).toEqual([...made.a!].sort());
+    expect(Object.keys(st.failures!)).toEqual([f.a.id]);
+    // The old place is untouched by the move itself.
+    expect(await hashes(join(f.lib.root, "Backups"))).toEqual(before);
+    // The library at the new place knows them as its own.
+    const moved = await openLibrary(dest, mkDeps());
+    open.push(moved);
+    const r = await openTestRepo(moved, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    expect((await listBackups(r, f.a.id)).map((b) => b.file).sort()).toEqual([...made.a!].sort());
+    // "Delete the old copy" removes the moved project's backups, and only those.
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: r });
+    expect(out.kept).toEqual([]);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    const deleted = (await auditOf(dest, f.a.folder)).filter((e) => e.action === "library.old-copy-deleted").at(-1)!;
+    expect((deleted.details as { filesDeleted: number }).filesDeleted).toBeGreaterThanOrEqual(made.a!.length);
+  });
+
+  it("a moved backup changed at the old place after the move is kept there, not deleted", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await writeFile(join(f.lib.root, "Backups", made.a![0]!), "changed after the move");
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.kept).toEqual([`Backups/${made.a![0]!}`]);
+    expect(await backupsOf(f.lib.root)).toEqual([made.a![0]!, ...made.b!].sort());
+  });
+
+  it("a backup whose project cannot be told (no manifest entry, no owner) is not moved and not deleted", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const stray = "Unknown - backup - modified 2026-11-09 1200.zip";
+    await writeFile(join(f.lib.root, "Backups", stray), "whose?");
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect(await backupsOf(join(tmp, "Dest"))).not.toContain(stray);
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(await backupsOf(f.lib.root)).toContain(stray);
+  });
+
+  it("governance: a project whose rules refuse the new place is refused there with its backups; excluded, its backups stay and only the other's go", async () => {
+    const f = await fixture(HIPAA_GOV, true);
+    const made = await withBackups(f);
+    const macEnv: LocationEnv = { ...env, platform: "darwin" };
+    const dest = join(env.homeDir, "Library/CloudStorage/OneDrive-Contoso/Lib");
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env: macEnv })).rejects.toMatchObject({ code: "policy-denied" });
+    await expect(stat(dest)).rejects.toThrow();
+    await executeMove(f.lib, dest, { deps: mkDeps(), env: macEnv, excludeProjectIds: [f.b.id] });
+    expect(await backupsOf(dest)).toEqual([...made.a!].sort());
+    expect(await backupsOf(f.lib.root)).toEqual([...made.a!, ...made.b!].sort());
+  });
+
+  it("a whole move is unchanged: every backup and the manifest and state go as they are", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(await hashes(join(dest, "Backups"))).toEqual(before);
   });
 });

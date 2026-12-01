@@ -7,7 +7,7 @@
  */
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuditEvent, Project, SourceFile } from "@ao/core";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING } from "@ao/shared";
@@ -393,7 +393,7 @@ describe("R409 (b): the certificate always says where it stands on old copies", 
 });
 
 describe("R409 (c): the old place's Backups and trash are looked at", () => {
-  it("P5: a split move leaves the moved project's backup in the old root's Backups: the certificate names the old copy; after 'Delete the old copy' the warning stays until that backup is gone", async () => {
+  it("P5: a split move leaves the moved project's backup in the old root's Backups until 'Delete the old copy': the certificate names the old copy; a backup that delete keeps there (changed since) holds the warning until it is gone", async () => {
     kit.clock.now = DUE;
     const p = await makeProject(kit, GOV, false, "Interviews");
     const sf = await rawSource(p);
@@ -403,6 +403,9 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
     const res = await executeMove(kit.lib, dest, { deps: deps(), env: env(), sourceRepo: kit.repo, excludeProjectIds: [other.id] });
     const repo = await openAt(dest);
     expect(existsSync(made.path)).toBe(true); // still in the old root's Backups
+    // FR-682: the backup went with its project; the old root's copy is changed by hand, so "Delete the old copy" keeps it.
+    expect(existsSync(join(dest, "Backups", basename(made.path)))).toBe(true);
+    await writeFile(made.path, "changed at the old place after the move");
     kit.clock.now = new Date(DUE.getTime() + 3600_000);
     const r = await destroyRaw(repo, p.id, [sf.assets[0]!.id], "tester");
     expect(r.original.oldCopies).toMatchObject({ status: "pending", notDestroyed: [{ movedAt: DUE.toISOString() }] });
@@ -411,7 +414,12 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
     expect(await projectWarnings(repo, p.id)).toContain(WARNING);
     await resumeDestruction(repo, p.id);
     expect(await projectWarnings(repo, p.id)).toContain(WARNING);
-    expect((await readDestruction(repo, p.id, r.certificatePath)).amendments).toHaveLength(0);
+    // FR-682: the backup that went with the project held the destroyed file and was removed at the new place; nothing is
+    // recorded of the old copy yet.
+    expect(existsSync(join(dest, "Backups", basename(made.path)))).toBe(false);
+    expect((await readDestruction(repo, p.id, r.certificatePath)).amendments.map((a) => (a.content as { oldCopies?: unknown } | undefined)?.oldCopies)).toEqual(
+      (await readDestruction(repo, p.id, r.certificatePath)).amendments.map(() => undefined),
+    );
     await rm(made.path);
     await resumeDestruction(repo, p.id);
     expect(await projectWarnings(repo, p.id)).not.toContain(WARNING);

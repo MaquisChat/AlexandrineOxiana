@@ -539,11 +539,76 @@ function skipper(excludedFolders: string[], split: boolean): (rel: string) => bo
 }
 
 /**
- * What a split move carries beside the walk of the library (whose library-wide files it skips): `made`, files written at
- * the new place from the old place's own, read again and compared at the verification like every copied file.
+ * What a split move carries beside the walk of the library (whose library-wide files it skips): `files`, copied as they
+ * are and verified like every other (the moved projects' backups, FR-682); `made`, files written at the new place from
+ * the old place's own, read again and compared at the verification like every copied file.
  */
 interface SplitExtras {
+  files: Array<{ rel: string; size: number; mode: number }>;
   made: Map<string, Buffer>;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const readJsonMaybe = (p: string): Promise<unknown> => fsp.readFile(p, "utf8").then((t) => JSON.parse(t) as unknown, () => undefined);
+
+/**
+ * FR-682 (R409 c): the moved projects' backups. A backup is one project's (one file per project and time, spec 9): it
+ * goes with its project when the Backups manifest names that project as its owner, or, where the manifest does not list
+ * it, the backups' state file does (as the look into an old copy tells a backup's project, retention.ts). A backup that
+ * names neither, or anything else in Backups/ (another file, a link), cannot be told and stays. At the new place the
+ * manifest lists those backups alone (none written where the old one cannot be read: the new library then makes its own
+ * from the backups themselves, as it does for a manifest that is missing), and the state file keeps what it holds of the
+ * moved projects (owners of their backups, failures, the notes of their destructions); a backup or prune still in
+ * progress stays with the old place's state. Nothing at the old place is changed by the move: "Delete the old copy"
+ * removes the moved backups there, each only while it is what was verified.
+ */
+async function backupsSplit(root: string, movedProjectIds: readonly string[], extras: SplitExtras): Promise<void> {
+  const { isBackupFileName, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const dir = join(root, "Backups");
+  const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
+  const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
+  const listed = isRecord(manifest) && manifest.formatVersion === 1 && Array.isArray(manifest.backups) ? (manifest.backups as unknown[]).filter(isRecord) : undefined;
+  const state = await readJsonMaybe(join(dir, BACKUPS_STATE));
+  const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
+  const moved = new Set(movedProjectIds);
+  const moving = new Set<string>();
+  for (const n of names) {
+    const entry = listed?.find((e) => e.file === n);
+    const owner = typeof entry?.projectId === "string" ? entry.projectId : Object.hasOwn(owners, n) && typeof owners[n] === "string" ? owners[n] : undefined;
+    if (owner === undefined || !moved.has(owner)) continue;
+    const st = await fsp.lstat(join(dir, n)).catch(() => null);
+    if (!st?.isFile()) continue;
+    moving.add(n);
+    extras.files.push({ rel: `Backups/${n}`, size: st.size, mode: st.mode });
+  }
+  if (listed && isRecord(manifest)) {
+    const backups = listed.filter((e) => typeof e.file === "string" && moving.has(e.file));
+    const unresolved = Array.isArray(manifest.unresolved) ? (manifest.unresolved as unknown[]).filter((f): f is string => typeof f === "string" && moving.has(f)) : [];
+    if (backups.length || unresolved.length) {
+      extras.made.set(`Backups/${BACKUPS_MANIFEST}`, Buffer.from(`${JSON.stringify({ formatVersion: 1, backups, ...(unresolved.length ? { unresolved } : {}) }, null, 2)}
+`));
+    }
+  }
+  if (isRecord(state)) {
+    const pick = (v: unknown, keep: (k: string) => boolean) => (isRecord(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => keep(k))) : {});
+    const ofMoved = (k: string) => moved.has(k);
+    const out = {
+      formatVersion: 1,
+      owners: pick(state.owners, (f) => moving.has(f)),
+      failures: pick(state.failures, ofMoved),
+      pending: {},
+      undestroyed: pick(state.undestroyed, ofMoved),
+      destructionProblems: pick(state.destructionProblems, ofMoved),
+      retries: pick(state.retries, (k) => [...moved].some((id) => k.startsWith(`${id}:`))),
+      oldCopiesUndestroyed: pick(state.oldCopiesUndestroyed, ofMoved),
+    };
+    const { oldCopiesUndestroyed, ...rest } = out;
+    if (Object.values(out).some((v) => isRecord(v) && Object.keys(v).length > 0)) {
+      // As the state's own writer writes it (backup.ts): the old copies' notes only when there are any.
+      extras.made.set(`Backups/${BACKUPS_STATE}`, Buffer.from(`${JSON.stringify(Object.keys(oldCopiesUndestroyed).length ? out : rest, null, 2)}
+`));
+    }
+  }
 }
 
 /**
@@ -568,10 +633,11 @@ async function keptWarningsSplit(root: string, movedProjectIds: readonly string[
 
 /** What a split moving `movedProjectIds` carries beside its walk of the library at `root` (read only). */
 async function splitExtras(root: string, movedProjectIds: readonly string[]): Promise<SplitExtras> {
-  const made = new Map<string, Buffer>();
+  const out: SplitExtras = { files: [], made: new Map() };
   const warnings = await keptWarningsSplit(root, movedProjectIds);
-  if (warnings) made.set(KEPT_WARNINGS_FILE, Buffer.from(warnings.moving));
-  return { made };
+  if (warnings) out.made.set(KEPT_WARNINGS_FILE, Buffer.from(warnings.moving));
+  await backupsSplit(root, movedProjectIds, out);
+  return out;
 }
 const sha256Of = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
@@ -787,7 +853,8 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   const src = await walk(lib.root, skip);
   abortOnOdd(src);
   const movedIds = moved.map((p) => p.projectId);
-  const extras: SplitExtras = split ? await splitExtras(lib.root, movedIds) : { made: new Map() };
+  const extras: SplitExtras = split ? await splitExtras(lib.root, movedIds) : { files: [], made: new Map() };
+  src.files.push(...extras.files);
   const fileCount = src.files.length + extras.made.size;
   const totalBytes = src.files.reduce((s, f) => s + f.size, 0) + [...extras.made.values()].reduce((s, b) => s + b.length, 0);
 
@@ -859,10 +926,12 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   await progress({ phase: "verify", filesDone: 0, fileCount, bytesDone: 0, totalBytes });
   const bad: string[] = [];
   const again = await walk(lib.root, skip);
+  // A split's moved backups, found again as the copy found them (FR-682).
+  const madeAgain: SplitExtras = split ? await splitExtras(lib.root, movedIds) : { files: [], made: new Map() };
+  again.files.push(...madeAgain.files);
   const nowSet = new Set(again.files.map((f) => f.rel));
   for (const rel of [...again.files.map((f) => f.rel), ...again.odd]) if (!expected.has(rel)) bad.push(rel); // appeared in the source
   // What was written from the old place's files is made again from them now, and must be what the new place holds.
-  const madeAgain: SplitExtras = split ? await splitExtras(lib.root, movedIds) : { made: new Map() };
   for (const rel of madeAgain.made.keys()) if (!extras.made.has(rel)) bad.push(rel);
   const hashes: Record<string, string> = {};
   filesDone = 0;
@@ -1108,7 +1177,7 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
 }
 
 /** Files a split writes at the new place from the old place's own (splitExtras): at the old place they differ by design. */
-const SPLIT_MADE = new Set<string>([KEPT_WARNINGS_FILE]);
+const SPLIT_MADE = new Set<string>([KEPT_WARNINGS_FILE, "Backups/backups-manifest.json", "Backups/backups-state.json"]);
 
 /** An audit log: a project's (appended by the switch's own audit steps) or the library's own (R599 M-1: the same rule). */
 const AUDIT_LOG = /^(?:Projects\/[^/]+\/)?audit\/[^/]+\.jsonl$/u;
@@ -1619,8 +1688,11 @@ export async function deleteOldCopy(
   let rootRemoved = false;
   try {
     const hashes = await readVerifiedHashes(rec);
-    // With a split, only the moved projects' folders may be touched (allow-list).
-    const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`));
+    // With a split, only the moved projects' folders may be touched (allow-list), and their backups the move verified
+    // (FR-682: a backup's name in Backups/, listed in the move's own record of what it verified).
+    const { isBackupFileName } = await import("./export/backup.js");
+    const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length)) && rel in hashes.files;
+    const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`)) || movedBackup(rel);
     // Content that was never part of the verified move (added since, or never copied): never deleted,
     // and while any is left the old copy keeps its identity (library.json, MOVED.json) and stays read-only.
     const ignorable = new Set([".lock", MOVED_MARKER, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`, ...rec.movedFolders.map((f) => `${f}/${MOVED_MARKER}`)]);
