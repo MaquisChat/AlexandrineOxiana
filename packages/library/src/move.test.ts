@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AuditEvent, Provenance, SourceDraft } from "@ao/core";
+import { newId, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
@@ -2246,5 +2246,90 @@ describe("FR-068 (R607 c): the stale folder of a move that stopped before its ol
     const { lib: opened, repo } = await openedAt(dest);
     expect([opened.readOnlyReason, opened.staleMoveOf]).toEqual(["move-incomplete", undefined]);
     expect(repo.integrityWarnings.map((w) => w.kind)).toContain("empty");
+  });
+});
+
+describe("FR-729: a split move takes the kept warnings of the moved projects with them, and only those", () => {
+  const FILE = "recovery-warnings.json";
+  const kept = (id: string, projectId: string, kind = "rolled-back-incomplete-write") => ({ id, kind, projectId, at: NOW });
+  const read = async (root: string) => JSON.parse(await readFile(join(root, FILE), "utf8")) as { formatVersion: number; warnings: Array<{ id: string }> };
+  const shown = async (root: string) => {
+    const l = await openLibrary(root, mkDeps());
+    open.push(l);
+    const r = await openTestRepo(l, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    return r.integrityWarnings.filter((w) => w.keptId !== undefined).map((w) => w.keptId!).sort();
+  };
+
+  it("a warning naming a moved project goes with it; one naming a project that stayed, one naming no project, and one another build wrote stay with the old library; none is in both", async () => {
+    const f = await fixture();
+    const [wa, wb, wa2, wnone, wother] = [newId(), newId(), newId(), newId(), newId()];
+    await writeFile(
+      join(f.lib.root, FILE),
+      JSON.stringify({
+        formatVersion: 1,
+        warnings: [
+          kept(wa, f.a.id),
+          kept(wb, f.b.id),
+          kept(wa2, f.a.id, "interrupted-change-closed"),
+          { id: wnone, kind: "rolled-back-incomplete-write", projectId: "*", at: NOW },
+          // A kind this build does not know, naming the moved project: it cannot be told apart, so it stays.
+          { id: wother, kind: "a-later-kind", projectId: f.a.id, at: NOW },
+        ],
+      }),
+    );
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect((await read(dest)).warnings.map((w) => w.id).sort()).toEqual([wa, wa2].sort());
+    expect((await read(f.lib.root)).warnings.map((w) => w.id).sort()).toEqual([wb, wnone, wother].sort());
+    // Each library shows its own, and the moved ones only at the new place.
+    expect(await shown(dest)).toEqual([wa, wa2].sort());
+    expect(await shown(f.lib.root)).toEqual([wb]);
+  });
+
+  it("deleting the old copy leaves the remaining library's warnings in place", async () => {
+    const f = await fixture();
+    const [wa, wb] = [newId(), newId()];
+    await writeFile(join(f.lib.root, FILE), JSON.stringify({ formatVersion: 1, warnings: [kept(wa, f.a.id), kept(wb, f.b.id)] }));
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect((await read(f.lib.root)).warnings.map((w) => w.id)).toEqual([wb]);
+  });
+
+  it("no warning of a moved project: nothing is written at the new place and the old file is not touched", async () => {
+    const f = await fixture();
+    const text = JSON.stringify({ formatVersion: 1, warnings: [kept(newId(), f.b.id)] });
+    await writeFile(join(f.lib.root, FILE), text);
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect(await stat(join(dest, FILE)).catch(() => null)).toBeNull();
+    expect(await readFile(join(f.lib.root, FILE), "utf8")).toBe(text);
+  });
+
+  for (const [what, text] of [
+    ["cannot be read", "{ torn"],
+    ["is of a later format", JSON.stringify({ formatVersion: 2, warnings: [{ id: "x", projectId: "y" }] })],
+  ] as const) {
+    it(`a file that ${what} cannot be told apart: it stays with the old library only, untouched`, async () => {
+      const f = await fixture();
+      await writeFile(join(f.lib.root, FILE), text);
+      const dest = join(tmp, "Dest");
+      await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      expect(await stat(join(dest, FILE)).catch(() => null)).toBeNull();
+      expect((await walkFiles(dest)).filter((r) => r.includes("recovery-warnings"))).toEqual([]);
+      // With the old library only: as it is, or — a file that cannot be read — set aside in its work folder by the
+      // remaining library's own opening (the split's audit step opens it), as every writable opening does.
+      const there = (await walkFiles(f.lib.root)).filter((r) => r.includes("recovery-warnings"));
+      expect(there).toHaveLength(1);
+      expect(await readFile(join(f.lib.root, there[0]!), "utf8")).toBe(text);
+    });
+  }
+
+  it("a whole move carries the file as it is", async () => {
+    const f = await fixture();
+    const text = JSON.stringify({ formatVersion: 1, warnings: [kept(newId(), f.a.id), kept(newId(), f.b.id)] });
+    await writeFile(join(f.lib.root, FILE), text);
+    const dest = join(tmp, "Dest");
+    await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    expect(await readFile(join(dest, FILE), "utf8")).toBe(text);
   });
 });
