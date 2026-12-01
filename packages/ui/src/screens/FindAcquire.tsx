@@ -280,7 +280,6 @@ function stampOrder(a: FindEntryView, b: FindEntryView): number {
   return 0;
 }
 
-/** The service's own sentence for a refusal (plain words, never what was typed), or a fallback. */
 /**
  * FR-734 (R516): the start through the sign-in window that is current for an entry on this page — one id per start,
  * 16 random bytes as hex from `crypto.getRandomValues` (as Library.tsx's attach id), set at the start's answer and
@@ -293,6 +292,7 @@ const currentStarts = new Map<string, string>();
 const startKey = (projectId: string, entryId: string) => `${projectId}\u0000${entryId}`;
 const newStartId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** The service's own sentence for a refusal (plain words, never what was typed), or a fallback. */
 const sentenceOf = (err: unknown, fallback: string): string => (err instanceof ApiClientError && err.message ? err.message : fallback);
 
 const lockedCountText = (k: number) => (k === 1 ? "1 locked project was not checked" : `${k} locked projects were not checked`);
