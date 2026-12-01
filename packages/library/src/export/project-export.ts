@@ -506,7 +506,8 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   await refuseInside(); // again, now that it exists (a link could have appeared meanwhile)
   // Leftovers of this project's crashed exports (R94): only an hour old or more, and never one
   // another export in this process is still writing.
-  const stem = `${sanitizeSegment(`${project.name} - export`)} - modified `;
+  // FR-638: a leading dot would hide the folder in the Finder, so it is prefixed, as a project's folder is.
+  const stem = `${sanitizeSegment(`${project.name} - export`).replace(/^\./u, "_.")} - modified `;
   for (const n of await fsp.readdir(dest)) {
     if (!PARTIAL.test(n) || !n.startsWith(stem) || activePartials.has(join(dest, n))) continue;
     const st = await fsp.lstat(join(dest, n)).catch(() => null);

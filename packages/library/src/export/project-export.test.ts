@@ -40,6 +40,12 @@ async function readBib(path: string): Promise<ScanItem[]> {
 }
 
 describe("exportProjectOpenFormats", () => {
+  it("FR-638: a project whose name begins with a dot gets an export folder the Finder shows", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, ".Hidden Study");
+    const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+    expect(r.path).toBe(join(kit.tmp, "out", "_.Hidden Study - export - modified 2026-11-10 0930"));
+  });
+
   it("writes sources.csl.json, sources.bib (round-trips through bibtexAdapter), one Markdown and source.json per source, and the decrypted originals", async () => {
     const p = await makeProject(kit, PSEUDO_GOV, true, "Open Formats");
     const pdf = await scratchFile(kit, "paper.pdf", "%PDF-1.4 original bytes");
