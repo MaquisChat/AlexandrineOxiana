@@ -4,6 +4,36 @@ import type { SourceFile } from "@ao/core";
 import { classifyUrl } from "@ao/library";
 import { editsNotCheckedText } from "@ao/shared";
 
+/** C0 and C1 control characters (ESC among them), DEL, and the characters that reorder or break a line (FR-651). */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
+const NAMED: Record<string, string> = { "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+const escapeOf = (c: string): string => {
+  const n = c.charCodeAt(0);
+  return NAMED[c] ?? (n < 0x100 ? `\\x${n.toString(16).toUpperCase().padStart(2, "0")}` : `\\u${n.toString(16).toUpperCase().padStart(4, "0")}`);
+};
+
+/**
+ * Text from outside (a file name, a title, a message quoted from a file) as the terminal may show it
+ * (FR-651): every control or direction character becomes a visible escape (`\x1B`, `\n`, `\u202E`), so
+ * nothing in it acts on the terminal or fakes a line. Every other character is kept as it is.
+ */
+export function visible(text: string): string {
+  return text.replace(CONTROL, escapeOf);
+}
+
+/** A whole message the tool writes: as `visible`, but the tool's own line breaks stay. */
+export function visibleLines(text: string): string {
+  return text.split("\n").map(visible).join("\n");
+}
+
+/** What JSON.stringify leaves raw inside a string (it escapes C0 itself; the line breaks between its tokens stay). */
+const JSON_RAW = /[\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
+
+/** JSON text whose strings carry DEL, C1 or direction characters as `\uXXXX`: the same document, nothing raw on the terminal. */
+export function jsonVisible(json: string): string {
+  return json.replace(JSON_RAW, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export interface Out {
   json: boolean;
   /** Human text (or the single JSON document at the end) to stdout. */
@@ -18,13 +48,13 @@ export function createOut(json: boolean): Out {
   return {
     json,
     line(text = "") {
-      if (!json) process.stdout.write(`${text}\n`);
+      if (!json) process.stdout.write(`${visibleLines(text)}\n`);
     },
     progress(text) {
-      process.stderr.write(`${text}\n`);
+      process.stderr.write(`${visibleLines(text)}\n`);
     },
     data(value) {
-      if (json) process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+      if (json) process.stdout.write(`${jsonVisible(JSON.stringify(value, null, 2))}\n`);
     },
   };
 }
@@ -66,9 +96,9 @@ const pad = (s: string) => s.padEnd(12);
 
 /** One human line per item, plus the reason (if any) on an indented line. */
 export function itemLines(v: ItemView): string[] {
-  const where = v.folder ? `${v.title}  →  ${v.folder}` : v.url;
+  const where = v.folder ? `${visible(v.title ?? "")}  →  ${visible(v.folder)}` : visible(v.url);
   const lines = [`${pad(v.status)}${where}`];
-  if (v.reason) lines.push(`${" ".repeat(12)}${v.reason}`);
+  if (v.reason) lines.push(`${" ".repeat(12)}${visible(v.reason)}`);
   return lines;
 }
 

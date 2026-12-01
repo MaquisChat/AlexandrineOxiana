@@ -530,6 +530,31 @@ describe("import, export, secrets and maintenance", () => {
     expect(json(listed).sources).toEqual([]);
   }, 60_000);
 
+  it("FR-651: a name carrying ESC [2J, a newline and a right-to-left override is printed with visible escapes, never raw", async () => {
+    const RAW = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
+    const EVIL = "evil\x1b[2J\n\u202Ename";
+    const SHOWN = "evil\\x1B[2J\\n\\u202Ename";
+    // A file ao cannot import: its name is quoted in the refusal.
+    const odd = join(tmp, `${EVIL}.xyz`);
+    await writeFile(odd, "x");
+    const r = await run(["import", odd, "--project", "Imp"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`"${SHOWN}.xyz" is not something ao can import.`);
+    expect(r.stdout + r.stderr).not.toMatch(RAW);
+    // A reference export whose attached file sits in a folder with that name: the dry run lists the folder and the option to approve it.
+    const outside = join(tmp, EVIL);
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "linked.pdf"), await buildPdf({ title: "Linked", author: "A B", extra: "cli evil" }));
+    const bibDir = join(tmp, "EvilRefs");
+    await mkdir(bibDir, { recursive: true });
+    await writeFile(join(bibDir, "e.bib"), `@book{evil1, title = {Title}, year = {2020}, file = {${join(outside, "linked.pdf")}}}\n`);
+    const dry = await run(["import", join(bibDir, "e.bib"), "--project", "Imp", "--dry-run"]);
+    expect(dry.code, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain(`evil1  in  ${join(tmp, SHOWN)}`);
+    expect(dry.stdout).toContain(`--approve-folder "${join(tmp, SHOWN)}"`);
+    expect(dry.stdout + dry.stderr).not.toMatch(RAW);
+  }, 120_000);
+
   it("a denied import exits 2 with the reason on stderr", async () => {
     const r = await run(["import", papers, "--project", "NoUpload"]);
     expect(r.code).toBe(2);

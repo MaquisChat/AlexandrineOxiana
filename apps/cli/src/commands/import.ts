@@ -28,7 +28,7 @@ import {
   type ZoteroWebOptions,
 } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
-import type { Out } from "../output.js";
+import { visible, type Out } from "../output.js";
 import { resolveUserPath, type Session } from "../session.js";
 import { withProject } from "./common.js";
 
@@ -55,7 +55,7 @@ async function adapterForPath(path: string): Promise<ImportSourceAdapter> {
   if (ext === ".json") return cslJsonAdapter(path);
   if (ext === ".rdf") return zoteroRdfAdapter(path);
   throw new ExitError(
-    `"${basename(path)}" is not something ao can import.`,
+    `"${visible(basename(path))}" is not something ao can import.`,
     EXIT.failure,
     "Import a folder, a ZIP archive, a BibTeX (.bib), RIS (.ris), CSL-JSON (.json) or Zotero RDF (.rdf) export, a Calibre library, or a Zotero data folder.",
   );
@@ -64,13 +64,13 @@ async function adapterForPath(path: string): Promise<ImportSourceAdapter> {
 /** `--web user:<id>` / `group:<id>`. */
 function parseWeb(v: string): Pick<ZoteroWebOptions, "libraryType" | "libraryId"> {
   const m = /^(user|group):(\d{1,12})$/u.exec(v.trim());
-  if (!m) throw new ExitError(`"${v}" is not a Zotero library.`, EXIT.failure, "Write --web user:<id> (your user ID, in Zotero's Settings → Security) or --web group:<id>.");
+  if (!m) throw new ExitError(`"${visible(v)}" is not a Zotero library.`, EXIT.failure, "Write --web user:<id> (your user ID, in Zotero's Settings → Security) or --web group:<id>.");
   return { libraryType: m[1] as "user" | "group", libraryId: m[2]! };
 }
 
 function choice<T extends string>(v: unknown, allowed: readonly T[], what: string): T | undefined {
   if (v === undefined) return undefined;
-  if (!(allowed as readonly string[]).includes(String(v))) throw new ExitError(`"${String(v)}" is not a ${what}.`, EXIT.failure, `Choose one of: ${allowed.join(", ")}`);
+  if (!(allowed as readonly string[]).includes(String(v))) throw new ExitError(`"${visible(String(v))}" is not a ${what}.`, EXIT.failure, `Choose one of: ${allowed.join(", ")}`);
   return v as T;
 }
 
@@ -112,13 +112,13 @@ function summaryLines(s: ScanSummary): string[] {
     `Found ${s.items} item(s)${types ? ` (${types})` : ""}, ${(s.totalBytes / 1_048_576).toFixed(1)} MB.`,
     `  already in the project ${s.alreadyImported}, likely duplicates ${s.likelyDuplicates}, cannot be imported ${s.unreadable.length}`,
   ];
-  for (const u of s.unreadable) lines.push(`  ${u.path}: ${u.reason}`);
-  for (const n of s.notes) lines.push(`  ${n}`);
+  for (const u of s.unreadable) lines.push(`  ${visible(u.path)}: ${visible(u.reason)}`);
+  for (const n of s.notes) lines.push(`  ${visible(n)}`);
   if (s.outsideFiles.length) {
     lines.push("", "These files are outside the imported folder and need your approval:");
-    for (const f of s.outsideFiles) lines.push(`  ${f.item}  in  ${f.folder}`);
+    for (const f of s.outsideFiles) lines.push(`  ${visible(f.item)}  in  ${visible(f.folder)}`);
     const folders = [...new Set(s.outsideFiles.map((f) => f.folder))];
-    lines.push("", `To include them, run the import again with ${folders.map((f) => `--approve-folder "${f}"`).join(" ")}`, "(add --remember-folder to stop asking for these folders).");
+    lines.push("", `To include them, run the import again with ${folders.map((f) => `--approve-folder "${visible(f)}"`).join(" ")}`, "(add --remember-folder to stop asking for these folders).");
   }
   lines.push("", "Nothing was imported (dry run).");
   return lines;
@@ -189,10 +189,10 @@ async function startAndRun(s: Session, project: Project, out: Out, bulk: ReturnT
   out.line(
     `  created ${c.created}, needs review ${c.needsReview}, duplicates ${c.duplicates}, merged ${c.merged}, updated ${c.updated}, unchanged ${c.unchanged}, deleted here ${c.deletedHere}, failed ${c.failed}`,
   );
-  for (const f of report?.failures ?? []) out.line(`  failed  ${f.item}: ${f.reason}`);
-  for (const f of report?.fileNotes ?? []) out.line(`  note    ${f.item}: ${f.note}`);
-  for (const n of report?.notes ?? []) out.line(`  ${n}`);
-  if (c.needsReview) out.line(`See what needs checking with: ao list --project "${project.name}" --needs-review`);
+  for (const f of report?.failures ?? []) out.line(`  failed  ${visible(f.item)}: ${visible(f.reason)}`);
+  for (const f of report?.fileNotes ?? []) out.line(`  note    ${visible(f.item)}: ${visible(f.note)}`);
+  for (const n of report?.notes ?? []) out.line(`  ${visible(n)}`);
+  if (c.needsReview) out.line(`See what needs checking with: ao list --project "${visible(project.name)}" --needs-review`);
   if (r.state !== "finished" || c.failed > 0) process.exitCode = EXIT.failure;
 }
 
