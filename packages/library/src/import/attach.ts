@@ -62,6 +62,7 @@ import { storeRequest } from "../repo/sources.js";
 import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, projectCollectionsAndTags, repoLibrary, type Repo } from "../repo/repo.js";
 import { IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
 import { realInsideLibrary, realOrNearest } from "../fs/inside-library.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonable, sourceFolderOutstanding, withSourceStop } from "../fs/source-stop.js";
 import type { CreateInTx } from "../repo/sources.js";
 import { isAskedToWait } from "./look-up-state.js";
 import { ITEM_REASONS, LOCATION_REASON, candidateKey, dupKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs as sharedStoreInputs } from "./common.js";
@@ -104,6 +105,12 @@ export interface AttachOpts {
   toSourceId?: string;
   collectionId?: string;
   origin?: { watchId: string };
+  /**
+   * FR-780 (R715): the caller's own stop (a watched folder's stop). Once it aborts, a read of the file before its
+   * governed change is let go at once, a copy inside the change once its source has given nothing for
+   * SOURCE_STALL_MS, and the call's later files are not read: each such file is `cancelled` with no reason.
+   */
+  stop?: AbortSignal;
 }
 
 /** The tool name a watched folder's sources carry in their provenance, and the external key that names the watch. */
@@ -151,6 +158,8 @@ export const ATTACH_REASONS = {
   locked: "The project is locked. Unlock it, then try again.",
   noSource: "The source to attach to could not be found.",
   failed: "The file could not be attached.",
+  /** FR-780: a read of the file (or of another file of its folder) was let go before it answered. */
+  notAnswering: "The folder did not answer. Try again when it is reachable.",
   ...ITEM_REASONS,
 };
 const REASONS = ATTACH_REASONS;
@@ -180,6 +189,14 @@ export function acceptedType(type: { ext: string; mime: string }): { ext: string
 }
 
 const failed = (path: string, reason: string): AttachOutcome => ({ path, outcome: "failed", reason });
+/** FR-780: the caller's own stop (`AttachOpts.stop`) let the file go before anything of it was written. */
+const stoppedByCaller = (path: string): AttachOutcome => ({ path, outcome: "cancelled" });
+
+/** One stop that aborts when any of `stops` does (undefined when none is given). */
+function anyStop(...stops: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  const given = stops.filter((x): x is AbortSignal => !!x);
+  return given.length <= 1 ? given[0] : AbortSignal.any(given);
+}
 /** FR-749 (R546 2): nothing of the file was written because the library began to close; the file's name is the last part of its path. */
 const cancelled = (path: string): AttachOutcome => ({ path, outcome: "cancelled", reason: attachClosedSentence(basename(path)) });
 
@@ -198,7 +215,7 @@ export function createAttach(deps: AttachDeps): Attach {
   const patterns = deps.patterns ?? [];
 
   /** Per call: the target source, the policy decision, the lookup context and the duplicate keys, each made once. */
-  function session(projectId: string, toSourceId: string | undefined) {
+  function session(projectId: string, toSourceId: string | undefined, stop: AbortSignal | undefined) {
     let target: Promise<SourceFile | null> | undefined;
     let allowed: Promise<string | null> | undefined;
     let lookup: Promise<LookupContext> | undefined;
@@ -244,8 +261,9 @@ export function createAttach(deps: AttachDeps): Attach {
       // Decision 31 (b), R556 (2) i: an attach (and so a watched folder's bringing-in) never waits for a service that asks
       // to wait: that service is left out for the file, which comes in at once.
       // FR-769 (R641 A1): the project's lock ends the attach's lookups at once; its file ends as locked.
+      // FR-780: the caller's own stop ends them too (a file let go is not left looking things up meanwhile).
       lookup: () =>
-        (lookup ??= lookupContextFor(repo, projectId, http, deps.debug ? { debug: deps.debug } : {}).then((c): LookupContext => ({ ...c, askedToWait: "leave-out", signal: repo.lockStopOf(projectId) }))),
+        (lookup ??= lookupContextFor(repo, projectId, http, deps.debug ? { debug: deps.debug } : {}).then((c): LookupContext => ({ ...c, askedToWait: "leave-out", signal: anyStop(repo.lockStopOf(projectId), stop)! }))),
       /** Inside a queue turn: forget the cached duplicate keys if anyone else stored since this call's last turn. */
       refreshKeys: () => {
         const t = storeTurn(repo, projectId);
@@ -281,10 +299,15 @@ export function createAttach(deps: AttachDeps): Attach {
 
   type Stored = { ext: string; mime: string; kind: string };
 
-  /** A dropped file: `path` as given (it names the outcome and the item), `real` what is read (R368 c). */
-  type Dropped = { path: string; real: string };
+  /**
+   * A dropped file: `path` as given (it names the outcome and the item), `real` what is read (R368 c). FR-780: `now` is
+   * the stop its reads before the change give up on at once; `storeStop` the stop its copy inside the change is given
+   * up on once the source has given nothing for SOURCE_STALL_MS (the lock and the library's close reach the change by
+   * the write queue's own turn stop).
+   */
+  type Dropped = { path: string; real: string; now: AbortSignal; storeStop: AbortSignal | undefined };
 
-  async function ontoSource(projectId: string, { path, real }: Dropped, sf: SourceFile, mime: string, stored: Stored, sha256: string): Promise<AttachOutcome> {
+  async function ontoSource(projectId: string, { path, real, now, storeStop }: Dropped, sf: SourceFile, mime: string, stored: Stored, sha256: string): Promise<AttachOutcome> {
     const sourceId = sf.source.id;
     // Files added in this call count too.
     const current = await repo.getSource(projectId, sourceId);
@@ -294,17 +317,19 @@ export function createAttach(deps: AttachDeps): Attach {
     let hasLocation = false;
     if (LOCATED_MEDIA.test(mime)) {
       if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the metadata read
-      hasLocation = mayHaveLocation(mime, await extractMetadata(real, mime));
+      hasLocation = mayHaveLocation(mime, await abandonable(now, "metadata", real, () => extractMetadata(real, mime)));
     }
     const plan = locatedPlan(hasLocation, mime);
     const rule = locationRule();
     const { ext, kind } = stored;
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy
-    await addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()) }, "manual_upload", {
-      hasLocation,
-      refuse: rule.hook,
-      pendingProxies: (asset) => pendingFor(plan, [asset], rule.mode()),
-    });
+    await withSourceStop(storeStop, () =>
+      addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()) }, "manual_upload", {
+        hasLocation,
+        refuse: rule.hook,
+        pendingProxies: (asset) => pendingFor(plan, [asset], rule.mode()),
+      }),
+    );
     return { path, outcome: "attached", sourceId, ...proxyNote(projectId, sourceId, plan, rule.mode()) };
   }
 
@@ -325,17 +350,21 @@ export function createAttach(deps: AttachDeps): Attach {
     return { note: LOCATION_REASON };
   }
 
-  async function ontoLibrary(projectId: string, { path, real }: Dropped, mime: string, stored: Stored, sha256: string, s: Session, opts: AttachOpts): Promise<AttachOutcome> {
+  async function ontoLibrary(projectId: string, { path, real, now, storeStop }: Dropped, mime: string, stored: Stored, sha256: string, s: Session, opts: AttachOpts): Promise<AttachOutcome> {
     const keys = await s.keys();
     const same = keys.find((k) => k.sha256s.includes(sha256));
     if (same) return { path, outcome: "duplicate", sourceId: same.sourceId };
 
-    const sidecarPaths = await findSidecars(path, deps.readable);
-    if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the metadata read (resolveItem's first step)
-    const r = await resolveItem(
-      { path: real, fileName: basename(path), mime, sidecarPaths, ...(deps.readable ? { sidecarReadable: deps.readable } : {}) },
-      { projectId, patterns, lookup: await s.lookup() },
-    );
+    // FR-780: the sidecars and the item's metadata (with its lookups) are one read, let go at once at a stop.
+    const r = await abandonable(now, "metadata", real, async () => {
+      const sidecarPaths = await findSidecars(path, deps.readable);
+      if (await notReadable(path)) return null; // before the metadata read (resolveItem's first step)
+      return resolveItem(
+        { path: real, fileName: basename(path), mime, sidecarPaths, ...(deps.readable ? { sidecarReadable: deps.readable } : {}) },
+        { projectId, patterns, lookup: await s.lookup() },
+      );
+    });
+    if (!r) return failed(path, NOT_DOWNLOADED_REASON);
     // Closed during the lookups (their waits cut short, R546 2): the record would rest on lookups that were let go, and
     // nothing of it is written.
     if (closingNow()) return cancelled(path);
@@ -358,7 +387,7 @@ export function createAttach(deps: AttachDeps): Attach {
     const rule = locationRule();
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy, perhaps long after the lookups
     const create = (collectionIds: string[], inTx?: CreateInTx) =>
-      createSourceRefusing(
+      withSourceStop(storeStop, () => createSourceRefusing(
         repo,
         projectId,
         { ...r.draft, collectionIds },
@@ -373,7 +402,7 @@ export function createAttach(deps: AttachDeps): Attach {
         },
         rule.hook,
         inTx,
-      );
+      ));
     // The collection is given in the change that creates the source, and checked inside it (no other change runs
     // meanwhile): one deleted since is not written; that change is taken back and the source made without it.
     let noCollection = false;
@@ -411,6 +440,13 @@ export function createAttach(deps: AttachDeps): Attach {
   async function attachOne(projectId: string, path: string, opts: AttachOpts, s: Session, freshKeys = false): Promise<AttachOutcome> {
     const toSourceId = opts.toSourceId;
     if (closingNow()) return cancelled(path); // R546 2: its turn came after the library began to close
+    // FR-780 (R715): the stop every read of the file before its change gives up on at once — the project's lock (an
+    // encrypted project's only: another's lock stop never aborts, R717), the library's closing, the caller's own stop.
+    const now = anyStop(repo.lockStopOf(projectId), deps.closing, opts.stop)!;
+    // A stop asked before the file's turn: nothing of it is read (its outcome is the stop's, in attachEach).
+    if (now.aborted) throw new SourceAbandonedError(now.reason, "realpath");
+    // FR-780: a folder with a read let go and not yet answered is not read again (no second stuck read): before anything.
+    if (sourceFolderOutstanding(path)) return failed(path, REASONS.notAnswering);
     if (freshKeys) s.refreshKeys();
     // R362 c (defect D27): nothing inside the library's own folder (by real path) is attached — not a project's file,
     // not a found file held for the researcher's check (it comes in only through "Use this file"). Before anything is
@@ -418,9 +454,10 @@ export function createAttach(deps: AttachDeps): Attach {
     // or holds it, and a link in it to anywhere else is refused, both by real path (watch.ts); and every call it makes
     // on its folder goes through that folder's one gate, which a call made here would bypass.
     // R368 c: resolved once; checked; read through (a watched folder reads `path` itself, through its gate).
-    const real = deps.readable ? path : await realOrNearest(path);
-    if (!deps.readable && (await realInsideLibrary(real, repoLibrary(repo)))) return failed(path, IN_LIBRARY_TEXT.file);
-    const st = await fsp.stat(real).catch(() => null);
+    const real = deps.readable ? path : await abandonable(now, "realpath", path, () => realOrNearest(path));
+    if (real !== path && sourceFolderOutstanding(real)) return failed(path, REASONS.notAnswering); // its real folder too
+    if (!deps.readable && (await abandonable(now, "realpath", real, () => realInsideLibrary(real, repoLibrary(repo))))) return failed(path, IN_LIBRARY_TEXT.file);
+    const st = await abandonable(now, "stat", real, () => fsp.stat(real).catch(() => null));
     if (!st) return failed(path, REASONS.missing);
     if (st.isDirectory()) return failed(path, FOLDER_REASON);
     if (!st.isFile()) return failed(path, REASONS.notAFile);
@@ -432,8 +469,9 @@ export function createAttach(deps: AttachDeps): Attach {
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON);
     let type: { ext: string; mime: string } | undefined;
     try {
-      type = await fileTypeFromFile(real);
-    } catch {
+      type = await abandonable(now, "sniff", real, () => fileTypeFromFile(real));
+    } catch (err) {
+      if (err instanceof SourceAbandonedError) throw err;
       return failed(path, REASONS.missing);
     }
     const stored = type ? acceptedType(type) : undefined;
@@ -443,8 +481,10 @@ export function createAttach(deps: AttachDeps): Attach {
     const denied = await s.policy();
     if (denied) return failed(path, denied);
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the hash
-    const sha256 = await sha256File(real);
-    const file = { path, real };
+    const sha256 = await sha256File(real, { stop: now });
+    // The copy inside the change: the library's closing and the caller's own stop reach it here; a lock (of any project
+    // with a key) and the library's close reach it through the write queue's turn stop (T1).
+    const file: Dropped = { path, real, now, storeStop: anyStop(deps.closing, opts.stop) };
     if (target) return ontoSource(projectId, file, target, type.mime, stored, sha256);
     return ontoLibrary(projectId, file, type.mime, stored, sha256, s, opts);
   }
@@ -461,13 +501,23 @@ export function createAttach(deps: AttachDeps): Attach {
 
   async function attachEach(projectId: string, paths: string[], opts: AttachOpts): Promise<AttachOutcome[]> {
     repo.getProject(projectId); // NotFoundError for an unknown project
-    const s = session(projectId, opts.toSourceId);
+    const s = session(projectId, opts.toSourceId, opts.stop);
     const out: AttachOutcome[] = [];
     /**
      * One file in its project's store turn. A file still waiting for that turn (behind another file, a watched folder's
-     * or an import's) is answered `cancelled` as soon as the library begins to close (R546 2); when its turn comes it
-     * finds the library closing and writes nothing. Once its turn has begun it is awaited: what is in its store turn
-     * finishes (its lookups' waits are cut short, and a change already being written completes).
+     * or an import's) is answered `cancelled` as soon as the library begins to close (R546 2), or as soon as the
+     * caller's own stop (`opts.stop`) aborts (FR-780, then with no reason); when its turn comes it finds the stop and
+     * reads and writes nothing.
+     *
+     * FR-780 (R715): once its turn has begun, a stop (the library's closing, the project's lock, the caller's own) lets
+     * go AT ONCE of a read of the file made before its change (the real path, the stat, the sniff, the hash, the
+     * metadata with its sidecars and lookups): the read goes on in its thread, its late answer is dropped, and its folder
+     * is not read again until it has answered. Nothing was written, and the store turn is free. A copy INSIDE the change
+     * is given up only once a stop has been asked and its source has given nothing for SOURCE_STALL_MS; a copy that
+     * answers, however slowly, finishes (R247 d, R379), and the change is then taken back through its failure path. The
+     * outcome of a file let go (`stopped`): the library's closing → `cancelled` with its sentence; its own project's
+     * lock → "locked"; a copy given up for another project's lock → "The folder did not answer…"; the caller's own
+     * stop → `cancelled` with no reason.
      */
     const one = (path: string): Promise<AttachOutcome> => {
       let started = false;
@@ -475,15 +525,18 @@ export function createAttach(deps: AttachDeps): Attach {
         started = true;
         return attachOne(projectId, path, opts, s, true);
       });
-      const sig = deps.closing;
-      if (!sig) return run;
+      const sigs = [deps.closing, opts.stop].filter((x): x is AbortSignal => !!x);
+      if (!sigs.length) return run;
       return new Promise<AttachOutcome>((resolve, reject) => {
         const stop = () => {
-          if (!started) resolve(cancelled(path));
+          if (started) return;
+          resolve(deps.closing?.aborted ? cancelled(path) : stoppedByCaller(path));
         };
-        sig.addEventListener("abort", stop, { once: true });
-        if (sig.aborted) stop();
-        run.then(resolve, reject).finally(() => sig.removeEventListener("abort", stop));
+        for (const sig of sigs) sig.addEventListener("abort", stop, { once: true });
+        if (sigs.some((sig) => sig.aborted)) stop();
+        run.then(resolve, reject).finally(() => {
+          for (const sig of sigs) sig.removeEventListener("abort", stop);
+        });
       });
     };
     for (const path of paths) {
@@ -494,6 +547,8 @@ export function createAttach(deps: AttachDeps): Attach {
       } catch (err) {
         // The library closed (or began to close) before the file's change began: nothing of it was written (R546).
         if (err instanceof LibraryClosedError || err instanceof LookupCancelledError) out.push(cancelled(path));
+        else if (err instanceof SourceAbandonedError) out.push(stopped(projectId, path, err));
+        else if (err instanceof SourceFolderNotAnsweringError) out.push(failed(path, REASONS.notAnswering));
         else if (err instanceof PolicyDeniedError) out.push(failed(path, err.reason));
         else if (err instanceof ProjectLockedError) out.push(failed(path, REASONS.locked));
         else if (err instanceof UnsafeFileError) out.push(failed(path, REASONS.unsafe));
@@ -504,6 +559,17 @@ export function createAttach(deps: AttachDeps): Attach {
       }
     }
     return out;
+  }
+
+  /** FR-780: the outcome of a file whose read was let go at a stop (see attachEach). */
+  function stopped(projectId: string, path: string, err: SourceAbandonedError): AttachOutcome {
+    if (closingNow() || err.reason instanceof LibraryClosedError) return cancelled(path);
+    // "Locked" only of this project, and only when it really is (R717: only an encrypted project's lock stops anything).
+    // The write queue's turn stop keeps the FIRST lock's reason (another project's), so this project's own lock stop
+    // is asked too.
+    if (err.reason instanceof ProjectLockedError && (err.reason.projectId === projectId || repo.lockStopOf(projectId).aborted)) return failed(path, REASONS.locked);
+    if (err.step === "copy" || err.step === "open") return failed(path, REASONS.notAnswering);
+    return stoppedByCaller(path);
   }
 
   return { attachFiles };

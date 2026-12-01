@@ -26,11 +26,13 @@ import { locationRule, sha256File, storeInputs } from "./import/common.js";
 import { serialStore } from "./import/project-queue.js";
 import { pendingFor, proxyQueueFor, proxyTypeFor, type ProxyPlan, type ProxyQueue } from "./import/proxies.js";
 import { LOCATED_MEDIA, mayHaveLocation } from "./import/resolve.js";
-import { InvalidInputError, NotFoundError } from "./repo/errors.js";
+import { InvalidInputError, LibraryClosedError, NotFoundError, ProjectLockedError } from "./repo/errors.js";
 import { DETACHED_FORM, DETACH_FIRST } from "./repo/fieldwork.js";
 import { createSourceRefusing, onProjectOpened, repoLibrary, setConsentDocumentAsset, type Repo } from "./repo/repo.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { insideLibrary } from "./fs/inside-library.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, sourceFolderOutstanding } from "./fs/source-stop.js";
+import { closingSignal } from "./library.js";
 
 const VERSION: string = libraryVersion();
 
@@ -63,6 +65,34 @@ export async function attachConsentDocument(
   /** `reattach`: link a form that was detached from this record before (explicit, audited; R119). */
   opts: { legalBasis?: string; proxies?: ProxyQueue; reattach?: boolean } = {},
 ): Promise<{ consent: ConsentRecord; sourceId: string; assetId: string; note?: string }> {
+  // FR-780 (R715): the form's reads before its change are let go at once at the project's lock (an encrypted project's
+  // only, R717) or the library session's closing (when the caller runs in one, `whileOpen`); its copy inside the change
+  // through the write queue's turn stop (a lock with a key, the library's close). A form let go is refused in the
+  // service's existing words: locked, closed, or "The folder did not answer…".
+  const closing = closingSignal(repoLibrary(repo));
+  const lockStop = repo.lockStopOf(projectId);
+  const now = closing ? AbortSignal.any([lockStop, closing]) : lockStop;
+  try {
+    return await attachForm(repo, projectId, consentId, path, opts, now);
+  } catch (err) {
+    if (!(err instanceof SourceAbandonedError)) throw err;
+    if (closing?.aborted || err.reason instanceof LibraryClosedError) throw new LibraryClosedError();
+    // Locked only when it is this project that is locked (the turn stop keeps the first lock's reason, maybe another's).
+    if (err.reason instanceof ProjectLockedError && (err.reason.projectId === projectId || repo.lockStopOf(projectId).aborted)) {
+      throw err.reason.projectId === projectId ? abandonReason(err) : new ProjectLockedError(projectId);
+    }
+    throw new SourceFolderNotAnsweringError();
+  }
+}
+
+async function attachForm(
+  repo: Repo,
+  projectId: string,
+  consentId: string,
+  path: string,
+  opts: { legalBasis?: string; proxies?: ProxyQueue; reattach?: boolean },
+  now: AbortSignal,
+): Promise<{ consent: ConsentRecord; sourceId: string; assetId: string; note?: string }> {
   const fw = await repo.getFieldwork(projectId);
   const c = fw.consents.find((x) => x.id === consentId);
   if (!c) throw new NotFoundError("Consent record", consentId);
@@ -73,19 +103,21 @@ export async function attachConsentDocument(
   if (c.documentAssetId) throw new InvalidInputError(DETACH_FIRST);
 
   const name = basename(path);
+  // FR-780: a folder with a read let go and not yet answered is not read again (before anything is read).
+  if (sourceFolderOutstanding(path)) throw new SourceFolderNotAnsweringError();
   // R368 b: nothing inside the library's own folder (before the file is looked at; nothing is changed).
-  if (await insideLibrary(path, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.file);
-  const st = await fsp.lstat(path).catch(() => null);
+  if (await abandonable(now, "realpath", path, () => insideLibrary(path, repoLibrary(repo)))) throw new InvalidInputError(IN_LIBRARY_TEXT.file);
+  const st = await abandonable(now, "stat", path, () => fsp.lstat(path).catch(() => null));
   if (!st) throw new InvalidInputError(`${name} could not be found`);
   if (st.isSymbolicLink()) throw new InvalidInputError(`${name} is a shortcut (symbolic link); drop the form itself`);
   if (!st.isFile()) throw new InvalidInputError(`${name} is not a file`);
   if (st.size > CONSENT_FORM_MAX_BYTES) throw new InvalidInputError(`${name} is larger than 100 MB`);
-  const type = await fileTypeFromFile(path).catch(() => undefined);
+  const type = await abandonable(now, "sniff", path, () => fileTypeFromFile(path).catch(() => undefined));
   const stored = type ? acceptedType(type) : undefined;
   if (!type || !stored || !(stored.ext === "pdf" || stored.kind === "image")) {
     throw new InvalidInputError(`${name} is not a PDF or an image; a consent form must be one of those`);
   }
-  const sha256 = await sha256File(path);
+  const sha256 = await sha256File(path, { stop: now });
 
   // A retry after an interruption: the form is already stored for this consent.
   const found = await existingForm(repo, projectId, consentId, sha256);
@@ -97,7 +129,7 @@ export async function attachConsentDocument(
   }
 
   // Location governance as for any dropped photo (R54a/R57: unreadable metadata counts as located).
-  const hasLocation = LOCATED_MEDIA.test(stored.mime) && mayHaveLocation(stored.mime, await extractMetadata(path, stored.mime));
+  const hasLocation = LOCATED_MEDIA.test(stored.mime) && mayHaveLocation(stored.mime, await abandonable(now, "metadata", path, () => extractMetadata(path, stored.mime)));
   const proxyType = proxyTypeFor(stored.mime);
   const plan: ProxyPlan = { located: hasLocation, proxies: hasLocation && proxyType ? [{ index: 0, type: proxyType }] : [] };
   const rule = locationRule();
