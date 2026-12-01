@@ -21,7 +21,7 @@ describe("errorText of the import screens follows the one rule for an unavailabl
 
   it.each([
     ["not reached", new ApiClientError(0, { code: "UNAVAILABLE", message: LEAD }), LEAD],
-    ["given up at its time limit", new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service did not answer in time." }), `${LEAD} The library service did not answer in time.`],
+    ["given up at its time limit: its own sentence alone (R716)", new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service did not answer in time." }), "The library service did not answer in time."],
     ["reached, in its own words", new ApiClientError(503, { code: "UNAVAILABLE", message: "The folder did not answer. Try again when it is reachable." }), "The folder did not answer. Try again when it is reachable."],
     ["reached, with no message", new ApiClientError(503, { code: "UNAVAILABLE", message: "" }), LEAD],
   ])("%s", (_name, err, shown) => {

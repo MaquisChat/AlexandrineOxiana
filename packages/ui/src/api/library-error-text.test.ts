@@ -30,7 +30,7 @@ describe("errorText: the lead for an unavailable service only where it was not r
 
   it.each([
     ["not reached (no answer at all)", new ApiClientError(0, { code: "UNAVAILABLE", message: LEAD }), LEAD],
-    ["not reached (given up at its time limit)", new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service did not answer in time." }), `${LEAD} The library service did not answer in time.`],
+    ["not reached (given up at its time limit): its own sentence alone (R716)", new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service did not answer in time." }), "The library service did not answer in time."],
     ["reached, with a sentence of its own", new ApiClientError(503, { code: "UNAVAILABLE", message: SETTINGS, reason: "background" }), SETTINGS],
     ["reached, a missing resource", new ApiClientError(503, { code: "UNAVAILABLE", message: "The citation styles are not installed." }), "The citation styles are not installed."],
     ["reached, with no message", new ApiClientError(503, { code: "UNAVAILABLE", message: "" }), LEAD],

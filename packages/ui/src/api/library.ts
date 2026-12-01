@@ -21,6 +21,7 @@ import type {
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 
 import { ApiClientError, type ApiClient, type EventsOptions, type ServiceError, type ServiceEvent } from "./client";
+import { isNoAnswerInTime } from "./firstRead";
 import { verificationApi } from "./verification";
 import { watchedFoldersApi } from "./watchedFolders";
 import { zoteroSyncApi } from "./zoteroSync";
@@ -485,11 +486,13 @@ const CODE_LEAD: Partial<Record<string, string>> = {
 };
 
 /**
- * FR-779: an UNAVAILABLE the service itself answered with a sentence of its own (an unreadable settings file, a missing
- * resource): it WAS reached, so the sentence is said alone, never led by "could not be reached". The client's own
- * "no answer" errors have status 0 (`unreachable`, `noAnswerInTime`).
+ * FR-779: an UNAVAILABLE said in its own sentence alone, never led by "could not be reached": one the service answered
+ * with a sentence of its own (an unreadable settings file, a missing resource: it WAS reached), and one given up at the
+ * client's own time limit (R716: "did not answer in time" is all that is known). The lead stays for a failed
+ * connection (status 0, `unreachable`) and for an answer with no message.
  */
-export const answeredUnavailable = (err: ApiClientError): boolean => err.code === "UNAVAILABLE" && err.status !== 0 && !!err.message;
+export const unavailableInOwnWords = (err: ApiClientError): boolean =>
+  err.code === "UNAVAILABLE" && !!err.message && (err.status !== 0 || isNoAnswerInTime(err));
 
 /**
  * FR-779: the error's reason when it is a sentence for people (a project's rule, a move's refusal: a capital letter and
@@ -504,8 +507,8 @@ export function errorText(err: unknown, fallback: string): string {
   const parts: string[] = [];
   // A rate limit the service explains itself is said once, in its words.
   // So is a closed library's refusal: its own sentence (a cancelled backup's names the project), else the lead (R551 M5).
-  // So is an unavailable service that answered in its own words (FR-779).
-  const lead = ((err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && err.message) || answeredUnavailable(err) ? undefined : CODE_LEAD[err.code];
+  // So is an unavailable service that answered in its own words, or did not answer in time (FR-779, R716).
+  const lead = ((err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && err.message) || unavailableInOwnWords(err) ? undefined : CODE_LEAD[err.code];
   if (lead) parts.push(lead);
   if (err.message && !parts.includes(err.message) && !(err.code === "PROJECT_LOCKED" || err.code === "READ_ONLY")) parts.push(err.message);
   const reason = reasonForPeople(err);

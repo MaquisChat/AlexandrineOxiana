@@ -4,7 +4,7 @@
  */
 import { useId, type ReactNode, type Ref } from "react";
 import { ApiClientError } from "../../api/client";
-import { answeredUnavailable, reasonForPeople } from "../../api/library";
+import { unavailableInOwnWords, reasonForPeople } from "../../api/library";
 import { IMPORT_PATHS } from "../../navigation";
 
 const NUMBER = new Intl.NumberFormat("en");
@@ -65,12 +65,12 @@ const CODE_TEXT: Record<string, string> = {
 
 /**
  * The message to show for a failed request: what the code means, then the service's words and a reason meant for
- * people. FR-779: the app's one rule (api/library.ts) — an unavailable service that answered in its own words is said in
- * them alone, and a reason that is a code word is never shown.
+ * people. FR-779: the app's one rule (api/library.ts) — an unavailable service that answered in its own words (or did not
+ * answer in time) is said in them alone, and a reason that is a code word is never shown.
  */
 export function errorText(err: unknown): string {
   if (err instanceof ApiClientError) {
-    const lead = answeredUnavailable(err) ? undefined : CODE_TEXT[err.code];
+    const lead = unavailableInOwnWords(err) ? undefined : CODE_TEXT[err.code];
     const reason = reasonForPeople(err);
     const parts = [lead, err.message === lead ? undefined : err.message, reason ? `(${reason})` : undefined];
     return parts.filter(Boolean).join(" ");
