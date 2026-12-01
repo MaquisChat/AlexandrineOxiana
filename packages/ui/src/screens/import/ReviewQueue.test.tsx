@@ -362,10 +362,16 @@ describe("Review queue", () => {
   });
 
   it("FR-673: readable rules: no such note", async () => {
-    const { m } = setup();
-    await screen.findByRole("region", { name: "Imported record" });
-    await waitFor(() => expect(m.calls.some((c) => c.path.endsWith("/governance"))).toBe(true));
-    await new Promise((r) => setTimeout(r, 50));
+    // R745 8: readable rules that pseudonymise names; their answer, once shown, flags the title taken from the file name.
+    setup({
+      ...BASE,
+      governance: PSEUDONYMISING_GOVERNANCE,
+      review: [item(1, { method: "filename" })],
+      sources: { s1: source(1, "Interview 3", { evidence: [{ field: "/title", value: "Interview 3", source: { kind: "filename" } }] }) },
+    });
+    const preview = await screen.findByRole("region", { name: "Imported record" });
+    // The rules' answer has been read and shown: then, and only then, the absence means something.
+    expect(await within(preview).findByText(/title was taken from the file name/i)).toBeTruthy();
     expect(screen.queryByText(IMPORT_RULES_UNREADABLE_TEXT)).toBeNull();
   });
 
