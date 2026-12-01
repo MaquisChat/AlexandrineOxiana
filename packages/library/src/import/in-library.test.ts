@@ -31,7 +31,11 @@ import { zoteroLocalAdapter } from "./zotero-local.js";
 import { zoteroRdfAdapter } from "./zotero-rdf.js";
 
 /** R368 c: run right after the library check answers (a link swapped between the check and the read). */
-const hooks = vi.hoisted(() => ({ afterCheck: undefined as undefined | (() => Promise<void>) }));
+const hooks = vi.hoisted(() => ({
+  afterCheck: undefined as undefined | (() => Promise<void>),
+  /** FR-629: a stand-in for the disk's device-and-inode answer, given to the import's own calls that pass none. */
+  stat: undefined as undefined | ((p: string) => Promise<{ dev: bigint; ino: bigint }>),
+}));
 vi.mock("../fs/inside-library.js", async (importOriginal) => {
   const m = await importOriginal<typeof import("../fs/inside-library.js")>();
   const wrap =
@@ -47,6 +51,8 @@ vi.mock("../fs/inside-library.js", async (importOriginal) => {
   return {
     ...m,
     insideLibrary: wrap(m.insideLibrary),
+    folderId: (dir: string, stat?: Parameters<typeof m.folderId>[1]) => m.folderId(dir, stat ?? hooks.stat),
+    onFolderPath: (real: string, id: Parameters<typeof m.onFolderPath>[1], stat?: Parameters<typeof m.onFolderPath>[2]) => m.onFolderPath(real, id, stat ?? hooks.stat),
     ...(typeof named.realInsideLibrary === "function" ? { realInsideLibrary: wrap(named.realInsideLibrary as (...a: unknown[]) => Promise<boolean>) } : {}),
   };
 });
@@ -72,6 +78,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   hooks.afterCheck = undefined;
+  hooks.stat = undefined;
   handle.close();
   await agent.close();
   await kit.close();
@@ -553,5 +560,22 @@ describe("the library's folder by device and inode (R368 d)", () => {
     expect(asked[0]).toBe(p);
     expect(asked.at(-1)).toBe("/");
     expect(new Set(asked).size).toBe(asked.length);
+  });
+
+  it("FR-629 (R375 c): the import's per-file check — a file in a folder that is the library's folder by device and inode is not imported", async () => {
+    const w = await world();
+    const dir = join(kit.tmp, "Mounted");
+    const alias = join(dir, "Library-again");
+    await mkdir(join(alias, "Projects"), { recursive: true });
+    await copyFile(await outsidePdf("one.pdf"), join(dir, "one.pdf"));
+    await copyFile(await outsidePdf("two.pdf"), join(alias, "Projects", "x.pdf"));
+    hooks.stat = statWith(alias, kit.lib.root);
+    const summary = await bulk.dryRun(w.p.id, folderAdapter(dir));
+    expect(summary.unreadable.map((u) => u.reason)).toEqual([IN_LIBRARY_TEXT.file]);
+    const h = await bulk.startBatch(w.p.id, folderAdapter(dir));
+    const result = await h.done;
+    expect(result.counts).toMatchObject({ items: 2, failed: 1 });
+    expect(result.counts.created + result.counts.needsReview).toBe(1);
+    expect((await bulk.batchReport(w.p.id, h.batchId)).failures.map((f) => f.reason)).toEqual([IN_LIBRARY_TEXT.file]);
   });
 });
