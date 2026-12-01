@@ -76,3 +76,59 @@ Existing assertions of the doubled text: none. A grep of `packages/ui/src` and `
 - Ruling 2: the 37 UI test files that mention "could not be reached", "did not answer in time", `noAnswerInTime`, `firstReadMs` or `answerWithin`, run one at a time: all pass. library-error-text 23/23, import shared 7/7. ui typecheck clean.
 - 72 single UI test files (every file asserting the lead, UNAVAILABLE, a reason, or a service error) run one at a time: all pass after the 3 changes (governance.test 26/26, SourceDetail.test 47/47, ImportWizard.test 57/57, shared.test 7/7, library-error-text 23/23, ToolsSetup 50/50).
 - `pnpm --filter @ao/ui typecheck`: clean. No CSS touched. `git status --short` empty.
+
+## Fix round (review READY WITH FIXES; Ruling R718) — commit `91284b0`
+
+### I1: a reason is shown by its error's CODE
+- `api/library.ts`: `REASON_SHOWN_FOR = ["POLICY_DENIED"]` (one list, in one place). `reasonForPeople` returns the reason only for a code on it. The capital-letter shape test is removed. The import screens' `errorText` uses the same helper.
+- On the list: **POLICY_DENIED** alone. Its reasons are written in the policy engine's refusals (`packages/core/src/governance/engine.ts` deny(...)), `packages/library/src/repo/restore.ts` (RESTORE_*), `export/backup.ts:1297`, `repo/repo.ts:1862`, an import's `REASONS.linkEncrypted` (`import/bulk/run.ts:258`, sent as denied), and a library move's refusal (`packages/library/src/move.ts` messages, sent by `apps/library-service/src/errors.ts:207`).
+- **Not on the list: PROJECT_LOCKED.** The coordinator's test list said "a locked refusal (shown)", but by the rule ("exactly the codes whose every reason is a people-facing sentence") PROJECT_LOCKED does not qualify. Besides the import's sentence "The project is locked. Unlock it, then try again." (`errors.ts:124`), it also carries the code words `locked` (`find.ts:250/323/327`, `your-library.ts:248/260`) and `PROJECT_LOCKED` (`transcriptions.ts:44`). So the locked refusal is HIDDEN, and its lead "This project is locked. Unlock it to continue." says the same. The test row asserts it hidden. If the coordinator wants it shown, the service's `locked` / `PROJECT_LOCKED` reasons would have to become sentences or be dropped first (service code, not mine).
+- One borderline row, kept shown because it is POLICY_DENIED: `repo.ts:1862` "Policy could not be evaluated (<code>)", where the parenthesis is an error code or name from `reasonOf` (`attention.ts:101`, never a message or path). Flagged; not mended (library text).
+- Minor 4 (a lowercase or non-Latin sentence would be hidden) falls away: the shape test is gone (test: a lowercase rule sentence and an Arabic one are shown for POLICY_DENIED).
+
+### Redone table of every error `reason`
+| # | Where | Code | Reason value(s) / shape | On the list? | Shown? | Right? |
+|---|---|---|---|---|---|---|
+| 1 | errors.ts:115, :121; core engine.ts deny(...), restore.ts, backup.ts:1297, repo.ts:1862, run.ts:676/2745 | POLICY_DENIED | the rules' sentences | yes | shown | yes (repo.ts:1862 borderline, above) |
+| 2 | errors.ts:207 (MoveNotAllowedError, move.ts 364–658) | POLICY_DENIED | the move's sentence | yes | shown | yes |
+| 3 | errors.ts:124 (BatchRefusedError locked) | PROJECT_LOCKED | "The project is locked. Unlock it, then try again." | no | hidden | yes (the lead says it) |
+| 4 | find.ts:250/323/327, your-library.ts:248/260 | PROJECT_LOCKED | `locked` | no | hidden | yes |
+| 5 | transcriptions.ts:44 | PROJECT_LOCKED | `PROJECT_LOCKED` | no | hidden | yes |
+| 6 | errors.ts:210; reviewer's additions media-worker.ts:47, state.ts:1902, estimate.ts:26, worker-client.ts:272/448/659/668 | WORKER_UNAVAILABLE | "The media helper is not set up yet. Run `pnpm setup:py` once, then try again."; "The media helper could not be started (<system text>)."; "The media helper is not running, so nothing was downloaded. Restart the app and try again."; "the media worker is not reachable (…)"; "the media worker rejected the token (…)"; CLOSED | no | hidden | yes (was WRONG under the shape test: the capitalised ones were shown) |
+| 7 | errors.ts:116 | CONFLICT | `allowed: <choices>` / `allowed: none` | no | hidden | yes |
+| 8 | errors.ts:119 | CONFLICT | `rollback-incomplete` | no | hidden | yes |
+| 9 | errors.ts:153 | UNAVAILABLE | `extension-pairings`, `fonts`, `appearance`, `background` | no | hidden | yes |
+| 10 | errors.ts:178 | CONFLICT | `ALREADY_RECORDED`, `ORIGINAL_GONE`, `RULE_CHANGED` | no | hidden | yes |
+| 11 | errors.ts:213, transcription.ts:45, transcription-list.ts:76, capture.ts:272 | TOOL_NOT_INSTALLED | tool id (`ffmpeg`, `ocr`, `speech-<model>`, …) | no | hidden | yes |
+| 12 | errors.ts:214, :215; routes/downloads.ts:75; transcriptions.ts:91/96 | TOOL_FAILED / INTERNAL | worker codes, `speech-<model>` | no | hidden | yes |
+| 13 | transcriptions.ts:56 | CONFLICT | `TRANSCRIPTION_RUNNING` | no | hidden | yes |
+| 14 | downloads.ts:100, :101; routes/downloads.ts:73 | CONFLICT / RATE_LIMITED | `RUN_ALREADY_RUNNING`, `RUN_FINISHED`, `RATE_LIMITED` | no | hidden | yes |
+| 15 | state.ts:882 | LIBRARY_OFFLINE | `offline` | no | hidden | yes |
+| 16 | state.ts:891, :996; find.ts:251/304; your-library.ts:246/262 | READ_ONLY | `locked-by-other-device`, `newer-format`, `offline`, `not-writable`, `moved`, `move-incomplete`, `read-only` | no | hidden | yes |
+| 17 | routes/fieldwork.ts:113 | VALIDATION | `detached-form` | no | hidden | yes |
+| 18 | routes/review.ts:226 | CONFLICT | `already-decided`, `paused`, `source-gone` | no | hidden | yes |
+| 19 | routes/capture.ts:153/215/216/277/278 | ACKNOWLEDGEMENT_REQUIRED / CONFLICT | `cookies`, `CAPTURE_STOPPING`, `CAPTURE_RUNNING` | no | hidden | yes |
+| 20 | routes/libraries.ts:382/407 (and FailedMove, state.ts:317) | UNAVAILABLE / CONFLICT | `move-not-finished`, `move-not-finished-split`, `move-stopped-before-switch[-<cause>]` | no | hidden | yes |
+| 21 | routes/zotero-sync.ts:88–94/428/572/596 | CONFLICT / UNAVAILABLE | `key-missing`, `no-store`, `key-refused`, `library-gone`, `offline`, `backing-off`, `settings-busy` | no | hidden | yes |
+| 22 | routes/find.ts:252–528 | CONFLICT / VALIDATION / UNAVAILABLE | `queue-full`, `queue-unreadable`, `entry-state`, `index-not-ready`, `closed`, `unknown-person`, `unknown-work`, `already-added`, `no-author`, `line`, `stopped`, `unknown-candidate`, `person-id`, `work-ids` | no | hidden | yes |
+| 23 | routes/import.ts:165/166 | CONFLICT | the batch's state word | no | hidden | yes |
+| 24 | routes/your-library.ts:123–131/213/241/247/259/261/264 | CONFLICT / VALIDATION / UNAVAILABLE | `library-not-offered`, `no-library`, `library-busy`, `library-pause`, `library-held-full`, `link-not-offered`, `link-not-a-place`, `closed`, `stopped`, `entry-state` | no | hidden | yes |
+| 25 | your-library.ts:307; find-browser.ts:213–275 | various | `browser-*` | no | hidden | yes |
+
+### Minor 1: a blank message
+`messageOf` (`api/library.ts`): a message of blanks counts as none, in both helpers. A blank UNAVAILABLE gets the lead, a blank CONFLICT its lead alone, and a blank VALIDATION the fallback.
+
+### Minor 2 and 3: whole-alert tests that guard
+- `ExtensionPairing.test.tsx`, my FR-779 reset test: the refusal is now served with reason `extension-pairings` (a handler of its own, placed first; the shared fixture is unchanged).
+- `ToolsSetup.test.tsx` "another 503": reason `appearance` → `closed` (not contained in the message).
+- `routes/governance.test.tsx` "a failed project list is shown (41b2 M2)": `toMatch(/projects could not be read|The service is not answering\./)` → `toBe("The service is not answering.")`. Original (605215c): `toMatch(/projects could not be read|could not be reached/)`.
+- `import/ImportWizard.test.tsx` "shows a service error in plain words": back to its ORIGINAL `toContain("governance: lookups.online = never")`. That reason is POLICY_DENIED's, so it is shown again. This existing test is now unchanged from 605215c, so the existing assertions changed are now 2 (governance.test, SourceDetail.test).
+
+### Mutations (single files, nice 10)
+- A (the lead back for a 503 with a message; only the timeout spared): library-error-text 3 failed, import shared 2, ToolsSetup 3, AppearanceSettings.reset 2, ExtensionPairing 1, GovernanceSettings 1, ImportWizard 2, governance.test 1, SourceDetail 1.
+- B (`reasonForPeople` returns `err.reason`): library-error-text 3 failed, import shared 1, ToolsSetup 3 (the "another 503" test now among them), AppearanceSettings.reset 2, ExtensionPairing 1, GovernanceSettings 1, ImportWizard 2. governance.test and SourceDetail have no reason in their fixtures, so they stay green under B.
+- The ExtensionPairing numbers were taken again after its handler fix. The code was restored and confirmed by `git diff`.
+
+### Runs (fix round)
+- 74 UI test files, one at a time at nice 10 (every file naming the lead, UNAVAILABLE, a reason, a service error, the time limit, WORKER_UNAVAILABLE or PROJECT_LOCKED, including every place the brief names): all pass. library-error-text 26/26, import shared 8/8, ToolsSetup 50/50, AppearanceSettings.reset 12/12, ExtensionPairing 72/72, GovernanceSettings 87/87, ImportWizard 57/57, governance.test 26/26, SourceDetail 47/47.
+- `pnpm --filter @ao/ui typecheck`: clean. `git status --short` empty.
