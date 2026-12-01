@@ -35,8 +35,8 @@
  * of life (`progress`, or more of the recording buffered than at the last look): a slow load that is moving is not cut.
  * It ends when the element has the recording's metadata (`loadedmetadata`, `loadeddata` or `canplay`). A load that
  * passes it is treated exactly as an error of that attempt: renewed, then given up with "Try the recording again".
- * A `progress` restarts the limit but does not move the buffered mark, so a load is cut at most one more limit after
- * its last `progress` plus the limit (R716 M4). Until the load is ready the attempt's words stay on screen ("Opening
+ * A `progress` restarts the limit and takes what is buffered as the mark, so a load is given up exactly the limit
+ * after its last sign of life, whichever kind (R716 M4, review N1). Until the load is ready the attempt's words stay on screen ("Opening
  * the recording…", or "Reconnecting the recording…" for a renewal), so a load is never silent (R716 M1). The ticket
  * request itself has the app's limit for a first read (R716 I1): one that never answers is cancelled at
  * FIRST_READ_TIMEOUT_MS and goes down the path of a refused ticket ("…did not answer in time." and the button).
@@ -278,7 +278,10 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
     };
     /** A sign of life of the load in hand: its limit starts again. */
     const onLoading = () => {
-      if (quiet !== undefined) watch();
+      if (quiet === undefined) return;
+      // What it buffered is counted now, so the limit runs from this sign of life and not one limit later (second look, N1).
+      buffered = Math.max(buffered, bufferedEnd(el));
+      watch();
     };
 
     /** Lets go of the ticket and stops the element reading. */

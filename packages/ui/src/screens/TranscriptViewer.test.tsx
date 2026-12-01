@@ -915,6 +915,24 @@ describe("TranscriptViewer — a load that only stalls (FR-782)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("a load that fires `progress` with more buffered and then nothing is given up exactly the limit after that `progress`, not a limit later", async () => {
+    const { svc } = await openFaked();
+    await loaded(svc, 1);
+    const el = media()!;
+    let end = 0;
+    Object.defineProperty(el, "buffered", { configurable: true, get: () => ({ length: end > 0 ? 1 : 0, start: () => 0, end: () => end }) });
+    fireEvent(el, new Event("loadstart"));
+    await advance(5_000);
+    end = 0.5;
+    fireEvent(el, new Event("progress"));
+    fireEvent(el, new Event("stalled"));
+    await advance(LIMIT - 1);
+    expect(svc.log.tickets).toHaveLength(1);
+    await advance(1);
+    await loaded(svc, 2);
+    expect(words()).toBe(RECONNECTING);
+  });
+
   it.each(["loadedmetadata", "loadeddata", "canplay"])("a load that becomes ready (%s) just before the limit is not cut, and its limit is cleared", async (ready) => {
     const { svc } = await openFaked();
     await loaded(svc, 1);
