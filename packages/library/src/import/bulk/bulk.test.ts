@@ -2216,6 +2216,39 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
     expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(NOTE);
   });
+
+  it("FR-660 (fail closed): the rules made unreadable between two items: the second item makes no title search", async () => {
+    const p = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"), true);
+    const seen = recordSearches();
+    const src = join(tmp, "Unreadable");
+    await mkdir(src);
+    const first = join(src, `${RECORDING}.pdf`);
+    const second = join(src, "Mendez 2023 Market days in Lagos.pdf");
+    await writeFile(first, await buildPdf({ lines: ["Transcript pages."] }));
+    await writeFile(second, await buildPdf({ lines: ["Other transcript pages."] }));
+    const govPath = join(lib.root, p.folder, "governance.yaml");
+    const yaml = await readFile(govPath, "utf8");
+    const adapter: ImportSourceAdapter = {
+      kind: "folder",
+      location: src,
+      roots: [src],
+      async *scan(): AsyncGenerator<ScanItem> {
+        yield { key: "one.pdf", files: [{ path: first, mime: "application/pdf", bytes: 1 }] };
+        // The engine has taken up the first item (and its look-ups) before it asks for the next one. A folder in the
+        // rules file's place cannot be read (EISDIR).
+        await rm(govPath);
+        await mkdir(govPath);
+        yield { key: "two.pdf", files: [{ path: second, mime: "application/pdf", bytes: 1 }] };
+      },
+    };
+    try {
+      await run(p, adapter);
+      expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+    } finally {
+      await rm(govPath, { recursive: true, force: true });
+      await writeFile(govPath, yaml);
+    }
+  });
 });
 
 describe("FR-A21 (R392): the progress tells the truth about the total", () => {
