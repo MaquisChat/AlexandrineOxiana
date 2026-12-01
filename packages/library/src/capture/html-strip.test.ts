@@ -293,7 +293,19 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     const bc = await import("./browser-capture.js");
     expect(bc.HTML_STRIP_MAX_WAITING).toBe(8);
     const pages = Array.from({ length: 14 }, (_, i) => `<div>${`<p class="c${i}">x <b>y</b></p>`.repeat(30_000)}</div>`);
-    const all = await Promise.allSettled(pages.map((p) => stripHtmlSnapshot(p)));
+    // The queue's limit does not depend on the time budget: under load a strip of these pages can pass the product's
+    // 10 s, so this test alone gives each 120 s (R776); the product's budget is unchanged.
+    const restore = () => {
+      bc.htmlStripTuning.timeoutMs = bc.HTML_STRIP_TIMEOUT_MS;
+    };
+    onTestFinished(restore);
+    bc.htmlStripTuning.timeoutMs = 120_000;
+    let all: Array<PromiseSettledResult<string>>;
+    try {
+      all = await Promise.allSettled(pages.map((p) => stripHtmlSnapshot(p)));
+    } finally {
+      restore();
+    }
     const busy = all.filter((r) => r.status === "rejected" && /busy/i.test(String((r.reason as Error).message)));
     expect(busy).toHaveLength(14 - 2 - 8);
     expect(busy.every((r) => (r as PromiseRejectedResult).reason instanceof bc.HtmlSnapshotRefusedError)).toBe(true);
