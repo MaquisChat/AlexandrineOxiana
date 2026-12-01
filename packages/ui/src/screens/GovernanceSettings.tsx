@@ -670,9 +670,15 @@ function readabilityOf(g: Partial<GovernanceReadability>): GovernanceReadability
     issues: g.issues ?? [],
     warnings: g.warnings ?? [],
     unmet,
-    ...(Array.isArray(g.notes) ? { notes: g.notes } : {}),
+    // R770: only notes whose code and key are text (an element of a malformed or newer answer shows nothing).
+    ...(Array.isArray(g.notes) ? { notes: (g.notes as unknown[]).filter(isNote) } : {}),
     ...(notesMore ? { notesMore } : {}),
   };
+}
+
+/** R770: a note the screen can say: an object whose `code` and `key` are text. */
+function isNote(n: unknown): n is GovernanceNote {
+  return typeof n === "object" && n !== null && typeof (n as GovernanceNote).code === "string" && typeof (n as GovernanceNote).key === "string";
 }
 
 /** FR-636: one note in plain words; a key the sentence names, and a note this screen does not know, show the key as text. */

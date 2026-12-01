@@ -1433,6 +1433,16 @@ describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
       expect(items[20]!.textContent).toBe(andMoreText(5));
     });
 
+    it("R770: a malformed or newer element of the notes shows nothing and takes nothing down; a good note beside it is said", async () => {
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: W, notes: [null, {}, { code: "x" }, { code: "legal-basis-old-name", key: 5 }, NOTES[0]] });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const items = within(screen.getByText("The rules were read, with these notes:").closest("div")!).getAllByRole("listitem");
+      expect(items.map((li) => li.textContent)).toEqual([GOVERNANCE_NOTE_LINES["legal-basis-old-name"]]);
+      expect(document.body.textContent).not.toContain("undefined");
+      expect(screen.getByRole("heading", { name: "Governance" })).toBeTruthy();
+    });
+
     it("rules with no notes show nothing; a locked project shows nothing of them", async () => {
       serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], notes: [] });
       const { unmount } = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
