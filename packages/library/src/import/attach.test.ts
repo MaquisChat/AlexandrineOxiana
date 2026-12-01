@@ -1134,9 +1134,13 @@ processing:
 `;
     const LEAD = "This file's details could not be read, so the app treats it as if it contained location data.";
 
-    it("the note: its own first sentence, then the rest of the existing note", () => {
-      expect(LOCATION_REASON.startsWith("This file contains location data. ")).toBe(true);
-      expect(LOCATION_UNREAD_REASON).toBe(`${LEAD} ${LOCATION_REASON.slice("This file contains location data. ".length)}`);
+    it("the note: its own first sentence, and it promises no viewing copy that may not be made (R770); a located file's note is unchanged", () => {
+      expect(LOCATION_REASON).toBe(
+        "This file contains location data. It was stored as this project's rules allow; its viewing copy, with the location coarsened or removed, will be made once the media helper is available.",
+      );
+      expect(LOCATION_UNREAD_REASON).toBe(
+        `${LEAD} It was stored as this project's rules allow; the app will try to make its viewing copy, with the location coarsened or removed, once the media helper is available.`,
+      );
     });
 
     it("refused where location must go without encryption: the read failed (new source and onto a source) → its own words; located → today's; neither → stored", async () => {

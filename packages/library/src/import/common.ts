@@ -11,10 +11,6 @@ import { projectPolicy, type Repo } from "../repo/repo.js";
 import { isAskedToWait } from "./look-up-state.js";
 import { AUTO_ACCEPT_THRESHOLD, type Resolution } from "./resolve.js";
 
-/** R83: what the location notes say after their first sentence. */
-const LOCATION_NOTE_REST =
-  "It was stored as this project's rules allow; its viewing copy, with the location coarsened or removed, will be made once the media helper is available.";
-
 /**
  * R83 (replaces the R56 refusal): media whose store carries a location condition are stored as the
  * decision allows, and their viewing proxies are made with the location coarsened or removed. Only
@@ -22,12 +18,15 @@ const LOCATION_NOTE_REST =
  * stored, the source is "proxy pending" (the jobs are kept in its source.json and run once a worker
  * is available), and the outcome carries this note.
  */
-export const LOCATION_REASON = `This file contains location data. ${LOCATION_NOTE_REST}`;
+export const LOCATION_REASON =
+  "This file contains location data. It was stored as this project's rules allow; its viewing copy, with the location coarsened or removed, will be made once the media helper is available.";
 /**
  * FR-787: the same note for a file whose details could not be read (exiftool's limit, a damaged file): it is treated as
- * located (R57), and the note says so rather than that it contains location data.
+ * located (R57), and the note says so rather than that it contains location data. It promises no viewing copy: the
+ * media helper may not be able to read such a file either (R770).
  */
-export const LOCATION_UNREAD_REASON = `This file's details could not be read, so the app treats it as if it contained location data. ${LOCATION_NOTE_REST}`;
+export const LOCATION_UNREAD_REASON =
+  "This file's details could not be read, so the app treats it as if it contained location data. It was stored as this project's rules allow; the app will try to make its viewing copy, with the location coarsened or removed, once the media helper is available.";
 
 /** FR-787: the note for a stored file whose viewing copy waits for the media helper; `unread`: its details could not be read. */
 export const locationNote = (unread: boolean | undefined): string => (unread ? LOCATION_UNREAD_REASON : LOCATION_REASON);
