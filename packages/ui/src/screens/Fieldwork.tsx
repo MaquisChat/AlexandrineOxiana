@@ -337,6 +337,19 @@ export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = F
             consent records; nothing has been merged, and this screen cannot merge them.
           </p>
         ))}
+        {/* FR-699 (b), FR-702: the stated limits of the name matching, as what to check in an export. */}
+        <p className="ao-hint">
+          Names are replaced by codes in citations, exports and file names, but not every way of writing a name is found. When you check an export, look for:
+        </p>
+        <ul className="ao-hint" aria-label="What to check in an export">
+          <li>a first name alone inside another author&apos;s or organisation&apos;s name (“Friends of Rosa”): it is kept as written;</li>
+          <li>a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): only the whole name is replaced;</li>
+          <li>
+            a Korean name written with a space between every syllable (“<span lang="ko">김 민 수</span>”): it is not replaced in a title;
+          </li>
+          <li>the interviewer&apos;s own name: it is replaced by a code when it contains a participant&apos;s whole name;</li>
+          <li>a word with an invisible (soft) hyphen in it: its parts are read as separate words, so a participant&apos;s name inside it may be replaced.</li>
+        </ul>
       </Section>
 
       <Section title="Sessions" headingRef={sessionsHeading}>
