@@ -417,9 +417,12 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
     // FR-682: the backup that went with the project held the destroyed file and was removed at the new place; nothing is
     // recorded of the old copy yet.
     expect(existsSync(join(dest, "Backups", basename(made.path)))).toBe(false);
-    expect((await readDestruction(repo, p.id, r.certificatePath)).amendments.map((a) => (a.content as { oldCopies?: unknown } | undefined)?.oldCopies)).toEqual(
-      (await readDestruction(repo, p.id, r.certificatePath)).amendments.map(() => undefined),
-    );
+    // R772 M2: exactly one amendment, the new place's removal of the moved backup, and nothing of the old copy in it.
+    const amendments = (await readDestruction(repo, p.id, r.certificatePath)).amendments;
+    expect(amendments).toHaveLength(1);
+    const only = amendments[0]!.content as { backups?: { removed?: Array<{ file: string }> }; oldCopies?: unknown };
+    expect(only.backups?.removed?.map((x) => x.file)).toEqual([`Backups/${basename(made.path)}`]);
+    expect(only.oldCopies).toBeUndefined();
     await rm(made.path);
     await resumeDestruction(repo, p.id);
     expect(await projectWarnings(repo, p.id)).not.toContain(WARNING);
