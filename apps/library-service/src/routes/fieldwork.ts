@@ -6,7 +6,7 @@
  * form is stored as an identifiable source linked to the participant.
  */
 import type { FastifyInstance } from "fastify";
-import { DETACHED_FORM, InvalidInputError, attachConsentDocument, proxyQueueFor, type ConsentInput, type ConsentPatch, type ParticipantInput, type ParticipantPatch, type SessionInput, type SessionPatch } from "@ao/library";
+import { DETACHED_FORM, InvalidInputError, attachConsentDocument, proxyQueueFor, whileOpen, type ConsentInput, type ConsentPatch, type ParticipantInput, type ParticipantPatch, type SessionInput, type SessionPatch } from "@ao/library";
 import { ApiError, badRequest, notFound } from "../errors.js";
 import { bodyOf, optBool, optObj, optStr, paramsOf, projectParam, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
@@ -107,7 +107,12 @@ export function registerFieldwork(app: FastifyInstance, ctx: Ctx): void {
     // `reattach: true` links a form that was detached from this record before (explicit, audited; R119).
     const reattach = optBool(b, "reattach") === true;
     try {
-      return await attachConsentDocument(s.repo, projectId, paramsOf(req).fid ?? "", path, { proxies: proxyQueueFor(s.repo), ...(legalBasis ? { legalBasis } : {}), ...(reattach ? { reattach } : {}) });
+      // FR-780 (R722, the plan's ruling 13): run in the library session's closing scope, as a drop is (attach's
+      // `whileOpen`): a close that begins while the form's file is read lets the read go at once (the form answers the
+      // closed-library answer; nothing is stored), instead of holding the service's close for up to a minute.
+      return await whileOpen(s.lib, s.closing.signal, () =>
+        attachConsentDocument(s.repo, projectId, paramsOf(req).fid ?? "", path, { proxies: proxyQueueFor(s.repo), ...(legalBasis ? { legalBasis } : {}), ...(reattach ? { reattach } : {}) }),
+      );
     } catch (err) {
       // A form detached from this record before: the UI offers an explicit re-attach on this reason.
       if (err instanceof InvalidInputError && err.message === DETACHED_FORM) throw new ApiError(400, "VALIDATION", DETACHED_FORM, "detached-form");

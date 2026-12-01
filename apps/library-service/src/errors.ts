@@ -35,6 +35,7 @@ import {
   WatchedFoldersUnreadableError,
   WatchFileNotLocalError,
   FolderNotAnsweringError,
+  SourceFolderNotAnsweringError,
   WatchStoppedError,
   ApprovedFoldersUnreadableError,
   PathEscapeError,
@@ -186,6 +187,9 @@ export function toApiError(err: unknown): ApiError {
   // FR-741 (R503 m): the watch stopped between the act's request and its turn; nothing was done, and a new try runs
   // without the watch.
   if (err instanceof WatchStoppedError) return new ApiError(409, "CONFLICT", "Watching of this folder stopped before this could be done, so nothing was changed. Try again.");
+  // FR-780 (R715): a file not read because an earlier read in its folder was let go and has not answered yet (a drop,
+  // a consent form): the same answer as a watched folder that did not answer, checked first.
+  if (err instanceof SourceFolderNotAnsweringError) return new ApiError(503, "UNAVAILABLE", FOLDER_NOT_ANSWERING_TEXT);
   if (err instanceof FolderNotAnsweringError) return new ApiError(503, "UNAVAILABLE", FOLDER_NOT_ANSWERING_TEXT);
   if (err instanceof ApprovedFoldersUnreadableError) return new ApiError(503, "UNAVAILABLE", err.message);
   if (err instanceof MoveVerificationError) return new ApiError(409, "CONFLICT", "The copied library did not verify; the old copy is kept and nothing was switched.");

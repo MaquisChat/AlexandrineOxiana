@@ -2,7 +2,7 @@ export const packageName = "@ao/library";
 
 export { cleanupTempFiles, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 export type { CopyOptions, WriteOptions } from "./fs/atomic.js";
-export { SourceAbandonedError, SourceFolderNotAnsweringError } from "./fs/source-stop.js";
+export { SourceAbandonedError, SourceFolderNotAnsweringError, abandonedReadsOutstanding } from "./fs/source-stop.js";
 
 export {
   CHUNK_SIZE,
@@ -44,6 +44,7 @@ export {
   createLibrary,
   isClosed,
   openLibrary,
+  whileOpen,
 } from "./library.js";
 export type { Library, LibraryJson, OpenOptions } from "./library.js";
 export { HEARTBEAT_MS, STALE_MS, LockNotWritableError, acquireLock, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
