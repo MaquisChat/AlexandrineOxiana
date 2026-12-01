@@ -187,7 +187,7 @@ export { estimateCapture } from "./capture/estimate.js";
 export * from "./extract/index.js";
 export { AUTO_ACCEPT_THRESHOLD, MAX_CANDIDATES, resolveItem } from "./import/resolve.js";
 export type { Resolution, ResolveContext, ResolveInput } from "./import/resolve.js";
-export { ACCEPTED_EXTENSIONS, FOLDER_REASON, LOCATION_REASON, createAttach } from "./import/attach.js";
+export { ACCEPTED_EXTENSIONS, FOLDER_REASON, LOCATION_REASON, LOCATION_UNREAD_REASON, createAttach } from "./import/attach.js";
 export type { Attach, AttachDeps, AttachOutcome, AttachStatus } from "./import/attach.js";
 // Decision 31 (c), "Look up again" (R566, R577): the act and the automatic pass's list, for the service (T3).
 export { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain } from "./import/look-again.js";

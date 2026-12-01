@@ -11,7 +11,7 @@ import { CAPTURE_METHODS } from "@ao/core/governance/schema";
 import { GovernanceSettings } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
-import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT } from "@ao/shared";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
 
 useMsw();
 
@@ -1378,6 +1378,84 @@ describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
     const alert = screen.getAllByRole("alert").find((a) => a.textContent?.includes(ALERT))!;
     expect(within(alert).getByRole("listitem").textContent).toBe(issue);
     expect(document.querySelector("img")).toBeNull();
+  });
+
+  describe("FR-636: lines of the rules file the app does not use, said in plain sentences", () => {
+    const OLD = "consent.defaultLegalBasis.manual_upload";
+    const W = ['consent.defaultLegalBasis.manual_upload: the category is now spelled "manual-upload"; the old key is read as it, please rename it', 'exceptions.0.control: "residencey.allowed" is not a known control path; it waives nothing', "a note from a newer service"];
+    const NOTES = [
+      { code: "legal-basis-old-name", key: OLD },
+      { code: "exception-unknown-control", key: "exceptions.0.control" },
+      { code: "a-later-code", key: "<b>later</b>.key" },
+    ];
+
+    it("each known note in its own sentence, one the screen does not know with its key as text; once, below the unmet note, not an alert; the raw lines are not shown", async () => {
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: W, notes: NOTES, unmet: ["pseudonymize-names"] });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const lead = screen.getByText("The rules were read, with these notes:");
+      const note = lead.closest("div")!;
+      expect(note.getAttribute("role")).not.toBe("alert");
+      expect(within(note).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        GOVERNANCE_NOTE_LINES["legal-basis-old-name"],
+        `${GOVERNANCE_NOTE_LINES["exception-unknown-control"]} exceptions.0.control.`,
+        `${GOVERNANCE_NOTE_UNKNOWN_TEXT} <b>later</b>.key.`,
+      ]);
+      // R770: word for word; true with a profile selected too (core's merge.test pins what the engine does).
+      expect(within(note).getAllByRole("listitem")[1]!.textContent).toBe(
+        "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and every rule applies as if the exception were not there. The exception is at: exceptions.0.control.",
+      );
+      expect(document.querySelector("b")).toBeNull();
+      expect(screen.getAllByText("The rules were read, with these notes:")).toHaveLength(1);
+      for (const w of W) expect(screen.queryByText(w)).toBeNull();
+      // Below the unmet note.
+      const unmet = screen.getByText(GOVERNANCE_UNMET_TEXT).closest("[role=alert]")!;
+      expect(unmet.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("more than twenty: twenty sentences, then \"and N more.\"", async () => {
+      const many = Array.from({ length: 23 }, (_, i) => ({ code: "exception-unknown-control", key: `exceptions.${i}.control` }));
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], notes: many });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const items = within(screen.getByText("The rules were read, with these notes:").closest("div")!).getAllByRole("listitem");
+      expect(items).toHaveLength(21);
+      expect(items[20]!.textContent).toBe("and 3 more.");
+    });
+
+    it("R770: a service that sends twenty and says how many more: twenty sentences, then \"and N more.\" with the whole count", async () => {
+      const sent = Array.from({ length: 20 }, (_, i) => ({ code: "exception-unknown-control", key: `exceptions.${i}.control` }));
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], notes: sent, notesMore: 5 });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const items = within(screen.getByText("The rules were read, with these notes:").closest("div")!).getAllByRole("listitem");
+      expect(items).toHaveLength(21);
+      expect(items[20]!.textContent).toBe(andMoreText(5));
+    });
+
+    it("R770: a malformed or newer element of the notes shows nothing and takes nothing down; a good note beside it is said", async () => {
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: W, notes: [null, {}, { code: "x" }, { code: "legal-basis-old-name", key: 5 }, NOTES[0]] });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const items = within(screen.getByText("The rules were read, with these notes:").closest("div")!).getAllByRole("listitem");
+      expect(items.map((li) => li.textContent)).toEqual([GOVERNANCE_NOTE_LINES["legal-basis-old-name"]]);
+      expect(document.body.textContent).not.toContain("undefined");
+      expect(screen.getByRole("heading", { name: "Governance" })).toBeTruthy();
+    });
+
+    it("rules with no notes show nothing; a locked project shows nothing of them", async () => {
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], notes: [] });
+      const { unmount } = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      expect(screen.queryByText("The rules were read, with these notes:")).toBeNull();
+      unmount();
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: W, notes: NOTES });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} projectLocked readOnlyReason="This project is locked." />);
+      await loaded();
+      expect(screen.queryByText("The rules were read, with these notes:")).toBeNull();
+      expect(screen.queryByText(GOVERNANCE_NOTE_LINES["legal-basis-old-name"])).toBeNull();
+      for (const w of W) expect(screen.queryByText(w)).toBeNull();
+    });
   });
 
   it("readable without warnings: nothing new is shown", async () => {

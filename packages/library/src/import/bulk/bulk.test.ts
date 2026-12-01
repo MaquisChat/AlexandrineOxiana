@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { ExifTool } from "exiftool-vendored";
-import { primary, type AuditEvent, type Project, type SourceDraft } from "@ao/core";
+import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, primary, type AuditEvent, type Project, type SourceDraft } from "@ao/core";
 import { FIXTURE_DOI, buildCameraTiff, buildImportFolder, buildPdf, buildZip, type ImportFolderFixture } from "../../../../../tests/fixtures/generate.mjs";
-import { LOCATION_REASON, createAttach } from "../attach.js";
+import { LOCATION_REASON, LOCATION_UNREAD_REASON, createAttach } from "../attach.js";
+import { setExifReaderForTests } from "../../extract/exif.js";
 import { ProxyQueue } from "../proxies.js";
 import { gpsOf, proxyStub } from "../proxy-testing.js";
 import { WorkerClient } from "../../worker-client.js";
@@ -867,6 +868,113 @@ processing:
     expect(result.counts.failed).toBe(1);
     const report = await bulk.batchReport(p.id, h.batchId);
     expect(report.failures).toEqual([{ item: "IMG_0001.tif", reason: "Location data requires encryption or locationMetadata: keep" }]);
+  });
+
+  describe("FR-787: a photo whose details could not be read", () => {
+    const failing = () => {
+      setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+      onTestFinished(() => setExifReaderForTests(undefined));
+    };
+
+    it("encryption off + coarsen: refused in words that say the details could not be read (a located photo keeps today's)", async () => {
+      expect(LOCATION_REFUSAL).toBe("Location data requires encryption or locationMetadata: keep");
+      const p = await project(gov("off"), false);
+      const src = await photos();
+      // R770 (review Minor 5): a second photo, other bytes, whose details cannot be read; IMG_0001.tif's are read and hold a location.
+      await writeFile(join(src, "IMG_0002.tif"), Buffer.concat([await readFile(join(src, "IMG_0001.tif")), Buffer.from("other")]));
+      setExifReaderForTests((path) => (path.endsWith("IMG_0001.tif") ? Promise.resolve({ GPSLatitude: 40.6892, GPSLongitude: -74.0445 }) : Promise.reject(new Error("exiftool timed out"))));
+      onTestFinished(() => setExifReaderForTests(undefined));
+      const h = await bulk.startBatch(p.id, folderAdapter(src));
+      await h.done;
+      const report = await bulk.batchReport(p.id, h.batchId);
+      expect([...report.failures].sort((a, b) => a.item.localeCompare(b.item))).toEqual([
+        { item: "IMG_0001.tif", reason: LOCATION_REFUSAL },
+        { item: "IMG_0002.tif", reason: LOCATION_UNREAD_REFUSAL },
+      ]);
+      expect(JSON.stringify(report)).not.toContain("timed out");
+    });
+
+    it("no media worker: stored, and the note says the details could not be read", async () => {
+      const p = await project(gov("required"), true);
+      failing();
+      const h = await bulk.startBatch(p.id, folderAdapter(await photos()));
+      expect((await h.done).counts.failed).toBe(0);
+      const report = await bulk.batchReport(p.id, h.batchId);
+      expect(report.notes).toContain(LOCATION_UNREAD_REASON);
+      expect(report.notes).not.toContain(LOCATION_REASON);
+      expect(report.fileNotes).toContainEqual({ item: "IMG_0001.tif", note: LOCATION_UNREAD_REASON });
+    });
+
+    describe("R770 (review Minor 4): a merge into an existing source and an update of one", () => {
+      const refGov = (atRest: string) => gov(atRest).replace("captureMethods: [manual_upload]", "captureMethods: [manual_upload, refman_import]");
+      const DOI = "10.5555/r770.merge";
+      const photo = async (name: string) => {
+        const dir = join(tmp, `r770-${name}`);
+        await mkdir(dir, { recursive: true });
+        const path = join(dir, `${name}.tif`);
+        await buildCameraTiff(path);
+        return { path, mime: "image/tiff", bytes: (await readFile(path)).length };
+      };
+      /** A reference with the existing source's DOI and a photo: merged into it. */
+      const merging = async (): Promise<ImportSourceAdapter> => {
+        const file = await photo("merge");
+        return {
+          kind: "csl-json",
+          location: "synthetic",
+          async *scan(): AsyncGenerator<ScanItem> {
+            yield { key: "photo-ref", files: [file], referenceMetadata: { type: "article-journal", title: { variants: [{ lang: "en", kind: "original", value: "Same work" }] }, identifiers: { doi: DOI } } };
+          },
+        };
+      };
+      const plain = (item: ScanItem): ImportSourceAdapter => ({ kind: "bibtex", location: "plain.bib", incremental: true, scan: async function* () { yield item; } });
+      const ref = (version: string, files: ScanItem["files"]): ScanItem => ({ key: "A", files, referenceMetadata: referenceMetadata({ type: "book", title: "Alpha" }), version: { id: "lib/A", version } });
+      /** A reference imported once without files, then again, changed, with a photo: updated. */
+      const updating = async (p: Project) => {
+        await run(p, plain(ref("v1", [])));
+        expect(repo.listSourceIds(p.id)).toHaveLength(1);
+        return plain(ref("v2", [await photo("update")]));
+      };
+
+      it("merge, the exif reader failing: in an encrypted project the note says the details could not be read; in one with encryption off, the refusal does", async () => {
+        const enc = await project(refGov("required"), true);
+        await repo.createSource(enc.id, plainDraft("Same work", { identifiers: { doi: DOI } }), [], { provenance: plainProvenance() });
+        failing();
+        const a = await run(enc, await merging());
+        expect(a.result.counts).toMatchObject({ merged: 1, failed: 0 });
+        const ra = await bulk.batchReport(enc.id, a.handle.batchId);
+        expect(ra.notes).toContain(LOCATION_UNREAD_REASON);
+        expect(ra.notes).not.toContain(LOCATION_REASON);
+        expect(ra.fileNotes).toContainEqual({ item: "photo-ref", note: LOCATION_UNREAD_REASON });
+
+        const off = await project(refGov("off"), false);
+        await repo.createSource(off.id, plainDraft("Same work", { identifiers: { doi: DOI } }), [], { provenance: plainProvenance() });
+        const b = await run(off, await merging());
+        const rb = await bulk.batchReport(off.id, b.handle.batchId);
+        expect(rb.failures).toEqual([{ item: "photo-ref", reason: LOCATION_UNREAD_REFUSAL }]);
+        expect(JSON.stringify([ra, rb])).not.toContain("timed out");
+      });
+
+      it("update, the exif reader failing: in an encrypted project the note says the details could not be read; in one with encryption off, the refusal does", async () => {
+        const enc = await project(refGov("required"), true);
+        const ua = await updating(enc);
+        failing();
+        const a = await run(enc, ua);
+        expect(a.result.counts).toMatchObject({ updated: 1, failed: 0 });
+        const ra = await bulk.batchReport(enc.id, a.handle.batchId);
+        expect(ra.notes).toContain(LOCATION_UNREAD_REASON);
+        expect(ra.notes).not.toContain(LOCATION_REASON);
+        expect(ra.fileNotes).toContainEqual({ item: "A", note: LOCATION_UNREAD_REASON });
+
+        setExifReaderForTests(undefined);
+        const off = await project(refGov("off"), false);
+        const ub = await updating(off);
+        failing();
+        const b = await run(off, ub);
+        const rb = await bulk.batchReport(off.id, b.handle.batchId);
+        expect(rb.failures).toEqual([{ item: "A", reason: LOCATION_UNREAD_REFUSAL }]);
+        expect(JSON.stringify([ra, rb])).not.toContain("timed out");
+      });
+    });
   });
 });
 

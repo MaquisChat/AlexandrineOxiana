@@ -1085,12 +1085,13 @@ export function addCapturedOriginal(
   sourceId: string,
   input: OriginalAssetInput,
   captureMethod: Provenance["captureMethod"],
-  opts: { hasLocation?: boolean; refuse?: RefuseHook; pendingProxies?: (asset: Asset) => PendingProxy[]; platform?: string } = {},
+  opts: { hasLocation?: boolean; locationUnread?: boolean; refuse?: RefuseHook; pendingProxies?: (asset: Asset) => PendingProxy[]; platform?: string } = {},
 ): Promise<Asset> {
   return addOriginalAsset(cores.get(repo)!, projectId, sourceId, input, {
     captureMethod,
     ...(opts.platform ? { capturePlatform: opts.platform } : {}),
     hasLocation: opts.hasLocation === true,
+    ...(opts.locationUnread ? { locationUnread: true } : {}),
     ...(opts.refuse ? { refuse: opts.refuse } : {}),
     ...(opts.pendingProxies ? { pendingProxies: opts.pendingProxies } : {}),
   });

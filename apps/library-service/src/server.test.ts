@@ -40,7 +40,7 @@ import { shredSeams } from "../../../packages/library/src/fs/shred.js";
 import { seams as repoSeams } from "../../../packages/library/src/repo/seams.js";
 import * as authModule from "./auth.js";
 import { ApiError } from "./errors.js";
-import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, IN_LIBRARY_TEXT } from "@ao/shared";
+import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NOTE_LINES, IN_LIBRARY_TEXT, andMoreText } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 // The service has no undici of its own: the library's (the one its lookup client uses) sets the global dispatcher.
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
@@ -1056,6 +1056,42 @@ describe("FR-A18 (R379, R58): the rules' answer says whether the engine can read
     expect(g.json.issues).toEqual([]);
     expect(g.json.warnings).toHaveLength(1);
     expect(g.json.warnings[0]).toContain("consent.defaultLegalBasis.manual_upload: ignored");
+  });
+
+  it("FR-636: the answer carries each warning as a code and the rules file's key; a file with none carries none", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    expect((await call({ url: `/projects/${pid}/governance` })).json.notes).toEqual([]);
+    const old = OPEN_GOV.replace("consent:\n  requireLegalBasis: false\n", "consent:\n  requireLegalBasis: false\n  defaultLegalBasis:\n    manual_upload: consent\n");
+    const ex = "exceptions:\n  - control: residencey.allowed\n    value: [local]\n    reason: x\n    by: y\n    at: 2026-01-01T09:30:00Z\n";
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), `${old}${ex}`);
+    const { sha256, ...g } = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(g).toMatchObject({ readable: true, issues: [] });
+    expect(g.notes).toEqual([
+      { code: "legal-basis-old-name", key: "consent.defaultLegalBasis.manual_upload" },
+      { code: "exception-unknown-control", key: "exceptions.0.control" },
+    ]);
+    // Every code the engine gives has its own sentence on the screen.
+    for (const n of g.notes) expect(Object.keys(GOVERNANCE_NOTE_LINES)).toContain(n.code);
+    // The save's answer carries them too, for the text just saved; then none.
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: `${OPEN_GOV}${ex}`, baseSha256: sha256, reason: "test" } });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.notes).toEqual([{ code: "exception-unknown-control", key: "exceptions.0.control" }]);
+    const r2 = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: r.json.sha256, reason: "back" } });
+    expect(r2.json.notes).toEqual([]);
+    // R770: capped as the warnings are: twenty, and how many more (said once, by @ao/shared).
+    const many = `exceptions:\n${Array.from({ length: 23 }, (_, i) => `  - control: nope.${i}\n    value: [local]\n    reason: x\n    by: y\n    at: 2026-01-01T09:30:00Z\n`).join("")}`;
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), `${OPEN_GOV}${many}`);
+    const capped = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(capped.notes).toHaveLength(20);
+    expect(capped.notes[19]).toEqual({ code: "exception-unknown-control", key: "exceptions.19.control" });
+    expect(capped.notesMore).toBe(3);
+    expect(capped.warnings).toHaveLength(21);
+    expect(capped.warnings[20]).toBe(andMoreText(3));
+    expect(r2.json.notesMore).toBeUndefined();
+    // Rules that cannot be read carry none.
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), "residencey: {allowed: [local]}\n");
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ readable: false, notes: [] });
   });
 
   it("the save answer carries the same fields for the text just saved", async () => {

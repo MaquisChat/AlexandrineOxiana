@@ -26,6 +26,7 @@ import * as fsp from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   LOCATION_NEEDS_ENCRYPTION,
+  LOCATION_NEEDS_ENCRYPTION_UNREAD,
   diffToChanges,
   evaluate,
   parseGovernance,
@@ -371,11 +372,16 @@ function denyOf(reason: string, warnings: string[] = []): PolicyDecision {
   return { result: "deny", reason, warnings };
 }
 
-/** Conditions the project cannot honour make the decision a deny (fail closed). */
-function enforceConditions(core: RepoCore, st: ProjectState, d: PolicyDecision): PolicyDecision {
+/**
+ * Conditions the project cannot honour make the decision a deny (fail closed). `locationUnread` (R770, FR-787): the
+ * store's file is treated as located only because its details could not be read; the refusal says so (same decision).
+ */
+function enforceConditions(core: RepoCore, st: ProjectState, d: PolicyDecision, locationUnread = false): PolicyDecision {
   if (d.result !== "allow_with_conditions") return d;
   const encrypted = core.encrypted(st);
-  if (!encrypted && d.conditions.some((c) => c.type === "location")) return denyOf(LOCATION_NEEDS_ENCRYPTION, d.warnings);
+  if (!encrypted && d.conditions.some((c) => c.type === "location")) {
+    return denyOf(locationUnread ? LOCATION_NEEDS_ENCRYPTION_UNREAD : LOCATION_NEEDS_ENCRYPTION, d.warnings);
+  }
   for (const c of d.conditions) {
     if (c.type === "encrypt" && !encrypted) {
       return denyOf(GOVERNANCE_NEEDS_ENCRYPTION_REASON, d.warnings);
@@ -430,7 +436,7 @@ export async function decide(
   const allowed: Array<{ req: PolicyRequest; d: PolicyDecision }> = [];
   for (const r of Array.isArray(reqs) ? reqs : [reqs]) {
     const req: PolicyRequest = { ...r, projectId: st.project.id, actor: r.actor ?? core.actor, now: r.now ?? at, tz: r.tz ?? core.zoneOf(st.project) };
-    let d = enforceConditions(core, st, cfg ? evaluate(cfg, req) : denyOf(cfgError!));
+    let d = enforceConditions(core, st, cfg ? evaluate(cfg, req) : denyOf(cfgError!), req.store?.locationUnread === true);
     const refused = runRefuse(refuse, d, req);
     if (refused) d = denyOf(refused, d.warnings);
     if (d.result === "deny") {

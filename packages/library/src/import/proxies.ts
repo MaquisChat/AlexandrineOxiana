@@ -31,8 +31,8 @@ import { addProxyAsset, currentProjectLocationMode, editPendingProxies, projectD
 import { isClosed, outsideClosingScope, type Library } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
-import { LOCATION_REASON, type LocationMode } from "./common.js";
-import { LOCATED_MEDIA, mayHaveLocation } from "./resolve.js";
+import type { LocationMode } from "./common.js";
+import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./resolve.js";
 
 export type ProxyJobType = PendingProxy["type"];
 
@@ -47,6 +47,8 @@ export function proxyTypeFor(mimeOrKind: string): ProxyJobType | undefined {
 export interface ProxyPlan {
   /** Some file may carry a location (GPS, or media whose metadata cannot be read: R57): `store` is asked with hasLocation. */
   located: boolean;
+  /** FR-787: `located` only because some file's details could not be read (no file's location was found). */
+  unread?: boolean;
   /** Indexes of the files (photos and videos) that get a viewing proxy, with the job type. */
   proxies: Array<{ index: number; type: ProxyJobType }>;
 }
@@ -57,15 +59,18 @@ export interface ProxyPlan {
  */
 export async function planProxies(files: Array<{ path: string; mime?: string | undefined }>, opts: { all?: boolean } = {}): Promise<ProxyPlan> {
   const plan: ProxyPlan = { located: false, proxies: [] };
+  let found = false;
   for (const [index, f] of files.entries()) {
     const mime = f.mime ?? "";
     if (!LOCATED_MEDIA.test(mime)) continue;
-    const located = mayHaveLocation(mime, await extractMetadata(f.path, mime));
+    const extracted = await extractMetadata(f.path, mime);
+    const located = mayHaveLocation(mime, extracted);
     if (located) plan.located = true;
+    if (located && !locationUnread(mime, extracted)) found = true;
     const type = proxyTypeFor(mime);
     if (type && (located || opts.all)) plan.proxies.push({ index, type });
   }
-  return plan;
+  return plan.located && !found ? { ...plan, unread: true } : plan;
 }
 
 /**
@@ -198,11 +203,6 @@ export class ProxyQueue {
   /** Whether proxy jobs can be run now (a media worker is configured). */
   get available(): boolean {
     return this.worker !== null;
-  }
-
-  /** The note for an item whose proxies stay pending because no worker is configured. */
-  get pendingNote(): string | undefined {
-    return this.available ? undefined : LOCATION_REASON;
   }
 
   /** A worker became available (or went away). Call `resumePending` for each open project afterwards. */

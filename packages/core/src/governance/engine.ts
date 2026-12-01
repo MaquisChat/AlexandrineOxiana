@@ -31,7 +31,11 @@ export interface PolicyRequest {
   capture?: { method: Provenance["captureMethod"]; platform?: string };
   /** `provider` is 'local' (on-device) or a vendor id. */
   process?: { op: ProcessingOp; provider: string };
-  store?: { identifiable: boolean; hasLocation: boolean; legalBasis?: string };
+  /**
+   * `locationUnread` (FR-787): `hasLocation` only because the file's details could not be read (R57: it is treated as
+   * located); the decision is the same, and a refusal says that the details could not be read.
+   */
+  store?: { identifiable: boolean; hasLocation: boolean; locationUnread?: boolean; legalBasis?: string };
   /** `uncertain`: the destination's kind could not be determined; this is one it may be (R473 M4). */
   move?: { destination: ResidencyKind; cloudFolderId?: string; uncertain?: boolean };
   export?: { identifiable: boolean; hasLocation: boolean };
@@ -75,6 +79,17 @@ export type PolicyDecision = { warnings: string[] } & (
  * `encrypt` and a `location` condition, and an unencrypted project cannot honour them.
  */
 export const LOCATION_NEEDS_ENCRYPTION = "This project hides locations, so files with a location can only be stored in an encrypted project.";
+/**
+ * R770 (FR-787): the same refusal for a file whose details could not be read (`store.locationUnread`: treated as located,
+ * R57). The decision is the same; only the words differ.
+ */
+export const LOCATION_NEEDS_ENCRYPTION_UNREAD =
+  "This file's details could not be read, so it is treated as if it had a location, and this project hides locations, so such a file can only be stored in an encrypted project.";
+
+/** The refusal of a store with location data when encryption is off and locations are not kept. */
+export const LOCATION_REFUSAL = "Location data requires encryption or locationMetadata: keep";
+/** FR-787: the same refusal for a file whose details could not be read (treated as located, R57). */
+export const LOCATION_UNREAD_REFUSAL = `This file's details could not be read, so it is treated as if it contained location data, and location data requires encryption or locationMetadata: keep.`;
 
 const DAY_MS = 86_400_000;
 const EXPIRY_WARNING_DAYS = 30;
@@ -221,12 +236,13 @@ function store(p: GovernanceConfig, req: PolicyRequest, warnings: string[]): Pol
   const s = need(req.store, "store");
   bool(s.identifiable, "store.identifiable");
   bool(s.hasLocation, "store.hasLocation");
+  if (s.locationUnread !== undefined) bool(s.locationUnread, "store.locationUnread");
   if (s.legalBasis !== undefined) str(s.legalBasis, "store.legalBasis");
   const conditions: Condition[] = [];
   if (p.encryption.atRest === "required") conditions.push({ type: "encrypt" });
   if (s.identifiable && p.identifiability.pseudonymizeFileNames) conditions.push({ type: "pseudonymize-names" });
   if (s.hasLocation && p.sharing.locationMetadata !== "keep") {
-    if (p.encryption.atRest === "off") return deny("Location data requires encryption or locationMetadata: keep", warnings);
+    if (p.encryption.atRest === "off") return deny(s.locationUnread === true ? LOCATION_UNREAD_REFUSAL : LOCATION_REFUSAL, warnings);
     // R85 M5: an original that has (or may have) a location is kept only encrypted when the project
     // hides locations; an unencrypted project cannot honour that (LOCATION_NEEDS_ENCRYPTION).
     if (!conditions.some((c) => c.type === "encrypt")) conditions.push({ type: "encrypt" });

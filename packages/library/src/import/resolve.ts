@@ -206,6 +206,8 @@ export interface Resolution {
   identifierHints: string[];
   /** The file carries location data (GPS): location governance applies when it is stored (R54a). */
   hasLocation: boolean;
+  /** FR-787: `hasLocation` only because the file's details could not be read (R57). Absent: not known to be so. */
+  locationUnread?: boolean;
   /** The document could not be parsed at all (a damaged or password-protected PDF). */
   unreadable: boolean;
   /**
@@ -689,6 +691,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     titleConflict,
     identifierHints: hints.slice(0, 10),
     hasLocation: mayHaveLocation(mime, extracted),
+    ...(locationUnread(mime, extracted) ? { locationUnread: true } : {}),
     unreadable: extracted.readFailed === true,
     leftOut,
   };
@@ -704,6 +707,14 @@ export const LOCATED_MEDIA = /^(?:image|video|audio)\//u;
 export function mayHaveLocation(mime: string, extracted: Pick<Extracted, "media">): boolean {
   if (extracted.media?.gps || extracted.media?.locationText) return true;
   return LOCATED_MEDIA.test(mime) && extracted.media?.readFailed === true;
+}
+
+/**
+ * FR-787: located only because the media's details could not be read (no location was found): the words then say that
+ * the details could not be read, never that the file contains location data. The decision is the same (R57).
+ */
+export function locationUnread(mime: string, extracted: Pick<Extracted, "media">): boolean {
+  return mayHaveLocation(mime, extracted) && !extracted.media?.gps && !extracted.media?.locationText;
 }
 
 /** Reference fields resolution does not decide (collections, tags, case attributes ...). */

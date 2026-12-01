@@ -25,7 +25,7 @@ import { acceptedType } from "./import/attach.js";
 import { locationRule, sha256File, storeInputs } from "./import/common.js";
 import { serialStore } from "./import/project-queue.js";
 import { pendingFor, proxyQueueFor, proxyTypeFor, type ProxyPlan, type ProxyQueue } from "./import/proxies.js";
-import { LOCATED_MEDIA, mayHaveLocation } from "./import/resolve.js";
+import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./import/resolve.js";
 import { InvalidInputError, LibraryClosedError, NotFoundError, ProjectLockedError } from "./repo/errors.js";
 import { DETACHED_FORM, DETACH_FIRST } from "./repo/fieldwork.js";
 import { createSourceRefusing, onProjectOpened, repoLibrary, setConsentDocumentAsset, type Repo } from "./repo/repo.js";
@@ -129,7 +129,10 @@ async function attachForm(
   }
 
   // Location governance as for any dropped photo (R54a/R57: unreadable metadata counts as located).
-  const hasLocation = LOCATED_MEDIA.test(stored.mime) && mayHaveLocation(stored.mime, await abandonable(now, "metadata", path, () => extractMetadata(path, stored.mime)));
+  const extracted = LOCATED_MEDIA.test(stored.mime) ? await abandonable(now, "metadata", path, () => extractMetadata(path, stored.mime)) : undefined;
+  const hasLocation = !!extracted && mayHaveLocation(stored.mime, extracted);
+  // FR-787: located only because the details could not be read: a refusal says so.
+  const unread = !!extracted && locationUnread(stored.mime, extracted);
   const proxyType = proxyTypeFor(stored.mime);
   const plan: ProxyPlan = { located: hasLocation, proxies: hasLocation && proxyType ? [{ index: 0, type: proxyType }] : [] };
   const rule = locationRule();
@@ -162,7 +165,7 @@ async function attachForm(
           identifiable: true,
           externalKeys: { [CONSENT_KEY]: consentId },
         },
-        ...(hasLocation ? { hasLocation: true } : {}),
+        ...(hasLocation ? { hasLocation: true, ...(unread ? { locationUnread: true } : {}) } : {}),
         pendingProxies: (assets) => pendingFor(plan, assets, rule.mode()),
       },
       rule.hook,

@@ -17,7 +17,7 @@ import { userInfo } from "node:os";
 import type { FastifyInstance } from "fastify";
 import { isAlias, isNode, parseDocument, visit } from "yaml";
 import { GovernanceParseError, effectivePolicy, parseGovernance, parseGovernanceWithWarnings } from "@ao/core";
-import type { GovernanceReadability, GovernanceUnmet } from "@ao/shared";
+import { GOVERNANCE_NOTES_SHOWN, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
 import {
   GOVERNANCE_MAX_BYTES,
   addProtocolDocuments,
@@ -82,15 +82,24 @@ export function governanceReadability(yaml: string, roots: Iterable<string>): Go
     return chars.length > MAX_LINE_CHARS ? `${chars.slice(0, MAX_LINE_CHARS - 1).join("")}…` : line;
   };
   try {
-    const { config, warnings } = parseGovernanceWithWarnings(yaml);
+    const { config, warnings, notes } = parseGovernanceWithWarnings(yaml);
     effectivePolicy(config);
-    return { readable: true, issues: [], warnings: capped(warnings.map(clean).filter(Boolean)) };
+    // FR-636: the same warnings as a code and the rules file's key each (keys the parser makes; nothing is logged).
+    // R770: bounded as the warnings are, with how many more there are.
+    const more = notes.length - MAX_LINES;
+    return {
+      readable: true,
+      issues: [],
+      warnings: capped(warnings.map(clean).filter(Boolean)),
+      notes: notes.slice(0, MAX_LINES),
+      ...(more > 0 ? { notesMore: more } : {}),
+    };
   } catch (err) {
     let issues: string[] = [];
     if (err instanceof GovernanceParseError && err.issues.length) issues = err.issues;
     else if (err instanceof Error) issues = [err.message.split("\n")[0]!.replace(/^governance\.yaml:\s*/, "").replace(/:\s*$/, "")];
     issues = issues.map(clean).filter(Boolean);
-    return { readable: false, issues: issues.length ? capped(issues) : ["the rules file could not be read"], warnings: [] };
+    return { readable: false, issues: issues.length ? capped(issues) : ["the rules file could not be read"], warnings: [], notes: [] };
   }
 }
 
@@ -113,8 +122,8 @@ export function unmetRules(yaml: string, encrypted: boolean): GovernanceUnmet[] 
   return unmet;
 }
 
-/** At most this many issues (or warnings) are sent, then "and N more." (R397 b). */
-const MAX_LINES = 20;
+/** At most this many issues (or warnings, or notes) are sent, then "and N more." (R397 b, R770). */
+const MAX_LINES = GOVERNANCE_NOTES_SHOWN;
 /** Each issue or warning is at most this many characters (code points), cut with "…" (R397 b). */
 const MAX_LINE_CHARS = 300;
 /**
@@ -125,7 +134,7 @@ const MAX_LINE_CHARS = 300;
  */
 const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\u034F\u115F\u1160\u3164\uFE00-\uFE0F]/gu;
 
-const capped = (lines: string[]): string[] => (lines.length > MAX_LINES ? [...lines.slice(0, MAX_LINES), `and ${lines.length - MAX_LINES} more.`] : lines);
+const capped = (lines: string[]): string[] => (lines.length > MAX_LINES ? [...lines.slice(0, MAX_LINES), andMoreText(lines.length - MAX_LINES)] : lines);
 
 /** The single issue when the project's rules file is missing (a link to nothing cannot be opened: R421 b) (R397 a). */
 export const GOVERNANCE_MISSING_ISSUE = "The rules file (governance.yaml) is missing from this project's folder.";
@@ -150,9 +159,9 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     // R397 a, e: no file (or one that cannot be opened) is not an empty file: the engine refuses everything until rules are put back.
     const readability: GovernanceReadability =
       file === "missing"
-        ? { readable: false, issues: [GOVERNANCE_MISSING_ISSUE], warnings: [] }
+        ? { readable: false, issues: [GOVERNANCE_MISSING_ISSUE], warnings: [], notes: [] }
         : file === "unopenable"
-          ? { readable: false, issues: [GOVERNANCE_UNOPENABLE_ISSUE], warnings: [] }
+          ? { readable: false, issues: [GOVERNANCE_UNOPENABLE_ISSUE], warnings: [], notes: [] }
           : governanceReadability(yaml, state.roots);
     const unmet = readability.readable ? unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) : [];
     return { yaml, sha256, violations, ...readability, unmet };

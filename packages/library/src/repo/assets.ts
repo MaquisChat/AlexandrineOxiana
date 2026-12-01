@@ -320,6 +320,8 @@ export async function addOriginalAsset(
     /** The platform the capture is from (protocol.platforms applies, R99 I8). */
     capturePlatform?: string;
     hasLocation?: boolean;
+    /** FR-787: `hasLocation` only because the file's details could not be read. */
+    locationUnread?: boolean;
     refuse?: RefuseHook;
     /** Viewing proxies to queue for the new original (R83), written to source.json in the same change. */
     pendingProxies?: (asset: Asset) => PendingProxy[];
@@ -331,7 +333,7 @@ export async function addOriginalAsset(
   const current = await readSourceFile(core, st, sourceId);
   const reqs: MutateRequest[] = [
     ...(internal.captureMethod ? [{ action: "capture" as const, capture: { method: internal.captureMethod, ...(internal.capturePlatform ? { platform: internal.capturePlatform } : {}) } }] : []),
-    storeRequest(current.source.provenance, internal.hasLocation === true),
+    storeRequest(current.source.provenance, internal.hasLocation === true, internal.locationUnread === true),
   ];
   return runMutation(
     core,

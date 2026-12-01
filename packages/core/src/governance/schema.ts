@@ -312,8 +312,23 @@ function leafPaths(o: unknown, prefix = ""): string[] {
   return Object.entries(o).flatMap(([k, v]) => (isObj(v) ? leafPaths(v, `${prefix}${k}.`) : [`${prefix}${k}`]));
 }
 
-/** Same as parseGovernance, plus non-fatal warnings (e.g. exceptions naming unknown controls). */
-export function parseGovernanceWithWarnings(yamlText: string): { config: GovernanceConfig; warnings: string[] } {
+/**
+ * FR-636: a warning as a code and the rules file's key it is about, so a screen can say it in its own words.
+ * "legal-basis-old-name": a legal basis under the old key `manual_upload`, read as `manual-upload`;
+ * "legal-basis-old-name-ignored": the same, not used because `manual-upload` is set too;
+ * "exception-unknown-control": an exception naming a control path that is not known, which waives nothing (every rule
+ * applies as if it were not there: with a profile selected, the profile's minimum).
+ */
+export interface GovernanceWarning {
+  code: "legal-basis-old-name" | "legal-basis-old-name-ignored" | "exception-unknown-control";
+  key: string;
+}
+
+/**
+ * Same as parseGovernance, plus non-fatal warnings (e.g. exceptions naming unknown controls): as text (`warnings`)
+ * and as codes (`notes`, FR-636), one for one and in the same order.
+ */
+export function parseGovernanceWithWarnings(yamlText: string): { config: GovernanceConfig; warnings: string[]; notes: GovernanceWarning[] } {
   const raw = parsePartial(yamlText, "governance.yaml");
   const r = PartialGovernanceSchema.safeParse(raw);
   if (!r.success) {
@@ -338,19 +353,20 @@ export function parseGovernanceWithWarnings(yamlText: string): { config: Governa
   }
   if (issues.length) throw new GovernanceParseError(`governance.yaml is invalid:\n${issues.join("\n")}`, issues);
   const known = new Set(leafPaths(DEFAULT_GOVERNANCE));
-  const legacy: string[] = [];
+  const found: Array<GovernanceWarning & { text: string }> = [];
   // The drag-and-drop category was first spelled `manual_upload`; it is `manual-upload` now (R57).
   const bases = cfg.consent.defaultLegalBasis;
+  const oldKey = "consent.defaultLegalBasis.manual_upload";
   if (Object.prototype.hasOwnProperty.call(bases, "manual_upload")) {
     if (!Object.prototype.hasOwnProperty.call(bases, "manual-upload")) {
       cfg.consent.defaultLegalBasis = { ...bases, "manual-upload": bases["manual_upload"]! };
-      legacy.push('consent.defaultLegalBasis.manual_upload: the category is now spelled "manual-upload"; the old key is read as it, please rename it');
+      found.push({ code: "legal-basis-old-name", key: oldKey, text: `${oldKey}: the category is now spelled "manual-upload"; the old key is read as it, please rename it` });
     } else {
-      legacy.push('consent.defaultLegalBasis.manual_upload: ignored, "manual-upload" is set (the old spelling of the same category)');
+      found.push({ code: "legal-basis-old-name-ignored", key: oldKey, text: `${oldKey}: ignored, "manual-upload" is set (the old spelling of the same category)` });
     }
   }
-  const warnings = [...legacy, ...cfg.exceptions
-    .map((e, i) => (known.has(e.control) ? null : `exceptions.${i}.control: "${e.control}" is not a known control path; it waives nothing`))
-    .filter((w): w is string => w !== null)];
-  return { config: cfg, warnings };
+  cfg.exceptions.forEach((e, i) => {
+    if (!known.has(e.control)) found.push({ code: "exception-unknown-control", key: `exceptions.${i}.control`, text: `exceptions.${i}.control: "${e.control}" is not a known control path; it waives nothing` });
+  });
+  return { config: cfg, warnings: found.map((f) => f.text), notes: found.map(({ code, key }) => ({ code, key })) };
 }

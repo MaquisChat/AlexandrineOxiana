@@ -23,6 +23,10 @@ import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
   CERTIFICATE_READING_TEXT,
+  GOVERNANCE_NOTE_CODES,
+  GOVERNANCE_NOTE_LINES,
+  GOVERNANCE_NOTE_UNKNOWN_TEXT,
+  GOVERNANCE_NOTES_SHOWN,
   GOVERNANCE_UNMET,
   GOVERNANCE_UNMET_TEXT,
   GOVERNANCE_UNREADABLE_TEXT,
@@ -32,7 +36,10 @@ import {
   destroyedParts,
   governanceUnmetLines,
   GOVERNANCE_WARNINGS_TEXT,
+  andMoreText,
   type CertificateForReading,
+  type GovernanceNote,
+  type GovernanceNoteCode,
   type GovernanceReadability,
 } from "@ao/shared";
 import type { BackgroundApi } from "../api/background";
@@ -349,7 +356,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       <h1 ref={headingRef} tabIndex={-1}>
         Governance
       </h1>
-      <RulesReadability readability={readability} />
+      <RulesReadability readability={readability} locked={projectLocked} />
       <p className="ao-hint">These rules are checked on every capture, import, change and export in this project. You may make any rule stricter; making one looser asks for a reason, which is kept in the audit log.</p>
       {readOnlyReason ? (
         <p id={`${rawId}-why`} className="ao-warning">
@@ -655,14 +662,41 @@ function BackUpNow({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
 function readabilityOf(g: Partial<GovernanceReadability>): GovernanceReadability {
   // FR-672: only the kinds this screen can name (an older or newer service may send none, or others).
   const unmet = (g.unmet ?? []).filter((u) => (GOVERNANCE_UNMET as readonly string[]).includes(u));
-  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [], unmet };
+  // FR-636: an older service sends no `notes` (its raw warnings are shown then).
+  // R770: how many notes the service left out (a whole number, else none).
+  const notesMore = typeof g.notesMore === "number" && Number.isSafeInteger(g.notesMore) && g.notesMore > 0 ? g.notesMore : 0;
+  return {
+    readable: g.readable !== false,
+    issues: g.issues ?? [],
+    warnings: g.warnings ?? [],
+    unmet,
+    // R770: only notes whose code and key are text (an element of a malformed or newer answer shows nothing).
+    ...(Array.isArray(g.notes) ? { notes: (g.notes as unknown[]).filter(isNote) } : {}),
+    ...(notesMore ? { notesMore } : {}),
+  };
+}
+
+/** R770: a note the screen can say: an object whose `code` and `key` are text. */
+function isNote(n: unknown): n is GovernanceNote {
+  return typeof n === "object" && n !== null && typeof (n as GovernanceNote).code === "string" && typeof (n as GovernanceNote).key === "string";
+}
+
+/** FR-636: one note in plain words; a key the sentence names, and a note this screen does not know, show the key as text. */
+function NoteLine({ note }: { note: GovernanceNote }) {
+  const known = (GOVERNANCE_NOTE_CODES as readonly string[]).includes(note.code) ? (note.code as GovernanceNoteCode) : null;
+  if (known && known !== "exception-unknown-control") return <>{GOVERNANCE_NOTE_LINES[known]}</>;
+  return (
+    <>
+      {known ? GOVERNANCE_NOTE_LINES[known] : GOVERNANCE_NOTE_UNKNOWN_TEXT} <UserText>{note.key}</UserText>.
+    </>
+  );
 }
 
 /**
  * Rules the policy engine cannot read (an alert: every request in the project is refused), or the
  * notes from reading readable ones (R379 FR-A18, R58). The alert does not move focus.
  */
-function RulesReadability({ readability }: { readability: GovernanceReadability | null }) {
+function RulesReadability({ readability, locked }: { readability: GovernanceReadability | null; locked: boolean }) {
   if (!readability) return null;
   if (!readability.readable) {
     return (
@@ -692,18 +726,34 @@ function RulesReadability({ readability }: { readability: GovernanceReadability 
       </ul>
     </div>
   ) : null;
-  if (!readability.warnings.length) return unmetNote;
+  // FR-636: the lines of the rules file the app does not use as written, in plain sentences (raw lines from an older
+  // service); a locked project shows nothing of them.
+  const notes = readability.notes;
+  if (locked || !(notes ? notes.length : readability.warnings.length)) return unmetNote;
+  // R770: the notes beyond those shown, with those the service left out.
+  const more = notes ? Math.max(0, notes.length - GOVERNANCE_NOTES_SHOWN) + (readability.notesMore ?? 0) : 0;
   return (
     <>
       {unmetNote}
       <div className="ao-hint">
         <p>{GOVERNANCE_WARNINGS_TEXT}</p>
         <ul className="ao-list">
-          {readability.warnings.map((w, i) => (
-            <li key={i}>
-              <UserText>{w}</UserText>
-            </li>
-          ))}
+          {notes ? (
+            <>
+              {notes.slice(0, GOVERNANCE_NOTES_SHOWN).map((n, i) => (
+                <li key={i}>
+                  <NoteLine note={n} />
+                </li>
+              ))}
+              {more > 0 ? <li>{andMoreText(more)}</li> : null}
+            </>
+          ) : (
+            readability.warnings.map((w, i) => (
+              <li key={i}>
+                <UserText>{w}</UserText>
+              </li>
+            ))
+          )}
         </ul>
       </div>
     </>

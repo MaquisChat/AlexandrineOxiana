@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AuditEvent, SourceFile } from "@ao/core";
 import { MockAgent } from "undici";
-import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
+import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExifTool } from "exiftool-vendored";
 import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildPdf, tinyPng } from "../../../../tests/fixtures/generate.mjs";
@@ -26,8 +26,9 @@ import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
 import { decryptBytes } from "../repo/io.js";
-import { ACCEPTED_EXTENSIONS, LOCATION_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
+import { ACCEPTED_EXTENSIONS, LOCATION_REASON, LOCATION_UNREAD_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
 import { findSidecars } from "./sidecar.js";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { ProxyQueue } from "./proxies.js";
 import { gpsOf, locationTags, proxyStub } from "./proxy-testing.js";
 import { AUTO_ACCEPT_THRESHOLD, LOOKED_UP_FROM_TEXT, mayHaveLocation, resolveItem } from "./resolve.js";
@@ -952,9 +953,10 @@ processing:
     try {
       const png = await put("photo.png", tinyPng());
       const [r] = await attach.attachFiles(p.id, [png]);
-      expect(r).toMatchObject({ note: LOCATION_REASON });
+      // FR-787: the note says the details could not be read, not that the file contains location data.
+      expect(r).toMatchObject({ note: LOCATION_UNREAD_REASON });
       created = r!.sourceId;
-      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_REASON }]);
+      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_UNREAD_REASON }]);
     } finally {
       setExifReaderForTests(undefined);
     }
@@ -1109,14 +1111,135 @@ processing:
     try {
       const png = await put("photo.png", tinyPng());
       const [r] = await attach.attachFiles(p.id, [png]);
-      expect(r).toMatchObject({ note: LOCATION_REASON });
+      expect(r).toMatchObject({ note: LOCATION_UNREAD_REASON });
       created = r!.sourceId;
-      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_REASON }]);
+      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_UNREAD_REASON }]);
     } finally {
       setExifReaderForTests(undefined);
     }
     expect((await repo.getSource(p.id, created!)).pendingProxies).toHaveLength(1);
     expect((await repo.getSource(p.id, made!.sourceId!)).assets).toHaveLength(2);
+  });
+
+  describe("FR-787: a file whose details could not be read is said to be so, not to contain location data", () => {
+    const OFF_STRIP = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: "off"
+sharing:
+  locationMetadata: strip
+captureMethods: [manual_upload]
+processing:
+  metadata_lookup: []
+`;
+    const LEAD = "This file's details could not be read, so the app treats it as if it contained location data.";
+
+    it("the note: its own first sentence, and it promises no viewing copy that may not be made (R770); a located file's note is unchanged", () => {
+      expect(LOCATION_REASON).toBe(
+        "This file contains location data. It was stored as this project's rules allow; its viewing copy, with the location coarsened or removed, will be made once the media helper is available.",
+      );
+      expect(LOCATION_UNREAD_REASON).toBe(
+        `${LEAD} It was stored as this project's rules allow; the app will try to make its viewing copy, with the location coarsened or removed, once the media helper is available.`,
+      );
+    });
+
+    it("refused where location must go without encryption: the read failed (new source and onto a source) → its own words; located → today's; neither → stored", async () => {
+      const p = await project(OFF_STRIP);
+      const [made] = await attach.attachFiles(p.id, [await put("figure.png", tinyPng())]);
+      expect(made!.sourceId).toBeTruthy();
+      const tif = join(files, "IMG_0001.tif");
+      await buildCameraTiff(tif);
+      expect(await attach.attachFiles(p.id, [tif])).toEqual([{ path: tif, outcome: "failed", reason: LOCATION_REFUSAL }]);
+      setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+      try {
+        const png = await put("photo.png", Buffer.concat([tinyPng(), Buffer.from("one")]));
+        expect(await attach.attachFiles(p.id, [png])).toEqual([{ path: png, outcome: "failed", reason: LOCATION_UNREAD_REFUSAL }]);
+        const onto = await put("photo2.png", Buffer.concat([tinyPng(), Buffer.from("two")]));
+        expect(await attach.attachFiles(p.id, [onto], { toSourceId: made!.sourceId! })).toEqual([{ path: onto, outcome: "failed", reason: LOCATION_UNREAD_REFUSAL }]);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+      const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => e.decision?.reason);
+      expect(denies).toEqual([LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, LOCATION_UNREAD_REFUSAL]);
+      expect(JSON.stringify(denies)).not.toContain("timed out");
+    });
+
+    it("R770: a project that hides locations but is not encrypted (optional with coarsen or strip): an unread file is refused in its own words, a located one in today's; the audit says the same", async () => {
+      expect(LOCATION_NEEDS_ENCRYPTION_UNREAD).toBe(
+        "This file's details could not be read, so it is treated as if it had a location, and this project hides locations, so such a file can only be stored in an encrypted project.",
+      );
+      const optional = COARSEN.replace("atRest: required", "atRest: optional");
+      for (const [i, yaml] of [optional, optional.replace("coarsen", "strip")].entries()) {
+        const p = await project(yaml, false);
+        const tif = join(files, `IMG_R770_${i}.tif`);
+        await buildCameraTiff(tif);
+        expect(await attach.attachFiles(p.id, [tif])).toEqual([{ path: tif, outcome: "failed", reason: LOCATION_NEEDS_ENCRYPTION }]);
+        setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+        try {
+          const png = await put(`r770-${i}.png`, Buffer.concat([tinyPng(), Buffer.from(`r770-${i}`)]));
+          expect(await attach.attachFiles(p.id, [png])).toEqual([{ path: png, outcome: "failed", reason: LOCATION_NEEDS_ENCRYPTION_UNREAD }]);
+        } finally {
+          setExifReaderForTests(undefined);
+        }
+        expect(repo.listSourceIds(p.id)).toEqual([]);
+        const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => [e.action, e.decision?.reason]);
+        expect(denies).toEqual([
+          ["store", LOCATION_NEEDS_ENCRYPTION],
+          ["store", LOCATION_NEEDS_ENCRYPTION_UNREAD],
+        ]);
+        expect(JSON.stringify(denies)).not.toContain("timed out");
+      }
+    });
+
+    it("R770: `atRest: required` in a project that is not encrypted: a store of an unread file is refused in its own words, of a located one in today's (the location refusal comes before the encryption one)", async () => {
+      // A project that is not encrypted cannot be made with `atRest: required`: its rules file is changed afterwards.
+      const p = await project(COARSEN.replace("atRest: required", "atRest: optional"), false);
+      await writeFile(join(lib.root, p.folder, "governance.yaml"), COARSEN);
+      const draft = {
+        projectIds: [],
+        type: "other" as const,
+        title: { variants: [{ lang: "en", kind: "original" as const, value: "Photo" }] },
+        creators: [],
+        identifiers: {},
+        caseAttributes: {},
+        collectionIds: [],
+        tagIds: [],
+        participantIds: [],
+        availability: { status: "available" as const },
+      };
+      const provenance = { captureMethod: "manual_upload" as const, capturedAt: "2026-03-14T10:00:00Z", tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" as const }, identifiable: false };
+      const png = await put("r770-required.png", tinyPng());
+      const store = (opts: { hasLocation: boolean; locationUnread?: boolean }) => repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy" }], { provenance, ...opts });
+      await expect(store({ hasLocation: true })).rejects.toThrow(LOCATION_NEEDS_ENCRYPTION);
+      await expect(store({ hasLocation: true, locationUnread: true })).rejects.toThrow(LOCATION_NEEDS_ENCRYPTION_UNREAD);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => [e.action, e.decision?.reason]);
+      expect(denies).toEqual([
+        ["store", LOCATION_NEEDS_ENCRYPTION],
+        ["store", LOCATION_NEEDS_ENCRYPTION_UNREAD],
+      ]);
+      // Attaching never gets that far there: its first check of the store (no location yet) is refused for encryption.
+      setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+      try {
+        const other = await put("r770-required-2.png", Buffer.concat([tinyPng(), Buffer.from("two")]));
+        expect(await attach.attachFiles(p.id, [other])).toEqual([{ path: other, outcome: "failed", reason: GOVERNANCE_NEEDS_ENCRYPTION_REASON }]);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
+
+    it("encrypted coarsen project: a located file keeps today's note; an unread one gets its own", async () => {
+      const p = await project(COARSEN, true);
+      const tif = join(files, "IMG_0002.tif");
+      await buildCameraTiff(tif);
+      expect((await attach.attachFiles(p.id, [tif]))[0]!.note).toBe(LOCATION_REASON);
+      setExifReaderForTests(() => Promise.resolve({ Error: "File format error" }));
+      try {
+        expect((await attach.attachFiles(p.id, [await put("photo.png", tinyPng())]))[0]!.note).toBe(LOCATION_UNREAD_REASON);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
   });
 
   it("I-2: errors alone count too; warnings alone do not", async () => {
