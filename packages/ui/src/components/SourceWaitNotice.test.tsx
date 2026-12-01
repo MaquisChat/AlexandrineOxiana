@@ -11,7 +11,21 @@ import type { SourceWaitView } from "@ao/shared";
 import { ApiClientError, SERVICE_UNREACHABLE, STREAM_LISTEN_AGAIN_MS, type ApiClient } from "../api/client";
 import { errorText } from "../api/library";
 import { server, serviceError, testClient, url, useMockService } from "../test/service";
-import { N3_TEXT, n1Text, n2Text, SourceWaitNotice, STOP_FAILED_FALLBACK, STOP_WAITING, stopWaitingName, STOPPING } from "./SourceWaitNotice";
+import { noAnswerInTime, STREAM_QUIET_TIMEOUT_MS, unreachable, type EventsOptions, type ServiceEvent } from "../api/client";
+import {
+  L1_LOCK_TEXT,
+  L1_TEXT,
+  L2_AFTER_MS,
+  L2_TEXT,
+  N3_TEXT,
+  n1Text,
+  n2Text,
+  SourceWaitNotice,
+  STOP_FAILED_FALLBACK,
+  STOP_WAITING,
+  stopWaitingName,
+  STOPPING,
+} from "./SourceWaitNotice";
 
 useMockService();
 
@@ -556,5 +570,292 @@ describe("the quiet limit (R744 M3)", () => {
     await waitFor(() => expect(ev.attempts()).toBe(2), { timeout: 3000 });
     expect(performance.now() - cleared).toBeGreaterThanOrEqual(300);
     await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+  });
+});
+
+/**
+ * FR-786 (R758): the library's own folder not answering (L1, said by the service as `libraryFolder`), and the service
+ * itself not answering (L2, seen by the notice's own stream: two no-answers in a row, ruling 4).
+ */
+const FOLDER = { lockWaiting: false };
+
+/** Every text the region held, in order, from now on (a sentence shown between two checks is not missed). */
+function regionHistory() {
+  const seen: string[] = [region().textContent ?? ""];
+  const mo = new MutationObserver(() => {
+    const t = region().textContent ?? "";
+    if (seen[seen.length - 1] !== t) seen.push(t);
+  });
+  mo.observe(region(), { subtree: true, childList: true, characterData: true });
+  onTestFinished(() => mo.disconnect());
+  return seen;
+}
+
+/**
+ * GET /events, each attempt (n from 1) answered by `attempt(n)`: "hang" (never opens until the test ends), "fail" (a
+ * network error: could not be reached), "end" (opens and ends with no frame), or the frames of a stream left open.
+ */
+function attemptsService(attempt: (n: number) => "hang" | "fail" | "end" | Array<{ type: string; data: unknown }>) {
+  let n = 0;
+  const open = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const held = new Set<() => void>();
+  onTestFinished(() => {
+    for (const f of held) f();
+  });
+  return {
+    handler: http.get(url("/events"), async ({ request }) => {
+      const a = attempt(++n);
+      if (a === "hang") {
+        await new Promise<void>((r) => {
+          const done = () => (held.delete(done), r());
+          held.add(done);
+          request.signal.addEventListener("abort", done, { once: true });
+        });
+        return HttpResponse.error();
+      }
+      if (a === "fail") return HttpResponse.error();
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          if (a === "end") return c.close();
+          for (const e of a) c.enqueue(frame(e.type, e.data));
+          open.add(c);
+          request.signal.addEventListener("abort", () => open.delete(c), { once: true });
+        },
+      });
+      return new HttpResponse(body, { headers: { "content-type": "text/event-stream" } });
+    }),
+    attempts: () => n,
+    push(type: string, data: unknown) {
+      for (const c of open) c.enqueue(frame(type, data));
+    },
+  };
+}
+
+describe("the library's folder not answering (FR-786, L1)", () => {
+  it("the sentences, word for word (R758 ruling 5)", () => {
+    expect(L1_TEXT).toBe(
+      "The folder your library is kept in has not answered for more than 30 seconds. Until it answers, nothing can be saved in any project, and some screens may not load. If the library is on a network drive or an external disk, check that it is connected and can be reached; the app goes on by itself when the folder answers.",
+    );
+    expect(L1_LOCK_TEXT).toBe("A project you locked is shown as locked, but its key stays in the app's memory until the folder answers or you quit the app.");
+    expect(L2_TEXT).toBe(
+      "The app's library service has not answered for more than a minute. This can happen when the folder your library is kept in stops answering, for example on a network drive or an external disk that is no longer connected. Check that it is connected and can be reached; the app goes on by itself when it answers. If it does not, quit the app: quitting can then take up to a minute and a half, and a change that could not be finished is undone the next time the library is opened.",
+    );
+    expect(L2_AFTER_MS).toBe(STREAM_QUIET_TIMEOUT_MS);
+  });
+
+  it.each([ABOUT, { pathname: "/", search: "?project=p2" }, { pathname: "/governance", search: "?project=p1" }])(
+    "the library's folder not answering (library.state): L1 on any screen, no button; document.activeElement unchanged (%o)",
+    async (loc) => {
+      const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: FOLDER } });
+      server.use(ev.handler);
+      render(
+        <>
+          <button type="button">Elsewhere</button>
+          <SourceWaitNotice client={testClient()} loc={loc} />
+        </>,
+      );
+      const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+      elsewhere.focus();
+      await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+      expect(region().className).toContain("ao-banner--warn");
+      expect(region().querySelector("button")).toBeNull();
+      expect(document.activeElement).toBe(elsewhere);
+    },
+  );
+
+  it("lockWaiting: L1 and then the lock sentence", async () => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: { lockWaiting: true } } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(`${L1_TEXT} ${L1_LOCK_TEXT}`));
+    expect(said()).toBe(L1_TEXT);
+    // The lock sentence goes when no lock waits any more; L1 stays.
+    act(() => ev.push("source.wait", { libraryFolder: FOLDER }));
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    expect(region().querySelector("button")).toBeNull();
+  });
+
+  it("L1 and a source wait together: L1 only, no Stop waiting; the folder answers: N1 back with its button", async () => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: WAIT, libraryFolder: FOLDER } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    expect(screen.queryByRole("button")).toBeNull();
+    act(() => ev.push("source.wait", { libraryFolder: null }));
+    await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+    expect(screen.getByRole("button", { name: stopWaitingName("Clinic interviews") }).textContent).toBe(STOP_WAITING);
+  });
+
+  it("a source.wait frame with only libraryFolder leaves the source wait as it was, and one with only wait leaves the folder as it was", async () => {
+    const ev = eventsService({ wait: WAIT });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+    act(() => ev.push("source.wait", { libraryFolder: FOLDER }));
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    act(() => ev.push("source.wait", { libraryFolder: null }));
+    // The wait was kept under L1.
+    await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+    act(() => ev.push("source.wait", { libraryFolder: FOLDER }));
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    // A frame with only `wait` (the wait ends): the folder is as it was.
+    act(() => ev.say(null));
+    await tick(50);
+    expect(region().textContent).toBe(L1_TEXT);
+    act(() => ev.push("source.wait", { libraryFolder: null }));
+    await waitFor(() => expect(region().textContent).toBe(""));
+  });
+
+  it("library.state open: false with libraryFolder: L1 stays; without it: cleared", async () => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: WAIT, libraryFolder: FOLDER } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    // The library's close has not returned: L1 stays; the source wait is cleared.
+    act(() => ev.push("library.state", { open: false, libraryFolder: FOLDER }));
+    await tick(50);
+    expect(region().textContent).toBe(L1_TEXT);
+    act(() => ev.push("library.state", { open: false }));
+    await waitFor(() => expect(region().textContent).toBe(""));
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+});
+
+/**
+ * The notice's own stream, scripted attempt by attempt (no timer of the client's runs): each `events()` call is an
+ * attempt that waits for the test to `open()` it, send a `frame`, give it up for no answer (`noAnswer()`, what the
+ * client throws at its opening or quiet limit), `refuse()` it (could not be reached) or `end()` it.
+ */
+function scriptedEvents() {
+  type Step = { kind: "frame"; e: ServiceEvent } | { kind: "throw"; err: unknown } | { kind: "end" };
+  const attempts: Array<{ open(): void; frame(type: string, data: unknown): void; noAnswer(): void; refuse(): void; end(): void }> = [];
+  async function* events(o: EventsOptions = {}): AsyncGenerator<ServiceEvent, void, undefined> {
+    const queue: Step[] = [];
+    let wake: (() => void) | undefined;
+    const put = (x: Step) => {
+      queue.push(x);
+      wake?.();
+    };
+    attempts.push({
+      open: () => o.onOpen?.(),
+      frame: (type, data) => put({ kind: "frame", e: { type, data } }),
+      noAnswer: () => put({ kind: "throw", err: noAnswerInTime() }),
+      refuse: () => put({ kind: "throw", err: unreachable() }),
+      end: () => put({ kind: "end" }),
+    });
+    o.signal?.addEventListener("abort", () => put({ kind: "end" }), { once: true });
+    for (;;) {
+      while (queue.length === 0) await new Promise<void>((r) => (wake = r));
+      const x = queue.shift()!;
+      if (x.kind === "end") return;
+      if (x.kind === "throw") throw x.err;
+      yield x.e;
+    }
+  }
+  return {
+    client: { ...testClient(), events } as ApiClient,
+    attempts: () => attempts.length,
+    at: (n: number) => attempts[n - 1]!,
+  };
+}
+
+describe("the service not answering (FR-786, L2; R758 ruling 4: two no-answers in a row)", () => {
+  it.each(["with L1", "with N1 only"] as const)(
+    "the quiet limit (R744 M3), amended (%s): after one no-answer no L2 (L1 stays, the source notice is cleared); the next attempt not opened within its limit: L2; the stream opened again takes it away",
+    async (start) => {
+      let clock = 1_000;
+      const s = scriptedEvents();
+      const first = { ...OPEN, sourceWait: WAIT, ...(start === "with L1" ? { libraryFolder: FOLDER } : {}) };
+      render(<SourceWaitNotice client={s.client} loc={ABOUT} streamQuietMs={60_000} listenAgainMs={1} now={() => clock} />);
+      await waitFor(() => expect(s.attempts()).toBe(1));
+      act(() => {
+        s.at(1).open();
+        s.at(1).frame("library.state", first);
+      });
+      const shown = start === "with L1" ? L1_TEXT : n1Text("Clinic interviews");
+      await waitFor(() => expect(region().textContent?.startsWith(shown)).toBe(true));
+      const seen = regionHistory();
+      // The first stream given up at its quiet limit, a minute after the last piece heard.
+      clock += 60_000;
+      act(() => s.at(1).noAnswer());
+      await waitFor(() => expect(s.attempts()).toBe(2));
+      expect(region().textContent).toBe(start === "with L1" ? L1_TEXT : "");
+      expect(screen.queryByRole("button")).toBeNull();
+      // The second attempt not opened within its limit (the pause and 20 s later): L2, alone.
+      clock += 22_000;
+      act(() => s.at(2).noAnswer());
+      await waitFor(() => expect(s.attempts()).toBe(3));
+      expect(region().textContent).toBe(L2_TEXT);
+      expect(region().className).toContain("ao-banner--warn");
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(seen).toEqual(start === "with L1" ? [L1_TEXT, L2_TEXT] : [seen[0], "", L2_TEXT]);
+      // The third attempt opens: its library.state takes L2 away and says what holds.
+      act(() => {
+        s.at(3).open();
+        s.at(3).frame("library.state", { ...OPEN, sourceWait: WAIT });
+      });
+      await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+      expect(s.attempts()).toBe(3);
+      expect(screen.getByRole("button", { name: stopWaitingName("Clinic interviews") })).toBeTruthy();
+    },
+  );
+
+  it("a stream not opened within its limit: L2 only once nothing has been heard for streamQuietMs; before that nothing is said", async () => {
+    let clock = 1_000;
+    let opens = false;
+    const ev = attemptsService(() => (opens ? [{ type: "library.state", data: { ...OPEN, sourceWait: null } }] : "hang"));
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} streamOpenMs={100} listenAgainMs={100} streamQuietMs={60_000} now={() => clock} />);
+    const seen = regionHistory();
+    // Three attempts given up for no answer (two in a row and more), but nothing has been silent for a minute yet.
+    await waitFor(() => expect(ev.attempts()).toBeGreaterThanOrEqual(4), { timeout: 5000 });
+    expect(seen).toEqual([""]);
+    // A minute with nothing heard, by the component's clock: the next no-answer says L2.
+    clock += 60_000;
+    await waitFor(() => expect(region().textContent).toBe(L2_TEXT), { timeout: 3000 });
+    expect(screen.queryByRole("button")).toBeNull();
+    // The next opened stream's first frame takes L2 away.
+    opens = true;
+    await waitFor(() => expect(region().textContent).toBe(""), { timeout: 3000 });
+    expect(seen).toEqual(["", L2_TEXT, ""]);
+  });
+
+  it.each(["refused", "ended"] as const)("a stream %s clears everything as before, and starts the count again: no L2", async (how) => {
+    let clock = 1_000;
+    const s = scriptedEvents();
+    render(<SourceWaitNotice client={s.client} loc={ABOUT} streamQuietMs={60_000} listenAgainMs={1} now={() => clock} />);
+    await waitFor(() => expect(s.attempts()).toBe(1));
+    act(() => {
+      s.at(1).open();
+      s.at(1).frame("library.state", { ...OPEN, sourceWait: WAIT, libraryFolder: FOLDER });
+    });
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    const seen = regionHistory();
+    // 1: given up at its quiet limit (one no-answer; L1 stays).
+    clock += 60_000;
+    act(() => s.at(1).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(2));
+    expect(region().textContent).toBe(L1_TEXT);
+    // 2: refused, or opened and ended: everything is cleared.
+    act(() => {
+      if (how === "refused") s.at(2).refuse();
+      else {
+        s.at(2).open();
+        s.at(2).end();
+      }
+    });
+    await waitFor(() => expect(s.attempts()).toBe(3));
+    expect(region().textContent).toBe("");
+    // 3: not opened within its limit, long after anything was heard. Had the count not started again, this would be
+    // the second no-answer in a row, past the minute: L2. It is the first: nothing is said.
+    clock += 600_000;
+    act(() => s.at(3).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(4));
+    expect(region().textContent).toBe("");
+    expect(seen).toEqual([L1_TEXT, ""]);
+    // 4: also unanswered: now two in a row, past the minute: L2 (the count was running again).
+    act(() => s.at(4).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(5));
+    expect(region().textContent).toBe(L2_TEXT);
   });
 });

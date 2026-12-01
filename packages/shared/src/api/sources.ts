@@ -223,3 +223,14 @@ export interface SourceWaitView {
   folder?: string;
   stopping: boolean;
 }
+
+/**
+ * FR-786 (R758): the library's own folder has not answered the service's probe for more than 30 seconds, as the
+ * service says it — `source.wait` frames of their own, `{ libraryFolder: LibraryFolderView | null }` (null: it answered,
+ * or its library's close has returned), and `library.state`'s `libraryFolder` (open and closed forms), present only
+ * while not null. `lockWaiting`: an encrypted project of that library was locked and its key waits on the folder. It
+ * carries no name and no path.
+ */
+export interface LibraryFolderView {
+  lockWaiting: boolean;
+}

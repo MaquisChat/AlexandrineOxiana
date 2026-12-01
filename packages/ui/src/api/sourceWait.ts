@@ -6,10 +6,10 @@
  * `stopped` is false when `id` is no longer the wait of the change in hand (it ended meanwhile): nothing was stopped.
  * The wait itself comes as `source.wait` events and `library.state`'s `sourceWait` on GET /events (SourceWaitView).
  */
-import type { SourceWaitView } from "@ao/shared";
+import type { LibraryFolderView, SourceWaitView } from "@ao/shared";
 import type { ApiClient } from "./client";
 
-export type { SourceWaitView };
+export type { LibraryFolderView, SourceWaitView };
 
 export interface SourceWaitApi {
   stop(id: string): Promise<{ stopped: boolean }>;
@@ -28,4 +28,11 @@ export function sourceWaitOf(data: unknown): SourceWaitView | undefined {
   if (typeof d.id !== "string" || typeof d.projectId !== "string" || typeof d.project !== "string" || typeof d.stopping !== "boolean") return undefined;
   if (d.folder !== undefined && typeof d.folder !== "string") return undefined;
   return { id: d.id, projectId: d.projectId, project: d.project, ...(typeof d.folder === "string" && d.folder !== "" ? { folder: d.folder } : {}), stopping: d.stopping };
+}
+
+/** FR-786: the library folder's state as the service sends it (`{ lockWaiting: boolean }`); anything else is null. */
+export function libraryFolderOf(data: unknown): LibraryFolderView | null {
+  if (!data || typeof data !== "object") return null;
+  const d = data as Record<string, unknown>;
+  return typeof d.lockWaiting === "boolean" ? { lockWaiting: d.lockWaiting } : null;
 }
