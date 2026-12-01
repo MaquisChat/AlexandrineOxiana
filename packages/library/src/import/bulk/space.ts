@@ -116,18 +116,48 @@ export interface ScanApprovals {
 const approvalsKey = (ap: ScanApprovals | undefined) =>
   JSON.stringify([[...new Set([...(ap?.folders ?? []), ...(ap?.rememberFolders ?? [])])].sort(), [...new Set(ap?.files ?? [])].sort()]);
 
-/** The latest dry run of each source, by project, kind, location and approvals, with when it was made (in memory only, never written). */
-const lastScans = new Map<string, SpaceEstimate & { at: number }>();
+/**
+ * The latest dry run of each source, by project, kind, location and approvals, with when it was made and the id of the
+ * library it was made in (in memory only, never written; R715: dropped when that library closes).
+ */
+const lastScans = new Map<string, SpaceEstimate & { at: number; libraryId: string }>();
 const MAX_REMEMBERED = 64;
 const scanKey = (projectId: string, a: Pick<ImportSourceAdapter, "kind" | "location">, ap: ScanApprovals | undefined) =>
   `${projectId}\u0000${a.kind}\u0000${a.location}\u0000${approvalsKey(ap)}`;
 
-/** Remembers what a dry run found at `at` (ms, the repo's clock; R413 a, R436 b): a start from the same source then goes by it. */
-export function rememberScan(projectId: string, a: Pick<ImportSourceAdapter, "kind" | "location">, ap: ScanApprovals | undefined, est: SpaceEstimate, at: number): void {
+/** FR-781: the lock stops already told to drop their project's remembered scans (each told once). */
+const forgetAtLock = new WeakSet<AbortSignal>();
+
+/** FR-781: every dry run remembered for the project goes (their keys hold its source's location and approved paths). */
+function forgetScans(projectId: string): void {
+  const p = `${projectId}\u0000`;
+  for (const k of [...lastScans.keys()]) if (k.startsWith(p)) lastScans.delete(k);
+}
+
+/**
+ * Remembers what a dry run found at `at` (ms, the repo's clock; R413 a, R436 b): a start from the same source then goes by
+ * it. FR-781 (R30, R50): nothing of a locked project is kept in memory — `lockStop` is the project's lock stop
+ * (FR-769, `Repo.lockStopOf`): a scan whose project is already locked is not remembered, and at the project's lock every
+ * scan remembered for it is dropped (a project that is not encrypted has nothing to lock: its stop never ends).
+ */
+export function rememberScan(
+  projectId: string,
+  a: Pick<ImportSourceAdapter, "kind" | "location">,
+  ap: ScanApprovals | undefined,
+  est: SpaceEstimate,
+  at: number,
+  lockStop: AbortSignal,
+  libraryId: string,
+): void {
+  if (lockStop.aborted) return;
   const k = scanKey(projectId, a, ap);
   lastScans.delete(k);
-  lastScans.set(k, { ...est, at });
+  lastScans.set(k, { ...est, at, libraryId });
   while (lastScans.size > MAX_REMEMBERED) lastScans.delete(lastScans.keys().next().value!);
+  if (!forgetAtLock.has(lockStop)) {
+    forgetAtLock.add(lockStop);
+    lockStop.addEventListener("abort", () => forgetScans(projectId), { once: true });
+  }
 }
 
 /** R436 b: the dry run of the same source and approvals made within SCAN_FRESH_MS before `now`; undefined otherwise (no check). */
@@ -135,6 +165,23 @@ export function rememberedScan(projectId: string, a: Pick<ImportSourceAdapter, "
   const s = lastScans.get(scanKey(projectId, a, ap));
   if (!s || now - s.at > SCAN_FRESH_MS || now < s.at) return undefined;
   return { totalBytes: s.totalBytes, linkedBytes: s.linkedBytes };
+}
+
+/**
+ * R715 (FR-781): a close of a library is at least a lock of every project in it: every dry run remembered in that
+ * library goes, whatever its project (the service calls this where the close clears the keys). Another library's stay.
+ */
+export function forgetLibraryScans(libraryId: string): void {
+  for (const [k, v] of [...lastScans]) if (v.libraryId === libraryId) lastScans.delete(k);
+}
+
+/**
+ * Test seam (R47; FR-781), honoured only when NODE_ENV is "test": the keys of the dry runs remembered for `projectId`
+ * (each holds the source's location and the approved folders and files). Anything else: none.
+ */
+export function rememberedScanKeysOf(projectId: string): string[] {
+  if (!seamsOn()) return [];
+  return [...lastScans.keys()].filter((k) => k.startsWith(`${projectId}\u0000`));
 }
 
 /** A Zotero data folder's location may name another of its libraries (zotero-local.ts): the folder is what comes before. */

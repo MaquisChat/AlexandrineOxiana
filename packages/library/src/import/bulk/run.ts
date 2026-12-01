@@ -144,6 +144,7 @@ import { applyMerge, missingFields, type MarkRecord, type MergeRecord } from "./
 import { OUTSIDE_NOTE, OUTSIDE_REASON, OutsidePolicy, approvalHashes } from "./outside.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRealRoot, onFolderPath, realOrNearest } from "../../fs/inside-library.js";
+import { isClosed } from "../../library.js";
 import { reportLabel, writeBatchReport } from "./report.js";
 import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
 import { adapterFor, type ImportSourceAdapter, type ScanItem } from "./scan.js";
@@ -828,8 +829,7 @@ class Run {
     private readonly reserve: number = spaceMargin(0),
   ) {
     this.latest = latestByKey(journal);
-    this.createdIds = new Set(rec.createdSourceIds);
-    for (const e of this.latest.values()) if (e.sourceId && (e.outcome === "created" || e.outcome === "needs-review")) this.createdIds.add(e.sourceId);
+    this.createdIds = createdIdsOf(rec, this.latest);
     this.workName = `batch-${rec.id}`;
     this.done = new Promise((res, rej) => {
       this.settle = res;
@@ -907,35 +907,8 @@ class Run {
   }
 
   private syncRecord(state: BatchState): void {
-    const c = this.counts();
     this.rec.state = state;
-    // The record's counts agree with the report's (R224 a): `merged` is the report's merged + updated (a back that
-    // also updated the item is in `updated`); marks, bare backs and gone items are counted only in countsDetail.
-    this.rec.counts = {
-      created: c.created,
-      merged: c.merged + c.updated,
-      skipped: c.duplicates + c.unchanged + c.deletedHere,
-      failed: c.failed,
-      needsReview: c.needsReview,
-    };
-    // Z5: the Zotero detail, counted apart in the record (absent when there is none, as in every other kind of batch).
-    if (c.goneInZotero || c.goneAlready || c.backInZotero || c.goneNotMarked) {
-      this.rec.countsDetail = {
-        ...(this.rec.countsDetail ?? {}),
-        goneInZotero: c.goneInZotero,
-        goneInZoteroBin: c.goneInZoteroBin,
-        goneAlready: c.goneAlready,
-        backInZotero: c.backInZotero,
-        backInZoteroUpdated: c.backInZoteroUpdated,
-        goneNotMarked: c.goneNotMarked,
-      };
-    }
-    // Z6: items waiting for the researcher's decision, and renamed collections, counted apart in the record too (only
-    // when there are any; the report's `conflicts` and `collectionsRenamed` are the same numbers).
-    if (c.conflicts || c.collectionsRenamed || c.clearedInZoteroKept) {
-      this.rec.countsDetail = { ...(this.rec.countsDetail ?? {}), conflicts: c.conflicts, collectionsRenamed: c.collectionsRenamed, clearedInZoteroKept: c.clearedInZoteroKept };
-    }
-    this.rec.createdSourceIds = [...this.createdIds];
+    recordCounts(this.rec, this.latest, this.createdIds);
     this.rec.governance = [
       ...this.rec.governance.filter((g) => g.items === undefined),
       ...[...this.denies].map(([reason, items]) => ({ action: "store", result: "deny" as const, reason, items })),
@@ -1066,11 +1039,19 @@ class Run {
         if (this.paused) {
           await this.checkpoint("paused");
           if (!this.suspending) {
+            let wake = () => {};
             await new Promise<void>((r) => {
+              wake = () => r();
               this.gate = r;
-              if (!this.paused || this.cancelled || this.suspending) r();
+              if (!this.paused || this.cancelled || this.suspending || lockStop.aborted) r();
+              // FR-781: the project's lock wakes a paused run too (its stop never ends for a project that is not encrypted).
+              else lockStop.addEventListener("abort", wake, { once: true });
             });
+            lockStop.removeEventListener("abort", wake);
           }
+          // FR-781 (R30, R50): locked while paused — nothing of the project stays in memory, so the run ends here, left
+          // paused on disk exactly as a suspend leaves it (just checkpointed; nothing more written); resumed from its record.
+          if (lockStop.aborted) this.suspending = true;
           if (this.suspending) {
             // Left paused on disk (just checkpointed); this run writes nothing more.
             state = "paused";
@@ -1134,21 +1115,7 @@ class Run {
       this.settle({ batchId: this.rec.id, state, counts: this.counts() });
       return;
     }
-    const deleted = [...this.latest.values()].filter((e) => e.outcome === "deleted-here").length;
-    this.rec.notes = this.rec.notes.filter((n) => !DELETED_NOTE.test(n));
-    if (deleted) this.note(deletedNote(deleted));
-    // Z5: the note on deletions in Zotero counts what this batch actually marked as deleted there (the scan's own
-    // note, which counts what Zotero listed, is replaced; items not marked are counted apart, not in it).
-    const goneMarked = [...this.latest.values()].filter((e) => e.outcome === "zotero-gone" && e.gone === "deleted" && e.merge?.availability).length;
-    this.rec.notes = this.rec.notes.filter((n) => !ZOTERO_DELETED_NOTE.test(n));
-    if (goneMarked) this.note(zoteroDeletedNote(goneMarked));
-    // Z4: files removed here that a later run did not bring back, over every line of the batch (a resume too).
-    const removed = [...this.latest.values()].reduce((n, e) => n + (e.notes?.filter((x) => x === ENGINE_FILE_NOTES.removedHere).length ?? 0), 0);
-    this.rec.notes = this.rec.notes.filter((n) => !REMOVED_NOTE.test(n));
-    if (removed) this.note(removedNote(removed));
-    for (const id of watchdog.disabled) {
-      this.note(`The file-name pattern "${id}" took too long on a file name and was switched off for the rest of this import.`);
-    }
+    endNotes(this.rec, this.latest, watchdog.disabled);
     try {
       await this.flush().catch(() => {});
       await this.checkpoint(state, true);
@@ -2699,6 +2666,114 @@ export async function resumeBatch(deps: BulkImportDeps, projectId: string, batch
   }
 }
 
+/** The sources a batch created: those its record lists and those its journal's lines name as created (or to review). */
+function createdIdsOf(rec: BatchRecord, latest: Map<string, JournalEntry>): Set<string> {
+  const ids = new Set(rec.createdSourceIds);
+  for (const e of latest.values()) if (e.sourceId && (e.outcome === "created" || e.outcome === "needs-review")) ids.add(e.sourceId);
+  return ids;
+}
+
+/** A batch record's counts and created sources, from the latest line of each of its items (a run's, and R716's cancel). */
+function recordCounts(rec: BatchRecord, latest: Map<string, JournalEntry>, createdIds: Set<string>): void {
+  const c = countOutcomes(latest.values());
+  // The record's counts agree with the report's (R224 a): `merged` is the report's merged + updated (a back that
+  // also updated the item is in `updated`); marks, bare backs and gone items are counted only in countsDetail.
+  rec.counts = {
+    created: c.created,
+    merged: c.merged + c.updated,
+    skipped: c.duplicates + c.unchanged + c.deletedHere,
+    failed: c.failed,
+    needsReview: c.needsReview,
+  };
+  // Z5: the Zotero detail, counted apart in the record (absent when there is none, as in every other kind of batch).
+  if (c.goneInZotero || c.goneAlready || c.backInZotero || c.goneNotMarked) {
+    rec.countsDetail = {
+      ...(rec.countsDetail ?? {}),
+      goneInZotero: c.goneInZotero,
+      goneInZoteroBin: c.goneInZoteroBin,
+      goneAlready: c.goneAlready,
+      backInZotero: c.backInZotero,
+      backInZoteroUpdated: c.backInZoteroUpdated,
+      goneNotMarked: c.goneNotMarked,
+    };
+  }
+  // Z6: items waiting for the researcher's decision, and renamed collections, counted apart in the record too (only
+  // when there are any; the report's `conflicts` and `collectionsRenamed` are the same numbers).
+  if (c.conflicts || c.collectionsRenamed || c.clearedInZoteroKept) {
+    rec.countsDetail = { ...(rec.countsDetail ?? {}), conflicts: c.conflicts, collectionsRenamed: c.collectionsRenamed, clearedInZoteroKept: c.clearedInZoteroKept };
+  }
+  rec.createdSourceIds = [...createdIds];
+}
+
+/** The notes a batch's end writes over all of its lines (a run's end, and R716's cancel), each once. */
+function endNotes(rec: BatchRecord, latest: Map<string, JournalEntry>, disabledPatterns: Iterable<string>): void {
+  const note = (text: string) => {
+    if (!rec.notes.includes(text)) rec.notes.push(text);
+  };
+  const deleted = [...latest.values()].filter((e) => e.outcome === "deleted-here").length;
+  rec.notes = rec.notes.filter((n) => !DELETED_NOTE.test(n));
+  if (deleted) note(deletedNote(deleted));
+  // Z5: the note on deletions in Zotero counts what this batch actually marked as deleted there (the scan's own
+  // note, which counts what Zotero listed, is replaced; items not marked are counted apart, not in it).
+  const goneMarked = [...latest.values()].filter((e) => e.outcome === "zotero-gone" && e.gone === "deleted" && e.merge?.availability).length;
+  rec.notes = rec.notes.filter((n) => !ZOTERO_DELETED_NOTE.test(n));
+  if (goneMarked) note(zoteroDeletedNote(goneMarked));
+  // Z4: files removed here that a later run did not bring back, over every line of the batch (a resume too).
+  const removed = [...latest.values()].reduce((n, e) => n + (e.notes?.filter((x) => x === ENGINE_FILE_NOTES.removedHere).length ?? 0), 0);
+  rec.notes = rec.notes.filter((n) => !REMOVED_NOTE.test(n));
+  if (removed) note(removedNote(removed));
+  for (const id of disabledPatterns) {
+    note(`The file-name pattern "${id}" took too long on a file name and was switched off for the rest of this import.`);
+  }
+}
+
+/**
+ * R716 (I1): cancels, from its saved record, a batch that is paused or interrupted on disk and has no run in this process
+ * (after its project was locked and unlocked, after the library was closed and opened again). The record ends exactly as a
+ * running batch's own cancel leaves it — "cancelled", its counts, created sources and notes from its journal, its end
+ * time, still resumable — in one governed, audited change (the record's own save), then its report and the `import.batch`
+ * audit event, as a run's end writes them. Taken in the running set before anything is awaited, so a resume of the same
+ * batch at the same time is refused (R61), and this is refused while a run of it is in this process. Refused too: a batch
+ * finished or undone, one in any other state ("This import is not running."), an unknown one, a locked project's (nothing
+ * is written into it).
+ */
+export async function cancelSavedBatch(deps: BulkImportDeps, projectId: string, batchId: string): Promise<BatchResult> {
+  if (active.has(batchId)) throw new BatchRefusedError("This import is already running.", false, "running");
+  active.add(batchId);
+  try {
+    const { repo } = deps;
+    repo.getProject(projectId); // NotFoundError for an unknown project
+    if (!repo.isUnlocked(projectId)) throw new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
+    const rec = await findBatch(repo, projectId, batchId);
+    if (!rec) throw new NotFoundError("Import batch", batchId);
+    if (rec.state === "finished" || rec.state === "undone") throw new BatchRefusedError("This import has already finished.", false, "finished");
+    if (rec.state !== "paused" && rec.state !== "running") throw new BatchRefusedError("This import is not running.", false, "running");
+    const latest = latestByKey(await readJournal(repo, projectId, rec.dir));
+    // As every run begins (R393): a stop of an earlier run of this batch is no longer the news.
+    rec.notes = rec.notes.filter((n) => !STOPPED_NOTE.test(n));
+    delete rec.stopCause;
+    // As a cancelled run ends (Run.run: syncRecord, the end's notes, checkpoint "cancelled" with its end time).
+    rec.state = "cancelled";
+    recordCounts(rec, latest, createdIdsOf(rec, latest));
+    endNotes(rec, latest, []);
+    rec.finishedAt = new Date().toISOString();
+    await saveRecord(repo, projectId, rec);
+    unsavedStops.delete(batchId);
+    try {
+      await writeBatchReport(repo, projectId, batchId);
+    } catch (err) {
+      // As at a run's end: the record is saved; the report is written again when the batch is next resumed and ends.
+      deps.debug?.(`bulk import: the batch report could not be written: ${errorForLog(err)}`);
+    }
+    return { batchId, state: "cancelled", counts: countOutcomes(latest.values()) };
+  } catch (err) {
+    if (err instanceof ProjectLockedError || isLockedRefusal(err)) throw new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
+    throw err;
+  } finally {
+    active.delete(batchId);
+  }
+}
+
 /** The project's batches, newest first; a `running` batch not running in this process is shown as `interrupted` (R45). */
 export async function listBatches(repo: Repo, projectId: string): Promise<BatchSummary[]> {
   const out: BatchSummary[] = [];
@@ -2751,8 +2826,11 @@ async function dryRunPolicy(repo: Repo, projectId: string, kind: ImportBatch["so
  * the library's disk and, when they do not fit (with the margin and a Zotero local import's database copy), the
  * sentence the start would be refused with. The scan's numbers are remembered for a start from the same source.
  */
-async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceAdapter, summary: ScanSummary, linkedBytes: number, approvals: ScanApprovals | undefined): Promise<void> {
-  rememberScan(projectId, adapter, approvals, { totalBytes: summary.totalBytes, linkedBytes }, repoClock(repo)().getTime());
+async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceAdapter, summary: ScanSummary, linkedBytes: number, approvals: ScanApprovals | undefined, lockStop: AbortSignal): Promise<void> {
+  // FR-781: remembered under the dry run's own lock stop: dropped at the project's lock, never kept once it is locked.
+  // R715: nor once its library is closing (the close drops what was remembered in it: forgetLibraryScans).
+  const lib = repoLibrary(repo);
+  if (!isClosed(lib)) rememberScan(projectId, adapter, approvals, { totalBytes: summary.totalBytes, linkedBytes }, repoClock(repo)().getTime(), lockStop, lib.id);
   const linkRefused = await preflightLink(repo, projectId);
   const copy = Math.max(0, summary.totalBytes - (linkRefused ? 0 : linkedBytes));
   summary.copyBytes = copy;
@@ -2912,7 +2990,7 @@ export async function dryRun(
     // FR-132 (R474 I1, M5): the wizard's summary of either Zotero import says what an import does not take away,
     // when an item would come in again (not before a first import).
     if ((adapter.kind === "zotero-local" || adapter.kind === "zotero-web") && (await anyImportedBefore(repo, projectId, adapter.kind, versionIds))) summary.notes.push(ZOTERO_NOTES.removalsKept(adapter.kind));
-    await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside);
+    await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside, lockStop);
     if (lockStop.aborted) throw locked();
   } catch (err) {
     if (lockStop.aborted) throw locked();

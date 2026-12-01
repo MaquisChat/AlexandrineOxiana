@@ -4,11 +4,13 @@ import type { ReviewEntry } from "../../repo/review.js";
 import { batchReport, type ImportReport } from "./report.js";
 import { bulkEditReview, decideReview, listProjectReview, listReview, type ListedReviewEntry, type ProjectReviewQuery, type ReviewDecision, type ReviewPatch } from "./review.js";
 import {
+  cancelSavedBatch,
   dryRun,
   listBatches,
   resumeBatch,
   startBatch,
   type BatchHandle,
+  type BatchResult,
   type BatchSummary,
   type BulkImportDeps,
   type ScanSummary,
@@ -23,6 +25,8 @@ export interface BulkImport {
   startBatch(projectId: string, adapter: ImportSourceAdapter, options?: ImportOptionsInput): Promise<BatchHandle>;
   /** Folder, ZIP, reference-manager export and Calibre batches find their source from the record; other kinds need the adapter. */
   resumeBatch(projectId: string, batchId: string, adapter?: ImportSourceAdapter): Promise<BatchHandle>;
+  /** R716: a batch paused or interrupted on disk with no run in this process is cancelled from its record. */
+  cancelSavedBatch(projectId: string, batchId: string): Promise<BatchResult>;
   listBatches(projectId: string): Promise<BatchSummary[]>;
   listReview(projectId: string, batchId: string): Promise<ListedReviewEntry[]>;
   /** The project's whole review queue: every pending entry of every kind, with or without a batch (R172). */
@@ -41,6 +45,7 @@ export function createBulkImport(deps: BulkImportDeps): BulkImport {
     dryRun: (p, a, o) => dryRun(deps, p, a, o),
     startBatch: (p, a, o) => startBatch(deps, p, a, o),
     resumeBatch: (p, b, a) => resumeBatch(deps, p, b, a),
+    cancelSavedBatch: (p, b) => cancelSavedBatch(deps, p, b),
     listBatches: (p) => listBatches(repo, p),
     listReview: (p, b) => listReview(repo, p, b),
     listProjectReview: (p, q) => listProjectReview(repo, p, q),
@@ -60,4 +65,4 @@ export type { UndoKept, UndoResult } from "./undo.js";
 export { adapterFor, folderAdapter, zipAdapter } from "./scan.js";
 export type { ImportSourceAdapter, ScanContext, ScanFile, ScanItem } from "./scan.js";
 export { PATTERN_BUDGET_MS } from "./patterns.js";
-export { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, RECOVERY_NOTE, bulkSpaceSeams, isDiskFull } from "./space.js";
+export { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, RECOVERY_NOTE, bulkSpaceSeams, forgetLibraryScans, isDiskFull, rememberedScanKeysOf } from "./space.js";

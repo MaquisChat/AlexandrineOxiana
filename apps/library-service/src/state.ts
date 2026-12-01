@@ -86,7 +86,7 @@ import {
 } from "@ao/library";
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback } from "@ao/shared";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
-import { AppSettingUnreadableError, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
+import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 
 import { ApiError } from "./errors.js";
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
@@ -1594,6 +1594,9 @@ export class ServiceState {
       })
       .catch(() => {});
     s.ring.clear();
+    // R715 (FR-781): a close is at least a lock of every project in the library: what the import remembered of them goes
+    // with the keys (its dry runs, kept under their folders' and approved files' paths).
+    forgetLibraryScans(s.lib.id);
     this.publishState();
   }
 
