@@ -1357,8 +1357,12 @@ export class ServiceState {
           const r = await h.done;
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: r.state, counts: r.counts });
         } catch (err) {
-          // The event: the code and the sentence. The log keeps the trail, every path scrubbed (no project's folder or file name).
-          this.opts.log.warn({ err: scrubPaths(err instanceof Error ? `${err.name}: ${err.message}` : String(err)) }, "import batch failed");
+          // The event: the code and the sentence. The log keeps the trail by the KIND of error only (its name, and the
+          // system's code when it has one): a message can quote a project's folder, a file's name, a title or an address
+          // with its key, and no scrub recognises them all (R755).
+          const sysCode = typeof (err as { code?: unknown } | null)?.code === "string" ? (err as { code: string }).code : undefined;
+          // `errno`, not `code`: the log blanks every field called `code` (pairing and recovery codes).
+          this.opts.log.warn({ err: errorName(err), ...(sysCode !== undefined ? { errno: sysCode } : {}) }, "import batch failed");
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "failed", error: eventError(err, this.roots) });
         } finally {
           if (s.batches.get(h.batchId)?.handle === h) s.batches.delete(h.batchId);

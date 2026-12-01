@@ -185,22 +185,35 @@ describe("live events carry no raw error (FR-652, R96)", () => {
     expectClean(events);
   });
 
-  it("Minor 9: an import batch's failure is written to the log, its description with no path of a project or file name", async () => {
+  it.each([
+    ["without a system code", undefined, { code: "INTERNAL", message: GENERAL }],
+    ["with a system code (EACCES)", "EACCES", undefined],
+  ] as const)("an import batch's failure is written to the log by its kind only, %s: no message, so no path, file name, title or address of a project", async (_name, sysCode, event) => {
     await start();
     const pid = await project();
     const root = svc.state.requireSession().lib.root;
-    const inLibrary = new TypeError(`Cannot read properties of undefined (reading 'files') at ${root}/Projects/Interviews with Maria Okafor/original/consent.pdf`);
+    // What no scrub recognises (R755): a library-relative path, a file's name, a quoted title, an address with its key.
+    const inLibrary = new TypeError(
+      `Cannot read “Maria Okafor, second interview” in Projects/Interviews with Maria Okafor/original/consent.pdf (also ${root}/Projects/Interviews with Maria Okafor) from https://example.org/item?key=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9`,
+    );
+    if (sysCode !== undefined) Object.assign(inLibrary, { code: sysCode });
     const done = Promise.reject(inLibrary);
     done.catch(() => {});
     const handle = { batchId: "0190a5d2-0000-7000-8000-000000000002", progress: (async function* () {})(), done, cancel() {} } as unknown as BatchHandle;
     const ended = nextEvent((e) => e.type === "import.progress" && e.data.state === "failed");
     svc.state.followBatch(svc.state.requireSession(), pid, handle);
-    expect((await ended).data.error).toEqual({ code: "INTERNAL", message: GENERAL });
+    const said = (await ended).data.error;
+    if (event) expect(said).toEqual(event);
     await svc.state.idle();
     const line = logs.split("\n").find((l) => l.includes("import batch failed"));
     expect(line, logs.slice(-500)).toBeDefined();
-    expect(line).toContain("TypeError: Cannot read properties of undefined (reading 'files') at <path>");
-    for (const bad of ["Maria Okafor", "Interviews with", "consent.pdf", "Projects/", root]) expect(line, bad).not.toContain(bad);
+    const logged = JSON.parse(line!) as { err?: unknown; errno?: unknown };
+    expect(logged.err).toBe("TypeError");
+    expect(logged.errno).toBe(sysCode);
+    for (const bad of ["Maria Okafor", "Interviews with", "consent.pdf", "Projects/", root, "Cannot read", "example.org", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9"]) {
+      expect(line, bad).not.toContain(bad);
+      expect(JSON.stringify(said), bad).not.toContain(bad);
+    }
   });
 
   it("a links queue ended by a TypeError (its work client throws): its end carries the kind of error only", async () => {
