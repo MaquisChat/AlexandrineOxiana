@@ -47,7 +47,8 @@ export type ZoteroSyncReason =
   | "deletions-unconfirmed"
   | "changes-incomplete"
   | "batch-ended"
-  | "rules-denied";
+  | "rules-denied"
+  | "disk-full";
 
 export type ZoteroSyncOutcome = "up-to-date" | "finished" | "finished-with-problems" | "stopped" | "failed";
 export type ZoteroSyncPause = "key-refused" | "library-gone" | "undone";
@@ -198,6 +199,7 @@ export const ZOTERO_SYNC_REASONS_LIST: readonly ZoteroSyncReason[] = [
   "changes-incomplete",
   "batch-ended",
   "rules-denied",
+  "disk-full",
 ];
 
 /**
@@ -229,6 +231,8 @@ export const ZOTERO_SYNC_REASON_TEXT: Readonly<Record<ZoteroSyncReason, string>>
   "batch-ended": "An unfinished sync could not be continued, so it was closed. The next sync starts again from the beginning.",
   /** R295 b: the engine's own refusal text is never shown (it may name a raw method). */
   "rules-denied": "This project's rules do not allow this sync. Change them in the project's Governance settings.",
+  /** R781: the batch stopped for a full disk (its import's own sentence, said of the sync). */
+  "disk-full": "The sync stopped because the disk is full. Free some space, then sync again.",
 };
 
 /** The service's own sentences about syncing. */

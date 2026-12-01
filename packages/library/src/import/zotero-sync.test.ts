@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
+import { zoteroSyncReasonText } from "@ao/shared";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -66,6 +67,13 @@ vi.mock("./bulk/batch.js", async (orig) => {
       return r;
     },
   };
+});
+
+/** R781 (Minor 7): the free room the disk tells for a folder whose path ends with `lowFor` (else the real answer). */
+const room = vi.hoisted(() => ({ lowFor: undefined as string | undefined }));
+vi.mock("./sqlite-copy.js", async (orig) => {
+  const m = await orig<typeof import("./sqlite-copy.js")>();
+  return { ...m, statfsFree: async (dir: string) => (room.lowFor && dir.endsWith(room.lowFor) ? 10 * 1024 * 1024 : m.statfsFree(dir)) };
 });
 
 const FAST = 2 ** 10;
@@ -145,6 +153,7 @@ beforeEach(async () => {
   });
 });
 afterEach(async () => {
+  room.lowFor = undefined;
   // One way only: nothing but GET ever reached the stand-in, in every test of this file.
   expect(z.requests.filter((r) => r.method !== "GET")).toEqual([]);
   // The key is in no line logged.
@@ -1377,5 +1386,44 @@ describe("R295 b: a sync the project's rules refuse says so", () => {
     expect(r.outcome).toBe("failed");
     expect(r.reason).not.toBe("rules-denied");
     expect((await history())[0]!.reason).toBe(r.reason);
+  });
+});
+
+describe("R781 (Minor 7): a sync with too little room says the disk is full", () => {
+  const DISK_FULL_SYNC = "The sync stopped because the disk is full. Free some space, then sync again.";
+
+  it("too little room for a file's download: failed / disk-full, with its sentence; no item came in without its file", async () => {
+    const p = await project();
+    const withFile = async (title: string) => {
+      const k = z.addItem(U, { itemType: "journalArticle", title });
+      const att = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "f.pdf" }, { parent: k, file: { bytes: await buildPdf({ extra: title }) } });
+      return att;
+    };
+    await withFile("One");
+    const att = await withFile("Two");
+    await withFile("Three");
+    // Too little room only where the second item's file would be downloaded (its attachment's own folder).
+    room.lowFor = att;
+    const r = await sync(await linked(linkOf(p)));
+    expect(r).toMatchObject({ outcome: "failed", reason: "disk-full", batchId: expect.any(String) });
+    expect(zoteroSyncReasonText(r.reason, new Date())).toBe(DISK_FULL_SYNC);
+    expect((await history())[0]).toMatchObject({ id: r.id, outcome: "failed", reason: "disk-full" });
+    const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(all.map((s) => s.source.title.variants[0]!.value)).not.toContain("Two");
+    for (const s of all) expect(s.assets.length).toBe(1);
+    expect(z.requests.filter((q) => q.path.includes(`/items/${att}/file`))).toEqual([]);
+  });
+
+  it("a sync that fails for another cause keeps the general sentence", async () => {
+    const p = await project();
+    await articles(3);
+    const index = {
+      get db(): never {
+        throw new Error("index broken");
+      },
+    };
+    const r = await sync(await linked(linkOf(p)), {}, { index });
+    expect(r).toMatchObject({ outcome: "failed", reason: "error" });
+    expect(zoteroSyncReasonText(r.reason, new Date())).toBe("Something went wrong during the sync.");
   });
 });

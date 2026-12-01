@@ -45,7 +45,7 @@ describe("every reason has its sentence", () => {
     // By type: a reason without a sentence does not compile (Record<ZoteroSyncReason, string>).
     const keys = Object.keys(ZOTERO_SYNC_REASON_TEXT).sort();
     expect(keys).toEqual([...ZOTERO_SYNC_REASONS_LIST].sort());
-    expect(ZOTERO_SYNC_REASONS_LIST).toHaveLength(21);
+    expect(ZOTERO_SYNC_REASONS_LIST).toHaveLength(22);
     for (const r of ZOTERO_SYNC_REASONS_LIST) expect(ZOTERO_SYNC_REASON_TEXT[r], r).toMatch(/^[A-Z].*\.$/u);
   });
 
@@ -69,6 +69,8 @@ describe("every reason has its sentence", () => {
       "library-closed": "The library was closed or moved during the sync; it continues next time.",
       // R295 b
       "rules-denied": "This project's rules do not allow this sync. Change them in the project's Governance settings.",
+      // R781
+      "disk-full": "The sync stopped because the disk is full. Free some space, then sync again.",
     };
     for (const [k, v] of Object.entries(want)) expect(ZOTERO_SYNC_REASON_TEXT[k as ZoteroSyncReason], k).toBe(v);
   });
