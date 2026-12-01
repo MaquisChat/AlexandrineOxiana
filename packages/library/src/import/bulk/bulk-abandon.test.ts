@@ -8,17 +8,19 @@
  * manual clock; every hold is let go before `afterEach` closes anything (R706).
  */
 import { getEventListeners } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import type { Project } from "@ao/core";
-import { buildPdf } from "../../../../../tests/fixtures/generate.mjs";
+import type { ImportOptionsInput, Project } from "@ao/core";
+import { buildCameraTiff, buildPdf } from "../../../../../tests/fixtures/generate.mjs";
+import { buildCalibreLibrary } from "../../../tests/fixtures/refman/calibre.mjs";
+import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture.mjs";
 import { KeyRing } from "../../crypto/keys.js";
 import type { Deps } from "../../deps.js";
 import { shutdownExtractors } from "../../extract/index.js";
-import { sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../fs/source-stop.js";
+import { noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../fs/source-stop.js";
 import { IndexHandle } from "../../index/db.js";
 import { createIndexSink } from "../../index/sink.js";
 import { createLibrary, type Library } from "../../library.js";
@@ -27,8 +29,12 @@ import type { Repo } from "../../repo/repo.js";
 import { projectDataKey } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { pendingMarkers } from "../../repo/txn.js";
+import { calibreAdapter } from "../calibre.js";
+import { referenceMetadata, risAdapter } from "../refman.js";
+import { zoteroLocalAdapter } from "../zotero-local.js";
 import { batchDirs, readJournal } from "./batch.js";
-import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport } from "./index.js";
+import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter } from "./index.js";
+import { folderListing } from "./scan-read.js";
 
 const PASS = "pw";
 const GOV = `identifiability:
@@ -148,15 +154,16 @@ async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * Holds `step` of `path` at the seam (every other step only recorded): `reached` resolves once the read waits there;
  * `release` lets it go (also when the test ends, and before `afterEach` closes the library).
  */
-function holdAt(step: SourceStep, path: string): { reached: Promise<void>; release: () => void; released: () => boolean } {
+function holdAt(step: SourceStep, path: string, nth = 1): { reached: Promise<void>; release: () => void; released: () => boolean } {
   let release!: () => void;
   let wasReleased = false;
   const gate = new Promise<void>((r) => (release = () => ((wasReleased = true), r())));
   let reach!: () => void;
   const reached = new Promise<void>((r) => (reach = r));
+  let n = 0;
   sourceTest.before = async (st, p) => {
     seen.push([st, p]);
-    if (st !== step || p !== path) return;
+    if (st !== step || p !== path || ++n !== nth) return;
     reach();
     await gate;
   };
@@ -169,10 +176,10 @@ const turns = async (n = 3) => {
   for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
 };
 
-async function project(encrypted = false): Promise<Project> {
+async function project(encrypted = false, gov?: string): Promise<Project> {
   const { project: p } = await repo.createProject({
     name: `P${Math.random().toString(36).slice(2, 7)}`,
-    governanceYaml: encrypted ? ENC_GOV : GOV,
+    governanceYaml: gov ?? (encrypted ? ENC_GOV : GOV),
     encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false },
   });
   return p;
@@ -194,14 +201,14 @@ async function pdfFolder(n = 3, name = "Papers"): Promise<{ dir: string; files: 
   return { dir, files };
 }
 
-async function start(p: Project, dir: string): Promise<BatchHandle> {
-  const h = await bulk.startBatch(p.id, folderAdapter(dir));
+async function start(p: Project, dir: string | ImportSourceAdapter, options?: ImportOptionsInput): Promise<BatchHandle> {
+  const h = await bulk.startBatch(p.id, typeof dir === "string" ? folderAdapter(dir) : dir, options);
   runs.push(h);
   return h;
 }
 
-async function resume(p: Project, batchId: string): Promise<BatchHandle> {
-  const h = await bulk.resumeBatch(p.id, batchId);
+async function resume(p: Project, batchId: string, adapter?: ImportSourceAdapter): Promise<BatchHandle> {
+  const h = await bulk.resumeBatch(p.id, batchId, adapter);
   runs.push(h);
   return h;
 }
@@ -209,6 +216,13 @@ async function resume(p: Project, batchId: string): Promise<BatchHandle> {
 async function journalKeys(p: Project): Promise<string[]> {
   const [d] = await batchDirs(repo, p.id);
   return (await readJournal(repo, p.id, `imports/${d!.name}`)).map((l) => l.key);
+}
+
+/** The item the run has said it is on (its latest progress event), if any: none while a read is still the scan's. */
+async function runOn(h: BatchHandle): Promise<string | undefined> {
+  const next = h.progress[Symbol.asyncIterator]().next();
+  const r = await Promise.race([next, turns(1).then(() => undefined)]);
+  return r && !r.done ? r.value.current : undefined;
 }
 
 const copiesOf = (path: string) => seen.filter(([s, p]) => s === "copy" && p === path).length;
@@ -508,5 +522,201 @@ describe("a cancel and the group in hand (R721)", () => {
     await repo.unlockProject(p.id, PASS);
     expect(repo.listSourceIds(p.id)).toEqual([]);
     expect(await journalKeys(p)).toEqual([]);
+  }, 120_000);
+});
+
+/**
+ * R724 I1: the adapters' own scans read each file (the folder walk's listing, lstat and type sniff; the RIS and Zotero
+ * desktop adapters' `checkFiles`; Calibre's `realpath` of each book file) before the run sees the item. Each such read
+ * goes through `abandonable` with the scan's signal: a cancel lets go of it at once, the batch ends `cancelled`
+ * (resumable) before the read is released, and nothing is stored; the project's lock ends it with the lock's own path.
+ */
+describe("the adapters' scans let go of a held read at a cancel or the lock (R724 I1)", () => {
+  const ADAPTER_GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+captureMethods: [manual_upload, refman_import, calibre_import, zotero_import]
+processing:
+  metadata_lookup: []
+`;
+
+  interface Made {
+    adapter: ImportSourceAdapter;
+    /** The scan's read that is held: step, path, and which occurrence of that step on that path. */
+    held: [SourceStep, string, number];
+    /** Every file of the source lies under it. */
+    under: string;
+    options?: ImportOptionsInput;
+    /** How many items the source has (each imported once), when the case knows it. */
+    items?: number;
+  }
+
+  const risOf = (files: string[]) =>
+    files.map((f, i) => `TY  - JOUR\nTI  - ${TITLES[i] ?? `Paper number ${i}`}\nAU  - Souza, Ana\nPY  - 2020\nL1  - ${f.slice(f.lastIndexOf(sep) + 1)}\nER  - \n`).join("");
+
+  const cases: Array<[string, () => Promise<Made>]> = [
+    [
+      "the folder walk's listing of the folder",
+      async () => {
+        const { dir } = await pdfFolder();
+        // The first listing is the count's (R392); the second is the walk's.
+        return { adapter: folderAdapter(dir), held: ["stat", folderListing(dir), 2], under: dir, items: 3 };
+      },
+    ],
+    [
+      "the folder walk's lstat of a file",
+      async () => {
+        const { dir, files } = await pdfFolder();
+        return { adapter: folderAdapter(dir), held: ["stat", files[0]!, 1], under: dir, items: 3 };
+      },
+    ],
+    [
+      "the folder walk's type sniff of a file",
+      async () => {
+        const { dir, files } = await pdfFolder();
+        return { adapter: folderAdapter(dir), held: ["sniff", files[0]!, 1], under: dir, items: 3 };
+      },
+    ],
+    [
+      "the RIS adapter's stat of a linked file",
+      async () => {
+        const { dir, files } = await pdfFolder();
+        const ris = join(dir, "export.ris");
+        await writeFile(ris, risOf(files));
+        return { adapter: risAdapter(ris), held: ["stat", files[0]!, 1], under: dir, items: 3 };
+      },
+    ],
+    [
+      "the RIS adapter's type sniff of a linked file",
+      async () => {
+        const { dir, files } = await pdfFolder();
+        const ris = join(dir, "export.ris");
+        await writeFile(ris, risOf(files));
+        return { adapter: risAdapter(ris), held: ["sniff", files[0]!, 1], under: dir, items: 3 };
+      },
+    ],
+    [
+      "the RIS adapter's read of its export file",
+      async () => {
+        const { dir, files } = await pdfFolder();
+        const ris = join(dir, "export.ris");
+        await writeFile(ris, risOf(files));
+        return { adapter: risAdapter(ris), held: ["open", ris, 1], under: dir, items: 3 };
+      },
+    ],
+    [
+      "the Calibre adapter's copy of its metadata.db",
+      async () => {
+        const pdf = await buildPdf({ title: "Feeding the City", author: "Ngozi Okafor", lines: ["Feeding the City."] });
+        const c = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf, epub: await buildPdf({ title: "Feeding the City", extra: "epub" }) });
+        return { adapter: calibreAdapter(c.dir), held: ["open", c.db, 1], under: c.dir };
+      },
+    ],
+    [
+      "the Calibre adapter's realpath of a book file",
+      async () => {
+        const pdf = await buildPdf({ title: "Feeding the City", author: "Ngozi Okafor", lines: ["Feeding the City."] });
+        const c = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf, epub: await buildPdf({ title: "Feeding the City", extra: "epub" }) });
+        return { adapter: calibreAdapter(c.dir), held: ["realpath", c.okaforPdf, 1], under: c.dir };
+      },
+    ],
+    [
+      "the Zotero desktop adapter's stat of a stored attachment",
+      async () => {
+        const linkedDir = join(tmp, "Elsewhere");
+        const fx = buildZoteroFixture(join(tmp, "Zotero"), {
+          pdf: await buildPdf({ extra: "okafor zotero" }),
+          linkedPdf: await buildPdf({ extra: "adebayo linked" }),
+          trashedPdf: await buildPdf({ extra: "trashed" }),
+          linkedDir,
+        });
+        return { adapter: zoteroLocalAdapter(fx.dir), held: ["stat", fx.storagePdf, 1], under: tmp, options: { approveOutside: { folders: [linkedDir] } }, items: 5 };
+      },
+    ],
+    [
+      "the Zotero desktop adapter's copy of its zotero.sqlite",
+      async () => {
+        const linkedDir = join(tmp, "Elsewhere");
+        const fx = buildZoteroFixture(join(tmp, "Zotero"), {
+          pdf: await buildPdf({ extra: "okafor zotero" }),
+          linkedPdf: await buildPdf({ extra: "adebayo linked" }),
+          trashedPdf: await buildPdf({ extra: "trashed" }),
+          linkedDir,
+        });
+        return { adapter: zoteroLocalAdapter(fx.dir), held: ["open", fx.db, 1], under: tmp, options: { approveOutside: { folders: [linkedDir] } }, items: 5 };
+      },
+    ],
+    [
+      "the Zotero desktop adapter's type sniff of a stored attachment",
+      async () => {
+        const linkedDir = join(tmp, "Elsewhere");
+        const fx = buildZoteroFixture(join(tmp, "Zotero"), {
+          pdf: await buildPdf({ extra: "okafor zotero" }),
+          linkedPdf: await buildPdf({ extra: "adebayo linked" }),
+          trashedPdf: await buildPdf({ extra: "trashed" }),
+          linkedDir,
+        });
+        return { adapter: zoteroLocalAdapter(fx.dir), held: ["sniff", fx.storagePdf, 1], under: tmp, options: { approveOutside: { folders: [linkedDir] } }, items: 5 };
+      },
+    ],
+  ];
+
+  it.each(cases)("cancel while %s is held: the batch ends cancelled before the read is released; nothing stored; a resume after release imports each item once", async (_name, make) => {
+    const p = await project(false, ADAPTER_GOV);
+    const m = await make();
+    const hold = holdAt(...m.held);
+    const h = await start(p, m.adapter, m.options);
+    await within(hold.reached, 30_000, "the scan's read to be held");
+    expect(await runOn(h)).toBeUndefined(); // the read is the scan's: the run has not been handed the item yet
+    h.cancel();
+    const r = await within(h.done, 30_000, "the cancelled batch to end");
+    expect(r.state).toBe("cancelled");
+    expect(r.counts.failed).toBe(0);
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await journalKeys(p)).toEqual([]);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(m.under) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.failed).toBe(0);
+    const keys = await journalKeys(p);
+    expect(new Set(keys).size).toBe(keys.length); // each item once
+    const stored = again.counts.created + again.counts.needsReview;
+    expect(stored).toBeGreaterThan(0);
+    expect(repo.listSourceIds(p.id)).toHaveLength(stored);
+    if (m.items !== undefined) expect(stored).toBe(m.items);
+  }, 120_000);
+
+  it("the project's lock while the folder walk's lstat is held: the batch stops on the lock before the read is released; the key is wiped; nothing stored", async () => {
+    const p = await project(true);
+    const { dir, files } = await pdfFolder();
+    const hold = holdAt("stat", files[0]!, 1);
+    const h = await start(p, dir);
+    await within(hold.reached, 30_000, "the walk's lstat to be held");
+    expect(await runOn(h)).toBeUndefined(); // the walk's read, not the run's
+    const key = projectDataKey(repo, p.id)!.key;
+    await within(repo.lockProject(p.id), 30_000, "the lock");
+    expect(key.every((b) => b === 0)).toBe(true);
+    const r = await within(h.done, 30_000, "the batch to stop at the lock");
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    // The lock's own path (its note cannot be saved while the project is locked, R706).
+    expect(debugNotes.filter((n) => n.startsWith("bulk import stopped:")).map((n) => n.split("\n")[0])).toEqual(["bulk import stopped: kind=ProjectLockedError class=ProjectLockedError"]);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    await repo.unlockProject(p.id, PASS);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.created + again.counts.needsReview).toBe(3);
   }, 120_000);
 });

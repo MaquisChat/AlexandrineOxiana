@@ -406,8 +406,8 @@ export function rdfRecords(src: string): RdfRecord[] {
 
 /** Zotero RDF export (Zotero's "Export Library…" → Zotero RDF, with files). */
 export function zoteroRdfAdapter(path: string): ImportSourceAdapter {
-  const inner = exportAdapter("zotero-rdf", path, rdfRecords, async (r, keys, baseDir) =>
-    recordItem(keys.next(r.key || undefined), r.fields, r.files.map((p) => linkFromPath(p, baseDir)), { folderPath: r.folderPath }),
+  const inner = exportAdapter("zotero-rdf", path, rdfRecords, async (r, keys, baseDir, signal) =>
+    recordItem(keys.next(r.key || undefined), r.fields, r.files.map((p) => linkFromPath(p, baseDir)), { folderPath: r.folderPath, signal }),
   );
   return {
     ...inner,

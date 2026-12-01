@@ -48,6 +48,7 @@ import type { Creator } from "@ao/core";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
 import { MAX_NOTE_CHARS, noteToMarkdown } from "./note-html.js";
 import { checkFiles, referenceMetadata, text } from "./refman.js";
+import { scanRead } from "./bulk/scan-read.js";
 import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
 
 export { ITEM_TYPES, zoteroAnnotation, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
@@ -423,12 +424,22 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
   const storage = join(root, "storage");
   let copy;
   try {
-    copy = await copyDatabases(root, { required: ["zotero.sqlite"], optional: ["better-bibtex.sqlite"] }, await ctx.workDir(), "zotero", o.maxCopyBytes ?? MAX_ZOTERO_COPY_BYTES, {
+    const work = await ctx.workDir();
+    // FR-780 (R724 I1): the copy of the data folder's databases is one read, let go at once at the scan's stop (a copy
+    // that answers late is removed).
+    copy = await scanRead(
       signal,
-      // R413 d: the copy leaves free what the import will copy and its margin, not 64 MB.
-      reserve: ctx.reserveBytes ?? spaceMargin(0),
-      ...(o.freeSpace ? { freeSpace: o.freeSpace } : {}),
-    });
+      "open",
+      join(root, "zotero.sqlite"),
+      () =>
+        copyDatabases(root, { required: ["zotero.sqlite"], optional: ["better-bibtex.sqlite"] }, work, "zotero", o.maxCopyBytes ?? MAX_ZOTERO_COPY_BYTES, {
+          signal,
+          // R413 d: the copy leaves free what the import will copy and its margin, not 64 MB.
+          reserve: ctx.reserveBytes ?? spaceMargin(0),
+          ...(o.freeSpace ? { freeSpace: o.freeSpace } : {}),
+        }),
+      { onLate: (c) => c.remove() },
+    );
   } catch (err) {
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
     // R436 a: a full disk (or a quota) during the copy, after its own check of the room passed, ends the scan: the run
@@ -555,7 +566,8 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       const related = q.related(it.id);
       const paths = snap.collectionPaths.get(it.id) ?? [];
 
-      const checked = await checkFiles(links.map((l) => ("note" in l ? l : { paths: [l.path] })));
+      // FR-780 (R724 I1): each attachment's stat and type sniff is let go at once at the scan's stop.
+      const checked = await checkFiles(links.map((l) => ("note" in l ? l : { paths: [l.path] })), signal);
       const linked = new Set(links.filter((l): l is { path: string; link: boolean } => "path" in l && l.link).map((l) => l.path));
       const files: ScanFile[] = checked.files.map((f) => (linked.has(f.path) ? { ...f, link: true } : f));
       // An annotation keeps its anchor only if its file is attached.

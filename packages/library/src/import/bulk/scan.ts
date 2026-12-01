@@ -29,6 +29,7 @@ import { SIDECAR_EXTS } from "../sidecar.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { zoteroRdfAdapter } from "../zotero-rdf.js";
 import { isDiskFull } from "./space.js";
+import { folderListing, scanRead } from "./scan-read.js";
 import { zoteroWebAdapterFor } from "../zotero-web.js";
 
 export interface ScanFile {
@@ -245,16 +246,21 @@ const skipName = (n: string) => n.startsWith(".") || SKIP_NAMES.has(n.toLowerCas
 const isZip = (n: string) => extname(n).toLowerCase() === ".zip";
 const isSidecar = (n: string) => SIDECARS.has(extname(n).toLowerCase());
 
-async function sniff(path: string, follow = false): Promise<ScanFile | null> {
-  const st = await (follow ? fsp.stat(path) : fsp.lstat(path)).catch(() => null);
+/**
+ * A file's kind and size. FR-780 (R724 I1): each read (the stat, the type sniff) is let go at once when the scan's signal
+ * aborts (`scanRead`); the scan then stops with the stop's own reason.
+ */
+async function sniff(path: string, signal: AbortSignal, follow = false): Promise<ScanFile | null> {
+  const st = await scanRead(signal, "stat", path, () => (follow ? fsp.stat(path) : fsp.lstat(path)).catch(() => null));
   if (!st?.isFile()) return null;
-  const t = await fileTypeFromFile(path).catch(() => undefined);
+  const t = await scanRead(signal, "sniff", path, () => fileTypeFromFile(path).catch(() => undefined));
   return { path, mime: t?.mime ?? "application/octet-stream", bytes: st.size };
 }
 
-async function readDirSorted(dir: string): Promise<Dirent[]> {
-  const entries = await fsp.readdir(dir, { withFileTypes: true });
-  return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+/** A folder's entries in name order, or null when it cannot be listed. FR-780 (R724 I1): let go at once at the scan's stop. */
+async function readDirSorted(dir: string, signal: AbortSignal): Promise<Dirent[] | null> {
+  const entries = await scanRead(signal, "stat", folderListing(dir), () => fsp.readdir(dir, { withFileTypes: true }).catch(() => null));
+  return entries?.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) ?? null;
 }
 
 let zipCounter = 0;
@@ -289,7 +295,7 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
         yield { key: `${key}!/${e.name}`, files: [], unreadable: e.refused };
         continue;
       }
-      const f = await sniff(e.path);
+      const f = await sniff(e.path, signal);
       if (!f) continue;
       yield { key: `${key}!/${e.name}`, files: [f], folderPath: [...folderPath, stem, ...segs.slice(0, -1)] };
     }
@@ -302,12 +308,8 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
 async function* walk(root: string, rel: string[], signal: AbortSignal, ctx: ScanContext | undefined): AsyncGenerator<ScanItem> {
   if (rel.length > MAX_DEPTH) return;
   const dir = join(root, ...rel);
-  let entries: Dirent[];
-  try {
-    entries = await readDirSorted(dir);
-  } catch {
-    return;
-  }
+  const entries = await readDirSorted(dir, signal);
+  if (!entries) return;
   for (const e of entries) {
     signal.throwIfAborted();
     if (skipName(e.name)) continue;
@@ -322,12 +324,12 @@ async function* walk(root: string, rel: string[], signal: AbortSignal, ctx: Scan
         yield* zipItems(path, key, rel, signal, ctx);
         continue;
       }
-      const f = await sniff(path);
+      const f = await sniff(path, signal);
       if (f) yield { key, files: [f], folderPath: rel };
     } else if (e.isSymbolicLink() && !isSidecar(e.name) && !isZip(e.name)) {
       // A link to a file is an item like any other; the engine checks where it really points (a
       // file outside the folder needs approval, R67). Links to folders are never followed.
-      const f = await sniff(join(dir, e.name), true);
+      const f = await sniff(join(dir, e.name), signal, true);
       if (f) yield { key, files: [f], folderPath: rel };
     }
     // special files are never imported
@@ -361,21 +363,20 @@ function zipEntryCount(path: string): Promise<number> {
   });
 }
 
+/** FR-780 (R724 I1): every read of the count, too, is let go at once at the scan's stop (the count then has no total). */
 async function countFolder(root: string, rel: string[], signal: AbortSignal): Promise<number> {
   if (rel.length > MAX_DEPTH) return 0;
-  let entries: Dirent[];
-  try {
-    entries = await fsp.readdir(join(root, ...rel), { withFileTypes: true });
-  } catch {
-    return 0;
-  }
+  const dir = join(root, ...rel);
+  const entries = await scanRead(signal, "stat", folderListing(dir), () => fsp.readdir(dir, { withFileTypes: true }).catch(() => null));
+  if (!entries) return 0;
   let n = 0;
   for (const e of entries) {
     signal.throwIfAborted();
     if (skipName(e.name)) continue;
+    const path = join(dir, e.name);
     if (e.isDirectory()) n += await countFolder(root, [...rel, e.name], signal);
-    else if (e.isFile() && !isSidecar(e.name)) n += isZip(e.name) ? await zipEntryCount(join(root, ...rel, e.name)) : 1;
-    else if (e.isSymbolicLink() && !isSidecar(e.name) && !isZip(e.name) && (await fsp.stat(join(root, ...rel, e.name)).catch(() => null))?.isFile()) n++;
+    else if (e.isFile() && !isSidecar(e.name)) n += isZip(e.name) ? await scanRead(signal, "open", path, () => zipEntryCount(path)) : 1;
+    else if (e.isSymbolicLink() && !isSidecar(e.name) && !isZip(e.name) && (await scanRead(signal, "stat", path, () => fsp.stat(path).catch(() => null)))?.isFile()) n++;
   }
   return n;
 }
