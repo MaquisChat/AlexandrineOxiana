@@ -331,6 +331,32 @@ describe("the service's close while source reads are held (FR-780, R715; R247 d)
     expect(next.state.session!.repo.listSourceIds(watched.pid)).toEqual([]);
   }, 90_000);
 
+  it("R728 Minor 3: the service's close while a drop's COPY is held: the closing arms the stall limit at once; the close returns once the clock fires, before release; no source, no marker", async () => {
+    const path = await newLibrary();
+    const { pid, folder } = await newProject({ name: "Dropped" });
+    const file = await pdf("ledger.pdf", "Harbour ledger of 1932");
+    const hold = holdAt("copy", file);
+    const attaching = call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [file] } });
+    await within(hold.reached, 30_000, "the copy to reach the seam");
+    expect(clock.armed()).toBe(0);
+    const closing = svc!.close();
+    const s = settledFlag(closing);
+    // The session's closing (beginClosing) reaches the copy at once, not the library's own close a minute later.
+    await until(() => clock.armed() === 1, 5_000, "the closing to arm the copy's stall limit");
+    await turns();
+    expect(s.settled).toBe(false); // a copy under way is waited for until its source has given nothing for the limit
+    clock.fire();
+    await within(closing, 20_000, "the service's close");
+    svc = undefined;
+    expect(hold.released()).toBe(false);
+    const att = await attaching;
+    expect(att.status, att.body).toBe(200);
+    expect(att.json.items).toEqual([{ path: file, outcome: "cancelled", reason: attachClosedSentence("ledger.pdf") }]);
+    expect(stored(await snapshot(join(path, folder)))).toEqual([]);
+    const next = await cleanForANewService(path);
+    expect(next.state.session!.repo.listSourceIds(pid)).toEqual([]);
+  }, 60_000);
+
   it.todo("the service's close with a Bulk Import held in a hash: the batch is cancelled after the injected suspendTimeoutMs and the close returns before release (owed: needs T3)");
 
   it("ruling 13: the service's close while a consent document's hash is held returns before the read is released; nothing stored; the request answers with the closed-library answer", async () => {
@@ -395,16 +421,27 @@ describe("a consent form from a folder with an outstanding read (FR-780, R715)",
 });
 
 /**
- * Ruling 6: a child whose read of a FIFO never answers calls `process.exit(1)`. libuv joins its file threads as the
- * process exits, so `process.exit` waits for the stuck read; the service therefore ends itself by SIGKILL when an
- * abandoned read is outstanding. Both are measured here with a real stuck read; POSIX only. The limit is the test's own
- * (a hang fails fast); the child is always killed and the FIFO's writer closed.
+ * Ruling 6 (R715) and R728: how the service ends while a read is stuck in a file thread. Each child reads a FIFO whose
+ * other end the test holds open and never writes to, so its read waits in a file thread; POSIX only. The limits are
+ * the test's own (a hang fails fast); every child, and every process a child reported, is killed and the FIFO's end
+ * closed in a `finally`.
  */
-describe.skipIf(process.platform === "win32")("ending the process with a read stuck in a file thread (ruling 6)", () => {
-  const SERVICE_SRC = fileURLToPath(new URL("./", import.meta.url));
+describe.skipIf(process.platform === "win32")("ending the process with a read stuck in a file thread (ruling 6, R728)", () => {
+  const SERVICE_DIR = fileURLToPath(new URL("../", import.meta.url));
   const LIMIT_MS = 5_000;
+  const url = (rel: string) => JSON.stringify(pathToFileURL(fileURLToPath(new URL(rel, import.meta.url))).href);
+  const STOP = url("../../../packages/library/src/fs/source-stop.ts");
+  const END = url("./end-process.ts");
+  const EXTRACT = url("../../../packages/library/src/extract/index.ts");
 
-  async function withStuckChild(code: string, args: string[] = []): Promise<{ ended: boolean; exit?: { code: number | null; signal: NodeJS.Signals | null }; out: string }> {
+  type Ended = { ended: boolean; exit?: { code: number | null; signal: NodeJS.Signals | null }; out: string };
+
+  /**
+   * Runs `node <argv>` (the FIFO's path in STUCK_FIFO) until it prints `marker`, calls `then`, and measures whether it
+   * ends within LIMIT_MS (its output fully collected); `afterEnd` checks the result while the FIFO is still held.
+   * `extraPids` are killed at the end too.
+   */
+  async function withStuckChild(argv: string[], opts: { env?: NodeJS.ProcessEnv; input?: string; marker?: string; then?: (c: ReturnType<typeof spawn>) => void; afterEnd?: (r: Ended) => Promise<void>; extraPids?: number[] } = {}): Promise<Ended> {
     const fifo = join(tmp, "stuck.fifo");
     execFileSync("mkfifo", [fifo]);
     // The test's end is opened first, read-write (it never blocks): the child's open then completes at once, and as
@@ -413,70 +450,183 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
     let child: ReturnType<typeof spawn> | undefined;
     let limit: NodeJS.Timeout | undefined;
     try {
-      const c = spawn(process.execPath, [...args, "--input-type=module", "-e", code, fifo], { cwd: join(SERVICE_SRC, ".."), stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test" } });
+      const c = spawn(process.execPath, argv, { cwd: SERVICE_DIR, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test", ...opts.env, STUCK_FIFO: fifo } });
       child = c;
+      c.stdin!.on("error", () => {});
+      if (opts.input !== undefined) c.stdin!.write(opts.input);
       let out = "";
       let err = "";
-      let exited = false;
+      let gone = false;
       c.stdout!.on("data", (d: Buffer) => (out += d.toString()));
       c.stderr!.on("data", (d: Buffer) => (err += d.toString()));
-      const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => c.once("exit", (code, signal) => ((exited = true), r({ code, signal }))));
-      // The child says when its read is under way and it is about to end (or it ended early: a failure, with its error).
-      await until(() => out.includes("ending") || exited, 60_000, "the child to start ending");
-      if (!out.includes("ending")) throw new Error(`the child ended before its read was under way: ${err}`);
-      const t = await Promise.race([exit, new Promise<"limit">((r) => (limit = setTimeout(() => r("limit"), LIMIT_MS)))]);
-      return t === "limit" ? { ended: false, out } : { ended: true, exit: t, out };
+      // "close": the process has ended AND its output is all read.
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => c.once("close", (code, signal) => ((gone = true), r({ code, signal }))));
+      const marker = opts.marker ?? "ending";
+      await until(() => out.includes(marker) || gone, 60_000, `the child to print ${marker}`);
+      if (!out.includes(marker)) throw new Error(`the child ended before ${marker}: ${err}`);
+      opts.then?.(c);
+      const t = await Promise.race([closed, new Promise<"limit">((r) => (limit = setTimeout(() => r("limit"), LIMIT_MS)))]);
+      const r: Ended = t === "limit" ? { ended: false, out } : { ended: true, exit: t, out };
+      // Checked while the FIFO's end is still held (closing it would end a stuck reader by itself).
+      await opts.afterEnd?.(r);
+      return r;
     } finally {
       clearTimeout(limit);
       if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      for (const pid of opts.extraPids ?? []) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
       await writer.close();
     }
   }
+  const evalArgs = (code: string) => ["--import", "tsx", "--input-type=module", "-e", code];
 
-  it("probe: process.exit(1) with a read of a FIFO that never answers does not end the process (Linux; libuv joins its threads at exit)", async () => {
-    const r = await withStuckChild(`
-      import { open } from "node:fs/promises";
-      const fh = await open(process.argv[1], "r");
+  /** A process that is running (a zombie, ended but not yet reaped by its new parent, counts as ended). */
+  function running(pid: number): boolean {
+    try {
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)]).toString().trim();
+      return stat !== "" && !stat.startsWith("Z");
+    } catch {
+      return false; // ps exits 1 when there is no such process
+    }
+  }
+
+  // Recorded where it was measured (Linux, Node 22): `process.exit` alone does not end such a process. Another platform
+  // may differ; the requirement is the test after it, which holds everywhere.
+  it.runIf(process.platform === "linux")("probe (Linux, recorded): process.exit(1) with a read of a FIFO that never answers does not end the process; libuv joins its threads at exit", async () => {
+    const r = await withStuckChild([
+      "--input-type=module",
+      "-e",
+      `import { open } from "node:fs/promises";
+      const fh = await open(process.env.STUCK_FIFO, "r");
       void fh.read(Buffer.alloc(16), 0, 16, null);
-      setTimeout(() => { process.stdout.write("ending\\n"); process.exit(1); }, 100);
-    `);
-    // Recorded on this machine: the child does not end. If a platform ends it, the SIGKILL below is merely not needed.
+      setTimeout(() => { process.stdout.write("ending\\n"); process.exit(1); }, 100);`,
+    ]);
     expect(r.ended).toBe(false);
   }, 90_000);
 
-  it("the service's end (endService) with an abandoned read outstanding ends the process, by SIGKILL, after its last line is out", async () => {
-    const stop = pathToFileURL(fileURLToPath(new URL("../../../packages/library/src/fs/source-stop.ts", import.meta.url))).href;
-    const end = pathToFileURL(fileURLToPath(new URL("./end-process.ts", import.meta.url))).href;
+  it("the service's end (endService) with an abandoned read stuck in a file thread ends the process, by SIGKILL, after its last line is out", async () => {
     const r = await withStuckChild(
-      `
-      import { open } from "node:fs/promises";
-      const { noteAbandonedRead } = await import(${JSON.stringify(stop)});
-      const { endService } = await import(${JSON.stringify(end)});
-      const fh = await open(process.argv[1], "r");
-      noteAbandonedRead(process.argv[1], fh.read(Buffer.alloc(16), 0, 16, null));
-      setTimeout(() => { process.stdout.write("ending\\n"); process.stdout.write("the last line\\n"); endService(0); }, 100);
-    `,
-      ["--import", "tsx"],
+      evalArgs(`import { open } from "node:fs/promises";
+      const { noteAbandonedRead } = await import(${STOP});
+      const { endService } = await import(${END});
+      const fh = await open(process.env.STUCK_FIFO, "r");
+      noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
+      setTimeout(() => { process.stdout.write("ending\\n"); process.stdout.write("the last line\\n"); endService(0); }, 100);`),
     );
     expect(r.ended).toBe(true);
     expect(r.exit).toEqual({ code: null, signal: "SIGKILL" });
     expect(r.out).toContain("the last line\n");
   }, 90_000);
 
+  it("R728 I1: with an abandoned exiftool read outstanding, after endService no exiftool process of the service is left", async () => {
+    const pids: number[] = [];
+    try {
+      await withStuckChild(
+        evalArgs(`import { execFileSync } from "node:child_process";
+        const { noteAbandonedRead } = await import(${STOP});
+        const { extractMetadata } = await import(${EXTRACT});
+        const { endService } = await import(${END});
+        const fifo = process.env.STUCK_FIFO;
+        noteAbandonedRead(fifo, extractMetadata(fifo, "image/jpeg"));
+        let pids = "";
+        for (let i = 0; i < 400 && !pids; i++) {
+          await new Promise((r) => setTimeout(r, 50));
+          try { pids = execFileSync("pgrep", ["-P", String(process.pid)]).toString().trim(); } catch {}
+        }
+        process.stdout.write("pids:" + pids.split(/\\s+/).join(",") + "\\n");
+        setTimeout(() => { process.stdout.write("ending\\n"); endService(0); }, 500);`),
+        {
+          extraPids: pids,
+          afterEnd: async (r) => {
+            const m = /pids:([\d,]*)\n/.exec(r.out);
+            for (const p of (m?.[1] ?? "").split(",").filter(Boolean)) pids.push(Number(p));
+            expect(pids.length, r.out).toBeGreaterThan(0); // exiftool was started for the read
+            expect(r.ended).toBe(true);
+            expect(r.exit?.signal).toBe("SIGKILL");
+            // While the FIFO is still held open (so a stuck exiftool would still be stuck): none is left.
+            await until(() => pids.every((p) => !running(p)), 5_000, "every exiftool child of the service to be gone").catch(() => undefined);
+            expect(pids.filter(running)).toEqual([]);
+          },
+        },
+      );
+    } finally {
+      for (const p of pids) {
+        try {
+          process.kill(p, "SIGKILL");
+        } catch {
+          // gone
+        }
+      }
+    }
+  }, 120_000);
+
+  it("R728 I2: the service's log, written asynchronously by pino, is all out before the SIGKILL: 5,000 lines and then the last line", async () => {
+    const r = await withStuckChild(
+      evalArgs(`import { open } from "node:fs/promises";
+      const { default: Fastify } = await import("fastify");
+      const { noteAbandonedRead } = await import(${STOP});
+      const { endService } = await import(${END});
+      const app = Fastify({ logger: true });
+      const fh = await open(process.env.STUCK_FIFO, "r");
+      noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
+      setTimeout(() => {
+        process.stdout.write("ending\\n");
+        for (let i = 0; i < 5000; i++) app.log.info("log line " + i);
+        app.log.info("THE LAST LOG LINE");
+        endService(0, { log: app.log });
+      }, 100);`),
+    );
+    expect(r.ended).toBe(true);
+    expect(r.exit?.signal).toBe("SIGKILL");
+    const msgs = r.out
+      .split("\n")
+      .filter((l) => l.startsWith("{"))
+      .map((l) => (JSON.parse(l) as { msg: string }).msg);
+    expect(msgs.filter((m) => /^log line \d+$/.test(m))).toHaveLength(5000);
+    expect(msgs.at(-1)).toBe("THE LAST LOG LINE");
+  }, 120_000);
+
   it("the service's end with no abandoned read outstanding exits as before, with its code", async () => {
-    const end = pathToFileURL(fileURLToPath(new URL("./end-process.ts", import.meta.url))).href;
-    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `const { endService } = await import(${JSON.stringify(end)}); process.stdout.write("bye\\n"); endService(3);`], {
-      cwd: join(SERVICE_SRC, ".."),
+    const child = spawn(process.execPath, evalArgs(`const { endService } = await import(${END}); process.stdout.write("bye\\n"); endService(3);`), {
+      cwd: SERVICE_DIR,
       stdio: ["ignore", "pipe", "pipe"],
     });
     try {
       let out = "";
       child.stdout.on("data", (d: Buffer) => (out += d.toString()));
-      const exit = await within(new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => child.once("exit", (c, s) => r({ code: c, signal: s }))), 60_000, "the child to end");
+      const exit = await within(new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => child.once("close", (c, s) => r({ code: c, signal: s }))), 60_000, "the child to end");
       expect(exit).toEqual({ code: 3, signal: null });
       expect(out).toBe("bye\n");
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
   }, 90_000);
+
+  it("R728 Minor 2: the real service (main.ts), asked to stop while an abandoned read is stuck in a file thread, ends after its clean close", async () => {
+    // A module loaded before main.ts registers a read of the FIFO as abandoned, as a drop let go at a lock would.
+    const preload = join(tmp, "stuck-read.mjs");
+    await writeFile(
+      preload,
+      `import { open } from "node:fs/promises";
+const { noteAbandonedRead } = await import(${STOP});
+const fh = await open(process.env.STUCK_FIFO, "r");
+noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
+`,
+    );
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
+    const r = await withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, fileURLToPath(new URL("./main.ts", import.meta.url))], {
+      env: { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1" },
+      input: `${"stdin-token-0123456789abcdefghijklmnopqrstuvwxyz"}\n`,
+      marker: "AO_SERVICE_READY",
+      then: (c) => c.kill("SIGTERM"),
+    });
+    expect(r.ended).toBe(true);
+    expect(r.exit?.signal).toBe("SIGKILL");
+  }, 120_000);
 });
