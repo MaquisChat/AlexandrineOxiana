@@ -248,8 +248,10 @@ export async function copyFileAtomic(
   /** Of the bytes as written to `dest` (after `transform`), in the same pass (R519 (2)): differs from `hash` when encrypting. */
   const stored = createHash("sha256");
   let bytes = 0;
-  // FR-780: the stall limit, armed only once `stop` has aborted, re-armed by every chunk the source gives (and by every
-  // write of ours, so that a slow library disk holding the source back is not taken for a source that stopped).
+  // FR-780: the stall limit, armed only once `stop` has aborted and re-armed by every chunk the source gives. R742 I1:
+  // while the loop awaits its own write (`ownWrite()` … `nextRead()`) no limit runs — a running one is cleared — and the
+  // write's return arms the full SOURCE_STALL_MS again, so a slow library disk is never taken for a source that stopped.
+  // (That write is awaited here, outside any race: a write that never returns holds the copy whatever the limit does.)
   const watch = stallWatch(stop, () => {
     abandoned = new SourceAbandonedError(stop!.reason, "copy");
     // A destroyed read stream does not end while its read is in flight (it closes its descriptor when that read
@@ -286,7 +288,7 @@ export async function copyFileAtomic(
     for await (const chunk of out as AsyncIterable<Uint8Array>) {
       if (abandoned) throw abandoned;
       stored.update(chunk);
-      // R735 3: the copy's own write to the library's disk is not the source's silence (FR-783's report).
+      // R735 3, R742 I1: the copy's own write to the library's disk is not the source's silence (the report, the limit).
       watch.ownWrite();
       for (let off = 0; off < chunk.length; ) {
         off += (await fh.write(chunk, off)).bytesWritten;

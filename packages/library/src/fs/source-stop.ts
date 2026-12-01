@@ -144,9 +144,12 @@ export function withSourceWaitReport<T>(report: SourceWaitReport | undefined, fn
 export interface StallWatch {
   /** A chunk arrived: the time of the last answer; re-arms a running limit. */
   progress(): void;
-  /** R735 3: the copy turns to its own write; for the report only (the limit is unchanged). */
+  /**
+   * R735 3, R742: the copy turns to its own write to the library's disk. That time is not the source's silence, for the
+   * give-up as well as for the report: a running limit is cleared, and none is armed until `nextRead()`.
+   */
   ownWrite(): void;
-  /** The copy's own write returned and the next read begins: an answer, as `progress`. */
+  /** The copy's own write returned and the next read begins: an answer; once the stop has aborted, the full limit is armed. */
   nextRead(): void;
   dispose(): void;
 }
@@ -155,18 +158,25 @@ const NO_WATCH: StallWatch = { progress() {}, ownWrite() {}, nextRead() {}, disp
 
 /**
  * A limit of SOURCE_STALL_MS that runs only once `stop` has aborted (at once when it already has): `progress()` re-arms
- * a running limit (a chunk arrived), `dispose()` clears it and the listener. `onStall` runs at most once.
+ * a running limit (a chunk arrived), `dispose()` clears it and the listener. `onStall` runs at most once. Without a stop
+ * there is nothing to watch: no limit, and no report (R742 I2: only a read that has a stop is reported; inside a change
+ * every read of a SOURCE has the turn's stop, `Tx.sourceStop`).
  *
  * It always keeps the time of the source's last answer (the start of the read, before any). R735 1 (a): once the stop
  * has aborted, the limit is counted from that last answer, not from the stop: a read already silent for 31 s is let go
  * at once (a 0-ms timer), one silent for 10 s after 20 s more. Before any stop there is still no limit at all (R715).
  *
+ * R735 3, R742 I1: while the copy is in its own write (`ownWrite()` … `nextRead()`) nothing is armed and a running limit
+ * is cleared; `nextRead()` counts as an answer, so a stop asked during (or before) a long write of ours arms the full
+ * SOURCE_STALL_MS from the write's return. A copy whose source answers therefore finishes after a stop, however long
+ * its own write took.
+ *
  * FR-783: with `path`, inside a change (a report in scope), the read reports to the change's turn: `begin(path)`,
  * `answered()` at each answer, `end(false)` at dispose, `end(true)` when given up.
  */
 export function stallWatch(stop: AbortSignal | undefined, onStall: () => void, path?: string): StallWatch {
+  if (!stop) return NO_WATCH;
   const report = path !== undefined ? scopeReport.getStore() : undefined;
-  if (!stop && !report) return NO_WATCH;
   const wclock = waitClock();
   let last = wclock.now();
   const handle = report?.begin(path!);
@@ -174,22 +184,29 @@ export function stallWatch(stop: AbortSignal | undefined, onStall: () => void, p
   let timer: unknown;
   let armed = false;
   let over = false;
+  /** The copy is in its own write to the library's disk (R735 3): no limit runs. */
+  let writing = false;
+  const clear = () => {
+    if (armed) clock.clearTimeout(timer);
+    armed = false;
+  };
   const fire = () => {
     if (over) return;
     over = true;
     armed = false;
-    stop?.removeEventListener("abort", arm);
+    stop.removeEventListener("abort", arm);
     handle?.end(true);
     onStall();
   };
   function arm() {
-    if (over) return;
-    if (armed) clock.clearTimeout(timer);
+    if (over || writing) return;
+    clear();
     timer = clock.setTimeout(fire, Math.max(0, SOURCE_STALL_MS - (wclock.now() - last)));
     armed = true;
   }
-  if (stop?.aborted) arm();
-  else stop?.addEventListener("abort", arm, { once: true });
+  if (stop.aborted) arm();
+  else stop.addEventListener("abort", arm, { once: true });
+  /** The source answered: the time of the last answer; a running limit counts from it. */
   const answer = () => {
     last = wclock.now();
     if (armed) arm();
@@ -203,18 +220,21 @@ export function stallWatch(stop: AbortSignal | undefined, onStall: () => void, p
     ownWrite() {
       if (over) return;
       handle?.writing(true);
+      writing = true;
+      clear();
     },
     nextRead() {
       if (over) return;
       handle?.writing(false);
+      writing = false;
       answer();
+      if (stop.aborted) arm();
     },
     dispose() {
       if (over) return;
       over = true;
-      if (armed) clock.clearTimeout(timer);
-      armed = false;
-      stop?.removeEventListener("abort", arm);
+      clear();
+      stop.removeEventListener("abort", arm);
       handle?.end(false);
     },
   };

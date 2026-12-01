@@ -313,29 +313,39 @@ describe("a change that waits on a silent source can be stopped (FR-783)", () =>
     await within(hold.reached, 10_000, "the first copy to reach the seam");
     wclock.advance(SOURCE_STALL_MS);
     const stale = repo.sourceWait()!.id;
-    // The next turn is queued behind it, then runs once the first ends.
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    letGoBeforeClose.push(() => release());
-    onTestFinished(() => release());
-    let entered!: () => void;
-    const inside = new Promise<void>((r) => (entered = r));
+    // The next turn is queued behind it, then runs once the first ends: its own copy is silent and reports its own wait.
+    const second = await put("second.pdf", "The second paper");
+    const nextHold = holdAt("copy", second);
     let nextStop: AbortSignal | undefined;
-    const next = repo.mutate(p.id, STORE, async (tx) => {
-      nextStop = tx.sourceStop();
-      entered();
-      await gate;
-    });
+    const next = errOf(
+      repo.mutate(p.id, STORE, (tx) => {
+        nextStop = tx.sourceStop();
+        return tx.copyFile(second, `${repo.getProject(p.id).folder}/second.bin`);
+      }),
+    );
     hold.release();
     expect(await within(change, 10_000, "the first change")).not.toBeInstanceOf(Error);
-    await within(inside, 10_000, "the next turn to run");
+    await within(nextHold.reached, 10_000, "the next turn's copy to reach the seam");
+    wclock.advance(SOURCE_STALL_MS);
+    const own = repo.sourceWait();
+    expect(own).toMatchObject({ projectId: p.id, path: second, stopping: false });
+    expect(own!.id).not.toBe(stale);
     expect(repo.stopSourceWait(stale)).toBe(false);
     expect(nextStop).toBeDefined();
     expect(nextStop!.aborted).toBe(false);
     expect(clock.armed()).toBe(0);
+    expect(repo.sourceWait()).toMatchObject({ id: own!.id, stopping: false });
     expect(repo.stopSourceWait("no-such-wait")).toBe(false);
-    release();
-    await next;
+    expect(nextStop!.aborted).toBe(false);
+    // Its own id ends it.
+    expect(repo.stopSourceWait(own!.id)).toBe(true);
+    expect(nextStop!.aborted).toBe(true);
+    expect(clock.armed()).toBe(1);
+    clock.fire();
+    const err = await within(next, 10_000, "the next change to end");
+    expect(err).toBeInstanceOf(SourceAbandonedError);
+    expect((err as SourceAbandonedError).reason).toBeInstanceOf(SourceWaitStoppedError);
+    expect(nextHold.released()).toBe(false);
   });
 
   it("a lock with a key while a wait is reported: re-emitted with stopping true; on give-up, ended 'given-up'", async () => {

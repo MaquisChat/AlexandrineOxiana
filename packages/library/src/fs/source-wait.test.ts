@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "../export/test-kit.js";
 import type { SourceWait } from "../repo/state.js";
+import { copyFileAtomic } from "./atomic.js";
 import { SOURCE_STALL_MS, SourceAbandonedError, sourceReadsOutstandingUnder, sourceTest, stallWatch, stallable, withSourceStop, type SourceClock, type WaitClock } from "./source-stop.js";
 
 /** R735 3: the writes of the copy's temporary file (its own write to the library's disk), held while `writes.hold`. */
@@ -42,13 +43,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 const posix = process.platform !== "win32";
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
 
-/** A clock whose armed timers run only on `fire()`. */
-function manualClock(): SourceClock & { fire(): void; armed(): number } {
+/** A clock whose armed timers run only on `fire()`; `arms` is the time each timer was armed for, in order. */
+function manualClock(): SourceClock & { fire(): void; armed(): number; arms: number[] } {
   const timers = new Map<number, () => void>();
   let n = 0;
+  const arms: number[] = [];
   return {
-    setTimeout(fn) {
+    arms,
+    setTimeout(fn, ms) {
       timers.set(++n, fn);
+      arms.push(ms);
       return n;
     },
     clearTimeout(h) {
@@ -415,4 +419,156 @@ describe("a change that waits on a silent source is known (FR-783)", () => {
     expect((await within(copying, 10_000, "the copy")).bytes).toBeGreaterThan(0);
     expect(calls).toEqual([]);
   });
+});
+
+describe("only a silent READ of the source, under a stop, is the source's silence (FR-783, R742)", () => {
+  const settledFlag = (p: Promise<unknown>) => {
+    const f = { settled: false };
+    p.then(
+      () => (f.settled = true),
+      () => (f.settled = true),
+    );
+    return f;
+  };
+  /** Holds the copy's own writes of its temporary file for `rel`: `reached` once one waits; `release` lets them go. */
+  function holdOwnWrite(rel: string): { reached: Promise<void>; release: () => void } {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    letGoBeforeClose.push(() => release());
+    onTestFinished(() => release());
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    writes.hold = { prefix: `${join(kit.lib.root, rel)}.tmp-`, gate, reach };
+    return { reached, release: () => release() };
+  }
+
+  it("a stop asked after 31 s of the copy's own write arms nothing until the write returns, then 30 000 ms; the copy finishes", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const file = await scratchFile(kit, "paper.pdf", "%PDF-1.4 a copy whose own write is slow, stopped meanwhile");
+    const rel = `${p.folder}/own-write-stop.bin`;
+    const own = holdOwnWrite(rel);
+    const ctl = new AbortController();
+    const copying = withSourceStop(ctl.signal, () => kit.repo.mutate(p.id, STORE, (tx) => tx.copyFile(file, rel)));
+    const done = settledFlag(copying);
+    await within(own.reached, 10_000, "the copy's own write to be held");
+    await turns();
+    wclock.advance(31_000); // 31 s in the copy's own write: the source answered
+    ctl.abort(new Error("the caller's own stop"));
+    expect(clock.arms).toEqual([]); // nothing armed while the copy writes
+    expect(clock.armed()).toBe(0);
+    wclock.advance(60_000);
+    await turns();
+    expect(clock.armed()).toBe(0);
+    expect(done.settled).toBe(false);
+    own.release();
+    expect((await within(copying, 10_000, "the copy")).bytes).toBeGreaterThan(0);
+    expect(clock.arms).toEqual([SOURCE_STALL_MS]); // the full 30 s, from the write's return
+    expect(calls).toEqual([]);
+  });
+
+  it("a stop asked before the copy's own write began: the running limit is cleared at the write, nothing armed while it lasts, 30 000 ms at the next read; the copy finishes", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const file = await scratchFile(kit, "paper.pdf", "%PDF-1.4 stopped, then a slow own write");
+    const rel = `${p.folder}/stop-then-write.bin`;
+    const hold = holdAt("copy", file);
+    const own = holdOwnWrite(rel);
+    const ctl = new AbortController();
+    const copying = withSourceStop(ctl.signal, () => kit.repo.mutate(p.id, STORE, (tx) => tx.copyFile(file, rel)));
+    const done = settledFlag(copying);
+    await within(hold.reached, 10_000, "the copy to reach the seam");
+    ctl.abort(new Error("the caller's own stop"));
+    expect(clock.armed()).toBe(1); // the held read's own limit
+    hold.release();
+    await within(own.reached, 10_000, "the copy's own write to be held");
+    await turns();
+    expect(clock.armed()).toBe(0); // the limit that ran was cleared when the copy turned to its own write
+    wclock.advance(31_000);
+    await turns();
+    expect(clock.armed()).toBe(0);
+    expect(done.settled).toBe(false);
+    const before = clock.arms.length;
+    own.release();
+    expect((await within(copying, 10_000, "the copy")).bytes).toBeGreaterThan(0);
+    expect(clock.arms.slice(before)).toEqual([SOURCE_STALL_MS]);
+    expect(calls).toEqual([]);
+  });
+
+  it.skipIf(!posix)("a copy with no stop inside a change is never reported, and stopSourceWait has nothing to stop", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const fifo = await makeFifo("no-stop.pdf");
+    const dest = join(kit.lib.root, p.folder, "no-stop.bin");
+    let turnStop: AbortSignal | undefined;
+    // As the transaction's backup of a library file (txn.ts `replaced`): copyFileAtomic with no stop, inside a change.
+    const copying = kit.repo.mutate(p.id, STORE, async (tx) => {
+      turnStop = tx.sourceStop();
+      return copyFileAtomic(fifo, dest);
+    });
+    const w = await openWriter(fifo); // completes once the copy's read has opened the FIFO
+    await turns();
+    wclock.advance(10 * SOURCE_STALL_MS);
+    expect(calls).toEqual([]);
+    expect(kit.repo.sourceWait()).toBeUndefined();
+    expect(wclock.armed()).toBe(0);
+    expect(kit.repo.stopSourceWait("any-id")).toBe(false);
+    expect(turnStop).toBeDefined();
+    expect(turnStop!.aborted).toBe(false);
+    expect(clock.armed()).toBe(0);
+    await w.write(Buffer.from("late"));
+    await w.close();
+    expect((await within(copying, 10_000, "the copy")).bytes).toBe(4);
+    expect(calls).toEqual([]);
+  });
+
+  it.skipIf(!posix)("after a stop, a chunk re-arms a full 30 s from that chunk: stop at 10 s gives 20 000, a chunk at 15 s gives 30 000; the copy finishes", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const fifo = await makeFifo("rearm.pdf");
+    const rel = `${p.folder}/rearm.bin`;
+    const dir = join(kit.lib.root, p.folder);
+    const ctl = new AbortController();
+    const copying = withSourceStop(ctl.signal, () => kit.repo.mutate(p.id, STORE, (tx) => tx.copyFile(fifo, rel)));
+    const w = await openWriter(fifo);
+    await turns();
+    wclock.advance(10_000);
+    ctl.abort(new Error("the caller's own stop"));
+    expect(clock.arms).toEqual([20_000]);
+    expect(clock.armed()).toBe(1);
+    wclock.advance(5_000);
+    const chunk = Buffer.from("a chunk at 15 s");
+    await w.write(chunk);
+    await until(async () => (await tempBytes(dir)) >= chunk.length, "the chunk to be written");
+    await turns();
+    expect(clock.arms.length).toBeGreaterThan(1);
+    expect(clock.arms.slice(1)).toEqual(clock.arms.slice(1).map(() => SOURCE_STALL_MS));
+    expect(clock.armed()).toBe(1);
+    await w.close();
+    expect((await within(copying, 10_000, "the copy")).bytes).toBe(chunk.length);
+  });
+
+  it.skipIf(!posix)("a copy that answers every 29 s for ten rounds after a stop is never given up", async () => {
+    sourceTest.clock = wclock; // the stall limit on the same virtual time as the silence
+    const p = await makeProject(kit, OPEN_GOV);
+    const fifo = await makeFifo("slow-after-stop.pdf");
+    const rel = `${p.folder}/slow-after-stop.bin`;
+    const dir = join(kit.lib.root, p.folder);
+    const ctl = new AbortController();
+    const copying = withSourceStop(ctl.signal, () => kit.repo.mutate(p.id, STORE, (tx) => tx.copyFile(fifo, rel)));
+    const done = settledFlag(copying);
+    const w = await openWriter(fifo);
+    await turns();
+    ctl.abort(new Error("the caller's own stop"));
+    let sent = 0;
+    for (let i = 0; i < 10; i++) {
+      wclock.advance(29_000);
+      await turns();
+      expect(done.settled).toBe(false);
+      const chunk = Buffer.alloc(1_000, i + 1);
+      await w.write(chunk);
+      sent += chunk.length;
+      await until(async () => (await tempBytes(dir)) >= sent, `chunk ${i} to be copied`);
+      await turns();
+    }
+    await w.close();
+    expect((await within(copying, 10_000, "the answering copy")).bytes).toBe(sent);
+    expect(calls).toEqual([]);
+  }, 60_000);
 });
