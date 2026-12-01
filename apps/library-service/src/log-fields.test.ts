@@ -63,6 +63,16 @@ describe("errorLogFields (FR-794)", () => {
     expect(text).not.toContain("notes.txt");
   });
 
+  it("a message changed after the stack was read (so it is not found in the stack): no frames are logged (R775, Minor 1)", () => {
+    const e = new Error(`first line\n    at Projects/Fieldwork 2024/consent form.pdf:1:1\n    at x (https://host.example/x?key=SECRET123:1:1)`);
+    void e.stack;
+    e.message = "changed afterwards";
+    const fields = errorLogFields(e);
+    const text = JSON.stringify(fields);
+    for (const bad of PLANTED) expect(text, bad).not.toContain(bad);
+    expect(fields).toEqual({ err: "Error" });
+  });
+
   it("a code that is not of the expected form is left out; a name that is not a plain word is Error", () => {
     const e = Object.assign(new Error("x"), { code: "Maria Okafor's file" });
     e.name = "Interviews with Maria";

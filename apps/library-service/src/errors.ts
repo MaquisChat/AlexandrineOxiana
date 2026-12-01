@@ -282,11 +282,14 @@ export function errorLogFields(err: unknown): ErrorLogFields {
   const code = (err as { code?: unknown }).code;
   if (typeof code === "string" && SYSTEM_CODE.test(code)) out.errno = code;
   else if (typeof code === "string" && APP_CODE.test(code)) out.errCode = code;
-  if (typeof err.stack === "string") {
-    // The stack begins with the message as it was when the error was made: everything up to its end is left out.
-    const msg = typeof err.message === "string" ? err.message : "";
-    const at = msg ? err.stack.indexOf(msg) : -1;
-    const rest = at >= 0 ? err.stack.slice(at + msg.length) : err.stack.slice(err.stack.indexOf("\n") + 1 || err.stack.length);
+  const msg = typeof err.message === "string" ? err.message : "";
+  const at = msg ? (typeof err.stack === "string" ? err.stack.indexOf(msg) : -1) : 0;
+  // R775 (Minor 1): a message not found in the stack (changed after the stack was read) leaves no way to tell its
+  // own lines from the frames, so no frames are logged.
+  if (typeof err.stack === "string" && at >= 0) {
+    // The stack begins with the message as it was when the error was made: everything up to its end is left out (an
+    // empty message: the stack's first line, which is the error's name).
+    const rest = msg ? err.stack.slice(at + msg.length) : err.stack.slice(err.stack.indexOf("\n") + 1 || err.stack.length);
     const frames = rest
       .split("\n")
       .filter((l) => FRAME.test(l))
