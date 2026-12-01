@@ -14,7 +14,7 @@ import {
   withCollisionSuffix,
   type Project,
 } from "@ao/core";
-import { renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
+import { removeTempFilesOf, renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
 import {
   WrongPassphraseError,
   createRecoveryFile,
@@ -31,7 +31,7 @@ import { appendChanges } from "./changelog-store.js";
 import { GovernanceViolationError, InvalidInputError, KeyFileChangedError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { decryptBytes, foldName, namesIn, readMaybe, sealLine } from "./io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "./mutate.js";
-import { SimulatedCrash, maybeCrash, seams } from "./seams.js";
+import { SimulatedCrash, failLookIn, maybeCrash, seams } from "./seams.js";
 import { lockPurges, pendingReason, type Manifest, type ProjectJson, type ProjectState, type RepoCore } from "./state.js";
 
 export interface CreateProjectInput {
@@ -301,6 +301,19 @@ async function unlockNow(core: RepoCore, projectId: string, secret: string, lock
 const STAGED_KEY_FILE = "keys/project-key.next.json";
 /** Present while a new recovery code was activated on open and may never have been shown (R141 b). */
 const UNSHOWN_FILE = "keys/recovery-code-unshown.json";
+/** The key files: each holds wrapped keys of the project key (the active one, and the staged one of R141). */
+const KEY_FILES = ["keys/project-key.json", STAGED_KEY_FILE] as const;
+
+/**
+ * FR-784 (R736 3): removes the temporary files a kill left beside the key files (`<key file>.tmp-<16 hex>`). Such a
+ * leftover is a copy of wrapped keys of the same project key: after a later new recovery code it would still give the
+ * project key to the revoked code. Run in the write queue's turn (or by the open, before any turn), so no writer of a key
+ * file is live. Throws when one cannot be removed (the act then writes nothing).
+ */
+async function removeKeyFileTemps(core: RepoCore, st: ProjectState): Promise<void> {
+  for (const f of KEY_FILES) await removeTempFilesOf(core.abs(`${st.rel}/${f}`), { beforeLook: failLookIn(core.root) });
+}
+
 /** The project warning while UNSHOWN_FILE is present. */
 export const RECOVERY_CODE_UNSHOWN_WARNING = "recovery-code-unshown";
 const ISSUE_OP = "project.recovery-code";
@@ -372,6 +385,8 @@ export async function issueRecoveryCode(core: RepoCore, projectId: string, passp
     async (tx) => {
       const now = await readMaybe(core.abs(rel));
       if (!now || !now.equals(raw)) throw new KeyFileChangedError();
+      // FR-784 (R736 3): no copy of a wrapped key outlives this change; one that cannot be removed stops it here.
+      await removeKeyFileTemps(core, st);
       maybeCrash("recovery-before-stage");
       // A staged file left by an earlier issue whose activation failed is superseded by this one.
       await tx.writeFile(stagedRel, stagedBytes, { mode: KEY_FILE_MODE });
@@ -423,6 +438,8 @@ async function activateStaged(core: RepoCore, st: ProjectState, staged: StagedKe
     if (err instanceof SimulatedCrash) throw err;
     throw new ActivationIncomplete(err instanceof Error ? err.message : String(err));
   }
+  // FR-784 (R736 3): again after the last write (best effort: the new file is in place either way).
+  await removeKeyFileTemps(core, st).catch(() => {});
 }
 
 /**
@@ -464,6 +481,9 @@ export async function completeRecoveryActivation(
     return;
   }
   const staged = JSON.parse(raw.toString("utf8")) as StagedKeyFile;
+  // FR-784 (R736 3): before anything is written; one that cannot be removed fails the activation as a file it cannot
+  // write does (the caller keeps the project from changes until the next open, which tries again).
+  await removeKeyFileTemps(core, st);
   await writeFileAtomic(core.abs(`${st.rel}/${UNSHOWN_FILE}`), JSON.stringify({ formatVersion: 1, issueId: staged.issueId, activatedAt: at }), { mode: KEY_FILE_MODE });
   await writeFileAtomic(core.abs(`${st.rel}/keys/project-key.json`), JSON.stringify(staged.keyFile, null, 2), { mode: KEY_FILE_MODE });
   await core.auditNow(st, {
@@ -473,6 +493,7 @@ export async function completeRecoveryActivation(
     details: { issueId: staged.issueId, reason: "a new recovery code was issued, but the app stopped before it could be shown; it was put in place when the library was next opened" },
   });
   await fsp.rm(stagedAbs, { force: true });
+  await removeKeyFileTemps(core, st).catch(() => {}); // FR-784 (R736 3): again after the last write (best effort)
 }
 
 /** Why a staged key file is not the committed one (R148 conditions 1–3), or null when it is. */

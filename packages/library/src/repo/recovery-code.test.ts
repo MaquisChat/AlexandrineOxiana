@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuditEvent } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { KeyRing, WrongPassphraseError, normalizeRecoveryCode, wrapKey } from "../crypto/keys.js";
+import { KeyRing, WrongPassphraseError, normalizeRecoveryCode, unwrapWithRecovery, wrapKey } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { backupProject, restoreBackup } from "../export/backup.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
@@ -66,6 +66,7 @@ afterEach(async () => {
   seams.failAuditAppendFor = undefined;
   seams.onRecoveryCode = undefined;
   seams.failRecoveryCleanup = undefined;
+  seams.failLook = undefined;
   await lib.close();
   ring.clear();
   await rm(tmp, { recursive: true, force: true });
@@ -482,5 +483,102 @@ describe("issueRecoveryCode and backups (R91, R92)", () => {
     expect(await opens(restored.projectId, code)).toBe(true);
     // The live project is unaffected: the new code opens it.
     expect(await opens(pid, recoveryCode)).toBe(true);
+  });
+});
+
+/**
+ * FR-784 (R736 3): a kill while a key file is written leaves `<key file>.tmp-<16 hex>` beside it: a copy of wrapped
+ * keys of the same project key. Every act that writes a key file removes those leftovers first (failing before it writes
+ * anything when one cannot be removed) and again after its last write.
+ */
+describe("the temporary leftovers of the key files (FR-784, R736 3)", () => {
+  const T1 = "0123456789abcdef";
+  const T2 = "fedcba9876543210";
+  const keysDir = (pid: string) => join(lib.root, repo.getProject(pid).folder, "keys");
+  const rel = (pid: string, name: string) => `${repo.getProject(pid).folder}/keys/${name}`;
+  /** As a kill in the middle of a write of the key file leaves it: the bytes being written, under the writer's name. */
+  const plantLeftovers = async (pid: string) => {
+    const bytes = await keyFileBytes(pid);
+    await writeFile(join(keysDir(pid), `project-key.json.tmp-${T1}`), bytes);
+    await writeFile(join(keysDir(pid), `project-key.next.json.tmp-${T2}`), bytes);
+    // Not a key file's leftover: stays.
+    await writeFile(join(keysDir(pid), `project-key.json.tmp-0123abcd`), "a look-alike");
+  };
+  const keysNames = async (pid: string) => (await readdir(keysDir(pid))).sort();
+
+  it("a new recovery code: the leftovers beside project-key.json and project-key.next.json are gone (one still opened the project key with the code the change revokes)", async () => {
+    const { pid, code } = await encrypted();
+    await plantLeftovers(pid);
+    const left = JSON.parse(await readFile(join(keysDir(pid), `project-key.json.tmp-${T1}`), "utf8")) as { recovery: Parameters<typeof unwrapWithRecovery>[0] };
+    // The exposure: the leftover's recovery wrapping opens the project key with the code that is about to be revoked.
+    const key = await unwrapWithRecovery(left.recovery, code);
+    expect(key.length).toBeGreaterThan(0);
+    key.fill(0);
+    const { recoveryCode } = await repo.issueRecoveryCode(pid, PASS);
+    expect(await keysNames(pid)).toEqual(["project-key.json", "project-key.json.tmp-0123abcd"]);
+    expect(await opens(pid, code)).toBe(false);
+    expect(await opens(pid, recoveryCode)).toBe(true);
+  });
+
+  it("a new recovery code with a leftover that cannot be removed fails before writing anything: key file unchanged, nothing staged, nothing audited, the current code still works", async () => {
+    const { pid, code } = await encrypted();
+    await plantLeftovers(pid);
+    const before = await keyFileBytes(pid);
+    const auditBefore = (await audit(pid)).length;
+    seams.failLook = rel(pid, `project-key.json.tmp-${T1}`);
+    await expect(repo.issueRecoveryCode(pid, PASS)).rejects.toThrow("simulated read failure");
+    seams.failLook = undefined;
+    expect((await keyFileBytes(pid)).equals(before)).toBe(true);
+    expect(await exists(stagingPath(pid))).toBe(false);
+    expect((await audit(pid)).length).toBe(auditBefore);
+    expect(await keysNames(pid)).toContain(`project-key.json.tmp-${T1}`);
+    expect(await readdir(join(lib.root, ".tmp")).catch(() => [])).not.toContainEqual(expect.stringMatching(/^txn-.*\.json$/));
+    expect(await opens(pid, code)).toBe(true);
+    // Not blocked: once the leftover can go, the act goes through and removes it.
+    await repo.unlockProject(pid, PASS);
+    const { recoveryCode } = await repo.issueRecoveryCode(pid, PASS);
+    expect(await keysNames(pid)).toEqual(["project-key.json", "project-key.json.tmp-0123abcd"]);
+    expect(await opens(pid, recoveryCode)).toBe(true);
+  });
+
+  it("the activation completed at the next writable open (R141 b): the leftovers are gone", async () => {
+    const { pid } = await encrypted();
+    let shown: string | undefined;
+    seams.onRecoveryCode = (x) => (shown = x);
+    seams.crashAt = "recovery-before-activate";
+    await expect(repo.issueRecoveryCode(pid, PASS)).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.onRecoveryCode = undefined;
+    await plantLeftovers(pid);
+    repo = await reopen();
+    expect(await keysNames(pid)).toEqual(["project-key.json", "project-key.json.tmp-0123abcd", "recovery-code-unshown.json"]);
+    expect(await opens(pid, shown!)).toBe(true);
+  });
+
+  it("the activation at the open with a leftover that cannot be removed writes nothing; the project refuses changes as when a file there cannot be written; the next open completes it", async () => {
+    const { pid, code } = await encrypted();
+    let shown: string | undefined;
+    seams.onRecoveryCode = (x) => (shown = x);
+    seams.crashAt = "recovery-before-activate";
+    await expect(repo.issueRecoveryCode(pid, PASS)).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.onRecoveryCode = undefined;
+    const before = await keyFileBytes(pid);
+    const staged = await readFile(stagingPath(pid));
+    await plantLeftovers(pid);
+    const auditBefore = (await audit(pid)).length;
+    seams.failLook = rel(pid, `project-key.json.tmp-${T1}`);
+    repo = await reopen();
+    seams.failLook = undefined;
+    expect(repo.integrityWarnings.filter((w) => w.projectId === pid).map((w) => w.kind)).toEqual(["audit-append-failed-at-open"]);
+    expect((await keyFileBytes(pid)).equals(before)).toBe(true);
+    expect((await readFile(stagingPath(pid))).equals(staged)).toBe(true);
+    expect(await keysNames(pid)).not.toContain("recovery-code-unshown.json");
+    expect(await keysNames(pid)).toContain(`project-key.json.tmp-${T1}`);
+    expect((await audit(pid)).length).toBe(auditBefore);
+    // Unlocking is refused until the next open, as for any failure of the open's work on the project.
+    await expect(repo.unlockProject(pid, code)).rejects.toThrow(/refuses changes/);
+    repo = await reopen();
+    expect(await keysNames(pid)).toEqual(["project-key.json", "project-key.json.tmp-0123abcd", "recovery-code-unshown.json"]);
+    expect(await opens(pid, shown!)).toBe(true);
+    expect(await opens(pid, code)).toBe(false);
   });
 });

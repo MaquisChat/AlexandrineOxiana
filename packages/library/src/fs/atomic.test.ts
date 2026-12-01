@@ -7,7 +7,9 @@ import { newId } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decryptStream, encryptStream } from "../crypto/format.js";
 import { generateDataKey } from "../crypto/keys.js";
-import { _renameRetry, cleanupTempFiles, copyFileAtomic, writeFileAtomic } from "./atomic.js";
+import { SimulatedCrash } from "../repo/seams.js";
+import { _renameRetry, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFileAtomic } from "./atomic.js";
+import { sourceTest } from "./source-stop.js";
 
 // Wrap rename/unlink so individual tests can make them fail; by default they
 // delegate to the real implementation.
@@ -33,8 +35,7 @@ vi.mock("node:fs", async (importOriginal) => {
   return { ...actual, default: { ...actual, createReadStream }, createReadStream };
 });
 
-const { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } = realFs;
-const HOUR = 60 * 60 * 1000;
+const { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } = realFs;
 
 function sha256(b: Buffer): string {
   return createHash("sha256").update(b).digest("hex");
@@ -63,7 +64,7 @@ describe("atomic file writes", () => {
       expect(await readdir(dir)).toEqual(["a.json"]);
     });
 
-    it("a crash before rename leaves the original intact and only a *.tmp-* file, which cleanup removes after 1 hour", async () => {
+    it("a crash before rename leaves the original intact and only a *.tmp-* file, which the sweep of its destination removes (FR-784)", async () => {
       const p = join(dir, "data.json");
       await writeFile(p, "original");
       // Simulated crash: rename never happens and the process gets no chance to clean up.
@@ -75,15 +76,11 @@ describe("atomic file writes", () => {
       const entries = (await readdir(dir)).sort();
       expect(entries).toHaveLength(2);
       const tmp = entries.find((e) => e !== "data.json")!;
-      expect(tmp).toMatch(/^data\.json\.tmp-[0-9a-f]+$/);
+      expect(tmp).toMatch(/^data\.json\.tmp-[0-9a-f]{16}$/);
+      expect(isTempNameOf(tmp, "data.json")).toBe(true);
       expect(await readFile(join(dir, tmp), "utf8")).toBe("replacement");
 
-      const mtime = (await stat(join(dir, tmp))).mtimeMs;
-      // Not yet an hour old: kept.
-      expect(await cleanupTempFiles(dir, { now: () => mtime + HOUR - 1000 })).toBe(0);
-      expect(await readdir(dir)).toContain(tmp);
-      // Older than an hour: removed.
-      expect(await cleanupTempFiles(dir, { now: () => mtime + HOUR + 1000 })).toBe(1);
+      await removeTempFilesOf(p);
       expect(await readdir(dir)).toEqual(["data.json"]);
       expect(await readFile(p, "utf8")).toBe("original");
     });
@@ -105,21 +102,71 @@ describe("atomic file writes", () => {
     });
   });
 
-  describe("cleanupTempFiles", () => {
-    it("only removes old *.tmp-* files", async () => {
-      const now = Date.now();
-      const old = new Date(now - 2 * HOUR);
-      for (const name of ["x.tmp-abc", "y.json", "tmp-z", "y.json.tmp-0f"]) {
-        await writeFile(join(dir, name), "");
-        await utimes(join(dir, name), old, old);
+  describe("removeTempFilesOf (FR-784)", () => {
+    it("removes only regular files named <dest's name>.tmp-<16 hex>: never another name, a look-alike, a folder, or a symbolic link (nor what it points to)", async () => {
+      const dest = join(dir, "paper.pdf");
+      const own = ["paper.pdf.tmp-0123456789abcdef", "paper.pdf.tmp-fedcba9876543210"];
+      const kept = [
+        "paper.pdf",
+        "other.pdf.tmp-0123456789abcdef",
+        "paper.pdf.tmp-0123abcd",
+        "paper.pdf.tmp-0123456789abcdef0",
+        "paper.pdf.tmp-0123456789ABCDEF",
+        "xpaper.pdf.tmp-0123456789abcdef",
+        "paper.pdf.tmp-0123456789abcdef.bak",
+      ];
+      for (const n of [...own, ...kept]) await writeFile(join(dir, n), n);
+      await mkdir(join(dir, "paper.pdf.tmp-1111111111111111"));
+      const outside = join(dir, "..", `${newId()}.txt`);
+      await writeFile(outside, "outside");
+      await symlink(outside, join(dir, "paper.pdf.tmp-2222222222222222"));
+      try {
+        await removeTempFilesOf(dest);
+        expect((await readdir(dir)).sort()).toEqual([...kept, "paper.pdf.tmp-1111111111111111", "paper.pdf.tmp-2222222222222222"].sort());
+        expect((await lstat(join(dir, "paper.pdf.tmp-2222222222222222"))).isSymbolicLink()).toBe(true);
+        expect(await readFile(outside, "utf8")).toBe("outside");
+      } finally {
+        await rm(outside, { force: true });
       }
-      await writeFile(join(dir, "fresh.tmp-1"), "");
-      expect(await cleanupTempFiles(dir, { now: () => now })).toBe(2);
-      expect((await readdir(dir)).sort()).toEqual(["fresh.tmp-1", "tmp-z", "y.json"]);
     });
 
-    it("returns 0 for a missing directory", async () => {
-      expect(await cleanupTempFiles(join(dir, "nope"))).toBe(0);
+    it("a folder that is not there: nothing to do, no error", async () => {
+      await expect(removeTempFilesOf(join(dir, "nope", "x.json"))).resolves.toBeUndefined();
+    });
+
+    it("a leftover that cannot be removed fails the sweep (after trying the others)", async () => {
+      const dest = join(dir, "a.json");
+      await writeFile(join(dir, "a.json.tmp-0000000000000000"), "");
+      await writeFile(join(dir, "a.json.tmp-1111111111111111"), "");
+      const refuse = (abs: string) => {
+        if (abs.endsWith("0000000000000000")) throw new Error("simulated read failure");
+      };
+      await expect(removeTempFilesOf(dest, { beforeLook: refuse })).rejects.toThrow("simulated read failure");
+      expect(await readdir(dir)).toEqual(["a.json.tmp-0000000000000000"]);
+    });
+  });
+
+  describe("copyFileAtomic: the process killed in the middle of a copy (the crash seam, FR-784)", () => {
+    afterEach(() => {
+      sourceTest.before = undefined;
+    });
+
+    it("a SimulatedCrash at the held copy leaves the temporary file, as a kill does; any other failure there still removes it", async () => {
+      const src = join(dir, "src.bin");
+      await writeFile(src, "bytes");
+      sourceTest.before = async (step) => {
+        if (step === "copy") throw new SimulatedCrash("killed");
+      };
+      await expect(copyFileAtomic(src, join(dir, "dest.bin"))).rejects.toBeInstanceOf(SimulatedCrash);
+      const left = (await readdir(dir)).filter((n) => n !== "src.bin");
+      expect(left).toHaveLength(1);
+      expect(isTempNameOf(left[0]!, "dest.bin")).toBe(true);
+      await rm(join(dir, left[0]!));
+      sourceTest.before = async (step) => {
+        if (step === "copy") throw new Error("the drive went away");
+      };
+      await expect(copyFileAtomic(src, join(dir, "dest.bin"))).rejects.toThrow("the drive went away");
+      expect(await readdir(dir)).toEqual(["src.bin"]);
     });
   });
 

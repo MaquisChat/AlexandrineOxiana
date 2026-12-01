@@ -2,7 +2,8 @@
  * Crash-safe file writes: write to `<dest>.tmp-<random>` in the same
  * directory, fsync it, rename over the destination, then fsync the directory
  * (best effort). A crash leaves either the old file or the new one, plus at
- * worst a stray temp file that cleanupTempFiles removes later.
+ * worst a stray temp file beside it: inside a library, the roll-back of the
+ * change that named the destination removes it (`removeTempFilesOf`, FR-784).
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -10,14 +11,25 @@ import { createReadStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Transform, type Readable } from "node:stream";
+import { SimulatedCrash } from "../repo/seams.js";
 import { SourceAbandonedError, abandonable, noteAbandonedRead, stallWatch, stallable } from "./source-stop.js";
 
-const TEMP_PATTERN = /\.tmp-[0-9a-f]+$/;
-const TEMP_MAX_AGE_MS = 60 * 60 * 1000;
+/** The random part of a temporary file's name, in bytes (twice as many lowercase hex digits). */
+const TEMP_RANDOM_BYTES = 8;
+/** The suffix every writer here gives its temporary file, `.tmp-` and the hex digits: the one pattern the sweep matches. */
+const TEMP_SUFFIX = new RegExp(`^\\.tmp-[0-9a-f]{${TEMP_RANDOM_BYTES * 2}}$`, "u");
 
 function tempPathFor(dest: string): string {
-  return `${dest}.tmp-${randomBytes(8).toString("hex")}`;
+  return `${dest}.tmp-${randomBytes(TEMP_RANDOM_BYTES).toString("hex")}`;
 }
+
+/** Whether `name` is the name of a temporary file the writers here make for a destination named `destName` (FR-784). */
+export function isTempNameOf(name: string, destName: string): boolean {
+  return name.startsWith(destName) && TEMP_SUFFIX.test(name.slice(destName.length));
+}
+
+/** Test seam (R47): a SimulatedCrash is the process dying there, so the temporary file stays, as a kill leaves it. */
+const killedThere = (err: unknown): boolean => process.env.NODE_ENV === "test" && err instanceof SimulatedCrash;
 
 async function fsyncDir(dir: string): Promise<void> {
   // Not supported on every platform (e.g. Windows); the rename is still atomic.
@@ -241,7 +253,7 @@ export async function copyFileAtomic(
     await fh?.close().catch(() => {});
     if (abandoned) void srcFh?.close().catch(() => {});
     else await srcFh?.close().catch(() => {});
-    if (fh) await removeQuietly(tmp); // a failed exclusive open made no temp file (it may be another's)
+    if (fh && !killedThere(err)) await removeQuietly(tmp); // a failed exclusive open made no temp file (it may be another's)
     throw err;
   }
   const hash = createHash("sha256");
@@ -374,33 +386,38 @@ async function hashStream(path: string, stop?: AbortSignal, made?: (s: fs.ReadSt
 }
 
 /**
- * Removes `*.tmp-*` files in `dir` (not recursive) whose mtime is more than
- * one hour before `now()`. Returns how many were removed.
+ * FR-784: removes the temporary files the writers here left beside `dest` (a process killed between a temporary file's
+ * open and its rename): in `dest`'s folder only (no walk), the regular files whose name is `dest`'s name followed by
+ * exactly the writers' suffix (`isTempNameOf`) — never a folder, never through a symbolic link (lstat), never a file of
+ * another name. A folder that is not there holds none. Every leftover is tried; the first failure is then thrown.
+ * `beforeLook` runs before each leftover is looked at (the caller's test seam).
  */
-export async function cleanupTempFiles(
-  dir: string,
-  opts: { now?: () => number } = {},
-): Promise<number> {
-  const now = (opts.now ?? Date.now)();
+export async function removeTempFilesOf(dest: string, opts: { beforeLook?: (abs: string) => void } = {}): Promise<void> {
+  await removeTempFilesIn(dirname(dest), [basename(dest)], opts);
+}
+
+/** `removeTempFilesOf` for several destinations in one folder `dir`, named by `destNames`: the folder is read once. */
+export async function removeTempFilesIn(dir: string, destNames: Iterable<string>, opts: { beforeLook?: (abs: string) => void } = {}): Promise<void> {
+  const wanted = [...new Set(destNames)];
   let names: string[];
   try {
     names = await fsp.readdir(dir);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
     throw err;
   }
-  let removed = 0;
+  let failed: unknown;
   for (const name of names) {
-    if (!TEMP_PATTERN.test(basename(name))) continue;
+    if (!wanted.some((destName) => isTempNameOf(name, destName))) continue;
     const p = join(dir, name);
     try {
-      const st = await fsp.lstat(p);
-      if (!st.isFile() || now - st.mtimeMs <= TEMP_MAX_AGE_MS) continue;
+      opts.beforeLook?.(p);
+      if (!(await fsp.lstat(p)).isFile()) continue;
       await fsp.unlink(p);
-      removed++;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") failed ??= err;
     }
   }
-  return removed;
+  if (failed !== undefined) throw failed;
 }

@@ -1,6 +1,6 @@
 export const packageName = "@ao/library";
 
-export { cleanupTempFiles, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
+export { copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 export type { CopyOptions, WriteOptions } from "./fs/atomic.js";
 export { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonedReadsOutstanding } from "./fs/source-stop.js";
 export type { SourceWait } from "./repo/state.js";

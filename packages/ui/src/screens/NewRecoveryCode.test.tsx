@@ -13,6 +13,9 @@ import { Library } from "./Library";
 
 useMockService();
 
+/** R743 (6): what a new code does not change, word for word. */
+const BACKUPS_WORDS =
+  "Backups made before now still open with the old recovery code or the passphrase, not with the new code; they are not changed. The project's key itself stays the same, so someone who has the old recovery code and a copy of this library's folder or of such a backup could still read this project, including what you add later.";
 const CODE = "K7QX-2M9P-KD4T-8HWN-C3VB-Y6FJ-0A1B-2C3D";
 const PASS = "correct horse battery";
 const ENC = { id: "p4", name: "Clinic follow-up", folder: "Projects/Clinic follow-up", encrypted: true, unlocked: true, profiles: ["hipaa"] };
@@ -74,8 +77,8 @@ describe("New recovery code dialog", () => {
     render(<Library api={testApi()} current={CURRENT_RW as never} />);
     const opener = await screen.findByRole("button", { name: "New recovery code…" });
     const dialog = await openDialog(user);
-    expect(dialog.textContent).toMatch(/current recovery code stops working/i);
-    expect(dialog.textContent).toMatch(/backups made before now/i);
+    expect(dialog.textContent).toContain("The current recovery code will no longer unlock this project in the app; the passphrase keeps working.");
+    expect(within(dialog).getByText(`${BACKUPS_WORDS} Keep the old code if you keep those backups.`)).toBeTruthy();
     expect(dialog.textContent).toMatch(/passphrase keeps working/i);
     expect(within(dialog).getByText("Clinic follow-up").getAttribute("dir")).toBe("auto");
     await ask(dialog, user);
@@ -86,8 +89,8 @@ describe("New recovery code dialog", () => {
     const code = within(step).getByText(CODE);
     expect(code.getAttribute("dir")).toBe("auto");
     expect(step.textContent).toMatch(/only time/i);
-    expect(step.textContent).toMatch(/old recovery code no longer works/i);
-    expect(step.textContent).toMatch(/backups made before now/i);
+    expect(step.textContent).toContain("The old recovery code no longer unlocks this project in the app.");
+    expect(within(step).getByText(BACKUPS_WORDS)).toBeTruthy();
     // Not skippable: no Cancel, Escape does nothing, Done is off until confirmed.
     expect(within(step).queryByRole("button", { name: "Cancel" })).toBeNull();
     await user.keyboard("{Escape}");
@@ -145,7 +148,7 @@ describe("New recovery code dialog", () => {
     await ask(dialog, user);
     const alert = await within(dialog).findByRole("alert");
     expect(alert.textContent).toMatch(/could not be shown/i);
-    expect(alert.textContent).toMatch(/old recovery code no longer works/i);
+    expect(alert.textContent).toContain("the old recovery code no longer unlocks the project");
     expect(alert.textContent).toMatch(/ask again/i);
     expect(alert.textContent).toMatch(/safe/i);
     await new Promise((r) => setTimeout(r, 30));

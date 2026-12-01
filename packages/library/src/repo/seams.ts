@@ -2,6 +2,7 @@
  * Internal test seams. Not exported from the package; tests reach them through
  * `./testing.js`.
  */
+import { relative, sep } from "node:path";
 
 /** Points in a mutation where a simulated crash can be injected. */
 export type CrashPoint =
@@ -54,6 +55,16 @@ export const seams: {
   /** Makes removing the staged key file fail after the new one is active (M-b, Task 61). */
   failRecoveryCleanup?: boolean;
 } = {};
+
+/**
+ * The look seam of a sweep of temporary files (FR-784, R736): the look at the library-relative path `seams.failLook`
+ * fails, as a permission or I/O error would. Honoured only when NODE_ENV is "test" (R47).
+ */
+export function failLookIn(root: string): (abs: string) => void {
+  return (abs) => {
+    if (process.env.NODE_ENV === "test" && seams.failLook !== undefined && seams.failLook === relative(root, abs).split(sep).join("/")) throw new Error("simulated read failure");
+  };
+}
 
 /** Thrown at a crash point; the mutation does NOT roll back (as if the process died). */
 export class SimulatedCrash extends Error {

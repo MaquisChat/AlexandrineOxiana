@@ -21,9 +21,9 @@
  * such row into its project's journal once (migration 0003 marks a database that had rows).
  */
 import * as fsp from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { LibraryRelativePath, type EntityType } from "@ao/core";
-import { writeFileAtomic } from "./fs/atomic.js";
+import { isTempNameOf, writeFileAtomic } from "./fs/atomic.js";
 import type { KeyRing } from "./crypto/keys.js";
 import { getMeta, setMeta, type IndexDb } from "./index/db.js";
 import { listProjectEntries, projectKey } from "./index/changes.js";
@@ -349,9 +349,6 @@ function encode(rec: JobRecord, key: ProjectKey): string {
   return key ? sealLine(key.key, key.keyId, rec.projectId, json, PURPOSE) : json;
 }
 
-/** A temporary file of `writeFileAtomic` for the journal (left only by a crash during compaction). */
-const COMPACTION_TEMP = /^journal\.jsonl\.tmp-[0-9a-f]{16}$/;
-
 /**
  * Removes what a crash during compaction left in `jobs/`: regular files named exactly as
  * `writeFileAtomic` names its temporary copy of the journal. Called in the file's turn, when no
@@ -361,7 +358,8 @@ async function sweepCompactionTemps(root: string, projectRel: string): Promise<v
   const dir = join(root, ...projectRel.split("/"), "jobs");
   const names = await fsp.readdir(dir).catch(() => [] as string[]);
   for (const n of names) {
-    if (!COMPACTION_TEMP.test(n)) continue;
+    // A temporary file of `writeFileAtomic` for the journal: the writer's own pattern (FR-784, R736 2).
+    if (!isTempNameOf(n, basename(JOBS_FILE))) continue;
     const st = await fsp.lstat(join(dir, n)).catch(() => null);
     if (st?.isFile()) await fsp.rm(join(dir, n), { force: true }).catch(() => {});
   }
