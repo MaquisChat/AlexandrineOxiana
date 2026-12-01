@@ -145,3 +145,24 @@ New head: d8d6718. One commit per point, base 577373b.
 - ui `VerificationBadge.test.tsx`: 39/39.
 - Typechecks: `@ao/ui`, `@ao/library` and `@ao/desktop` exit 0.
 - `git status --short`: empty. The scratch files I made (`zzr21h-scale.test.ts`, `ratio.mjs`, the copies of `refman.ts` and `html-strip.test.ts`) were removed by name.
+
+### Fix round (R776), second ruling: the four refman tests by ratio (3798a1c)
+- **Change:** `packages/library/src/import/refman.test.ts`, the group "adversarial inputs: linear parsing". The `RATIO` table, `cpuOf` and `linearByRatio` sit beside `BIB_LIMIT`, and each loop has a one-line hook. These four tests now assert linearity by a ratio of processor time and have no wall-clock bound: "BibTeX: unterminated entries on lines", "BibTeX: many entries", "RIS: many records", "Zotero RDF: many items".
+- **What each does:**
+  - Parses n and 4n records made by the same generator: n = 40 000, or 50 000 for RDF, so that 4n stays within the export's limits of 200 000 records and 500 000 elements.
+  - Times each parse alone with `process.cpuUsage()`, user + system, best of three.
+  - Asserts that the n parse takes more than 20 ms, and that time(4n) / time(n) is below 8.
+  - Also asserts that both files are read whole: 4n gives exactly four times the records of n. "on lines" is unreadable as a whole at both sizes, so there both give none. Without this check, a refusal at a limit would make the ratio meaningless; that happened in my first attempt at RDF 60k/240k.
+- A comment says what the tests guard (work that grows faster than the input, including work quadratic in the number of records) and why they use a CPU ratio (a wall-clock bound fails on a busy machine). Each test has a limit of 180 s; the other tests in those loops keep the default.
+- **Proof:** I injected an indexOf per record (`refman.ts:458`, and the same at `zotero-rdf.ts:287` for RDF, which has its own parser), then restored both with `git checkout --`.
+
+| Test | Ratio with the injection | Without it (3 runs) |
+|---|---|---|
+| on lines | 13.71 (also 10.76 in an earlier run) — FAILS | 4.77 / 4.45 / 3.89 |
+| BibTeX many entries | 10.38 (10.58) — FAILS | 3.94 / 3.97 / 4.22 |
+| RIS many records | 8.91 (9.03) — FAILS | 4.26 / 4.40 / 4.32 |
+| Zotero RDF many items | 8.14 at n = 50 000 — FAILS (7.73 at n = 40 000 passed) | 4.00 / 4.73 / 4.25 |
+
+  RIS and RDF fail by a small margin. This mild quadratic adds about as much as the parse's linear cost at n, so the ratio sits near 8 rather than 16. RDF's items cost about four times as much each (about 38 µs), and its limits keep n from growing. A heavier quadratic step fails clearly.
+- **What the old 1 s bound protected that a ratio cannot see:** a large constant or linear slowdown, for example every record becoming ten times slower, which a ratio does not see.
+- **Runs** (`refman.test.ts`, three in a row, load 9–11): 142/142 in 160 s, 142/142 in 112 s, 142/142 in 131 s. **3 of 3.** Typecheck `@ao/library` exit 0; `git status --short` empty.
