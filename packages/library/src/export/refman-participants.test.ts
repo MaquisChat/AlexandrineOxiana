@@ -6,8 +6,8 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { Project } from "@ao/core";
-import { exportBibliography } from "./bibliography.js";
+import { ParticipantCodeMissingError, type Project } from "@ao/core";
+import { citeSources, exportBibliography } from "./bibliography.js";
 import { exportProjectOpenFormats } from "./project-export.js";
 import { PARTICIPANT_CODE_MISSING_NOTE, PARTICIPANT_NO_LIST_NOTE, PARTICIPANT_NO_NAMES_NOTE, exportRefman, type RefmanFormat } from "./refman-export.js";
 import { OPEN_GOV, PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "./test-kit.js";
@@ -397,6 +397,28 @@ describe("FR-689: an encrypted project whose list of names is empty says the tru
       "2 sources are not in sources.bib and sources.csl.json because they involve a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite them by hand.",
     );
     expect(open.notes.join(" ")).not.toContain("no participant code");
+  });
+
+  it("R773: the formatted bibliography and 'copy as citation' refuse with the reason 'no-names' there, and 'no-code' for a creator truly without a code", async () => {
+    const reasonOf = async (f: () => Promise<unknown>): Promise<string | undefined> =>
+      f().then(
+        () => undefined,
+        (e: unknown) => (e instanceof ParticipantCodeMissingError ? e.reason : String(e)),
+      );
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    const part = await kit.repo.createParticipant(p.id, {});
+    const interview = (await addSource(kit, p, { type: "interview", title: "Interview 1", creators: [{ family: "Doe", given: "Ira", role: "interviewer" }] })).source.id;
+    await kit.repo.linkSourceToFieldwork(p.id, interview, { participantIds: [part.id] });
+    expect(await reasonOf(() => exportBibliography(kit.repo, p.id, { sourceIds: [interview] }, "apa", "text"))).toBe("no-names");
+    expect(await reasonOf(() => citeSources(kit.repo, p.id, [{ sourceId: interview }], "apa", "text"))).toBe("no-names");
+    // The other condition, in another project: the list holds a name, a creator has no code.
+    const q = await makeProject(kit, PSEUDO_GOV, true);
+    const coded = await addSource(kit, q, { type: "interview", title: "Interview", creators: [{ family: "Cocina", given: "Maria", role: "interviewee" }], identifiable: true });
+    const mixed = (await addSource(kit, q, { type: "interview", title: "Interview 2", creators: [{ family: "Doe", given: "Ira", role: "interviewer" }], identifiable: true })).source.id;
+    await kit.repo.linkSourceToFieldwork(q.id, mixed, { participantIds: [coded.source.participantIds[0]!] });
+    await kit.repo.updateSource(q.id, mixed, { creators: [{ family: "Doe", given: "Ira", role: "interviewer" }, { family: "Ruiz", given: "Tomasa", role: "author" }] });
+    expect(await reasonOf(() => exportBibliography(kit.repo, q.id, { sourceIds: [mixed] }, "apa", "text"))).toBe("no-code");
+    expect(await reasonOf(() => citeSources(kit.repo, q.id, [{ sourceId: mixed }], "apa", "text"))).toBe("no-code");
   });
 
   it("the other condition: once the list holds a name, a creator truly without a code keeps the old sentence", async () => {

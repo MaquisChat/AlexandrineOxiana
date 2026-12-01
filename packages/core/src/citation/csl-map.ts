@@ -89,8 +89,14 @@ export interface ToCslOptions {
   requireParticipantCodes?: boolean;
 }
 
+/**
+ * Why a source cannot be cited (R773, FR-689): `no-names` — it has participants and no participant's name is
+ * recorded to replace (the list of names is empty); `no-code` — a creator other than the interviewer truly has no code.
+ */
+export type ParticipantCodeMissingReason = "no-names" | "no-code";
+
 export class ParticipantCodeMissingError extends Error {
-  constructor() {
+  constructor(readonly reason: ParticipantCodeMissingReason = "no-code") {
     super("A creator of this source has no participant code, so it cannot be cited in this project");
     this.name = "ParticipantCodeMissingError";
   }
@@ -316,7 +322,7 @@ export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
   // Sources linked to participants fail closed: every creator but the interviewer needs a code (R88 I2).
   const requireCodes = opts.requireParticipantCodes === true || s.participantIds.length > 0;
   // Participants but no pseudonym map to code them with: nothing about them can be cited safely (R89).
-  if (s.participantIds.length > 0 && keys.size === 0) throw new ParticipantCodeMissingError();
+  if (s.participantIds.length > 0 && keys.size === 0) throw new ParticipantCodeMissingError("no-names");
   let anyCoded = false;
   // Every creator's code first, so that a creator who is not a participant can be read against the
   // whole names of every coded creator, wherever it stands in the list (R420 a).
@@ -324,7 +330,7 @@ export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
   for (const [i, c] of s.creators.entries()) {
     const code = codes[i];
     if (code) forms.push(...nameForms(c, code));
-    else if (requireCodes && c.role !== "interviewer" && creatorForms(c).length > 0) throw new ParticipantCodeMissingError();
+    else if (requireCodes && c.role !== "interviewer" && creatorForms(c).length > 0) throw new ParticipantCodeMissingError("no-code");
   }
   const whole: NameSet = { map, forms, noSingleNames: true };
   const lookForWhole = keys.size > 0 || forms.length > 0;

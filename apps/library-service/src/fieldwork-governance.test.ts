@@ -437,6 +437,23 @@ describe("every route that takes a path takes only an absolute path of this comp
   });
 });
 
+describe("R773 (FR-689): the formatted bibliography and 'copy as citation' say the true reason", () => {
+  it("no name recorded in the project: its own sentence; a participant truly without a code: the existing one", async () => {
+    const { toApiError } = await import("./errors.js");
+    const { ParticipantCodeMissingError } = await import("@ao/core");
+    const noNames = toApiError(new ParticipantCodeMissingError("no-names"));
+    expect([noNames.status, noNames.code, noNames.message]).toEqual([
+      409,
+      "CONFLICT",
+      "A participant in these sources has no name recorded in this project yet, so the app cannot tell which names to replace, and they cannot be cited.",
+    ]);
+    for (const err of [new ParticipantCodeMissingError("no-code"), new ParticipantCodeMissingError()]) {
+      const e = toApiError(err);
+      expect([e.status, e.code, e.message]).toEqual([409, "CONFLICT", "A participant in these sources has no participant code yet, so they cannot be cited."]);
+    }
+  });
+});
+
 describe("FR-677: the participants' list says the likely pairs; nothing is merged", () => {
   it("two participants whose names differ only in accents are a pair, with both codes and names; one who merely shares a first name is not", async () => {
     const a = (await call({ method: "POST", url: `/projects/${pid}/participants`, body: { details: { fullName: "Lucía Fernández" } } })).json;

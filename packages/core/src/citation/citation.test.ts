@@ -441,6 +441,25 @@ describe("review round 1 (R88 I1, I2): participant names are matched however the
     expect(toCslItem(researcher, { ...OPTS, pseudonyms: new Map([["@someone", "P-001"]]) }).interviewer).toEqual([{ family: "Castillo", given: "Ana" }]);
   });
 
+  it("R773 (FR-689): the refusal says which case it is: no name recorded at all, or a creator truly without a code", () => {
+    const reasonOf = (f: () => unknown): string | undefined => {
+      try {
+        f();
+      } catch (e) {
+        return e instanceof ParticipantCodeMissingError ? e.reason : "other";
+      }
+      return undefined;
+    };
+    const none = source("interview", mt(["en", "original", "T"]), [{ role: "interviewer", given: "Ana", family: "Castillo" }], { participantIds: [PARTICIPANT.id] });
+    expect(reasonOf(() => toCslItem(none, { ...OPTS, pseudonyms: new Map() }))).toBe("no-names");
+    expect(reasonOf(() => toCslItem(none, { citationLanguage: "en", translatedTitles: "off", script: "original" }))).toBe("no-names");
+    const uncoded = source("interview", mt(["en", "original", "T"]), [{ role: "interviewee", given: "Jane", family: "Doe" }], { participantIds: [PARTICIPANT.id] });
+    expect(reasonOf(() => toCslItem(uncoded, { ...OPTS, pseudonyms: new Map([["@someone", "P-001"]]) }))).toBe("no-code");
+    expect(reasonOf(() => toCslItem(uncoded, { ...OPTS, requireParticipantCodes: true, pseudonyms: new Map([["@someone", "P-001"]]) }))).toBe("no-code");
+    // The message is unchanged in both cases.
+    expect(new ParticipantCodeMissingError("no-names").message).toBe(new ParticipantCodeMissingError().message);
+  });
+
   it("R89: a source with participants and no pseudonym map fails closed, even without creators", () => {
     const none = source("interview", mt(["en", "original", "T"]), [], { participantIds: [PARTICIPANT.id] });
     expect(() => toCslItem(none, { ...OPTS, pseudonyms: new Map() })).toThrow(ParticipantCodeMissingError);
