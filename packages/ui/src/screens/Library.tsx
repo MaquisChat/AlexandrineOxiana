@@ -845,7 +845,9 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   const projectNames = useMemo(() => Object.fromEntries((projects ?? []).map((p) => [p.id, p.name])), [projects]);
   libraryNameRef.current = state.name ?? current.name;
   const banners = bannersFor(state, { projectNames, index, ...(libraryPath ? { volume: volumeOf(libraryPath) } : {}), ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
-  const readOnlyReason = state.readOnlyReason === "offline" ? "The library is offline; attaching waits until it is back." : "This library is read-only.";
+  // FR-795 (R776): while the library's folder is gone nothing waits to be attached, and a renamed folder is never "back"
+  // by itself; the notice on every screen says the rest.
+  const readOnlyReason = state.readOnlyReason === "offline" ? "Nothing can be attached until the library's folder is back." : "This library is read-only.";
 
   return (
     <PageReads value={page}>
