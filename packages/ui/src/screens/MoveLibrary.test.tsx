@@ -34,7 +34,7 @@ function controlledStream() {
   };
 }
 
-async function planFor(user: ReturnType<typeof userEvent.setup>, plan = PLAN) {
+async function planFor(user: ReturnType<typeof userEvent.setup>, plan: Omit<typeof PLAN, "destination"> & { destination: { kind: string; certain?: boolean } } = PLAN) {
   server.use(http.post(url("/libraries/move/plan"), () => HttpResponse.json(plan)));
   render(<MoveLibrary api={makeApi()} />);
   await user.type(screen.getByRole("textbox", { name: "Destination folder" }), DEST);
@@ -53,6 +53,15 @@ describe("Move library", () => {
       cleanup();
     }
     expect(STORAGE_WORDS.cloud_folder).toBe("a cloud-synced folder");
+  });
+
+  it("a kind of place that was only guessed is said as one it may be, not as a fact", async () => {
+    const user = userEvent.setup();
+    const guessed = await planFor(user, { ...PLAN, destination: { kind: "device", certain: false } });
+    expect(within(guessed).getByText(/^120 files, /).textContent).toBe(`120 files, 4.8 MB, to what may be ${STORAGE_WORDS.device}.`);
+    cleanup();
+    const known = await planFor(userEvent.setup(), { ...PLAN, destination: { kind: "device", certain: true } });
+    expect(within(known).getByText(/^120 files, /).textContent).toBe(`120 files, 4.8 MB, to ${STORAGE_WORDS.device}.`);
   });
 
   it("a plan with one denied project lists the reason and offers \"Move the other projects only\"", async () => {

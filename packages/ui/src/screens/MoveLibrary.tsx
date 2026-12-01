@@ -338,7 +338,9 @@ export function MoveLibrary({ api, pollMs = 2000, maxPolls = 900 }: { api: Gover
         <section className="ao-card" aria-labelledby={`${ids}-plan`}>
           <h2 id={`${ids}-plan`}>Move plan</h2>
           <p>
-            {plan.fileCount.toLocaleString("en-US")} files, {mb(plan.totalBytes)}, to {storageWords(plan.destination.kind)}.
+            {/* A kind that was only guessed (the Mac's list of drives could not be read) is said as one it may be, as the engine's own refusal says it (R473 M4). */}
+            {plan.fileCount.toLocaleString("en-US")} files, {mb(plan.totalBytes)}, to {plan.destination.certain === false ? "what may be " : ""}
+            {storageWords(plan.destination.kind)}.
           </p>
           <table className="ao-table">
             <thead>
