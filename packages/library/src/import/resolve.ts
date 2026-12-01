@@ -66,7 +66,6 @@ import {
   titleSimilarity,
   titlesAgree,
   toIsbn13,
-  TITLE_AGREE,
   verifyDraft,
   type Biblio,
   type BiblioField,
@@ -148,8 +147,8 @@ function runOfRealWords(part: string, whole: string): boolean {
  */
 function embeddedAgainstReference(reference: string, embedded: string): "same" | "part" | "other" {
   if (normalizeTitle(reference) === normalizeTitle(embedded) || titlesAgree(reference, embedded)) return "same";
-  // FR-695 (R425): as similar as that but with other numbers (a volume, a year): another work, never a part of this one.
-  if (titleSimilarity(reference, embedded) >= TITLE_AGREE) return "other";
+  // FR-695 (R425, R766): as similar as that but with other numbers (a volume, a year) is another work only where no
+  // part way holds: a title that leaves out a trailing year or volume and is a part of the other is still a part.
   if (withoutSubtitle(embedded, reference) || runOfRealWords(embedded, reference) || withoutSubtitle(reference, embedded)) return "part";
   return "other";
 }

@@ -202,7 +202,49 @@ describe("FR-695 (R425): a title whose numbers differ does not agree, however si
     expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
     expect(r.verification.fields["/title"]?.status).toBe("conflict");
     expect(r.verification.overall).toBe("needs-review");
+    // R766 (I1): the bare title is a part of "…, Volume 1" (a run of real words, R410), so it agrees as a part, as the
+    // shorter pairs do: the numbers decide only where no part way holds.
     const cut = await withZotero(B, `${B}, Volume 1`);
-    expect(cut.verification.fields["/title"]?.status).toBe("conflict");
+    expectAgrees(cut, `${B}, Volume 1`);
+    expect(titleEvidence(cut).map((e) => e.source.kind)).toEqual(["zotero"]);
+  });
+
+  /**
+   * R766 (I1), the review's table: a title that leaves out a trailing year or volume and is a part of the other agrees
+   * (R410), whether the pair is at or above 0.9 (the review's rows 1 and 5: 0.909, 0.941) or below it (rows 2 and 4:
+   * 0.889, 0.857). Row 3 is the one that stays a conflict (next test).
+   */
+  it.each([
+    ["The Making of the Modern Commonwealth: 1945–1965", "The Making of the Modern Commonwealth"],
+    ["The Making of the Commonwealth: 1945–1965", "The Making of the Commonwealth"],
+    ["World Development Report 2019", "World Development Report"],
+    ["Annual Report on Migration and International Protection Statistics 2018", "Annual Report on Migration and International Protection Statistics"],
+  ])("reference %j, embedded %j (the number left out, a part): agrees, not recorded", async (reference, embedded) => {
+    const r = await withZotero(embedded, reference);
+    expectAgrees(r, reference);
+    expect(titleEvidence(r).map((e) => e.source.kind)).toEqual(["zotero"]);
+  });
+
+  /**
+   * R766 (I1): the table's row that stays a conflict — the year sits inside the title, so the embedded title is no prefix,
+   * no run of whole words and no title without its subtitle of the reference: no part way holds and the numbers differ.
+   */
+  it("reference \"World Development Report 2019: The Changing Nature of Work\" against the same without the year: a conflict", async () => {
+    const reference = "World Development Report 2019: The Changing Nature of Work";
+    const r = await withZotero("World Development Report: The Changing Nature of Work", reference);
+    expect(primary(r.draft.title)).toBe(reference);
+    expect(r.verification.fields["/title"]?.status).toBe("conflict");
+    expect(r.verification.overall).toBe("needs-review");
+  });
+
+  it.each([
+    [`${B}, Report 2019`, `${B}, Report 2020`],
+    [`${B}, Volume 2`, `${B}, Volume 1`],
+  ])("R766 (I1): reference %j, embedded %j — at or above 0.9, numbers differ, neither a part of the other: a conflict", async (reference, embedded) => {
+    const r = await withZotero(embedded, reference);
+    expect(primary(r.draft.title)).toBe(reference);
+    expect(r.verification.fields["/title"]?.status).toBe("conflict");
+    expect(r.verification.overall).toBe("needs-review");
+    expect(titleEvidence(r).map((e) => e.source.kind).sort()).toEqual(["embedded", "zotero"]);
   });
 });
