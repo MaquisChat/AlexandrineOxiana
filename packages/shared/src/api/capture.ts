@@ -219,7 +219,10 @@ export interface CaptureProfileReport extends CaptureRunReport {
 /**
  * A `capture.progress` event of a queue: after each item (`done`, `total`, `outcome`), and at its
  * end (`finished: true`, with a profile run's `report`, or `error` when the queue stopped as a
- * whole: the kind of error only, never its message (FR-652)).
+ * whole). `error` is never an error's own message (FR-652): a fixed sentence after the kind of error when a
+ * lock or a close ended the queue ("ProjectLockedError: the project was locked, so the capture stopped",
+ * "LibraryClosedError: …"), otherwise the kind of error alone ("TypeError", "WorkerUnavailableError"). The
+ * interface keys its own sentence on the leading kind.
  */
 export interface CaptureQueueProgressEvent {
   queueId: string;

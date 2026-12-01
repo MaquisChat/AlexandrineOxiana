@@ -90,7 +90,7 @@ import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStarted
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 
-import { ApiError, eventError, toApiError } from "./errors.js";
+import { ApiError, eventError } from "./errors.js";
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
@@ -1032,8 +1032,9 @@ export class ServiceState {
         return r;
       } catch (err) {
         if (live()) {
-          // FR-652: the route's sentence for a failure it knows (a full disk), never the error's own message.
-          const known = toApiError(err);
+          // FR-652: the route's sentence for a failure it knows (a full disk), never the error's own message;
+          // scrubbed as every event's is (Minor 7).
+          const known = eventError(err, this.roots);
           const message = `The library's search index could not be rebuilt.${known.code === "INTERNAL" ? "" : ` ${known.message}`} Your sources are safe in the library folder; try "Rebuild library from folder" again.`;
           s.indexStatus = { state: "failed", message, ...partialOf() };
           this.events.publish("job.progress", { kind: "index", ok: false, error: message });
@@ -1356,6 +1357,8 @@ export class ServiceState {
           const r = await h.done;
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: r.state, counts: r.counts });
         } catch (err) {
+          // The event: the code and the sentence. The log keeps the trail, every path scrubbed (no project's folder or file name).
+          this.opts.log.warn({ err: scrubPaths(err instanceof Error ? `${err.name}: ${err.message}` : String(err)) }, "import batch failed");
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "failed", error: eventError(err, this.roots) });
         } finally {
           if (s.batches.get(h.batchId)?.handle === h) s.batches.delete(h.batchId);
