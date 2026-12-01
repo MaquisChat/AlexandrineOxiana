@@ -211,12 +211,8 @@ export function SourceWaitNotice({
     };
     void (async () => {
       while (!ac.signal.aborted) {
-        let opened = false;
         let noAnswer = false;
-        const onOpen = () => {
-          opened = true;
-          heard();
-        };
+        const onOpen = heard;
         try {
           for await (const e of client.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) onEvent(e);
         } catch (err) {
@@ -227,10 +223,11 @@ export function SourceWaitNotice({
         // What the lost stream said may no longer be true: nothing is said until a stream says it again.
         show(undefined);
         if (noAnswer) {
-          // FR-786 (R758 ruling 4): no answer. An open stream given up at its quiet limit last heard something (an
-          // event or a keep-alive) that long ago. L1 stays (still true); L2 only at the second no-answer in a row, and
-          // only once nothing has been heard for `streamQuietMs`.
-          if (opened) lastHeard = Math.max(lastHeard, clock() - streamQuietMs);
+          // FR-786 (R758 ruling 4): no answer. L1 stays (still true); L2 only at the second no-answer in a row, and only
+          // once nothing has been heard for `streamQuietMs`. Keep-alives are not handed to us, so `lastHeard` may be
+          // older than the last piece heard; that never matters: an open stream given up at its quiet limit heard its
+          // last piece `streamQuietMs` ago, so at that give-up and at every later one the silence is past the limit
+          // either way.
           noAnswers++;
           if (noAnswers >= 2 && clock() - lastHeard >= streamQuietMs) setSilent(true);
         } else {

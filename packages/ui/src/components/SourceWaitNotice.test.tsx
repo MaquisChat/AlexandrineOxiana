@@ -11,7 +11,7 @@ import type { SourceWaitView } from "@ao/shared";
 import { ApiClientError, SERVICE_UNREACHABLE, STREAM_LISTEN_AGAIN_MS, type ApiClient } from "../api/client";
 import { errorText } from "../api/library";
 import { server, serviceError, testClient, url, useMockService } from "../test/service";
-import { STREAM_QUIET_TIMEOUT_MS } from "../api/client";
+import { noAnswerInTime, STREAM_QUIET_TIMEOUT_MS, unreachable, type EventsOptions, type ServiceEvent } from "../api/client";
 import {
   L1_LOCK_TEXT,
   L1_TEXT,
@@ -721,30 +721,81 @@ describe("the library's folder not answering (FR-786, L1)", () => {
   });
 });
 
+/**
+ * The notice's own stream, scripted attempt by attempt (no timer of the client's runs): each `events()` call is an
+ * attempt that waits for the test to `open()` it, send a `frame`, give it up for no answer (`noAnswer()`, what the
+ * client throws at its opening or quiet limit), `refuse()` it (could not be reached) or `end()` it.
+ */
+function scriptedEvents() {
+  type Step = { kind: "frame"; e: ServiceEvent } | { kind: "throw"; err: unknown } | { kind: "end" };
+  const attempts: Array<{ open(): void; frame(type: string, data: unknown): void; noAnswer(): void; refuse(): void; end(): void }> = [];
+  async function* events(o: EventsOptions = {}): AsyncGenerator<ServiceEvent, void, undefined> {
+    const queue: Step[] = [];
+    let wake: (() => void) | undefined;
+    const put = (x: Step) => {
+      queue.push(x);
+      wake?.();
+    };
+    attempts.push({
+      open: () => o.onOpen?.(),
+      frame: (type, data) => put({ kind: "frame", e: { type, data } }),
+      noAnswer: () => put({ kind: "throw", err: noAnswerInTime() }),
+      refuse: () => put({ kind: "throw", err: unreachable() }),
+      end: () => put({ kind: "end" }),
+    });
+    o.signal?.addEventListener("abort", () => put({ kind: "end" }), { once: true });
+    for (;;) {
+      while (queue.length === 0) await new Promise<void>((r) => (wake = r));
+      const x = queue.shift()!;
+      if (x.kind === "end") return;
+      if (x.kind === "throw") throw x.err;
+      yield x.e;
+    }
+  }
+  return {
+    client: { ...testClient(), events } as ApiClient,
+    attempts: () => attempts.length,
+    at: (n: number) => attempts[n - 1]!,
+  };
+}
+
 describe("the service not answering (FR-786, L2; R758 ruling 4: two no-answers in a row)", () => {
   it.each(["with L1", "with N1 only"] as const)(
     "the quiet limit (R744 M3), amended (%s): after one no-answer no L2 (L1 stays, the source notice is cleared); the next attempt not opened within its limit: L2; the stream opened again takes it away",
     async (start) => {
+      let clock = 1_000;
+      const s = scriptedEvents();
       const first = { ...OPEN, sourceWait: WAIT, ...(start === "with L1" ? { libraryFolder: FOLDER } : {}) };
-      const ev = attemptsService((n) => (n === 1 ? [{ type: "library.state", data: first }] : n === 2 ? "hang" : [{ type: "library.state", data: { ...OPEN, sourceWait: WAIT } }]));
-      server.use(ev.handler);
-      render(<SourceWaitNotice client={testClient()} loc={ABOUT} streamQuietMs={300} streamOpenMs={1000} listenAgainMs={200} />);
+      render(<SourceWaitNotice client={s.client} loc={ABOUT} streamQuietMs={60_000} listenAgainMs={1} now={() => clock} />);
+      await waitFor(() => expect(s.attempts()).toBe(1));
+      act(() => {
+        s.at(1).open();
+        s.at(1).frame("library.state", first);
+      });
       const shown = start === "with L1" ? L1_TEXT : n1Text("Clinic interviews");
       await waitFor(() => expect(region().textContent?.startsWith(shown)).toBe(true));
       const seen = regionHistory();
-      // The first stream given up for silence; the second attempt is waiting to open.
-      await waitFor(() => expect(ev.attempts()).toBe(2), { timeout: 3000 });
+      // The first stream given up at its quiet limit, a minute after the last piece heard.
+      clock += 60_000;
+      act(() => s.at(1).noAnswer());
+      await waitFor(() => expect(s.attempts()).toBe(2));
       expect(region().textContent).toBe(start === "with L1" ? L1_TEXT : "");
       expect(screen.queryByRole("button")).toBeNull();
-      // The second attempt not opened within its limit: L2, alone.
-      await waitFor(() => expect(region().textContent).toBe(L2_TEXT), { timeout: 3000 });
+      // The second attempt not opened within its limit (the pause and 20 s later): L2, alone.
+      clock += 22_000;
+      act(() => s.at(2).noAnswer());
+      await waitFor(() => expect(s.attempts()).toBe(3));
+      expect(region().textContent).toBe(L2_TEXT);
       expect(region().className).toContain("ao-banner--warn");
       expect(screen.queryByRole("button")).toBeNull();
-      expect(seen.filter((t) => t === L2_TEXT)).toHaveLength(1);
-      expect(seen.indexOf(L2_TEXT)).toBe(seen.length - 1);
+      expect(seen).toEqual(start === "with L1" ? [L1_TEXT, L2_TEXT] : [seen[0], "", L2_TEXT]);
       // The third attempt opens: its library.state takes L2 away and says what holds.
-      await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")), { timeout: 3000 });
-      expect(ev.attempts()).toBe(3);
+      act(() => {
+        s.at(3).open();
+        s.at(3).frame("library.state", { ...OPEN, sourceWait: WAIT });
+      });
+      await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+      expect(s.attempts()).toBe(3);
       expect(screen.getByRole("button", { name: stopWaitingName("Clinic interviews") })).toBeTruthy();
     },
   );
@@ -771,19 +822,40 @@ describe("the service not answering (FR-786, L2; R758 ruling 4: two no-answers i
 
   it.each(["refused", "ended"] as const)("a stream %s clears everything as before, and starts the count again: no L2", async (how) => {
     let clock = 1_000;
-    const state = [{ type: "library.state", data: { ...OPEN, sourceWait: WAIT, libraryFolder: FOLDER } }];
-    const plain = [{ type: "library.state", data: { ...OPEN, sourceWait: null } }];
-    // 1: open, then silent (a no-answer; L1 stays). 2: refused or ended (all cleared). 3: not opened (one no-answer). 4: opens.
-    const ev = attemptsService((n) => (n === 1 ? state : n === 2 ? (how === "refused" ? "fail" : "end") : n === 3 ? "hang" : plain));
-    server.use(ev.handler);
-    render(<SourceWaitNotice client={testClient()} loc={ABOUT} streamQuietMs={300} streamOpenMs={300} listenAgainMs={100} now={() => clock} />);
+    const s = scriptedEvents();
+    render(<SourceWaitNotice client={s.client} loc={ABOUT} streamQuietMs={60_000} listenAgainMs={1} now={() => clock} />);
+    await waitFor(() => expect(s.attempts()).toBe(1));
+    act(() => {
+      s.at(1).open();
+      s.at(1).frame("library.state", { ...OPEN, sourceWait: WAIT, libraryFolder: FOLDER });
+    });
     await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
     const seen = regionHistory();
-    // Long silent by the clock: only the count can keep L2 away.
-    clock += 600_000;
-    await waitFor(() => expect(ev.attempts()).toBe(4), { timeout: 5000 });
-    await tick(100);
-    expect(seen).toEqual([L1_TEXT, ""]);
+    // 1: given up at its quiet limit (one no-answer; L1 stays).
+    clock += 60_000;
+    act(() => s.at(1).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(2));
+    expect(region().textContent).toBe(L1_TEXT);
+    // 2: refused, or opened and ended: everything is cleared.
+    act(() => {
+      if (how === "refused") s.at(2).refuse();
+      else {
+        s.at(2).open();
+        s.at(2).end();
+      }
+    });
+    await waitFor(() => expect(s.attempts()).toBe(3));
     expect(region().textContent).toBe("");
+    // 3: not opened within its limit, long after anything was heard. Had the count not started again, this would be
+    // the second no-answer in a row, past the minute: L2. It is the first: nothing is said.
+    clock += 600_000;
+    act(() => s.at(3).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(4));
+    expect(region().textContent).toBe("");
+    expect(seen).toEqual([L1_TEXT, ""]);
+    // 4: also unanswered: now two in a row, past the minute: L2 (the count was running again).
+    act(() => s.at(4).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(5));
+    expect(region().textContent).toBe(L2_TEXT);
   });
 });
