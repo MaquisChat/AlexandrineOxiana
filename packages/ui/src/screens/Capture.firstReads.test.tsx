@@ -270,7 +270,7 @@ describe("Capture: an event stream that does not open within the limit is tried 
     expect(events.signals[0]!.aborted).toBe(false);
   });
 
-  it("R641 D2: a stream that opens and then delivers nothing for `streamQuietMs` (not even a keep-alive) is cancelled and opened afresh; the notice does not come (an opening starts the count again)", async () => {
+  it("R641 D2: a stream that opens and then delivers nothing for `streamQuietMs` (not even a keep-alive) is cancelled and opened afresh; the notice does not come (a stream open and silent to its limit proved itself, so the count starts again: FR-772)", async () => {
     const events = holding("/events", () => false);
     const m = mockCapture({ extra: [events.handler] });
     show(m, { streamQuietMs: 300 });

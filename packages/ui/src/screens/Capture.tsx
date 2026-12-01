@@ -38,7 +38,8 @@ import {
   type DownloadQuality,
 } from "@ao/shared";
 import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
-import { FIRST_READ_TIMEOUT_MS, isUnreachable, oneNoAnswerSentence, readWithin } from "../api/firstRead";
+import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, oneNoAnswerSentence, readWithin } from "../api/firstRead";
+import { backgroundProgress } from "../api/background";
 import {
   applyProgress,
   BROWSERS,
@@ -672,18 +673,28 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
     const ctl = new AbortController();
     let stop = false;
     (async () => {
+      // FR-772 (R658, R659, R707, as the import's run step): the tries in a row that did not prove themselves. A
+      // connection proves itself by delivering an event of this project that the screen follows (`capture.progress`, or
+      // the work lines' `background.progress`), or by staying open at least its quiet limit, silent or carrying the
+      // service's keep-alives (every 25 s, so a healthy idle connection is never silent to the limit). Any other event
+      // proves nothing (the service's `library.state`, sent at every opening; another project's); nor does an opening
+      // alone, nor a connection that drops before the limit.
       let tries = 0;
       let attempts = 0;
       while (!stop) {
         // FR-756: at an opening after a try that failed, dropped or did not open in time, the first reads still out or
         // unanswered are made again, without waiting for an event.
         const again = attempts++ > 0;
+        let opened = false;
+        let openedAt = 0;
+        let proved = false;
         try {
           const onOpen = () => {
+            opened = true;
+            openedAt = Date.now();
             feed.opened();
             connected.current = true;
             conn.current++;
-            tries = 0; // a working connection starts the count again (review M4)
             if (live.current) setLost(false);
             // Read the queues now: with the stream open, nothing published from here on is missed.
             void readQueues();
@@ -694,21 +705,26 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
             if (stop) return;
             feed.event(ev);
             const e = captureProgress(ev, projectId);
+            if (e || backgroundProgress(ev, projectId)) proved = true;
             if (e) onProgress(e);
           }
-        } catch {
-          // ended, failed, or did not open in time (FR-756): try again below
+        } catch (err) {
+          // ended, failed, or did not open in time (FR-756): try again below. Once open, the client's "did not answer in
+          // time" is only its quiet limit: the stream was open and silent to it.
+          if (opened && isNoAnswerInTime(err)) proved = true;
         }
+        // R707: it stayed open at least the quiet limit, whatever ended it.
+        if (opened && Date.now() - openedAt >= streamQuietMs) proved = true;
         if (stop || ctl.signal.aborted) return;
         // The stream ended: whatever is published until it is back is missed by every running queue.
         connected.current = false;
         conn.current++;
         if (live.current) setQueues((qs) => qs.map(markGap));
-        if (tries >= RECONNECTS) {
+        if (proved) tries = 0;
+        else if (tries++ >= RECONNECTS) {
           if (live.current) setLost(true);
           return;
         }
-        tries++;
         await new Promise((r) => setTimeout(r, RECONNECT_DELAY_MS));
       }
     })();

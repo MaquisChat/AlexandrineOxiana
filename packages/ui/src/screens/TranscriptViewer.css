@@ -12,6 +12,70 @@
   border-radius: 6px;
 }
 
+/*
+ * FR-775 (R696): the Recording region keeps its height whatever the player's phase (opening, reconnecting, playing,
+ * given up), so the segments below it never move under the pointer. A video takes a fixed shape (its recording is
+ * letterboxed in it) and the player's words are laid over its top; an audio player keeps below it a strip of a fixed
+ * height (7rem, so it grows with the text size) for its words.
+ * R707: the words never leave that box, and "Try the recording again" is always in view: the words are a column whose
+ * sentence alone scrolls if the box is too small for it, with the button kept below it.
+ */
+.ao-tx__player {
+  position: relative;
+}
+
+.ao-tx__player--video .ao-tx__media {
+  aspect-ratio: 16 / 9;
+  height: auto;
+  object-fit: contain;
+}
+
+.ao-tx__player-note {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.ao-tx__player--video .ao-tx__player-note {
+  position: absolute;
+  inset: var(--space-2) var(--space-2) auto;
+  max-height: calc(100% - 2 * var(--space-2));
+  padding: var(--space-2);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.ao-tx__player--video .ao-tx__player-note:empty {
+  display: none;
+}
+
+.ao-tx__player--audio .ao-tx__player-note {
+  height: 7rem;
+}
+
+/* The given-up state's sentence and button, one above the other: the sentence gives way, the button never does. */
+.ao-tx__player-note > .ao-row {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  min-height: 0;
+}
+
+.ao-tx__player-note p {
+  min-height: 0;
+  margin: 0;
+  overflow-y: auto;
+}
+
+.ao-tx__player-note button {
+  flex: none;
+}
+
+.ao-tx__player--audio .ao-tx__player-note > :first-child {
+  margin-top: var(--space-2);
+}
+
 .ao-tx__toolbar {
   display: flex;
   flex-wrap: wrap;

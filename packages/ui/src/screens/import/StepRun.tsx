@@ -84,19 +84,23 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
     (async () => {
       // On arrival: the batch may already be paused or over (R115 minor).
       if (await recheck()) return;
-      // R658, R659: the tries in a row that did not prove themselves. A connection proves itself by delivering a progress
-      // event of this batch, or by staying open and silent to its quiet limit. Any other event (the service's opening
-      // `library.state`, another batch's) proves nothing; nor does a stream that closes at once, or never opens.
+      // R658, R659, R707: the tries in a row that did not prove themselves. A connection proves itself by delivering a
+      // progress event of this batch, or by staying open at least its quiet limit, silent or carrying the service's
+      // keep-alives (every 25 s, so a healthy idle connection is never silent to the limit). Any other event (the
+      // service's opening `library.state`, another batch's) proves nothing; nor does a stream that drops before the
+      // limit, or never opens.
       let tries = 0;
       while (!stop && !over.current) {
         let failure: unknown;
         let opened = false;
+        let openedAt = 0;
         let proved = false;
         try {
           // A batch that ended before the stream opened would never send its last event: check once open. FR-756 (R597):
           // a stream not opened within `streamOpenMs` is closed and tried afresh below.
           const onOpen = () => {
             opened = true;
+            openedAt = Date.now();
             void recheck();
           };
           for await (const e of client.events({ signal: ctl.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
@@ -118,6 +122,8 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
           // Once open, the client's "did not answer in time" is only its quiet limit: the stream was open and silent to it.
           if (opened && isNoAnswerInTime(err)) proved = true;
         }
+        // R707: it stayed open at least the quiet limit, whatever ended it.
+        if (opened && Date.now() - openedAt >= streamQuietMs) proved = true;
         if (stop || ctl.signal.aborted || over.current) return;
         // The stream ended while the batch had not: check, then follow it again.
         if (await recheck()) return;

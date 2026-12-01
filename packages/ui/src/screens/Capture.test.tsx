@@ -7,6 +7,7 @@ import { http } from "msw";
 import { ANON_RULES, BASE, errorResponse, exampleEstimate, mockCapture, P1, P2, server, STRICT_RULES, type CaptureSetup } from "../test/captureService";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
 import { Capture, CaptureRoute } from "./Capture";
+import { STREAM_QUIET_TIMEOUT_MS } from "../api/client";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
@@ -608,13 +609,127 @@ describe("Capture screen — progress", () => {
     expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
   });
 
+  /** FR-772 (R707): the open stream is kept for `ms` of the (fake) clock, with the service's keep-alive every 25 s. */
+  const keptOpen = async (m: ReturnType<typeof mockCapture>, ms: number) => {
+    for (let t = 25_000; t <= ms; t += 25_000) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25_000);
+        m.keepAlive();
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms % 25_000);
+    });
+  };
+
   it("keeps reconnecting over the screen's life when each reconnection works (review M4)", async () => {
+    // FR-772 (R707): a reconnection "works" when it stayed open the screen's quiet limit (60 s), here with the
+    // service's keep-alives only, as on an idle project; then it drops.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const { m } = await setup();
     for (let i = 0; i < 4; i++) {
+      await keptOpen(m, STREAM_QUIET_TIMEOUT_MS);
       await act(async () => m.closeStreams());
       await waitFor(() => expect(m.streams()).toBe(1));
     }
     expect(screen.queryByText(/Progress updates are not available right now/)).toBeNull();
+  });
+
+  describe("FR-772 (R658, R659): the tries in a row start again only after a connection that proved itself", () => {
+    const LOST = /Progress updates are not available right now/;
+    const opens = (m: ReturnType<typeof mockCapture>) => m.calls.filter((c) => c.path === "/events").length;
+    /** The n-th opening has reached the screen: it sent the opening's read of the queues (its `onOpen`). */
+    const openedFor = async (m: ReturnType<typeof mockCapture>, n: number) => {
+      await waitFor(() => expect(opens(m)).toBe(n));
+      await waitFor(() => expect(m.streams()).toBe(1));
+      await waitFor(() => expect(m.calls.filter((c) => c.path === `/projects/${P1}/captures`).length).toBe(n));
+    };
+    /** What the real service sends at every opening, and an event of another project: neither proves anything. */
+    const unproved = async (m: ReturnType<typeof mockCapture>) => {
+      await act(async () => {
+        m.emit("library.state", { mode: "read-write", integrity: "ok", projectWarnings: [] });
+        m.emit("capture.progress", { queueId: "q9", projectId: P2, done: 0, total: 1, finished: false });
+        m.closeStreams();
+      });
+    };
+
+    it("a stream that opens, says only the library's state and closes, again and again, ends in the notice after the allowed tries; no further stream is opened", async () => {
+      const { m } = await setup();
+      await openedFor(m, 1);
+      await unproved(m);
+      await openedFor(m, 2);
+      await unproved(m);
+      await openedFor(m, 3);
+      await unproved(m);
+      await screen.findByText(LOST);
+      expect(opens(m)).toBe(3);
+      expect(m.streams()).toBe(0);
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    });
+
+    // FR-772 (R707): what the real service sends on an idle project is its opening `library.state` and then a keep-alive
+    // every 25 s, so a healthy connection is never silent to the quiet limit (60 s).
+    it("connections held open past the quiet limit with the service's keep-alives, then dropped, more times than the allowed tries, never end in the notice: each is opened again", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { m } = await setup();
+      for (const n of [1, 2, 3, 4, 5]) {
+        await openedFor(m, n);
+        await act(async () => m.emit("library.state", { mode: "read-write", integrity: "ok", projectWarnings: [] }));
+        await keptOpen(m, STREAM_QUIET_TIMEOUT_MS + 15_000);
+        expect(m.streams()).toBe(1); // the keep-alives kept it open: the client did not give it up
+        await act(async () => m.closeStreams());
+      }
+      await openedFor(m, 6);
+      expect(screen.queryByText(LOST)).toBeNull();
+    });
+
+    it("connections that carry only the library's state and a keep-alive and drop before the quiet limit, again and again, end in the notice after the allowed tries", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { m } = await setup();
+      for (const n of [1, 2, 3]) {
+        await openedFor(m, n);
+        expect(screen.queryByText(LOST)).toBeNull();
+        await act(async () => m.emit("library.state", { mode: "read-write", integrity: "ok", projectWarnings: [] }));
+        await keptOpen(m, STREAM_QUIET_TIMEOUT_MS - 10_000);
+        await act(async () => m.closeStreams());
+      }
+      await screen.findByText(LOST);
+      expect(opens(m)).toBe(3);
+      expect(m.streams()).toBe(0);
+    });
+
+    it.each([
+      ["a capture event of this project", (m: ReturnType<typeof mockCapture>) => m.emit("capture.progress", { queueId: "qx", projectId: P1, done: 0, total: 1, finished: false })],
+      ["a downloads-and-transcriptions event of this project", (m: ReturnType<typeof mockCapture>) => m.emit("background.progress", { projectId: P1, transcriptions: idleList(P1) })],
+    ])("a stream that delivers %s and then closes starts the count again: the full number of tries is needed again", async (_name, prove) => {
+      const { m } = await setup();
+      await openedFor(m, 1);
+      await unproved(m);
+      await openedFor(m, 2);
+      await unproved(m);
+      await openedFor(m, 3);
+      await act(async () => {
+        prove(m);
+        m.closeStreams();
+      });
+      // Three more tries that prove nothing before the notice.
+      for (const n of [4, 5, 6]) {
+        await openedFor(m, n);
+        expect(screen.queryByText(LOST)).toBeNull();
+        await unproved(m);
+      }
+      await screen.findByText(LOST);
+      expect(opens(m)).toBe(6);
+    });
   });
 
   it("an unknown outcome code gets a safe sentence", async () => {

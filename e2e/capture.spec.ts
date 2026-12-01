@@ -383,6 +383,180 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
     });
   });
 
+  /**
+   * FR-775 (R695, R696, R707): the player's phases (opening, reconnecting twice, given up with its alert) are reached in
+   * turn by holding every media ticket, and the first segment's "Edit" is measured in each and at every frame between:
+   * it never moves. First in the default window; then at a narrow width (420 px) and the app's largest text size
+   * (150 %, set as the appearance setting sets it), where in the given-up state "Try the recording again" lies inside
+   * the recording's box, is seen at its centre without scrolling anything, and takes focus; and the player's words never
+   * leave that box. The transcript is then opened again in that window and its phases measured the same way.
+   * The audio player is reached by the same captured file, its recorded type read by the screens as audio (`audio/mp4`):
+   * the player chooses its element by that type alone.
+   */
+  async function recordingHoldsStill(page: Page, app: AppHarness, kind: "video" | "audio") {
+    const library = "Player library";
+    const { projectId } = await libraryWithProject(app, page, { library, project: "Market study" });
+    const fakes = fakesOf(app);
+
+    let video: SourceRecord | undefined;
+    await test.step("set-up: the video is captured and transcribed with the tiny model (the fake one)", async () => {
+      await fakes.installSpeechModel("tiny");
+      await allowCapture(page, library);
+      await openCapture(page, library);
+      await page.getByRole("textbox", { name: "Links, one per line" }).fill(YT_LINK);
+      await page.getByRole("radio", { name: "Transcribe", exact: true }).check();
+      await page.getByRole("combobox", { name: "Transcription model" }).selectOption("tiny");
+      await page.getByRole("button", { name: "Capture links" }).click();
+      await expect
+        .poll(
+          async () => {
+            video = (await storedSources(app, projectId)).find((s) => s.source.identifiers.platform === "youtube");
+            return !!video?.assets.some((a) => a.role === "derived" && a.kind === "transcript");
+          },
+          { message: "the video is stored with a transcript", timeout: 60_000 },
+        )
+        .toBe(true);
+      await page.getByRole("link", { name: "Back to library" }).click();
+    });
+
+    const isSource = (u: URL) => u.pathname === `/projects/${projectId}/sources/${video!.source.id}`;
+    if (kind === "audio") {
+      // The source as the service sends it, with its recording's type read as audio.
+      await page.route(isSource, async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        const res = await route.fetch();
+        const body = (await res.json()) as { assets: Array<Record<string, unknown>> };
+        for (const a of body.assets) if (a.role === "original" && a.kind === "video") Object.assign(a, { kind: "audio", mime: "audio/mp4" });
+        await route.fulfill({ response: res, json: body });
+      });
+    }
+
+    // Every media ticket the player asks for is held until the test lets it through, so each phase of the player
+    // (opening, reconnecting twice, given up) is reached in turn and measured while it lasts.
+    const held: Array<() => void> = [];
+    const isTicket = (u: URL) => u.pathname.endsWith("/media-ticket");
+    await page.route(isTicket, async (route) => {
+      await new Promise<void>((r) => held.push(r));
+      // A ticket let through only as the test ends (its page may be closing) is not this test's concern.
+      await route.continue().catch(() => {});
+    });
+    try {
+      const region = page.getByRole("region", { name: "Recording" });
+      const firstEdit = page.getByRole("list", { name: "Transcript segments" }).getByRole("listitem").first().getByRole("button", { name: /^Edit segment at / });
+      const retry = region.getByRole("button", { name: "Try the recording again" });
+      /** The first segment's "Edit", its top in the page. */
+      const top = () => firstEdit.evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+
+      /** From "Opening the recording…" (the `first`-th ticket held) to the alert: the Edit's top in each phase and at every frame. */
+      const phases = async (first: number) => {
+        await expect.poll(() => held.length).toBe(first);
+        await expect(region.getByText("Opening the recording…")).toBeVisible();
+        const before = await top();
+        // Between the measured phases the player is briefly "ready" (no words at all): every frame's position is kept.
+        await firstEdit.evaluate((el) => {
+          const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+          w.aoTops = [];
+          w.aoSampling = true;
+          const sample = () => {
+            if (!w.aoSampling) return;
+            if (el.isConnected) w.aoTops.push(el.getBoundingClientRect().top + window.scrollY);
+            requestAnimationFrame(sample);
+          };
+          requestAnimationFrame(sample);
+        });
+        const during: number[] = [];
+        for (const n of [first + 1, first + 2]) {
+          await test.step(`the recording cannot be played: the player reconnects it (ticket ${n}); the Edit has not moved`, async () => {
+            held[n - 2]!();
+            await expect.poll(() => held.length).toBe(n);
+            await expect(region.getByText("Reconnecting the recording…")).toBeVisible();
+            during.push(await top());
+          });
+        }
+        await test.step("it gives up with its alert and “Try the recording again”; the Edit has still not moved, at any frame", async () => {
+          held[first + 1]!();
+          await expect(region.getByRole("alert")).toContainText("The recording could not be played");
+          await expect(retry).toBeVisible();
+          const after = await top();
+          const frames = await page.evaluate(() => {
+            const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+            w.aoSampling = false;
+            return w.aoTops;
+          });
+          expect(frames.length).toBeGreaterThan(0);
+          expect({ during, after, frames: [...new Set(frames)] }).toEqual({ during: [before, before], after: before, frames: [before] });
+        });
+      };
+
+      /**
+       * In the given-up state: what is wrong with "Try the recording again" and the player's words (none: []). The box
+       * is the video itself, or the audio player (its element and the strip kept below it). The player is brought into
+       * the window by scrolling the page only; nothing inside the player is scrolled.
+       */
+      const givenUpProblems = () =>
+        retry.evaluate((b: HTMLElement, kind) => {
+          const out: string[] = [];
+          const player = b.closest<HTMLElement>(".ao-tx__player")!;
+          const media = player.querySelector<HTMLElement>(kind)!;
+          if (!media) out.push(`no ${kind} element`);
+          const note = b.closest<HTMLElement>(".ao-tx__player-note")!;
+          window.scrollTo(0, window.scrollY + player.getBoundingClientRect().top - 8);
+          const box = (kind === "video" ? media : player).getBoundingClientRect();
+          const inside = (r: DOMRect) => r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5 && r.left >= box.left - 0.5 && r.right <= box.right + 0.5;
+          const at = (r: DOMRect) => `${Math.round(r.top)}-${Math.round(r.bottom)} × ${Math.round(r.left)}-${Math.round(r.right)}`;
+          const r = b.getBoundingClientRect();
+          if (!inside(note.getBoundingClientRect())) out.push(`the words ${at(note.getBoundingClientRect())} leave the box ${at(box)}`);
+          if (!inside(r)) out.push(`the button ${at(r)} is outside the box ${at(box)}`);
+          const n = note.getBoundingClientRect();
+          if (r.top < n.top - 0.5 || r.bottom > n.bottom + 0.5) out.push(`the button ${at(r)} is not in view in its words ${at(n)}`);
+          const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+          if (!hit || !(hit === b || b.contains(hit))) out.push(`at the button's centre: ${hit ? `${hit.tagName}.${hit.className}` : "nothing"}`);
+          b.focus();
+          if (document.activeElement !== b) out.push("the button does not take focus");
+          return out;
+        }, kind);
+
+      /** The transcript opened from the library's list: a new player, which asks for its first ticket at once. */
+      const openTranscript = async () => {
+        await page.getByRole("table", { name: "Sources" }).getByRole("button", { name: YT_TITLE, exact: true }).click();
+        await page.getByRole("region", { name: "Source details" }).getByRole("link", { name: "Open the transcript" }).click();
+        await expect(page.getByRole("heading", { level: 1, name: `Transcript: ${YT_TITLE}` })).toBeVisible();
+        await expect(firstEdit).toBeVisible();
+        await expect(region.locator(kind)).toHaveCount(1);
+      };
+      await test.step(`in the default window: the transcript opens while the recording is being opened (an ${kind} player)`, async () => {
+        await openTranscript();
+        await phases(1);
+        expect(await givenUpProblems()).toEqual([]);
+      });
+      await test.step("at 420 px and the largest text size (150 %), given up: “Try the recording again” is in the box, seen and focusable", async () => {
+        await page.setViewportSize({ width: 420, height: 800 });
+        await page.evaluate(() => document.documentElement.style.setProperty("--text-scale", "1.5"));
+        await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe("24px");
+        await expect.poll(givenUpProblems).toEqual([]);
+      });
+      // Opened again (not by "Try the recording again": WebKit's element does not report the second failure after it).
+      await test.step("in that window, the transcript opened again: through its phases nothing moves, and given up the button is again in the box", async () => {
+        await page.getByRole("link", { name: "Back to library" }).click();
+        await openTranscript();
+        await phases(4);
+        expect(await givenUpProblems()).toEqual([]);
+      });
+    } finally {
+      await page.unroute(isTicket);
+      if (kind === "audio") await page.unroute(isSource);
+      held.forEach((r) => r());
+    }
+  }
+
+  test("FR-775 (R695, R696): while the player opens the video's recording, retries it and gives up with its alert, nothing below the Recording region moves", async ({ page, app }) => {
+    await recordingHoldsStill(page, app, "video");
+  });
+
+  test("FR-775 (R707): the same for an audio recording: its strip keeps the player's words, and “Try the recording again” is in it, seen and focusable", async ({ page, app }) => {
+    await recordingHoldsStill(page, app, "audio");
+  });
+
   test("scenario 10: a profile captured twice with no maximum number of items (R43); the post missing the second time is shown as no longer available at its source (D17, Task 69), and nothing is deleted", async ({ page, app }) => {
     const run = await captureProfileTwice(page, app);
     // The mark's words, with the date the library stored in firstNoticedAt, in the app's medium date

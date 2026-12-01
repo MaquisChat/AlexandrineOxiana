@@ -384,31 +384,36 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
   }, [projectId, sourceId, asset.id, control]);
 
   const Element = isVideo(asset) ? "video" : "audio";
+  // FR-775 (R696): the player takes the same room in every phase, so nothing below it moves while it opens, renews or
+  // gives up. A video keeps a fixed shape and its words are laid over its top; an audio player keeps a strip below it
+  // as tall as the longest of its words needs (TranscriptViewer.css).
   return (
-    <div className="ao-tx__player">
+    <div className={`ao-tx__player ao-tx__player--${Element}`}>
       <Element key={asset.id} ref={elRef as never} controls preload="metadata" aria-label={label} className="ao-tx__media" />
-      {phase.kind === "loading" && (
-        <p className="ao-muted" role="status">
-          Opening the recording…
-        </p>
-      )}
-      {phase.kind === "renewing" && (
-        <p className="ao-muted" role="status">
-          Reconnecting the recording…
-        </p>
-      )}
-      {phase.kind === "failed" && (
-        <div className="ao-row">
-          <p className="ao-error" role="alert">
-            {phase.message}
+      <div className="ao-tx__player-note">
+        {phase.kind === "loading" && (
+          <p className="ao-muted" role="status">
+            Opening the recording…
           </p>
-          {phase.retry && (
-            <button type="button" onClick={() => retryRef.current?.()}>
-              {RETRY}
-            </button>
-          )}
-        </div>
-      )}
+        )}
+        {phase.kind === "renewing" && (
+          <p className="ao-muted" role="status">
+            Reconnecting the recording…
+          </p>
+        )}
+        {phase.kind === "failed" && (
+          <div className="ao-row">
+            <p className="ao-error" role="alert">
+              {phase.message}
+            </p>
+            {phase.retry && (
+              <button type="button" onClick={() => retryRef.current?.()}>
+                {RETRY}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
