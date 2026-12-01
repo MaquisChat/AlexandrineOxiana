@@ -81,7 +81,7 @@ import {
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractMetadata } from "../../extract/index.js";
 import type { IndexDb } from "../../index/db.js";
-import { LookupCancelledError, forgetSensitiveIfLocked, lookupContextFor, providerAllowed, type HttpClient, type LookupContext } from "../../lookup/index.js";
+import { LookupCancelledError, TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../../lookup/index.js";
 import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError, isLockedRefusal } from "../../repo/errors.js";
 import type { CreateSourceOptions, SourceInputFile } from "../../repo/sources.js";
 import { storeRequest } from "../../repo/sources.js";
@@ -121,6 +121,7 @@ import {
   appendJournal,
   itemKeyHash,
   runListeners,
+  rememberUnsavedStop,
   unsavedStops,
   batchDirs,
   countOutcomes,
@@ -441,6 +442,11 @@ export interface BatchProgress {
   total?: number;
   /** The item being worked on (its key: a path relative to the import's root). */
   current?: string;
+  /**
+   * FR-693: the source is reading its list before its first item (`ScanContext.listing`): the entries read so far. Only
+   * on the events sent meanwhile (a batch that is not a resume: R433), never with a total.
+   */
+  listing?: number;
 }
 
 export interface BatchCounts {
@@ -829,6 +835,15 @@ class Run {
   /** Journal lines of items that stored nothing, written with the next change. */
   private pending: JournalEntry[] = [];
   private readonly latest: Map<string, JournalEntry>;
+  /**
+   * FR-654 M3: keys of a resumed batch's items that failed before (their newest line `failed`, nothing stored): not passed
+   * by but tried again, once in this run (each leaves the set when it is taken up); one that fails again keeps its new line.
+   */
+  private readonly retry = new Set<string>();
+  /** Whether this run passes the item by: its line is in the journal and it is not a failed item to be tried again. */
+  private passes(key: string): boolean {
+    return this.latest.has(key) && !this.retry.has(key);
+  }
   private readonly createdIds: Set<string>;
   private readonly denies = new Map<string, number>();
   /** FR-512: this run was stopped by a rules refusal. */
@@ -901,6 +916,8 @@ class Run {
     private readonly reserve: number = spaceMargin(0),
   ) {
     this.latest = latestByKey(journal);
+    // FR-654 M3: a resumed batch's items whose newest line is `failed` (and stored nothing) are tried again, once.
+    for (const [key, e] of this.latest) if (e.outcome === "failed" && !e.sourceId) this.retry.add(key);
     this.createdIds = createdIdsOf(rec, this.latest);
     this.workName = `batch-${rec.id}`;
     this.done = new Promise((res, rej) => {
@@ -1015,6 +1032,33 @@ class Run {
     if (!this.rec.notes.includes(text)) this.rec.notes.push(text);
   }
 
+  /** FR-660: the fingerprint (governance.yaml's SHA-256) of the rules `this.lookup` was built from; undefined when unread. */
+  private lookupRules: string | undefined;
+
+  /**
+   * The run's look-up context, built from the project's rules as they are now (with the project's lock stop), and the
+   * rules' fingerprint read BEFORE them (rules changed in between are caught by the next check). R379 (ii): the report
+   * says once that title searches were withheld because the project holds identifiable data.
+   */
+  private async buildLookup(): Promise<LookupContext> {
+    this.lookupRules = (await this.repo.getGovernance(this.projectId).catch(() => undefined))?.sha256;
+    const lookup: LookupContext = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), ...(this.lockStop ? { signal: this.lockStop } : {}) };
+    this.lookup = lookup;
+    if (titlesWithheld(lookup)) this.note(TITLES_WITHHELD_NOTE);
+    return lookup;
+  }
+
+  /**
+   * FR-660 (R385 a): before each item's look-ups, the context is built again when the rules' fingerprint has changed (a
+   * project switched to "holds identifiable data" mid-run makes no more title searches from the next item on). Rules that
+   * cannot be read now are a change too: the context built from them allows nothing (fail closed).
+   */
+  private async currentLookup(): Promise<LookupContext | null> {
+    if (!this.lookup) return null;
+    const now = (await this.repo.getGovernance(this.projectId).catch(() => undefined))?.sha256;
+    return now !== undefined && now === this.lookupRules ? this.lookup : this.buildLookup();
+  }
+
   async run(): Promise<void> {
     active.add(this.rec.id);
     // A review decision on one of this run's items supersedes the outcome it recorded.
@@ -1034,15 +1078,13 @@ class Run {
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
       const lockStop = this.repo.lockStopOf(this.projectId);
-      this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: lockStop };
+      this.lockStop = lockStop;
+      await this.buildLookup();
       // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
       const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
       // FR-780 (R715): the same stop lets go at once of a read of a file before the change (a cancel, the lock).
       this.atOnce = scanStop;
-      this.lockStop = lockStop;
       if (process.env.NODE_ENV === "test") bulkRunTest.atOnce = scanStop;
-      // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
-      if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
       // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
       // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
@@ -1079,7 +1121,8 @@ class Run {
       // R433: a resumed batch (its journal holds entries) sends no opening event: it would say "0 of y" until the
       // source reaches the items it passes by. Its first event is the one sent when the total is told, or its first
       // item's, so the screen says "Starting…" meanwhile. A batch that is not a resume opens with this event.
-      if (this.latest.size === 0) this.feed.emit(progress());
+      const fresh = this.latest.size === 0;
+      if (fresh) this.feed.emit(progress());
       let knownIds: ReadonlySet<string> | undefined;
       const scan = this.adapter.scan(scanStop, {
         workDir: () => this.ensureWorkDir(),
@@ -1089,7 +1132,7 @@ class Run {
         // R426 a: the first time it is passed by, it counts as done (an adapter may yield nothing for it), so a
         // resumed batch's "x of y" counts the whole batch. No event here: the next one carries the count.
         skip: (key) => {
-          if (!this.latest.has(key)) return false;
+          if (!this.passes(key)) return false;
           if (!seenKeys.has(key) && !passedBy.has(key)) {
             passedBy.add(key);
             done++;
@@ -1100,6 +1143,12 @@ class Run {
           if (!Number.isSafeInteger(n) || n < 0) return;
           total = n;
           this.feed.emit(progress());
+        },
+        // FR-693: the source says it is reading its list (a batch that is not a resume only: a resume's events never go
+        // below what its journal holds, R433), until it tells its total or yields its first item.
+        listing: (n) => {
+          if (!fresh || total !== undefined || done > 0 || !Number.isSafeInteger(n) || n < 0) return;
+          this.feed.emit({ done: 0, listing: n });
         },
         ...(this.adapter.incremental ? { knownIds: () => (knownIds ??= new Set(this.known.keys())), fileKnown: (id, att, v) => this.fileKnown(id, att, v) } : {}),
       });
@@ -1115,16 +1164,20 @@ class Run {
           }
           seenKeys.add(item.key);
           // Gone at its source (Zotero): marked in `item` (Z5); like any item, passed by when this batch has its line.
-          if (!item.gone && !this.latest.has(item.key) && this.recovered.size) {
+          if (!item.gone && !this.passes(item.key) && this.recovered.size) {
             // Resume guard: a source of this batch for this item exists although its line was lost.
             const sid = this.recovered.get(itemKeyHash(this.rec.secret!, item.key));
-            if (sid) this.latest.set(item.key, this.queue({ key: item.key, outcome: "created", sourceId: sid }));
+            if (sid) {
+              this.retry.delete(item.key);
+              this.latest.set(item.key, this.queue({ key: item.key, outcome: "created", sourceId: sid }));
+            }
           }
-          if (this.latest.has(item.key)) {
+          if (this.passes(item.key)) {
             if (!passedBy.has(item.key)) done++; // counted already when the adapter passed it by (R426 a)
             continue;
           }
           if (this.cancelled) break;
+          this.retry.delete(item.key); // FR-654 M3: tried again once, now
           this.feed.emit(progress(item.key));
           const entry = await this.item(item, dedupe, watchdog);
           if (entry) this.latest.set(entry.key, entry); // queued items are recorded when their group is stored
@@ -1207,9 +1260,9 @@ class Run {
       // run was in the air, its late answer is not kept in memory.
       forgetSensitiveIfLocked(this.repo, this.deps.http, this.projectId);
       await watchdog.close();
-      await this.cleanup();
     }
     if (state === "paused" && this.suspending) {
+      await this.cleanup();
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
       this.feed.end();
@@ -1218,8 +1271,14 @@ class Run {
     }
     endNotes(this.rec, this.latest, watchdog.disabled);
     try {
-      // R721: the store of the group in hand after a cancel carries the cancel too (its copies under the stall rule).
-      await withSourceStop(this.ownStop, () => this.flush()).catch(() => {});
+      try {
+        // R721: the store of the group in hand after a cancel carries the cancel too (its copies under the stall rule).
+        await withSourceStop(this.ownStop, () => this.flush()).catch(() => {});
+      } finally {
+        // FR-701 (iv): the work folder goes only once the group in hand is stored: its items' files (a Zotero Web
+        // download) are in it, and a scan that stopped the run (a full disk, a cancel) left them queued.
+        await this.cleanup();
+      }
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
     } catch (err) {
@@ -1228,8 +1287,10 @@ class Run {
       // "running" (shown as interrupted, resumable). The run's answer says no more than that: it stopped, resumable.
       if (err instanceof LibraryClosedError && state !== "failed") state = "paused";
       // R413 b, c: the report still says why the batch stopped (kept in memory until the record is saved again).
+      // FR-701 (iii): not once the library is closing (its close drops what is kept of it), nor for a locked project.
       const stop = this.rec.notes.find((n) => STOPPED_NOTE.test(n));
-      if (stop) unsavedStops.set(this.rec.id, stop);
+      const lib = repoLibrary(this.repo);
+      if (stop && !isClosed(lib)) rememberUnsavedStop(this.rec.id, stop, this.projectId, lib.id, this.lockStop ?? this.repo.lockStopOf(this.projectId));
     } finally {
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
@@ -1781,6 +1842,7 @@ class Run {
     const primaryFile = kept[0];
     const name = names[0] ? basename(names[0]) : undefined;
     const userParsedName = name && watchdog.active ? (await watchdog.match(name)).parsed : undefined;
+    const lookup = await this.currentLookup();
     const resolveIt = async () =>
       resolveItem(
         {
@@ -1790,7 +1852,7 @@ class Run {
           ...(item.doubts?.length ? { doubts: item.doubts } : {}),
           ...(userParsedName ? { userParsedName } : {}),
         },
-        { projectId: this.projectId, patterns: [], lookup: this.lookup },
+        { projectId: this.projectId, patterns: [], lookup },
       );
     // FR-780 (R715): the sidecars and the file's metadata are one read, let go at once at a cancel or the lock. An item
     // without a file reads none (its lookups end at the lock as before).
@@ -2648,8 +2710,6 @@ function keptLabels(sf: SourceFile, keys: string[]): string[] {
   });
 }
 
-/** R379: the batch's note when title searches were withheld (the project holds identifiable data). */
-const TITLES_WITHHELD_NOTE = "Titles were not looked up online, because this project holds identifiable data. Look-ups by identifier (DOI, ISBN) are not affected.";
 const DELETED_NOTE = /^\d+ items? you deleted here (?:was|were) not re-imported/u;
 
 /** Task Z5: the note on items deleted in Zotero (the scan's, and this one, which counts what was marked). */
@@ -3237,6 +3297,8 @@ export async function dryRun(
     // FR-132 (R474 I1, M5): the wizard's summary of either Zotero import says what an import does not take away,
     // when an item would come in again (not before a first import).
     if ((adapter.kind === "zotero-local" || adapter.kind === "zotero-web") && (await anyImportedBefore(repo, projectId, adapter.kind, versionIds))) summary.notes.push(ZOTERO_NOTES.removalsKept(adapter.kind));
+    // FR-658: the run's note that title searches are withheld (the project holds identifiable data), on the same condition.
+    if (titlesWithheld(await lookupContextFor(repo, projectId, deps.http))) summary.notes.push(TITLES_WITHHELD_NOTE);
     await spaceOfScan(repo, projectId, adapter, summary, linkedBytes, opts.approveOutside, lockStop);
     if (lockStop.aborted) throw locked();
   } catch (err) {

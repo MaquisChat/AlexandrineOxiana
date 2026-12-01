@@ -44,6 +44,8 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
   const [done, setDone] = useState(0);
   const [total, setTotal] = useState<number | undefined>(undefined);
   const [paused, setPaused] = useState(false);
+  /** FR-693: entries of its list the source has read so far, while it reads it (before its first item). */
+  const [listing, setListing] = useState<number | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lost, setLost] = useState(false);
@@ -109,6 +111,8 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
             const d = e.data;
             if (typeof d.done === "number") setDone(d.done);
             if (typeof d.total === "number") setTotal(d.total);
+            // FR-693: only the events sent while the source reads its list carry it; any other ends that line.
+            setListing(typeof d.listing === "number" ? d.listing : undefined);
             if (d.state === "paused") setPaused(true);
             else if (d.state === "running") setPaused(false);
             if (ENDED.has(d.state)) {
@@ -176,7 +180,15 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
       </label>
       <p role="status">
         {paused ? "Paused. " : ""}
-        {total !== undefined ? `${fmt(done)} of ${fmt(total)} items` : done > 0 ? `${fmt(done)} ${done === 1 ? "item" : "items"} so far` : "Starting…"}
+        {listing !== undefined
+          ? listing > 0
+            ? `Reading the list… ${fmt(listing)} ${listing === 1 ? "entry" : "entries"} so far`
+            : "Reading the list…"
+          : total !== undefined
+            ? `${fmt(done)} of ${fmt(total)} items`
+            : done > 0
+              ? `${fmt(done)} ${done === 1 ? "item" : "items"} so far`
+              : "Starting…"}
       </p>
       {lost && (
         <div className="ao-import__warning" role="alert">

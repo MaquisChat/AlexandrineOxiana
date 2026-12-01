@@ -80,7 +80,9 @@ export type ZoteroSyncReason =
   /** R244 (b): `failed` — this link's unfinished batch could never be resumed and was ended (what came in stays); `note` holds the engine's sentence. */
   | "batch-ended"
   /** R295 (b): `failed` — the project's rules refused the sync (at a batch's start or its resumption); nothing was changed. */
-  | "rules-denied";
+  | "rules-denied"
+  /** R781: `failed` — the batch stopped because the disk is full (resumable: the next sync goes on with it). */
+  | "disk-full";
 
 export const ZOTERO_SYNC_REASONS: readonly ZoteroSyncReason[] = [
   "offline",
@@ -104,6 +106,7 @@ export const ZOTERO_SYNC_REASONS: readonly ZoteroSyncReason[] = [
   "changes-incomplete",
   "batch-ended",
   "rules-denied",
+  "disk-full",
 ];
 
 export type ZoteroSyncPause = "key-refused" | "library-gone" | "undone";

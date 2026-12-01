@@ -188,3 +188,30 @@ describe("resuming a Zotero Web batch (Z2)", () => {
     expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(5);
   });
 });
+
+describe("FR-693: a Zotero Web import says that it is reading the list", () => {
+  it("its events while the listing is read carry `listing` (the entries read so far), before the one with its total", async () => {
+    const libPath = join(tmp, "Lib");
+    expect((await call({ method: "POST", url: "/libraries", body: { path: libPath, name: "Lib" } })).status).toBe(200);
+    const pr = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: GOV, encryption: { enabled: false } } });
+    const pid = pr.json.project.id as string;
+    for (let i = 0; i < 150; i++) z.addItem(U, { itemType: "book", title: `Book ${i}` });
+    const events: Array<Record<string, unknown>> = [];
+    const off = svc.state.events.subscribe((e) => {
+      if (e.type === "import.progress") events.push(e.data as Record<string, unknown>);
+    });
+    const started = await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: ADAPTER } });
+    expect(started.status, started.body).toBe(200);
+    await svc.state.idle();
+    off();
+    const mine = events.filter((e) => e.batchId === started.json.batchId);
+    const listing = mine.filter((e) => e.listing !== undefined);
+    expect(listing.length).toBeGreaterThan(0);
+    for (const e of listing) expect(e).toMatchObject({ state: "running", done: 0 });
+    expect(listing.every((e) => typeof e.listing === "number" && e.total === undefined)).toBe(true);
+    expect(listing.map((e) => e.listing as number)).toEqual([...listing.map((e) => e.listing as number)].sort((a, b) => a - b));
+    const firstTotal = mine.findIndex((e) => e.total === 150);
+    expect(firstTotal).toBeGreaterThan(mine.indexOf(listing.at(-1)!));
+    expect(mine.slice(firstTotal).every((e) => e.listing === undefined)).toBe(true);
+  });
+});

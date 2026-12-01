@@ -26,9 +26,32 @@ export const activeBatches = new Set<string>();
 
 /**
  * R413 b, c: the stopping note of a batch whose record could not be saved when it stopped (the disk still full, or a
- * project that refuses every write), by batch id. In memory only: the report shows it until the record is saved again.
+ * project that refuses every write), by batch id, with its project and library. In memory only: the report shows it
+ * until the record is saved again. FR-701 (iii): it goes too when the batch is undone or cancelled, when its project is
+ * locked and when its library is closed (`rememberUnsavedStop`, `forgetUnsavedStops`), as FR-781's other memories.
  */
-export const unsavedStops = new Map<string, string>();
+export const unsavedStops = new Map<string, { note: string; projectId: string; libraryId: string }>();
+
+/** FR-701 (iii): the lock stops already told to drop their project's notes (each told once). */
+const unsavedAtLock = new WeakSet<AbortSignal>();
+
+/**
+ * Keeps a batch's stopping note (unsavedStops). `lockStop` is its project's lock stop (`Repo.lockStopOf`): a project
+ * already locked keeps nothing, and at its lock every note of it goes.
+ */
+export function rememberUnsavedStop(batchId: string, note: string, projectId: string, libraryId: string, lockStop: AbortSignal): void {
+  if (lockStop.aborted) return;
+  unsavedStops.set(batchId, { note, projectId, libraryId });
+  if (!unsavedAtLock.has(lockStop)) {
+    unsavedAtLock.add(lockStop);
+    lockStop.addEventListener("abort", () => forgetUnsavedStops((s) => s.projectId === projectId), { once: true });
+  }
+}
+
+/** FR-701 (iii): drops the stopping notes `which` picks (a project's at its lock, a library's at its close). */
+export function forgetUnsavedStops(which: (s: { projectId: string; libraryId: string }) => boolean): void {
+  for (const [id, s] of [...unsavedStops]) if (which(s)) unsavedStops.delete(id);
+}
 
 /** Runs in progress that want to hear about review decisions on their items (keeps their counts current). */
 export const runListeners = new Map<string, (line: JournalEntry) => void>();

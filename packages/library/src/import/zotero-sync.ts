@@ -56,8 +56,9 @@ import { isClosed } from "../library.js";
 import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
 import { projectEncrypted, repoLibrary, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret } from "../secrets.js";
-import { BOOKKEEPING, activeBatches, batchDirs, countOutcomes, findBatch, latestByKey, readBatchAt, readJournal, writeBatchRecord, type BatchRecord, type JournalEntry } from "./bulk/batch.js";
+import { BOOKKEEPING, activeBatches, batchDirs, countOutcomes, findBatch, latestByKey, readBatchAt, readJournal, unsavedStops, writeBatchRecord, type BatchRecord, type JournalEntry } from "./bulk/batch.js";
 import { BatchRefusedError, REASONS as BULK_REASONS, isBatchActive, resumeBatch, startBatch, type BatchCounts, type BatchHandle, type BatchResult, type BulkImportDeps } from "./bulk/run.js";
+import { DISK_FULL_NOTE } from "./bulk/space.js";
 import { ZoteroAccountError, checkZoteroKey, zoteroLibraryUnchanged, type ZoteroAccountReason } from "./zotero-web-account.js";
 import { ZOTERO_WEB_FILE_NOTES, ZOTERO_WEB_NOTES, ZOTERO_WEB_REASONS, finishZoteroWebRun, zoteroWebAdapter, zoteroWebSince, type ZoteroWebAdapter } from "./zotero-web.js";
 import {
@@ -553,8 +554,10 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
       if (closed) throw new Ending("stopped", "app-closed");
       if (o.signal.aborted) throw new Ending("stopped", stopReason(o.signal));
       const locked = (encrypted && !deps.repo.isUnlocked(link.projectId)) || rec?.notes.some((n) => /project was locked/u.test(n));
+      // R781: a batch the full disk stopped (its record's note, or the note kept in memory when the record could not be saved).
+      const diskFull = rec?.notes.includes(DISK_FULL_NOTE) || unsavedStops.get(result.batchId)?.note === DISK_FULL_NOTE;
       // FR-512 (R295 b): a batch the rules stopped in the middle of its run says so, as a refusal at its start does.
-      throw new Ending(locked ? "stopped" : "failed", locked ? "project-locked" : result.deniedByRules ? "rules-denied" : "error");
+      throw new Ending(locked ? "stopped" : "failed", locked ? "project-locked" : result.deniedByRules ? "rules-denied" : diskFull ? "disk-full" : "error");
     }
     if (result.state !== "finished") throw new Ending("failed", "error");
     if (detail.scanFailure !== undefined) {

@@ -1,7 +1,8 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { mockService, PSEUDONYMISING_GOVERNANCE, REPORT, server, SUMMARY, type ServiceSetup, B1, B7, P1 } from "../../test/importService";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
+import { http, HttpResponse } from "msw";
+import { mockService, PSEUDONYMISING_GOVERNANCE, REPORT, server, SUMMARY, type ServiceSetup, B1, B7, BASE, P1 } from "../../test/importService";
 import { ImportWizard } from "./ImportWizard";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -148,6 +149,24 @@ describe("Bulk Import wizard", () => {
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("97 of 3,412 items"));
     expect(bar.getAttribute("max")).toBe("3412");
     expect(bar.getAttribute("value")).toBe("97");
+  });
+
+  it("FR-693: while the source reads its list the line says so, with the entries read so far; the total then takes over", async () => {
+    const { m, user } = setup();
+    await scanFolder(user);
+    await toOptions(user);
+    await user.click(screen.getByRole("button", { name: "Start import" }));
+    await screen.findByRole("heading", { name: "Run" });
+    await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+    expect(screen.getByRole("status").textContent).toBe("Starting…");
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, listing: 0 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Reading the list…"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, listing: 1200 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Reading the list… 1,200 entries so far"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, listing: 1 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Reading the list… 1 entry so far"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, total: 3412 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("0 of 3,412 items"));
   });
 
   it("Undo asks with the real counts and calls undo on confirm", async () => {
@@ -788,6 +807,113 @@ describe("Bulk Import wizard", () => {
       await screen.findByRole("option", { name: "Thesis" });
       await waitFor(() => expect(m.bodies(`GET /projects/${P1}/imports`).length).toBeGreaterThan(0));
       expect(screen.queryByRole("region", { name: "Recent imports" })).toBeNull();
+    });
+  });
+
+  /**
+   * R781: a batch that stopped as `failed` (a full disk: "…then resume the import.") is offered the same "Resume" as a
+   * paused one, wherever it is shown: its report, reached when its run ends or from the address (the list of imports links
+   * there). One request for a double click; the run screen then follows the batch.
+   */
+  describe("a batch that stopped as failed can be resumed from its report (R781)", () => {
+    const DISK_FULL = "The import stopped because the disk is full. Free some space, then resume the import.";
+    const FAILED_REPORT = { ...REPORT, state: "failed" as const, notes: [DISK_FULL] };
+    const batch = (state: string, extra: Record<string, unknown> = {}) => ({ batchId: B1, number: 4, kind: "folder", state, startedAt: "2026-11-11T10:00:00.000Z", counts: { created: 3, merged: 0, skipped: 0, failed: 0, needsReview: 1 }, ...extra });
+    /** The service's resume: once answered, the batch is listed as running (as the real service's record says). */
+    function resumable(o: ServiceSetup & { resumeAnswer?: () => Response; resumeHeld?: Promise<void> } = {}) {
+      const resumes: string[] = [];
+      let m: ReturnType<typeof mockService>;
+      const resume = http.post(`${BASE}/imports/:batchId/resume`, async ({ params }) => {
+        resumes.push(params.batchId as string);
+        if (o.resumeHeld) await o.resumeHeld;
+        if (o.resumeAnswer) return o.resumeAnswer();
+        m.setBatches([batch("running")]);
+        return HttpResponse.json({ batchId: params.batchId, action: "resume" });
+      });
+      m = mockService({ report: FAILED_REPORT, batches: [batch("failed")], ...o, extra: [resume, ...(o.extra ?? [])] });
+      return { m, resumes };
+    }
+
+    it("opened from the address on a failed import: its report offers Resume; a double click sends one request, and the run screen follows the batch", async () => {
+      let release = () => {};
+      const resumeHeld = new Promise<void>((r) => (release = r));
+      onTestFinished(() => release());
+      const { m, resumes } = resumable({ resumeHeld });
+      const user = userEvent.setup();
+      render(<ImportWizard client={m.client} projectId={P1} batchId={B1} />);
+      await screen.findByRole("heading", { name: "Report and undo" });
+      expect(await screen.findByText(DISK_FULL)).toBeTruthy();
+      // The answer is held: both presses land while the first request is in the air.
+      await user.dblClick(await screen.findByRole("button", { name: "Resume" }));
+      await waitFor(() => expect(resumes).toEqual([B1]));
+      release();
+      const run = await screen.findByRole("heading", { name: "Run" });
+      expect(resumes).toEqual([B1]);
+      // The button is gone with the report: focus waits on the run's heading.
+      await waitFor(() => expect(document.activeElement).toBe(run));
+      await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+      await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 5, total: 10 }));
+      expect(await screen.findByText("5 of 10 items")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+      expect(resumes).toEqual([B1]);
+    });
+
+    it("a run that ends as failed lands on its report, which offers Resume", async () => {
+      const { m, resumes } = resumable({ batches: [] });
+      const user = userEvent.setup();
+      render(<ImportWizard client={m.client} />);
+      await scanFolder(user);
+      await toOptions(user);
+      await user.click(screen.getByRole("button", { name: "Start import" }));
+      await screen.findByRole("heading", { name: "Run" });
+      await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+      await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "failed", counts: REPORT.counts }));
+      await screen.findByRole("heading", { name: "Report and undo" });
+      await user.click(await screen.findByRole("button", { name: "Resume" }));
+      expect(await screen.findByRole("heading", { name: "Run" })).toBeTruthy();
+      expect(resumes).toEqual([B1]);
+    });
+
+    it("a finished import's report offers no Resume (nor an undone one's)", async () => {
+      for (const state of ["finished", "undone"] as const) {
+        const { m } = resumable({ report: { ...REPORT, state }, batches: [batch(state)] });
+        const { unmount } = render(<ImportWizard client={m.client} projectId={P1} batchId={B1} />);
+        await screen.findByRole("heading", { name: "Report and undo" });
+        await screen.findByText(new RegExp(`^Import 4\\. ${state === "finished" ? "The import finished" : "This import was undone"}`));
+        expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+        unmount();
+      }
+    });
+
+    it("after undoing a failed import, Resume is no longer offered", async () => {
+      const { m, resumes } = resumable();
+      const user = userEvent.setup();
+      render(<ImportWizard client={m.client} projectId={P1} batchId={B1} />);
+      await user.click(await screen.findByRole("button", { name: "Undo import" }));
+      await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Undo import" }));
+      await screen.findByText(/^Removed 1,284/);
+      expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+      expect(resumes).toEqual([]);
+    });
+
+    it("a failed import the Zotero sync owns offers no Resume here (the sync resumes its own batches)", async () => {
+      const { m } = resumable({ batches: [batch("failed", { kind: "zotero-web", origin: "zotero-sync" })] });
+      render(<ImportWizard client={m.client} projectId={P1} batchId={B1} />);
+      await screen.findByRole("heading", { name: "Report and undo" });
+      await screen.findByText(DISK_FULL);
+      expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    });
+
+    it("a resume the service refuses says why in plain words and keeps the report", async () => {
+      const { m, resumes } = resumable({ resumeAnswer: () => HttpResponse.json({ error: { code: "PROJECT_LOCKED", message: "This project is locked. Its passphrase is needed." } }, { status: 423 }) });
+      const user = userEvent.setup();
+      render(<ImportWizard client={m.client} projectId={P1} batchId={B1} />);
+      await user.click(await screen.findByRole("button", { name: "Resume" }));
+      expect((await screen.findByRole("alert")).textContent).toMatch(/locked/i);
+      expect(screen.getByRole("heading", { name: "Report and undo" })).toBeTruthy();
+      expect(screen.queryByRole("heading", { name: "Run" })).toBeNull();
+      expect((screen.getByRole("button", { name: "Resume" }) as HTMLButtonElement).disabled).toBe(false);
+      expect(resumes).toEqual([B1]);
     });
   });
 });

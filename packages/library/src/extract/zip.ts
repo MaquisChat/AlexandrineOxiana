@@ -13,6 +13,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import yauzl from "yauzl";
+import { isDiskFull } from "../fs/disk-full.js";
 import { UnsafeFileError } from "./errors.js";
 
 export const ZIP_LIMITS = {
@@ -216,7 +217,9 @@ const SIZE_MISMATCH_REASON = "A file inside the archive is larger than it says i
  * Unpacks `zipPath` into `destDir` (created 0700; files 0600). Every entry is checked before
  * anything is written: a traversal, absolute or symbolic-link name, or a limit exceeded refuses the
  * whole archive with UnsafeFileError (what was written so far is the caller's to remove: it lives
- * in the caller's private work folder). `limits` is a test seam.
+ * in the caller's private work folder). R781: a full disk (or a quota) is never an unsafe archive:
+ * its error (ENOSPC, EDQUOT) leaves as it is, and what was written is the caller's to remove too.
+ * `limits` is a test seam.
  */
 export async function extractArchive(
   zipPath: ZipSource,
@@ -263,20 +266,24 @@ export async function extractArchive(
     const base = resolve(destDir);
     const out: ExtractedEntry[] = [];
     let total = 0;
-    /** Names written so far, compared the way case-insensitive file systems do. */
+    /** Files and folders written so far, compared the way case-insensitive file systems do (FR-654 M1). */
     const written = new Set<string>();
+    const folders = new Set<string>();
     for (const e of entries) {
       signal?.throwIfAborted();
       const name = e.fileName.replace(/\\/gu, "/");
       const segs = name.split("/").filter((x) => x !== "" && x !== ".");
       if (name.endsWith("/") || segs.length === 0) continue;
-      const folded = segs.join("/").normalize("NFC").toLowerCase();
-      if (written.has(folded)) {
-        // Two entries that would be one file: the later one is not imported (only it fails).
+      const foldedSegs = segs.map((s) => s.normalize("NFC").toLowerCase());
+      const folded = foldedSegs.join("/");
+      const prefixes = foldedSegs.slice(0, -1).map((_, i) => foldedSegs.slice(0, i + 1).join("/"));
+      if (written.has(folded) || folders.has(folded) || prefixes.some((p) => written.has(p))) {
+        // Two entries that would be one name (a file twice, or a file and a folder): the later one is not imported (only it fails).
         out.push({ name: segs.join("/"), path: "", bytes: 0, refused: DUPLICATE_NAME_REASON });
         continue;
       }
       written.add(folded);
+      for (const p of prefixes) folders.add(p);
       const target = join(base, ...segs);
       const rel = relative(base, target);
       if (rel.startsWith("..") || rel.split(sep).includes("..")) throw new UnsafeFileError("zip-path", PATH_REASON);
@@ -310,6 +317,8 @@ export async function extractArchive(
         await pipeline(stream, counter, sparse ?? createWriteStream(target, { flags: "wx", mode: 0o600 }));
       } catch (err) {
         if (err instanceof UnsafeFileError) throw err;
+        // R781: a full disk (or a quota) while the entry is written is not an unsafe archive: it leaves as it is.
+        if (isDiskFull(err)) throw err;
         // yauzl checks inflated sizes against the declared ones: more bytes than declared is a bomb.
         if (/too many bytes/iu.test(err instanceof Error ? err.message : String(err))) throw new UnsafeFileError("zip-entry-too-large", SIZE_MISMATCH_REASON);
         throw new UnsafeFileError("zip-invalid", "A file inside the archive could not be read");
@@ -321,6 +330,7 @@ export async function extractArchive(
     if (e instanceof HookError) throw e.inner; // the caller's own refusal, as it was thrown
     if (e instanceof UnsafeFileError) throw e;
     if ((e as Error)?.name === "AbortError") throw e;
+    if (isDiskFull(e)) throw e; // R781: a full disk (creating a folder, opening a file) is the caller's condition too
     const msg = e instanceof Error ? e.message : String(e);
     if (/relative path|absolute path|invalid characters/iu.test(msg)) throw new UnsafeFileError("zip-path", PATH_REASON);
     throw new UnsafeFileError("zip-invalid", "The archive could not be read");

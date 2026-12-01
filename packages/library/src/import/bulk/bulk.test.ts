@@ -26,7 +26,7 @@ import { decryptBytes } from "../../repo/io.js";
 import type { Repo } from "../../repo/repo.js";
 import { importChange, projectCollectionsAndTags, projectDataKey } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
-import { BatchRefusedError, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
+import { BatchRefusedError, DISK_FULL_NOTE, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
 import { setSecret } from "../../secrets.js";
 import { ZOTERO_WEB_FILE_NOTES, resumeZoteroWebImport, startZoteroWebImport, zoteroWebAdapter, zoteroWebSince, type ZoteroWebOptions } from "../zotero-web.js";
@@ -1278,6 +1278,101 @@ describe("review round 1: concurrency and resume (R61)", () => {
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
   });
 
+  /**
+   * FR-654 M3: a resumed batch tries its `failed` items again, once in that run; one that fails again keeps its new
+   * reason; nothing already stored is stored again (the items it created are passed by as before).
+   */
+  describe("a resumed batch tries its failed items again (FR-654 M3)", () => {
+    const book = (key: string, title: string): ScanItem => ({ key, files: [], referenceMetadata: { type: "book", title: { variants: [{ lang: "en", kind: "original", value: title }] } } });
+    /**
+     * An adapter whose item B is unreadable with `reasonOf(run)` (none: readable), counting what each run yields. It
+     * yields nothing the engine says it passes by (`skip`); with `listings` > 1, a resumed run reads its list again from
+     * the start (as a Zotero Web listing that starts again), asking `skip` again for every key.
+     */
+    const flaky = (reasonOf: (run: number) => string | undefined, yielded: string[][], listings = 1) => {
+      let runs = 0;
+      const adapter: ImportSourceAdapter = {
+        kind: "csl-json",
+        location: "synthetic-flaky",
+        async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+          const n = runs++;
+          yielded[n] = [];
+          const reason = reasonOf(n);
+          for (let pass = 0; pass < (n === 0 ? 1 : listings); pass++) {
+            for (const it of [book("A", "Alpha only"), reason ? { key: "B", files: [], unreadable: reason } : book("B", "Beta only"), book("C", "Gamma only")]) {
+              if (ctx?.skip?.(it.key)) continue;
+              yielded[n]!.push(it.key);
+              yield it;
+            }
+          }
+        },
+      };
+      return adapter;
+    };
+    /** The batch as a crash would leave it: its record says running (shown as interrupted, resumable). */
+    const interrupt = async (p: Project) => {
+      const recPath = join(lib.root, p.folder, "imports", "batch-0001", "batch.json");
+      await writeFile(recPath, JSON.stringify({ ...(JSON.parse(await readFile(recPath, "utf8")) as object), state: "running" }));
+    };
+    const lines = async (p: Project) =>
+      (await readFile(join(lib.root, p.folder, "imports", "batch-0001", "journal.jsonl"), "utf8"))
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { key: string; outcome: string; reason?: string; sourceId?: string });
+
+    it("an item that failed comes in on the resume; the items already stored are not stored again", async () => {
+      const p = await project();
+      const yielded: string[][] = [];
+      const adapter = flaky((n) => (n === 0 ? "The file could not be read for a moment." : undefined), yielded);
+      const first = await (await bulk.startBatch(p.id, adapter)).done;
+      expect(first.counts.failed).toBe(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+      await interrupt(p);
+      const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+      expect(again.state).toBe("finished");
+      expect(again.counts.failed).toBe(0);
+      expect(repo.listSourceIds(p.id)).toHaveLength(3);
+      const l = await lines(p);
+      const stored = (e: { outcome: string }) => e.outcome === "created" || e.outcome === "needs-review";
+      // A and C have their one line from the first run; B its failure, then the line that stored it.
+      expect(l.filter((e) => e.key !== "B").map((e) => e.key).sort()).toEqual(["A", "C"]);
+      expect(l.filter((e) => e.key === "B").map((e) => (stored(e) ? "stored" : e.outcome))).toEqual(["failed", "stored"]);
+      expect(new Set(l.filter(stored).map((e) => e.sourceId)).size).toBe(3);
+      expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([]);
+    });
+
+    it("an item that fails again keeps its new reason, and is tried once in that run", async () => {
+      const p = await project();
+      const yielded: string[][] = [];
+      const adapter = flaky((n) => (n === 0 ? "First reason." : "Second reason."), yielded);
+      const first = await (await bulk.startBatch(p.id, adapter)).done;
+      await interrupt(p);
+      const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+      expect(again.state).toBe("finished");
+      expect(again.counts.failed).toBe(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+      expect((await lines(p)).filter((e) => e.key === "B").map((e) => e.reason)).toEqual(["First reason.", "Second reason."]);
+      expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([{ item: "B", reason: "Second reason." }]);
+      // The first run read all three; the resumed run passed A and C by and took up B alone, once.
+      expect(yielded).toEqual([["A", "B", "C"], ["B"]]);
+    });
+
+    it("an item that failed is tried once in a run even where the source asks `skip` for it twice (its list read again)", async () => {
+      const p = await project();
+      const yielded: string[][] = [];
+      const adapter = flaky((n) => (n === 0 ? "First reason." : "Second reason."), yielded, 2);
+      const first = await (await bulk.startBatch(p.id, adapter)).done;
+      await interrupt(p);
+      const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+      expect(again.state).toBe("finished");
+      expect(again.counts.failed).toBe(1);
+      // The second reading of the list asks for B again: it is passed by, since it was tried in this run already.
+      expect(yielded).toEqual([["A", "B", "C"], ["B"]]);
+      expect((await lines(p)).filter((e) => e.key === "B").map((e) => e.reason)).toEqual(["First reason.", "Second reason."]);
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+    });
+  });
+
   it("a file dropped into the project during a paused batch is a duplicate when the batch goes on", async () => {
     const p = await project();
     const pdf = join(tmp, "drop.pdf");
@@ -2045,6 +2140,51 @@ processing:
     expect(zoteroWebSince(repo, p.id, U)).toBe(v1);
   });
 
+  it("FR-701 (iv): under 64 MB free before a file's download, the batch stops as for a full disk; nothing of that item is stored; a resume with room brings it in with its file", async () => {
+    const p = await project(ZGOV);
+    await addWithFile("One");
+    const { att } = await addWithFile("Two");
+    await addWithFile("Three");
+    let room = false;
+    // Too little room only where the second item's file would be downloaded (its attachment's own folder).
+    const freeSpace = async (dir: string) => (!room && dir.endsWith(att) ? 10 * 1024 * 1024 : 1e12);
+    const h = await startZoteroWebImport(deps(), p.id, { ...web(), freeSpace });
+    const res = await h.done;
+    expect(res.state).toBe("failed");
+    expect(res.counts.failed).toBe(0);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(DISK_FULL_NOTE);
+    // No source came in without its file: each one stored holds its PDF.
+    const stored = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(stored.map((s) => primary(s.source.title))).not.toContain("Two");
+    for (const s of stored) expect(s.assets.length).toBe(1);
+    expect(fileRequests().filter((f) => f.includes(att))).toEqual([]);
+    room = true;
+    const r = await (await resumeZoteroWebImport(deps(), p.id, h.batchId)).done;
+    expect(r.state).toBe("finished");
+    const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(all.map((s) => primary(s.source.title)).sort()).toEqual(["One", "Three", "Two"]);
+    for (const s of all) expect(s.assets.length).toBe(1);
+  });
+
+  it("R721: a cancel that lands inside a file's download stores the group in hand WITH its files (the work folder goes after that store)", async () => {
+    const p = await project(ZGOV);
+    const { att: last } = await addWithFile("One");
+    await addWithFile("Two");
+    await addWithFile("Three");
+    let h: Awaited<ReturnType<typeof startZoteroWebImport>> | undefined;
+    // Newest first: Three and Two are queued with their files when One's download is asked for room; the cancel lands there.
+    const freeSpace = async (dir: string) => {
+      if (dir.endsWith(last)) h?.cancel();
+      return 1e12;
+    };
+    h = await startZoteroWebImport(deps(), p.id, { ...web(), freeSpace });
+    const res = await h.done;
+    expect(res.state).toBe("cancelled");
+    const stored = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(stored.map((s) => primary(s.source.title)).sort()).toEqual(["Three", "Two"]);
+    for (const s of stored) expect(s.assets.length).toBe(1);
+  });
+
   it("an update adds a new Zotero collection membership and removes none (Z6)", async () => {
     const p = await project(ZGOV);
     const a = z.addCollection(U, "Fieldwork");
@@ -2143,6 +2283,80 @@ describe("R379 (FR-A12): a title search never carries what may be a participant'
     expect(seen).toEqual([]);
     expect((await bulk.batchReport(p.id, h.batchId)).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
   });
+
+  it("FR-658: the dry run says the same note under the same condition (a default project)", async () => {
+    const p = await project('consent:\n  defaultLegalBasis:\n    manual-upload: "legitimate interest; ethics approval 2026-01"\n', true);
+    const seen = recordSearches();
+    expect((await bulk.dryRun(p.id, folderAdapter(await interviews()))).notes).toContain(NOTE);
+    expect(seen).toEqual([]);
+  });
+
+  it("FR-658: no such note in the dry run where titles are looked up, nor where no look-up service is allowed", async () => {
+    const open = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"));
+    const src = await interviews();
+    expect((await bulk.dryRun(open.id, folderAdapter(src))).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
+    const none = await project('consent:\n  defaultLegalBasis:\n    manual-upload: "legitimate interest; ethics approval 2026-01"\nprocessing:\n  metadata_lookup: []\n', true);
+    expect((await bulk.dryRun(none.id, folderAdapter(src))).notes.filter((n) => n.startsWith("Titles were not looked up"))).toEqual([]);
+  });
+
+  it("FR-660: rules changed to 'holds identifiable data' between two items: the second item makes no title search, and the report says why", async () => {
+    const p = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"), true);
+    const seen = recordSearches();
+    const src = join(tmp, "Two");
+    await mkdir(src);
+    const first = join(src, `${RECORDING}.pdf`);
+    const second = join(src, "Mendez 2023 Market days in Lagos.pdf");
+    await writeFile(first, await buildPdf({ lines: ["Transcript pages."] }));
+    await writeFile(second, await buildPdf({ lines: ["Other transcript pages."] }));
+    const adapter: ImportSourceAdapter = {
+      kind: "folder",
+      location: src,
+      roots: [src],
+      async *scan(): AsyncGenerator<ScanItem> {
+        yield { key: "one.pdf", files: [{ path: first, mime: "application/pdf", bytes: 1 }] };
+        // The engine has taken up the first item (and its look-ups) before it asks for the next one.
+        const g = await repo.getGovernance(p.id);
+        await repo.setGovernance(p.id, g.yaml.replace("containsIdentifiable: false", "containsIdentifiable: true"), { baseSha256: g.sha256 });
+        yield { key: "two.pdf", files: [{ path: second, mime: "application/pdf", bytes: 1 }] };
+      },
+    };
+    const { handle: h } = await run(p, adapter);
+    expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(NOTE);
+  });
+
+  it("FR-660 (fail closed): the rules made unreadable between two items: the second item makes no title search", async () => {
+    const p = await project(GOV.replace("metadata_lookup: []", "metadata_lookup: [openalex]"), true);
+    const seen = recordSearches();
+    const src = join(tmp, "Unreadable");
+    await mkdir(src);
+    const first = join(src, `${RECORDING}.pdf`);
+    const second = join(src, "Mendez 2023 Market days in Lagos.pdf");
+    await writeFile(first, await buildPdf({ lines: ["Transcript pages."] }));
+    await writeFile(second, await buildPdf({ lines: ["Other transcript pages."] }));
+    const govPath = join(lib.root, p.folder, "governance.yaml");
+    const yaml = await readFile(govPath, "utf8");
+    const adapter: ImportSourceAdapter = {
+      kind: "folder",
+      location: src,
+      roots: [src],
+      async *scan(): AsyncGenerator<ScanItem> {
+        yield { key: "one.pdf", files: [{ path: first, mime: "application/pdf", bytes: 1 }] };
+        // The engine has taken up the first item (and its look-ups) before it asks for the next one. A folder in the
+        // rules file's place cannot be read (EISDIR).
+        await rm(govPath);
+        await mkdir(govPath);
+        yield { key: "two.pdf", files: [{ path: second, mime: "application/pdf", bytes: 1 }] };
+      },
+    };
+    try {
+      await run(p, adapter);
+      expect(seen).toEqual(["/works?search=Interview+about+her+eviction+Gonzalez&per-page=5"]);
+    } finally {
+      await rm(govPath, { recursive: true, force: true });
+      await writeFile(govPath, yaml);
+    }
+  });
 });
 
 describe("FR-A21 (R392): the progress tells the truth about the total", () => {
@@ -2164,6 +2378,44 @@ describe("FR-A21 (R392): the progress tells the truth about the total", () => {
     return seen;
   }
   const recPath = (p: Project) => join(lib.root, p.folder, "imports", "batch-0001", "batch.json");
+
+  it("FR-693: what a source tells while it reads its list goes out as progress (`listing`), before its total, and no later event carries it", async () => {
+    const p = await project();
+    /** Each told count waits until the event that carries it has been seen (the feed keeps only the latest event). */
+    const waits = new Map<number, () => void>();
+    const shown = (n: number) => new Promise<void>((r) => waits.set(n, r));
+    const adapter: ImportSourceAdapter = {
+      kind: "csl-json",
+      location: "synthetic-listing",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        if (!ctx?.listing) throw new Error("the scan's context has no `listing`");
+        for (const n of [0, 100, 140]) {
+          const seen = shown(n);
+          ctx.listing(n);
+          await seen;
+        }
+        ctx?.total?.(2);
+        yield meta("a");
+        yield meta("b");
+      },
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    const seen: Array<{ done: number; total?: number; listing?: number }> = [];
+    for await (const e of h.progress) {
+      seen.push({ done: e.done, ...(e.total !== undefined ? { total: e.total } : {}), ...(e.listing !== undefined ? { listing: e.listing } : {}) });
+      if (e.listing !== undefined) waits.get(e.listing)?.();
+    }
+    await h.done;
+    const listed = seen.filter((e) => e.listing !== undefined);
+    expect(listed).toEqual([
+      { done: 0, listing: 0 },
+      { done: 0, listing: 100 },
+      { done: 0, listing: 140 },
+    ]);
+    const after = seen.slice(seen.indexOf(listed.at(-1)!) + 1);
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.every((e) => e.listing === undefined && e.total === 2)).toBe(true);
+  });
 
   it("a source with neither count nor total: no progress event carries a total (never done + 1)", async () => {
     const p = await project();

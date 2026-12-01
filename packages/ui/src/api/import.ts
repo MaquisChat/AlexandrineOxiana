@@ -150,6 +150,8 @@ export interface BatchSummary {
   counts: { created: number; merged: number; skipped: number; failed: number; needsReview: number };
   /** The collections and tags this batch created, by id (R118); absent from an older service. */
   created?: CreatedByBatch;
+  /** R248: "zotero-sync" when the Zotero account sync started it (the sync pauses and resumes it, not the wizard). */
+  origin?: "zotero-sync";
 }
 
 /** What a batch created (R118): an undo removes those nobody else used, so some may be gone. */
@@ -287,6 +289,8 @@ export interface ImportProgressEvent {
   state: BatchState;
   done?: number;
   total?: number;
+  /** FR-693: the source is reading its list before its first item: the entries read so far. */
+  listing?: number;
   counts?: BatchCounts;
   error?: { code?: string; message?: string } | string;
 }

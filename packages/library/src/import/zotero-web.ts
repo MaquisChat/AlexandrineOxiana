@@ -90,6 +90,7 @@ import type { ImportOptionsInput } from "@ao/core";
 import { extractArchive } from "../extract/zip.js";
 import { USER_AGENT, retryAfterMs } from "../lookup/http.js";
 import { statfsFree } from "./sqlite-copy.js";
+import { NoRoomError, isDiskFull } from "./bulk/space.js";
 import { recordZoteroWebLibraryVersion, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret, type SecretName } from "../secrets.js";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
@@ -225,6 +226,7 @@ export const ZOTERO_WEB_FILE_NOTES = {
   /** After ZOTERO_FILE_TRIES tries (A5). */
   checksum:
     "attached file did not match Zotero's checksum after 3 tries and was not brought in (the copy in Zotero's storage may be damaged or out of date, or the file may be kept elsewhere, for example on a WebDAV server)",
+  /** No longer given (FR-701 iv: too little room stops the batch); kept for the lines of earlier runs that carry it. */
   noSpace: "attached file was not downloaded: not enough free disk space",
   noFileAccess: "attached file was not fetched: the Zotero key may not read files",
 } as const;
@@ -533,7 +535,8 @@ export class ZoteroApi {
    * Downloads an attachment's file into `dest` (streamed, capped, MD5-checked). Returns the
    * file's path, or what the item says instead. A file whose checksum does not match is fetched
    * again, ZOTERO_FILE_TRIES times in all, then noted (`checksum`: damaged, out of date, or kept on
-   * WebDAV). Never throws for a file-level problem; aborts and refused keys do.
+   * WebDAV). Never throws for a file-level problem; aborts and refused keys do, and so do too little room on the disk
+   * (NoRoomError) and a full disk while the file is written (FR-701 iv: the batch stops).
    */
   async file(prefix: string, attKey: string, dest: string, md5: string | undefined): Promise<{ path: string } | FileMiss> {
     for (let attempt = 1; ; attempt++) {
@@ -549,7 +552,8 @@ export class ZoteroApi {
     const max = this.o.maxFileBytes ?? MAX_ZOTERO_FILE_BYTES;
     const { dir } = splitDownloadPath(dest);
     const free = () => (this.o.freeSpace ?? statfsFree)(dir);
-    if ((await free()) < SPACE_MARGIN) return note(ZOTERO_WEB_FILE_NOTES.noSpace);
+    // FR-701 (iv): too little room stops the batch (NoRoomError, a full disk) rather than bring the item in without its file.
+    if ((await free()) < SPACE_MARGIN) throw new NoRoomError();
     let res: Dispatcher.ResponseData;
     try {
       res = await this.get(new URL(`${prefix}/items/${attKey}/file`, zoteroApiOrigin()), true, (s) => s === 200 || (s >= 300 && s < 400));
@@ -601,7 +605,7 @@ export class ZoteroApi {
     }
     if (Number.isFinite(len) && (await free()) < len * (compressed ? 2 : 1) + SPACE_MARGIN) {
       res.body.destroy();
-      return note(ZOTERO_WEB_FILE_NOTES.noSpace);
+      throw new NoRoomError();
     }
     const target = compressed ? `${dest}.zip` : dest;
     const hash = createHash("md5");
@@ -624,6 +628,7 @@ export class ZoteroApi {
     } catch (err) {
       await fsp.rm(target, { force: true });
       if (this.signal.aborted) throw this.signal.reason ?? err;
+      if (isDiskFull(err)) throw err; // R436 a: a full disk while the file is written is the batch's condition too
       return note(over ? ZOTERO_WEB_FILE_NOTES.tooLarge : ZOTERO_WEB_FILE_NOTES.failed);
     }
     if (!compressed) {
@@ -652,6 +657,8 @@ export class ZoteroApi {
       return { path: e.path };
     } catch (err) {
       if (this.signal.aborted) throw this.signal.reason ?? err;
+      // FR-701 (iv): a full disk while unpacking stops the batch too; the item is never brought in without its file.
+      if (isDiskFull(err)) throw err;
       return note(ZOTERO_WEB_FILE_NOTES.failed);
     } finally {
       await fsp.rm(target, { force: true });
@@ -755,12 +762,18 @@ class Tree {
   }
 }
 
+/** FR-693: told the entries of the item listing read so far (0 as it begins; again from 0 when a read restarts). */
+type Listed = (read: number) => void;
+
 /** Everything in the library, the bin included. */
-async function fullTree(api: ZoteroApi, prefix: string, result: ZoteroWebScanResult): Promise<Tree> {
+async function fullTree(api: ZoteroApi, prefix: string, result: ZoteroWebScanResult, listed: Listed): Promise<Tree> {
   const tree = new Tree();
+  let read = 0;
+  listed(read);
   for await (const p of pages(api, `${prefix}/items`, WITH_BIN)) {
     result.libraryVersion ??= libraryVersionOf(p.headers);
     for (const i of p.items) tree.add(i);
+    listed((read += p.items.length));
   }
   return tree;
 }
@@ -769,15 +782,17 @@ async function fullTree(api: ZoteroApi, prefix: string, result: ZoteroWebScanRes
  * What changed since `since`: each changed item's top-level item, with all its children (and their
  * annotations), except items `skip` says the engine passes by (nothing is listed under them).
  */
-async function changedTree(api: ZoteroApi, prefix: string, since: number, result: ZoteroWebScanResult, skip: (topKey: string) => boolean): Promise<{ tree: Tree; tops: Set<string> }> {
+async function changedTree(api: ZoteroApi, prefix: string, since: number, result: ZoteroWebScanResult, skip: (topKey: string) => boolean, listed: Listed): Promise<{ tree: Tree; tops: Set<string> }> {
   const tree = new Tree();
   const changed: WebItem[] = [];
+  listed(0);
   for await (const p of pages(api, `${prefix}/items`, { since, ...WITH_BIN })) {
     result.libraryVersion ??= libraryVersionOf(p.headers);
     for (const i of p.items) {
       changed.push(i);
       tree.add(i);
     }
+    listed(changed.length);
   }
   // Parents not in the change set (a changed annotation's attachment, an attachment's item), up to two levels.
   for (let round = 0; round < 3; round++) {
@@ -996,13 +1011,22 @@ async function* scanWeb(
       // top of the new tree, where the new listing notes it anyway, so a test would need a contrived restart.
       passedTops.clear();
       try {
-        if (since === undefined) tree = await fullTree(api, prefix, result);
+        // FR-693: the listing (about one request per 100 entries) is said while it is read.
+        const listed: Listed = (n) => ctx.listing?.(n);
+        if (since === undefined) tree = await fullTree(api, prefix, result, listed);
         else
-          ({ tree, tops } = await changedTree(api, prefix, since, result, (k) => {
-            const passed = skip(`zotero:${k}`);
-            if (passed) passedTops.add(k);
-            return passed;
-          }));
+          ({ tree, tops } = await changedTree(
+            api,
+            prefix,
+            since,
+            result,
+            (k) => {
+              const passed = skip(`zotero:${k}`);
+              if (passed) passedTops.add(k);
+              return passed;
+            },
+            listed,
+          ));
         pathsOf = await collectionPaths(api, prefix);
         // A7 (R215): the key list that decides "gone by absence" is taken here, at the version the scan is pinned
         // to and again after every restart, BEFORE any file is downloaded (hours of downloads, during which the
@@ -1255,6 +1279,9 @@ async function* scanWeb(
     }
   } catch (err) {
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
+    // FR-701 (iv), R436 a: too little room for a file (or a full disk while it is written) is the batch's condition: the
+    // scan ends and the engine stops the batch, resumable; nothing of the item in hand was yielded.
+    if (isDiskFull(err)) throw err;
     // A refused key mid-scan (revoked while importing): the rest cannot be read.
     yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
     return;

@@ -28,7 +28,8 @@ import { openTestRepo, seams } from "../../repo/testing.js";
 import { calibreAdapter } from "../calibre.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
-import { DISK_FULL_NOTE, RECOVERY_NOTE, bulkSpaceSeams } from "./space.js";
+import { openZip } from "../../extract/zip.js";
+import { DISK_FULL_NOTE, RECOVERY_NOTE, bulkSpaceSeams, forgetLibraryScans } from "./space.js";
 
 /** Writes made to fail, each once per count, with this code. */
 const faults = vi.hoisted(() => ({
@@ -47,6 +48,11 @@ const faults = vi.hoisted(() => ({
   unpack: 0,
   /** Any other error from unpacking an archive (a damaged archive). */
   unpackOther: 0,
+  /**
+   * R781: a REAL unpacking meets the full disk at the archive layer's own writer (below its wrap): the next file written
+   * into an unpacking folder (`…/zip-N/…`) takes its bytes, then fails with this code as it is finished.
+   */
+  unpackWrite: 0,
   /** Copying the Zotero database (R436 a), after its own check of the room passed. */
   dbCopy: 0,
   error(code?: string): NodeJS.ErrnoException {
@@ -54,6 +60,21 @@ const faults = vi.hoisted(() => ({
     return Object.assign(new Error(`${c}: no space left on device, write '/Users/jane/Library/x.json'`), { code: c, syscall: "write" });
   },
 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const m = await importOriginal<typeof import("node:fs")>();
+  const { Writable } = await import("node:stream");
+  const createWriteStream = ((p: unknown, ...rest: unknown[]) => {
+    const real = (m.createWriteStream as (...a: unknown[]) => import("node:fs").WriteStream)(p, ...rest);
+    if (!(faults.unpackWrite > 0 && /[\\/]zip-\d+[\\/]/u.test(String(p)))) return real;
+    faults.unpackWrite--;
+    return new Writable({
+      write: (chunk, enc, cb) => void real.write(chunk, enc, cb),
+      final: (cb) => void real.end(() => cb(faults.error())),
+    });
+  }) as typeof m.createWriteStream;
+  return { ...m, default: { ...m, createWriteStream }, createWriteStream };
+});
 
 vi.mock("./batch.js", async (importOriginal) => {
   const m = await importOriginal<typeof import("./batch.js")>();
@@ -264,7 +285,7 @@ beforeEach(async () => {
   agent = new MockAgent();
   agent.disableNetConnect();
   notes = [];
-  Object.assign(faults, { code: "ENOSPC", journal: 0, record: 0, group: 0, single: 0, groupOther: 0, singleOther: 0, singleInside: 0, unpack: 0, unpackOther: 0, dbCopy: 0 });
+  Object.assign(faults, { code: "ENOSPC", journal: 0, record: 0, group: 0, single: 0, groupOther: 0, singleOther: 0, singleInside: 0, unpack: 0, unpackOther: 0, unpackWrite: 0, dbCopy: 0 });
   await open(await createLibrary(join(tmp, "Lib"), "Lib", deps()));
 });
 
@@ -357,6 +378,53 @@ describe("a full disk during the run stops the batch at once (R413 b)", () => {
   });
 });
 
+/**
+ * FR-701 (iii): the note kept in memory for a batch whose record could not be saved (unsavedStops) goes with every way
+ * out of it, not only a later run: the batch undone or cancelled, its project locked, its library closed (as FR-781's
+ * other memories of a project).
+ */
+describe("the stop note kept in memory goes with the batch, the project's lock and the library's close (FR-701 iii)", () => {
+  const PASS = "pw-pw-pw";
+  /** A batch stopped by a full disk whose record could not be saved: its report says why from memory. */
+  async function unsaved(encrypted = false): Promise<{ p: Project; batchId: string }> {
+    const p = encrypted
+      ? (await repo.createProject({ name: `E${Math.random().toString(36).slice(2, 7)}`, governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } })).project
+      : await project();
+    const h = await bulk.startBatch(p.id, adapter(KEYS.map(item), (n) => n === 3 && Object.assign(faults, { group: 1, record: 99, journal: 99 })));
+    expect((await h.done).state).toBe("failed");
+    Object.assign(faults, { record: 0, journal: 0 });
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(DISK_FULL_NOTE);
+    return { p, batchId: h.batchId };
+  }
+
+  it("undone: the undone batch's report no longer says it stopped", async () => {
+    const { p, batchId } = await unsaved();
+    await bulk.undoBatch(p.id, batchId);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+
+  it("cancelled: the cancelled batch's report no longer says it stopped", async () => {
+    const { p, batchId } = await unsaved();
+    await bulk.cancelSavedBatch(p.id, batchId);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+
+  it("the project locked: nothing of it is kept; unlocked again, the report no longer says it", async () => {
+    const { p, batchId } = await unsaved(true);
+    await repo.lockProject(p.id);
+    await repo.unlockProject(p.id, PASS);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+
+  it("the library closed (the service's close, forgetLibraryScans): nothing of it is kept; another library's note stays", async () => {
+    const { p, batchId } = await unsaved();
+    forgetLibraryScans("another-library");
+    expect((await bulk.batchReport(p.id, batchId)).notes).toContain(DISK_FULL_NOTE);
+    forgetLibraryScans(lib.id);
+    expect((await bulk.batchReport(p.id, batchId)).notes).not.toContain(DISK_FULL_NOTE);
+  });
+});
+
 describe("the room for an item's files is checked before they are copied (R413 b)", () => {
   it("under the files' size plus the margin, the batch stops before anything of the item is written", async () => {
     const p = await project();
@@ -440,6 +508,83 @@ describe("a full disk during the scan stops the batch too (R436 a)", () => {
     expect(lines.map((e) => e.key).sort()).toEqual([...keys].sort());
     expect(lines.filter((e) => e.outcome === "created" || e.outcome === "needs-review").length).toBe(3);
     expect(repo.listSourceIds(p.id).length).toBe(3);
+  });
+
+  it("R781: a REAL unpacking that meets the full disk in its writer (below the archive layer's wrap): stopped with the sentence, no failed line, nothing left unpacked; a resume imports its files once", async () => {
+    const p = await project();
+    const { src, keys } = await archiveFolder();
+    faults.unpackWrite = 1;
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await stoppedFull(p, h);
+    expect(faults.unpackWrite).toBe(0); // the archive layer's own write was made, and failed
+    expect(await journal(p)).toEqual([]);
+    expect((await record(p)).stopCause).toBe("ENOSPC");
+    // The half-unpacked folder is removed by the scan (`zipItems`' own clean-up), not left in the library's `.tmp`.
+    expect(await leftInTmp()).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    const h2 = await bulk.resumeBatch(p.id, h.batchId);
+    expect((await h2.done).state).toBe("finished");
+    const lines = await journal(p);
+    expect(lines.map((e) => e.key).sort()).toEqual([...keys].sort());
+    expect(lines.filter((e) => e.outcome === "created" || e.outcome === "needs-review").length).toBe(3);
+    expect(repo.listSourceIds(p.id).length).toBe(3);
+  });
+
+  it("FR-654 M2: an archive whose entries need more room than is free: stopped with the sentence BEFORE anything is unpacked; with room, a resume imports its files once", async () => {
+    const p = await project();
+    const { src, keys } = await archiveFolder();
+    bulkSpaceSeams.minMargin = 0; // the start's check (R413 a) is another test's
+    bulkSpaceSeams.fileMargin = 0;
+    // More than any one of the three PDFs needs (the check before each item's files passes), less than all three together.
+    const z = await openZip(join(src, "a.zip"));
+    const sizes = await Promise.all(z.names().map(async (n) => (await z.read(n))!.length));
+    z.close();
+    let free = Math.max(...sizes) + 1;
+    expect(free).toBeLessThan(sizes.reduce((a, b) => a + b, 0));
+    /** What had been unpacked each time the free room was asked. */
+    const unpackedWhenAsked: string[][] = [];
+    bulkSpaceSeams.freeSpace = async () => {
+      unpackedWhenAsked.push(await leftInTmp());
+      return free;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await stoppedFull(p, h);
+    expect(await journal(p)).toEqual([]);
+    expect((await record(p)).stopCause).toBe("ENOSPC");
+    expect(unpackedWhenAsked.length).toBeGreaterThan(0);
+    expect(unpackedWhenAsked.flat()).toEqual([]);
+    expect(await leftInTmp()).toEqual([]);
+    free = 10e9;
+    const h2 = await bulk.resumeBatch(p.id, h.batchId);
+    expect((await h2.done).state).toBe("finished");
+    const lines = await journal(p);
+    expect(lines.map((e) => e.key).sort()).toEqual([...keys].sort());
+    expect(lines.filter((e) => e.outcome === "created" || e.outcome === "needs-review").length).toBe(3);
+    expect(repo.listSourceIds(p.id).length).toBe(3);
+  });
+
+  it("FR-654 M2: the margin counts: room for what the entries declare but not for the margin beyond it is refused before anything is unpacked", async () => {
+    const p = await project();
+    const { src } = await archiveFolder();
+    const margin = 1_000_000;
+    bulkSpaceSeams.minMargin = 0; // the start's check (R413 a) is another test's
+    bulkSpaceSeams.fileMargin = margin;
+    const z = await openZip(join(src, "a.zip"));
+    const declared = (await Promise.all(z.names().map(async (n) => (await z.read(n))!.length))).reduce((a, b) => a + b, 0);
+    z.close();
+    // At least what the entries declare (and room for any one PDF and the margin), but below the declared size plus the margin.
+    const free = declared + margin - 1;
+    const unpackedWhenAsked: string[][] = [];
+    bulkSpaceSeams.freeSpace = async () => {
+      unpackedWhenAsked.push(await leftInTmp());
+      return free;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await stoppedFull(p, h);
+    expect(await journal(p)).toEqual([]);
+    expect(unpackedWhenAsked.length).toBeGreaterThan(0);
+    expect(unpackedWhenAsked.flat()).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
   it("an archive that truly cannot be read is still one failed line, and the batch goes on", async () => {

@@ -112,6 +112,8 @@ export function ImportWizard({ client, projectId: initialProject, batchId: initi
   const [reportFocus, setReportFocus] = useState<boolean | undefined>(undefined);
   const wizard = useRef<HTMLElement>(null);
   const [runError, setRunError] = useState<string | undefined>(undefined);
+  /** R781: the import shown is the Zotero sync's (it resumes its own batches, R250 k): its report offers no Resume. */
+  const [syncOwned, setSyncOwned] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /**
@@ -177,6 +179,7 @@ export function ImportWizard({ client, projectId: initialProject, batchId: initi
         } else {
           setRunProject(initialProject);
           setBatchId(b.batchId);
+          setSyncOwned(b.origin === "zotero-sync");
           setArrived(true);
           setStep(LIVE.has(b.state) ? "run" : "report");
         }
@@ -284,6 +287,7 @@ export function ImportWizard({ client, projectId: initialProject, batchId: initi
           : await api.start(scanned.projectId, adapterOf(c), o);
       setRunProject(scanned.projectId);
       setBatchId(r.batchId);
+      setSyncOwned(false);
       setStep("run");
       // The address names the import, so Back from the review queue (or anywhere) returns to it (D1).
       if (isValidId(scanned.projectId) && isValidId(r.batchId)) navigate(reportHref(scanned.projectId, r.batchId), { replace: true });
@@ -301,6 +305,15 @@ export function ImportWizard({ client, projectId: initialProject, batchId: initi
     setReportFocus(!a || a === document.body || !!wizard.current?.contains(a));
     setRunError(err);
     setStep("report");
+  };
+
+  /** R781: a batch that stopped as failed was resumed from its report: the run screen follows it, as after a pause. */
+  const resumed = () => {
+    setRunError(undefined);
+    setReportFocus(undefined);
+    // Resume is gone with the report: focus waits on the run's heading.
+    setArrived(true);
+    setStep("run");
   };
 
   /** R602 M1: one sentence for the reads that got no answer. */
@@ -396,7 +409,7 @@ export function ImportWizard({ client, projectId: initialProject, batchId: initi
         </>
       )}
       {step === "run" && batchId && runProject && <StepRun client={client} api={api} projectId={runProject} batchId={batchId} onEnded={ended} focusOnArrival={arrived} firstReadMs={firstReadMs} streamOpenMs={streamOpenMs} streamQuietMs={streamQuietMs} />}
-      {step === "report" && batchId && runProject && <StepReport api={api} projectId={runProject} batchId={batchId} focusOnArrival={reportFocus ?? arrived} {...(runError ? { error: runError } : {})} />}
+      {step === "report" && batchId && runProject && <StepReport api={api} projectId={runProject} batchId={batchId} focusOnArrival={reportFocus ?? arrived} {...(runError ? { error: runError } : {})} {...(syncOwned ? {} : { onResumed: resumed })} />}
     </main>
   );
 }

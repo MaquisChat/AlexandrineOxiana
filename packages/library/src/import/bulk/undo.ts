@@ -30,7 +30,7 @@ import { join } from "node:path";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
-import { BOOKKEEPING, PRIVATE_MODE, activeBatches, findBatch, readJournal, undoneBatchIds, writeBatchRecord } from "./batch.js";
+import { BOOKKEEPING, PRIVATE_MODE, activeBatches, findBatch, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
 import { getAt, revertMerge } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
@@ -336,6 +336,8 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
     },
     { op: "import.undo.record" },
   );
+  // FR-701 (iii): the record is saved (undone): a stopping note kept because it once could not be is no longer the news.
+  unsavedStops.delete(batchId);
   await appendLibraryEvent(repo, projectId, "import.undo", {
     batchId,
     number: rec.number,

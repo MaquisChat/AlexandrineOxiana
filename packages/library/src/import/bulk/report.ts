@@ -9,7 +9,7 @@
  * plus an 8-hex HMAC (reportLabel). Reasons and file notes are fixed sentences or the policy's own
  * reason, never a path.
  */
-import { ZOTERO_REPORT_ROWS } from "@ao/shared";
+import { ZOTERO_REPORT_ROWS, failureGroups } from "@ao/shared";
 import { appendLibraryEvent, projectReviewEntries, type Repo } from "../../repo/repo.js";
 import { NotFoundError } from "../../repo/errors.js";
 import { markUndoTarget } from "./merge.js";
@@ -113,16 +113,6 @@ const droppedNote = (n: number): string[] =>
 const backUpdatedNote = (n: number): string[] =>
   n ? [`${n.toLocaleString("en-US")} ${n === 1 ? "source back in Zotero was" : "sources back in Zotero were"} also updated, so ${n === 1 ? "it is" : "they are"} counted twice: as back in Zotero and as updated.`] : [];
 
-/** R393: failures by reason, in the order each reason first occurs, with their items in order. */
-export function failureGroups(failures: ImportReport["failures"]): Array<{ reason: string; items: string[] }> {
-  const groups = new Map<string, string[]>();
-  for (const f of failures) {
-    const items = groups.get(f.reason);
-    if (items) items.push(f.item);
-    else groups.set(f.reason, [f.item]);
-  }
-  return [...groups].map(([reason, items]) => ({ reason, items }));
-}
 
 function markdown(r: ImportReport): string {
   const lines = [
@@ -196,7 +186,7 @@ function markdown(r: ImportReport): string {
 /** The batch's report as it stands, from its record, journal and the review queue. Writes nothing. */
 /** The stopping note of a batch not running whose record could not be saved (unsavedStops), unless the record has it. */
 function unsavedNote(notes: string[], batchId: string): string[] {
-  const n = unsavedStops.get(batchId);
+  const n = unsavedStops.get(batchId)?.note;
   return n && !activeBatches.has(batchId) && !notes.includes(n) ? [n] : [];
 }
 

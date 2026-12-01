@@ -9,7 +9,7 @@ import type { ImportApi, ImportReport, UndoResult } from "../../api/import";
 import { UserText } from "../../components/UserText";
 import { IMPORT_PATHS, inAppLink } from "../../navigation";
 import { count, ErrorNote, errorText, fmt, Section } from "./shared";
-import { ZOTERO_REPORT_ROWS } from "@ao/shared";
+import { ZOTERO_REPORT_ROWS, failureGroups } from "@ao/shared";
 
 /**
  * What undo would remove and restore, from the report's counts. Zotero (Z5, R224): the sources this import marked
@@ -35,17 +35,6 @@ export function undoCounts(r: ImportReport): { remove: number; restore: number; 
 
 /** R393: a group of failures with more items than this is collapsed under its reason. */
 const GROUP_OPEN_MAX = 10;
-
-/** R393: failures by reason, in the order each reason first occurs, with their items in order. */
-export function failureGroups(failures: ImportReport["failures"]): Array<{ reason: string; items: string[] }> {
-  const groups = new Map<string, string[]>();
-  for (const f of failures) {
-    const items = groups.get(f.reason);
-    if (items) items.push(f.item);
-    else groups.set(f.reason, [f.item]);
-  }
-  return [...groups].map(([reason, items]) => ({ reason, items }));
-}
 
 /** Parts joined as a sentence: "a, b and c", its first letter a capital. */
 function sentence(parts: string[]): string {
@@ -151,9 +140,17 @@ export interface StepReportProps {
   error?: string;
   /** Focus the heading once shown: the researcher arrived on this report from an address (D1, R145). */
   focusOnArrival?: boolean;
+  /**
+   * R781: given where the wizard may resume this batch: a batch that stopped as `failed` (a full disk: "…then resume the
+   * import.") is offered the run screen's "Resume" (the same request); called once the service has resumed it.
+   */
+  onResumed?(): void;
 }
 
-export function StepReport({ api, projectId, batchId, error: runError, focusOnArrival = false }: StepReportProps) {
+/** R781: a batch of this kind is resumed by capturing again (the engine refuses its resume), so it is not offered. */
+const NOT_RESUMED_HERE: ReadonlySet<string> = new Set(["profile-capture"]);
+
+export function StepReport({ api, projectId, batchId, error: runError, focusOnArrival = false, onResumed }: StepReportProps) {
   const [report, setReport] = useState<ImportReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** A failed undo: shown inside the dialog while it is open (the page behind it is inert), on the page after. */
@@ -185,6 +182,25 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
     };
   }, [api, batchId]);
 
+  /** R781: the resume asked for (a double click sends one request); its failure is said on the page. */
+  const [resuming, setResuming] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const resumeSent = useRef(false);
+  const resume = async () => {
+    if (resumeSent.current) return;
+    resumeSent.current = true;
+    setResuming(true);
+    setResumeError(null);
+    try {
+      await api.resume(batchId);
+      onResumed?.();
+    } catch (e) {
+      resumeSent.current = false;
+      setResumeError(errorText(e));
+      setResuming(false);
+    }
+  };
+
   const undo = async () => {
     setUndoing(true);
     setUndoError(null);
@@ -209,6 +225,7 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
       {runError && <p className="ao-import__error">{runError}</p>}
       <ErrorNote error={error} />
       {!confirming && <ErrorNote error={undoError} />}
+      <ErrorNote error={resumeError} />
       {!report && !error && <p role="status">Loading the report…</p>}
       {report && (
         <>
@@ -383,6 +400,11 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
           ) : (
             report.state !== "undone" && (
               <div className="ao-import__actions">
+                {onResumed && report.state === "failed" && !NOT_RESUMED_HERE.has(report.kind) && (
+                  <button type="button" className="ao-import__primary" disabled={resuming || confirming || undoing} onClick={() => void resume()}>
+                    Resume
+                  </button>
+                )}
                 <button
                   type="button"
                   ref={undoButton}
@@ -390,7 +412,7 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
                     setUndoError(null);
                     setConfirming(true);
                   }}
-                  disabled={confirming}
+                  disabled={confirming || resuming}
                 >
                   Undo import
                 </button>

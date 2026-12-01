@@ -15,6 +15,7 @@
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { statfsFree } from "../sqlite-copy.js";
+import { forgetUnsavedStops } from "./batch.js";
 import type { ImportSourceAdapter } from "./scan.js";
 
 /** The least room kept free beyond what a batch copies (R413 a; also the Zotero database copy's margin, R413 d). */
@@ -169,10 +170,13 @@ export function rememberedScan(projectId: string, a: Pick<ImportSourceAdapter, "
 
 /**
  * R715 (FR-781): a close of a library is at least a lock of every project in it: every dry run remembered in that
- * library goes, whatever its project (the service calls this where the close clears the keys). Another library's stay.
+ * library goes, whatever its project (the service calls this where the close clears the keys), and with them the stopping
+ * notes kept for its batches (FR-701 iii). Another library's stay.
  */
 export function forgetLibraryScans(libraryId: string): void {
   for (const [k, v] of [...lastScans]) if (v.libraryId === libraryId) lastScans.delete(k);
+  // FR-701 (iii): so do the stopping notes kept for its batches whose record could not be saved.
+  forgetUnsavedStops((s) => s.libraryId === libraryId);
 }
 
 /**
@@ -199,11 +203,5 @@ export async function zoteroCopyBytes(dataDir: string): Promise<number> {
   return n;
 }
 
-/** R413 b, c: whether an error is a full disk (or quota), by its code or one it wraps (as causeOf finds codes). */
-export function isDiskFull(err: unknown): boolean {
-  for (let e: unknown = err, depth = 0; e && typeof e === "object" && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
-    const code = (e as { code?: unknown }).code;
-    if (code === "ENOSPC" || code === "EDQUOT") return true;
-  }
-  return false;
-}
+/** R413 b, c: whether an error is a full disk (or quota). R781: it lives in `fs/disk-full.ts`, below the archive layer. */
+export { isDiskFull } from "../../fs/disk-full.js";

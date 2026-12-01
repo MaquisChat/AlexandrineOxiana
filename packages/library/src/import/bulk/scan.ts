@@ -12,7 +12,7 @@
  * (extractArchive: ≤ 50 MB per entry, ≤ 2 GB in all, ≤ 100,000 entries; traversal, absolute and
  * symlink entries refuse the archive) into the batch's private work folder; their items are keyed
  * `<archive key>!/<entry name>`. A refused or unreadable archive is one item with `unreadable` set; a full disk while
- * unpacking ends the scan (R436 a).
+ * unpacking, or too little room for what its entries say they hold (FR-654 M2), ends the scan (R436 a).
  */
 import type { Dirent } from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -30,7 +30,7 @@ import { bibtexAdapter, cslJsonAdapter, risAdapter } from "../refman.js";
 import { SIDECAR_EXTS } from "../sidecar.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { zoteroRdfAdapter } from "../zotero-rdf.js";
-import { isDiskFull } from "./space.js";
+import { NoRoomError, fileMargin, freeRoom, isDiskFull } from "./space.js";
 import { folderListing, scanRead } from "./scan-read.js";
 import { zoteroWebAdapterFor } from "../zotero-web.js";
 
@@ -171,6 +171,12 @@ export interface ScanContext {
    */
   total?(n: number): void;
   /**
+   * FR-693: the source is reading its list before its first item (a Zotero Web listing: one request per 100 entries):
+   * `read` entries of it so far (0 as it begins). The engine sends it with the progress (`listing`) until the scan's
+   * total or its first item; it is no count of items (a listing holds attachments and notes too).
+   */
+  listing?(read: number): void;
+  /**
    * R413 d: the room the scan's own temporary copies (the Zotero database) must leave free on the library's disk beyond
    * themselves: the files the batch will copy and the import's margin (bulk/space.ts). Absent: the margin alone.
    */
@@ -300,7 +306,13 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
       zipPath,
       async () => {
         try {
-          return await extractArchive(zipPath, dest, undefined, signal);
+          // FR-654 M2: the room the entries say they need (bounded by the archive limits) plus the margin kept free beyond
+          // an item's files (R413 b) is checked before anything is unpacked; too little stops the batch as a full disk.
+          return await extractArchive(zipPath, dest, undefined, signal, {
+            beforeWrite: async (declared) => {
+              if ((await freeRoom(dirname(dest))) < declared + fileMargin()) throw new NoRoomError();
+            },
+          });
         } catch (err) {
           if (abandoned) await removeLateUnpacking(dest);
           throw err;
