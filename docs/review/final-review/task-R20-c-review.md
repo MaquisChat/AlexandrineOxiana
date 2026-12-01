@@ -107,3 +107,68 @@ The coordinator chooses the words.
 - A real Mac: iCloud, Dropbox and OneDrive `CloudStorage` paths, and a picked folder through the Tauri dialog.
 - VoiceOver's reading of the polite cloud note and of the FR-672 alert.
 - No end-to-end run, as instructed.
+
+## Second look (after 1f83a87)
+
+### Verdict: READY
+
+No new Critical or Important. Two new Minors. `git status --short` is empty; every probe and mutation was restored.
+
+### What holds
+
+**1. FR-672 (I1 closed).** I re-ran the probes through the real service; every sentence is now true in each case.
+
+| Case | `unmet` | Lines shown | Service behaviour |
+|---|---|---|---|
+| empty file, project not encrypted | `["encryption","pseudonymize-names"]` | the encryption line first, then the variant without advice | the 3 rule saves get 400 / 403 / 400 (pinned in `server.test.ts`) |
+| `atRest: optional`, `containsIdentifiable: false` | `[]` | none | — |
+| hipaa minimum with `atRest: optional` | `["encryption"]` | the encryption line | attach refused with the encryption reason; backup 403; tag 403; PUT 403 ("refuses a change to these rules as well" is true) |
+| `{atRest: optional}`, legal basis off | `["pseudonymize-names"]` | the line with "change … below" | attach refused with the pseudonym-map reason; backup 200; tag 200; the advised PUT 200 with `unmet: []` (pinned) |
+| encrypted, locked or unlocked | `[]` | none | — |
+
+- "A project cannot be encrypted after it is made" is true: there is no route or screen for it.
+- The UI test that mocked a save the service refuses is gone. The new UI tests assert the order (the encryption line first) and that no "change … below" appears when both rules are unmet.
+
+**2. FR-707 sentence.** It is the ruled sentence, word for word, pinned in `shared.test.ts`. "its backups there would be refused" is true: `backup.ts` runs `locate` on the Backups folder, and the default residency refuses `cloud_folder`.
+
+**3. The note no longer depends on the room look. Your ruling is met.**
+- The route always answers, within about `FOLDER_ROOM_LOOK_MS` (2 s), carrying `cloudSynced`. `freeRoomFor` never throws (`.catch(() => undefined)` plus `withinBound`), and `inCloudSyncedFolder` is bounded the same way and classifies the typed path at once. So a slow or failing free-room look on the first request still yields an answer that says cloud.
+- The screen keeps a late answer past its 4 s limit (`LibraryChooser.tsx:174`). An HTTP error is asked again through `noFigure`.
+- Only a service that never answers at all gives no note. No second request or route change is needed.
+- Mutation: emptying the note again in the limit branch makes "R745 3: … held past its limit: the note still shows" fail.
+
+**4. A folder merely named "Dropbox".** The test is present: `/Volumes/X/Dropbox`, a real folder outside home, and `~/Research/Dropbox` all give no field.
+
+**5. Move plan words.**
+- `STORAGE_WORDS` and `storageWords` moved verbatim to `core/governance/schema.ts:25-33` and are used by both the engine and `MoveLibrary.tsx:341`. `engine.test` 144 and `move.test` 152 pass.
+- The fallback `storage of kind "…"` cannot be reached today: `Location.kind` is typed `ResidencyKind` (`location.ts:32`), and `classifyLocation` returns only device, removable, network or cloud_folder. Accepted as a fallback.
+- **The e2e regex matches.** `/files, .* MB, to /` matches "N files, X.Y MB, to <words>." for every kind, because `mb()` always prints "… MB" and every kind's words follow "to ". It was not run, as instructed.
+
+**6. The refusal reason lives once.** `backup.ts:1297` and `governance-edit.ts:156` use `GOVERNANCE_NEEDS_ENCRYPTION_REASON`. The words are unchanged (`backup-governed`'s exact assertions pass).
+
+**7. Popup.** The general line is dropped only when every project that cannot be captured into has rules that cannot be read. Mutation: counting unreadable projects as "readable without capture" makes the R745 7 test fail.
+
+**8. Real-clock waits.**
+- The ReviewQueue guard now waits for the file-name flag, which only the rules' answer shows, instead of sleeping.
+- `lookUp` "off until the time comes" is on fake setTimeout and Date. It asserts the same states as before, plus "still off 1 ms before" and "the same button". It passed 5/5 alone (load 4).
+
+### New Minors
+1. **`LibraryChooser.tsx:143`: the note is emptied on every change of the box,** even within the same cloud folder, and comes back with the next answer. The polite status may therefore read the long sentence again after each pause in typing. Fix: keep the note until the answer for the new path, as the room line does, and drop it only when that answer lacks the field.
+2. **`MoveLibrary.tsx:341`: the plan states a guessed kind as fact.** When the mount list is unknown, `classifyLocation` gives `{kind: "device", certain: false}`, and the plan says "to this computer's disk." The engine itself says "may be" for an uncertain kind. The plan answer carries `certain`, so the fix is to say "to what may be {words}" when `certain === false`. This was already so before the batch, but plain words now make it read as a fact.
+
+### Runs (single files, `nice -n 10`), all passing
+- core: engine 144, loosen 13, merge 55, profiles 8.
+- shared: 15.
+- library:
+  - backup-governed 23, backup 23, backup-r138 20
+  - restore-governed 72, retention-r147 37
+  - repo/audit-reasons 32
+  - move 152, library-place 19
+- library-service: `server.test` 166 passed, 1 skipped; `library-place-routes` 10.
+- extension: Popup 61, real-service 4.
+- ui:
+  - GovernanceSettings 90, .backup 6, .certificates 21, governance.firstReads 37
+  - LibraryChooser 30, .shell 4, .firstRead 7, .lostCreate 2, .notices 5
+  - MoveLibrary 38
+  - ReviewQueue 130, .firstReads 19, .look 18, .lookUp 31 (×5), ProjectReviewQueue 26
+- Typecheck exits 0 for shared, core, library, library-service, ui and browser-extension. `lint:css` and `lint:colours` are clean.
