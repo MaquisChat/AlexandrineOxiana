@@ -9,7 +9,7 @@ import type { ImportApi, ImportReport, UndoResult } from "../../api/import";
 import { UserText } from "../../components/UserText";
 import { IMPORT_PATHS, inAppLink } from "../../navigation";
 import { count, ErrorNote, errorText, fmt, Section } from "./shared";
-import { ZOTERO_REPORT_ROWS } from "@ao/shared";
+import { ZOTERO_REPORT_ROWS, failureGroups } from "@ao/shared";
 
 /**
  * What undo would remove and restore, from the report's counts. Zotero (Z5, R224): the sources this import marked
@@ -35,17 +35,6 @@ export function undoCounts(r: ImportReport): { remove: number; restore: number; 
 
 /** R393: a group of failures with more items than this is collapsed under its reason. */
 const GROUP_OPEN_MAX = 10;
-
-/** R393: failures by reason, in the order each reason first occurs, with their items in order. */
-export function failureGroups(failures: ImportReport["failures"]): Array<{ reason: string; items: string[] }> {
-  const groups = new Map<string, string[]>();
-  for (const f of failures) {
-    const items = groups.get(f.reason);
-    if (items) items.push(f.item);
-    else groups.set(f.reason, [f.item]);
-  }
-  return [...groups].map(([reason, items]) => ({ reason, items }));
-}
 
 /** Parts joined as a sentence: "a, b and c", its first letter a capital. */
 function sentence(parts: string[]): string {

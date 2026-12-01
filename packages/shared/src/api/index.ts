@@ -6,6 +6,7 @@
  */
 export * from "./fonts.js";
 export * from "./import-setup.js";
+export * from "./import-report.js";
 export * from "./media.js";
 export * from "./pairing.js";
 export * from "./sources.js";
