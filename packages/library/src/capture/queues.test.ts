@@ -61,6 +61,21 @@ describe("CaptureQueueRegistry", () => {
     expect(r.detail(P, "q1")!.startedBy).toBe("extension");
   });
 
+  it("FR-639: an address typed with a user name, a password or a key is kept as the link capture stores it (classifyUrl's canonical address)", () => {
+    const KEY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
+    const r = new CaptureQueueRegistry();
+    r.startLinks("q1", P, [`https://ana:hunter2@www.youtube.com/watch?v=dQw4w9WgXcQ&access_token=${KEY}`, `https://ana@www.instagram.com/p/Cabc123/?sessionid=${KEY}`], "desktop");
+    r.progress("q1", 1, 2, { url: `https://ana:hunter2@www.youtube.com/watch?v=dQw4w9WgXcQ&access_token=${KEY}`, status: "created", sourceId: "s1" });
+    r.startProfile("q2", P, `https://ana:hunter2@www.tiktok.com/@fake.dancer?access_token=${KEY}`, "desktop");
+    r.progress("q2", 1, 1, { url: `https://ana:hunter2@www.tiktok.com/@fake.dancer/video/7234567890?token=${KEY}`, status: "created", sourceId: "s2" });
+    expect(r.detail(P, "q1")).toMatchObject({ urls: [YT, IG], items: [{ url: YT, status: "created" }] });
+    expect(r.detail(P, "q2")).toMatchObject({ url: "https://www.tiktok.com/@fake.dancer", items: [{ url: "https://www.tiktok.com/@fake.dancer/video/7234567890" }] });
+    const all = JSON.stringify([r.list(P), r.detail(P, "q1"), r.detail(P, "q2")]);
+    expect(all).not.toMatch(/hunter2|ana[:@]|aB3dE5fG7hJ9kL1mN3pQ5rS7tU9|access_token|sessionid/);
+    // The same address still meets its running queue (the conflict check compares canonical forms).
+    expect(r.runningConflict(P, [IG])).toBe("q1");
+  });
+
   it("a profile run: its address, the total once listed, its posts, and its report without items (the stop sentence and the tool kept)", () => {
     const r = new CaptureQueueRegistry();
     r.startProfile("qp", P, "https://www.instagram.com/someone/", "desktop");

@@ -66,6 +66,18 @@ describe("CaptureQueue", () => {
     expect(container.textContent).not.toMatch(/ECONNREFUSED|WorkerUnavailableError/);
   });
 
+  it("FR-639: an address typed with a user name, a password or a key is shown as the link capture stores it", () => {
+    const KEY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
+    const typed = `https://ana:hunter2@www.youtube.com/watch?v=aaaaaaaa&access_token=${KEY}`;
+    let q = linkQueue("q1", [typed]);
+    q = applyProgress(q, { queueId: "q1", projectId: P, done: 1, total: 1, finished: true, outcome: { url: A, status: "created", sourceId: "s1" } });
+    const p = profileQueue("q2", `https://ana:hunter2@www.instagram.com/someone/?access_token=${KEY}`);
+    const { container } = render(<CaptureQueue queues={[q, p]} />);
+    expect(screen.getByText(A)).toBeTruthy();
+    expect(screen.getByText("https://www.instagram.com/someone/")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/hunter2|ana:|aB3dE5fG7hJ9kL1mN3pQ5rS7tU9|access_token/);
+  });
+
   it("a duplicate, a refresh, a partial save and a review are each named", () => {
     let q = linkQueue("q1", [A, B, C, "https://youtu.be/dddddddd"]);
     q = applyProgress(q, { queueId: "q1", projectId: P, done: 1, total: 4, finished: false, outcome: { url: A, status: "duplicate" } });

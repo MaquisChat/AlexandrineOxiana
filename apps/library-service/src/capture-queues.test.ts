@@ -183,6 +183,52 @@ describe("GET /projects/:id/captures and /captures/:queueId", () => {
     expect(d.report).not.toHaveProperty("items");
   });
 
+  it("FR-639: a queue of links typed with a user name, a password and a key keeps, shows and sends them only as the link capture stores them", async () => {
+    const KEY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
+    const worker = gatedWorker();
+    worker.release();
+    await start({ worker, autoStartWorker: false });
+    await openLibrary();
+    const pid = await project();
+    const events: Array<{ type: string; data: unknown }> = [];
+    svc.state.events.subscribe((e) => events.push(e));
+    const typed = [`https://ana:hunter2@www.youtube.com/watch?v=dQw4w9WgXcQ&access_token=${KEY}`, `https://ana@www.instagram.com/p/Cabc123/?sessionid=${KEY}`];
+    const q = await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: typed } });
+    expect(q.status, q.body).toBe(200);
+    const queueId = q.json.queueId as string;
+    await svc.state.idle();
+    const secret = (text: string) => /hunter2|ana[:@]|aB3dE5fG7hJ9kL1mN3pQ5rS7tU9|access_token|sessionid/.test(text);
+    const d = await call({ url: `/projects/${pid}/captures/${queueId}` });
+    expect(d.json).toMatchObject({ kind: "links", finished: true, done: 2, urls: [YT, IG] });
+    expect(d.json.items.map((i: { url: string }) => i.url)).toEqual([YT, IG]);
+    expect(secret(d.body), d.body.slice(0, 300)).toBe(false);
+    expect(secret((await call({ url: `/projects/${pid}/captures` })).body)).toBe(false);
+    const mine = events.filter((e) => e.type === "capture.progress");
+    expect(mine.filter((e) => (e.data as { outcome?: unknown }).outcome)).toHaveLength(2);
+    for (const e of mine) expect(secret(JSON.stringify(e)), JSON.stringify(e).slice(0, 300)).toBe(false);
+    // What the link capture fetches (unchanged): the cleaned address.
+    expect(worker.calls.map((j) => j.input)).toEqual([YT, IG]);
+  });
+
+  it("FR-639: a profile run started with a user name, a password and a key keeps and shows the cleaned address in its queue's record", async () => {
+    const KEY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
+    const worker = gatedWorker();
+    worker.release();
+    await start({ worker, autoStartWorker: false });
+    await openLibrary();
+    const pid = await project();
+    const r = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: `https://ana:hunter2@www.instagram.com/some.researcher/?access_token=${KEY}` } });
+    expect(r.status, r.body).toBe(200);
+    const queueId = r.json.queueId as string;
+    const running = await call({ url: `/projects/${pid}/captures/${queueId}` });
+    expect(running.json).toMatchObject({ kind: "profile", url: PROFILE });
+    await svc.state.idle();
+    const d = await call({ url: `/projects/${pid}/captures/${queueId}` });
+    expect(d.json).toMatchObject({ kind: "profile", url: PROFILE, finished: true });
+    expect(d.body).not.toMatch(/hunter2|ana:|aB3dE5fG7hJ9kL1mN3pQ5rS7tU9|access_token/);
+    for (const j of worker.calls) expect(j.input).not.toMatch(/hunter2|ana:|aB3dE5fG7hJ9kL1mN3pQ5rS7tU9|access_token/);
+  });
+
   it("a queue the paired extension started is listed, marked as the extension's", async () => {
     const worker = gatedWorker();
     await start({ worker, autoStartWorker: false });

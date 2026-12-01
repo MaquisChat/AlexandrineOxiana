@@ -417,3 +417,15 @@ describe("FR-639: the stored and printed address, checked again (R379, R391)", (
     for (const bad of ["ana", "hunter2", KEY]) expect(c).not.toContain(bad);
   });
 });
+
+describe("FR-639 (R749): an address that does not parse loses its user information too; token= stays under R391", () => {
+  it("an address that will not parse goes through cleanAddress: no user name or password is kept", () => {
+    const c = classifyUrl("https://user:secret@ex ample.com/p");
+    expect(c).toEqual({ platform: "other", kind: "unknown", canonicalUrl: "https://ex ample.com/p" });
+    expect(c.canonicalUrl).not.toMatch(/user|secret/);
+  });
+  it("token= with an ordinary value is kept (R391 a); with a key-like value it is dropped", () => {
+    expect(classifyUrl("https://ex.example.org/a?token=abc&id=5").canonicalUrl).toBe("https://ex.example.org/a?token=abc&id=5");
+    expect(classifyUrl("https://ex.example.org/a?token=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9&id=5").canonicalUrl).toBe("https://ex.example.org/a?id=5");
+  });
+});

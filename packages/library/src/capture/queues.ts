@@ -9,7 +9,8 @@
  * items; a list answer holds every running queue and at most CAPTURE_QUEUES_LISTED finished ones.
  * Running queues are always kept.
  *
- * Outcomes are carried through with their known fields only (url, status, sourceId, the library's
+ * Every address is kept as the link capture stores it (`classifyUrl`'s canonical form: no user name,
+ * password or secret parameter, FR-639). Outcomes are carried through with their known fields only (url, status, sourceId, the library's
  * own sentence, its code and a missing tool's id); a queue's error is kept as the kind of error only,
  * never its message (which could name a path).
  */
@@ -63,9 +64,20 @@ const keyOf = (u: string): string => {
   return c.postId && c.platform !== "other" ? `${c.platform}:${c.kind === "short" ? "video" : c.kind}:${c.postId}` : c.canonicalUrl;
 };
 
+/**
+ * An address as the link capture stores, shows and fetches it (FR-639): `classifyUrl`'s canonical form,
+ * without a user name, a password or a secret parameter (R391). What a queue keeps and shows of an address.
+ */
+const asStored = (u: string): string => classifyUrl(u).canonicalUrl;
+
+/** An outcome with its address as the link capture stores it: what a queue's live event sends (FR-639). */
+export function withStoredAddress(o: CaptureOutcome): CaptureOutcome {
+  return { ...o, url: asStored(o.url) };
+}
+
 function outcomeOf(o: CaptureOutcome): CaptureItemOutcome {
   return {
-    url: o.url,
+    url: asStored(o.url),
     status: o.status,
     ...(typeof o.sourceId === "string" ? { sourceId: o.sourceId } : {}),
     ...(typeof o.reason === "string" ? { reason: o.reason } : {}),
@@ -114,14 +126,14 @@ export class CaptureQueueRegistry {
   startLinks(queueId: string, projectId: string, urls: string[], startedBy: CaptureStartedBy): void {
     this.prune();
     if (this.entries.has(queueId)) return;
-    this.entries.set(queueId, this.entry(queueId, projectId, "links", startedBy, { urls: [...urls], keys: urls.map(keyOf), total: urls.length }));
+    this.entries.set(queueId, this.entry(queueId, projectId, "links", startedBy, { urls: urls.map(asStored), keys: urls.map(keyOf), total: urls.length }));
   }
 
-  /** A profile run of `url`. */
+  /** A profile run of `url` (kept as the link capture stores it). */
   startProfile(queueId: string, projectId: string, url: string, startedBy: CaptureStartedBy): void {
     this.prune();
     if (this.entries.has(queueId)) return;
-    this.entries.set(queueId, this.entry(queueId, projectId, "profile", startedBy, { url, keys: [keyOf(url)], total: null }));
+    this.entries.set(queueId, this.entry(queueId, projectId, "profile", startedBy, { url: asStored(url), keys: [keyOf(url)], total: null }));
   }
 
   /** Item `done` (counted from 1 over the whole queue) has finished with `outcome`. */
