@@ -687,24 +687,20 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
   }
   if (cut()) return { ok: false, causes };
   // FR-784: the temporary files a write killed before its rename left beside the destinations the change named (each is
-  // named on a line before its write). One that cannot be removed is a step that failed: the marker is kept, the next
-  // run tries again.
-  if (!(await removeTempFilesNamed(root, entries))) {
-    ok = false;
-    stepFailed = true;
-  }
+  // named on a line before its write). Best effort (R743): one that cannot be removed stays, says nothing and does not
+  // hold the roll-back up; the next roll-back naming the same destination tries again.
+  await removeTempFilesNamed(root, entries);
   return { ok, causes, ...(stepFailed ? { stepFailed: true as const } : {}) };
 }
 
 /**
  * FR-784: removes the writers' temporary files beside every file a "created" or "replaced" line names (a file written
  * inside a folder the change made has no line before its write: its temporary file goes with that folder). Reads only
- * those folders, never the library; a folder that resolves outside the library is left alone. False when a leftover
- * could not be removed (or looked at: the look seam, R47, reaches it by its library-relative path).
+ * those folders, never the library; a folder that resolves outside the library is left alone. Best effort (R743): a
+ * leftover that cannot be looked at or removed (the look seam, R47, reaches it by its library-relative path) stays.
  */
-async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promise<boolean> {
+async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promise<void> {
   const dests = new Set(entries.flatMap((e) => (e.kind === "created" || e.kind === "replaced" ? [e.path] : [])));
-  let all = true;
   let realRoot: string | undefined;
   for (const rel of dests) {
     try {
@@ -722,10 +718,9 @@ async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promi
         },
       });
     } catch {
-      all = false;
+      // Stays: tried again by the next roll-back that names this destination.
     }
   }
-  return all;
 }
 
 export async function removeMarker(root: string, m: TxnMarker): Promise<void> {

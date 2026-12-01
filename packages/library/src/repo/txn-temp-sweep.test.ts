@@ -269,23 +269,52 @@ describe("FR-784: the temporary file of a copy killed in an existing folder is r
     expect((await repo.getSource(s.pid, s.sid)).assets).toHaveLength(1);
   });
 
-  it("a leftover that cannot be removed: the open still succeeds, the roll-back is said to be incomplete as for any step it cannot finish, the marker is kept; the next open completes it", async () => {
+  it("a leftover that cannot be removed does not hold the roll-back up (R743): the change is rolled back completely, the project takes a new change, the leftover stays and nothing names it", async () => {
     const s = await projectWithSource(false);
     await killedDuringCopyOf(s, (second) => second);
     const { temp } = await leftover(s);
+    const said: string[] = [];
+    for (const k of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, k).mockImplementation((...a: unknown[]) => void said.push(a.map(String).join(" ")));
+    }
     seams.failLook = temp;
     await reopen();
+    // Rolled back as at ed9d4b6: the marker is gone, the warning is the plain "rolled back" one, with no failed step.
+    expect(await markerNames()).toEqual([]);
     const w = rolledBack();
-    expect(w).toHaveLength(1);
-    expect(w[0]!.rollback).toBeDefined();
-    expect(w[0]!.causes ?? []).toEqual([]);
-    expect(JSON.stringify(w)).not.toContain(temp.slice(temp.lastIndexOf("/") + 1));
-    expect(await markerNames()).toHaveLength(1);
+    expect(w.map((x) => x.detail.startsWith("a change interrupted before it was audited was rolled back"))).toEqual([true]);
+    expect(w[0]!.rollback).toBeUndefined();
+    expect(w[0]!.causes).toBeUndefined();
+    expect(repo.integrityWarnings.map((x) => x.kind)).toEqual(["rolled-back-incomplete-write"]);
+    expect(await repo.pendingWrites()).toEqual([]);
+    expect([...said, JSON.stringify(repo.integrityWarnings)].join("\n")).not.toContain(temp.slice(temp.lastIndexOf("/") + 1));
+    expect(await temps()).toEqual([temp]);
+    // The project takes a new change.
+    const third = join(tmp, "third.pdf");
+    await writeFile(third, "%PDF-1.7\nthird\n%%EOF\n");
+    await repo.addOriginalAsset(s.pid, s.sid, { fromPath: third, kind: "document", ext: "pdf", label: "third" });
+    expect((await repo.getSource(s.pid, s.sid)).assets).toHaveLength(2);
+    expect(await temps()).toEqual([temp]);
+  });
+
+  it("a leftover kept by a roll-back that could not remove it goes at the next roll-back that names the same destination (R743)", async () => {
+    const s = await projectWithSource(false);
+    await killedDuringCopyOf(s, (second) => second);
+    const { temp } = await leftover(s);
+    const markerName = (await markerNames())[0]!;
+    const markerText = await readFile(join(lib.root, ".tmp", markerName), "utf8");
+    seams.failLook = temp;
+    await reopen();
+    expect(await markerNames()).toEqual([]);
     expect(await temps()).toEqual([temp]);
     seams.failLook = undefined;
+    // The same unfinished change found again (as a second copy of its marker would bring it back): its roll-back names
+    // the destination again, and this time the leftover can go.
+    await writeFile(join(lib.root, ".tmp", markerName), markerText);
     await reopen();
     expect(await markerNames()).toEqual([]);
     expect(await temps()).toEqual([]);
+    expect((await repo.getSource(s.pid, s.sid)).assets).toHaveLength(1);
   });
 });
 
