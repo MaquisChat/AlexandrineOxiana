@@ -1209,6 +1209,12 @@ export class ServiceState {
    * daily scheduler. Run at open, and again after a move that failed after `quiesce`.
    */
   activate(s: Session): void {
+    // R789 (Minor 2): the library's folder is gone (e.g. during a move then not made): the work `stopSessionWork` stopped
+    // is not started again on the kept, offline session; only its state is said.
+    if (this.libraryFolderWatches.get(s.lib)?.gone) {
+      this.publishState();
+      return;
+    }
     for (const u of s.unsubscribe.splice(0)) u();
     // FR-783: a change that waits on a silent source file is said to every window (`source.wait`, and `library.state`'s
     // `sourceWait` for a stream opened meanwhile). Nothing of it is logged.

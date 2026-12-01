@@ -662,6 +662,47 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     expect(stopScheduler).toHaveBeenCalledTimes(1);
     unstick();
   }, 60_000);
+
+  it("R789 Minor 2: the folder goes during a move that is then not made: activate starts none of the stopped work again; the state is still published", async () => {
+    await svc!.close();
+    let entered!: () => void;
+    const inMove = new Promise<void>((r) => (entered = r));
+    let fail!: () => void;
+    const gate = new Promise<void>((r) => (fail = r));
+    letGoBeforeClose.push(() => fail());
+    onTestFinished(() => fail());
+    svc = await start({
+      beforeExecuteMove: async () => {
+        entered();
+        await gate;
+        throw new Error("the destination went away");
+      },
+    });
+    await newLibrary();
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved here"), attempt: "a1" } });
+    await within(inMove, 20_000, "the move to start copying");
+    await answers(ENOENT, 2);
+    await goneSettled();
+    const s = svc!.state.session!;
+    const st = svc!.state as unknown as Record<string, (...a: unknown[]) => unknown>;
+    const started = [
+      vi.spyOn(st, "startBackupScheduler" as never),
+      vi.spyOn(st, "startLookUpAgainTimer" as never),
+      vi.spyOn(st, "startFind" as never),
+      vi.spyOn(svc!.state.zoteroSync, "startScheduler"),
+      vi.spyOn(s.http, "setDiskCache"),
+    ];
+    const statesBefore = events.filter((e) => e.type === "library.state").length;
+    fail();
+    const lines = (await within(moving, 30_000, "the move's answer")).body;
+    expect(lines).toContain("error");
+    expect(svc!.state.session).toBe(s);
+    for (const spy of started) expect(spy).not.toHaveBeenCalled();
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-only", readOnlyReason: "offline", libraryFolder: { gone: true } });
+    // Published (in the background, as every `publishState`).
+    await until(() => events.filter((e) => e.type === "library.state").length > statesBefore, 20_000, "the state to be published");
+    for (const spy of started) expect(spy).not.toHaveBeenCalled();
+  }, 60_000);
 });
 
 // ---- a download run cut when the folder goes (the media worker's in-process stand-in, as downloads-routes.test.ts) ----
