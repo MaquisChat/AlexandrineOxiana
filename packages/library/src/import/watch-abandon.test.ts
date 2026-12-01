@@ -35,6 +35,7 @@ import {
   addWatchedFolder,
   bringInNewVersion,
   folderCallOutstanding,
+  noteFolderCallOutstanding,
   watchFolder,
   withProvider,
   type FolderWatch,
@@ -236,24 +237,43 @@ describe("a watched folder whose file stops answering (FR-780)", () => {
     expect(WATCH_FS_TIMEOUT_MS).toBe(30_000);
   });
 
-  it("FR-780: a stop while the watch's import holds the hash returns before the read is released; nothing written; the file is not in the register", async () => {
-    const p = await project();
-    const wid = newId();
-    const { w, events } = start(p, wid);
-    await w.ready;
-    const file = join(inbox, "paper.pdf");
-    const hold = holdAt("hash", file);
-    const before = await snapshot(p);
-    await writeFile(file, await buildPdf({ title: "A paper on a drive that stops", lines: ["Stops."] }));
-    await within(hold.reached, 20_000, "the import's hash to reach the seam");
-    await within(w.stop(), 10_000, "the stop");
-    expect(hold.released()).toBe(false);
-    expect(await snapshot(p)).toEqual(before);
-    expect(repo.listSourceIds(p.id)).toEqual([]);
-    expect([...(await repo.watchRegister(p.id, wid)).keys()]).toEqual([]);
-    expect(events.filter((e) => e.kind === "imported" || e.kind === "failed")).toEqual([]);
-    expect(await pendingMarkers(lib.root)).toBe(0);
-  }, 40_000);
+  it.each(["stat", "sniff", "hash", "metadata"] as const)(
+    "FR-780: a stop while the watch's import holds the %s returns before the read is released; nothing written; the file is not in the register; the next watch brings it in once",
+    async (step) => {
+      const p = await project();
+      const wid = newId();
+      const { w, events } = start(p, wid);
+      await w.ready;
+      const file = join(inbox, "paper.pdf");
+      const hold = holdAt(step, file);
+      try {
+        const before = await snapshot(p);
+        await writeFile(file, await buildPdf({ title: "A paper on a drive that stops", lines: ["Stops."] }));
+        await within(hold.reached, 20_000, `the import's ${step} to reach the seam`);
+        await within(w.stop(), 10_000, "the stop");
+        expect(hold.released()).toBe(false);
+        expect(clock.armed()).toBe(0);
+        expect(await snapshot(p)).toEqual(before);
+        expect(repo.listSourceIds(p.id)).toEqual([]);
+        expect([...(await repo.watchRegister(p.id, wid)).keys()]).toEqual([]);
+        expect(events.filter((e) => e.kind === "imported" || e.kind === "failed")).toEqual([]);
+        expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+        expect(await pendingMarkers(lib.root)).toBe(0);
+        hold.release();
+        await within(sourceReadsOutstandingUnder(inbox) ?? Promise.resolve(), 10_000, "the read to settle");
+        await until(() => !folderCallOutstanding(inbox), 10_000);
+        const again = start(p, wid);
+        await again.w.ready;
+        await until(async () => (await repo.watchRegister(p.id, wid)).get("paper.pdf")?.state === "in-library");
+        await new Promise((r) => setTimeout(r, 600)); // further rescans
+        expect(again.events.filter((e) => e.kind === "imported" && e.file === "paper.pdf")).toHaveLength(1);
+        expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      } finally {
+        hold.release();
+      }
+    },
+    60_000,
+  );
 
   it("FR-780: a stop while the import's copy is held returns once the clock fires; no source, no marker", async () => {
     const p = await project();
@@ -262,54 +282,150 @@ describe("a watched folder whose file stops answering (FR-780)", () => {
     await w.ready;
     const file = join(inbox, "paper.pdf");
     const hold = holdAt("copy", file);
-    await writeFile(file, await buildPdf({ title: "A paper whose copy stops", lines: ["Stops in the copy."] }));
-    await within(hold.reached, 20_000, "the import's copy to reach the seam");
-    const stopping = w.stop();
-    const s = settledFlag(stopping);
-    await turns();
-    // A copy inside the change is waited for (R247 d, R379) until its source has given nothing for the limit.
-    expect(s.settled).toBe(false);
-    expect(clock.armed()).toBeGreaterThan(0);
-    clock.fire();
-    await within(stopping, 10_000, "the stop after the clock fired");
-    expect(hold.released()).toBe(false);
-    expect(repo.listSourceIds(p.id)).toEqual([]);
-    expect(await pendingMarkers(lib.root)).toBe(0);
-    expect(await noTemp()).toEqual([]);
-    expect([...(await repo.watchRegister(p.id, wid)).keys()]).toEqual([]);
-    // Its folder counts as not answering until the copy's read settles.
-    expect(folderCallOutstanding(inbox)).toBe(true);
-    hold.release();
-    await within(sourceReadsOutstandingUnder(inbox) ?? Promise.resolve(), 10_000, "the read to settle");
-    await until(() => !folderCallOutstanding(inbox), 10_000);
+    try {
+      await writeFile(file, await buildPdf({ title: "A paper whose copy stops", lines: ["Stops in the copy."] }));
+      await within(hold.reached, 20_000, "the import's copy to reach the seam");
+      const stopping = w.stop();
+      const s = settledFlag(stopping);
+      await turns();
+      // A copy inside the change is waited for (R247 d, R379) until its source has given nothing for the limit.
+      expect(s.settled).toBe(false);
+      expect(clock.armed()).toBeGreaterThan(0);
+      clock.fire();
+      await within(stopping, 10_000, "the stop after the clock fired");
+      expect(hold.released()).toBe(false);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      expect(await pendingMarkers(lib.root)).toBe(0);
+      expect(await noTemp()).toEqual([]);
+      expect([...(await repo.watchRegister(p.id, wid)).keys()]).toEqual([]);
+      // Its folder counts as not answering until the copy's read settles.
+      expect(folderCallOutstanding(inbox)).toBe(true);
+      hold.release();
+      await within(sourceReadsOutstandingUnder(inbox) ?? Promise.resolve(), 10_000, "the read to settle");
+      await until(() => !folderCallOutstanding(inbox), 10_000);
+    } finally {
+      hold.release();
+    }
   }, 40_000);
 
-  it("FR-780: a stop while a bring-in's metadata read is held: the bring-in rejects WatchStoppedError; the stop returns", async () => {
+  it("FR-780 (R725 1): a copy given up by the stop whose read answers during the take-back is still given up: no problem, no event, not in the register; the next watch brings it in once", async () => {
+    const p = await project();
+    const wid = newId();
+    const { w, events } = start(p, wid);
+    await w.ready;
+    const file = join(inbox, "paper.pdf");
+    const hold = holdAt("copy", file);
+    try {
+      await writeFile(file, await buildPdf({ title: "A paper that answers just too late", lines: ["Late."] }));
+      await within(hold.reached, 20_000, "the import's copy to reach the seam");
+      const stopping = w.stop();
+      await turns();
+      clock.fire();
+      // The late answer comes at once: it settles while the change is being taken back, before the watch looks.
+      hold.release();
+      await within(stopping, 10_000, "the stop after the clock fired");
+      expect(events.filter((e) => e.kind === "imported" || e.kind === "failed")).toEqual([]);
+      expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+      expect(w.status().counts.didNotComeIn).toBe(0);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      expect([...(await repo.watchRegister(p.id, wid)).keys()]).toEqual([]);
+      expect(await pendingMarkers(lib.root)).toBe(0);
+      expect(await noTemp()).toEqual([]);
+      await until(() => !folderCallOutstanding(inbox), 10_000);
+      const again = start(p, wid);
+      await again.w.ready;
+      await until(async () => (await repo.watchRegister(p.id, wid)).get("paper.pdf")?.state === "in-library");
+      await new Promise((r) => setTimeout(r, 600)); // further rescans
+      expect(again.events.filter((e) => e.kind === "imported" && e.file === "paper.pdf")).toHaveLength(1);
+      expect(again.events.filter((e) => e.kind === "failed")).toEqual([]);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    } finally {
+      hold.release();
+    }
+  }, 60_000);
+
+  it("FR-780 (R725 2): a stop that records a read let go keeps a call already recorded for the folder: the folder stays not answering until both have settled", async () => {
+    const p = await project();
+    const wid = newId();
+    const { w } = start(p, wid);
+    await w.ready;
+    const file = join(inbox, "paper.pdf");
+    const hold = holdAt("hash", file);
+    let letGoCall!: () => void;
+    const call = new Promise<void>((r) => (letGoCall = r));
+    onTestFinished(() => letGoCall());
+    letGoBeforeStop.push(() => letGoCall());
+    try {
+      await writeFile(file, await buildPdf({ title: "A paper on a folder already in doubt", lines: ["Doubt."] }));
+      await within(hold.reached, 20_000, "the import's hash to reach the seam");
+      // A call on the folder that its caller stopped waiting for (the service's own check of a chosen folder, R234 I-A).
+      noteFolderCallOutstanding(inbox, call);
+      await within(w.stop(), 10_000, "the stop");
+      expect(folderCallOutstanding(inbox)).toBe(true);
+      hold.release();
+      await within(sourceReadsOutstandingUnder(inbox) ?? Promise.resolve(), 10_000, "the read to settle");
+      await turns();
+      // The read has settled; the other call has not: nothing may be issued on the folder yet.
+      expect(folderCallOutstanding(inbox)).toBe(true);
+      const counted = countingFs();
+      const next = start(p, wid, { fs: counted.fs });
+      await next.w.ready;
+      expect(next.w.status()).toMatchObject({ state: "unreachable", reason: NOT_ANSWERING });
+      expect(counted.calls).toEqual([]);
+      letGoCall();
+      await until(() => !folderCallOutstanding(inbox), 10_000);
+      await until(() => next.events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    } finally {
+      hold.release();
+      letGoCall();
+    }
+  }, 60_000);
+
+  it("FR-780: a stop while a bring-in's metadata read is held: the bring-in rejects WatchStoppedError; the stop returns; the register line and the source are as they were, and the bring-in works after a restart", async () => {
     const p = await project();
     const wid = (await addWatchedFolder({ repo, lib }, p.id, inbox)).id;
     const { w, events } = start(p, wid);
     await w.ready;
     // An image: its location metadata is read before the change (a PDF's is not).
     const file = join(inbox, "photo.png");
-    await writeFile(file, tinyPng());
+    const v1 = tinyPng();
+    await writeFile(file, v1);
     await until(() => events.some((e) => e.kind === "imported" && e.file === "photo.png"));
     await until(async () => (await repo.watchRegister(p.id, wid)).get("photo.png")?.state === "in-library");
     const sid = (await repo.watchRegister(p.id, wid)).get("photo.png")!.sourceId;
-    await writeFile(file, Buffer.concat([tinyPng(), Buffer.from("a second version")]));
+    const v2 = Buffer.concat([tinyPng(), Buffer.from("a second version")]);
+    await writeFile(file, v2);
     await until(async () => (await repo.watchRegister(p.id, wid)).get("photo.png")?.state === "changed");
+    const lineBefore = (await repo.watchRegister(p.id, wid)).get("photo.png");
+    const sourceBefore = await repo.getSource(p.id, sid);
+    expect(sourceBefore.assets.filter((a) => a.role === "original").map((a) => a.sha256)).toEqual([sha256(v1)]);
     const hold = holdAt("metadata", file);
-    const before = await snapshot(p);
-    const bringing = bringInNewVersion({ repo, http, lib, stabilityMs: 200 }, p.id, wid, "photo.png");
-    bringing.catch(() => {});
-    await within(hold.reached, 20_000, "the bring-in's metadata read to reach the seam");
-    const stopping = w.stop();
-    await expect(within(bringing, 10_000, "the bring-in")).rejects.toBeInstanceOf(WatchStoppedError);
-    await within(stopping, 10_000, "the stop");
-    expect(hold.released()).toBe(false);
-    expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original")).toHaveLength(1);
-    expect((await repo.watchRegister(p.id, wid)).get("photo.png")?.state).toBe("changed");
-    expect(await snapshot(p)).toEqual(before);
-    expect(await pendingMarkers(lib.root)).toBe(0);
+    try {
+      const before = await snapshot(p);
+      const bringing = bringInNewVersion({ repo, http, lib, stabilityMs: 200 }, p.id, wid, "photo.png");
+      bringing.catch(() => {});
+      await within(hold.reached, 20_000, "the bring-in's metadata read to reach the seam");
+      const stopping = w.stop();
+      await expect(within(bringing, 10_000, "the bring-in")).rejects.toBeInstanceOf(WatchStoppedError);
+      await within(stopping, 10_000, "the stop");
+      expect(hold.released()).toBe(false);
+      expect((await repo.watchRegister(p.id, wid)).get("photo.png")).toEqual(lineBefore);
+      expect(await repo.getSource(p.id, sid)).toEqual(sourceBefore);
+      expect(await snapshot(p)).toEqual(before);
+      expect(await pendingMarkers(lib.root)).toBe(0);
+
+      // Once the read has answered, the same act after a restart brings the new version in.
+      hold.release();
+      await until(() => !folderCallOutstanding(inbox), 10_000);
+      const again = start(p, wid);
+      await again.w.ready;
+      expect(await within(bringInNewVersion({ repo, http, lib, stabilityMs: 200 }, p.id, wid, "photo.png"), 20_000, "the bring-in again")).toMatchObject({ outcome: "attached", sourceId: sid });
+      expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original").map((a) => a.sha256)).toEqual([sha256(v1), sha256(v2)]);
+      expect((await repo.watchRegister(p.id, wid)).get("photo.png")).toMatchObject({ state: "in-library", sha256: sha256(v2), size: v2.length });
+    } finally {
+      hold.release();
+    }
   }, 60_000);
 
   it("FR-780: a new watch of the folder while the abandoned read is outstanding starts with WATCH_REASONS.notAnswering and makes no call; after release it scans and imports the file once", async () => {
@@ -319,27 +435,31 @@ describe("a watched folder whose file stops answering (FR-780)", () => {
     await first.w.ready;
     const file = join(inbox, "paper.pdf");
     const hold = holdAt("hash", file);
-    await writeFile(file, await buildPdf({ title: "A paper that answers late", lines: ["Late."] }));
-    await within(hold.reached, 20_000, "the import's hash to reach the seam");
-    await within(first.w.stop(), 10_000, "the stop");
-    expect(folderCallOutstanding(inbox)).toBe(true);
+    try {
+      await writeFile(file, await buildPdf({ title: "A paper that answers late", lines: ["Late."] }));
+      await within(hold.reached, 20_000, "the import's hash to reach the seam");
+      await within(first.w.stop(), 10_000, "the stop");
+      expect(folderCallOutstanding(inbox)).toBe(true);
 
-    const counted = countingFs();
-    const { w, events } = start(p, wid, { fs: counted.fs });
-    await w.ready;
-    expect(w.status()).toMatchObject({ state: "unreachable", reason: NOT_ANSWERING });
-    await new Promise((r) => setTimeout(r, 300)); // several polls
-    expect(w.status()).toMatchObject({ state: "unreachable", reason: NOT_ANSWERING });
-    expect(counted.calls).toEqual([]);
-    expect(repo.listSourceIds(p.id)).toEqual([]);
+      const counted = countingFs();
+      const { w, events } = start(p, wid, { fs: counted.fs });
+      await w.ready;
+      expect(w.status()).toMatchObject({ state: "unreachable", reason: NOT_ANSWERING });
+      await new Promise((r) => setTimeout(r, 300)); // several polls
+      expect(w.status()).toMatchObject({ state: "unreachable", reason: NOT_ANSWERING });
+      expect(counted.calls).toEqual([]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
 
-    hold.release();
-    await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
-    await until(async () => (await repo.watchRegister(p.id, wid)).get("paper.pdf")?.state === "in-library");
-    expect(w.status().state).toBe("watching");
-    await new Promise((r) => setTimeout(r, 600)); // further rescans
-    expect(events.filter((e) => e.kind === "imported" && e.file === "paper.pdf")).toHaveLength(1);
-    expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      hold.release();
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
+      await until(async () => (await repo.watchRegister(p.id, wid)).get("paper.pdf")?.state === "in-library");
+      expect(w.status().state).toBe("watching");
+      await new Promise((r) => setTimeout(r, 600)); // further rescans
+      expect(events.filter((e) => e.kind === "imported" && e.file === "paper.pdf")).toHaveLength(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    } finally {
+      hold.release();
+    }
   }, 60_000);
 
   it("FR-780: an encrypted project locked while the watch's hash is held: the key is wiped at once, the status says WATCH_REASONS.locked, and the file comes in after the unlock", async () => {
@@ -349,27 +469,31 @@ describe("a watched folder whose file stops answering (FR-780)", () => {
     await w.ready;
     const file = join(inbox, "paper.pdf");
     const hold = holdAt("hash", file);
-    await writeFile(file, await buildPdf({ title: "A secret paper on a drive that stops", lines: ["Secret."] }));
-    await within(hold.reached, 20_000, "the import's hash to reach the seam");
-    const ringKey = projectDataKey(repo, p.id)!.key;
-    await within(repo.lockProject(p.id), 10_000, "the lock");
-    expect(ringKey.every((x) => x === 0)).toBe(true);
-    expect(() => projectDataKey(repo, p.id)).toThrow(ProjectLockedError);
-    await until(() => w.status().reason === WATCH_REASONS.locked, 10_000);
-    expect(w.status().state).toBe("locked");
-    expect(hold.released()).toBe(false);
-    expect(repo.listSourceIds(p.id)).toEqual([]);
+    try {
+      await writeFile(file, await buildPdf({ title: "A secret paper on a drive that stops", lines: ["Secret."] }));
+      await within(hold.reached, 20_000, "the import's hash to reach the seam");
+      const ringKey = projectDataKey(repo, p.id)!.key;
+      await within(repo.lockProject(p.id), 10_000, "the lock");
+      expect(ringKey.every((x) => x === 0)).toBe(true);
+      expect(() => projectDataKey(repo, p.id)).toThrow(ProjectLockedError);
+      await until(() => w.status().reason === WATCH_REASONS.locked, 10_000);
+      expect(w.status().state).toBe("locked");
+      expect(hold.released()).toBe(false);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
 
-    await repo.unlockProject(p.id, "pw");
-    // The read let go at the lock has not answered yet: its folder is not read again meanwhile; the watch says so.
-    await until(() => w.status().reason === NOT_ANSWERING, 10_000);
-    expect(repo.listSourceIds(p.id)).toEqual([]);
-    hold.release();
-    await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
-    await until(async () => (await repo.watchRegister(p.id, wid)).get("paper.pdf")?.state === "in-library");
-    expect(repo.listSourceIds(p.id)).toHaveLength(1);
-    expect(w.status().counts.didNotComeIn).toBe(0);
-    expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+      await repo.unlockProject(p.id, "pw");
+      // The read let go at the lock has not answered yet: its folder is not read again meanwhile; the watch says so.
+      await until(() => w.status().reason === NOT_ANSWERING, 10_000);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      hold.release();
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
+      await until(async () => (await repo.watchRegister(p.id, wid)).get("paper.pdf")?.state === "in-library");
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      expect(w.status().counts.didNotComeIn).toBe(0);
+      expect(w.problems({ offset: 0, limit: 10 }).total).toBe(0);
+    } finally {
+      hold.release();
+    }
   }, 60_000);
 
   it("FR-780 (R717): a lock asked of a project that is NOT encrypted while the watch's hash is held changes nothing: the import goes on after release", async () => {
@@ -379,15 +503,19 @@ describe("a watched folder whose file stops answering (FR-780)", () => {
     await w.ready;
     const file = join(inbox, "paper.pdf");
     const hold = holdAt("hash", file);
-    await writeFile(file, await buildPdf({ title: "A plain paper", lines: ["Plain."] }));
-    await within(hold.reached, 20_000, "the import's hash to reach the seam");
-    await repo.lockProject(p.id);
-    await turns();
-    expect(clock.armed()).toBe(0);
-    expect(w.status().state).toBe("watching");
-    hold.release();
-    await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
-    expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    try {
+      await writeFile(file, await buildPdf({ title: "A plain paper", lines: ["Plain."] }));
+      await within(hold.reached, 20_000, "the import's hash to reach the seam");
+      await repo.lockProject(p.id);
+      await turns();
+      expect(clock.armed()).toBe(0);
+      expect(w.status().state).toBe("watching");
+      hold.release();
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    } finally {
+      hold.release();
+    }
   }, 40_000);
 
   it("FR-780: a folder that answers slowly is not let go: a hash held and then released with no stop comes in as before", async () => {
@@ -397,14 +525,18 @@ describe("a watched folder whose file stops answering (FR-780)", () => {
     await w.ready;
     const file = join(inbox, "paper.pdf");
     const hold = holdAt("hash", file);
-    await writeFile(file, await buildPdf({ title: "A slow paper", lines: ["Slow."] }));
-    await within(hold.reached, 20_000, "the import's hash to reach the seam");
-    await new Promise((r) => setTimeout(r, 300));
-    expect(w.status().state).toBe("watching");
-    expect(clock.armed()).toBe(0);
-    hold.release();
-    await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
-    expect(folderCallOutstanding(inbox)).toBe(false);
-    expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    try {
+      await writeFile(file, await buildPdf({ title: "A slow paper", lines: ["Slow."] }));
+      await within(hold.reached, 20_000, "the import's hash to reach the seam");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(w.status().state).toBe("watching");
+      expect(clock.armed()).toBe(0);
+      hold.release();
+      await until(() => events.some((e) => e.kind === "imported" && e.file === "paper.pdf"));
+      expect(folderCallOutstanding(inbox)).toBe(false);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+    } finally {
+      hold.release();
+    }
   }, 40_000);
 });

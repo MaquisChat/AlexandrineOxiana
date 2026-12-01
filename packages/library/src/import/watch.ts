@@ -41,8 +41,8 @@
  * WatchStoppedError. A read let go goes on in its thread: until it settles, its folder counts as not answering — a
  * running watch whose attach answers "The folder did not answer…" adopts it as the gate adopts a stuck call, and a
  * stop records it (`noteFolderCallOutstanding`), so the next watch starts "not answering" and issues no call until it
- * settles. A lock of the project lets go of attach's reads too (R715, R717), and the watch pauses for the lock as
- * before. What is kept per file (`Rec`, about 255 bytes at 40,000 files) grows with the folder, not with time
+ * settles. A lock of an encrypted project lets go of attach's reads too (R715; a project that is not encrypted has
+ * nothing to lock, R717), and the watch pauses for the lock as before. What is kept per file (`Rec`, about 255 bytes at 40,000 files) grows with the folder, not with time
  * (review M6).
  *
  * The register (Task W3; R207 2 and 3, which replace R81's "a changed file is imported again"): each watch keeps,
@@ -2056,16 +2056,18 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       return;
     }
     if (o.outcome === "failed" && o.reason === ATTACH_REASONS.notAnswering) {
-      // FR-780: a read of this file (or of another of its folder) was let go and has not answered: the folder counts as
-      // not answering, as when a call through the gate did not answer; nothing is issued on it until the read settles,
-      // and then the file is looked at again.
+      // FR-780: a read of this file (or of another of its folder) was let go at a stop. It is never a problem of the file:
+      // nothing of it was written, and it is looked at again. While the read has not answered, the folder counts as not
+      // answering, as when a call through the gate did not answer, and nothing is issued on it until the read settles. A
+      // read that answered meanwhile (during the change's take-back, R725 1) leaves the file simply to be looked at again
+      // (attach says this only after a stop, or for a folder still outstanding: no loop).
+      imports.unshift(job);
       const outstanding = sourceReadsOutstandingUnder(realRoot);
       if (outstanding) {
-        imports.unshift(job);
         gate.adopt(outstanding);
         goUnreachable(withProvider(WATCH_REASONS.notAnswering, provider));
-        return;
       }
+      return;
     }
     if (o.outcome === "cancelled") {
       // FR-749 (R546 2): the library began to close while the file was being looked up; nothing of it was written. It
