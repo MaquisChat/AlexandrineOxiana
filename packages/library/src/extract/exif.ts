@@ -13,10 +13,14 @@ import type { MediaMetadata, RawExtract } from "./types.js";
 
 let instance: ExifTool | undefined;
 
+/** exiftool's limit for one file (FR-785): for the tags asked here it reads about 20 MB of a video whatever its size, so 30 s cut
+ * any drive slower than about 0.7 MB/s; 120 s lets a drive four times slower through. A stop (a lock, a close, a cancel) still lets go of the read at once. */
+export const EXIFTOOL_TASK_TIMEOUT_MS = 120_000;
+
 function exiftool(): ExifTool {
   // geolocation off: no reverse lookups; no time zone is inferred from GPS (tzOffset comes only
   // from what the file states).
-  instance ??= new ExifTool({ maxProcs: 2, geolocation: false, taskTimeoutMillis: 30_000 });
+  instance ??= new ExifTool({ maxProcs: 2, geolocation: false, taskTimeoutMillis: EXIFTOOL_TASK_TIMEOUT_MS });
   return instance;
 }
 
