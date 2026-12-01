@@ -104,7 +104,7 @@ import {
   recoveryPendingProjects,
 } from "../../repo/repo.js";
 import { activeTemp } from "../../tmp-registry.js";
-import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, sourceFolderOutstanding, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
 import { LOCATION_REASON, MANUAL_UPLOAD_CATEGORY, candidateKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
 import { pendingFor, planProxies, proxyQueueFor, type ProxyPlan, type ProxyQueue } from "../proxies.js";
@@ -783,6 +783,8 @@ class Run {
   private atOnce: AbortSignal | undefined;
   /** The project's lock stop (`lockStopOf`), set at the start of `run`. */
   private lockStop: AbortSignal | undefined;
+  /** FR-780 (R715): the run's own stops (a cancel, a suspend), carried into its changes by `withSourceStop`. */
+  private readonly ownStop = AbortSignal.any([this.abort.signal, this.suspendStop.signal]);
   /** Journal lines of items that stored nothing, written with the next change. */
   private pending: JournalEntry[] = [];
   private readonly latest: Map<string, JournalEntry>;
@@ -1047,7 +1049,7 @@ class Run {
       });
       // FR-780 (R715): the changes of the scan loop and of every flush carry the run's own stops (a cancel, a suspend):
       // once one is asked, a copy whose source gives nothing for SOURCE_STALL_MS is given up (`Tx.sourceStop`).
-      await withSourceStop(AbortSignal.any([this.abort.signal, this.suspendStop.signal]), async () => {
+      await withSourceStop(this.ownStop, async () => {
         for await (const item of scan) {
           if (seenKeys.has(item.key)) {
             done++; // yielded twice: counted as done, so `done` reaches the scan's total (R392)
@@ -1158,7 +1160,8 @@ class Run {
     }
     endNotes(this.rec, this.latest, watchdog.disabled);
     try {
-      await this.flush().catch(() => {});
+      // R721: the store of the group in hand after a cancel carries the cancel too (its copies under the stall rule).
+      await withSourceStop(this.ownStop, () => this.flush()).catch(() => {});
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
     } catch (err) {
@@ -1236,22 +1239,46 @@ class Run {
   }
 
   /**
-   * FR-780 (R715): a read of a source file before the governed change, let go at once at a cancel or the project's lock
-   * (its error then the stop's condition, `stopCondition`). `op` must not swallow the abandonment: it catches its own
-   * failures inside.
+   * FR-780 (R715, R721): a read of a source file before the governed change; its error is the stop's condition
+   * (`stopCondition`). `op` must not swallow the abandonment: it catches its own failures inside.
+   * - Begun before a cancel: let go AT ONCE at the cancel or the project's lock (`abandonable`).
+   * - Begun after a cancel (the store of the group already in hand, which a cancel still makes): the cancel's stall rule
+   *   (`stallable`): it is let go only once it has given no answer for SOURCE_STALL_MS; the lock still lets go at once.
    */
   private read<T>(step: SourceStep, path: string, op: () => Promise<T>): Promise<T> {
-    return abandonable(this.readStop(), step, path, op).catch((err: unknown) => {
+    const lost = (err: unknown): never => {
       throw this.stopCondition(err);
-    });
-  }
-
-  /**
-   * FR-780 (R715): the stop of a read before the change. A cancel lets go of a read that is under way when it comes; a
-   * read begun after it (the store of the items already in hand, which a cancel still makes) is let go only by the lock.
-   */
-  private readStop(): AbortSignal | undefined {
-    return this.cancelled ? this.lockStop : this.atOnce;
+    };
+    if (!this.cancelled) return abandonable(this.atOnce, step, path, op).catch(lost);
+    const lock = this.lockStop;
+    if (lock?.aborted) return Promise.reject(this.stopCondition(new SourceAbandonedError(lock.reason, step)));
+    const run = stallable(this.abort.signal, step, path, op);
+    if (!lock) return run.catch(lost);
+    return new Promise<T>((resolve, reject) => {
+      let done = false;
+      const onLock = () => {
+        if (done) return;
+        done = true;
+        reject(new SourceAbandonedError(lock.reason, step));
+        // Given up: registered until it settles (its own stall limit may still give it up; nothing waits for that).
+        noteAbandonedRead(path, run);
+      };
+      lock.addEventListener("abort", onLock, { once: true });
+      run.then(
+        (v) => {
+          if (done) return;
+          done = true;
+          lock.removeEventListener("abort", onLock);
+          resolve(v);
+        },
+        (e: unknown) => {
+          if (done) return;
+          done = true;
+          lock.removeEventListener("abort", onLock);
+          reject(e);
+        },
+      );
+    }).catch(lost);
   }
 
   /** FR-780 (R715): a file whose folder has an abandoned read still outstanding is not read: the batch stops (resumable). */
@@ -1591,10 +1618,13 @@ class Run {
       out.realOf.set(f.path, real);
       if (!out.names.length) out.names.push(f.path);
       if (!out.mime) out.mime = type.mime;
-      const hashStop = this.readStop();
-      const sha = await sha256File(real, { ...(hashStop ? { stop: hashStop } : {}) }).catch((err: unknown) => {
-        throw this.stopCondition(err);
-      });
+      // Before a cancel: let go at once (the stream destroyed); after it (the item in hand), as every read after a cancel.
+      const atOnce = this.atOnce;
+      const sha = this.cancelled
+        ? await this.read("hash", real, () => sha256File(real))
+        : await sha256File(real, { ...(atOnce ? { stop: atOnce } : {}) }).catch((err: unknown) => {
+            throw this.stopCondition(err);
+          });
       out.shas.push(sha);
       out.shaOf.set(real, sha);
       const sourceLinks = f.link === true && opts.linkedFiles === "link";

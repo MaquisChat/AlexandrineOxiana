@@ -401,3 +401,112 @@ describe("Bulk Import lets go of a file that stops answering (FR-780)", () => {
     expect(r.counts.created + r.counts.needsReview).toBe(3);
   }, 120_000);
 });
+
+/**
+ * R721: a cancel still stores the group already in hand (it takes effect between items); a read that STARTS after it,
+ * for that group (revalidate's), runs under the stall rule: it is given up only once it has given no answer for
+ * SOURCE_STALL_MS. The lock lets go of it at once. (That the group is stored when its reads answer is the existing
+ * "cancel after 7 items, resumeBatch …" test of bulk.test.ts, not repeated here.)
+ */
+describe("a cancel and the group in hand (R721)", () => {
+  /** alpha and beta in the folder, gamma in a sub-folder (scanned last): its abandoned read does not mark alpha's folder. */
+  async function twoFolders(): Promise<{ dir: string; alpha: string; gamma: string }> {
+    const { dir, files } = await pdfFolder(2);
+    await mkdir(join(dir, "zz"));
+    const gamma = join(dir, "zz", "gamma.pdf");
+    await writeFile(gamma, await buildPdf({ title: TITLES[2]!, author: "Ana Souza", lines: [`${TITLES[2]!}.`], extra: "2" }));
+    return { dir, alpha: files[0]!, gamma };
+  }
+  const KEYS = ["000-alpha.pdf", "001-beta.pdf", "zz/gamma.pdf"];
+
+  /**
+   * Starts a batch over three files; alpha and beta are queued in the group, and the cancel comes while gamma's stat is
+   * held (that read, under way, is let go at once). The run then stores the group in hand: from the cancel on, the
+   * first read of alpha (that store's revalidate) is held at the seam.
+   */
+  async function cancelWithRevalidateHeld(p: Project, dir: string, alpha: string, gamma: string) {
+    let release!: () => void;
+    let wasReleased = false;
+    const gate = new Promise<void>((r) => (release = () => ((wasReleased = true), r())));
+    let reach!: (step: SourceStep) => void;
+    const reached = new Promise<SourceStep>((r) => (reach = r));
+    let releaseGamma!: () => void;
+    const gammaGate = new Promise<void>((r) => (releaseGamma = r));
+    let reachGamma!: () => void;
+    const gammaReached = new Promise<void>((r) => (reachGamma = r));
+    let afterCancel = false;
+    let holding = false;
+    onTestFinished(() => (release(), releaseGamma()));
+    letGoBeforeClose.push(() => (release(), releaseGamma()));
+    sourceTest.before = async (step, path) => {
+      seen.push([step, path]);
+      if (!afterCancel && step === "stat" && path === gamma) {
+        reachGamma();
+        await gammaGate;
+        return;
+      }
+      if (!afterCancel || holding || path !== alpha) return;
+      holding = true;
+      reach(step);
+      await gate;
+    };
+    const h = await start(p, dir);
+    await within(gammaReached, 30_000, "gamma's stat to be held");
+    afterCancel = true;
+    h.cancel();
+    const step = await within(reached, 30_000, "the revalidate read to be held");
+    return { h, step, release: () => (release(), releaseGamma()), released: () => wasReleased };
+  }
+
+  it("cancel, then the group in hand's revalidate read is held: after the clock fires the batch ends cancelled; no source, no journal line for the item; a resume after release imports it once", async () => {
+    const p = await project();
+    const { dir, alpha, gamma } = await twoFolders();
+    const held = await cancelWithRevalidateHeld(p, dir, alpha, gamma);
+    expect(held.step).toBe("realpath");
+    const done = { settled: false };
+    void held.h.done.then(() => (done.settled = true));
+    await turns(5);
+    expect(done.settled).toBe(false); // started, and waited for: not let go at once
+    expect(clock.armed()).toBe(1);
+    clock.fire();
+    const r = await within(held.h.done, 30_000, "the cancelled batch to end");
+    expect(r.state).toBe("cancelled");
+    expect(r.counts.failed).toBe(0);
+    expect(held.released()).toBe(false);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await journalKeys(p)).toEqual([]);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+
+    held.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    const again = await within((await resume(p, held.h.batchId)).done, 60_000, "the resumed batch");
+    expect(again.state).toBe("finished");
+    expect(again.counts.failed).toBe(0);
+    expect(again.counts.created + again.counts.needsReview).toBe(3);
+    const keys = await journalKeys(p);
+    expect(keys.filter((k) => k === "000-alpha.pdf")).toHaveLength(1);
+    expect([...new Set(keys)].sort()).toEqual(KEYS);
+  }, 120_000);
+
+  it("a lock while a revalidate read started after a cancel is held: let go at once", async () => {
+    const p = await project(true);
+    const { dir, alpha, gamma } = await twoFolders();
+    const held = await cancelWithRevalidateHeld(p, dir, alpha, gamma);
+    const key = projectDataKey(repo, p.id)!.key;
+    await within(repo.lockProject(p.id), 30_000, "the lock");
+    expect(key.every((b) => b === 0)).toBe(true);
+    // No clock fired: the lock let the read go at once.
+    const r = await within(held.h.done, 30_000, "the batch to stop at the lock");
+    expect(held.released()).toBe(false);
+    // The cancel came first: the batch ends cancelled (the store of the group in hand was let go by the lock, nothing kept).
+    expect(r.state).toBe("cancelled");
+    expect(r.counts.failed).toBe(0);
+    expect(await pendingMarkers(lib.root)).toBe(0);
+
+    held.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the abandoned read to settle");
+    await repo.unlockProject(p.id, PASS);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await journalKeys(p)).toEqual([]);
+  }, 120_000);
+});
