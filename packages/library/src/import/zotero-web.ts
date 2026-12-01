@@ -90,6 +90,7 @@ import type { ImportOptionsInput } from "@ao/core";
 import { extractArchive } from "../extract/zip.js";
 import { USER_AGENT, retryAfterMs } from "../lookup/http.js";
 import { statfsFree } from "./sqlite-copy.js";
+import { NoRoomError, isDiskFull } from "./bulk/space.js";
 import { recordZoteroWebLibraryVersion, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret, type SecretName } from "../secrets.js";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
@@ -225,6 +226,7 @@ export const ZOTERO_WEB_FILE_NOTES = {
   /** After ZOTERO_FILE_TRIES tries (A5). */
   checksum:
     "attached file did not match Zotero's checksum after 3 tries and was not brought in (the copy in Zotero's storage may be damaged or out of date, or the file may be kept elsewhere, for example on a WebDAV server)",
+  /** No longer given (FR-701 iv: too little room stops the batch); kept for the lines of earlier runs that carry it. */
   noSpace: "attached file was not downloaded: not enough free disk space",
   noFileAccess: "attached file was not fetched: the Zotero key may not read files",
 } as const;
@@ -533,7 +535,8 @@ export class ZoteroApi {
    * Downloads an attachment's file into `dest` (streamed, capped, MD5-checked). Returns the
    * file's path, or what the item says instead. A file whose checksum does not match is fetched
    * again, ZOTERO_FILE_TRIES times in all, then noted (`checksum`: damaged, out of date, or kept on
-   * WebDAV). Never throws for a file-level problem; aborts and refused keys do.
+   * WebDAV). Never throws for a file-level problem; aborts and refused keys do, and so do too little room on the disk
+   * (NoRoomError) and a full disk while the file is written (FR-701 iv: the batch stops).
    */
   async file(prefix: string, attKey: string, dest: string, md5: string | undefined): Promise<{ path: string } | FileMiss> {
     for (let attempt = 1; ; attempt++) {
@@ -549,7 +552,8 @@ export class ZoteroApi {
     const max = this.o.maxFileBytes ?? MAX_ZOTERO_FILE_BYTES;
     const { dir } = splitDownloadPath(dest);
     const free = () => (this.o.freeSpace ?? statfsFree)(dir);
-    if ((await free()) < SPACE_MARGIN) return note(ZOTERO_WEB_FILE_NOTES.noSpace);
+    // FR-701 (iv): too little room stops the batch (NoRoomError, a full disk) rather than bring the item in without its file.
+    if ((await free()) < SPACE_MARGIN) throw new NoRoomError();
     let res: Dispatcher.ResponseData;
     try {
       res = await this.get(new URL(`${prefix}/items/${attKey}/file`, zoteroApiOrigin()), true, (s) => s === 200 || (s >= 300 && s < 400));
@@ -601,7 +605,7 @@ export class ZoteroApi {
     }
     if (Number.isFinite(len) && (await free()) < len * (compressed ? 2 : 1) + SPACE_MARGIN) {
       res.body.destroy();
-      return note(ZOTERO_WEB_FILE_NOTES.noSpace);
+      throw new NoRoomError();
     }
     const target = compressed ? `${dest}.zip` : dest;
     const hash = createHash("md5");
@@ -624,6 +628,7 @@ export class ZoteroApi {
     } catch (err) {
       await fsp.rm(target, { force: true });
       if (this.signal.aborted) throw this.signal.reason ?? err;
+      if (isDiskFull(err)) throw err; // R436 a: a full disk while the file is written is the batch's condition too
       return note(over ? ZOTERO_WEB_FILE_NOTES.tooLarge : ZOTERO_WEB_FILE_NOTES.failed);
     }
     if (!compressed) {
@@ -1272,6 +1277,9 @@ async function* scanWeb(
     }
   } catch (err) {
     if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.reason ?? err;
+    // FR-701 (iv), R436 a: too little room for a file (or a full disk while it is written) is the batch's condition: the
+    // scan ends and the engine stops the batch, resumable; nothing of the item in hand was yielded.
+    if (isDiskFull(err)) throw err;
     // A refused key mid-scan (revoked while importing): the rest cannot be read.
     yield fail(err instanceof ZoteroWebError ? err.reason : ZOTERO_WEB_REASONS.unavailable);
     return;

@@ -25,7 +25,7 @@ import { decryptBytes } from "../../repo/io.js";
 import type { Repo } from "../../repo/repo.js";
 import { importChange, projectCollectionsAndTags, projectDataKey } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
-import { BatchRefusedError, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
+import { BatchRefusedError, DISK_FULL_NOTE, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
 import { setSecret } from "../../secrets.js";
 import { ZOTERO_WEB_FILE_NOTES, resumeZoteroWebImport, startZoteroWebImport, zoteroWebAdapter, zoteroWebSince, type ZoteroWebOptions } from "../zotero-web.js";
@@ -2006,6 +2006,32 @@ processing:
     expect(journal.some((e: { notes?: string[] }) => e.notes?.includes(ZOTERO_WEB_FILE_NOTES.failed))).toBe(true);
     expect(fileRequests().filter((f) => f.includes(att))).toHaveLength(1);
     expect(zoteroWebSince(repo, p.id, U)).toBe(v1);
+  });
+
+  it("FR-701 (iv): under 64 MB free before a file's download, the batch stops as for a full disk; nothing of that item is stored; a resume with room brings it in with its file", async () => {
+    const p = await project(ZGOV);
+    await addWithFile("One");
+    const { att } = await addWithFile("Two");
+    await addWithFile("Three");
+    let room = false;
+    // Too little room only where the second item's file would be downloaded (its attachment's own folder).
+    const freeSpace = async (dir: string) => (!room && dir.endsWith(att) ? 10 * 1024 * 1024 : 1e12);
+    const h = await startZoteroWebImport(deps(), p.id, { ...web(), freeSpace });
+    const res = await h.done;
+    expect(res.state).toBe("failed");
+    expect(res.counts.failed).toBe(0);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(DISK_FULL_NOTE);
+    // No source came in without its file: each one stored holds its PDF.
+    const stored = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(stored.map((s) => primary(s.source.title))).not.toContain("Two");
+    for (const s of stored) expect(s.assets.length).toBe(1);
+    expect(fileRequests().filter((f) => f.includes(att))).toEqual([]);
+    room = true;
+    const r = await (await resumeZoteroWebImport(deps(), p.id, h.batchId)).done;
+    expect(r.state).toBe("finished");
+    const all = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    expect(all.map((s) => primary(s.source.title)).sort()).toEqual(["One", "Three", "Two"]);
+    for (const s of all) expect(s.assets.length).toBe(1);
   });
 
   it("an update adds a new Zotero collection membership and removes none (Z6)", async () => {

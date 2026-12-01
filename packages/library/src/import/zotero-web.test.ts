@@ -17,7 +17,7 @@ import type { Repo } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { SECRET_STORE_UNAVAILABLE, getSecret, setSecret } from "../secrets.js";
 import { useMemorySecrets, useNoSecretStore } from "../secrets-testing.js";
-import { BatchRefusedError, createBulkImport, type ScanContext, type ScanItem } from "./bulk/index.js";
+import { BatchRefusedError, createBulkImport, isDiskFull, type ScanContext, type ScanItem } from "./bulk/index.js";
 import { LOCATION_REASON } from "./common.js";
 import {
   ZOTERO_STORAGE_HOSTS,
@@ -572,7 +572,7 @@ describe("zoteroWebAdapter", () => {
     expect(a.scanResult().completed).toBe(false);
   });
 
-  it("checks free space before each download", async () => {
+  it("checks free space before each download: too little ends the scan as a full disk (FR-701 iv), nothing asked for", async () => {
     serveItems(
       [
         article("SPACE001", "No room"),
@@ -588,11 +588,16 @@ describe("zoteroWebAdapter", () => {
     const out: ScanItem[] = [];
     const work = join(tmp, "work");
     await mkdir(work, { recursive: true });
-    for await (const i of a.scan(new AbortController().signal, { workDir: async () => work })) out.push(i);
-    expect(out[0]!.fileNotes).toEqual([ZOTERO_WEB_FILE_NOTES.noSpace]);
-    expect(ZOTERO_WEB_FILE_NOTES.noSpace).toMatch(/not enough free disk space/u);
+    const err = await (async () => {
+      for await (const i of a.scan(new AbortController().signal, { workDir: async () => work })) out.push(i);
+    })().then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    // The batch's condition (R436 a), not the item's: the engine stops the batch, resumable; the item is not yielded.
+    expect(isDiskFull(err)).toBe(true);
+    expect(out).toEqual([]);
     expect(file).not.toHaveBeenCalled();
-    expect(a.scanResult().downloadsFailed).toBe(1);
   });
 
   it("a compressed file is unpacked and its MD5 checked after decompression (a mismatch is tried 3 times, then noted)", async () => {

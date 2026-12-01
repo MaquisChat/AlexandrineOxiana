@@ -1260,9 +1260,9 @@ class Run {
       // run was in the air, its late answer is not kept in memory.
       forgetSensitiveIfLocked(this.repo, this.deps.http, this.projectId);
       await watchdog.close();
-      await this.cleanup();
     }
     if (state === "paused" && this.suspending) {
+      await this.cleanup();
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
       this.feed.end();
@@ -1271,8 +1271,14 @@ class Run {
     }
     endNotes(this.rec, this.latest, watchdog.disabled);
     try {
-      // R721: the store of the group in hand after a cancel carries the cancel too (its copies under the stall rule).
-      await withSourceStop(this.ownStop, () => this.flush()).catch(() => {});
+      try {
+        // R721: the store of the group in hand after a cancel carries the cancel too (its copies under the stall rule).
+        await withSourceStop(this.ownStop, () => this.flush()).catch(() => {});
+      } finally {
+        // FR-701 (iv): the work folder goes only once the group in hand is stored: its items' files (a Zotero Web
+        // download) are in it, and a scan that stopped the run (a full disk, a cancel) left them queued.
+        await this.cleanup();
+      }
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
     } catch (err) {
