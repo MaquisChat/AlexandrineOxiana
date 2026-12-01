@@ -118,11 +118,17 @@ export function identityKey(s: string): string {
     .trim()
     .replace(/(.) (?=(.))/gsu, (m, a: string, b: string) => (joinsStrict(a, b) ? a : m));
 }
+/**
+ * FR-699 (a): a strict key (or strict word) with the Turkish I's made alike — "i" + combining dot
+ * (İ lowercased) and the dotless "ı" read as "i" — so "IŞIK", "Işık" and "ışık" say one name where
+ * TEXT is matched against a name. Never used to decide who a person is (`identityKey` is unchanged).
+ */
+const looseI = (k: string): string => k.replace(/i\u0307/gu, "i").replace(/ı/gu, "i");
 /** A name as written, for the first comparison of R427 a: NFC, the ends trimmed. */
 const asWritten = (s: string): string => s.normalize("NFC").trim();
-/** The strict words of a name (NFKC, lowercase, invisible characters removed; accents kept), aligned with `words`. */
+/** The strict words of a name (NFKC, lowercase, invisible characters removed; accents kept; the Turkish I's alike, FR-699 a), aligned with `words`. */
 const strictWords = (s: string): string[] =>
-  s.normalize("NFKC").toLowerCase().replace(IGNORABLE, "").split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean);
+  s.normalize("NFKC").toLowerCase().replace(IGNORABLE, "").split(/[^\p{L}\p{N}\p{M}]+/u).filter(Boolean).map(looseI);
 /** A span's strict letters: its strict words run together (R416: compared among names that fold alike). */
 const strictLetters = (s: string): string => strictWords(s).join("");
 
@@ -531,8 +537,9 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
  * R416, R427 a: of the participants whose forms fold to the matched span, the one whose name is
  * exactly what the text says: first a name equal to the span AS WRITTEN (NFC; with an "@" in front,
  * as the span takes it: "Ana  Peña" is not "Ana Peña" here, when an older library holds both); then
- * by the strict key, the name as written, then a form's strict words in its order (a rotation "Pena,
- * Ana"); when none is exact, the first candidate (the folded match, by the map's order, as before).
+ * by the strict key, the name as written, then the same with the Turkish I's alike (FR-699 a), then a
+ * form's strict words in its order (a rotation "Pena, Ana"); when none is exact, undefined (the caller
+ * tries the words, FR-698, then takes the first candidate: the folded match, by the map's order).
  */
 function exactCode(text: string, p: Pattern, start: number, end: number): string | undefined {
   const span = text.slice(start, end);
@@ -543,6 +550,10 @@ function exactCode(text: string, p: Pattern, start: number, end: number): string
   const full = identityKey(at + span);
   const byFull = p.cands.find((c) => c.full !== undefined && c.full === full);
   if (byFull) return byFull.code;
+  // FR-699 (a): the Turkish I's alike ("IŞIK" is "Işık").
+  const loose = looseI(full);
+  const byLoose = p.cands.find((c) => c.full !== undefined && looseI(c.full) === loose);
+  if (byLoose) return byLoose.code;
   const letters = strictLetters(span);
   return p.cands.find((c) => c.strict !== undefined && c.strict === letters)?.code;
 }
@@ -691,6 +702,7 @@ interface MapCache {
   indexes: Map<string, Index>;
   keys?: Map<string, string>;
   strictKeys?: Map<string, string>;
+  looseKeys?: Map<string, string>;
   writtenKeys?: Map<string, string>;
 }
 const mapCache = new WeakMap<ReadonlyMap<string, string>, MapCache>();
@@ -730,23 +742,26 @@ export function mapKeys(map: ReadonlyMap<string, string>): ReadonlyMap<string, s
 /**
  * The code of the map entry `text` names (R427 a, the more exact match wins): the entry equal to the
  * text AS WRITTEN (NFC, ends trimmed); else the first whose STRICT key (`identityKey`, R416) is the
- * text's; else the first whose folded name (`normName`) is the text's. An older library may hold two
+ * text's; else the first equal by it with the Turkish I's alike (FR-699 a); else the first whose folded name (`normName`) is the text's. An older library may hold two
  * entries the strict key makes equal ("김 민수", "김민수"): each keeps its own code. The key maps are
  * built once per map.
  */
 export function mapCode(map: ReadonlyMap<string, string>, text: string): string | undefined {
   const c = cacheOf(map);
-  if (!c.strictKeys || !c.writtenKeys) {
+  if (!c.strictKeys || !c.writtenKeys || !c.looseKeys) {
     c.strictKeys = new Map();
+    c.looseKeys = new Map();
     c.writtenKeys = new Map();
     for (const [k, code] of c.entries) {
       const w = asWritten(k);
       if (w && !c.writtenKeys.has(w)) c.writtenKeys.set(w, code);
       const n = identityKey(k);
       if (n && !c.strictKeys.has(n)) c.strictKeys.set(n, code);
+      if (n && !c.looseKeys.has(looseI(n))) c.looseKeys.set(looseI(n), code);
     }
   }
-  return c.writtenKeys.get(asWritten(text)) ?? c.strictKeys.get(identityKey(text)) ?? mapKeys(map).get(normName(text));
+  const key = identityKey(text);
+  return c.writtenKeys.get(asWritten(text)) ?? c.strictKeys.get(key) ?? c.looseKeys.get(looseI(key)) ?? mapKeys(map).get(normName(text));
 }
 
 function indexesOf(names: Names, opts: ScrubOptions): Index[] {

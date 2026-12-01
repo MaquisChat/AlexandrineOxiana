@@ -1235,3 +1235,13 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     expect(mirror.title).toBe("La familia P-002; P-001 y P-002");
   });
 });
+
+describe("FR-699 (a): the citation codes a Turkish name in capitals as the participant it spells", () => {
+  it("a creator 'IŞIK YILMAZ' is Işık Yılmaz, not Isik Yilmaz, in either order of the map", () => {
+    for (const map of [new Map([["Isik Yilmaz", "P-002"], ["Işık Yılmaz", "P-001"]]), new Map([["Işık Yılmaz", "P-001"], ["Isik Yilmaz", "P-002"]])]) {
+      const item = toCslItem(source("webpage", mt(["tr", "original", "IŞIK YILMAZ ile söyleşi"]), [{ role: "author", literal: "IŞIK YILMAZ" }]), { ...OPTS, pseudonyms: map });
+      expect(item.author).toEqual([{ literal: "P-001" }]);
+      expect(item.title).toBe("P-001 ile söyleşi");
+    }
+  });
+});

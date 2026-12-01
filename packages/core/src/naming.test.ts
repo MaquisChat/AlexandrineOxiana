@@ -855,3 +855,26 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     expect(pseudonymize("ANA PEÑA", details)).toBe("P-001");
   });
 });
+
+describe("FR-699 (a): where text is matched against a name, the Turkish I, İ, ı and i are alike", () => {
+  const isik = new Map([["Işık", "P-001"], ["Isik", "P-002"]]);
+  const isikRev = new Map([["Isik", "P-002"], ["Işık", "P-001"]]);
+
+  it("'IŞIK', 'Işık' and 'ışık' are the participant Işık; 'ISIK' and 'Isik' the participant Isik, in either order of the map", () => {
+    for (const map of [isik, isikRev]) {
+      expect(pseudonymize("IŞIK anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("Işık anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("ışık anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("İŞİK anlatıyor", map)).toBe("P-001 anlatıyor");
+      expect(pseudonymize("ISIK anlatıyor", map)).toBe("P-002 anlatıyor");
+      expect(pseudonymize("Isik anlatıyor", map)).toBe("P-002 anlatıyor");
+    }
+  });
+
+  it("a name not Turkish still matches in capitals: 'DAVID' is David, not Dávid", () => {
+    for (const map of [new Map([["David", "P-001"], ["Dávid", "P-002"]]), new Map([["Dávid", "P-002"], ["David", "P-001"]])]) {
+      expect(pseudonymize("DAVID talks", map)).toBe("P-001 talks");
+      expect(pseudonymize("DÁVID talks", map)).toBe("P-002 talks");
+    }
+  });
+});

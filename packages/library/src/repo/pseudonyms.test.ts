@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
 import { encryptBytes } from "./io.js";
 import type { Tx } from "./mutate.js";
-import { assignCodes, creatorKey, participantNames } from "./pseudonyms.js";
+import { assignCodes, creatorKey, participantCodeOf, participantNames } from "./pseudonyms.js";
 import { projectDataKey, pseudonymCodeFor } from "./repo.js";
 import type { ProjectJson } from "./state.js";
 
@@ -167,5 +167,15 @@ describe("FR-698: the folder-name list carries the exact choice to separate name
     expect(pseudonymize("Peña y Pena hablan", byPena)).toBe("P-001 y P-002 hablan");
     const byPenya = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Peña" }, code: "P-001" }]);
     expect(pseudonymize("Peña y Pena hablan", byPenya)).toBe("P-001 y P-002 hablan");
+  });
+});
+
+describe("FR-699 (a): the Turkish I's are alike only where text is matched; who is the same person is unchanged", () => {
+  it("'IŞIK' is replaced as Işık in text, but is not found as the participant 'ışık' by the identity look-up", () => {
+    const map = new Map([["ışık", "P-001"], ["Isik", "P-002"]]);
+    expect(pseudonymize("IŞIK anlatıyor", map)).toBe("P-001 anlatıyor");
+    expect(participantCodeOf(map, "IŞIK")).toBeUndefined();
+    expect(participantCodeOf(map, "ISIK")).toBe("P-002");
+    expect(participantCodeOf(map, "ışık")).toBe("P-001");
   });
 });
