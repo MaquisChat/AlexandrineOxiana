@@ -18,18 +18,44 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { FOLDER_NOT_ANSWERING_TEXT, LIBRARY_CLOSED_TEXT, attachClosedSentence } from "@ao/shared";
 import { KeyRing, deviceDeps, openLibrary, openRepo, type Deps } from "@ao/library";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
+import { batchDirs, readJournal } from "../../../packages/library/src/import/bulk/batch.js";
 import { projectDataKey } from "../../../packages/library/src/repo/repo.js";
 import { pendingMarkers } from "../../../packages/library/src/repo/txn.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import { forceExitMsFromEnv } from "./end-process.js";
 import { FolderGrants } from "./folder-grants.js";
 import { createService, type LibraryService } from "./server.js";
+
+/**
+ * The real file-system calls of this process (the service's and the library's own modules; a dependency that opens a
+ * file itself is not seen), recorded while `fsCalls.on`; every call passes through unchanged (bulk-abandon.test.ts's).
+ */
+const fsCalls = vi.hoisted(() => ({ on: false, made: [] as string[] }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const out: Record<string, unknown> = { ...real };
+  for (const name of ["access", "lstat", "open", "opendir", "readFile", "readdir", "realpath", "stat"] as const) {
+    const fn = real[name] as (...a: unknown[]) => unknown;
+    out[name] = (...a: unknown[]) => {
+      if (fsCalls.on) fsCalls.made.push(`${name} ${String(a[0])}`);
+      return fn(...a);
+    };
+  }
+  return { ...out, default: out };
+});
+/** The recorded calls on `dir` or under it. */
+const callsUnder = (dir: string) =>
+  fsCalls.made.filter((c) => {
+    const at = c.slice(c.indexOf(" ") + 1);
+    return at === dir || at.startsWith(`${dir}${sep}`);
+  });
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -56,6 +82,8 @@ captureMethods: [manual_upload]
 `;
 const PASS = "correct horse battery";
 const LOCKED = "The project is locked. Unlock it, then try again.";
+/** Ruling 5's sentence: a batch stopped because a folder it imports from has a read outstanding. */
+const FOLDER_SENTENCE = "The import stopped because a folder it imports from did not answer; wait until that folder can be reached, then resume the batch to continue.";
 
 let tmp: string;
 let deps: Deps;
@@ -237,6 +265,37 @@ async function cleanForANewService(path: string): Promise<LibraryService> {
   return next;
 }
 
+/** A folder of three PDFs (alpha, beta, gamma in name order); returns the folder and the files. */
+async function pdfFolder(name = "Papers"): Promise<{ dir: string; files: string[] }> {
+  const dir = join(tmp, name);
+  const titles = ["Harbour ledgers of the northern coast", "Salt works and their keepers", "Nets, boats and the tide-line"];
+  const files: string[] = [];
+  for (const [i, t] of titles.entries()) files.push(await pdf(`${String(i).padStart(3, "0")}-${["alpha", "beta", "gamma"][i]}.pdf`, t, name));
+  return { dir, files };
+}
+
+/** The keys of the journal lines of a project's (only) batch. */
+async function journalKeys(on: LibraryService, pid: string): Promise<string[]> {
+  const repo = on.state.session!.repo;
+  const [d] = await batchDirs(repo, pid);
+  return d ? (await readJournal(repo, pid, `imports/${d.name}`)).map((l) => l.key) : [];
+}
+
+/** A batch as the service lists it. */
+async function batchOf(on: LibraryService, pid: string, batchId: string): Promise<{ state: string; counts: Record<string, number> } | undefined> {
+  const r = await call({ url: `/projects/${pid}/imports` }, on);
+  expect(r.status, r.body).toBe(200);
+  return (r.json.batches as Array<{ batchId: string; state: string; counts: Record<string, number> }>).find((b) => b.batchId === batchId);
+}
+
+/** Starts a folder batch through the route and returns its id and its running handle. */
+async function startImport(pid: string, dir: string, on: LibraryService = svc!) {
+  const r = await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } }, on);
+  expect(r.status, r.body).toBe(200);
+  const batchId = r.json.batchId as string;
+  return { batchId, handle: on.state.session!.batches.get(batchId)!.handle };
+}
+
 describe("a lock while a dropped file's copy is held (FR-780, R715 3)", () => {
   it("POST /projects/:id/lock while a dropped file's copy is held: the key is wiped once the clock fires, before release; the attach answers failed 'The project is locked. Unlock it, then try again.'", async () => {
     const path = await newLibrary();
@@ -357,7 +416,55 @@ describe("the service's close while source reads are held (FR-780, R715; R247 d)
     expect(next.state.session!.repo.listSourceIds(pid)).toEqual([]);
   }, 60_000);
 
-  it.todo("the service's close with a Bulk Import held in a hash: the batch is cancelled after the injected suspendTimeoutMs and the close returns before release (owed: needs T3)");
+  it("the service's close with a Bulk Import held in a hash: the batch is cancelled after the injected suspendTimeoutMs and the close returns before release", async () => {
+    // A service whose suspend of a running batch waits a short limit (injected) instead of SUSPEND_TIMEOUT_MS.
+    await svc!.close();
+    const SUSPEND_MS = 1_000;
+    svc = await createService({ token: TOKEN, deps, worker: null, logLevel: "silent", folderGrants: grants, watchStabilityMs: 50, suspendTimeoutMs: SUSPEND_MS });
+    const path = await newLibrary();
+    const { pid, folder } = await newProject({ name: "Imported" });
+    const { dir, files } = await pdfFolder();
+    const hold = holdAt("hash", files[0]!);
+    const { batchId, handle } = await startImport(pid, dir);
+    await within(hold.reached, 30_000, "the batch's hash to reach the seam");
+    let ended: { state: string } | undefined;
+    void handle.done.then((r) => (ended = r));
+
+    const t0 = Date.now();
+    await within(svc!.close(), 20_000, "the service's close");
+    const ms = Date.now() - t0;
+    svc = undefined;
+    // The suspend was waited for, up to its limit: a read before the change is not let go by a suspend.
+    expect(ms).toBeGreaterThanOrEqual(SUSPEND_MS - 20);
+    // Then the cancel let go of the read under way at once: the run had ended, cancelled, when the close returned, and
+    // the held read has still not answered.
+    expect(ended?.state).toBe("cancelled");
+    expect(hold.released()).toBe(false);
+    expect(clock.armed()).toBe(0);
+    expect(stored(await snapshot(join(path, folder)))).toEqual([]);
+
+    const next = await cleanForANewService(path);
+    const b = await batchOf(next, pid, batchId);
+    expect(b?.state).toBe("cancelled");
+    expect(b?.counts).toMatchObject({ created: 0, needsReview: 0, failed: 0 });
+    expect(await journalKeys(next, pid)).not.toContain("000-alpha.pdf");
+    expect(next.state.session!.repo.listSourceIds(pid)).toEqual([]);
+
+    // Once the read has answered, a resume imports each file once.
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 20_000, "the held read to settle");
+    const resumed = await call({ method: "POST", url: `/imports/${batchId}/resume` }, next);
+    expect(resumed.status, resumed.body).toBe(200);
+    const r = await within(next.state.session!.batches.get(batchId)!.handle.done, 60_000, "the resumed batch");
+    expect(r.state).toBe("finished");
+    expect(r.counts.failed).toBe(0);
+    expect(r.counts.created + r.counts.needsReview).toBe(3);
+    expect(next.state.session!.repo.listSourceIds(pid)).toHaveLength(3);
+    const keys = await journalKeys(next, pid);
+    expect(keys.filter((k) => k === "000-alpha.pdf")).toHaveLength(1);
+    expect([...new Set(keys)].sort()).toEqual(["000-alpha.pdf", "001-beta.pdf", "002-gamma.pdf"]);
+    expect(keys).toHaveLength(new Set(keys).size); // nothing imported twice
+  }, 90_000);
 
   it("ruling 13: the service's close while a consent document's hash is held returns before the read is released; nothing stored; the request answers with the closed-library answer", async () => {
     const path = await newLibrary();
@@ -421,6 +528,78 @@ describe("a consent form from a folder with an outstanding read (FR-780, R715)",
 });
 
 /**
+ * T3 refuses a Bulk Import of a folder with a read outstanding (R724 I2, R727); T5 answers SourceFolderNotAnsweringError
+ * with 503. Together, through the routes: nothing is read under the folder (counted on the real file-system calls).
+ */
+describe("the bulk import's routes with a folder whose read is outstanding (FR-780, R724, R727)", () => {
+  it("a new import of the folder, its dry run and a resume of its batch: 503 with the folder sentence for the first two, the batch stopped with ruling 5's sentence for the resume; nothing read under the folder, no batch made, no journal written", async () => {
+    await newLibrary();
+    const p = await newProject({ name: "First" });
+    const q = await newProject({ name: "Second" });
+    const { dir, files } = await pdfFolder();
+    // A batch of the folder, cancelled while alpha's hash is held: that read stays outstanding until it is released.
+    const hold = holdAt("hash", files[0]!);
+    const { batchId, handle } = await startImport(p.pid, dir);
+    await within(hold.reached, 30_000, "the batch's hash to reach the seam");
+    expect((await call({ method: "POST", url: `/imports/${batchId}/cancel` })).status).toBe(200);
+    expect((await within(handle.done, 20_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceReadsOutstandingUnder(dir)).toBeDefined();
+    const journalBefore = await journalKeys(svc!, p.pid);
+    const seenBefore = seen.length;
+    const answer = { code: "UNAVAILABLE", message: "The folder did not answer. Try again when it is reachable." };
+
+    const recorded = async <T>(f: () => Promise<T>): Promise<T> => {
+      fsCalls.made = [];
+      fsCalls.on = true;
+      try {
+        return await f();
+      } finally {
+        fsCalls.on = false;
+      }
+    };
+    // (a) a new import of the folder, into another project
+    const started = await recorded(() => call({ method: "POST", url: `/projects/${q.pid}/import`, body: { adapter: { kind: "folder", path: dir } } }));
+    expect(started.status, started.body).toBe(503);
+    expect(started.json.error).toEqual(answer);
+    expect(callsUnder(dir)).toEqual([]);
+    expect((await call({ url: `/projects/${q.pid}/imports` })).json.batches).toEqual([]);
+    expect(await batchDirs(svc!.state.session!.repo, q.pid)).toEqual([]);
+    // (b) its preview (the dry run)
+    const preview = await recorded(() => call({ method: "POST", url: `/projects/${q.pid}/import/dry-run`, body: { adapter: { kind: "folder", path: dir } } }));
+    expect(preview.status, preview.body).toBe(503);
+    expect(preview.json.error).toEqual(answer);
+    expect(callsUnder(dir)).toEqual([]);
+    // (c) a resume of the batch: the route starts it (200), and the run stops at once, resumable, with ruling 5's sentence
+    const stopped = await recorded(async () => {
+      const r = await call({ method: "POST", url: `/imports/${batchId}/resume` });
+      expect(r.status, r.body).toBe(200);
+      expect(r.json).toEqual({ batchId, action: "resume" });
+      return within(svc!.state.session!.batches.get(batchId)!.handle.done, 20_000, "the resumed batch to stop");
+    });
+    expect(callsUnder(dir)).toEqual([]);
+    expect(stopped.state).toBe("failed");
+    expect(stopped.counts.failed).toBe(0);
+    expect((await batchOf(svc!, p.pid, batchId))?.state).toBe("failed");
+    const report = await call({ url: `/imports/${batchId}/report` });
+    expect(report.status, report.body).toBe(200);
+    expect(report.json.notes).toContain(FOLDER_SENTENCE);
+
+    expect(seen.slice(seenBefore).filter(([, at]) => at.startsWith(`${dir}${sep}`))).toEqual([]); // nor a read at the seam
+    expect(await journalKeys(svc!, p.pid)).toEqual(journalBefore);
+    expect(hold.released()).toBe(false);
+    expect(svc!.state.session!.repo.listSourceIds(p.pid)).toEqual([]);
+    expect(svc!.state.session!.repo.listSourceIds(q.pid)).toEqual([]);
+
+    // Once the read has answered, the same preview reads the folder: the instrument sees those calls.
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 20_000, "the held read to settle");
+    const later = await recorded(() => call({ method: "POST", url: `/projects/${q.pid}/import/dry-run`, body: { adapter: { kind: "folder", path: dir } } }));
+    expect(later.status, later.body).toBe(200);
+    expect(callsUnder(dir).length).toBeGreaterThan(0);
+  }, 90_000);
+});
+
+/**
  * Ruling 6 (R715) and R728: how the service ends while a read is stuck in a file thread. Each child reads a FIFO whose
  * other end the test holds open and never writes to, so its read waits in a file thread; POSIX only. The limits are
  * the test's own (a hang fails fast); every child, and every process a child reported, is killed and the FIFO's end
@@ -433,6 +612,7 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
   const STOP = url("../../../packages/library/src/fs/source-stop.ts");
   const END = url("./end-process.ts");
   const EXTRACT = url("../../../packages/library/src/extract/index.ts");
+  const STATE = url("./state.ts");
 
   type Ended = { ended: boolean; exit?: { code: number | null; signal: NodeJS.Signals | null }; out: string };
 
@@ -450,7 +630,8 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
     let child: ReturnType<typeof spawn> | undefined;
     let limit: NodeJS.Timeout | undefined;
     try {
-      const c = spawn(process.execPath, argv, { cwd: SERVICE_DIR, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test", ...opts.env, STUCK_FIFO: fifo } });
+      // `opts.env`, when given, is the child's whole environment (serviceEnv: without the runner's AO_ variables).
+      const c = spawn(process.execPath, argv, { cwd: SERVICE_DIR, stdio: ["pipe", "pipe", "pipe"], env: { ...(opts.env ?? process.env), NODE_ENV: "test", STUCK_FIFO: fifo } });
       child = c;
       c.stdin!.on("error", () => {});
       if (opts.input !== undefined) c.stdin!.write(opts.input);
@@ -484,6 +665,25 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
     }
   }
   const evalArgs = (code: string) => ["--import", "tsx", "--input-type=module", "-e", code];
+  const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const SERVICE_TOKEN = "stdin-token-0123456789abcdefghijklmnopqrstuvwxyz";
+  /** The runner's environment without any AO_ variable (main.test.ts's `baseEnv`), plus the service's own. */
+  function serviceEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
+    return { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1", ...extra };
+  }
+  /** Runs `fn` with `name` set in this runner's environment, as a developer's shell might have it; restored after. */
+  async function withRunnerEnv<T>(name: string, value: string, fn: () => Promise<T>): Promise<T> {
+    const before = process.env[name];
+    process.env[name] = value;
+    try {
+      return await fn();
+    } finally {
+      if (before === undefined) delete process.env[name];
+      else process.env[name] = before;
+    }
+  }
 
   /** A process that is running (a zombie, ended but not yet reaped by its new parent, counts as ended). */
   function running(pid: number): boolean {
@@ -618,15 +818,108 @@ const fh = await open(process.env.STUCK_FIFO, "r");
 noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
 `,
     );
-    const env: NodeJS.ProcessEnv = {};
-    for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
-    const r = await withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, fileURLToPath(new URL("./main.ts", import.meta.url))], {
-      env: { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1" },
-      input: `${"stdin-token-0123456789abcdefghijklmnopqrstuvwxyz"}\n`,
-      marker: "AO_SERVICE_READY",
-      then: (c) => c.kill("SIGTERM"),
-    });
+    // R728 second look, Minor 3: an AO_ variable in the runner's environment does not reach main.ts (a token there
+    // would make the service refuse to start).
+    const r = await withRunnerEnv("AO_SERVICE_TOKEN", "runner-token-0123456789abcdefghijklmnopqrstuvwxyz", () =>
+      withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, MAIN], {
+        env: serviceEnv(),
+        input: `${SERVICE_TOKEN}\n`,
+        marker: "AO_SERVICE_READY",
+        then: (c) => c.kill("SIGTERM"),
+      }),
+    );
     expect(r.ended).toBe(true);
     expect(r.exit?.signal).toBe("SIGKILL");
   }, 120_000);
+
+  it("R728 second look, Minor 2: the real service (main.ts) whose close never finishes ends at the forced exit (the injected AO_TEST_FORCE_EXIT_MS), its exit listeners run: its exiftool child gone, the log's last line out", async () => {
+    // Loaded before main.ts: the service's close never finishes (its shutdown never settles), an exiftool child of the
+    // library reads the FIFO, and a read of the FIFO is stuck in a file thread WITHOUT being counted as abandoned (so
+    // only the forced exit's rule, always the listeners and then the kill, ends the process: `process.exit` would hang).
+    const preload = join(tmp, "close-never-ends.mjs");
+    await writeFile(
+      preload,
+      `import { execFileSync } from "node:child_process";
+import { open } from "node:fs/promises";
+const { ServiceState } = await import(${STATE});
+ServiceState.prototype.shutdown = () => new Promise(() => {});
+const { extractMetadata } = await import(${EXTRACT});
+const fifo = process.env.STUCK_FIFO;
+void extractMetadata(fifo, "image/jpeg").catch(() => {});
+const fh = await open(fifo, "r");
+void fh.read(Buffer.alloc(16), 0, 16, null);
+let pids = "";
+for (let i = 0; i < 400 && !pids; i++) {
+  await new Promise((r) => setTimeout(r, 50));
+  try { pids = execFileSync("pgrep", ["-P", String(process.pid)]).toString().trim(); } catch {}
+}
+process.stdout.write("pids:" + pids.split(/\\s+/).join(",") + "\\n");
+`,
+    );
+    const pids: number[] = [];
+    try {
+      await withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, MAIN], {
+        env: serviceEnv({ AO_TEST_FORCE_EXIT_MS: "1000" }),
+        input: `${SERVICE_TOKEN}\n`,
+        marker: "AO_SERVICE_READY",
+        then: (c) => c.kill("SIGTERM"),
+        extraPids: pids,
+        afterEnd: async (r) => {
+          const m = /pids:([\d,]*)\n/.exec(r.out);
+          for (const p of (m?.[1] ?? "").split(",").filter(Boolean)) pids.push(Number(p));
+          expect(pids.length, r.out).toBeGreaterThan(0); // exiftool was started for the read
+          expect(r.ended, r.out).toBe(true); // within the test's limit (5 s after the stop), not the shell's 95 s
+          expect(r.exit?.signal).toBe("SIGKILL");
+          // While the FIFO is still held open (so a stuck exiftool would still be stuck): none is left.
+          await until(() => pids.every((p) => !running(p)), 5_000, "every exiftool child of the service to be gone").catch(() => undefined);
+          expect(pids.filter(running)).toEqual([]);
+          // The log's last line, the stop's, arrived (pino's exit listener flushed it).
+          const msgs = r.out
+            .split("\n")
+            .filter((l) => l.startsWith("{"))
+            .map((l) => (JSON.parse(l) as { msg: string }).msg);
+          expect(msgs.at(-1)).toBe("shutting down");
+        },
+      });
+    } finally {
+      for (const p of pids) {
+        try {
+          process.kill(p, "SIGKILL");
+        } catch {
+          // gone
+        }
+      }
+    }
+  }, 120_000);
+
+  it.each([
+    ["after a clean close", "endService(0)"],
+    ["at the forced exit", "endService(1, { forced: true })"],
+  ])("R728 second look, Minor 1: %s, an exit listener that throws does not keep a later one from running, and the process still ends", async (_when, end) => {
+    const r = await withStuckChild(
+      evalArgs(`import { open } from "node:fs/promises";
+      import { writeSync } from "node:fs";
+      const { noteAbandonedRead } = await import(${STOP});
+      const { endService } = await import(${END});
+      const fh = await open(process.env.STUCK_FIFO, "r");
+      noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
+      process.on("exit", () => writeSync(1, "the later listener ran\\n"));
+      process.prependListener("exit", () => { throw new Error("a log flush that fails"); });
+      setTimeout(() => { process.stdout.write("ending\\n"); ${end}; }, 100);`),
+    );
+    expect(r.ended).toBe(true);
+    expect(r.exit).toEqual({ code: null, signal: "SIGKILL" });
+    expect(r.out).toContain("the later listener ran\n");
+  }, 90_000);
+
+  it("AO_TEST_FORCE_EXIT_MS shortens the forced exit only when NODE_ENV is exactly test, and only in its exact form", () => {
+    expect(forceExitMsFromEnv({ NODE_ENV: "test", AO_TEST_FORCE_EXIT_MS: "1000" }, 90_000)).toBe(1000);
+    expect(forceExitMsFromEnv({ NODE_ENV: "test" }, 90_000)).toBe(90_000);
+    for (const NODE_ENV of [undefined, "production", "development", "Test"]) {
+      expect(forceExitMsFromEnv({ ...(NODE_ENV === undefined ? {} : { NODE_ENV }), AO_TEST_FORCE_EXIT_MS: "1000" }, 90_000), String(NODE_ENV)).toBe(90_000);
+    }
+    for (const bad of ["", "0", "01", "12.5", "-1", "1e3", "soon", "1000000"]) {
+      expect(() => forceExitMsFromEnv({ NODE_ENV: "test", AO_TEST_FORCE_EXIT_MS: bad }, 90_000), bad).toThrow(/AO_TEST_FORCE_EXIT_MS/);
+    }
+  });
 });
