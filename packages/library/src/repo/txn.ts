@@ -37,9 +37,9 @@
  */
 import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import { LibraryRelativePath, isId, newId, verifyChain, type AuditEvent } from "@ao/core";
-import { copyFileAtomic, isTempNameOf, removeTempFilesOf, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
+import { copyFileAtomic, isTempNameOf, removeTempFilesIn, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { AuditStore, auditSegments, type Head } from "./audit-store.js";
 import { PathEscapeError } from "./errors.js";
 import { shredPath } from "../fs/shred.js";
@@ -700,13 +700,21 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
  * leftover that cannot be looked at or removed (the look seam, R47, reaches it by its library-relative path) stays.
  */
 export async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promise<void> {
-  const dests = new Set(entries.flatMap((e) => (e.kind === "created" || e.kind === "replaced" ? [e.path] : [])));
+  // Grouped by folder (R743 3): each named folder is read once, however many destinations the change named in it.
+  const byFolder = new Map<string, Set<string>>();
+  for (const e of entries) {
+    if (e.kind !== "created" && e.kind !== "replaced") continue;
+    const cut = e.path.lastIndexOf("/");
+    const folder = cut < 0 ? "" : e.path.slice(0, cut);
+    const names = byFolder.get(folder) ?? new Set<string>();
+    names.add(e.path.slice(cut + 1));
+    byFolder.set(folder, names);
+  }
   let realRoot: string | undefined;
-  for (const rel of dests) {
+  for (const [folder, names] of byFolder) {
     try {
       realRoot ??= await fsp.realpath(root);
-      const abs = fromRel(root, rel);
-      const dir = await fsp.realpath(dirname(abs)).catch((err: NodeJS.ErrnoException) => {
+      const dir = await fsp.realpath(folder === "" ? root : fromRel(root, folder)).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
         throw err;
       });
@@ -714,7 +722,7 @@ export async function removeTempFilesNamed(root: string, entries: MarkerEntry[])
       // a named folder replaced by a link out of the library after that is still never read here.
       if (dir === null || !dir.startsWith(realRoot + sep)) continue;
       const inRoot = realRoot;
-      await removeTempFilesOf(join(dir, rel.slice(rel.lastIndexOf("/") + 1)), {
+      await removeTempFilesIn(dir, names, {
         beforeLook: (p) => {
           if (process.env.NODE_ENV === "test" && seams.failLook === toRel(inRoot, p)) throw new Error("simulated read failure");
         },

@@ -389,8 +389,12 @@ async function hashStream(path: string, stop?: AbortSignal, made?: (s: fs.ReadSt
  * `beforeLook` runs before each leftover is looked at (the caller's test seam).
  */
 export async function removeTempFilesOf(dest: string, opts: { beforeLook?: (abs: string) => void } = {}): Promise<void> {
-  const dir = dirname(dest);
-  const destName = basename(dest);
+  await removeTempFilesIn(dirname(dest), [basename(dest)], opts);
+}
+
+/** `removeTempFilesOf` for several destinations in one folder `dir`, named by `destNames`: the folder is read once. */
+export async function removeTempFilesIn(dir: string, destNames: Iterable<string>, opts: { beforeLook?: (abs: string) => void } = {}): Promise<void> {
+  const wanted = [...new Set(destNames)];
   let names: string[];
   try {
     names = await fsp.readdir(dir);
@@ -401,7 +405,7 @@ export async function removeTempFilesOf(dest: string, opts: { beforeLook?: (abs:
   }
   let failed: unknown;
   for (const name of names) {
-    if (!isTempNameOf(name, destName)) continue;
+    if (!wanted.some((destName) => isTempNameOf(name, destName))) continue;
     const p = join(dir, name);
     try {
       opts.beforeLook?.(p);

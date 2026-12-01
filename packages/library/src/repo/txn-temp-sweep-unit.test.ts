@@ -48,4 +48,18 @@ describe("the roll-back's sweep of temporary leftovers (R743)", () => {
     expect(await readdir(outside)).toEqual([`x.pdf.tmp-${HEX}`]);
     expect(await readdir(join(root, "Projects", "P", "in"))).toEqual([]);
   });
+
+  it("a change that names n files in one folder reads that folder once", async () => {
+    const dir = join(root, "Projects", "P", "in");
+    const names = ["a.pdf", "b.pdf", "c.pdf", "d.pdf"];
+    for (const n of names) await writeFile(join(dir, `${n}.tmp-${HEX}`), "a leftover");
+    await writeFile(join(dir, `other.pdf.tmp-${HEX}`), "not named");
+    reads.dirs.length = 0;
+    await removeTempFilesNamed(root, [
+      ...names.map((n) => ({ kind: "created" as const, path: `Projects/P/in/${n}` })),
+      { kind: "replaced", path: "Projects/P/in/a.pdf", backup: ".tmp/txn-x.orig-0", mode: 0o644 },
+    ]);
+    expect(reads.dirs.filter((d) => d === dir)).toHaveLength(1);
+    expect(await readdir(dir)).toEqual([`other.pdf.tmp-${HEX}`]);
+  });
 });
