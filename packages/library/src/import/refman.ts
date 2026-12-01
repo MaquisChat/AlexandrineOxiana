@@ -32,6 +32,8 @@ import { biblioOf, toIsbn13, type Biblio, type Creator, type ImportBatch, type S
 import { clean, normalizeDate, parseName } from "../extract/names.js";
 import { BibBlocks, TooManyBibBlocks, bibDoubt, type BibBlock } from "./bib-blocks.js";
 import type { ImportSourceAdapter, ScanFile, ScanItem } from "./bulk/scan.js";
+import { scanRead } from "./bulk/scan-read.js";
+import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { bibtexBiblio, cslBiblio, risPages } from "./sidecar.js";
 
 export const MAX_EXPORT_BYTES = 100 * 1024 * 1024;
@@ -339,8 +341,12 @@ export function fileFieldLinks(raw: string, baseDir: string, escapes = true): Li
   return out;
 }
 
-/** Checks each link: the regular files as ScanFiles, and a note (FILE_NOTES) for each one left out. */
-export async function checkFiles(links: Link[]): Promise<{ files: ScanFile[]; notes: string[] }> {
+/**
+ * Checks each link: the regular files as ScanFiles, and a note (FILE_NOTES) for each one left out. FR-780 (R724 I1): with
+ * the scan's `signal`, each read (the stat, the type sniff) is let go at once when it aborts, and the scan stops with the
+ * stop's own reason.
+ */
+export async function checkFiles(links: Link[], signal?: AbortSignal): Promise<{ files: ScanFile[]; notes: string[] }> {
   const files: ScanFile[] = [];
   const notes: string[] = [];
   const seen = new Set<string>();
@@ -353,13 +359,18 @@ export async function checkFiles(links: Link[]): Promise<{ files: ScanFile[]; no
     let st: import("node:fs").Stats | undefined;
     let code: string | undefined;
     for (const p of link.paths) {
-      try {
-        st = await fsp.stat(p);
+      const r = await scanRead(signal, "stat", p, () =>
+        fsp.stat(p).then(
+          (s) => ({ s }),
+          (err: unknown) => ({ code: (err as NodeJS.ErrnoException).code }),
+        ),
+      );
+      if ("s" in r) {
+        st = r.s;
         path = p;
         break;
-      } catch (err) {
-        code ??= (err as NodeJS.ErrnoException).code;
       }
+      code ??= r.code;
     }
     if (seen.has(path)) continue;
     seen.add(path);
@@ -371,7 +382,8 @@ export async function checkFiles(links: Link[]): Promise<{ files: ScanFile[]; no
       notes.push(FILE_NOTES.notRegular);
       continue;
     }
-    const t = await fileTypeFromFile(path).catch(() => undefined);
+    const at = path;
+    const t = await scanRead(signal, "sniff", at, () => fileTypeFromFile(at).catch(() => undefined));
     files.push({ path, mime: t?.mime ?? "application/octet-stream", bytes: st.size });
   }
   return { files, notes };
@@ -395,11 +407,11 @@ export async function recordItem(
   key: string,
   f: RecordFields,
   links: Array<Link | undefined>,
-  extra: Pick<ScanItem, "folderPath" | "doubts"> & { externalKeys?: Record<string, string>; notes?: string[] } = {},
+  extra: Pick<ScanItem, "folderPath" | "doubts"> & { externalKeys?: Record<string, string>; notes?: string[]; signal?: AbortSignal } = {},
 ): Promise<ScanItem | undefined> {
   const real = links.filter((l): l is Link => !!l).slice(0, MAX_FILES);
   if (isEmptyRecord(f, [...real, ...(extra.notes ?? [])])) return undefined;
-  const checked = await checkFiles(real);
+  const checked = await checkFiles(real, extra.signal);
   const notes = [...(extra.notes ?? []), ...checked.notes];
   const externalKeys = { ...(f.citekey ? { citekey: f.citekey } : {}), ...(extra.externalKeys ?? {}) };
   return {
@@ -424,7 +436,8 @@ export function exportAdapter<R>(
   kind: ImportBatch["source"]["kind"],
   path: string,
   parse: (text: string) => Iterable<R>,
-  toItem: (record: R, keys: ItemKeys, baseDir: string) => Promise<ScanItem | undefined>,
+  /** `signal`: the scan's, for the reads of the record's files (`recordItem`'s `signal`). */
+  toItem: (record: R, keys: ItemKeys, baseDir: string, signal: AbortSignal) => Promise<ScanItem | undefined>,
   /** Old exports may be Windows-1252 (BibTeX, RIS; R69). */
   allowLegacy = false,
 ): ImportSourceAdapter {
@@ -437,7 +450,8 @@ export function exportAdapter<R>(
       const prefix = exportIdentity(path);
       let records: R[];
       try {
-        const { text, legacy } = decodeExport(await readExportBytes(path), allowLegacy);
+        // FR-780 (R724 I1): the export file itself is one read, let go at once at the scan's stop.
+        const { text, legacy } = decodeExport(await scanRead(signal, "open", path, () => readExportBytes(path)), allowLegacy);
         records = [];
         for (const r of parse(text)) {
           if (records.length >= MAX_EXPORT_RECORDS) throw new ExportUnreadable(REFMAN_REASONS.tooMany);
@@ -446,6 +460,8 @@ export function exportAdapter<R>(
         if (!records.length && text.trim()) throw new ExportUnreadable(REFMAN_REASONS.empty);
         if (legacy) ctx?.note?.(LEGACY_ENCODING_NOTE);
       } catch (err) {
+        if (signal.aborted) throw signal.reason; // the scan's stop, never "unreadable"
+        if (err instanceof SourceFolderNotAnsweringError) throw err; // R729 N1: the batch's condition, never "unreadable"
         ctx?.total?.(1); // R392: the one unreadable item
         yield { key: `${prefix}#`, files: [], unreadable: err instanceof ExportUnreadable ? err.reason : REFMAN_REASONS.unreadable };
         return;
@@ -458,7 +474,7 @@ export function exportAdapter<R>(
       let skipped = 0;
       for (const r of records) {
         signal.throwIfAborted();
-        const item = await toItem(r, keys, baseDir);
+        const item = await toItem(r, keys, baseDir, signal);
         if (item) yield item;
         else {
           skipped++;
@@ -911,10 +927,10 @@ export function bibFields(e: BibEntry): RecordFields {
 
 /** BibTeX / BibLaTeX export (Zotero, JabRef, Better BibTeX, Mendeley ...). */
 export function bibtexAdapter(path: string): ImportSourceAdapter {
-  return exportAdapter("bibtex", path, parseBibtexEntries, async (e, keys, baseDir) => {
+  return exportAdapter("bibtex", path, parseBibtexEntries, async (e, keys, baseDir, signal) => {
     const f = bibFields(e);
     const raw = e.fields.get("file");
-    return recordItem(keys.next(f.citekey), f, raw ? fileFieldLinks(raw, baseDir) : [], e.doubt ? { doubts: [e.doubt] } : {});
+    return recordItem(keys.next(f.citekey), f, raw ? fileFieldLinks(raw, baseDir) : [], { signal, ...(e.doubt ? { doubts: [e.doubt] } : {}) });
   }, true);
 }
 
@@ -1025,10 +1041,10 @@ export function risFields(r: RisRecord): RecordFields {
 
 /** RIS export (EndNote, Mendeley, Zotero, Paperpile ...). L1/L2/L4 links that are local files are attached. */
 export function risAdapter(path: string): ImportSourceAdapter {
-  return exportAdapter("ris", path, parseRisRecords, async (r, keys, baseDir) => {
+  return exportAdapter("ris", path, parseRisRecords, async (r, keys, baseDir, signal) => {
     const f = risFields(r);
     const links = ["L1", "L2", "L4", "LK"].flatMap((t) => r.get(t) ?? []).slice(0, MAX_FILES);
-    return recordItem(keys.next(f.citekey), f, links.map((l) => linkFromPath(l, baseDir)));
+    return recordItem(keys.next(f.citekey), f, links.map((l) => linkFromPath(l, baseDir)), { signal });
   }, true);
 }
 
@@ -1140,7 +1156,7 @@ export function cslFields(item: Json): RecordFields {
 
 /** CSL-JSON export. A non-standard `file` (string in the BibTeX form, or an array of paths) is attached. */
 export function cslJsonAdapter(path: string): ImportSourceAdapter {
-  return exportAdapter("csl-json", path, parseCslItems, async (item, keys, baseDir) => {
+  return exportAdapter("csl-json", path, parseCslItems, async (item, keys, baseDir, signal) => {
     const f = cslFields(item);
     const raw = item.file;
     const strings = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string").slice(0, MAX_FILES) : [];
@@ -1149,6 +1165,6 @@ export function cslJsonAdapter(path: string): ImportSourceAdapter {
       if (links.length >= MAX_FILES) break;
       links.push(...fileFieldLinks(x, baseDir, false));
     }
-    return recordItem(keys.next(f.citekey), f, links.slice(0, MAX_FILES));
+    return recordItem(keys.next(f.citekey), f, links.slice(0, MAX_FILES), { signal });
   });
 }

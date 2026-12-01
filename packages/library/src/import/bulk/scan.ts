@@ -16,12 +16,14 @@
  */
 import type { Dirent } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import yauzl from "yauzl";
 import { fileTypeFromFile } from "file-type";
 import type { Asset, FieldEvidence, ImportBatch, SourceDraft } from "@ao/core";
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractArchive } from "../../extract/zip.js";
+import { SourceFolderNotAnsweringError } from "../../fs/source-stop.js";
+import { activeTemp } from "../../tmp-registry.js";
 import { calibreAdapter } from "../calibre.js";
 import { deviceAdapter } from "../device.js";
 import { bibtexAdapter, cslJsonAdapter, risAdapter } from "../refman.js";
@@ -29,6 +31,7 @@ import { SIDECAR_EXTS } from "../sidecar.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { zoteroRdfAdapter } from "../zotero-rdf.js";
 import { isDiskFull } from "./space.js";
+import { folderListing, scanRead } from "./scan-read.js";
 import { zoteroWebAdapterFor } from "../zotero-web.js";
 
 export interface ScanFile {
@@ -245,19 +248,37 @@ const skipName = (n: string) => n.startsWith(".") || SKIP_NAMES.has(n.toLowerCas
 const isZip = (n: string) => extname(n).toLowerCase() === ".zip";
 const isSidecar = (n: string) => SIDECARS.has(extname(n).toLowerCase());
 
-async function sniff(path: string, follow = false): Promise<ScanFile | null> {
-  const st = await (follow ? fsp.stat(path) : fsp.lstat(path)).catch(() => null);
+/**
+ * A file's kind and size. FR-780 (R724 I1): each read (the stat, the type sniff) is let go at once when the scan's signal
+ * aborts (`scanRead`); the scan then stops with the stop's own reason.
+ */
+async function sniff(path: string, signal: AbortSignal, follow = false): Promise<ScanFile | null> {
+  const st = await scanRead(signal, "stat", path, () => (follow ? fsp.stat(path) : fsp.lstat(path)).catch(() => null));
   if (!st?.isFile()) return null;
-  const t = await fileTypeFromFile(path).catch(() => undefined);
+  const t = await scanRead(signal, "sniff", path, () => fileTypeFromFile(path).catch(() => undefined));
   return { path, mime: t?.mime ?? "application/octet-stream", bytes: st.size };
 }
 
-async function readDirSorted(dir: string): Promise<Dirent[]> {
-  const entries = await fsp.readdir(dir, { withFileTypes: true });
-  return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+/** A folder's entries in name order, or null when it cannot be listed. FR-780 (R724 I1): let go at once at the scan's stop. */
+async function readDirSorted(dir: string, signal: AbortSignal): Promise<Dirent[] | null> {
+  const entries = await scanRead(signal, "stat", folderListing(dir), () => fsp.readdir(dir, { withFileTypes: true }).catch(() => null));
+  return entries?.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) ?? null;
 }
 
 let zipCounter = 0;
+
+/**
+ * R729 N2: what an unpacking that was given up wrote, removed once it has answered (or failed) late: its own folder, then
+ * the batch's work folder when it is left empty and no run holds it any more (`activeTemp`; the run's own cleanup drops
+ * its name BEFORE it removes the folder, so a late writer that came after that removal is cleaned up here, and one that
+ * came before it is removed by that removal). A run that holds the folder (a resume, under its own unique `zip-<n>`) is
+ * left alone.
+ */
+async function removeLateUnpacking(dest: string): Promise<void> {
+  await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+  const work = dirname(dest);
+  if (!activeTemp.has(basename(work))) await fsp.rmdir(work).catch(() => {});
+}
 
 /** Items of one archive (unpacked into the work folder), or one unreadable item. */
 async function* zipItems(zipPath: string, key: string, folderPath: string[], signal: AbortSignal, ctx: ScanContext | undefined): AsyncGenerator<ScanItem> {
@@ -267,11 +288,37 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
   }
   const dest = join(await ctx.workDir(), `zip-${++zipCounter}`);
   let entries;
+  // R729 N2: the unpacking is one read of the archive, let go at once at the scan's stop (a cancel, the project's lock):
+  // yauzl's own reads cannot be stopped, and it checks the signal only between entries. Given up, it starts no new entry
+  // (the signal has aborted); whatever it writes until it answers, or fails, late is removed (`removeLateUnpacking`, by
+  // `onLate` and by its own failure, as the database copies remove their folder) and its entries are dropped.
+  let abandoned = false;
   try {
-    entries = await extractArchive(zipPath, dest, undefined, signal);
+    entries = await scanRead(
+      signal,
+      "open",
+      zipPath,
+      async () => {
+        try {
+          return await extractArchive(zipPath, dest, undefined, signal);
+        } catch (err) {
+          if (abandoned) await removeLateUnpacking(dest);
+          throw err;
+        }
+      },
+      {
+        onAbandon: () => {
+          abandoned = true;
+        },
+        onLate: () => removeLateUnpacking(dest),
+      },
+    );
   } catch (err) {
     await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
-    if ((err as Error)?.name === "AbortError") throw err;
+    // The scan's stop (a cancel, the project's lock; also when it came between two entries), never "unreadable".
+    if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.aborted ? signal.reason : err;
+    // R729 N1: a folder with a read still outstanding is the batch's condition.
+    if (err instanceof SourceFolderNotAnsweringError) throw err;
     // R436 a: a full disk (or a quota) while unpacking is the batch's condition, not the archive's: it ends the scan
     // (the run stops the batch, resumable, nothing recorded as failed) instead of making the archive "unreadable".
     if (isDiskFull(err)) throw err;
@@ -289,7 +336,7 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
         yield { key: `${key}!/${e.name}`, files: [], unreadable: e.refused };
         continue;
       }
-      const f = await sniff(e.path);
+      const f = await sniff(e.path, signal);
       if (!f) continue;
       yield { key: `${key}!/${e.name}`, files: [f], folderPath: [...folderPath, stem, ...segs.slice(0, -1)] };
     }
@@ -302,12 +349,8 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
 async function* walk(root: string, rel: string[], signal: AbortSignal, ctx: ScanContext | undefined): AsyncGenerator<ScanItem> {
   if (rel.length > MAX_DEPTH) return;
   const dir = join(root, ...rel);
-  let entries: Dirent[];
-  try {
-    entries = await readDirSorted(dir);
-  } catch {
-    return;
-  }
+  const entries = await readDirSorted(dir, signal);
+  if (!entries) return;
   for (const e of entries) {
     signal.throwIfAborted();
     if (skipName(e.name)) continue;
@@ -322,12 +365,12 @@ async function* walk(root: string, rel: string[], signal: AbortSignal, ctx: Scan
         yield* zipItems(path, key, rel, signal, ctx);
         continue;
       }
-      const f = await sniff(path);
+      const f = await sniff(path, signal);
       if (f) yield { key, files: [f], folderPath: rel };
     } else if (e.isSymbolicLink() && !isSidecar(e.name) && !isZip(e.name)) {
       // A link to a file is an item like any other; the engine checks where it really points (a
       // file outside the folder needs approval, R67). Links to folders are never followed.
-      const f = await sniff(join(dir, e.name), true);
+      const f = await sniff(join(dir, e.name), signal, true);
       if (f) yield { key, files: [f], folderPath: rel };
     }
     // special files are never imported
@@ -361,21 +404,20 @@ function zipEntryCount(path: string): Promise<number> {
   });
 }
 
+/** FR-780 (R724 I1): every read of the count, too, is let go at once at the scan's stop (the count then has no total). */
 async function countFolder(root: string, rel: string[], signal: AbortSignal): Promise<number> {
   if (rel.length > MAX_DEPTH) return 0;
-  let entries: Dirent[];
-  try {
-    entries = await fsp.readdir(join(root, ...rel), { withFileTypes: true });
-  } catch {
-    return 0;
-  }
+  const dir = join(root, ...rel);
+  const entries = await scanRead(signal, "stat", folderListing(dir), () => fsp.readdir(dir, { withFileTypes: true }).catch(() => null));
+  if (!entries) return 0;
   let n = 0;
   for (const e of entries) {
     signal.throwIfAborted();
     if (skipName(e.name)) continue;
+    const path = join(dir, e.name);
     if (e.isDirectory()) n += await countFolder(root, [...rel, e.name], signal);
-    else if (e.isFile() && !isSidecar(e.name)) n += isZip(e.name) ? await zipEntryCount(join(root, ...rel, e.name)) : 1;
-    else if (e.isSymbolicLink() && !isSidecar(e.name) && !isZip(e.name) && (await fsp.stat(join(root, ...rel, e.name)).catch(() => null))?.isFile()) n++;
+    else if (e.isFile() && !isSidecar(e.name)) n += isZip(e.name) ? await scanRead(signal, "open", path, () => zipEntryCount(path)) : 1;
+    else if (e.isSymbolicLink() && !isSidecar(e.name) && !isZip(e.name) && (await scanRead(signal, "stat", path, () => fsp.stat(path).catch(() => null)))?.isFile()) n++;
   }
   return n;
 }
@@ -398,7 +440,8 @@ export function zipAdapter(zipPath: string): ImportSourceAdapter {
     location: zipPath,
     roots: [], // its files are unpacked into the batch work folder, which is always allowed
     scan: (signal, ctx) => zipItems(zipPath, basename(zipPath), [], signal, ctx),
-    count: () => zipEntryCount(zipPath),
+    // R729 N2: the count's read of the archive, too, is let go at once at the scan's stop.
+    count: (signal) => scanRead(signal, "open", zipPath, () => zipEntryCount(zipPath)),
   };
 }
 

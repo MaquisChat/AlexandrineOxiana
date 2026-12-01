@@ -225,16 +225,23 @@ export function stallable<T>(stop: AbortSignal | undefined, step: SourceStep, pa
 }
 
 /** The caller's own stop, carried into the write-queue turns begun in its scope (`Tx.sourceStop`). */
-const scopeStop = new AsyncLocalStorage<AbortSignal | undefined>();
+const scopeStop = new AsyncLocalStorage<AbortSignal | (() => AbortSignal | undefined) | undefined>();
 
-/** Runs `fn` with `stop` as the current source stop; without one, an outer stop stays in force. */
-export function withSourceStop<T>(stop: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+/**
+ * Runs `fn` with `stop` as the current source stop; without one, an outer stop stays in force. `stop` may be a function
+ * (R724 I3): it is then asked at each read (`currentSourceStop`), so a caller whose stop is replaced while `fn` runs (a
+ * Bulk Import suspend that is withdrawn) gives every read that starts later the stop as it is then. Such a function
+ * REPLACES any outer stop for the whole of `fn`: when it returns undefined, a read then has no stop at all (the outer
+ * one is not consulted). Bulk Import's `ownStop`, the only caller that passes a function, always returns a signal.
+ */
+export function withSourceStop<T>(stop: AbortSignal | (() => AbortSignal | undefined) | undefined, fn: () => Promise<T>): Promise<T> {
   if (!stop) return fn();
   return scopeStop.run(stop, fn);
 }
 
 export function currentSourceStop(): AbortSignal | undefined {
-  return scopeStop.getStore();
+  const s = scopeStop.getStore();
+  return typeof s === "function" ? s() : s;
 }
 
 interface Outstanding {

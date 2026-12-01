@@ -24,6 +24,8 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Creator } from "@ao/core";
 import { parseName } from "../extract/names.js";
 import type { ImportSourceAdapter, ScanContext, ScanItem } from "./bulk/scan.js";
+import { folderListing, scanRead } from "./bulk/scan-read.js";
+import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { isDiskFull } from "./bulk/space.js";
 import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
 import { exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
@@ -171,14 +173,17 @@ const inside = (root: string, p: string) => {
   return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
 };
 
-/** Absolute paths of a book's files inside the library, and how many resolve (lexically or through links) outside it. */
-async function locate(root: string, realRoot: string, rels: Array<string | null>): Promise<{ paths: string[]; outside: number }> {
+/**
+ * Absolute paths of a book's files inside the library, and how many resolve (lexically or through links) outside it.
+ * FR-780 (R724 I1): each realpath is let go at once at the scan's stop.
+ */
+async function locate(root: string, realRoot: string, rels: Array<string | null>, signal: AbortSignal): Promise<{ paths: string[]; outside: number }> {
   const paths: string[] = [];
   let outside = 0;
   for (const rel of rels) {
     const p = rel === null ? null : resolve(root, ...rel.split(/[\\/]/u));
     // A file that does not exist is not refused here: checkFiles notes it as not found.
-    const real = p && inside(root, p) ? await fsp.realpath(p).catch(() => undefined) : null;
+    const real = p && inside(root, p) ? await scanRead(signal, "realpath", p, () => fsp.realpath(p).catch(() => undefined)) : null;
     if (!p || real === null || (real !== undefined && !inside(realRoot, real))) {
       outside++;
       continue;
@@ -199,15 +204,21 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
   let books: CalibreBook[];
   let realRoot: string;
   try {
-    realRoot = await fsp.realpath(root);
-    const copy = await copyCalibreDb(root, await ctx.workDir(), signal);
+    // FR-780 (R724 I1): the library folder's realpath and the copy of its metadata.db are each one read, let go at once at
+    // the scan's stop (a copy that answers late is removed).
+    realRoot = await scanRead(signal, "realpath", folderListing(root), () => fsp.realpath(root));
+    const work = await ctx.workDir();
+    const copy = await scanRead(signal, "open", join(root, "metadata.db"), () => copyCalibreDb(root, work, signal), { onLate: (c) => c.remove() });
     try {
       books = readBooks(copy.path);
     } finally {
       await copy.remove();
     }
   } catch (err) {
-    if ((err as Error)?.name === "AbortError") throw err;
+    // The scan's stop (a cancel, the project's lock), never "missing or damaged".
+    if ((err as Error)?.name === "AbortError" || signal.aborted) throw signal.aborted ? signal.reason : err;
+    // R729 N1: a folder with a read still outstanding is the batch's condition, never "missing or damaged".
+    if (err instanceof SourceFolderNotAnsweringError) throw err;
     // R439 (4), as R436 a: a full disk (or a quota) while copying the database ends the scan: the run stops the batch,
     // resumable (copyDatabases has removed its folder). Never "missing or damaged".
     if (isDiskFull(err)) throw err;
@@ -223,8 +234,8 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
     signal.throwIfAborted();
     const key = `${prefix}#book-${b.id}`;
     const externalKeys = { "calibre-book": String(b.id), ...(b.uuid ? { "calibre-uuid": b.uuid } : {}) };
-    const { paths, outside } = await locate(root, realRoot, b.files);
-    const item = await recordItem(key, b.fields, paths.map((p) => ({ paths: [p] })), { externalKeys, notes: Array<string>(outside).fill(CALIBRE_FILE_NOTE) });
+    const { paths, outside } = await locate(root, realRoot, b.files, signal);
+    const item = await recordItem(key, b.fields, paths.map((p) => ({ paths: [p] })), { externalKeys, notes: Array<string>(outside).fill(CALIBRE_FILE_NOTE), signal });
     if (item) yield item;
     else {
       skipped++;

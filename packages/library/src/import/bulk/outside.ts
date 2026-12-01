@@ -50,11 +50,18 @@ export class OutsidePolicy {
 
   /**
    * `roots` undefined: the adapter declares none (a test or foreign adapter) and nothing is checked.
-   * `allowed` are further folders (the work folder, the library's approved folders).
+   * `allowed` are further folders (the work folder, the library's approved folders). `realOf` reads each folder's real
+   * path (a Bulk Import run makes each one a read it can let go of, FR-780).
    */
-  static async create(roots: string[] | undefined, allowed: string[], secret?: string, hashes: string[] = []): Promise<OutsidePolicy | undefined> {
+  static async create(
+    roots: string[] | undefined,
+    allowed: string[],
+    secret?: string,
+    hashes: string[] = [],
+    realOf: (folder: string) => Promise<string> = real,
+  ): Promise<OutsidePolicy | undefined> {
     if (!roots) return undefined;
-    const folders = await Promise.all([...roots, ...allowed].map(real));
+    const folders = await Promise.all([...roots, ...allowed].map((f) => realOf(f)));
     return new OutsidePolicy(folders, new Set(hashes), secret);
   }
 

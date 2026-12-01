@@ -104,10 +104,12 @@ import {
   recoveryPendingProjects,
 } from "../../repo/repo.js";
 import { activeTemp } from "../../tmp-registry.js";
+import { folderListing } from "./scan-read.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
 import { LOCATION_REASON, MANUAL_UPLOAD_CATEGORY, candidateKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
 import { pendingFor, planProxies, proxyQueueFor, type ProxyPlan, type ProxyQueue } from "../proxies.js";
-import { resolveItem, type Resolution } from "../resolve.js";
+import { LOCATED_MEDIA, resolveItem, type Resolution } from "../resolve.js";
 import { BIB_DOUBTS } from "../bib-blocks.js";
 import { approvedFolders, rememberApprovedFolders } from "../approved-folders.js";
 import { serialStore, storeTurn } from "../project-queue.js";
@@ -194,6 +196,27 @@ async function refuseLibrarySource(repo: Repo, adapter: ImportSourceAdapter): Pr
   } else if (FILE_KINDS.has(adapter.kind)) {
     if (await insideLibrary(adapter.location, repoLibrary(repo))) throw new BatchRefusedError(IN_LIBRARY_TEXT.importFile);
   }
+}
+
+/**
+ * FR-780 (R724 I2): the folders a batch reads from — the adapter's roots (R67) and its own folder (the folder a folder
+ * kind reads, the folder of a file kind's export file). A Zotero Web batch has none.
+ */
+function sourceFolders(adapter: ImportSourceAdapter): string[] {
+  const own = FOLDER_KINDS.has(adapter.kind)
+    ? [adapter.kind === "zotero-local" ? adapter.location.replace(ZOTERO_LIBRARY_SUFFIX, "") : adapter.location]
+    : FILE_KINDS.has(adapter.kind)
+      ? [dirname(resolve(adapter.location))]
+      : [];
+  return [...(adapter.roots ?? []), ...own];
+}
+
+/**
+ * FR-780 (R724 I2): a read of a file under one of the batch's folders was given up and has not answered yet. Such a
+ * batch touches nothing of those folders (on a stalled drive its listing or open would hang): it stops at once, resumable.
+ */
+function sourceFoldersNotAnswering(adapter: ImportSourceAdapter): boolean {
+  return sourceFolders(adapter).some((f) => sourceReadsOutstandingUnder(f) !== undefined);
 }
 
 /**
@@ -306,6 +329,13 @@ const CAUSE_TEXTS: Readonly<Record<string, CauseText>> = {
   ENAMETOOLONG: { item: "a file's name is too long", batch: "a file's name is too long" },
   SQLITE_BUSY: DB_BUSY,
   SQLITE_LOCKED: DB_BUSY,
+  // FR-780 (R715 ruling 5): a read of a file was given up at a stop and its folder has still not answered.
+  SourceFolderNotAnsweringError: {
+    item: "a folder of the item did not answer",
+    batch: "a folder it imports from did not answer",
+    itemAction: "Import it again when that folder can be reached.",
+    batchAction: "wait until that folder can be reached, then resume the batch to continue",
+  },
 };
 
 /** A system code (`EMFILE`), a SQLite code (`SQLITE_BUSY_SNAPSHOT`) or a Node code (`ERR_…`): never free text. */
@@ -695,12 +725,30 @@ async function saveRecord(repo: Repo, projectId: string, rec: BatchRecord, journ
   );
 }
 
+/**
+ * R724 M3 (test only, R47): the composite stop of the latest run's reads before the change (the cancel and the lock), so
+ * that a test can count the listeners left on it. Set only when NODE_ENV is "test".
+ */
+export const bulkRunTest: { atOnce?: AbortSignal } = {};
+
 const sleepTurn = () => new Promise<void>((r) => setImmediate(r));
 /**
  * FR-749 (R551 I1): the library is being closed — a lookup its closing cut short (`LookupCancelledError`) or a write the
  * closed library refused (`LibraryClosedError`). A condition of the batch, never a failure of an item.
  */
-const isClosingCut = (err: unknown): boolean => err instanceof LookupCancelledError || err instanceof LibraryClosedError;
+const isClosingCut = (err: unknown): boolean => err instanceof LookupCancelledError || err instanceof LibraryClosedError || err instanceof BatchSuspendedError;
+
+/**
+ * FR-780 (R715): the stop a run's `suspend` (the library's close or move) gives the copies inside its changes: their stall
+ * rule is armed, and a copy whose source then gives nothing for SOURCE_STALL_MS is given up. Internal: the run ends as
+ * at the library's closing (a closing cut, left paused), and the batch is resumed from its record.
+ */
+class BatchSuspendedError extends Error {
+  override name = "BatchSuspendedError";
+  constructor() {
+    super("The import was suspended.");
+  }
+}
 
 /**
  * New sources are stored in groups of up to this many per governed change: every source's capture
@@ -754,6 +802,30 @@ class Run {
   private suspending = false;
   private gate: (() => void) | null = null;
   private readonly abort = new AbortController();
+  /**
+   * FR-780 (R715): aborted by `suspend` with BatchSuspendedError; arms the stall rule of a copy inside a change. R724 I3:
+   * one per suspend — a suspend that is withdrawn (`resume`) is replaced by a new one, so nothing stays armed.
+   */
+  private suspendStop = new AbortController();
+  /**
+   * FR-780 (R715): the stop of every read of a file BEFORE the governed change (the cancel and the project's lock): it
+   * lets the read go at once. Set at the start of `run`.
+   */
+  private atOnce: AbortSignal | undefined;
+  /** The project's lock stop (`lockStopOf`), set at the start of `run`. */
+  private lockStop: AbortSignal | undefined;
+  /** The run's own stop for the current suspend controller (made once per controller). */
+  private ownStopOf: { ctl: AbortController; signal: AbortSignal } | null = null;
+  /**
+   * FR-780 (R715, R724 I3): the run's own stops (a cancel, the CURRENT suspend), carried into its changes by
+   * `withSourceStop` as a function: each read inside a change (a copy, the merge hash) asks it when it starts
+   * (`Tx.sourceStop`), so a read that starts after a suspend was withdrawn has no stop armed.
+   */
+  private readonly ownStop = (): AbortSignal => {
+    const ctl = this.suspendStop;
+    if (this.ownStopOf?.ctl !== ctl) this.ownStopOf = { ctl, signal: AbortSignal.any([this.abort.signal, ctl.signal]) };
+    return this.ownStopOf.signal;
+  };
   /** Journal lines of items that stored nothing, written with the next change. */
   private pending: JournalEntry[] = [];
   private readonly latest: Map<string, JournalEntry>;
@@ -855,7 +927,13 @@ class Run {
         this.paused = true;
       },
       resume: () => {
-        // Also withdraws a suspend that has not taken effect yet (the run carries on).
+        // Also withdraws a suspend that has not taken effect yet (the run carries on). R724 I3: its stop is replaced, so
+        // every read that starts from here on runs with no stop armed. A copy already in flight keeps the stop it started
+        // with until it ends: its stall limit, once armed, cannot be un-armed (it is given up only if its source then
+        // gives nothing for SOURCE_STALL_MS). R729 M1: if that one copy is then given up, its change fails with
+        // BatchSuspendedError, a closing cut, so the batch ends `paused` (resumable; nothing of the item kept) although
+        // the suspend was withdrawn.
+        if (this.suspendStop.signal.aborted) this.suspendStop = new AbortController();
         this.suspending = false;
         this.paused = false;
         this.gate?.();
@@ -870,6 +948,9 @@ class Run {
       suspend: () => {
         this.suspending = true;
         this.paused = true;
+        // FR-780 (R715): a copy in a change of this run whose source stopped answering is given up after SOURCE_STALL_MS
+        // without a chunk; a read before a change is not given up (the caller's own time limit, then a cancel, does that).
+        this.suspendStop.abort(new BatchSuspendedError());
         this.gate?.();
         this.gate = null;
         return this.done;
@@ -898,8 +979,10 @@ class Run {
   }
 
   private async cleanup(): Promise<void> {
-    if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
+    // R729 N2: the name is dropped BEFORE the folder is removed, so that an unpacking given up and answering late (it
+    // may write into this folder after this removal) removes what it wrote, and the folder once empty, itself.
     activeTemp.delete(this.workName);
+    if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
   }
 
   private counts(): BatchCounts {
@@ -937,12 +1020,15 @@ class Run {
     // A review decision on one of this run's items supersedes the outcome it recorded.
     runListeners.set(this.rec.id, (line) => this.latest.set(line.key, line));
     const watchdog = new PatternWatchdog(this.rec.options.fileNamePatterns, this.deps.patternBudgetMs ?? PATTERN_BUDGET_MS);
-    let state: BatchState = "finished";
+    let state = "finished" as BatchState;
     // R393: a stop of an earlier run of this batch is no longer the news; this run says its own.
     this.rec.notes = this.rec.notes.filter((n) => !STOPPED_NOTE.test(n));
     delete this.rec.stopCause;
     unsavedStops.delete(this.rec.id);
     try {
+      // FR-780 (R724 I2): before the adapter is asked for anything (its count, its scan): a folder of the batch with a read
+      // still outstanding is not touched; the batch stops at once with its sentence (ruling 5), resumable.
+      if (sourceFoldersNotAnswering(this.adapter)) throw new SourceFolderNotAnsweringError();
       const dedupe = new BatchDedupe(this.deps.index.db, this.projectId, (id) => hasSource(this.repo, this.projectId, id));
       this.dedupe = dedupe;
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
@@ -951,14 +1037,21 @@ class Run {
       this.lookup = { ...(await lookupContextFor(this.repo, this.projectId, this.deps.http, this.deps.debug ? { debug: this.deps.debug } : {})), signal: lockStop };
       // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
       const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
+      // FR-780 (R715): the same stop lets go at once of a read of a file before the change (a cancel, the lock).
+      this.atOnce = scanStop;
+      this.lockStop = lockStop;
+      if (process.env.NODE_ENV === "test") bulkRunTest.atOnce = scanStop;
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
       if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
-      this.outside = await OutsidePolicy.create(
-        this.adapter.roots,
-        [join(repoLibrary(this.repo).root, ".tmp", this.workName), ...(await approvedFolders(repoLibrary(this.repo)))],
-        this.rec.secret,
-        this.rec.outsideApprovals ?? [],
+      // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
+      // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
+      // folder only, until it answers (never under a folder whose realpath had already answered). The work folder is the
+      // library's own.
+      const workFolder = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+      const allowedFolders = [workFolder, ...(await approvedFolders(repoLibrary(this.repo)))];
+      this.outside = await OutsidePolicy.create(this.adapter.roots, allowedFolders, this.rec.secret, this.rec.outsideApprovals ?? [], (f) =>
+        f === workFolder ? realOrNearest(f) : this.read("realpath", folderListing(f), () => realOrNearest(f)),
       );
       this.inLibrary = await libraryFileTest(this.repo, join(repoLibrary(this.repo).root, ".tmp", this.workName), this.rec.source.kind);
       if (this.adapter.incremental) {
@@ -1010,64 +1103,72 @@ class Run {
         },
         ...(this.adapter.incremental ? { knownIds: () => (knownIds ??= new Set(this.known.keys())), fileKnown: (id, att, v) => this.fileKnown(id, att, v) } : {}),
       });
-      for await (const item of scan) {
-        if (seenKeys.has(item.key)) {
-          done++; // yielded twice: counted as done, so `done` reaches the scan's total (R392)
-          continue;
-        }
-        seenKeys.add(item.key);
-        // Gone at its source (Zotero): marked in `item` (Z5); like any item, passed by when this batch has its line.
-        if (!item.gone && !this.latest.has(item.key) && this.recovered.size) {
-          // Resume guard: a source of this batch for this item exists although its line was lost.
-          const sid = this.recovered.get(itemKeyHash(this.rec.secret!, item.key));
-          if (sid) this.latest.set(item.key, this.queue({ key: item.key, outcome: "created", sourceId: sid }));
-        }
-        if (this.latest.has(item.key)) {
-          if (!passedBy.has(item.key)) done++; // counted already when the adapter passed it by (R426 a)
-          continue;
-        }
-        if (this.cancelled) break;
-        this.feed.emit(progress(item.key));
-        const entry = await this.item(item, dedupe, watchdog);
-        if (entry) this.latest.set(entry.key, entry); // queued items are recorded when their group is stored
-        done++;
-        this.feed.emit(progress());
-        if (this.pending.length >= 200) await this.checkpoint("running");
-        // A pause or suspend takes effect here, after the item in hand and BEFORE the next is asked of the
-        // adapter: an item the adapter already fetched (a Zotero file downloaded for it, Z4) is never dropped
-        // and fetched again by the resumed run.
-        if (this.paused) {
-          await this.checkpoint("paused");
-          if (!this.suspending) {
-            let wake = () => {};
-            await new Promise<void>((r) => {
-              wake = () => r();
-              this.gate = r;
-              if (!this.paused || this.cancelled || this.suspending || lockStop.aborted) r();
-              // FR-781: the project's lock wakes a paused run too (its stop never ends for a project that is not encrypted).
-              else lockStop.addEventListener("abort", wake, { once: true });
-            });
-            lockStop.removeEventListener("abort", wake);
+      // FR-780 (R715): the changes of the scan loop and of every flush carry the run's own stops (a cancel, a suspend):
+      // once one is asked, a copy whose source gives nothing for SOURCE_STALL_MS is given up (`Tx.sourceStop`). R724 I3:
+      // passed as a function, so each read in a change takes the stop as it is when that read starts (never a withdrawn
+      // suspend's).
+      await withSourceStop(this.ownStop, async () => {
+        for await (const item of scan) {
+          if (seenKeys.has(item.key)) {
+            done++; // yielded twice: counted as done, so `done` reaches the scan's total (R392)
+            continue;
           }
-          // FR-781 (R30, R50): locked while paused — nothing of the project stays in memory, so the run ends here, left
-          // paused on disk exactly as a suspend leaves it (just checkpointed; nothing more written); resumed from its record.
-          if (lockStop.aborted) this.suspending = true;
-          if (this.suspending) {
-            // Left paused on disk (just checkpointed); this run writes nothing more.
-            state = "paused";
-            break;
+          seenKeys.add(item.key);
+          // Gone at its source (Zotero): marked in `item` (Z5); like any item, passed by when this batch has its line.
+          if (!item.gone && !this.latest.has(item.key) && this.recovered.size) {
+            // Resume guard: a source of this batch for this item exists although its line was lost.
+            const sid = this.recovered.get(itemKeyHash(this.rec.secret!, item.key));
+            if (sid) this.latest.set(item.key, this.queue({ key: item.key, outcome: "created", sourceId: sid }));
+          }
+          if (this.latest.has(item.key)) {
+            if (!passedBy.has(item.key)) done++; // counted already when the adapter passed it by (R426 a)
+            continue;
           }
           if (this.cancelled) break;
-          await this.checkpoint("running");
+          this.feed.emit(progress(item.key));
+          const entry = await this.item(item, dedupe, watchdog);
+          if (entry) this.latest.set(entry.key, entry); // queued items are recorded when their group is stored
+          done++;
+          this.feed.emit(progress());
+          if (this.pending.length >= 200) await this.checkpoint("running");
+          // A pause or suspend takes effect here, after the item in hand and BEFORE the next is asked of the
+          // adapter: an item the adapter already fetched (a Zotero file downloaded for it, Z4) is never dropped
+          // and fetched again by the resumed run.
+          if (this.paused) {
+            await this.checkpoint("paused");
+            if (!this.suspending) {
+              let wake = () => {};
+              await new Promise<void>((r) => {
+                wake = () => r();
+                this.gate = r;
+                if (!this.paused || this.cancelled || this.suspending || lockStop.aborted) r();
+                // FR-781: the project's lock wakes a paused run too (its stop never ends for a project that is not encrypted).
+                else lockStop.addEventListener("abort", wake, { once: true });
+              });
+              lockStop.removeEventListener("abort", wake);
+            }
+            // FR-781 (R30, R50): locked while paused — nothing of the project stays in memory, so the run ends here, left
+            // paused on disk exactly as a suspend leaves it (just checkpointed; nothing more written); resumed from its record.
+            if (lockStop.aborted) this.suspending = true;
+            if (this.suspending) {
+              // Left paused on disk (just checkpointed); this run writes nothing more.
+              state = "paused";
+              break;
+            }
+            if (this.cancelled) break;
+            await this.checkpoint("running");
+          }
+          await sleepTurn();
         }
-        await sleepTurn();
-      }
-      if (state !== "paused") {
-        await this.flush();
-        await this.clearRestored();
-        if (this.cancelled) state = "cancelled";
-      }
-    } catch (err) {
+        if (state !== "paused") {
+          await this.flush();
+          await this.clearRestored();
+          if (this.cancelled) state = "cancelled";
+        }
+      });
+    } catch (caught) {
+      // FR-780: a read given up at a stop is the stop's own condition (a cancel, a lock, a closing cut).
+      const err = this.stopCondition(caught);
       if (this.cancelled && (err as Error)?.name === "AbortError") state = "cancelled";
       // FR-749 (R546 2, 3; R551 I1): the library is being closed: its lookup client let the item's lookup go, or the
       // closed library refused a write. The item in hand is not stored (its record would rest on a lookup that was cut
@@ -1117,7 +1218,8 @@ class Run {
     }
     endNotes(this.rec, this.latest, watchdog.disabled);
     try {
-      await this.flush().catch(() => {});
+      // R721: the store of the group in hand after a cancel carries the cancel too (its copies under the stall rule).
+      await withSourceStop(this.ownStop, () => this.flush()).catch(() => {});
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
     } catch (err) {
@@ -1183,8 +1285,92 @@ class Run {
     }
   }
 
+  /**
+   * FR-780 (R715): a read of a file given up at a stop, as the condition that stopped it — the project's lock
+   * (ProjectLockedError), the library's closing or a suspend (a closing cut), the cancel (an AbortError); a copy given up
+   * because ANOTHER project was locked: its folder did not answer (SourceFolderNotAnsweringError). Anything else as is.
+   */
+  private stopCondition(err: unknown): unknown {
+    if (!(err instanceof SourceAbandonedError)) return err;
+    if (err.reason instanceof ProjectLockedError && err.reason.projectId !== this.projectId) return new SourceFolderNotAnsweringError();
+    return abandonReason(err);
+  }
+
+  /**
+   * FR-780 (R715, R721): a read of a source file before the governed change; its error is the stop's condition
+   * (`stopCondition`). `op` must not swallow the abandonment: it catches its own failures inside.
+   * - Begun before a cancel: let go AT ONCE at the cancel or the project's lock (`abandonable`).
+   * - Begun after a cancel (the store of the group already in hand, which a cancel still makes): the cancel's stall rule
+   *   (`stallable`): it is let go only once it has given no answer for SOURCE_STALL_MS; the lock still lets go at once.
+   *
+   * `at`: the file the read is of, or (R724 M4) every file it touches, the first named at the seam: a read given up is
+   * registered as outstanding under the folder of EACH of them, so that no later read starts in any of those folders.
+   */
+  private read<T>(step: SourceStep, at: string | readonly string[], op: () => Promise<T>): Promise<T> {
+    const [path, ...more] = typeof at === "string" ? [at] : [...new Set(at)];
+    if (path === undefined) return op();
+    const lost = (err: unknown): never => {
+      throw this.stopCondition(err);
+    };
+    // The other files are registered with the read's own end (it starts only when it was not refused at once).
+    let ended!: () => void;
+    const settled = new Promise<void>((r) => (ended = r));
+    const run0 = more.length
+      ? async () => {
+          try {
+            return await op();
+          } finally {
+            ended();
+          }
+        }
+      : op;
+    const others = () => {
+      for (const p of more) noteAbandonedRead(p, settled);
+    };
+    const hooks = more.length ? { onAbandon: others } : undefined;
+    if (!this.cancelled) return abandonable(this.atOnce, step, path, run0, hooks).catch(lost);
+    const lock = this.lockStop;
+    if (lock?.aborted) return Promise.reject(this.stopCondition(new SourceAbandonedError(lock.reason, step)));
+    const run = stallable(this.abort.signal, step, path, run0, hooks);
+    if (!lock) return run.catch(lost);
+    return new Promise<T>((resolve, reject) => {
+      let done = false;
+      const onLock = () => {
+        if (done) return;
+        done = true;
+        reject(new SourceAbandonedError(lock.reason, step));
+        // Given up: registered until it settles (its own stall limit may still give it up; nothing waits for that).
+        noteAbandonedRead(path, run);
+        others();
+      };
+      lock.addEventListener("abort", onLock, { once: true });
+      run.then(
+        (v) => {
+          if (done) return;
+          done = true;
+          lock.removeEventListener("abort", onLock);
+          resolve(v);
+        },
+        (e: unknown) => {
+          if (done) return;
+          done = true;
+          lock.removeEventListener("abort", onLock);
+          reject(e);
+        },
+      );
+    }).catch(lost);
+  }
+
+  /** FR-780 (R715): a file whose folder has an abandoned read still outstanding is not read: the batch stops (resumable). */
+  private static notAnswering(path: string): void {
+    if (sourceFolderOutstanding(path)) throw new SourceFolderNotAnsweringError();
+  }
+
   /** An item's error as its `failed` journal line; errors that stop the batch are rethrown. */
-  private itemError(item: ScanItem, err: unknown): JournalEntry {
+  private itemError(item: ScanItem, caught: unknown): JournalEntry {
+    const err = this.stopCondition(caught);
+    // FR-780 (R715): a folder that did not answer is the batch's condition: never retried item by item.
+    if (err instanceof SourceFolderNotAnsweringError) throw err;
     const failed = (reason: string): JournalEntry => this.queue({ key: item.key, outcome: "failed", reason });
     if (err instanceof PolicyDeniedError) {
       this.denies.set(err.reason, (this.denies.get(err.reason) ?? 0) + 1);
@@ -1474,16 +1660,21 @@ class Run {
     const fromArchive = item.key.includes("!/");
     const out: Prepared = { inputs: [], shas: [], kept: [], names: [], mime: "", dropped: [], copiedLinks: 0, realOf: new Map(), shaOf: new Map(), plan: { located: false, proxies: [] }, copyBytes: 0 };
     for (const f of item.files) {
-      const st = await fsp.stat(f.path).catch(() => null);
+      // FR-780 (R715): every read below is let go at once at a cancel or the lock; none starts in a folder whose earlier
+      // read was let go and has not answered yet.
+      Run.notAnswering(f.path);
+      const st = await this.read("stat", f.path, () => fsp.stat(f.path).catch(() => null));
       if (!st?.isFile()) {
         out.dropped.push({ note: ENGINE_FILE_NOTES.vanished, reason: REASONS.missing });
         continue;
       }
       // From here on the file is read through its checked real path (R70 I-2).
-      const checked = this.outside ? await this.outside.check(f.path) : { real: await fsp.realpath(f.path).catch(() => resolve(f.path)), ok: true };
+      const outside = this.outside;
+      const checked = await this.read("realpath", f.path, async () => (outside ? await outside.check(f.path) : { real: await fsp.realpath(f.path).catch(() => resolve(f.path)), ok: true }));
       const real = checked.real;
+      if (real !== resolve(f.path)) Run.notAnswering(real);
       // R362 c: never a file of the library's own folder, whatever was approved (before it is read).
-      if (await this.inLibrary(f, real)) {
+      if (await this.read("realpath", real, () => this.inLibrary(f, real))) {
         out.dropped.push({ note: ENGINE_FILE_NOTES.inLibrary, reason: IN_LIBRARY_TEXT.file });
         continue;
       }
@@ -1496,7 +1687,7 @@ class Run {
         out.dropped.push({ note: ENGINE_FILE_NOTES.sameFile, reason: REASONS.duplicateFile });
         continue;
       }
-      const type = await fileTypeFromFile(real).catch(() => undefined);
+      const type = await this.read("sniff", real, () => fileTypeFromFile(real).catch(() => undefined));
       const stored = type ? acceptedType(type) : undefined;
       if (!type || !stored) {
         out.dropped.push({ note: ENGINE_FILE_NOTES.unsupported, reason: REASONS.unsupported });
@@ -1507,7 +1698,13 @@ class Run {
       out.realOf.set(f.path, real);
       if (!out.names.length) out.names.push(f.path);
       if (!out.mime) out.mime = type.mime;
-      const sha = await sha256File(real);
+      // Before a cancel: let go at once (the stream destroyed); after it (the item in hand), as every read after a cancel.
+      const atOnce = this.atOnce;
+      const sha = this.cancelled
+        ? await this.read("hash", real, () => sha256File(real))
+        : await sha256File(real, { ...(atOnce ? { stop: atOnce } : {}) }).catch((err: unknown) => {
+            throw this.stopCondition(err);
+          });
       out.shas.push(sha);
       out.shaOf.set(real, sha);
       const sourceLinks = f.link === true && opts.linkedFiles === "link";
@@ -1539,6 +1736,18 @@ class Run {
   }
 
   /**
+   * The item's proxy plan (R83): it reads the location of photos and videos (their metadata). FR-780 (R715): before the
+   * change, let go at once at a cancel or the lock.
+   */
+  private async planProxies(files: SourceInputFile[]): Promise<ProxyPlan> {
+    const all = this.adapter.viewingProxies === true;
+    const media = files.filter((f) => LOCATED_MEDIA.test(f.mime ?? ""));
+    if (!media.length) return planProxies(files, { all });
+    // R724 M4: it reads every photo and video of the item; each one's folder is outstanding if it is given up.
+    return this.read("metadata", media.map((f) => f.path), () => planProxies(files, { all }));
+  }
+
+  /**
    * R366 b: whether the item's resolution carries a BibTeX doubt (its export's, or a sidecar's). Such a
    * record is never merged into an existing source, whatever the way with duplicates: it is created as
    * its own record, waiting in the review queue with its doubt (and as a likely duplicate).
@@ -1553,7 +1762,7 @@ class Run {
     const prep = await this.prepareFiles(item);
     const { inputs, shas, kept, names, mime, dropped } = prep;
     // Every file is checked for a location, not only the one resolution reads (R74 I1, R83).
-    prep.plan = await planProxies(inputs, { all: this.adapter.viewingProxies === true });
+    prep.plan = await this.planProxies(inputs);
     // Same file → duplicate (whatever the duplicate policy).
     if (shas[0]) {
       let same = dedupe.bySha(shas[0]);
@@ -1569,18 +1778,23 @@ class Run {
     this.addFileNotes(item, prep);
     const primaryFile = kept[0];
     const name = names[0] ? basename(names[0]) : undefined;
-    let userParsedName;
-    if (name && watchdog.active) userParsedName = (await watchdog.match(name)).parsed;
-    const r = await resolveItem(
-      {
-        ...(primaryFile ? { path: primaryFile.path, mime, sidecarPaths: await findSidecars(names[0]!), fileName: name } : {}),
-        ...(item.referenceMetadata ? { referenceMetadata: item.referenceMetadata } : {}),
-        ...(item.referenceSource ? { referenceSource: item.referenceSource } : {}),
-        ...(item.doubts?.length ? { doubts: item.doubts } : {}),
-        ...(userParsedName ? { userParsedName } : {}),
-      },
-      { projectId: this.projectId, patterns: [], lookup: this.lookup },
-    );
+    const userParsedName = name && watchdog.active ? (await watchdog.match(name)).parsed : undefined;
+    const resolveIt = async () =>
+      resolveItem(
+        {
+          ...(primaryFile ? { path: primaryFile.path, mime, sidecarPaths: await findSidecars(names[0]!), fileName: name } : {}),
+          ...(item.referenceMetadata ? { referenceMetadata: item.referenceMetadata } : {}),
+          ...(item.referenceSource ? { referenceSource: item.referenceSource } : {}),
+          ...(item.doubts?.length ? { doubts: item.doubts } : {}),
+          ...(userParsedName ? { userParsedName } : {}),
+        },
+        { projectId: this.projectId, patterns: [], lookup: this.lookup },
+      );
+    // FR-780 (R715): the sidecars and the file's metadata are one read, let go at once at a cancel or the lock. An item
+    // without a file reads none (its lookups end at the lock as before).
+    // R724 M4: the file is read at its real path, its sidecars beside the path as found: both folders are outstanding if
+    // the read is given up.
+    const r = primaryFile ? await this.read("metadata", [primaryFile.path, ...(names[0] ? [resolve(names[0])] : [])], resolveIt) : await resolveIt();
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
     const key = candidateKey(r, shas);
@@ -1744,10 +1958,16 @@ class Run {
   private async revalidate(item: ScanItem, inputs: SourceInputFile[]): Promise<{ inputs: SourceInputFile[]; fail: boolean }> {
     const kept: SourceInputFile[] = [];
     let changed = 0;
+    const outside = this.outside;
     for (const f of inputs) {
-      const r = await fsp.realpath(f.path).catch(() => null);
-      const st = r === f.path ? await fsp.lstat(f.path).catch(() => null) : null;
-      if (st?.isFile() && r !== null && !(await this.inLibrary({ path: f.path }, r)) && (!this.outside || (await this.outside.check(f.path)).ok)) kept.push(f);
+      // FR-780 (R715): in the store turn, before the change: let go at once at a cancel or the lock.
+      Run.notAnswering(f.path);
+      const ok = await this.read("realpath", f.path, async () => {
+        const r = await fsp.realpath(f.path).catch(() => null);
+        const st = r === f.path ? await fsp.lstat(f.path).catch(() => null) : null;
+        return !!st?.isFile() && r !== null && !(await this.inLibrary({ path: f.path }, r)) && (!outside || (await outside.check(f.path)).ok);
+      });
+      if (ok) kept.push(f);
       else changed++;
     }
     if (!changed) return { inputs, fail: false };
@@ -1867,10 +2087,20 @@ class Run {
         if (this.rec.options.ocr && q.r.needsOcr && q.inputs.length) needOcr.push(sf.source.id);
       }
       if (needOcr.length) await this.ocr(needOcr);
-    } catch (err) {
+    } catch (caught) {
+      // FR-780 (R715): a copy given up at a stop is that stop's condition; it is never retried item by item.
+      const err = this.stopCondition(caught);
       // R413 b: a full disk stops the batch; the group's items keep no line (a resume takes them up again), and are
       // not retried one by one (each would fail the same way).
-      if (err instanceof ProjectLockedError || (err as Error)?.name === "AbortError" || isDiskFull(err) || err instanceof RecoveryPendingError || isClosingCut(err)) throw err;
+      if (
+        err instanceof ProjectLockedError ||
+        (err as Error)?.name === "AbortError" ||
+        isDiskFull(err) ||
+        err instanceof RecoveryPendingError ||
+        isClosingCut(err) ||
+        err instanceof SourceFolderNotAnsweringError
+      )
+        throw err;
       if (!(err instanceof PolicyDeniedError)) this.deps.debug?.(`bulk import group store failed, storing item by item: ${errorForLog(err)}`);
       // The group as a whole was refused (e.g. the rules changed during the run) or failed: each
       // item on its own, so only the items concerned fail, each with its own audited decision.
@@ -2067,7 +2297,7 @@ class Run {
     const haveSha = new Set(target.assets.map((a) => a.sha256));
     // Every new file is checked for a location, not only the one resolution read (R74 I1, R83).
     const newInputs = v.inputs.filter((f) => !haveSha.has(prep.shaOf.get(f.path) ?? ""));
-    const plan = await planProxies(newInputs, { all: this.adapter.viewingProxies === true });
+    const plan = await this.planProxies(newInputs);
     const located = r.hasLocation || plan.located;
     const rule = locationRule();
     const zk = item.externalKeys?.zoteroKey;
@@ -2183,7 +2413,7 @@ class Run {
     }
     const tagIds = [...(await this.namedTags(item.tags, item.tagColors)), ...structTags];
     // New files may carry a location: location governance applies to them (R57; R74 I1; R83).
-    const proxyPlan = await planProxies(newInputs, { all: this.adapter.viewingProxies === true });
+    const proxyPlan = await this.planProxies(newInputs);
     const located = proxyPlan.located;
     const rule = locationRule();
     let dropped = 0;
@@ -2370,10 +2600,12 @@ class Run {
     const added: Asset[] = [];
     const label = `${ops.tx.at.slice(0, 16).replace("T", " ").replace(":", "")}`;
     for (const f of inputs) {
-      const sha = await sha256File(f.path);
+      // FR-780 (R715): inside the change: given up only once a stop was asked and the file gave nothing for SOURCE_STALL_MS.
+      const stop = ops.tx.sourceStop();
+      const sha = await sha256File(f.path, { ...(stop ? { stop } : {}), rule: "when-stalled" });
       if (have.has(sha)) continue;
       have.add(sha);
-      if (f.handling === "link") added.push(await linkedAsset(repoLibrary(this.repo).root, f, cur.source.id, sha));
+      if (f.handling === "link") added.push(await linkedAsset(repoLibrary(this.repo).root, f, cur.source.id, sha, stop));
       else added.push(await ops.copyOriginal(cur, { fromPath: f.path, kind: f.kind!, ext: f.ext!, ...(f.mime ? { mime: f.mime } : {}), label: `${f.kind} added ${label}`, ...(f.noFollow ? { noFollow: true } : {}) }));
     }
     return added;
@@ -2486,12 +2718,13 @@ async function anyImportedBefore(repo: Repo, projectId: string, kind: ImportBatc
 }
 
 /** A linked original (merge with `fileHandling: 'link'`): nothing is copied (R24). */
-async function linkedAsset(root: string, f: SourceInputFile, sourceId: string, sha256: string): Promise<Asset> {
+async function linkedAsset(root: string, f: SourceInputFile, sourceId: string, sha256: string, stop?: AbortSignal): Promise<Asset> {
   const abs = resolve(f.path);
   const r = relative(resolve(root), abs);
   const rel = r.split(sep).join("/");
   if (isAbsolute(r) || !LinkedRelativePath.safeParse(rel).success) throw new Error("cannot link");
-  const st = await fsp.stat(abs);
+  // FR-780 (R715): inside the change, under its stall rule.
+  const st = await stallable(stop, "stat", abs, () => fsp.stat(abs));
   return Asset.parse({
     id: newId(),
     sourceId,
@@ -2551,6 +2784,9 @@ export async function startBatch(
   const id = newId();
   active.add(id);
   try {
+    // FR-780 (R727): a folder of the batch with a read still outstanding is not touched at all (not even the realpath and
+    // stat of the check below): the start is refused before anything is read, and no batch is made.
+    if (sourceFoldersNotAnswering(adapter)) throw new SourceFolderNotAnsweringError();
     await refuseLibrarySource(deps.repo, adapter);
     const { approveOutside, ...options } = acceptOptions(input);
     deps.repo.getProject(projectId); // NotFoundError for an unknown project, before its disk is asked
@@ -2623,7 +2859,9 @@ export async function resumeBatch(deps: BulkImportDeps, projectId: string, batch
     if (rec.source.kind === "profile-capture") throw new BatchRefusedError("Profile captures are resumed by capturing the profile again.");
     const source = adapter ?? adapterFor(rec.source.kind, rec.source.location, rec.adapterOptions);
     if (!source) throw new BatchRefusedError("The source of this import is needed to resume it.");
-    await refuseLibrarySource(deps.repo, source);
+    // FR-780 (R724 I2): a source folder with a read still outstanding is not touched (not even its realpath for this check):
+    // the run stops at once, before it reads anything, with its sentence.
+    if (!sourceFoldersNotAnswering(source)) await refuseLibrarySource(deps.repo, source);
     const governance = await preflight(deps.repo, projectId, rec.source.kind, rec.options);
     await preflightDeleted(deps.repo, projectId, source, rec.options);
     if (rec.fieldwork) {
@@ -2859,6 +3097,8 @@ export async function dryRun(
   const lockStop = repo.lockStopOf(projectId);
   const locked = () => new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
   if (lockStop.aborted) throw locked();
+  // FR-780 (R727): as a start: a source folder with a read still outstanding is not touched; refused before any read.
+  if (sourceFoldersNotAnswering(adapter)) throw new SourceFolderNotAnsweringError();
   await refuseLibrarySource(repo, adapter);
   await dryRunPolicy(repo, projectId, adapter.kind);
   const dedupe = new BatchDedupe(deps.index.db, projectId, (id) => hasSource(repo, projectId, id));
@@ -2996,8 +3236,9 @@ export async function dryRun(
     if (lockStop.aborted) throw locked();
     throw err;
   } finally {
-    if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    // R729 N2: the name first, then the folder (as `Run.cleanup`).
     activeTemp.delete(name);
+    if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
   return summary;
 }
