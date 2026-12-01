@@ -23,7 +23,7 @@ import type { Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { ZOTERO_REASONS, zoteroLocalAdapter } from "../zotero-local.js";
 import { createBulkImport, folderAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
-import { DISK_FULL_NOTE, bulkSpaceSeams, fitSentence, rememberScan, rememberedScanKeysOf, sizeWords, zoteroCopyBytes } from "./space.js";
+import { DISK_FULL_NOTE, bulkSpaceSeams, fitSentence, forgetLibraryScans, rememberScan, rememberedScanKeysOf, sizeWords, zoteroCopyBytes } from "./space.js";
 
 const GOV = `identifiability:
   containsIdentifiable: false
@@ -333,21 +333,33 @@ describe("FR-781: a remembered dry run and its project's lock stop", () => {
 
   it("a scan whose project is already locked (its stop ended) is not remembered", () => {
     const stop = AbortSignal.abort();
-    rememberScan("fr781-locked", folder("/Users/r/Maria Lopez interviews"), { files: ["/Users/r/Maria Lopez notes.pdf"] }, est, 1, stop);
+    rememberScan("fr781-locked", folder("/Users/r/Maria Lopez interviews"), { files: ["/Users/r/Maria Lopez notes.pdf"] }, est, 1, stop, "lib-1");
     expect(rememberedScanKeysOf("fr781-locked")).toEqual([]);
   });
 
   it("the end of a project's stop drops every scan remembered for it, and no other project's", () => {
     const a = new AbortController();
     const b = new AbortController();
-    rememberScan("fr781-a", folder("/Users/r/A one"), undefined, est, 1, a.signal);
-    rememberScan("fr781-a", folder("/Users/r/A two"), { folders: ["/Users/r/A approved"] }, est, 1, a.signal);
-    rememberScan("fr781-b", folder("/Users/r/B one"), undefined, est, 1, b.signal);
+    rememberScan("fr781-a", folder("/Users/r/A one"), undefined, est, 1, a.signal, "lib-1");
+    rememberScan("fr781-a", folder("/Users/r/A two"), { folders: ["/Users/r/A approved"] }, est, 1, a.signal, "lib-1");
+    rememberScan("fr781-b", folder("/Users/r/B one"), undefined, est, 1, b.signal, "lib-1");
     expect(rememberedScanKeysOf("fr781-a")).toHaveLength(2);
     a.abort();
     expect(rememberedScanKeysOf("fr781-a")).toEqual([]);
     expect(rememberedScanKeysOf("fr781-b")).toHaveLength(1);
     b.abort();
     expect(rememberedScanKeysOf("fr781-b")).toEqual([]);
+  });
+
+  it("R715: a close of a library drops every scan remembered in it, whatever its project; another library's stay", () => {
+    const stop = new AbortController().signal;
+    rememberScan("r715-a", folder("/Users/r/A"), undefined, est, 1, stop, "lib-closing");
+    rememberScan("r715-c", folder("/Users/r/C"), { files: ["/Users/r/C notes.pdf"] }, est, 1, stop, "lib-closing");
+    rememberScan("r715-x", folder("/Users/r/X"), undefined, est, 1, stop, "lib-other");
+    forgetLibraryScans("lib-closing");
+    expect(rememberedScanKeysOf("r715-a")).toEqual([]);
+    expect(rememberedScanKeysOf("r715-c")).toEqual([]);
+    expect(rememberedScanKeysOf("r715-x")).toHaveLength(1);
+    forgetLibraryScans("lib-other");
   });
 });

@@ -319,3 +319,80 @@ describe("FR-781: a project that is not encrypted has nothing to lock", () => {
     expect(await sourceCount(c)).toBe(3);
   });
 });
+
+/**
+ * R715 (FR-781): a close of the library is at least a lock of every project in it. At a close (the researcher's Close,
+ * an open of another library, a move, the service's end — all through `closeLibrary`), every dry run remembered for a
+ * project of that library goes, encrypted or not; a paused batch is let go as every batch is at a close (suspended,
+ * left paused on disk). After the library is opened again, the scan must be asked again, as after an unlock.
+ */
+describe("R715: at a close of the library, its projects' remembered dry runs are dropped", () => {
+  const tight = () => {
+    bulkSpaceSeams.freeSpace = async () => 2e6;
+    bulkSpaceSeams.minMargin = 1e6;
+    bulkSpaceSeams.fileMargin = 0;
+  };
+  const startOf = (pid: string, src: Awaited<ReturnType<typeof papers>>) =>
+    call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: src.dir }, options: { approveOutside: src.approveOutside } } });
+
+  it("Close: nothing of the library's projects is remembered; a paused batch stays paused; reopened, a Start goes by the rule for none", async () => {
+    await library();
+    const a = await project("Sealed A", true);
+    const c = await project("Open C", false);
+    const srcA = await papers("Maria Lopez", 2, 1_500_000);
+    const srcC = await papers("Ana Silva", 2, 1_500_000);
+    const srcP = await papers("Jon Bakker", 3);
+    tight();
+    for (const [pid, src] of [[a, srcA], [c, srcC]] as const) {
+      const r = await dryRun(pid, src);
+      expect(r.status, r.body).toBe(200);
+      expect(r.json.spaceWarning).toMatch(/^This import needs about /u);
+      expect(rememberedScanKeysOf(pid)).toHaveLength(1);
+    }
+    const h = await pausedBatch(c, srcP);
+
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect(rememberedScanKeysOf(a)).toEqual([]);
+    expect(rememberedScanKeysOf(c)).toEqual([]);
+    expect((await h.done).state).toBe("paused");
+
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    expect(rememberedScanKeysOf(a)).toEqual([]);
+    expect(rememberedScanKeysOf(c)).toEqual([]);
+    await unlock(a);
+    for (const [pid, src] of [[a, srcA], [c, srcC]] as const) {
+      const start = await startOf(pid, src);
+      expect(start.status, start.body).toBe(200);
+      expect((await batchEnd(start.json.batchId as string)).data.state).toBe("finished");
+    }
+    expect(await sourceCount(a)).toBe(2);
+    expect(await listed(c, h.batchId)).toBe("paused");
+    const end = batchEnd(h.batchId);
+    expect((await call({ method: "POST", url: `/imports/${h.batchId}/resume` })).status).toBe(200);
+    expect((await end).data.state).toBe("finished");
+    expect(await sourceCount(c)).toBe(2 + 3);
+  });
+
+  it("a move goes through the same close: nothing of the moved library's projects is remembered; at its new place a Start goes by the rule for none", async () => {
+    await library();
+    const c = await project("Open C", false);
+    const srcC = await papers("Ana Silva", 2, 1_500_000);
+    tight();
+    const first = await dryRun(c, srcC);
+    expect(first.status, first.body).toBe(200);
+    expect(first.json.spaceWarning).toMatch(/^This import needs about /u);
+    expect(rememberedScanKeysOf(c)).toHaveLength(1);
+
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+    expect(rememberedScanKeysOf(c)).toEqual([]);
+    const start = await startOf(c, srcC);
+    expect(start.status, start.body).toBe(200);
+    expect((await batchEnd(start.json.batchId as string)).data.state).toBe("finished");
+    // Asked again, the scan is remembered again.
+    const again = await dryRun(c, { ...srcC, dir: srcC.dir });
+    expect(again.status, again.body).toBe(200);
+    expect(rememberedScanKeysOf(c)).toHaveLength(1);
+  });
+});

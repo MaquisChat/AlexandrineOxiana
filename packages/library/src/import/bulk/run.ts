@@ -144,6 +144,7 @@ import { applyMerge, missingFields, type MarkRecord, type MergeRecord } from "./
 import { OUTSIDE_NOTE, OUTSIDE_REASON, OutsidePolicy, approvalHashes } from "./outside.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRealRoot, onFolderPath, realOrNearest } from "../../fs/inside-library.js";
+import { isClosed } from "../../library.js";
 import { reportLabel, writeBatchReport } from "./report.js";
 import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
 import { adapterFor, type ImportSourceAdapter, type ScanItem } from "./scan.js";
@@ -2761,7 +2762,9 @@ async function dryRunPolicy(repo: Repo, projectId: string, kind: ImportBatch["so
  */
 async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceAdapter, summary: ScanSummary, linkedBytes: number, approvals: ScanApprovals | undefined, lockStop: AbortSignal): Promise<void> {
   // FR-781: remembered under the dry run's own lock stop: dropped at the project's lock, never kept once it is locked.
-  rememberScan(projectId, adapter, approvals, { totalBytes: summary.totalBytes, linkedBytes }, repoClock(repo)().getTime(), lockStop);
+  // R715: nor once its library is closing (the close drops what was remembered in it: forgetLibraryScans).
+  const lib = repoLibrary(repo);
+  if (!isClosed(lib)) rememberScan(projectId, adapter, approvals, { totalBytes: summary.totalBytes, linkedBytes }, repoClock(repo)().getTime(), lockStop, lib.id);
   const linkRefused = await preflightLink(repo, projectId);
   const copy = Math.max(0, summary.totalBytes - (linkRefused ? 0 : linkedBytes));
   summary.copyBytes = copy;
