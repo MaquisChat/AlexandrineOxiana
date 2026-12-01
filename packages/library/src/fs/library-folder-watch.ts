@@ -40,29 +40,48 @@ export interface FolderWatchClock {
 export type FolderAnswer = { kind: "there" } | { kind: "gone"; code: string } | { kind: "no-verdict" };
 
 /**
- * Error codes that are faults of this process (out of file handles or memory, a call interrupted or to be retried, a
- * resource busy), not of the folder: they say nothing about whether it is there (R759 3).
+ * Error codes that are faults of this process or of the request (out of file handles, memory or buffers, a call
+ * interrupted, to be retried or cancelled, a resource busy), not of the folder: they say nothing about whether it is
+ * there (R759 3, with ENOBUFS and ECANCELED added in T4's fix round). Node's own codes (`ERR_…`) are such faults too
+ * (`folderAnswerOf`). A wrong "gone" is costly (two in a row lock projects and stop work), so a doubt is no verdict.
  */
-export const NO_VERDICT_CODES: ReadonlySet<string> = new Set(["EMFILE", "ENFILE", "ENOMEM", "EAGAIN", "EINTR", "EBUSY"]);
+export const NO_VERDICT_CODES: ReadonlySet<string> = new Set([
+  "EMFILE",
+  "ENFILE",
+  "ENOMEM",
+  "EAGAIN",
+  "EINTR",
+  "EBUSY",
+  "ENOBUFS",
+  "ECANCELED",
+]);
 
 /**
- * Classifies a probe's outcome. A resolved value whose `isFile` is a function returning false (library.json is a folder
- * or something else) is `gone` with code `NOTFILE`; any other resolved value is `there` (a `stat` that resolves to
- * nothing, as an injected one may, says the folder answered). A rejection whose code is a string is `gone` with it,
- * unless the code is in NO_VERDICT_CODES; one with no string code is `no-verdict`.
+ * Classifies a probe's outcome; it never throws. A resolved value whose `isFile` is a function returning exactly false
+ * (library.json is a folder or something else) is `gone` with code `NOTFILE`; any other resolved value is `there` (a
+ * `stat` that resolves to nothing, as an injected one may, says the folder answered). An `isFile` that throws is
+ * `no-verdict`. A rejection whose code is a non-empty string is `gone` with it, unless the code is in NO_VERDICT_CODES or
+ * is one of Node's own (`ERR_…`); one with no such code is `no-verdict`.
  */
 export function folderAnswerOf(r: { ok: true; value: unknown } | { ok: false; error: unknown }): FolderAnswer {
-  if (r.ok) {
-    const v = r.value as { isFile?: unknown } | null | undefined;
-    if (v !== null && typeof v === "object" && typeof v.isFile === "function" && v.isFile() === false) {
-      return { kind: "gone", code: "NOTFILE" };
+  try {
+    if (r.ok) {
+      const v = r.value as { isFile?: unknown } | null | undefined;
+      if (v !== null && typeof v === "object") {
+        const isFile = v.isFile;
+        if (typeof isFile === "function" && isFile.call(v) === false) return { kind: "gone", code: "NOTFILE" };
+      }
+      return { kind: "there" };
     }
-    return { kind: "there" };
+    const e = r.error as { code?: unknown } | null | undefined;
+    const code = e !== null && typeof e === "object" ? e.code : undefined;
+    if (typeof code !== "string" || code === "" || NO_VERDICT_CODES.has(code) || code.startsWith("ERR_")) {
+      return { kind: "no-verdict" };
+    }
+    return { kind: "gone", code };
+  } catch {
+    return { kind: "no-verdict" }; // an `isFile` or a `code` that throws: a fault here, not an answer about the folder
   }
-  const e = r.error as { code?: unknown } | null | undefined;
-  const code = e !== null && typeof e === "object" ? e.code : undefined;
-  if (typeof code !== "string" || NO_VERDICT_CODES.has(code)) return { kind: "no-verdict" };
-  return { kind: "gone", code };
 }
 
 export interface LibraryFolderWatch {
@@ -118,8 +137,9 @@ export function watchLibraryFolder(
   /** Hands `onAnswer` what the probe found, swallowing its throw as `tell` does (the watch's state is already set). */
   const hand = (r: { ok: true; value: unknown } | { ok: false; error: unknown }) => {
     if (!onAnswer) return;
+    const answer = folderAnswerOf(r); // never throws, so every settled probe is handed one answer
     try {
-      onAnswer(folderAnswerOf(r));
+      onAnswer(answer);
     } catch {
       /* swallowed on purpose */
     }

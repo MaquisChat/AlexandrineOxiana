@@ -118,6 +118,11 @@ function heldStat() {
       if (!p) throw new Error("no probe in flight");
       p.resolve({ isFile: () => true });
     },
+    answerWith(v: unknown) {
+      const p = pending.shift();
+      if (!p) throw new Error("no probe in flight");
+      p.resolve(v);
+    },
     fail(code: string) {
       const p = pending.shift();
       if (!p) throw new Error("no probe in flight");
@@ -519,6 +524,14 @@ describe("watchLibraryFolder (FR-786)", () => {
  * resolved value that says nothing, as T1's tests give). `gone`: any error code that is not process-local, or a
  * library.json that is not a file (`NOTFILE`). `no-verdict`: a process-local code, or an error with no code.
  */
+/**
+ * Waits for a state that only the REAL file system brings about (its `stat` runs on libuv's thread pool, which a loaded
+ * machine may hold for a long time). It polls the true state with no sleep, and its deadline (60 s, inside the test's
+ * own 120 s) is one that load does not reach: it only ends a run that would otherwise hang.
+ */
+const realDisk = (check: () => void) => vi.waitFor(check, { timeout: 60_000, interval: 5 });
+const REAL_DISK_TEST_MS = 120_000;
+
 describe("watchLibraryFolder: what each probe found (FR-795)", () => {
   function setupA(onAnswer?: (a: FolderAnswer) => void) {
     const c = manualClock();
@@ -579,8 +592,100 @@ describe("watchLibraryFolder: what each probe found (FR-795)", () => {
     }
   });
 
-  it("the no-verdict codes are exactly the six process-local ones", () => {
-    expect([...NO_VERDICT_CODES].sort()).toEqual(["EAGAIN", "EBUSY", "EINTR", "EMFILE", "ENFILE", "ENOMEM"]);
+  it("the no-verdict codes are exactly the eight process-local ones (R759 3, amended in T4's fix round)", () => {
+    expect([...NO_VERDICT_CODES].sort()).toEqual(["EAGAIN", "EBUSY", "ECANCELED", "EINTR", "EMFILE", "ENFILE", "ENOBUFS", "ENOMEM"]);
+  });
+
+  it.each(["ENOBUFS", "ECANCELED"])("%s (a fault of the system or the request, not of the disk) is no verdict", async (code) => {
+    const { c, s, log } = setupA();
+    try {
+      await c.tick();
+      s.fail(code);
+      await settle();
+      expect(log).toEqual([{ kind: "no-verdict" }]);
+    } finally {
+      s.releaseAll();
+    }
+  });
+
+  it.each(["ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE", "ERR_ACCESS_DENIED", "ERR_"])(
+    "a code of Node's own (%s) is a fault of this process: no verdict",
+    async (code) => {
+      const { c, s, log } = setupA();
+      try {
+        await c.tick();
+        s.fail(code);
+        await settle();
+        expect(log).toEqual([{ kind: "no-verdict" }]);
+        expect(folderAnswerOf({ ok: false, error: Object.assign(new TypeError(code), { code }) })).toEqual({ kind: "no-verdict" });
+      } finally {
+        s.releaseAll();
+      }
+    },
+  );
+
+  it("an empty code is no code: no verdict", async () => {
+    const { c, s, log } = setupA();
+    try {
+      await c.tick();
+      s.fail("");
+      await settle();
+      expect(log).toEqual([{ kind: "no-verdict" }]);
+      expect(folderAnswerOf({ ok: false, error: Object.assign(new Error("e"), { code: "" }) })).toEqual({ kind: "no-verdict" });
+    } finally {
+      s.releaseAll();
+    }
+  });
+
+  it("an isFile that throws, or a getter isFile that throws, is no verdict: onAnswer once, onChange as before, nothing escapes", async () => {
+    const strays = strayErrors();
+    const throwing = {
+      isFile: () => {
+        throw new Error("isFile fault");
+      },
+    };
+    const getter = Object.defineProperty({}, "isFile", {
+      get: () => {
+        throw new Error("getter fault");
+      },
+    });
+    expect(folderAnswerOf({ ok: true, value: throwing })).toEqual({ kind: "no-verdict" });
+    expect(folderAnswerOf({ ok: true, value: getter })).toEqual({ kind: "no-verdict" });
+    // Through the watch: the first probe is held 30 s (silence), then resolves with the throwing isFile; the second
+    // resolves with the throwing getter.
+    const c = manualClock();
+    const s = heldStat();
+    const log: Array<FolderAnswer | boolean> = [];
+    const w = watchLibraryFolder(ROOT, (x) => log.push(x), { stat: s.stat, clock: c.clock, onAnswer: (a) => log.push(a) });
+    try {
+      await c.tick();
+      const started = c.now;
+      while (c.now - started < SOURCE_STALL_MS) await c.tick();
+      expect(log).toEqual([true]);
+      s.answerWith(throwing);
+      await settle();
+      await settle();
+      expect(log).toEqual([true, { kind: "no-verdict" }, false]);
+      expect(w.silent()).toBe(false);
+      await c.tick();
+      s.answerWith(getter);
+      await settle();
+      await settle();
+      expect(s.stat).toHaveBeenCalledTimes(2);
+      expect(log).toEqual([true, { kind: "no-verdict" }, false, { kind: "no-verdict" }]);
+      expect(strays).toEqual([]);
+    } finally {
+      w.stop();
+      s.releaseAll();
+    }
+  });
+
+  it("only an isFile that returns false says not a file: any other return is there", () => {
+    for (const r of [true, 0, "", "no", null, undefined, 1, {}]) {
+      expect(folderAnswerOf({ ok: true, value: { isFile: () => r } })).toEqual({ kind: "there" });
+    }
+    expect(folderAnswerOf({ ok: true, value: { isFile: () => false } })).toEqual({ kind: "gone", code: "NOTFILE" });
+    expect(folderAnswerOf({ ok: true, value: { isFile: false } })).toEqual({ kind: "there" }); // not a function: says nothing
   });
 
   it("an error without a code is no verdict", async () => {
@@ -632,12 +737,12 @@ describe("watchLibraryFolder: what each probe found (FR-795)", () => {
     const w = watchLibraryFolder(tmp, () => {}, { clock: c.clock, onAnswer: (a) => log.push(a) });
     try {
       await c.tick();
-      await vi.waitFor(() => expect(log).toEqual([{ kind: "gone", code: "NOTFILE" }]));
+      await realDisk(() => expect(log).toEqual([{ kind: "gone", code: "NOTFILE" }]));
       expect(folderAnswerOf({ ok: true, value: { isFile: () => false } })).toEqual({ kind: "gone", code: "NOTFILE" });
     } finally {
       w.stop();
     }
-  });
+  }, REAL_DISK_TEST_MS);
 
   it("onAnswer once per settled probe; none after stop(); onChange as before", async () => {
     const { c, s, w, log } = setupA();
@@ -691,18 +796,18 @@ describe("watchLibraryFolder: what each probe found (FR-795)", () => {
     const w = watchLibraryFolder(root, (x) => changes.push(x), { clock: c.clock, onAnswer: (a) => log.push(a) });
     try {
       await c.tick();
-      await vi.waitFor(() => expect(log).toEqual([{ kind: "there" }]));
+      await realDisk(() => expect(log).toEqual([{ kind: "there" }]));
       await rename(root, `${root}-away`);
       await c.tick();
-      await vi.waitFor(() => expect(log).toEqual([{ kind: "there" }, { kind: "gone", code: "ENOENT" }]));
+      await realDisk(() => expect(log).toEqual([{ kind: "there" }, { kind: "gone", code: "ENOENT" }]));
       await rename(`${root}-away`, root);
       await c.tick();
-      await vi.waitFor(() => expect(log).toEqual([{ kind: "there" }, { kind: "gone", code: "ENOENT" }, { kind: "there" }]));
+      await realDisk(() => expect(log).toEqual([{ kind: "there" }, { kind: "gone", code: "ENOENT" }, { kind: "there" }]));
       expect(changes).toEqual([]);
     } finally {
       w.stop();
     }
-  });
+  }, REAL_DISK_TEST_MS);
 
   it("an onAnswer that throws on a resolved probe disturbs nothing and escapes nowhere", async () => {
     const strays = strayErrors();
