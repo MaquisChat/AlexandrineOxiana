@@ -89,3 +89,56 @@ None. Choices 2 and 4 are changes of wording in edge cases; please confirm or ov
 - import/attach-asked-to-wait.test.ts — 12 passed (12); repo/lock-mid-read.test.ts — 44 passed (44); import/watch.test.ts — 144 passed (144)
 - apps/library-service close-during-attach.test.ts — 14 passed (14)
 - `pnpm --filter @ao/library typecheck` — clean
+
+## Fix round (Ruling R722) — head 18f48e1
+
+One commit: `test(library): pin every give-up of a drop and a consent form; one home for the folder sentence (FR-780, R722)`.
+Every mutation below was applied by script and restored; afterwards all three files were byte-equal to the commit.
+
+1. **M1: the realpath and the in-library check.**
+   - New `it.each` in attach-abandon: "the library's closing while the real path / the in-library check is held answers cancelled at once; nothing written; the store turn is free". A link from another folder is dropped:
+     - the real path is held on the link;
+     - the in-library check is held on its target.
+   - Mutations:
+     - `realOrNearest` unwrapped: the real-path case FAILS;
+     - `realInsideLibrary` unwrapped: the in-library case FAILS.
+2. **M2: `opts.stop` reaching the copy.**
+   - Test: "the caller's own stop while the copy is held: after the clock fires, 'The folder did not answer…' (the plan's rule 3); no source, no marker, no temp file".
+   - Mutation: `storeStop: deps.closing` (without `opts.stop`) FAILS.
+   - **Please look:** R722's item 2 says the outcome should be `{ path, outcome: "cancelled" }` with no reason. The plan's T2 rule 3 says step "copy"/"open" → notAnswering, before rule 4. T4 is built against that: a watch's import that answers notAnswering adopts the outstanding read and goes "not answering". The review's M2 fix says notAnswering too.
+   - I kept the code as the plan pins it and wrote the test to match. If "cancelled" is wanted for the caller's own stop at the copy, it is a one-line change in `stopped()` (check `opts.stop?.aborted` before rule 3). T4 would then rely on its own `sourceReadsOutstandingUnder` check after a cancelled outcome.
+3. **M3: the closing comes before the lock.**
+   - Test: "the library's closing and the project's lock asked together while the hash is held: the closing's answer, not 'locked'" (encrypted project; the lock is asked first, so its reason is the read's).
+   - Mutation: the "locked" line moved above the "closing" line FAILS.
+4. **M4: the consent form's other steps.**
+   - `it.each(["stat","sniff","metadata"])`: "a lock while the consent form's %s is held rejects ProjectLockedError; nothing stored". The form is a PNG, so its metadata is read.
+   - Mutations: unwrapping the lstat, the sniff or the metadata each FAILS its case.
+5. **M5: one home for the sentence.**
+   - `FOLDER_NOT_ANSWERING_TEXT` is now in `packages/shared/src/api/sources.ts`, beside `ATTACH_CLOSED_TEXT`.
+   - `ATTACH_REASONS.notAnswering` takes it.
+   - `apps/library-service/src/errors.ts` changes only its import and the one `FolderNotAnsweringError` line, so it leaves room for T5's addition.
+   - Test "the sentence of a folder that did not answer has one home, shared with the service":
+     - the values are equal;
+     - neither `attach.ts` nor `errors.ts` contains the literal sentence;
+     - both import `FOLDER_NOT_ANSWERING_TEXT` from `@ao/shared`.
+   - Mutations: the literal put back in attach.ts FAILS; put back in errors.ts FAILS.
+6. **M6: a held-then-released drop compared with an unheld one.**
+   - The test is now "reads held and then released with no stop asked: the same audit entries and source.json as an unheld drop":
+     - identical bytes in two folders;
+     - the hash, the metadata and the copy are each held, then released;
+     - the drop's new audit entries and its `source.json` are compared with an unheld twin in another project, after the ids, folder names, times, seq, hashes and txn ids are normalised.
+   - The review named no mutation for this one. It passes, and it asserts that there are audit entries to compare.
+7. **(d): `opts.stop` ends the attach's lookups.**
+   - Test "the caller's own stop ends the attach's lookups: the request in the air is aborted". A wrapping dispatcher keeps each OpenAlex request's `signal`. The request is not aborted before the stop, and every one is aborted after it. The given-up metadata read then settles.
+   - Mutation: the session's lookup signal without `opts.stop` FAILS.
+
+I1 (the consent route's closing scope) is T5's, by the coordinator's ruling; nothing was done for it here.
+
+Runs (single files, `nice -n 10`):
+- attach-abandon 20/20
+- consent-docs-abandon 5/5
+- attach 69/69
+- attach-closing 5/5
+- repo/fieldwork (consent forms) 31/31
+- service close-during-attach 14/14
+- typechecks of `@ao/library`, `@ao/library-service` and `@ao/shared`: clean
