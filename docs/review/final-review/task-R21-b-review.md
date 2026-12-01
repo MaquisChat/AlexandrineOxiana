@@ -176,3 +176,99 @@ Probes were removed. `git status --short` is empty.
 - The service's `server.test.ts` (166 tests) and `transcription-jobs.test.ts` were not re-run.
 - A real Mac: a cloud-synced or removable destination, and Finder files in `Backups`.
 - What the service answers for I1's SyntaxError in words (`toApiError`): not traced to the screen.
+
+---
+
+# Second look (fix round ccb8329..ff1f655, Ruling R772)
+
+## Verdict: READY
+
+There is one Minor, which can be listed. In no case I built was a backup lost or wrongly deleted.
+
+## 1. I1: torn and wrong-shaped Backups files (probe, real runs under a temp root)
+
+Setup: a split of A out of {A, B}, with two backups each. For every case I then checked three things:
+- the split succeeds;
+- no B backup ever reaches the new place;
+- every A backup is either at the new place, byte-equal and verified, or still at the old place.
+
+| Old place's files | A's backups moved | "Delete the old copy" leaves at the old place | Sentence |
+|---|---|---|---|
+| manifest `{ torn`, `""`, `[]`, `null` or `"x"` (state readable) | 2/2 (through `owners`) | B's 2 | none |
+| state `""`, `[]`, `null` or `"x"` (manifest readable) | 2/2 (through the manifest) | B's 2 | none |
+| both `{ torn`, both `""`, or both `[]` | 0/2 | all 4 | "4 backups in the old library's Backups folder could not be matched to a project and were left where they are." |
+
+- **With both files unreadable, nothing is attributed to any project.** Nothing moves and nothing is deleted. Wrong attribution is impossible, because `backupOwnersAt` (move.ts:564) has no rule other than the manifest's `projectId` and the state's `owners`.
+- In the torn-manifest cases the new place writes no manifest; the new library rebuilds its own and lists both of A's backups.
+
+## 2. M1 (a): the remaining library forgets the moved backups
+
+**The usual case.** The move route ends with `state.adopt(lib)` on the new place (`apps/library-service/src/routes/libraries.ts:444`). So the remaining library is open in the service only if the researcher opened it before confirming the delete. Confirmed by reading.
+
+**What runs when it is open** (`forgetMovedAwayBackups`, `export/backup.ts:1606`):
+- It is called only for a split, when `remainingRepo` is the library at the old root and has a different id from the moved library (move.ts:1802).
+- The manifest is changed through the existing `forgetMissingBackups`, so only files that are really absent are forgotten. The names it gets are only those `deleteOldCopy` unlinked as verified moved backups (move.ts:1755).
+- From the state, it drops keys only of moved project ids that the library does not hold. `owners` are kept.
+- The test checks that B's manifest entries and B's five kinds of state key are unchanged.
+
+**Mutation.** I made `isGone` true for every key, so B's keys were dropped too. The M1 (a) test failed.
+
+**Stale entries in the usual case.** The read paths are unchanged since the first look:
+- `listBackups` lists only files that exist;
+- prune and the destruction lists work per project;
+- `restoreBackup` looks up the manifest only for a file present at that path;
+- a later backup of the same name replaces the entry (`list`/`forget`).
+
+The probe in the first look (a backup and a prune of the staying project after the delete) still covers this. They are still harmless.
+
+## 3. M4: the sentence for backups that cannot be matched
+- **The sentence, word for word.** These are the only two forms, and they come only when the count is above zero (move.ts:1782-1792):
+  - "1 backup in the old library's Backups folder could not be matched to a project and was left where it is."
+  - "N backups in the old library's Backups folder could not be matched to a project and were left where they are."
+- **Never deleted.** The count happens after the deletions and touches nothing. Deletion is still limited to the move's verified hashes.
+- **Where a person sees it.** It is shown on the Move screen after "The old copy was deleted.", as fixed service text in a `<p role="status">{deletedNote}</p>` (MoveLibrary.tsx:253 and :430). It holds no user text and no path, so `UserText` is not needed. It is also written into the `library.old-copy-deleted` audit entry.
+
+## 4. M2 and M3
+- P5 now asserts exactly one amendment, whose `backups.removed` = `Backups/<moved backup>`, with no `oldCopies`.
+- P5b fails when `movedBackup` is broken (mutation below).
+
+## 5. Nothing else changed
+- The fix round removed no line from any existing test except P5's weak assertion, which is now exact.
+- The `backupOwnersAt` refactor keeps `backupsSplit`'s behaviour: all of move.test.ts passes, and so do the probes above.
+
+## Finding
+
+### Minor
+**S1. When the split could not tell the moved project's backups, they can stay behind with no word at all.**
+- Where: move.ts:1782-1792.
+- What the count covers: M4 counts backups that have no owner *at the time of the delete*. If the remaining library rebuilds its manifest between the move and the delete, it does so from each backup's own `backup.json`; any opening that calls `listBackups` does this. The moved project's backups are then "matched" (to the moved project), so they are not counted.
+- How I know (probe):
+  - both files torn, then a split;
+  - the remaining library opened and `listBackups(B)` called, which rebuilt the manifest;
+  - then "Delete the old copy".
+  - Result: A's 2 backups were still at the old place and none at the new place, and `warnings` was `[]`. They are not lost, but nobody is told, and the moved project shows no backups at its new place.
+- Smallest fix: in the same count, also count backup-named files whose owner is in `rec.movedProjectIds` and whose `Backups/<name>` is not in `hashes.files`.
+  - That needs its own sentence, because they were matched. Proposed: "1 backup of a moved project could not be moved with it and was left in the old library's Backups folder." / "N backups of moved projects could not be moved with them and were left in the old library's Backups folder."
+  - This is a wording decision, so list it for a ruling.
+
+## Mutations (each restored with `git checkout -- <file>`)
+| Break | Result |
+|---|---|
+| I1: `readJsonMaybe` back to `.then(ok, fail)` | both R772 I1 tests fail |
+| M4: count matched backups too | all 3 R772 M4 tests fail |
+| M1: `isGone` true for every key (staying project's notes dropped) | R772 M1 (a) fails |
+| P5b: `movedBackup` always false | P5b fails |
+
+## Runs (single files, `nice -n 10`)
+- move.test.ts: 170 passed.
+- retention-old-copies.test.ts: 41 passed.
+- restore-governed.test.ts: 77 passed.
+- `@ao/library-service` move-finish.test.ts: 49 passed.
+- `@ao/library` and `@ao/library-service` typecheck: clean.
+
+Probes were removed by exact name. `git status --short` is empty.
+
+## Not checked
+- A real Mac.
+- The full service `server.test.ts`: not re-run by me.
+- The screen showing the sentence: read only; no UI test was run.
