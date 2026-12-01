@@ -87,6 +87,44 @@ describe("FR-695 (R425): two titles whose numbers differ do not agree, however s
     expect(titleNumbers("Elizabeth II and the One Who Stayed")).toEqual([]);
   });
 
+  it("R766 (M1 a): a volume word written without a space before its numeral is split, so the numeral counts", () => {
+    const differs: Array<[string, string]> = [
+      [`${B}, Vol.II`, `${B}, Vol.III`],
+      [`${B}, No.3`, `${B}, No.4`],
+      [`${B}, pt.1`, `${B}, pt.2`],
+      [`${B}, Pt.IV`, `${B}, Pt.VI`],
+    ];
+    for (const [a, b] of differs) {
+      expect([a, b, titleSimilarity(a, b) >= TITLE_AGREE]).toEqual([a, b, true]);
+      expect([a, b, titlesAgree(a, b)]).toEqual([a, b, false]);
+    }
+    expect(titleNumbers("Vol.II, No.three, pt.iv")).toEqual(["2", "3", "4"]);
+    // The same value written both ways agrees.
+    expect(titlesAgree(`${B}, Vol.II`, `${B}, Vol.2`)).toBe(true);
+    expect(titlesAgree(`${B}, Vol.II`, `${B}, VOL.II`)).toBe(true);
+  });
+
+  it("R766 (M1 b): digits of every script count by their value", () => {
+    expect(titleNumbers("Report ٢٠١٩")).toEqual(["2019"]);
+    expect(titleNumbers("Report २०२०")).toEqual(["2020"]);
+    expect(titleNumbers("Report ০০৭")).toEqual(["7"]);
+    const differs: Array<[string, string]> = [
+      [`${B} ٢٠١٩`, `${B} ٢٠٢٠`],
+      [`${B} २०१९`, `${B} २०२०`],
+      [`${B} ٢٠١٩`, `${B} 2020`],
+    ];
+    for (const [a, b] of differs) {
+      expect([a, b, titleSimilarity(a, b) >= TITLE_AGREE]).toEqual([a, b, true]);
+      expect([a, b, titlesAgree(a, b)]).toEqual([a, b, false]);
+    }
+    const agree: Array<[string, string]> = [
+      [`${B} ٢٠١٩`, `${B} 2019`],
+      [`${B} २०१९`, `${B} 2019`],
+      [`${B} ٢٠١٩`, `${B} २०१९`],
+    ];
+    for (const [a, b] of agree) expect([a, b, titlesAgree(a, b)]).toEqual([a, b, true]);
+  });
+
   it("core's corroboration: a trusted source's title that differs by its volume is a conflict, not a slight difference; two such sources do not corroborate", () => {
     const d = draft({ title: mt(`${B}, Volume 1`) });
     const r = verifyDraft(d, [ev("/title", `${B}, Volume 2`, "lookup", { provider: "crossref" })], {});

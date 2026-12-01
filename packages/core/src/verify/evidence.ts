@@ -80,6 +80,17 @@ const SPELLED: ReadonlyMap<string, number> = new Map(
 const ROMAN = /^m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/u;
 const ROMAN_VALUE: Readonly<Record<string, number>> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
 
+/** A volume word followed directly by a full stop and a letter or digit ("Vol.II", "No.3", "pt.1"): R766 (M1 a). */
+const GLUED_VOLUME_WORD = new RegExp(`(?<![\\p{L}\\p{N}])(${[...VOLUME_WORDS].join("|")})\\.(?=[\\p{L}\\p{N}])`, "giu");
+
+/** The value of one decimal digit of any script: Unicode's decimal digits come in runs of ten, each run starting at zero. */
+function digitValue(d: string): string {
+  const cp = d.codePointAt(0)!;
+  let k = 0;
+  while (cp - k - 1 >= 0 && /\p{Nd}/u.test(String.fromCodePoint(cp - k - 1))) k++;
+  return String(k % 10);
+}
+
 function romanValue(w: string): number | undefined {
   if (!w || !ROMAN.test(w)) return undefined;
   let total = 0;
@@ -99,11 +110,13 @@ function romanValue(w: string): number | undefined {
  */
 export function titleNumbers(title: string): string[] {
   const out: string[] = [];
-  const words = normalizeTitle(title).split(" ");
+  // R766 (M1 a): a volume word written without a space before its numeral ("Vol.II", "No.3") is split off it first.
+  const words = normalizeTitle(title.replace(GLUED_VOLUME_WORD, "$1 ")).split(" ");
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
-    for (const m of w.matchAll(/\d+/gu)) out.push(m[0].replace(/^0+(?=\d)/u, ""));
-    if (i > 0 && VOLUME_WORDS.has(words[i - 1]!) && !/\d/u.test(w)) {
+    // R766 (M1 b): digits of every script, by their value ("٢٠١٩" is 2019).
+    for (const m of w.matchAll(/\p{Nd}+/gu)) out.push(Array.from(m[0], digitValue).join("").replace(/^0+(?=\d)/u, ""));
+    if (i > 0 && VOLUME_WORDS.has(words[i - 1]!) && !/\p{Nd}/u.test(w)) {
       const v = SPELLED.get(w) ?? romanValue(w);
       if (v !== undefined) out.push(String(v));
     }
