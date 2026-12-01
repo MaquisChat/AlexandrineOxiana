@@ -20,12 +20,12 @@
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
-import { AUTOMATION_TEXT, GOVERNANCE_UNREADABLE_TEXT, backupsStatusText, GOVERNANCE_WARNINGS_TEXT, type GovernanceReadability } from "@ao/shared";
+import { AUTOMATION_TEXT, GOVERNANCE_UNREADABLE_TEXT, backupsReading, GOVERNANCE_WARNINGS_TEXT, type GovernanceReadability } from "@ao/shared";
 import type { BackgroundApi } from "../api/background";
 import { ApiClientError } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText } from "../api/library";
-import type { DestructionCertificate, GovernanceApi, Profile, ProtocolDocument, ProtocolDocumentResult, RetentionDue, Violation } from "../api/governance";
+import type { DestroyAnswer, GovernanceApi, Profile, ProtocolDocument, ProtocolDocumentResult, RetentionDue, Violation } from "../api/governance";
 import { FileDrop } from "../components/FileDrop";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { useLatestRead } from "../components/leaveSignals";
@@ -1183,7 +1183,7 @@ function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [cert, setCert] = useState<{ certificate: DestructionCertificate; certificateFile: string } | null>(null);
+  const [cert, setCert] = useState<DestroyAnswer | null>(null);
   const certId = useId();
   /** After a destruction nothing may be left to destroy (its button is then disabled): focus goes to the certificate's heading (R467 I2). */
   const certHeading = useRef<HTMLHeadingElement>(null);
@@ -1336,7 +1336,29 @@ function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
           <p>
             {cert.certificate.assets.length === 1 ? "1 file destroyed" : `${cert.certificate.assets.length} files destroyed`} on {cert.certificate.at} by <UserText>{cert.certificate.actor}</UserText>.
           </p>
-          <p>{backupsStatusText(cert.certificate.backups.status)}</p>
+          {/* FR-770 (R704 3): how the backups stood at the destruction, then each later change, from the codes in the files. */}
+          <ol className="ao-list">
+            {backupsReading(cert.original ?? cert.certificate, cert.amendments ?? []).map((line, i) => (
+              <li key={i}>
+                {line.at ? (
+                  <>
+                    <time dateTime={line.at}>{line.at}</time> —{" "}
+                  </>
+                ) : null}
+                <span>{line.text}</span>
+                {line.unknownCode ? (
+                  <>
+                    {" "}
+                    (
+                    <code>
+                      <UserText>{line.unknownCode}</UserText>
+                    </code>
+                    )
+                  </>
+                ) : null}
+              </li>
+            ))}
+          </ol>
           <p className="ao-hint">{cert.certificate.notice}</p>
           {cert.certificateFile ? (
             <p>

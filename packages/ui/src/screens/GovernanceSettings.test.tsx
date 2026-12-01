@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { parse } from "yaml";
 import { BASE, lockedAutomation, makeApi, server, TOKEN, url, useMsw } from "../test/msw-governance";
 import { backgroundApi } from "../api/background";
@@ -384,6 +384,89 @@ describe("Governance settings", () => {
       expect(cert.textContent).not.toContain(`Backups holding them: ${status}.`);
     });
   }
+
+  // FR-770 (R704 3, 6): the certificate shown after a destruction says how its backups stood at the destruction and
+  // each later change (its amendments) in the sentences of backupsStatusText, each with its date, in order.
+  async function destroyAndShow(answer: Record<string, unknown>) {
+    serve();
+    server.use(
+      http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: "2026-01-01", due: [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }] })),
+      http.post(url(`/projects/${PID}/retention/destroy`), () => HttpResponse.json({ certificateFile: "Projects/Field/retention/destruction-2026-11-11 0930.json", ...answer })),
+    );
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const ret = card("Retention and destruction");
+    await within(ret).findByText("Interview");
+    const user = userEvent.setup();
+    await user.click(within(ret).getByRole("button", { name: "Destroy raw data" }));
+    const dialog = screen.getByRole("dialog", { name: "Destroy raw data" });
+    await user.type(within(dialog).getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
+    await user.click(within(dialog).getByRole("button", { name: "Destroy permanently" }));
+    return screen.findByRole("region", { name: "Destruction certificate" });
+  }
+  const certAt = (status: string, actor = "ana") => ({
+    kind: "destruction-certificate",
+    at: "2026-11-11T09:30:00.000Z",
+    actor,
+    assets: [{ assetId: "a1" }],
+    backups: { status, containing: ["Backups/a.zip"], deleted: [] },
+    notice: "Done.",
+  });
+  const amendment = (n: number, at: string, status: string) => ({
+    file: `Projects/Field/retention/destruction-2026-11-11 0930.amendment-${n}.json`,
+    sha256: "c".repeat(64),
+    verified: true,
+    content: { kind: "destruction-certificate-amendment", number: n, at, backups: { status } },
+  });
+  const linesOf = (cert: HTMLElement) =>
+    within(within(cert).getByRole("list")).getAllByRole("listitem").map((li) => [li.querySelector("time")?.getAttribute("datetime"), li.querySelector("time")?.textContent, li.textContent]);
+
+  it("FR-770: the backups at the destruction, then two amendments, in the order they happened, each a sentence with its date; no code shown", async () => {
+    const said: unknown[] = [];
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m).mockImplementation((...a: unknown[]) => void said.push(a)));
+    onTestFinished(() => spies.forEach((s) => s.mockRestore()));
+    const cert = await destroyAndShow({
+      // As presented by the service (its status brought up to date) and as written, with what was recorded beside it.
+      certificate: certAt("deleted", "Dr. Nadia ‏حداد"),
+      original: certAt("unknown-pending", "Dr. Nadia ‏حداد"),
+      amendments: [amendment(1, "2026-11-11T09:30:02.000Z", "pending"), amendment(2, "2026-11-12T08:00:00.000Z", "deleted")],
+      status: "deleted",
+    });
+    expect(linesOf(cert)).toEqual([
+      ["2026-11-11T09:30:00.000Z", "2026-11-11T09:30:00.000Z", "2026-11-11T09:30:00.000Z — Backups holding them: at least one listed backup that may still hold them is still there."],
+      ["2026-11-11T09:30:02.000Z", "2026-11-11T09:30:02.000Z", "2026-11-11T09:30:02.000Z — Backups holding them: at least one listed backup is still to be removed; the app will try again."],
+      ["2026-11-12T08:00:00.000Z", "2026-11-12T08:00:00.000Z", "2026-11-12T08:00:00.000Z — Backups holding them: none is left that holds them; the app removed each one that did."],
+    ]);
+    for (const code of ["unknown-pending", "pending", "deleted"]) expect(cert.textContent).not.toMatch(new RegExp(`(^|[^-\\w])${code}([^-\\w]|$)`));
+    // The researcher's name is outside text, shown with UserText; nothing of it is logged.
+    expect(within(cert).getByText("Dr. Nadia ‏حداد").getAttribute("dir")).toBe("auto");
+    expect(JSON.stringify(said)).not.toContain("Nadia");
+  });
+
+  for (const [status, sentence] of [
+    ["none", "Backups holding them: no listed backup held these files."],
+    ["pending", "Backups holding them: at least one listed backup is still to be removed; the app will try again."],
+    ["unknown-pending", "Backups holding them: at least one listed backup that may still hold them is still there."],
+    ["deleted", "Backups holding them: none is left that holds them; the app removed each one that did."],
+    ["no-longer-present", "Backups holding them: none is left. At least one listed backup is no longer there, and the app has no record of removing it."],
+  ] as const) {
+    it(`FR-770: an amendment's "${status}" is said in its sentence with the amendment's date, after the line at the destruction`, async () => {
+      const cert = await destroyAndShow({ certificate: certAt(status), original: certAt("pending"), amendments: [amendment(1, "2026-11-13T10:00:00.000Z", status)], status });
+      const lines = linesOf(cert);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]![2]).toBe("2026-11-11T09:30:00.000Z — Backups holding them: at least one listed backup is still to be removed; the app will try again.");
+      expect(lines[1]![2]).toBe(`2026-11-13T10:00:00.000Z — ${sentence}`);
+    });
+  }
+
+  it("FR-770 (R704 6): a code this version does not know (a newer build's) is shown as itself beside the existing sentence", async () => {
+    const cert = await destroyAndShow({ certificate: certAt("pending"), original: certAt("pending"), amendments: [amendment(1, "2026-11-13T10:00:00.000Z", "kept-offsite")], status: "pending" });
+    const lines = linesOf(cert);
+    expect(lines[1]![2]).toBe("2026-11-13T10:00:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
+    const code = within(cert).getByText("kept-offsite");
+    expect(code.getAttribute("dir")).toBe("auto");
+    expect(code.closest("code")).not.toBeNull();
+  });
 
   it("the project's time zone (R93, R160): defaults explained, set once per click, refused in plain words tied to the field, cleared", async () => {
     serve();

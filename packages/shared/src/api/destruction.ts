@@ -93,3 +93,37 @@ const BACKUPS_STATUS_TEXT: Readonly<Record<string, string>> = {
 export function backupsStatusText(status: string): string {
   return Object.hasOwn(BACKUPS_STATUS_TEXT, status) ? BACKUPS_STATUS_TEXT[status]! : "Backups holding them: the app cannot tell how they stand.";
 }
+
+/** One line of a certificate's backups as a person reads it (FR-770). */
+export interface BackupsReadingLine {
+  /** When: the certificate's `at` for the first line, each amendment's own `at` after it (as the file gives it); absent when the file gives none. */
+  at?: string;
+  /** The sentence for the status (backupsStatusText). */
+  text: string;
+  /** The status code itself, when this version does not know it (a newer build's): shown beside the sentence, never dropped (R704 6). */
+  unknownCode?: string;
+}
+
+const objectOf = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+
+function lineOf(file: Record<string, unknown>): BackupsReadingLine {
+  const status = objectOf(file.backups).status;
+  const code = typeof status === "string" ? status : "";
+  return {
+    ...(typeof file.at === "string" ? { at: file.at } : {}),
+    text: backupsStatusText(code),
+    ...(code && !Object.hasOwn(BACKUPS_STATUS_TEXT, code) ? { unknownCode: code } : {}),
+  };
+}
+
+/**
+ * FR-770 (R704 3): a destruction certificate's line on backups and its amendments, in the sentences of
+ * `backupsStatusText`, each with its date, in the order they happened: how the backups stood at the destruction (the
+ * certificate as written), then each later change (the amendments, oldest first, as the record lists them). Made from
+ * the codes at the time of reading, so it holds for certificates of older builds too; the files are not changed. An
+ * amendment whose file could not be read (no content) has no line.
+ */
+export function backupsReading(original: unknown, amendments: ReadonlyArray<{ content?: unknown }>): BackupsReadingLine[] {
+  if (!original || typeof original !== "object") return [];
+  return [lineOf(objectOf(original)), ...amendments.flatMap((a) => (a.content && typeof a.content === "object" ? [lineOf(objectOf(a.content))] : []))];
+}
