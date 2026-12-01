@@ -66,6 +66,76 @@ export function titleSimilarity(a: string, b: string): number {
   return (2 * common) / (A.size + B.size);
 }
 
+/** The similarity at or above which two titles agree (the import's and the checks' threshold), when their numbers match (titlesAgree). */
+export const TITLE_AGREE = 0.9;
+
+/** Words after which a roman numeral or a spelled-out number is a number of the title (FR-695, R425). */
+const VOLUME_WORDS = new Set(["volume", "vol", "part", "pt", "book", "number", "no", "issue", "edition", "band", "teil", "tome", "tomo", "parte"]);
+const SPELLED: ReadonlyMap<string, number> = new Map(
+  [
+    ["one", "first"], ["two", "second"], ["three", "third"], ["four", "fourth"], ["five", "fifth"], ["six", "sixth"],
+    ["seven", "seventh"], ["eight", "eighth"], ["nine", "ninth"], ["ten", "tenth"], ["eleven", "eleventh"], ["twelve", "twelfth"],
+  ].flatMap(([a, b], i) => [[a!, i + 1] as const, [b!, i + 1] as const]),
+);
+/** R766 (M2): a well-formed roman numeral from I to XXXIX (the letters i, v, x only): "di", "mix", "cd" are words. */
+const ROMAN = /^x{0,3}(?:ix|iv|v?i{0,3})$/u;
+const ROMAN_VALUE: Readonly<Record<string, number>> = { i: 1, v: 5, x: 10 };
+
+/** A volume word followed directly by a full stop and a letter or digit ("Vol.II", "No.3", "pt.1"): R766 (M1 a). */
+const GLUED_VOLUME_WORD = new RegExp(`(?<![\\p{L}\\p{N}])(${[...VOLUME_WORDS].join("|")})\\.(?=[\\p{L}\\p{N}])`, "giu");
+
+/** The value of one decimal digit of any script: Unicode's decimal digits come in runs of ten, each run starting at zero. */
+function digitValue(d: string): string {
+  const cp = d.codePointAt(0)!;
+  let k = 0;
+  while (cp - k - 1 >= 0 && /\p{Nd}/u.test(String.fromCodePoint(cp - k - 1))) k++;
+  return String(k % 10);
+}
+
+function romanValue(w: string): number | undefined {
+  if (!w || !ROMAN.test(w)) return undefined;
+  let total = 0;
+  for (let k = 0; k < w.length; k++) {
+    const v = ROMAN_VALUE[w[k]!]!;
+    const next = k + 1 < w.length ? ROMAN_VALUE[w[k + 1]!]! : 0;
+    total += v < next ? -v : v;
+  }
+  return total;
+}
+
+/**
+ * The numbers of a title, in order (FR-695, R425), after normalizeTitle: every run of digits anywhere ("2019",
+ * "2nd" is 2, "covid19" is 19; leading zeros dropped), and a roman numeral (I to XXXIX) or a spelled-out number (one to twelve,
+ * first to twelfth) only where it directly follows a volume word (volume, vol, part, pt, book, number, no, issue,
+ * edition, band, teil, tome, tomo, parte). "Elizabeth II" has none.
+ */
+export function titleNumbers(title: string): string[] {
+  const out: string[] = [];
+  // R766 (M1 a): a volume word written without a space before its numeral ("Vol.II", "No.3") is split off it first.
+  const words = normalizeTitle(title.replace(GLUED_VOLUME_WORD, "$1 ")).split(" ");
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    // R766 (M1 b): digits of every script, by their value ("٢٠١٩" is 2019).
+    for (const m of w.matchAll(/\p{Nd}+/gu)) out.push(Array.from(m[0], digitValue).join("").replace(/^0+(?=\d)/u, ""));
+    if (i > 0 && VOLUME_WORDS.has(words[i - 1]!) && !/\p{Nd}/u.test(w)) {
+      const v = SPELLED.get(w) ?? romanValue(w);
+      if (v !== undefined) out.push(String(v));
+    }
+  }
+  return out;
+}
+
+/**
+ * Two titles agree (FR-695, R425): similar at or above TITLE_AGREE, and with the same numbers in the same order
+ * (titleNumbers) — two titles whose numbers differ, or of which only one has a number, do not agree, however similar
+ * the rest. The one rule of the import's resolution and of the checks' title corroboration.
+ */
+export function titlesAgree(a: string, b: string): boolean {
+  if (titleSimilarity(a, b) < TITLE_AGREE) return false;
+  const x = titleNumbers(a), y = titleNumbers(b);
+  return x.length === y.length && x.every((n, i) => n === y[i]);
+}
+
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }

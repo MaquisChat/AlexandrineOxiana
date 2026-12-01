@@ -591,6 +591,21 @@ describe("import, export, secrets and maintenance", () => {
     await rm(bib);
   }, 120_000);
 
+  it("R766 (M4): an export whose only entries are inside a @comment: the dry run and the import print the reason followed by the @comment line", async () => {
+    await projectWith("CommentOnly", GOV_NO_LOOKUPS);
+    const dir = join(tmp, "CommentOnlyRefs");
+    await mkdir(dir, { recursive: true });
+    const bib = join(dir, "only-comment.bib");
+    await writeFile(bib, "@comment{ old entries\n@article{b, title={Lost B}}\n@book{c, title={Lost C}}\n}\n");
+    const REASON =
+      "The export file contains no references that could be read, so nothing was imported from it. 2 lines inside a @comment look like entries; they were not imported.";
+    const dry = await run(["import", bib, "--project", "CommentOnly", "--dry-run"]);
+    expect(dry.code, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain(`: ${REASON}\n`);
+    const r = await run(["import", bib, "--project", "CommentOnly"]);
+    expect(r.stdout).toMatch(new RegExp(`  failed  .*: ${REASON.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\n`, "u"));
+  }, 120_000);
+
   it("imports a folder, then the same folder again finds the duplicates", async () => {
     const r = await run(["--json", "import", papers, "--project", "Imp", "--structure", "tags", "--duplicates", "skip"]);
     expect(r.code, r.stderr).toBe(0);

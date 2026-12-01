@@ -9,7 +9,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { biblioOf, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
 import { dcValues } from "../extract/epub.js";
 import { clean, decodeEntities, normalizeDate, parseName } from "../extract/names.js";
-import { BibBlocks, bibDoubt } from "./bib-blocks.js";
+import { BibBlocks, bibDoubt, scanBibValue } from "./bib-blocks.js";
 
 export const SIDECAR_EXTS = [".bib", ".ris", ".json", ".opf"] as const;
 const MAX_SIDECAR_BYTES = 1024 * 1024;
@@ -214,21 +214,11 @@ export function parseBibtex(text: string): SidecarMetadata {
     i = eq + 1;
     while (i < n && /\s/u.test(text[i]!)) i++;
     let value = "";
-    if (text[i] === "{") {
-      let depth = 0;
-      const start = i + 1;
-      for (; i < n; i++) {
-        if (text[i] === "{") depth++;
-        else if (text[i] === "}" && --depth === 0) break;
-      }
-      value = text.slice(start, i);
-      i++;
-    } else if (text[i] === '"') {
-      const start = i + 1;
-      i = start;
-      while (i < n && text[i] !== '"') i++;
-      value = text.slice(start, i);
-      i++;
+    if (text[i] === "{" || text[i] === '"') {
+      // The export reader's value scan, escapes included (bib-blocks, FR-627).
+      const v = scanBibValue(text, i, n);
+      value = v.value;
+      i = v.next;
     } else {
       const start = i;
       while (i < n && text[i] !== "," && text[i] !== "}") i++;

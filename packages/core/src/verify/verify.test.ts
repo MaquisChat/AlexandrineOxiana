@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FieldEvidence, SourceDraft, SourceFile } from "../model/index.js";
-import { normalizeTitle, titleSimilarity } from "./evidence.js";
+import { TITLE_AGREE, normalizeTitle, titleNumbers, titleSimilarity, titlesAgree } from "./evidence.js";
 import type { LookupEvidence } from "./evidence.js";
 import { REQUIRED_FIELDS, applyVerification, recheckSourceFile, verifyDraft } from "./recheck.js";
 
@@ -48,6 +48,110 @@ describe("normalizeTitle / titleSimilarity", () => {
     expect(s).toBeGreaterThan(0.5);
     expect(s).toBeLessThan(1);
     expect(titleSimilarity("河流的记忆", "山脉的故事")).toBeLessThan(0.3);
+  });
+});
+
+describe("FR-695 (R425): two titles whose numbers differ do not agree, however similar the rest", () => {
+  const B = "The Social History of Labour and Migration in the Northern Provinces";
+  const differ: Array<[string, string]> = [
+    [`${B}, Volume 1`, `${B}, Volume 2`],
+    [`${B}, Vol. II`, `${B}, Vol. III`],
+    ["Annual Labour and Migration in the Northern Provinces Report 2019", "Annual Labour and Migration in the Northern Provinces Report 2020"],
+    [`${B}, Part One`, `${B}, Part Two`],
+    [`${B}, Book Three`, `${B}, Book Fourth`],
+    [`${B}, Volume 1`, B],
+  ];
+  const still: Array<[string, string]> = [
+    [`${B} – Volume 2`, `${B.toUpperCase()} - volume 2`],
+    ["COVID-19 and the Labour of Care in the Northern Provinces: A Study of Families", "Covid-19 and the labour of care in the northern provinces — a study of families"],
+    [`${B}, Volume 2: Sources`, `${B}, Volume 2`],
+    ["Elizabeth II and the Making of the Modern Commonwealth of Nations in Africa", "Elizabeth II and the making of the modern Commonwealth of Nations in Africa"],
+    ["Elizabeth II and the Making of the Modern Commonwealth of Nations in Africa", "Elizabeth and the Making of the Modern Commonwealth of Nations in Africa"],
+    ["Labour, Migration and the Family Economy in the Twentieth Century in Northern Italy", "Labour, Migration and the Family Economy in the Twentieth Century in Southern Italy"],
+  ];
+
+  it("the pairs were similar enough to agree before; now they do not", () => {
+    for (const [a, b] of differ) {
+      expect([a, b, titleSimilarity(a, b) >= TITLE_AGREE]).toEqual([a, b, true]);
+      expect([a, b, titlesAgree(a, b)]).toEqual([a, b, false]);
+    }
+  });
+
+  it("the same title with another dash or case, COVID-19 on both sides, a subtitle cut after the same numbers, a roman numeral after a name: still agree", () => {
+    for (const [a, b] of still) expect([a, b, titlesAgree(a, b)]).toEqual([a, b, true]);
+  });
+
+  it("the numbers: digit runs anywhere, roman and spelled-out numbers only after a volume word", () => {
+    expect(titleNumbers("Report 2019, 2nd edition, COVID-19")).toEqual(["2019", "2", "19"]);
+    expect(titleNumbers("Vol. II, Part Three, Book twelfth, Teil iv, No. 007")).toEqual(["2", "3", "12", "4", "7"]);
+    expect(titleNumbers("Elizabeth II and the One Who Stayed")).toEqual([]);
+  });
+
+  it("R766 (M1 a): a volume word written without a space before its numeral is split, so the numeral counts", () => {
+    const differs: Array<[string, string]> = [
+      [`${B}, Vol.II`, `${B}, Vol.III`],
+      [`${B}, No.3`, `${B}, No.4`],
+      [`${B}, pt.1`, `${B}, pt.2`],
+      [`${B}, Pt.IV`, `${B}, Pt.VI`],
+    ];
+    for (const [a, b] of differs) {
+      expect([a, b, titleSimilarity(a, b) >= TITLE_AGREE]).toEqual([a, b, true]);
+      expect([a, b, titlesAgree(a, b)]).toEqual([a, b, false]);
+    }
+    expect(titleNumbers("Vol.II, No.three, pt.iv")).toEqual(["2", "3", "4"]);
+    // The same value written both ways agrees.
+    expect(titlesAgree(`${B}, Vol.II`, `${B}, Vol.2`)).toBe(true);
+    expect(titlesAgree(`${B}, Vol.II`, `${B}, VOL.II`)).toBe(true);
+  });
+
+  it("R766 (M1 b): digits of every script count by their value", () => {
+    expect(titleNumbers("Report ٢٠١٩")).toEqual(["2019"]);
+    expect(titleNumbers("Report २०२०")).toEqual(["2020"]);
+    expect(titleNumbers("Report ০০৭")).toEqual(["7"]);
+    const differs: Array<[string, string]> = [
+      [`${B} ٢٠١٩`, `${B} ٢٠٢٠`],
+      [`${B} २०१९`, `${B} २०२०`],
+      [`${B} ٢٠١٩`, `${B} 2020`],
+    ];
+    for (const [a, b] of differs) {
+      expect([a, b, titleSimilarity(a, b) >= TITLE_AGREE]).toEqual([a, b, true]);
+      expect([a, b, titlesAgree(a, b)]).toEqual([a, b, false]);
+    }
+    const agree: Array<[string, string]> = [
+      [`${B} ٢٠١٩`, `${B} 2019`],
+      [`${B} २०१९`, `${B} 2019`],
+      [`${B} ٢٠١٩`, `${B} २०१९`],
+    ];
+    for (const [a, b] of agree) expect([a, b, titlesAgree(a, b)]).toEqual([a, b, true]);
+  });
+
+  it("R766 (M2): after a volume word only a well-formed roman numeral from I to XXXIX counts; other words do not", () => {
+    const IT = "Storia sociale del lavoro e della migrazione nelle province settentrionali";
+    expect(titleNumbers(`${IT}, parte di un progetto comune`)).toEqual([]);
+    expect(titleNumbers("Part Mix and Vol. CD and Book Dim and No. Mi")).toEqual([]);
+    // "Parte di …" on both sides, and on one side only: agree.
+    expect(titlesAgree(`${IT}, parte di un progetto comune`, `${IT.toUpperCase()}, PARTE DI UN PROGETTO COMUNE`)).toBe(true);
+    expect(titleSimilarity(`${IT}, parte di un progetto comune`, `${IT}, di un progetto comune`)).toBeGreaterThanOrEqual(TITLE_AGREE);
+    expect(titlesAgree(`${IT}, parte di un progetto comune`, `${IT}, di un progetto comune`)).toBe(true);
+    // A real numeral still counts.
+    expect(titleNumbers("Part IV, Volume XXXIX, Book ix")).toEqual(["4", "39", "9"]);
+    expect(titlesAgree(`${B}, Part IV`, `${B}, Part VI`)).toBe(false);
+    // Accepted (R766): "XL" and above are not read as numbers after a volume word.
+    expect(titleNumbers("Volume XL")).toEqual([]);
+  });
+
+  it("core's corroboration: a trusted source's title that differs by its volume is a conflict, not a slight difference; two such sources do not corroborate", () => {
+    const d = draft({ title: mt(`${B}, Volume 1`) });
+    const r = verifyDraft(d, [ev("/title", `${B}, Volume 2`, "lookup", { provider: "crossref" })], {});
+    expect(r.fields["/title"]!.status).toBe("conflict");
+    const same = verifyDraft(d, [ev("/title", `${B}, Volume 1`, "embedded"), ev("/title", `${B}, volume 1.`, "lookup", { provider: "crossref" })], {});
+    expect(same.fields["/title"]!.status).toBe("verified");
+  });
+
+  it("the DOI check: a DOI whose work's title differs only by its volume is not verified", () => {
+    const d = draft({ title: mt(`${B}, Volume 1`), identifiers: { doi: "10.5555/v1" } });
+    const lookups: LookupEvidence[] = [{ provider: "crossref", matchedIdentifier: "10.5555/v1", title: `${B}, Volume 2` }];
+    expect(verifyDraft(d, [], { lookups }).fields["/identifiers/doi"]!.status).toBe("unverified");
   });
 });
 

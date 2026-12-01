@@ -64,6 +64,7 @@ import {
   primary,
   scoreConfidence,
   titleSimilarity,
+  titlesAgree,
   toIsbn13,
   verifyDraft,
   type Biblio,
@@ -103,7 +104,6 @@ const CONFLICT_CONFIDENCE = 0.6;
  */
 export const LOOKED_UP_FROM_TEXT =
   "The title and other details shown were looked up from an identifier found in the file, which may belong to a work the file cites rather than to the file itself. Check them against the document before accepting them; the identifier was not recorded.";
-const AGREE = 0.9;
 /** Small words: they do not count towards the three real words a running head or a cut-off title needs (R410 a iii). */
 const SMALL_WORDS = new Set(["a", "an", "the", "of", "in", "on", "at", "by", "for", "from", "to", "and", "or", "with", "de", "la", "le", "les", "du", "des", "el", "los", "las", "y", "e", "der", "die", "das", "und", "il", "lo", "di"]);
 /** What begins a subtitle, looked at in the original text right after the shorter title's last word (R410 a ii, iv). */
@@ -140,13 +140,15 @@ function runOfRealWords(part: string, whole: string): boolean {
 
 /**
  * R410 a: how the file's embedded title stands to the reference manager's title. "same": equal after folding case,
- * accents, punctuation and white space, or a similarity at or above the import's threshold (AGREE). "part": the same
+ * accents, punctuation and white space, or a similarity at or above the import's threshold with the same numbers (titlesAgree, FR-695). "part": the same
  * work's title in part — the title without its subtitle, a running head or a title cut off at a word (three real words
  * or more), or the reference without the subtitle the embedded title carries. "other": anything else, another work's
  * title (a conflict, as before R394: the wrong file may be attached).
  */
 function embeddedAgainstReference(reference: string, embedded: string): "same" | "part" | "other" {
-  if (normalizeTitle(reference) === normalizeTitle(embedded) || titleSimilarity(reference, embedded) >= AGREE) return "same";
+  if (normalizeTitle(reference) === normalizeTitle(embedded) || titlesAgree(reference, embedded)) return "same";
+  // FR-695 (R425, R766): as similar as that but with other numbers (a volume, a year) is another work only where no
+  // part way holds: a title that leaves out a trailing year or volume and is a part of the other is still a part.
   if (withoutSubtitle(embedded, reference) || runOfRealWords(embedded, reference) || withoutSubtitle(reference, embedded)) return "part";
   return "other";
 }
@@ -497,13 +499,13 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
         const sim = Math.max(0, ...localTitles.map((l) => titleSimilarity(l, r.title)));
         const hit = { r, id, sim };
         if (localTitles.length > 0) {
-          if (sim >= AGREE) {
+          if (localTitles.some((l) => titlesAgree(l, r.title))) {
             // R58: an identifier from the file needs a reference title that agrees, or an embedded
             // or file-name title equal to the lookup's after normalization.
             const lookupNorm = normalizeTitle(r.title);
             const confirmedBy =
               id.trusted ||
-              (!!refFields.title && titleSimilarity(refFields.title, r.title) >= AGREE) ||
+              (!!refFields.title && titlesAgree(refFields.title, r.title)) ||
               fileTitles.some((t) => normalizeTitle(t) === lookupNorm);
             if (confirmedBy) {
               accepted = hit;
@@ -600,7 +602,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     step(scoreConfidence({ method: "filename" }), { method: "filename" }, fields, { kind: "filename" });
     if (parsedName.title) {
       const { best, sim } = await search(parsedName.title, parsedName.creator);
-      if (best && sim >= AGREE) {
+      if (best && titlesAgree(parsedName.title, best.title)) {
         const e: Evidence = { method: "filename+lookup", titleSimilarity: sim };
         // A title search never names the item's identifiers (R57): they stay with the candidate.
         const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(best);
@@ -615,7 +617,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   //    identifier, which would only find the cited work again (FR-123).
   if (!done() && !titleConflict && values.title && values.title !== textLookupTitle) {
     const { best, sim } = await search(values.title, firstCreatorName(values.creators));
-    if (best && sim >= AGREE) {
+    if (best && titlesAgree(values.title, best.title)) {
       const e: Evidence = { method: "lookup-title-match", titleSimilarity: sim };
       const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(best);
       step(scoreConfidence(e), e, rest, { kind: "lookup", provider: best.provider });

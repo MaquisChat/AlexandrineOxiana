@@ -6,10 +6,12 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { primary, type SourceDraft } from "@ao/core";
+import { MockAgent } from "undici";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_GOVERNANCE, primary, type SourceDraft } from "@ao/core";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { shutdownExtractors } from "../extract/index.js";
+import { HttpClient, type LookupContext } from "../lookup/index.js";
 import { AUTO_ACCEPT_THRESHOLD, resolveItem } from "./resolve.js";
 
 const ZOTERO_TITLE = "Subsistence and persistence: agriculture in the Central Plains of China through the Neolithic to Bronze Age transition";
@@ -152,5 +154,113 @@ describe("R394 with no reference record", () => {
     expect(r.evidence).toMatchObject({ method: "embedded", hasTitle: true, hasCreator: true });
     expect(titleEvidence(r)[0]).toMatchObject({ value: "Rivers and Memory in Upland Villages", source: { kind: "embedded" } });
     expect(r.draft.creators).toEqual([{ given: "Maria", family: "Lopez", role: "author" }]);
+  });
+});
+
+describe("FR-695 (R425): a title whose numbers differ does not agree, however similar the rest", () => {
+  const B = "The Social History of Labour and Migration in the Northern Provinces";
+  let agent: MockAgent;
+  beforeEach(() => {
+    agent = new MockAgent();
+    agent.disableNetConnect();
+  });
+  afterEach(async () => {
+    await agent.close();
+  });
+  const lookupCtx = (): LookupContext => ({
+    http: new HttpClient({ libraryRoot: join(tmp, `Lib-${Math.random().toString(36).slice(2)}`), dispatcher: agent, sleep: async () => {}, maxRetries: 0 }),
+    policy: { ...DEFAULT_GOVERNANCE, processing: { ...DEFAULT_GOVERNANCE.processing, metadata_lookup: ["openalex"] } },
+    projectId: "p",
+    actor: "tester",
+    sensitive: false,
+    titleSearchAllowed: true,
+  });
+  const searchAnswers = (title: string) =>
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (p: string) => p.startsWith("/works?"), method: "GET" })
+      .reply(200, JSON.stringify({ results: [{ id: "https://openalex.org/W9", doi: null, title, publication_year: 2001, type: "book", authorships: [], primary_location: null }] }), { headers: { "content-type": "application/json" } })
+      .persist();
+
+  it("a title search answering with the next volume is not taken: the file's own title stays", async () => {
+    searchAnswers(`${B}, Volume 2`);
+    const path = await pdf(`${Math.random().toString(36).slice(2)}.pdf`, { title: `${B}, Volume 1` });
+    const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup: lookupCtx() });
+    expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
+    expect(r.fieldEvidence.some((e) => e.source.kind === "lookup")).toBe(false);
+  });
+
+  it("the same title with another dash and case is still taken from the search", async () => {
+    searchAnswers(`${B.toUpperCase()} – volume 1`);
+    const path = await pdf(`${Math.random().toString(36).slice(2)}.pdf`, { title: `${B}, Volume 1` });
+    const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup: lookupCtx() });
+    expect(r.fieldEvidence.some((e) => e.field === "/title" && e.source.kind === "lookup")).toBe(true);
+  });
+
+  it("R766 (M3): an identifier from the text whose work is the next volume is a title conflict; the file keeps its own values", async () => {
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (p: string) => p.startsWith("/works/doi:"), method: "GET" })
+      .reply(200, JSON.stringify({ id: "https://openalex.org/W8", doi: "https://doi.org/10.5555/v2", title: `${B}, Volume 2`, publication_year: 2002, type: "book", authorships: [], primary_location: null }), { headers: { "content-type": "application/json" } })
+      .persist();
+    const path = join(tmp, `${Math.random().toString(36).slice(2)}.pdf`);
+    await writeFile(path, await buildPdf({ title: `${B}, Volume 1`, lines: ["doi:10.5555/v2", "Some text on the first page of the book."] }));
+    const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup: lookupCtx() });
+    expect(r.titleConflict).toBe(true);
+    expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
+    expect(r.draft.identifiers?.doi).toBeUndefined();
+    expect(r.verification.overall).toBe("needs-review");
+    expect(r.confidence).toBeLessThan(AUTO_ACCEPT_THRESHOLD);
+  });
+
+  it("an embedded title with another volume than the reference manager's is a conflict, not the same title", async () => {
+    const r = await withZotero(`${B}, Volume 2`, `${B}, Volume 1`);
+    expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
+    expect(r.verification.fields["/title"]?.status).toBe("conflict");
+    expect(r.verification.overall).toBe("needs-review");
+    // R766 (I1): the bare title is a part of "…, Volume 1" (a run of real words, R410), so it agrees as a part, as the
+    // shorter pairs do: the numbers decide only where no part way holds.
+    const cut = await withZotero(B, `${B}, Volume 1`);
+    expectAgrees(cut, `${B}, Volume 1`);
+    expect(titleEvidence(cut).map((e) => e.source.kind)).toEqual(["zotero"]);
+  });
+
+  /**
+   * R766 (I1), the review's table: a title that leaves out a trailing year or volume and is a part of the other agrees
+   * (R410), whether the pair is at or above 0.9 (the review's rows 1 and 5: 0.909, 0.941) or below it (rows 2 and 4:
+   * 0.889, 0.857). Row 3 is the one that stays a conflict (next test).
+   */
+  it.each([
+    ["The Making of the Modern Commonwealth: 1945–1965", "The Making of the Modern Commonwealth"],
+    ["The Making of the Commonwealth: 1945–1965", "The Making of the Commonwealth"],
+    ["World Development Report 2019", "World Development Report"],
+    ["Annual Report on Migration and International Protection Statistics 2018", "Annual Report on Migration and International Protection Statistics"],
+  ])("reference %j, embedded %j (the number left out, a part): agrees, not recorded", async (reference, embedded) => {
+    const r = await withZotero(embedded, reference);
+    expectAgrees(r, reference);
+    expect(titleEvidence(r).map((e) => e.source.kind)).toEqual(["zotero"]);
+  });
+
+  /**
+   * R766 (I1): the table's row that stays a conflict — the year sits inside the title, so the embedded title is no prefix,
+   * no run of whole words and no title without its subtitle of the reference: no part way holds and the numbers differ.
+   */
+  it("reference \"World Development Report 2019: The Changing Nature of Work\" against the same without the year: a conflict", async () => {
+    const reference = "World Development Report 2019: The Changing Nature of Work";
+    const r = await withZotero("World Development Report: The Changing Nature of Work", reference);
+    expect(primary(r.draft.title)).toBe(reference);
+    expect(r.verification.fields["/title"]?.status).toBe("conflict");
+    expect(r.verification.overall).toBe("needs-review");
+  });
+
+  it.each([
+    [`${B}, Report 2019`, `${B}, Report 2020`],
+    [`${B}, Volume 2`, `${B}, Volume 1`],
+  ])("R766 (I1): reference %j, embedded %j — at or above 0.9, numbers differ, neither a part of the other: a conflict", async (reference, embedded) => {
+    const r = await withZotero(embedded, reference);
+    expect(primary(r.draft.title)).toBe(reference);
+    expect(r.verification.fields["/title"]?.status).toBe("conflict");
+    expect(r.verification.overall).toBe("needs-review");
+    expect(titleEvidence(r).map((e) => e.source.kind).sort()).toEqual(["embedded", "zotero"]);
   });
 });

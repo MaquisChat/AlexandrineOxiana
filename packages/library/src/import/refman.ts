@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { fileTypeFromFile } from "file-type";
 import { biblioOf, toIsbn13, type Biblio, type Creator, type ImportBatch, type SourceDraft, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
-import { BibBlocks, TooManyBibBlocks, bibDoubt, type BibBlock } from "./bib-blocks.js";
+import { BibBlocks, TooManyBibBlocks, bibDoubt, scanBibValue, type BibBlock } from "./bib-blocks.js";
 import type { ImportSourceAdapter, ScanFile, ScanItem } from "./bulk/scan.js";
 import { scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
@@ -435,7 +435,8 @@ export async function recordItem(
 export function exportAdapter<R>(
   kind: ImportBatch["source"]["kind"],
   path: string,
-  parse: (text: string) => Iterable<R>,
+  /** `note`: a line for the scan's notes (the dry run and the report), given only when the whole file is read. */
+  parse: (text: string, note: (text: string) => void) => Iterable<R>,
   /** `signal`: the scan's, for the reads of the record's files (`recordItem`'s `signal`). */
   toItem: (record: R, keys: ItemKeys, baseDir: string, signal: AbortSignal) => Promise<ScanItem | undefined>,
   /** Old exports may be Windows-1252 (BibTeX, RIS; R69). */
@@ -453,12 +454,15 @@ export function exportAdapter<R>(
         // FR-780 (R724 I1): the export file itself is one read, let go at once at the scan's stop.
         const { text, legacy } = decodeExport(await scanRead(signal, "open", path, () => readExportBytes(path)), allowLegacy);
         records = [];
-        for (const r of parse(text)) {
+        const parseNotes: string[] = [];
+        for (const r of parse(text, (t) => parseNotes.push(t))) {
           if (records.length >= MAX_EXPORT_RECORDS) throw new ExportUnreadable(REFMAN_REASONS.tooMany);
           records.push(r);
         }
-        if (!records.length && text.trim()) throw new ExportUnreadable(REFMAN_REASONS.empty);
+        // R766 (M4): with no readable reference, the parser's line (entries inside a @comment) follows the reason.
+        if (!records.length && text.trim()) throw new ExportUnreadable([REFMAN_REASONS.empty, ...parseNotes].join(" "));
         if (legacy) ctx?.note?.(LEGACY_ENCODING_NOTE);
+        for (const t of parseNotes) ctx?.note?.(t);
       } catch (err) {
         if (signal.aborted) throw signal.reason; // the scan's stop, never "unreadable"
         if (err instanceof SourceFolderNotAnsweringError) throw err; // R729 N1: the batch's condition, never "unreadable"
@@ -540,8 +544,10 @@ const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n"
  * are scanned past without expanding macros. All @string values together are at most 4 MB and all
  * kept values of the file at most 32 MB: past either budget, ExportUnreadable (R68).
  */
-export function* parseBibtexEntries(src: string): Generator<BibEntry> {
+export function* parseBibtexEntries(src: string, note?: (text: string) => void): Generator<BibEntry> {
   const n = src.length;
+  /** FR-624: lines inside @comment blocks that look like entries (said once, after the whole file). */
+  let commentEntries = 0;
   let macroBytes = 0;
   let expandedBytes = 0;
   const macros = new Map<string, string>();
@@ -569,6 +575,7 @@ export function* parseBibtexEntries(src: string): Generator<BibEntry> {
     const close = src[j] === "(" ? ")" : "}";
     const { blk, lim } = extent(j);
     if (type === "comment" || type === "preamble") {
+      if (type === "comment") commentEntries += entryLikeLines(src, j + 1, blk.end);
       i = src.indexOf("@", blk.end);
       continue;
     }
@@ -617,28 +624,10 @@ export function* parseBibtexEntries(src: string): Generator<BibEntry> {
         while (j < lim && isSpace(src[j])) j++;
         const c = j < lim ? src[j] : undefined;
         if (c === "{" || c === '"') {
-          // Braced or quoted value; braces nest (counted, not recursed).
-          const vs = j + 1;
-          let depth = c === "{" ? 1 : 0;
-          j++;
-          for (; j < lim; j++) {
-            const d = src[j];
-            if (d === "\\") {
-              if (src[j + 1] !== "\n") j++; // a backslash never hides a line break (bib-blocks counts the same way)
-              continue;
-            }
-            if (d === "{") depth++;
-            else if (d === "}") {
-              if (depth === 0) break; // stray close brace inside quotes: end of entry
-              depth--;
-              if (depth === 0 && c === "{") break;
-            } else if (d === '"' && c === '"' && depth === 0) break;
-          }
-          push(src.slice(vs, Math.min(j, lim)));
-          // Step past the closing brace or quote, but not past a stray "}" ending a quoted value
-          // that never closed (that brace closes the entry).
-          const strayClose = c === '"' && src[j] === "}";
-          if (j < lim && !strayClose) j++;
+          // Braced or quoted value: the one value scan of both BibTeX readers (bib-blocks, FR-627).
+          const v = scanBibValue(src, j, lim);
+          push(v.value);
+          j = v.next;
         } else if (c !== undefined && isNameChar(c)) {
           // Number or macro name.
           const ms = j;
@@ -679,6 +668,34 @@ export function* parseBibtexEntries(src: string): Generator<BibEntry> {
     const next = blk.end;
     i = src.indexOf("@", next > i ? next : i + 1);
   }
+  if (commentEntries) note?.(commentEntriesNote(commentEntries));
+}
+
+/** FR-624 (R374 d): the report's line for lines inside a @comment that look like entries. */
+export const commentEntriesNote = (n: number) =>
+  n === 1 ? "1 line inside a @comment looks like an entry; it was not imported." : `${n} lines inside a @comment look like entries; they were not imported.`;
+
+const NOT_ENTRIES = new Set(["comment", "string", "preamble"]);
+
+/**
+ * Lines of `src[from, to)` (after its first line break) that look like an entry: "@" first on the line
+ * (after spaces or tabs), a type's letters other than comment, string and preamble, optional spaces or
+ * tabs, then "{" or "(". Linear: each line is looked at once from its start.
+ */
+function entryLikeLines(src: string, from: number, to: number): number {
+  let count = 0;
+  for (let k = from; k < to; k++) {
+    if (src[k] !== "\n" && src[k] !== "\r") continue;
+    let j = k + 1;
+    while (j < to && (src[j] === " " || src[j] === "\t")) j++;
+    if (src[j] !== "@") continue;
+    const s = ++j;
+    while (j < to && /[A-Za-z]/u.test(src[j]!)) j++;
+    if (j === s || NOT_ENTRIES.has(src.slice(s, j).toLowerCase())) continue;
+    while (j < to && (src[j] === " " || src[j] === "\t")) j++;
+    if (j < to && (src[j] === "{" || src[j] === "(")) count++;
+  }
+  return count;
 }
 
 const ACCENTS: Record<string, string> = {
