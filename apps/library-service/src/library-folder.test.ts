@@ -555,7 +555,7 @@ describe("the service says when the library's own folder stops answering (FR-786
     expect(folderFrames().slice(framesBefore)).toEqual([{ libraryFolder: null }]);
   }, 60_000);
 
-  it("a second library opened after a switch gets its own watch; the first library's is stopped once its close has returned", async () => {
+  it("a second library opened after a switch gets its own watch, one watch is left running, and its silence is said (the close order: the I1 test)", async () => {
     const first = await newLibrary();
     expect(probe.intervals.size).toBe(1);
     const second = await newLibrary("Second shelf", "Second");
