@@ -9,6 +9,7 @@
  * nothing, so a canvas context is a stand-in too.
  */
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PdfOpenError, type PdfHandle } from "./pdfjs";
 import { MAX_RENDERED_PAGES, PdfPages, RENDER_BUDGET_BYTES } from "./PdfPages";
@@ -296,6 +297,32 @@ describe("PdfPages (Task R7)", () => {
     await flush();
     expect(canvases(container).length).toBe(0);
     expect(f.got.length).toBe(asked);
+  });
+
+  it("FR-747: leaving lets go of every canvas in the same step that shows what replaces the pages, pdf.js's text-measuring one included", async () => {
+    const f = fakeHandle({ pages: 3, text: (n) => [`Words of page ${n}`] });
+    /** Connected canvases with a size, as the screen that replaces the pages sees them in its own commit. */
+    let seenAtReplace: number | undefined;
+    const Replacement = () => {
+      useLayoutEffect(() => {
+        seenAtReplace = [...document.querySelectorAll("canvas")].filter((c) => c.isConnected && c.width * c.height > 0).length;
+      }, []);
+      return <h2>Library closed</h2>;
+    };
+    let end: () => void = () => {};
+    const Host = () => {
+      const [ended, setEnded] = useState(false);
+      end = () => setEnded(true);
+      return ended ? <Replacement /> : <PdfPages handle={f.handle} scale={1} rotation={0} currentPage={1} onPageChange={() => {}} renderOverlay={() => null} />;
+    };
+    render(<Host />);
+    await flush();
+    await waitFor(() => expect(document.body.textContent).toContain("Words of page 1"));
+    // pdf.js's text layer measures text on a hidden canvas it puts in the page's body.
+    expect(document.body.querySelectorAll(":scope > canvas").length).toBeGreaterThan(0);
+    act(() => end());
+    expect(seenAtReplace).toBe(0);
+    expect(document.querySelectorAll("canvas").length).toBe(0);
   });
 
   it("leaving cancels every drawing and empties every canvas", async () => {

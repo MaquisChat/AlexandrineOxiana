@@ -677,7 +677,10 @@ describe("sending the tab's PDF: the whole way with the real tab script, a fake 
     expect(s.seen.aborted).toBe(true);
     expect(r.tabPorts[0]!.messages.size).toBe(0);
     expect(r.posts).toEqual([]);
-  });
+    // Its honest work (FR-713): about 1.2 s alone here — the 1 s piece wait and one whole piece (1 MiB, the protocol's
+    // size) through base64 and back. Only the bytes before the stall ever move, so a smaller file saves nothing; it once
+    // ran past the default 5 s on a busy shared runner, so a limit of its own.
+  }, 30_000);
 
   it("the tab closed or navigated mid-way (the port goes): nothing sent", async () => {
     const r = rig({ 7: { url: PAGE, contentType: "application/pdf", silent: true } });

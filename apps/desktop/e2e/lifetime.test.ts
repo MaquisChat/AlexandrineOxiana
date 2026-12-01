@@ -72,6 +72,62 @@ onLinux("processEnvProblems", () => {
   });
 });
 
+describe("processEnvProblems: a process caught in the act of ending (FR-712)", () => {
+  const root = "/run-root";
+  const goodEnv = Object.entries(runEnv(root))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\0");
+  /** Readers that answer from a script, one answer per look (a state of null: gone), and count the waits. */
+  const scripted = (environ: string[], states: Array<string | null>) => {
+    const waits: number[] = [];
+    const looks = { environ: 0, state: 0 };
+    return {
+      waits,
+      readers: {
+        environ: () => environ[Math.min(looks.environ++, environ.length - 1)]!,
+        state: () => states[Math.min(looks.state++, states.length - 1)]!,
+        wait: (ms: number) => void waits.push(ms),
+      },
+    };
+  };
+
+  it("unreadable while it still runs, then gone a moment later: no problem", () => {
+    const { readers, waits } = scripted(["", ""], ["S", null]);
+    expect(processEnvProblems(42, root, readers)).toEqual([]);
+    expect(waits).toEqual([200]);
+  });
+
+  it("unreadable while it still runs, then a zombie a moment later: no problem", () => {
+    const { readers, waits } = scripted(["", ""], ["S", "Z"]);
+    expect(processEnvProblems(42, root, readers)).toEqual([]);
+    expect(waits).toEqual([200]);
+  });
+
+  it("unreadable for a moment, readable a moment later: its folders are checked", () => {
+    const { readers, waits } = scripted(["", goodEnv], ["S", "S"]);
+    expect(processEnvProblems(42, root, readers)).toEqual([]);
+    expect(waits).toEqual([200]);
+    const bad = scripted(["", "HOME=/home/someone"], ["S", "S"]);
+    expect(processEnvProblems(42, root, bad.readers)).toContain("HOME is /home/someone, not under the run's folder");
+    expect(bad.waits).toEqual([200]);
+  });
+
+  it("still running and still unreadable a moment later: reported", () => {
+    const { readers, waits } = scripted(["", ""], ["R", "R"]);
+    expect(processEnvProblems(42, root, readers)).toEqual(["its environment cannot be read"]);
+    expect(waits).toEqual([200]);
+  });
+
+  it("readable at once, or already gone: no second look", () => {
+    const readable = scripted([goodEnv], ["S"]);
+    expect(processEnvProblems(42, root, readable.readers)).toEqual([]);
+    expect(readable.waits).toEqual([]);
+    const gone = scripted([""], [null]);
+    expect(processEnvProblems(42, root, gone.readers)).toEqual([]);
+    expect(gone.waits).toEqual([]);
+  });
+});
+
 onLinux("startedByBus", () => {
   it("tells a service the session bus started (D-Bus sets DBUS_STARTER_ADDRESS for it) from the app's own processes", async () => {
     const r = lifetime();

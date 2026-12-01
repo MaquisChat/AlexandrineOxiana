@@ -20,7 +20,7 @@
  * the badge, reads nothing as a choice; Tab, then Space or the arrow keys, then Confirm, decides.
  */
 import { CONFIRMABLE_IDENTIFIER_KEYS, type FieldReview } from "@ao/shared";
-import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { DialogShell } from "./ReasonDialog";
 import { UserText } from "./UserText";
 import { statusWords } from "./VerificationBadge";
@@ -144,6 +144,17 @@ export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm
     pressed.current.delete(e.key);
     held.current.delete(e.key);
   };
+  // A key-up lost while the window had no focus would swallow the next honest press (FR-631): on a blur
+  // nothing is known to be down. A key still held across the blur sends repeated keydowns: where the platform marks
+  // them as repeats they are never taken; where it does not, the first one after the blur is taken as a fresh press.
+  useEffect(() => {
+    const forget = () => {
+      pressed.current.clear();
+      held.current.clear();
+    };
+    window.addEventListener("blur", forget);
+    return () => window.removeEventListener("blur", forget);
+  }, []);
   const field = review.field;
   const confirmable = isConfirmable(field);
   const typable = confirmable && TYPABLE.has(field);

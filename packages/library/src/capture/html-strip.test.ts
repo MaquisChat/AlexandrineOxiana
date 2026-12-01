@@ -3,8 +3,13 @@
  * tree; run off the event loop. Every bypass the reviewers tried (and more) must come out with no
  * executable script and no secret.
  */
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse } from "parse5";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
   KEY_PREFIXES as CORE_KEY_PREFIXES,
   ORDINARY_WORDS as CORE_ORDINARY_WORDS,
@@ -217,16 +222,39 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     const { prescan, PRESCAN_LIMITS } = await import("./html-strip.mjs");
     expect(PRESCAN_LIMITS.attributeBytes).toBe(4 * 1024 * 1024);
     const block = `<section class="c"><h2 id="h">Title</h2><p>Some <b>text</b> &amp; <a href="/x?y=1">a link</a>.</p><!-- note --><script>if(a<b&&c<d){x()}</script></section>`;
-    const page = block.repeat(Math.ceil((4 * 1024 * 1024) / block.length));
-    // Comment-, script- and attribute-heavy shapes, and the adversarial ones above.
-    const shapes = [page, "<!--<div>-->".repeat(350_000), `<p title="${"a".repeat(4 * 1024 * 1024)}">`, "<div></x>".repeat(400_000), `<script>${"<div>".repeat(800_000)}</script>`];
-    for (const s of shapes) {
+    // Comment-, script- and attribute-heavy shapes, and the adversarial ones above, at `mb` megabytes (about).
+    const shapes = (mb: number) => [
+      block.repeat(Math.ceil((mb * 1024 * 1024) / block.length)),
+      "<!--<div>-->".repeat(87_500 * mb),
+      `<p title="${"a".repeat(mb * 1024 * 1024)}">`,
+      "<div></x>".repeat(100_000 * mb),
+      `<script>${"<div>".repeat(200_000 * mb)}</script>`,
+    ];
+    /** The processor time of one scan in microseconds (this process only: the library's tests run in forks), best of three. */
+    const cpu = (s: string) => {
+      let best = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < 3; i++) {
+        const t0 = process.cpuUsage();
+        prescan(s);
+        const d = process.cpuUsage(t0);
+        best = Math.min(best, d.user + d.system);
+      }
+      return best;
+    };
+    const small = shapes(1);
+    for (const [i, s] of shapes(4).entries()) {
+      // What this guards is that the scan is linear, not its speed (the product's own limit is the worker's 10 s budget,
+      // HTML_STRIP_TIMEOUT_MS). A quadratic scan of 4 MB takes minutes, so 5 s still catches it, and a busy shared
+      // machine does not fail it (R776: a bound of 700 ms failed under load).
       const t0 = performance.now();
       prescan(s);
-      expect(performance.now() - t0, s.slice(0, 30)).toBeLessThan(700);
+      expect(performance.now() - t0, s.slice(0, 30)).toBeLessThan(5_000);
+      // Without a clock: four times the input takes less than eight times the processor time (a quadratic scan: sixteen).
+      // A floor of 20 ms for the smaller one, so that a scan too quick to measure cannot make the ratio meaningless.
+      expect(cpu(s) / Math.max(cpu(small[i]!), 20_000), `${s.slice(0, 30)}: 4 MB against 1 MB`).toBeLessThan(8);
     }
     expect(prescan(`<p a="${"x".repeat(4 * 1024 * 1024)}">`)).toMatch(/attribute/);
-  });
+  }, 120_000);
 
   it("ordinary pages are accepted and stripped normally", async () => {
     const js = "for(var i=0;i<n;i++){if(a<b&&c<d){x(i)}}";
@@ -265,7 +293,19 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
     const bc = await import("./browser-capture.js");
     expect(bc.HTML_STRIP_MAX_WAITING).toBe(8);
     const pages = Array.from({ length: 14 }, (_, i) => `<div>${`<p class="c${i}">x <b>y</b></p>`.repeat(30_000)}</div>`);
-    const all = await Promise.allSettled(pages.map((p) => stripHtmlSnapshot(p)));
+    // The queue's limit does not depend on the time budget: under load a strip of these pages can pass the product's
+    // 10 s, so this test alone gives each 120 s (R776); the product's budget is unchanged.
+    const restore = () => {
+      bc.htmlStripTuning.timeoutMs = bc.HTML_STRIP_TIMEOUT_MS;
+    };
+    onTestFinished(restore);
+    bc.htmlStripTuning.timeoutMs = 120_000;
+    let all: Array<PromiseSettledResult<string>>;
+    try {
+      all = await Promise.allSettled(pages.map((p) => stripHtmlSnapshot(p)));
+    } finally {
+      restore();
+    }
     const busy = all.filter((r) => r.status === "rejected" && /busy/i.test(String((r.reason as Error).message)));
     expect(busy).toHaveLength(14 - 2 - 8);
     expect(busy.every((r) => (r as PromiseRejectedResult).reason instanceof bc.HtmlSnapshotRefusedError)).toBe(true);
@@ -471,4 +511,65 @@ describe("the snapshot's address cleaner reads an address as a browser does befo
     const out = await stripHtmlSnapshot(`<html><body><a href="h\tttps://ana:TABPW@x.org/">a</a><a href="https:\\\\ana:BSPW@x.org/">b</a></body></html>`);
     expect(out).not.toMatch(/ana|TABPW|BSPW/);
   });
+});
+
+describe("FR-740: the strip's worker under the app's own heap setting (the service's 512 MB ceiling)", () => {
+  /** NODE_OPTIONS without its process-wide heap setting, which would override the one under test; every other option kept. */
+  const withoutHeapSetting = (o: string | undefined) => (o ?? "").replace(/(^|\s)--max[-_]old[-_]space[-_]size(=|\s+)\S+/g, "").trim();
+
+  it("a strip that grows without end ends only its worker, with the capture's existing sentence; the process strips again", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ao-strip-child-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    // A worker that allocates without end, in place of the real one: only its memory cap can end it.
+    const runaway = join(dir, "runaway-worker.mjs");
+    await writeFile(runaway, "const kept = [];\nfor (;;) kept.push(new Array(1 << 20).fill(1.5));\n");
+    const script = join(dir, "child.mjs");
+    await writeFile(
+      script,
+      `import { getHeapStatistics } from "node:v8";
+import { htmlStripTuning, stripHtmlSnapshot } from ${JSON.stringify(new URL("./browser-capture.ts", import.meta.url).href)};
+import { sourceResolver, useResolverForTests } from ${JSON.stringify(new URL("../resources.ts", import.meta.url).href)};
+const out = { heapLimitMb: getHeapStatistics().heap_size_limit / 2 ** 20, execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? "" };
+// A generous time limit, so that the memory cap, not the clock, ends the strip.
+htmlStripTuning.timeoutMs = 90_000;
+useResolverForTests({ ...sourceResolver(), htmlStripWorkerUrl: () => new URL(${JSON.stringify(pathToFileURL(runaway).href)}) });
+const t = Date.now();
+try {
+  await stripHtmlSnapshot("<p>grows</p>");
+  out.first = "stripped";
+} catch (e) {
+  out.first = { name: e.name, message: e.message };
+}
+out.firstMs = Date.now() - t;
+useResolverForTests(undefined);
+out.again = await stripHtmlSnapshot("<html><body><p>Hello again</p></body></html>");
+console.log("AO_CHILD " + JSON.stringify(out));
+`,
+    );
+    // As the desktop shell starts the service (src-tauri/src/service.rs).
+    const child = spawn(process.execPath, ["--max-old-space-size=512", "--import", "tsx", script], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+      env: { ...process.env, NODE_OPTIONS: withoutHeapSetting(process.env.NODE_OPTIONS) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    onTestFinished(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    const code = await new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c)));
+    const line = stdout.split("\n").find((l) => l.startsWith("AO_CHILD "));
+    if (code !== 0 || !line) throw new Error(`the child process ended with ${code}: ${stderr.slice(-2000)}`);
+    const r = JSON.parse(line.slice("AO_CHILD ".length)) as { heapLimitMb: number; execArgv: string[]; nodeOptions: string; first: unknown; firstMs: number; again: string };
+    expect(r.execArgv).toContain("--max-old-space-size=512");
+    expect(r.nodeOptions).not.toMatch(/max[-_]old[-_]space[-_]size/);
+    expect(r.heapLimitMb).toBeGreaterThanOrEqual(512);
+    expect(r.heapLimitMb).toBeLessThan(1024);
+    // Ended by its memory, well before the time limit, with the sentence a capture keeps beside its screenshot.
+    expect(r.first).toEqual({ name: "HtmlSnapshotRefusedError", message: "The page's HTML could not be processed, so only its screenshot was kept." });
+    expect(r.firstMs).toBeLessThan(90_000);
+    expect(r.again).toContain("Hello again");
+  }, 150_000);
 });

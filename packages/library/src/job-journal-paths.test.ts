@@ -500,6 +500,38 @@ describe("R400 (b): a job reads only inside the library (by real path) and write
   });
 });
 
+describe("R400 (b), FR-688: the check made again just before publishing", () => {
+  it("a link to outside planted in the output's place while the job runs is refused at publishing: nothing is written outside, the job fails as a missing input with no path", async () => {
+    const p = await makeProject(false);
+    const sf = await withOriginal(p, "photo.png", "png");
+    const input = join(lib.root, ...sf.assets[0]!.path.split("/"));
+    const outside = join(tmp, "outside");
+    await mkdir(outside, { recursive: true });
+    const finalBase = join(lib.root, ".tmp", "worker-proxy-planted");
+    const seen: StubJob[] = [];
+    const worker = await stubWorker(
+      async (job) => {
+        seen.push(job);
+        await mkdir(dirname(job.body.output), { recursive: true });
+        await writeFile(job.body.output, "out");
+        // While the job runs, the folder its output is published into becomes a link to outside.
+        await rm(finalBase, { recursive: true, force: true });
+        await symlink(outside, finalBase);
+        return { status: "done", result: { output: job.body.output, meta: {} } };
+      },
+      { closers },
+    );
+    const err = await clientOf(worker)
+      .submit(p.id, { type: "image.proxy", input, output: join(finalBase, "proxy.jpg"), params: {} })
+      .catch((e: unknown) => e);
+    expect(seen).toHaveLength(1);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("INPUT_NOT_FOUND");
+    expect((err as Error).message).not.toContain("/");
+    expect(await readdir(outside)).toEqual([]);
+  });
+});
+
 describe("R400 (c): a stored path holding a control character is refused before anything is sent", () => {
   it("NUL, C0 and C1 characters in a stored input or output (relative or old absolute): failed once as a missing input, no path in the error", async () => {
     const p = await makeProject(false);

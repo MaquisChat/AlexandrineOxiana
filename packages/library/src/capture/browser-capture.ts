@@ -230,7 +230,15 @@ export async function captureBrowserPage(
 // ------------------------------------------------------------------------------------------
 // HTML snapshot stripping (R41/R42 applied to markup; R101 N1/N2, R102 N4)
 
-/** The time budget of one snapshot in its worker (R107), and each worker's heap cap (R104 I2). */
+/**
+ * The time budget of one snapshot in its worker (R107), and each worker's heap cap (R104 I2), given to the worker as
+ * `resourceLimits`. A process-wide `--max-old-space-size` (on the command line or in NODE_OPTIONS) overrides that cap:
+ * where such a setting is given, every worker's cap is that setting (FR-740, as for the citation sandbox, R501, R506).
+ * The desktop app starts the service with `--max-old-space-size=512` (src-tauri/src/service.rs), so in the app EACH
+ * worker's cap is 512 MB. The setting is a cap per thread, not a total: with HTML_STRIP_MAX_WORKERS (2) runaway strips
+ * at once the service can approach three times 512 MB. A strip that grows without end still ends only its worker
+ * (html-strip.test.ts, under that setting); the time budget holds whatever the setting.
+ */
 export const HTML_STRIP_TIMEOUT_MS = 10_000;
 const HTML_STRIP_HEAP_MB = 256;
 /** Workers stripping at the same time; more requests wait their turn (R104 I2) … */
@@ -310,7 +318,8 @@ function runWorker(html: string, hash: string): Promise<string> {
 /**
  * The page's HTML as stored (html-strip.mjs: pre-scan limits, parse5 to a fixpoint, CSP meta first
  * in its head), in a worker thread from a pool of HTML_STRIP_MAX_WORKERS so a large or adversarial
- * page never blocks the service's event loop or its memory. Each snapshot has HTML_STRIP_TIMEOUT_MS;
+ * page never blocks the service's event loop, and a strip that runs out of memory ends only its worker
+ * (each worker's cap: see HTML_STRIP_HEAP_MB). Each snapshot has HTML_STRIP_TIMEOUT_MS;
  * at most HTML_STRIP_MAX_WAITING wait for a worker, and a page that ran out of time is refused at
  * once for HTML_STRIP_RETRY_AFTER_TIMEOUT_MS (R107). HtmlSnapshotRefusedError when not kept.
  *
