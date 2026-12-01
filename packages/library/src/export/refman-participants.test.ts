@@ -379,6 +379,14 @@ describe("FR-689: an encrypted project whose list of names is empty says the tru
     await kit.repo.linkSourceToFieldwork(p.id, interview, { participantIds: [part.id] });
     const lit = (await addSource(kit, p, { type: "book", title: "A book", creators: [{ family: "Adams", given: "Ann", role: "author" }], citationKey: "adams" })).source.id;
     expect(PARTICIPANT_NO_NAMES_NOTE).toBe("This source involves a participant, and no participant's name is recorded in this project yet, so it cannot be exported.");
+    // R773 (Minor 7): the open export's sentence in the singular, with one such source.
+    const dest1 = join(kit.tmp, "out-one");
+    await mkdir(dest1, { recursive: true });
+    const one = await exportProjectOpenFormats(kit.repo, p.id, dest1);
+    expect(one.notes).toContain(
+      "1 source is not in sources.bib and sources.csl.json because it involves a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite it by hand.",
+    );
+    expect(one.notes.join(" ")).not.toContain("Cite them by hand");
     for (const format of FORMATS) {
       const r = await exportRefman(kit.repo, p.id, [interview, lit], format);
       expect(r.exported, format).toBe(1);
