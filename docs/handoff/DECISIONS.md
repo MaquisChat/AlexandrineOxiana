@@ -210,3 +210,20 @@ The coordinator's rulings after the whole-branch review and the owner's first tr
 | Further development is paused after that merge | The owner ("please pause further development, as we are nearing this week's usage limit") | The week's usage limit; nothing new is started until the owner says to go on |
 | The interface gets its own sentence for each of the nine new reason codes, in the library's words | Coordinator (R699) | A test compares the two tables; the full verification found them apart after the join |
 | The watched-folders test that timed out under load does not hold build 17; it is listed for a debugger (FR-776) | Coordinator (R699) | Code untouched by this piece and the same as in `main`; passes alone; but twice is a pattern and is to be explained, not waved through |
+
+## Decisions of round 18 (build request 18; 1 December 2026)
+
+| Decision | Who | Why |
+|---|---|---|
+| Resume at full speed after the pause | The owner ("Please resume at full speed") | The usage limit had reset |
+| First piece after the pause: the eight listed items FR-770 to FR-777, in five batches | Coordinator (R704) | Already listed and ruled; needs no new word from the owner |
+| A destruction certificate's file and its verification are not changed; the sentences are made where a person reads, from the codes | Coordinator (R704) | Evidence an ethics board may be handed must not change shape for readability; a reading made from the codes serves old certificates too |
+| A project's certificates are listed on its Governance screen, with "Copy the reading" | Coordinator (R705) | The builder found that a certificate could be seen once and never again |
+| "Save a copy…" of a certificate is NOT built; it is put to the owner (FR-778) | Coordinator (R705) | A certificate's paths can carry names out of an encrypted project, and the copy verifies only against an audit log that does not travel with it |
+| "This certificate matches the project's audit log." is shown only after the route's verification, never by inference | Coordinator (R709) | The sentence states that a check was made |
+| A connection proves itself by an event of the screen's, or by staying open the quiet limit (R659 amended) | Coordinator (R707) | The real service's keep-alives make "silent to the limit" unreachable; a reviewer's probe showed healthy connections being given up |
+| The download error cases live once, under the worker's tests; the stand-in is mended towards the worker | Coordinator (R705) | The worker ships and is the truth; the two had drifted |
+| After a lock: the Zotero import, its preview and the sync stop; other projects' syncs carry on; one record `stopped` / `project-locked` | Coordinator (R706, R708) | The house rule: nothing about a locked project is asked of an outside service |
+| The scheduler's pass still ends at a link stopped by a lock (R276 a kept) | Coordinator (R711) | The other links run a minute later; a delay, not a loss |
+| "A watch's stop always returns" is NOT built in round 18; it is its own piece (FR-780) | Coordinator (R709, reversing R707) | The mend reaches into the store path and the exposure covers drag-and-drop and bulk import; a tidy round is the wrong place |
+| Nothing goes to `main` for build 18 | Coordinator (R713) | No word from the owner, and GitHub's check cannot be read from the session |

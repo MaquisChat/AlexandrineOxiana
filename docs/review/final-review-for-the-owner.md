@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 1 December 2026, 1:47 am Central: part 18, at the end, is new — BUILD REQUEST 18 is pushed. It mends a real fault (after a project was locked, its Zotero import, preview and sync went on talking to Zotero), lists a project's destruction certificates in sentences, and more. It passed all my tests. **I cannot read GitHub's check or the Mac build from here** until you reply "attach MaquisChat/AlexandrineOxiana"; part 18 says where you can see them yourself. Nothing is in `main` beyond build 17. Part 18 also names two faults found and NOT mended yet, and three things that are yours to decide.*
+
 *Updated 26 November 2026, 7:22 pm Central: `main`'s own check on build 17 is green (7:15 pm). Nothing is running; development is paused until you say to go on.*
 
 *Updated 26 November 2026, 6:10 pm Central: part 17, at the end, is new — WHOLE CHANNELS, DOWNLOADED AND TRANSCRIBED WITHOUT WATCHING OVER THEM, is built, passed all its tests and GitHub's check, and IS IN `main` on your word. MAC BUILD 17 EXISTS and is the build to use; part 17 says where to download it. Development is paused, as you asked.*
@@ -1198,3 +1200,127 @@ Listed, not built:
 Not in this piece, by the design: checking a channel again every week, translation, speaker names, using YouTube's own captions in place of a transcript, anything running while the app is closed, and continuing downloads by themselves after a quit.
 
 Waiting for you: your checks on a Mac (the list above); the two decisions of part 15; what Phase 2 is mainly for; and your word to go on building.
+
+## 18. Added on 1 December: the eight listed items, and what looking closely at them found
+
+You said "Please resume at full speed" on the night of 30 November. This part is the first piece since then: the eight items I had listed and not built (FR-770 to FR-777). It was a tidy round on paper. Looked at closely, three of the eight turned out to hide real faults, and two more faults were found beside them.
+
+It was built as five batches. Each was built by one agent and then gone through by another who had not built it. Every review found something.
+
+- **Tested together on my side:** every step green at the first go: 12,508 unit tests, 244 browser scenarios, 423 Python tests, 123 script tests, the desktop tests and scenarios, and the launch check.
+- **Pushed as build request 18** at 1:46 am Central on 1 December.
+- **GitHub's own check and the Mac build:** GitHub is checking it and building the Mac app, but **I cannot read the results from here** ("Waiting for you", point 1). You can see them yourself on [the repository's Actions page](https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights): the two runs named "Build request 18: …". If the Mac run is green, its disk image is under "Artifacts" there, as for build 17.
+- **Not in `main`.** `main` holds build 17. Build 18 goes in when you say so, and only after I have been able to read GitHub's check.
+
+### What changes for you
+
+**A. After you lock a project, nothing more is asked of Zotero about it.** This was a real fault. After an encrypted project was locked, three things went on talking to Zotero about it:
+
+- an import from Zotero that was running;
+- the import wizard's preview, which could even be started for a project that was already locked;
+- the sync.
+
+All three now stop at the lock. And when one Zotero account syncs into several projects, locking one of them no longer silently stops the others' syncs.
+
+**B. A project's destruction certificates can be read at any time.** Until now a certificate could be seen once, straight after "Destroy permanently", and never again. Now the project's Governance screen lists them, newest first:
+
+```
+Destruction certificates
+
+Destruction certificate  destruction-2026-11-30 1412.json
+  3 files destroyed on 2026-11-30T14:12:05Z by A. Researcher.
+  2026-11-30T14:12:05Z — Backups holding them: at least one listed backup is still
+                         to be removed; the app will try again.
+  2026-12-01T02:00:11Z — Backups holding them: none is left that holds them; the app
+                         removed each one that did.
+  Saved as  My Project/retention/destruction-2026-11-30 1412.json
+  This certificate matches the project's audit log.
+                                                        [ Copy the reading ]
+```
+
+- The state of the backups, and what became of them later, is said in sentences with dates. It used to be a code such as `pending`.
+- Each certificate says how it stands against the project's audit log: it matches, or it is not confirmed (an older version's file, or a file put in the folder by hand), or the files disagree.
+- "Copy the reading" puts this text on the clipboard. Its last line says that it is a reading, not the certificate itself.
+- The certificate file and the way it is verified are not changed.
+
+**C. The Capture screen and the import wizard are honest about a lost connection.** A connection that opens and closes at once is given up after three tries, and the screen says "Progress updates are not available right now". Before, it was retried every second without end. A healthy connection that is simply idle is never given up.
+
+**D. The keep-awake setting offers a reset** when its file cannot be read: "The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it."
+
+**E. The transcript no longer jumps while the player retries a recording**, and "Try the recording again" is always in view. For video, the player's words now sit inside the video's box.
+
+**F. Under the bonnet:** one shared table of download error texts for the downloader and for the stand-in my tests use, so the two cannot drift apart again (they had: one text was read differently by each). The Mac build no longer makes Apple's own tool leave a crash report that reads as if the app had crashed.
+
+### Where I was wrong
+
+- **What proves a connection (C above).** I had ruled that a connection proves itself by being open and silent for 60 seconds. The real service sends a keep-alive every 25 seconds, so a healthy idle connection is never silent that long. After three ordinary drops the screen would have claimed the connection was lost. A reviewer's probe caught it before it reached you. This is the second time a rule of mine on this point was wrong against what the real service sends. The rule is now: an event, or having stayed open for the 60 seconds.
+- **The watched-folder mend (below).** I first ruled it into this build, then had to take it out: it does not fit a tidy round.
+- **My time estimates on 30 November** were hours too long. I judged by the amount of work, not by the clock.
+
+### Found, and NOT mended in this build
+
+**A drive that stops answering can hold up locking, closing and quitting (FR-780, Important).** If a file is being read from a network or cloud drive and the drive stops answering in the middle, the project's lock, closing the library and quitting the app all wait without limit. This holds for watched folders, for dragging a file in, and for a bulk import.
+
+- It was found by reading the code. It has not been reproduced on a real drive.
+- The way out today is a forced quit. The app undoes the half-made change at the next open.
+- It is not a small fix: the copying of a file into the library runs inside the safe-write step, and bounding that properly changes how the library stores things.
+- **I propose it as the next piece, before Phase 2.**
+
+**The player can be left silent (FR-782, Important).** In the browser engine the Mac app uses, after "Try the recording again" the player can show nothing at all, no words and no button, when the new attempt stalls. It is as old as build 17. It was seen in my browser tests, not on a real Mac.
+
+### Yours to decide
+
+**Saving a destruction certificate out of the app (FR-778).** You can now read a certificate and copy its reading. The certificate file itself still cannot be taken out, and an encrypted project's file cannot be read outside the app. An ethics board may want the file. I can build "Save a copy…", but two things make it your call:
+
+1. A certificate records the library path of each destroyed file, and those paths can carry source titles and people's names. An unsealed copy takes them out of an encrypted project. Under a project rule of "de-identified exports only" I would have to refuse the copy, because it cannot be redacted without breaking its checksum.
+2. The copy can only be verified against the project's audit log, which does not travel with it. A board gets a file and a checksum, not proof.
+
+My recommendation: build it, treated as an export under the project's rules, refused where the rules say de-identified only.
+
+### Sentences that are new
+
+Tell me any you would word differently:
+
+- "Destruction certificates" (the list's heading)
+- "No destruction certificate has been written for this project."
+- "The destruction certificates could not be read."
+- "Copy the reading" / "The reading was copied." / "The reading could not be copied. Select it and copy it by hand."
+- "This is a reading of the certificate, not the certificate itself."
+- "This certificate matches the project's audit log."
+- "This certificate is not confirmed by the project's audit log. It may come from an older version of the app, or the file may have been put in the folder by hand."
+- "This certificate comes from the project this one was restored from."
+- "The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it."
+- "Reset the setting for keeping this Mac awake…" / "Reset the setting for keeping this Mac awake?" / "Reset the setting"
+- "This app's setting for keeping this Mac awake on this computer cannot be read. Resetting it puts the setting back to its default, on." / "The unreadable setting is not deleted: it is kept, renamed, in the app's settings folder."
+- "The setting for keeping this Mac awake was reset." / "The setting for keeping this Mac awake could not be reset."
+
+One sentence changed: a refused change of the keep-awake setting used to read "The library service could not be reached. The setting for keeping this Mac awake could not be read, so it was not changed. background". It now reads "The setting for keeping this Mac awake could not be read, so it was not changed."
+
+### Things only you can check (with the Mac build of build 18, when it exists)
+
+- [ ] Governance, Retention: the list of destruction certificates on a project that has one; "Copy the reading", then paste it somewhere.
+- [ ] Lock a project while a Zotero import or sync for it is running: it stops, and after unlocking the import shows as interrupted and can be resumed.
+- [ ] A transcript whose recording makes the player retry: the lines below do not jump. For a video: the player's words inside the video box do not cover the Mac's own video buttons.
+- [ ] After "Try the recording again" on a recording that still cannot be opened: is the player ever left silent, with no words and no button? (FR-782)
+- [ ] With large text in a narrow window: the player's sentence may scroll inside its box with no scrollbar showing. Tell me if it reads as cut off.
+- [ ] With VoiceOver, if you use it: the certificates, the one alert of the keep-awake setting, the player's alert.
+
+Part 17's list for build 17 still stands; nothing in build 18 replaces it.
+
+### Still open
+
+Listed, not built:
+
+- **FR-778:** saving a certificate out of the app (your decision, above).
+- **FR-779:** some refusals still begin with "The library service could not be reached." although the service did answer, and end with an internal word.
+- **FR-780 (Important):** a drive that stops answering holds up locking, closing and quitting (above).
+- **FR-781:** after a lock, an import's remembered preview and approved file paths stay in memory.
+- **FR-782 (Important):** the player can be left silent after "Try the recording again" (above).
+
+Waiting for you:
+
+1. **GitHub.** Reply "attach MaquisChat/AlexandrineOxiana" so I can read GitHub's checks again (see the top note).
+2. **What comes next:** FR-780 before Phase 2, as I propose, or Phase 2 first; and which part of Phase 2 (I recommend "capture more, and on a schedule").
+3. **Saving a certificate out of the app** (above).
+4. Your word about `main` for build 18, once its check can be read.
+5. Still open from before: your checks of Mac build 17 (part 17), the two decisions of part 15.
