@@ -84,10 +84,10 @@ import {
 } from "../repo/repo.js";
 import { creatorKey } from "../repo/pseudonyms.js";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError } from "../worker-client.js";
-import { AcknowledgementRequiredError, CaptureCancelledError, plainReason, toolMissingReason } from "./errors.js";
+import { AcknowledgementRequiredError, CaptureCancelledError, noteHeldSecret, plainReason, toolMissingReason } from "./errors.js";
 import { nextWaitMs } from "./waits.js";
 import type { CaptureCore, CaptureOptions, CaptureOutcome, ItemContext } from "./link-capture.js";
-import { classifyUrl, type ClassifiedUrl, type Platform } from "./platforms.js";
+import { addressHeldSecret, classifyUrl, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { captionOf, postUrl, profileSnapshot, readEnumeration, type ProfileEntry, type ProfileMeta } from "./profile-snapshot.js";
 import { firstLine, stripSnapshot, type CaptureTool } from "./snapshot.js";
 
@@ -116,6 +116,11 @@ export interface ProfileCaptureOptions extends CaptureOptions {
    * (the researcher's press of Resume downloads) or `capture.profile.continue` (it continued by itself).
    */
   resume?: "researcher" | "continue";
+  /**
+   * FR-665: the address the run was first given held a user name, a password or a secret parameter that its stored
+   * (cleaned) address does not keep — what a download run hands on with the cleaned address (the one boolean it keeps).
+   */
+  heldSecret?: boolean;
 }
 
 export type { ProfileEntry };
@@ -185,6 +190,8 @@ export interface ProfileCaptureReport {
   reason?: string;
   /** The optional tool that was missing (with `TOOL_NOT_INSTALLED`, Task 48a). */
   tool?: string;
+  /** FR-665: the run's fetch failed and its address held a secret the app does not keep (`reason` says so). */
+  heldSecret?: true;
 }
 
 /** A known post: the listing (tab) it was found in, and what to restore if it disappears and returns. */
@@ -350,6 +357,17 @@ export function createProfileCapture(core: CaptureCore) {
   }
 
   async function captureProfile(
+    projectId: string,
+    profileUrl: string,
+    opts: ProfileCaptureOptions,
+    onProgress?: (done: number, total: number, outcome: CaptureOutcome) => void,
+    control?: { cancelled?: () => boolean; signal?: AbortSignal; hooks?: RunHooks },
+  ): Promise<ProfileCaptureReport> {
+    // FR-665: a run whose fetch failed says when its address held a secret the app does not keep.
+    return noteHeldSecret(await captureProfileRun(projectId, profileUrl, opts, onProgress, control), opts.heldSecret === true || addressHeldSecret(profileUrl));
+  }
+
+  async function captureProfileRun(
     projectId: string,
     profileUrl: string,
     opts: ProfileCaptureOptions,
@@ -1193,7 +1211,7 @@ export function createProfileCapture(core: CaptureCore) {
   /** A captureUrl outcome for a profile link (the profile source stands for the run). */
   function outcomeOf(url: string, r: ProfileCaptureReport): CaptureOutcome {
     if (r.status === "failed" || !r.profileSourceId) {
-      return { url, status: "failed", errorCode: r.errorCode ?? "CAPTURE_FAILED", reason: r.reason ?? plainReason(r.errorCode ?? "CAPTURE_FAILED") };
+      return { url, status: "failed", errorCode: r.errorCode ?? "CAPTURE_FAILED", reason: r.reason ?? plainReason(r.errorCode ?? "CAPTURE_FAILED"), ...(r.heldSecret ? { heldSecret: true } : {}) };
     }
     const summary = `${r.created} new post(s) saved, ${r.failed + r.incomplete} not saved completely.`;
     if (r.status === "paused-rate-limited") return { url, status: "incomplete", sourceId: r.profileSourceId, errorCode: "RATE_LIMITED", reason: `${r.reason} ${summary}` };

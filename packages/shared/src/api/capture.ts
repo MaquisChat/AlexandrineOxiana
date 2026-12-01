@@ -69,6 +69,11 @@ export interface CaptureItemOutcome {
   tool?: string;
   /** The platform's own words for why it refused (no link, at most 200 characters); shown through UserText. */
   platformReason?: string;
+  /**
+   * FR-665: the fetch failed and the address as given held a sign-in token or a password that the app does not keep;
+   * `reason` is followed by the sentence that says so (HELD_SECRET_NOTE, @ao/core). Never the removed text.
+   */
+  heldSecret?: true;
 }
 
 /** A profile run's report (the library's ProfileCaptureReport without its items, which are the queue's). */
@@ -90,6 +95,8 @@ export interface CaptureRunReport {
   /** The library's own sentence for a stopped or paused run. */
   reason?: string;
   tool?: string;
+  /** FR-665: as CaptureItemOutcome's: the run's fetch failed and its address held a secret the app does not keep. */
+  heldSecret?: true;
 }
 
 export interface CaptureQueueSummary {

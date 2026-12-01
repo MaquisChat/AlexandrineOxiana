@@ -34,7 +34,7 @@
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { parseGovernance } from "@ao/core/governance/schema";
 // The one classifier and the one acknowledgement text (Task 63, R146): only these modules, no copy.
-import { classifyUrl, isWebAddress, type LinkKind, type Platform } from "@ao/core/capture/platforms";
+import { HELD_SECRET_NOTE, classifyUrl, isWebAddress, type LinkKind, type Platform } from "@ao/core/capture/platforms";
 import { COOKIES_ACKNOWLEDGEMENT } from "@ao/core/capture/acknowledgement";
 // Request and answer shapes: one declaration with the service (@ao/shared, Task 47).
 import {
@@ -313,9 +313,11 @@ export function itemExplanation(it: QueueItem): { ui?: string; service?: string 
     case "failed": {
       const code = it.errorCode;
       if (code === "POLICY_DENIED") return { ui: OUTCOME_TEXT.POLICY_DENIED!, ...(reason ? { service: reason } : {}) };
-      // A whole list sent as a link (or a code the UI does not know): the library's own sentence.
+      // A whole list sent as a link (or a code the UI does not know): the library's own sentence (which says, FR-665,
+      // when the address held a secret the app does not keep).
       if (reason && (code === undefined || code === "POLICY_CHANGED" || code === "RATE_LIMITED" || code === "TOOL_NOT_INSTALLED" || !Object.hasOwn(OUTCOME_TEXT, code))) return { service: reason };
-      return { ui: outcomeText(code) };
+      // FR-665: the UI's sentence, followed by why the link could not be fetched as it was given.
+      return { ui: it.heldSecret ? `${outcomeText(code)} ${HELD_SECRET_NOTE}` : outcomeText(code) };
     }
     case "incomplete":
       return reason ? { service: reason } : { ui: `Only part of this post was saved. ${outcomeText(it.errorCode)}` };
@@ -378,6 +380,8 @@ export interface QueueItem {
   sourceId?: string;
   /** A missing tool's id (TOOL_NOT_INSTALLED), for the link to the Optional tools screen. */
   tool?: string;
+  /** FR-665: the fetch failed and the address held a secret the app does not keep (said after the failure's sentence). */
+  heldSecret?: true;
 }
 
 export interface CaptureQueueState {
@@ -505,8 +509,8 @@ function endWith(next: CaptureQueueState, error: string | undefined, report: Pro
 
 /** One outcome as a queue item: its known fields only (the missing tool's id kept). */
 function itemOf(o: CaptureOutcome): QueueItem {
-  const { url, status, errorCode, reason, sourceId, tool } = o;
-  return { url, state: status, ...(errorCode ? { errorCode } : {}), ...(reason ? { reason } : {}), ...(sourceId ? { sourceId } : {}), ...(tool ? { tool } : {}) };
+  const { url, status, errorCode, reason, sourceId, tool, heldSecret } = o;
+  return { url, state: status, ...(errorCode ? { errorCode } : {}), ...(reason ? { reason } : {}), ...(sourceId ? { sourceId } : {}), ...(tool ? { tool } : {}), ...(heldSecret === true ? { heldSecret } : {}) };
 }
 
 /** A final state: an outcome, or "not tried" — anything but waiting, capturing or not known. */

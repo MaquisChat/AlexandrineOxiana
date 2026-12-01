@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { toCslItem, type AuditEvent, type SourceDraft, type SourceFile } from "@ao/core";
+import { HELD_SECRET_NOTE, toCslItem, type AuditEvent, type SourceDraft, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -733,6 +733,30 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     expect(out).toMatchObject({ url: TT_PROFILE, status: "created" });
     expect((await repo.getSource(p.id, out.sourceId!)).source.caseAttributes.genre).toBe("profile");
     expect(await posts(p.id)).toHaveLength(12);
+  });
+
+  it("FR-665: a profile whose address held a secret the app does not keep: its listing's failure says so; succeeding, nothing is said", async () => {
+    const p = await project();
+    const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";
+    const held = `https://www.tiktok.com/@fake.dancer?access_token=${SECRET}`;
+    const LOGIN = plainReason("LOGIN_REQUIRED");
+    process.env.FAKE_TOOL_MODE = "login";
+    expect(await capture.captureProfile(p.id, held, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "LOGIN_REQUIRED", heldSecret: true, reason: `${LOGIN} ${HELD_SECRET_NOTE}` });
+    // Asked through a link: the outcome says it too, once.
+    expect(await capture.captureUrl(p.id, held, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "LOGIN_REQUIRED", heldSecret: true, reason: `${LOGIN} ${HELD_SECRET_NOTE}` });
+    // A download run hands the cleaned address and the one boolean.
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, heldSecret: true })).toMatchObject({ heldSecret: true, reason: `${LOGIN} ${HELD_SECRET_NOTE}` });
+    const plain = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    expect(plain).toMatchObject({ status: "failed", reason: LOGIN });
+    expect(plain).not.toHaveProperty("heldSecret");
+    delete process.env.FAKE_TOOL_MODE;
+    const ok = await capture.captureProfile(p.id, held, { transcribe: false });
+    expect(ok.status).toBe("completed");
+    expect(ok).not.toHaveProperty("heldSecret");
+    expect(JSON.stringify(ok)).not.toContain(HELD_SECRET_NOTE);
+    for (const e of await readdir(lib.root, { recursive: true, withFileTypes: true })) {
+      if (e.isFile()) expect((await readFile(join(e.parentPath, e.name), "latin1")).includes(SECRET), e.name).toBe(false);
+    }
   });
 
   it("rejects invalid options before anything is downloaded", async () => {

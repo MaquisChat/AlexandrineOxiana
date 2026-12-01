@@ -44,9 +44,9 @@ import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
 import type { SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
-import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
+import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, noteHeldSecret, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
 import { storeTranscript } from "../transcript-store.js";
-import { classifyUrl, isCollectionLink, type ClassifiedUrl, type Platform } from "./platforms.js";
+import { addressHeldSecret, classifyUrl, isCollectionLink, type ClassifiedUrl, type Platform } from "./platforms.js";
 import { createProfileCapture, type ProfileCaptureOptions, type ProfileCaptureReport, type ProfileListing, type RunHooks } from "./profile-capture.js";
 import { buildDraft, stripSnapshot, verificationSnapshot, type CaptureTool } from "./snapshot.js";
 
@@ -86,6 +86,11 @@ export interface CaptureOutcome {
   tool?: string;
   /** The platform's own words for why it refused (from the worker, no link): shown beside `reason`. */
   platformReason?: string;
+  /**
+   * FR-665: the fetch failed, and the address as given held a user name, a password or a secret parameter that the
+   * stored address does not keep; `reason` is followed by HELD_SECRET_NOTE. Never the removed text.
+   */
+  heldSecret?: true;
 }
 
 export interface LinkCaptureDeps {
@@ -686,7 +691,12 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
   };
   const profiles = createProfileCapture(core);
 
+  /** FR-665: a link's outcome, said with what its address held (`noteHeldSecret`). */
   async function captureUrl(projectId: string, url: string, opts: CaptureOptions, control?: CaptureControl): Promise<CaptureOutcome> {
+    return noteHeldSecret(await captureLink(projectId, url, opts, control), addressHeldSecret(url));
+  }
+
+  async function captureLink(projectId: string, url: string, opts: CaptureOptions, control?: CaptureControl): Promise<CaptureOutcome> {
     // The browser session needs the one-time acknowledgement, whatever the link is.
     if (opts.cookiesFromBrowser && !acknowledged(projectId)) throw new AcknowledgementRequiredError(projectId);
     const c = classifyUrl(url);

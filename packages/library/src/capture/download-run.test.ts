@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { AuditEvent, SourceFile } from "@ao/core";
+import { HELD_SECRET_NOTE, type AuditEvent, type SourceFile } from "@ao/core";
 import { runLines, type DownloadRunSummary } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
@@ -244,6 +244,26 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(c.changes.filter((ch) => ch.state === "downloading").map((ch) => ch.done)).toEqual(expect.arrayContaining([0, 1, 2]));
     expect(await runs.get(p.id, id, () => false)).toEqual({ ...run, updatedAt: expect.any(String) });
     expect(await runs.list(p.id, () => false)).toHaveLength(1);
+  });
+
+  it("FR-665: a run whose address held a secret remembers only that: its failure says so, on Resume too; the secret is in no file", async () => {
+    await setProfile(synthetic(2));
+    const p = await project();
+    const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";
+    const id = newRunId();
+    process.env.FAKE_TOOL_MODE = "login";
+    const run = await runs.start(p.id, id, `https://ana:hunter2pass@www.tiktok.com/@fake.dancer?access_token=${SECRET}`, OPTS, control().ctl);
+    expect(run).toMatchObject({ url: TT_PROFILE, state: "failed", reason: `${plainReason("LOGIN_REQUIRED")} ${HELD_SECRET_NOTE}` });
+    const again = await runs.resume(p.id, id, "researcher", control().ctl);
+    expect(again).toMatchObject({ state: "failed", reason: `${plainReason("LOGIN_REQUIRED")} ${HELD_SECRET_NOTE}` });
+    // A run of an address that held nothing secret: the failure's sentence alone.
+    const plain = await runs.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl);
+    expect(plain).toMatchObject({ state: "failed", reason: plainReason("LOGIN_REQUIRED") });
+    for (const e of await readdir(lib.root, { recursive: true, withFileTypes: true })) {
+      if (!e.isFile()) continue;
+      const text = await readFile(join(e.parentPath, e.name), "latin1");
+      for (const bad of [SECRET, "hunter2pass", "access_token"]) expect(text.includes(bad), `${e.name}: ${bad}`).toBe(false);
+    }
   });
 
   it("a video that cannot be downloaded gets its error and the run goes on", async () => {

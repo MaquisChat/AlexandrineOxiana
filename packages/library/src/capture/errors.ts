@@ -4,7 +4,7 @@
  */
 import { isSpeechModel } from "@ao/shared";
 
-import { COOKIES_ACKNOWLEDGEMENT } from "@ao/core";
+import { COOKIES_ACKNOWLEDGEMENT, HELD_SECRET_NOTE } from "@ao/core";
 
 /** The one-time explanation (spec 5.1): defined once in @ao/core for the library and the interface (R146). */
 export { COOKIES_ACKNOWLEDGEMENT };
@@ -81,6 +81,26 @@ function toolName(tool: string | undefined): string {
   const model = tool?.startsWith("speech-") ? tool.slice("speech-".length) : "";
   if (isSpeechModel(model)) return `The ${model} speech model`;
   return "A tool this needs";
+}
+
+/** Failures that are not the fetch's own (the app, the project, the helper, a tool, the disk, the platform's pace). */
+const NOT_THE_FETCH: ReadonlySet<string> = new Set([
+  "WORKER_UNAVAILABLE", "UNSUPPORTED_URL", "PROFILE_CAPTURE_UNAVAILABLE", "CANCELLED", "LEGAL_BASIS_REQUIRED", "INTERRUPTED",
+  "POLICY_CHANGED", "POLICY_CHANGED_RUN", "POLICY_DENIED", "PROJECT_LOCKED", "INVALID_OPTIONS", "CAPTURE_FAILED",
+  "RATE_LIMITED", "RATE_LIMITED_PAUSED", "RATE_LIMITED_GAVE_UP", "RUN_PAUSED", "RUN_STOPPED", "RUN_FINISHED",
+  "DISK_NEARLY_FULL", "DISK_FULL", "NETWORK_LOST", "NETWORK_LOST_GAVE_UP", "LIST_INCOMPLETE",
+]);
+
+/**
+ * FR-665 (R389 a): a failed capture whose address held a user name, a password or a secret parameter that the stored
+ * address does not keep (`held`, the one boolean the job remembers; never the removed text): when its fetch failed (the
+ * platform refused, or nothing came back), its sentence is followed by HELD_SECRET_NOTE and it is marked `heldSecret`.
+ * Anything else is returned as it is (a success, a failure of another cause, one already marked).
+ */
+export function noteHeldSecret<T extends { status: string; errorCode?: string; reason?: string; heldSecret?: true }>(x: T, held: boolean): T {
+  const code = x.errorCode;
+  if (!held || x.heldSecret || x.status !== "failed" || code === undefined || NOT_THE_FETCH.has(code) || code.startsWith("TOOL_")) return x;
+  return { ...x, heldSecret: true, reason: x.reason ? `${x.reason} ${HELD_SECRET_NOTE}` : HELD_SECRET_NOTE };
 }
 
 /** The plain sentence for a capture that stopped because its optional tool is missing (R126). */

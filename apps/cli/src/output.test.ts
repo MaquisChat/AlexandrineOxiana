@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createOut, itemLines, itemView, profileLines, safeUrl, visible } from "./output.js";
 import { vi } from "vitest";
+import { HELD_SECRET_NOTE } from "@ao/core";
+import { noteHeldSecret, plainReason } from "@ao/library";
 
 describe("the command line prints the cleaned address (R379, WB1 M7)", () => {
   it("no user name, password, secret parameter, tracking parameter or fragment; the rest stays", () => {
@@ -63,5 +65,19 @@ describe("FR-651: text from outside is shown, never sent raw to the terminal", (
     expect(lines).toHaveLength(2);
     for (const l of lines) expect(l).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202e]/u);
     expect(itemLines({ url: `not a link ${NAME}`, status: "failed" })).toEqual(["failed      not a link evil\\x1B[2J\\n\\u202Ename\\x9B\\x7F\\t.pdf"]);
+  });
+});
+
+describe("FR-665: a capture whose address held a secret the app does not keep", () => {
+  it("prints the failure's sentence followed by why; the address printed holds nothing of the secret", () => {
+    const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";
+    const url = `https://ana:hunter2pass@www.youtube.com/watch?v=aoTest00001&access_token=${SECRET}`;
+    const o = noteHeldSecret({ url, status: "failed" as const, errorCode: "LOGIN_REQUIRED", reason: plainReason("LOGIN_REQUIRED") }, true);
+    const v = itemView(o);
+    const printed = itemLines(v).join("\n");
+    expect(printed).toContain(`--cookies-from-browser <browser> (chrome, firefox, safari, edge or brave). ${HELD_SECRET_NOTE}`);
+    for (const bad of [SECRET, "hunter2pass"]) expect(printed + JSON.stringify(v)).not.toContain(bad);
+    // Nothing held: the sentence alone.
+    expect(itemLines(itemView(noteHeldSecret({ url, status: "failed" as const, errorCode: "LOGIN_REQUIRED", reason: plainReason("LOGIN_REQUIRED") }, false))).join("\n")).not.toContain(HELD_SECRET_NOTE);
   });
 });

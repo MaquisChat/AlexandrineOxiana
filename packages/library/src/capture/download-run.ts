@@ -57,7 +57,7 @@ import { diskName, freeBytes } from "./disk.js";
 import { CaptureCancelledError, plainReason } from "./errors.js";
 import { estimateCapture } from "./estimate.js";
 import { createLinkCapture, type CaptureOutcome, type DownloadQuality } from "./link-capture.js";
-import { classifyUrl, type ClassifiedUrl } from "./platforms.js";
+import { addressHeldSecret, classifyUrl, type ClassifiedUrl } from "./platforms.js";
 import type { ProfileCaptureOptions, ProfileCaptureReport, ProfileEntry, RunHooks } from "./profile-capture.js";
 
 /** The wait between two downloads (plan's decision), on top of the downloader's own sleeps. */
@@ -453,8 +453,10 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       if (c.platform === "other" || (c.kind !== "profile" && c.kind !== "playlist")) throw new InvalidInputError(plainReason("UNSUPPORTED_URL"));
       if (ctl.cancelled()) throw new CaptureCancelledError();
       // The address as the link capture stores and fetches it (FR-639): no user name, password or secret
-      // parameter reaches the journal, the run's summary or the worker.
-      const created = await createRun(repo, projectId, runId, { url: c.canonicalUrl, title: linkKey(c, c.canonicalUrl), platform: c.platform, options: storedOptions(opts), startedBy: "desktop" });
+      // parameter reaches the journal, the run's summary or the worker. FR-665: only THAT one was removed is kept
+      // (a boolean with the run's options), so that a failed fetch, now or on Resume, can say why.
+      const held = addressHeldSecret(url) ? { heldSecret: true } : {};
+      const created = await createRun(repo, projectId, runId, { url: c.canonicalUrl, title: linkKey(c, c.canonicalUrl), platform: c.platform, options: { ...storedOptions(opts), ...held }, startedBy: "desktop" });
       ctl.onChange(summarize(created, () => true));
       return segment(projectId, runId, ctl);
     },
