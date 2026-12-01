@@ -7,56 +7,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FAKE_TOOLS_DIR, STUB_TOKEN, downloadKept, gallerydlArgs, mapError, platformReason, startToolWorker, ytdlpArgs, type ToolWorker } from "./testing.js";
+import { FAKE_TOOLS_DIR, STUB_TOKEN, downloadKept, gallerydlArgs, platformReason, startToolWorker, ytdlpArgs, type ToolWorker } from "./testing.js";
 
-// The worker's tests/test_download.py: test_map_error, test_map_error_gallery_dl_http_answers_and_fragments,
-// and the two single cases after them (copied as they are).
-const GDL_WARN = "[urllib3.connectionpool][warning] Retrying (Retry(total=3)) after connection broken by 'ReadTimeoutError(\"Read timed out. (read timeout=30)\")'";
-const WORKER_CASES: Array<[string, string]> = [
-  ["ERROR: [youtube] x: Sign in to confirm you're not a bot", "LOGIN_REQUIRED"],
-  ["ERROR: [instagram] x: login required to access this", "LOGIN_REQUIRED"],
-  ["ERROR: unable to download webpage: HTTP Error 429: Too Many Requests", "RATE_LIMITED"],
-  ["ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED"],
-  ["ERROR: HTTP Error 404: Not Found", "NOT_FOUND_OR_REMOVED"],
-  ["ERROR: [youtube] x: The uploader has not made this video available in your country", "GEO_BLOCKED"],
-  ["ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video", "PRIVATE"],
-  ["ERROR: [tiktok] x: Unable to extract universal data for rehydration", "EXTRACTOR_ERROR"],
-  ["ERROR: unable to write data: [Errno 28] No space left on device", "DISK_FULL"],
-  ["ERROR: [youtube] x: Unable to download webpage: <urlopen error timed out>", "NETWORK_LOST"],
-  ["ERROR: [youtube] x: Read timed out.", "NETWORK_LOST"],
-  ["ERROR: unable to download video data: Connection reset by peer", "NETWORK_LOST"],
-  ["ERROR: [youtube] x: Temporary failure in name resolution", "NETWORK_LOST"],
-  ["ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)", "NOT_FOUND_OR_REMOVED"],
-  ["ERROR: unable to download video data: HTTP Error 403: Forbidden", "EXTRACTOR_ERROR"],
-  ["ERROR: [youtube] abc: Unable to download webpage: HTTP Error 429: Too Many Requests", "RATE_LIMITED"],
-  ["ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution> (caused by URLError(...))", "NETWORK_LOST"],
-  ["ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided, or not known>", "NETWORK_LOST"],
-  ["ERROR: unable to download video data: [Errno 104] Connection reset by peer", "NETWORK_LOST"],
-  ["ERROR: [youtube] abc: Unable to download webpage: The read operation timed out", "NETWORK_LOST"],
-  ["ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED"],
-  // test_map_error_gallery_dl_http_answers_and_fragments
-  [GDL_WARN + "\n[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/p/abc/'", "NOT_FOUND_OR_REMOVED"],
-  ["[instagram][error] HttpError: '429 Too Many Requests' for 'https://www.instagram.com/p/abc/'", "RATE_LIMITED"],
-  ["ERROR: [youtube] abc: Unable to download webpage: HTTP Error 504: Gateway Time-out (caused by <HTTPError 504: Gateway Time-out>); the read operation timed out", "RATE_LIMITED"],
-  ["ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found (caused by timed out)", "NOT_FOUND_OR_REMOVED"],
-  ["ERROR: [youtube] abc: HTTP Error 403: Forbidden; Connection reset by peer", "EXTRACTOR_ERROR"],
-  ["ERROR: [youtube] abc: Unable to download webpage: HTTP Error 503: Service Unavailable", "RATE_LIMITED"],
-  ["ERROR: [youtube] abc: Unable to download webpage: HTTP Error 500: Internal Server Error", "RATE_LIMITED"],
-  ["ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later.", "RATE_LIMITED"],
-  ["ERROR: [youtube] abc: Video unavailable", "NOT_FOUND_OR_REMOVED"],
-  ["ERROR: Did not get any data blocks", "NETWORK_LOST"],
-  ["ERROR: fragment 3 not found, unable to continue", "NETWORK_LOST"],
-  // test_a_missing_ffmpeg_during_the_job_is_a_missing_tool_not_a_removed_video
-  ["ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location", "TOOL_NOT_INSTALLED"],
-  // test_a_gallery_dl_failure_is_not_named_after_a_retry_warning_before_it
-  [GDL_WARN + "\n[instagram][error] NotFoundError: Requested user could not be found", "EXTRACTOR_ERROR"],
-];
-
+// The worker's error cases (test_download.py's test_map_error and the rest, R674 B) are in the shared
+// file services/media-worker/tests/fixtures/download-error-cases.json, run against the stand-in by
+// download-error-cases.test.ts (FR-773, R705).
 describe("the stand-in worker mirrors the real one (R674 B)", () => {
-  it("the stand-in names failures as the worker does", () => {
-    for (const [stderr, code] of WORKER_CASES) expect([stderr, mapError(stderr)]).toEqual([stderr, code]);
-  });
-
   it("the same arguments per quality as the worker", () => {
     const after = (args: string[], flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
     const fmt = (params: Record<string, unknown>, ffmpeg = true) => {
@@ -104,6 +60,12 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     // an enumeration keeps what it listed; gallery-dl keeps any file
     expect(downloadKept("yt-dlp", { flatList: true }, "RATE_LIMITED", [], ["/o/p.info.json"])).toBe(true);
     expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
+  });
+
+  it("the platform's reason is taken from the last error line, lines split at a lone \\r as the worker splits them (R705)", () => {
+    // The worker (splitlines) answers "This video is private" for both texts.
+    expect(platformReason("ERROR: [youtube] x: Video unavailable\rERROR: [youtube] y: This video is private", "PRIVATE")).toBe("This video is private");
+    expect(platformReason("ERROR: [youtube] x: Video unavailable\r\nERROR: [youtube] y: This video is private", "PRIVATE")).toBe("This video is private");
   });
 
   it("the platform's reason by the worker's visible rule", () => {

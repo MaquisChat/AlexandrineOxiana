@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { delimiter, join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
   checkBuildInfo,
@@ -577,6 +578,65 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
       assert.ok(mine.length >= 4, "checkout, pnpm, Node, upload");
       for (const u of mine) assert.ok(theirs.has(u), `${u}: a new action or a new version`);
     });
+  });
+
+  it("asks Xcode for its version without closing the pipe early, and does not fail without it (FR-777, R701)", () => {
+    // The step itself, run with fakes of the Mac's tools: an xcodebuild that notes a write to a closed
+    // pipe (where Apple's tool can abort and leave a crash report), one that fails, and none at all.
+    // Independent of the machine: the step's PATH holds only the fakes and a link to jq, so a real
+    // xcodebuild (a Mac) can never answer; the fake uname answers as a Mac of this machine's kind would.
+    const which = (tool) => (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((d) => join(d, tool)).find((f) => existsSync(f));
+    const machine = spawnSync("uname", ["-m"], { encoding: "utf8" }).stdout.trim();
+    const arm = machine === "aarch64" || machine === "arm64";
+    const lines = wf.split("\n");
+    const start = lines.findIndex((l) => l === "      - name: The pins (apps/desktop/macos/pins.json) and the machine");
+    assert.ok(start >= 0, "no pins step");
+    const end = lines.findIndex((l, i) => i > start && /^ {6}- /.test(l));
+    const runAt = lines.findIndex((l, i) => i > start && l === "        run: |");
+    assert.ok(runAt > start && runAt < end, "the pins step runs a script");
+    const body = lines.slice(runAt + 1, end).filter((l) => l.trim()).map((l) => l.slice(10)).join("\n")
+      .replaceAll("${{ matrix.arch }}", arm ? "arm64" : "x64")
+      .replaceAll("${{ matrix.runner }}", "test-runner");
+    assert.doesNotMatch(body, /\$\{\{/);
+    assert.doesNotMatch(body, /xcodebuild[^\n]*?(?<!\|)\|(?!\|)/, "xcodebuild's output goes into no pipe (`||` is not one)");
+    const dir = mkdtempSync(join(root, "xcode-"));
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const marker = join(dir, "pipe-closed");
+    const script = join(dir, "step.sh");
+    writeFileSync(script, body + "\n");
+    writeFileSync(join(bin, "sw_vers"), "#!/bin/bash\necho 15.5\n", { mode: 0o755 });
+    writeFileSync(join(bin, "uname"), `#!/bin/bash\necho ${arm ? "arm64" : "x86_64"}\n`, { mode: 0o755 });
+    const jq = which("jq");
+    const bash = which("bash");
+    assert.ok(jq && bash, "the test needs bash and jq");
+    symlinkSync(jq, join(bin, "jq"));
+    const xcodebuild = {
+      // The real tool's two lines, then more than a pipe holds: a reader that stops early makes a write fail.
+      works: `#!/bin/bash\ntrap '' PIPE\nprintf 'Xcode 16.4\\nBuild version 16F6\\n' || : > "${marker}"\nprintf '%1048576s\\n' '' || : > "${marker}"\n`,
+      fails: "#!/bin/bash\necho 'xcode-select: error: tool xcodebuild requires Xcode' >&2\nexit 1\n",
+    };
+    const repo = join(DESKTOP, "..", "..");
+    for (const shell of [["-e"], ["--noprofile", "--norc", "-eo", "pipefail"]]) {
+      for (const kind of ["works", "fails", "missing"]) {
+        rmSync(join(bin, "xcodebuild"), { force: true });
+        rmSync(marker, { force: true });
+        if (kind !== "missing") writeFileSync(join(bin, "xcodebuild"), xcodebuild[kind], { mode: 0o755 });
+        const output = join(dir, "github-output");
+        writeFileSync(output, "");
+        const r = spawnSync(bash, [...shell, script], {
+          cwd: repo,
+          encoding: "utf8",
+          env: { PATH: bin, GITHUB_OUTPUT: output, MACOSX_DEPLOYMENT_TARGET: PINS.minimumSystemVersion },
+        });
+        const what = `${shell.join(" ")}, xcodebuild ${kind}: ${r.stderr}`;
+        assert.equal(r.status, 0, what);
+        assert.equal(existsSync(marker), false, `${what}: xcodebuild wrote to a closed pipe`);
+        const last = r.stdout.trimEnd().split("\n").at(-1);
+        assert.ok(last.startsWith(`macOS 15.5 on ${arm ? "arm64" : "x86_64"}; runner image ? ?; Xcode `), `${what}: ${last}`);
+        assert.equal(last.slice(last.indexOf("; Xcode ") + 8), kind === "works" ? "Xcode 16.4" : "?", what);
+      }
+    }
   });
 
   it("gives every step a time limit", () => {
