@@ -879,11 +879,18 @@ processing:
     it("encryption off + coarsen: refused in words that say the details could not be read (a located photo keeps today's)", async () => {
       expect(LOCATION_REFUSAL).toBe("Location data requires encryption or locationMetadata: keep");
       const p = await project(gov("off"), false);
-      failing();
-      const h = await bulk.startBatch(p.id, folderAdapter(await photos()));
+      const src = await photos();
+      // R770 (review Minor 5): a second photo, other bytes, whose details cannot be read; IMG_0001.tif's are read and hold a location.
+      await writeFile(join(src, "IMG_0002.tif"), Buffer.concat([await readFile(join(src, "IMG_0001.tif")), Buffer.from("other")]));
+      setExifReaderForTests((path) => (path.endsWith("IMG_0001.tif") ? Promise.resolve({ GPSLatitude: 40.6892, GPSLongitude: -74.0445 }) : Promise.reject(new Error("exiftool timed out"))));
+      onTestFinished(() => setExifReaderForTests(undefined));
+      const h = await bulk.startBatch(p.id, folderAdapter(src));
       await h.done;
       const report = await bulk.batchReport(p.id, h.batchId);
-      expect(report.failures).toEqual([{ item: "IMG_0001.tif", reason: LOCATION_UNREAD_REFUSAL }]);
+      expect([...report.failures].sort((a, b) => a.item.localeCompare(b.item))).toEqual([
+        { item: "IMG_0001.tif", reason: LOCATION_REFUSAL },
+        { item: "IMG_0002.tif", reason: LOCATION_UNREAD_REFUSAL },
+      ]);
       expect(JSON.stringify(report)).not.toContain("timed out");
     });
 
