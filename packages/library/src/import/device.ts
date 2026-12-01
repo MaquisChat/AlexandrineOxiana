@@ -39,6 +39,7 @@ import type { MediaMetadata } from "../extract/types.js";
 import { NotFoundError } from "../repo/errors.js";
 import { startBatch, type BatchHandle, type BulkImportDeps } from "./bulk/run.js";
 import type { ImportSourceAdapter, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
+import { folderListing, scanRead } from "./bulk/scan-read.js";
 import { sha256File } from "./common.js";
 
 const VERSION: string = libraryVersion();
@@ -173,18 +174,19 @@ export function groupDeviceFiles(files: DeviceFile[]): DeviceGroup[] {
   return groups;
 }
 
-/** Recognized files under `root` (sorted, hidden files skipped, links to folders never followed). */
+/**
+ * Recognized files under `root` (sorted, hidden files skipped, links to folders never followed). FR-780 (R727): every
+ * read of the scan (here and below: the listing, the stat, the duplicate hash, the metadata, the type sniff) is let go at
+ * once when the scan's signal aborts (`scanRead`); the scan then stops with the stop's own reason.
+ */
 async function collect(root: string, signal: AbortSignal, note: (t: string) => void): Promise<DeviceFile[]> {
   const out: DeviceFile[] = [];
   let full = false;
   const walk = async (rel: string[]): Promise<void> => {
     if (rel.length > MAX_DEPTH || full) return;
-    let entries: Dirent[];
-    try {
-      entries = await fsp.readdir(join(root, ...rel), { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const dir = join(root, ...rel);
+    const entries: Dirent[] | null = await scanRead(signal, "stat", folderListing(dir), () => fsp.readdir(dir, { withFileTypes: true }).catch(() => null));
+    if (!entries) return;
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const e of entries) {
       signal.throwIfAborted();
@@ -197,7 +199,7 @@ async function collect(root: string, signal: AbortSignal, note: (t: string) => v
       if (!DEVICE_EXTENSIONS.has(extOf(e.name))) continue;
       const path = join(root, ...segs);
       // A link to a file is an item like any other (the engine checks where it points, R67).
-      const st = await (e.isSymbolicLink() ? fsp.stat(path) : fsp.lstat(path)).catch(() => null);
+      const st = await scanRead(signal, "stat", path, () => (e.isSymbolicLink() ? fsp.stat(path) : fsp.lstat(path)).catch(() => null));
       if (!st?.isFile()) continue;
       if (out.length >= MAX_DEVICE_FILES) {
         full = true;
@@ -215,7 +217,7 @@ async function collect(root: string, signal: AbortSignal, note: (t: string) => v
 async function readMetadata(files: DeviceFile[], signal: AbortSignal): Promise<void> {
   for (const f of files) {
     signal.throwIfAborted();
-    const media: MediaMetadata = (await extractExif(f.path)).media ?? {};
+    const media: MediaMetadata = (await scanRead(signal, "metadata", f.path, () => extractExif(f.path))).media ?? {};
     if (media.readFailed) continue;
     if (media.contentIdentifier) f.contentIdentifier = media.contentIdentifier;
     if (media.capturedAt) f.capturedAt = media.capturedAt;
@@ -239,7 +241,7 @@ async function splitDuplicates(files: DeviceFile[], signal: AbortSignal): Promis
     const byHash = new Map<string, DeviceFile[]>();
     for (const f of same) {
       signal.throwIfAborted();
-      const h = await sha256File(f.path).catch(() => `unreadable:${f.path}`);
+      const h = await scanRead(signal, "hash", f.path, () => sha256File(f.path).catch(() => `unreadable:${f.path}`));
       byHash.set(h, [...(byHash.get(h) ?? []), f]);
     }
     for (const list of byHash.values()) {
@@ -273,13 +275,13 @@ function assetMetadata(f: DeviceFile): Asset["metadata"] | undefined {
 
 const mt = (value: string) => ({ variants: [{ lang: "und", kind: "original" as const, value }] });
 
-async function scanFile(f: DeviceFile): Promise<ScanFile> {
-  const t = await fileTypeFromFile(f.path).catch(() => undefined);
+async function scanFile(f: DeviceFile, signal: AbortSignal): Promise<ScanFile> {
+  const t = await scanRead(signal, "sniff", f.path, () => fileTypeFromFile(f.path).catch(() => undefined));
   const metadata = assetMetadata(f);
   return { path: f.path, mime: t?.mime ?? "application/octet-stream", bytes: f.bytes, ...(metadata ? { metadata } : {}) };
 }
 
-async function toItem(g: DeviceGroup, researcher: string | undefined): Promise<ScanItem> {
+async function toItem(g: DeviceGroup, researcher: string | undefined, signal: AbortSignal): Promise<ScanItem> {
   const primary = g.files[0]!;
   const date = g.files.map((f) => f.capturedAt?.slice(0, 10)).find((d) => d && /^\d{4}-\d{2}-\d{2}$/u.test(d));
   const model = g.files.map((f) => f.model ?? f.device).find(Boolean);
@@ -288,7 +290,7 @@ async function toItem(g: DeviceGroup, researcher: string | undefined): Promise<S
   const creators: Creator[] = researcher ? [{ literal: researcher, role: "photographer" }] : [];
   return {
     key: primary.rel,
-    files: await Promise.all(g.files.map(scanFile)),
+    files: await Promise.all(g.files.map((f) => scanFile(f, signal))),
     referenceMetadata: { type: g.type, title: mt(title), creators, ...(date ? { issued: date } : {}) },
     referenceSource: { kind: "embedded", ref: "device" },
     ...(g.kind === "live-photo" ? { pairs: [[0, 1]] as Array<[number, number]> } : {}),
@@ -325,12 +327,12 @@ export function deviceAdapter(dir: string, opts: DeviceAdapterOptions = {}): Imp
       ctx?.total?.(groups.length + copies.length); // R392: every group and copy below is one item, known before the first
       for (const g of groups) {
         signal.throwIfAborted();
-        yield await toItem(g, researcher);
+        yield await toItem(g, researcher, signal);
       }
       // Copies last: the engine finds their bytes already imported and skips them.
       for (const f of copies.sort(byPath)) {
         signal.throwIfAborted();
-        yield await toItem({ kind: "single", type: typeOf(f.path), files: [f] }, researcher);
+        yield await toItem({ kind: "single", type: typeOf(f.path), files: [f] }, researcher, signal);
       }
     },
   };

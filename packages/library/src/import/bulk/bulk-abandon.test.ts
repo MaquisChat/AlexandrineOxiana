@@ -14,13 +14,13 @@ import { join, sep } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ImportOptionsInput, Project } from "@ao/core";
-import { buildCameraTiff, buildPdf } from "../../../../../tests/fixtures/generate.mjs";
+import { buildCameraTiff, buildPdf, tinyPng } from "../../../../../tests/fixtures/generate.mjs";
 import { buildCalibreLibrary } from "../../../tests/fixtures/refman/calibre.mjs";
 import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture.mjs";
 import { KeyRing } from "../../crypto/keys.js";
 import type { Deps } from "../../deps.js";
 import { shutdownExtractors } from "../../extract/index.js";
-import { noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../fs/source-stop.js";
+import { SourceFolderNotAnsweringError, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../fs/source-stop.js";
 import { IndexHandle } from "../../index/db.js";
 import { createIndexSink } from "../../index/sink.js";
 import { createLibrary, type Library } from "../../library.js";
@@ -30,6 +30,7 @@ import { projectDataKey } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { pendingMarkers } from "../../repo/txn.js";
 import { calibreAdapter } from "../calibre.js";
+import { deviceAdapter } from "../device.js";
 import { referenceMetadata, risAdapter } from "../refman.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { batchDirs, readJournal } from "./batch.js";
@@ -559,7 +560,9 @@ describe("the adapters' scans let go of a held read at a cancel or the lock (R72
   containsIdentifiable: false
 encryption:
   atRest: optional
-captureMethods: [manual_upload, refman_import, calibre_import, zotero_import]
+captureMethods: [manual_upload, refman_import, calibre_import, zotero_import, device_import]
+sharing:
+  locationMetadata: keep
 processing:
   metadata_lookup: []
 `;
@@ -578,7 +581,36 @@ processing:
   const risOf = (files: string[]) =>
     files.map((f, i) => `TY  - JOUR\nTI  - ${TITLES[i] ?? `Paper number ${i}`}\nAU  - Souza, Ana\nPY  - 2020\nL1  - ${f.slice(f.lastIndexOf(sep) + 1)}\nER  - \n`).join("");
 
+  /** R727: a device folder of three PNG photos of the same size (so the scan's duplicate check hashes each). */
+  async function deviceFolder(): Promise<{ dir: string; files: string[] }> {
+    const dir = join(tmp, "Camera");
+    await mkdir(dir);
+    const files: string[] = [];
+    for (const [i, n] of ["IMG_0001", "IMG_0002", "IMG_0003"].entries()) {
+      const f = join(dir, `${n}.png`);
+      await writeFile(f, Buffer.concat([tinyPng(), Buffer.from(`photo ${i}`)]));
+      files.push(f);
+    }
+    return { dir, files };
+  }
+  const device = (step: SourceStep, nth: number, which: "listing" | "file") => async (): Promise<Made> => {
+    const { dir, files } = await deviceFolder();
+    return { adapter: deviceAdapter(dir), held: [step, which === "listing" ? folderListing(dir) : files[0]!, nth], under: dir, items: 3 };
+  };
+
   const cases: Array<[string, () => Promise<Made>]> = [
+    [
+      "the run's realpath of the batch's roots (the outside-folder check, before the scan)",
+      async () => {
+        const { dir } = await pdfFolder();
+        return { adapter: folderAdapter(dir), held: ["realpath", folderListing(dir), 1], under: dir, items: 3 };
+      },
+    ],
+    ["the device adapter's listing of the folder", device("stat", 1, "listing")],
+    ["the device adapter's lstat of a photo", device("stat", 1, "file")],
+    ["the device adapter's hash of a photo (its duplicate check)", device("hash", 1, "file")],
+    ["the device adapter's metadata read of a photo (exiftool)", device("metadata", 1, "file")],
+    ["the device adapter's type sniff of a photo", device("sniff", 1, "file")],
     [
       "the folder walk's listing of the folder",
       async () => {
@@ -789,6 +821,68 @@ describe("a resume does not touch a folder with an outstanding read (R724 I2)", 
 });
 
 /**
+ * R727 (2): a fresh start, and a dry run, of a folder with a read still outstanding touch nothing of it: refused with
+ * SourceFolderNotAnsweringError before any read; no batch is made, no journal written.
+ */
+describe("a start or a dry run does not touch a folder with an outstanding read (R727)", () => {
+  /** A batch of project `p` cancelled while alpha's hash is held: the folder has an outstanding read. */
+  async function stuckFolder(p: Project) {
+    const { dir, files } = await pdfFolder();
+    const hold = holdAt("hash", files[0]!);
+    const h = await start(p, dir);
+    await within(hold.reached, 30_000, "the hash to be held");
+    h.cancel();
+    expect((await within(h.done, 30_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceReadsOutstandingUnder(dir)).toBeDefined();
+    return { dir, hold };
+  }
+  const callsUnder = (dir: string) =>
+    fsCalls.made.filter((c) => {
+      const at = c.slice(c.indexOf(" ") + 1);
+      return at === dir || at.startsWith(`${dir}${sep}`);
+    });
+
+  it.each([["a new batch", "start"], ["a dry run", "dry"]] as const)("%s of the folder while its read is outstanding is refused with SourceFolderNotAnsweringError, with no file-system call under the folder and nothing made; once it answers, it imports", async (_name, how) => {
+    const p = await project();
+    const { dir, hold } = await stuckFolder(p);
+    const q = await project();
+    fsCalls.made = [];
+    fsCalls.on = true;
+    let err: unknown;
+    try {
+      err = await (how === "start" ? bulk.startBatch(q.id, folderAdapter(dir)) : bulk.dryRun(q.id, folderAdapter(dir))).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    } finally {
+      fsCalls.on = false;
+    }
+    expect(err).toBeInstanceOf(SourceFolderNotAnsweringError);
+    expect(callsUnder(dir)).toEqual([]);
+    expect(await bulk.listBatches(q.id)).toEqual([]);
+    expect(repo.listSourceIds(q.id)).toEqual([]);
+    expect(hold.released()).toBe(false);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the abandoned hash to settle");
+    // Once it answers, the same call reads the folder (the instrument sees those calls) and imports.
+    fsCalls.made = [];
+    fsCalls.on = true;
+    try {
+      if (how === "dry") expect((await bulk.dryRun(q.id, folderAdapter(dir))).items).toBe(3);
+      else {
+        const r = await within((await start(q, dir)).done, 60_000, "the new batch");
+        expect(r.state).toBe("finished");
+        expect(r.counts.created + r.counts.needsReview).toBe(3);
+      }
+    } finally {
+      fsCalls.on = false;
+    }
+    expect(callsUnder(dir).length).toBeGreaterThan(0);
+  }, 120_000);
+});
+
+/**
  * R724 I3: a suspend the service withdraws (`handle.resume()`, a library move that was refused) leaves nothing armed:
  * a copy already in flight keeps the stop it started with until it ends, but every copy that starts after the
  * withdrawal runs with no stop, so a file that is merely silent (a cloud file still being fetched) is never cut.
@@ -952,9 +1046,12 @@ describe("the reads of the run, each pinned (R724 M1–M5)", () => {
     const later = join(b, "later.pdf");
     await writeFile(later, await buildPdf({ title: TITLES[0]!, author: "Ana Souza", lines: ["x."] }));
     // Adapters with no roots of their own (the run's check of the batch's folders does not apply): the per-file check does.
-    const adapterOf = (items: ScanItem[]): ImportSourceAdapter => ({
+    // The later batch names another folder as its own (R727 refuses a START whose own folder has a read outstanding).
+    const other = join(tmp, "Other");
+    await mkdir(other);
+    const adapterOf = (items: ScanItem[], location = media): ImportSourceAdapter => ({
       kind: "folder",
-      location: media,
+      location,
       async *scan(signal) {
         for (const it of items) {
           signal.throwIfAborted();
@@ -970,7 +1067,7 @@ describe("the reads of the run, each pinned (R724 M1–M5)", () => {
     expect(sourceFolderOutstanding(join(b, "x.tif"))).toBe(true);
     // A later item in B (the second photo's folder), while the read is still outstanding: refused before it is read.
     seen = [];
-    const h2 = await start(p, adapterOf([{ key: "later", files: [{ path: later, mime: "application/pdf", bytes: 1 }] }]));
+    const h2 = await start(p, adapterOf([{ key: "later", files: [{ path: later, mime: "application/pdf", bytes: 1 }] }], other));
     const r = await within(h2.done, 30_000, "the later batch to stop");
     expect(r.state).toBe("failed");
     expect(seen.filter(([, x]) => x.startsWith(`${b}${sep}`))).toEqual([]);

@@ -104,6 +104,7 @@ import {
   recoveryPendingProjects,
 } from "../../repo/repo.js";
 import { activeTemp } from "../../tmp-registry.js";
+import { folderListing } from "./scan-read.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
 import { LOCATION_REASON, MANUAL_UPLOAD_CATEGORY, candidateKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
@@ -1039,11 +1040,12 @@ class Run {
       // R379 (ii): the report says once that title searches were withheld because the project holds identifiable data.
       if (this.lookup.policy && !this.lookup.titleSearchAllowed && providerAllowed(this.lookup, "openalex")) this.note(TITLES_WITHHELD_NOTE);
       if (this.adapter.viewingProxies) this.policyMode = (await projectPolicyOrDefault(this.repo, this.projectId))?.sharing.locationMetadata ?? "strip";
-      this.outside = await OutsidePolicy.create(
-        this.adapter.roots,
-        [join(repoLibrary(this.repo).root, ".tmp", this.workName), ...(await approvedFolders(repoLibrary(this.repo)))],
-        this.rec.secret,
-        this.rec.outsideApprovals ?? [],
+      // FR-780 (R727): the realpath of the batch's roots and of the approved folders is one read before the scan, let go at
+      // once at a cancel or the lock (registered under each of those folders when given up).
+      const allowedFolders = [join(repoLibrary(this.repo).root, ".tmp", this.workName), ...(await approvedFolders(repoLibrary(this.repo)))];
+      const roots = this.adapter.roots;
+      this.outside = await this.read("realpath", [...(roots ?? []), ...(roots ? allowedFolders.slice(1) : [])].map(folderListing), () =>
+        OutsidePolicy.create(roots, allowedFolders, this.rec.secret, this.rec.outsideApprovals ?? []),
       );
       this.inLibrary = await libraryFileTest(this.repo, join(repoLibrary(this.repo).root, ".tmp", this.workName), this.rec.source.kind);
       if (this.adapter.incremental) {
@@ -2776,6 +2778,9 @@ export async function startBatch(
   const id = newId();
   active.add(id);
   try {
+    // FR-780 (R727): a folder of the batch with a read still outstanding is not touched at all (not even the realpath and
+    // stat of the check below): the start is refused before anything is read, and no batch is made.
+    if (sourceFoldersNotAnswering(adapter)) throw new SourceFolderNotAnsweringError();
     await refuseLibrarySource(deps.repo, adapter);
     const { approveOutside, ...options } = acceptOptions(input);
     deps.repo.getProject(projectId); // NotFoundError for an unknown project, before its disk is asked
@@ -3086,6 +3091,8 @@ export async function dryRun(
   const lockStop = repo.lockStopOf(projectId);
   const locked = () => new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
   if (lockStop.aborted) throw locked();
+  // FR-780 (R727): as a start: a source folder with a read still outstanding is not touched; refused before any read.
+  if (sourceFoldersNotAnswering(adapter)) throw new SourceFolderNotAnsweringError();
   await refuseLibrarySource(repo, adapter);
   await dryRunPolicy(repo, projectId, adapter.kind);
   const dedupe = new BatchDedupe(deps.index.db, projectId, (id) => hasSource(repo, projectId, id));
