@@ -193,3 +193,170 @@ None changed in what they assert. `import/zotero-sync.test.ts` gains a `vi.mock(
 - `git status --short`: empty.
 
 Not run: every other file that imports `repo/io.ts` (nearly the whole engine) — the coordinator's full run covers them.
+
+## Fix round (R778)
+
+A fresh implementer, on `r21-a-engine` from ce8bbf7. One commit per finding; not pushed. File:line are at the head of
+this round.
+
+### I1 — the same-file relink test can fail (commit bdeaa71)
+`packages/library/src/reconnect.test.ts` ≈ :1197: `relinkSeams.awaitingTurn` now releases the first relink only on the
+SECOND ask (`if (++asks === 2) releaseFirst()`); the first relink's own ask no longer releases it. **Proved:** with
+`relinkMissing`'s queue replaced by `fn => fn()` the test failed (`expected 2 to be 1`, two copies); restored, it
+passes. (The mutation was made with the editor and undone the same way; nothing refused.)
+
+### I3 — Check library and relink by the one rule (commit b4741f3)
+`reconnect.ts:456` (`expectedFiles`): `if (!maySourceFolder(name)) continue;` in place of the dot skip; a file in
+`Sources/` holds no record (`readSource` → `readSourceRecord`, ENOTDIR → null). **Test** (`reconnect.test.ts:1241`, "R778
+I3 … a missing file of a source whose folder name begins with a dot is found missing by the check and relinked"): a
+source folder renamed `.hand-made` (record rewritten), a `.DS_Store` beside it; the check sees 3 files and no error;
+with the file removed it is in `missing`; `relinkMissing` restores it (`relinked: 1`). Failed first: `expected 2 to be
+3` (the dotted source not checked).
+
+### I2 — a relink's copy obeys the write queue's rules for a silent drive (commit 3f13c6a)
+- `repo/repo.ts:1599` `sourceReadTurn(repo, projectId)` (package-internal, not in `repo/index.ts`): a write-queue turn
+  (re-entrant as `writeQueueTurn`) whose `fn` receives the turn's stop (`core.turnStop()`) and runs under
+  `withSourceWaitReport(core.sourceWaitReport(projectId))` — exactly what `runMutation` gives a change.
+- `reconnect.ts:1181` each copy back takes `sourceReadTurn(repo, f.projectId)`; `copyBack` (:1352–1354): right before
+  the copy (after the `beforeCopy` seam), a stop already asked lets go at once (`SourceAbandonedError`, step "copy")
+  and a folder with a read let go and not yet answered is not read again (`SourceFolderNotAnsweringError`); the copy is
+  `copyFileAtomic(src, staged, { mode, stop })`, so inside it the turn's stop arms the 30 s stall rule (counted from the
+  last answer), nothing is given up without a stop, a source that answers is never cut, and 30 s of silence is reported
+  to the turn (`sourceWait()`; "Stop waiting" → `stopSourceWait` asks the turn to end). A copy let go leaves nothing:
+  `copyFileAtomic` removes its temporary file, `copyBack`'s `finally` the staged name and the leftovers; the intent mark
+  is removed at the end because nothing was copied.
+- `reconnect.ts:1217–1220` the outcome: a copy let go, or a folder not answering → warning
+  `<path>: The folder did not answer. Try again when it is reachable.` (`FOLDER_NOT_ANSWERING_TEXT`, the attach's
+  sentence; no new sentence); a copy let go because its OWN encrypted project was locked → skipped `project-locked`
+  (as attach says "locked", and as a locked project's files already are, R35/R404) — `lockedOwn` :1261.
+- **Not given a stop, by design:** the verify (`hashStream` of the STAGED copy and of an existing target) reads the
+  library's own disk, not the source (as the copy's own write is not the source's silence, R735 3). The search's
+  stats and hashes of candidates run OUTSIDE any turn (they never held the queue), as before.
+- **Tests** (new file `packages/library/src/relink-source-stop.test.ts`; seams `sourceTest.before("copy")`, a manual
+  `sourceTest.clock`, a virtual `sourceTest.waitClock`; every hold released at the test's end and before any close):
+  1. a lock (of another, encrypted project) asked while the relink's copy is held → the lock waits, one limit armed;
+     fired → the lock completes, the relink answers the folder sentence, no file, no `.tmp-` anywhere, no mark, the read
+     still held — **failed first** `expected +0 to be 1` (no limit armed);
+  2. the same with the library's close — **failed first** `expected +0 to be 1`;
+  3. 30 s of silence → `sourceWait()` = `{ projectId, path: <the outside file>, stopping: false }`, nothing armed;
+     `stopSourceWait(id)` → true, `stopping: true`, the limit armed; fired → the folder sentence, the wait ended
+     "given-up" — **failed first** `expected [] to have a length of 1` (no report);
+  4. a lock asked in the turn before the copy (from the `beforeCopy` seam) → let go at once: nothing of the file read,
+     no limit armed, the lock completes — failed under the mutation "no pre-copy check" (`relinked: 1`);
+  5. a copy let go because its own encrypted project was locked → `project-locked` — failed under the mutation "no
+     `lockedOwn`" (a warning instead);
+  6. (POSIX) a source that answers every 29 s through a FIFO (both clocks one virtual clock), a lock asked meanwhile →
+     never reported, never cut, `relinked: 1`, the lock completes after. A guard: it passed before the mend too (there
+     was no stop at all then).
+- Guard files run untouched: `fs/atomic-abandon.test.ts` 10, `repo/copy-abandon.test.ts` 9, `fs/source-stop.test.ts`
+  12, `fs/source-wait.test.ts` 15, service `source-wait.test.ts` 16 — all passed.
+
+### M5 — a file directly in `Projects/` is not a project (commit bf4fdc7)
+- `repo/io.ts:51` `readEntryRecord` (readMaybe with ENOTDIR → null; `readSourceRecord` :43 now delegates to it);
+  `repo/state.ts:573` `loadProjectFolder` reads `project.json` through it: an entry that is not a folder holds no
+  project and is skipped silently.
+- `index/changes.ts:40` `listProjectEntries` (the walk of "Rebuild library from folder", "Check library", relink and
+  `indexUnlockedProject`): ENOTDIR is "not a project folder", like ENOENT — it was an error row for each stray (probe).
+- **Test** `repo/stray-files.test.ts` (new): `Icon\r`, `notes.txt`, `.DS_Store` and a symbolic link to a file
+  directly in `Projects/`, the three files also in the library's folder; the library opened again by another handle:
+  read-write, both projects (one plain, one encrypted) listed, a source read, no integrity warning, a governed change
+  (a new source with a file) made and readable; the rebuild's `errors: []` and the check's `errors: []`; the strays
+  left as they were. **Failed first:** `ENOTDIR … Projects/Icon\r/project.json` (the open threw); with the loader
+  mended and `listProjectEntries` not, `expected { … } to match object { errors: [] }`.
+
+**What a stray file does elsewhere (probe with real files, `Icon\r`, `notes.txt`, `.DS_Store`, plain and encrypted
+project; the probe file removed after):**
+
+| Where | Before this round | Now |
+|---|---|---|
+| directly in `Projects/` | open THREW ENOTDIR (`Icon\r`, `notes.txt`, a link to a file; `.DS_Store` skipped by its dot) — the library did not open; rebuild and Check library: one error row per stray | skipped silently: opens, lists, changes; rebuild and check: no error (mended) |
+| directly in the library's folder | nothing (opens, lists, changes) | unchanged |
+| a project's own folder, beside `Sources/` | nothing: opens, both projects listed, sources read, changes made, rebuild 0 errors, check 0 errors | unchanged (not mended: nothing breaks) |
+| `Sources/<source>/`, beside `original/` | nothing: the same (a source update with the stray there too) | unchanged (not mended) |
+| directly in `Sources/` | mended by FR-792 (open) and I3 (check) | — |
+
+Read, not changed (they do not stop a library, a project or a source list from loading): `retention.ts:1338` counts
+ENOTDIR as "not there" (`ENOENT_LIKE`); `restore-record.ts:191`, `move.ts:499` and `attention.ts` `someFolderUnidentified`
+look only at folders (`lstat … isDirectory`); `attention.ts` `projectFolders` swallows any failure per entry.
+
+### M2 — an unreadable stored snapshot is "not-checked" (commit dbef04d)
+`capture/profile-capture.ts` ≈ :1119–1129 (`recordEdit`): the read of the latest stored platform-metadata snapshot is
+in a `try`: a lock (`isLockedRefusal`: `readAny` already turns a wiped key into `ProjectLockedError`) is let through;
+any other failure → `"not-checked"` (counted as `editsNotChecked`, "1 possible edit could not be checked …" in the
+run's report); a missing file is still `"unchanged"`. **Test** (`capture/profile-capture.test.ts:386`): the stored
+snapshot replaced by a folder (EISDIR — the stand-in for a damaged sealed file, a permission, an evicted cloud file,
+since the tests run as root), the listing showing an edit → `status: "completed", edited: 0, editsNotChecked: 1`, no
+snapshot added. **Failed first:** the run threw `EISDIR: illegal operation on a directory, read`. The lock path is
+covered by reading (the catch rethrows `isLockedRefusal`), not by a new test.
+
+Row for FR-700's table:
+
+| Reader | Locked mid-read, before | Called by | What was then said or decided | Now |
+|---|---|---|---|---|
+| `recordEdit`'s read of the stored snapshot (`profile-capture.ts` ≈ :1119, through `readJson`/`readAny`) | before FR-700: anything → undefined → "unchanged"; after FR-700 (as built): a lock → `ProjectLockedError`, ANY other failure thrown — the whole profile run ended | the profile run (`:837`, no catch) | one unreadable snapshot ended the run | a lock → `ProjectLockedError` (the run's existing locked ending); another failure → `"not-checked"`, the run goes on; missing → "unchanged" as before |
+
+### M4 — changes outside a request publish their failed undo (commit ef2e202)
+`apps/library-service/src/state.ts`: `publishIfWarningsChangedQuietly()` (≈ :2217, `publishIfWarningsChanged` in a
+try) is called (1) at the end of every work in the background registry, `startWork`'s `finally` (≈ :577–581) — captures
+(`state.ts` "capture"), downloads, transcriptions, look-ups again, backups, rechecks, retries, the index; (2) at each
+status push of a watched folder (`watchDeps` `onStatus`, ≈ :1262–1266: a file brought in or refused changes the
+folder's status; pushes are coalesced, the last always sent); (3) `routes/zotero-sync.ts:281` at the end of each link of
+a Zotero sync, automatic (the scheduler's runs go through this same door) or started by the button (which runs in the
+background after the route answers). A bulk import already published at its end (`followBatch`). Nothing is published
+when the warnings did not change. **Test** (`server.test.ts:3265`, through the registry's seam `startWork`): a change
+in background work whose audit entry and undo fail → after the work ends the last `library.state` holds
+`rolled-back-incomplete-write` `try-again`; a second work with no change publishes nothing more. **Failed first**
+(`expected undefined to match object`), and again with the `startWork` call commented out. The Zotero sync and watched
+folders are covered by reading (the same call at their end), not by their own test.
+
+### M1 — the encrypted project's dotted source (commit 3246584)
+`index/index.test.ts:796` (in "fix round 2"): an unlocked encrypted project's source folder renamed `.hand-made`, a
+`.DS_Store` in its `Sources/`; the project purged from the index and loaded again with `indexUnlockedProject` →
+`{ indexed: 1, errors: [] }`, found by search unlocked. **Seen failing** with `sink.ts:45` put back to
+`startsWith(".")` (`indexed: 0`); passes with the shared rule. No product change.
+
+### M3 — the cap's time bound on CPU time (commit 8d697a9)
+`index/annotations-cap.test.ts` `measure` (≈ :101–125) also returns `cpuMs` (`process.cpuUsage()` before and after
+the synchronous call); the assertion (≈ :244) is `m.cpuMs < TIME_LIMIT_MS` with a comment saying why; the elapsed time
+is still logged; the memory assertion unchanged. Run three times in a row (load average ≈ 2 then): 6/6, 6/6, 6/6.
+Left as they were (not named): the N1 and N5 search tests in the same file (:159, :220–221) still bound elapsed time.
+
+### Researcher-visible sentences
+None new. Reached newly: "The folder did not answer. Try again when it is reachable." (as `<path>: <sentence>` in a
+relink's warnings, the form every per-file relink warning already has).
+
+### Existing tests changed
+- `reconnect.test.ts` "two relinks of the same file started together …" — the release on the second ask only (I1).
+- `index/annotations-cap.test.ts` "R161 (b) … memory and time per write stay within the limits" — the time bound is on
+  CPU time (M3).
+No other existing test changed; the new tests are added beside them.
+
+### NEEDS A RULING
+None.
+
+### Found that the brief did not expect
+- `listProjectEntries` reported each stray file in `Projects/` as an error row of the rebuild and of Check library;
+  mended with M5 (same rule, same commit).
+- A relink let go BEFORE its copy because another project's lock or the close was asked in its turn says the folder
+  sentence too, as the ruling has it, though that folder was not read; inside the copy the sentence is always true (30 s
+  of silence after the stop).
+- After a relink's copy is given up, the same relink can still hash a NEW candidate in that folder while searching for
+  a later missing file (outside any turn, so it holds only that relink, as before this batch); a copy from that folder
+  is refused at once (`sourceFolderOutstanding`).
+
+### The runs (single files, `nice -n 10`; last summary line)
+- Typecheck `@ao/library`: clean; `@ao/library-service`: clean.
+- `@ao/library`: `reconnect.test.ts` 61 passed; `relink-source-stop.test.ts` 6 passed; `fs/atomic-abandon.test.ts` 10;
+  `repo/copy-abandon.test.ts` 9; `fs/source-stop.test.ts` 12; `fs/source-wait.test.ts` 15; `repo/stray-files.test.ts` 1;
+  `index/index.test.ts` 60; `index/rebuild-interrupted.test.ts` 13; `capture/profile-capture.test.ts` 65;
+  `index/annotations-cap.test.ts` 6 (three times); `integrity-confirm.test.ts` 5; `integrity-confirm-batches.test.ts` 7;
+  `repo/review-held.linked.test.ts` 6; `repo/kept-warnings.test.ts` 13; `find/runner.linked-missing.test.ts` 62;
+  `repo/repo.test.ts` 63; `repo/source-wait-stop.test.ts` 9; `repo/lock-stop.test.ts` 5; `repo/key-read-race.test.ts` 32
+  — all passed.
+- `@ao/library-service`: `source-wait.test.ts` 16; `server.test.ts` 168 passed | 1 skipped (the root-only `skipIf`);
+  `zotero-sync-routes.test.ts` 43; `watched-folders-routes.test.ts` 59; `zotero-sync-scheduler.test.ts` 43;
+  `capture-queues.test.ts` 33; `downloads-routes.test.ts` 47; `lock-during-zotero.test.ts` 15; `open-library.test.ts` 26;
+  `integrity-progress.test.ts` 4; `event-errors.test.ts` 12; `source-stops.test.ts` 18 — all passed.
+- `repo/lock-mid-read.test.ts`, run once at the end, alone (`--testTimeout 2400000`): Test Files 1 passed, Tests 44
+  passed (44), Duration 1311 s.
+- `git status --short`: empty. Head 8d697a9.

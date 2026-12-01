@@ -187,3 +187,38 @@ Head commit **9ed42e1** `feat(service): a library whose folder is gone is notice
 - `src/zotero-sync-routes.test.ts`: Test Files 1 passed (1)  Tests 43 passed (43)
 - `src/zotero-sync-scheduler.test.ts`: Test Files 1 passed (1)  Tests 43 passed (43)
 - `src/zotero-web-resume.test.ts`: Test Files 1 passed (1)  Tests 2 passed (2)
+
+## Fix round (R789)
+
+Fresh implementer, branch `r21-t5-gone-service`, worktree `.claude/worktrees/kg-1-look`, on 9ed42e1. Three commits: 37c7f19 (I1), 72d5a46 (Minor 1), **097d16b** (Minor 2, head). Not pushed. `git status --short` empty.
+
+**Methods touched (for the merge), all in `apps/library-service/src/state.ts`:** `folderGone` (and its doc comment), `stopSessionWork` (two lines at its top, its doc comment, plus a new private field `sessionWorkStopped` declared just above it), `activate` (a guard at its top). `closeLibrary`'s body and `onFolderBack` are NOT touched; nothing else moved. Tests only in `library-gone.test.ts`.
+
+### I1: no key comes back while the folder is gone (37c7f19)
+- `state.ts:2255-2258` `folderGone`: the lock loop now runs over EVERY encrypted project (`const encrypted = …`), so a lock is asked for a locked project too, and an unlock in flight is overtaken (R435 a, R443 a). `projectsLocked` is set only if one of them `isUnlocked` at that moment (as ruled).
+- Test `library-gone.test.ts:396` "R789 I1: an unlock in flight when it goes is overtaken …": the sealed project locked; `s.repo.unlockProject` wrapped so the unlock request is held past `requireSession` with its lock count noted (R443 a) before the engine's unlock runs; two gone answers; release. Asserts: 423 `PROJECT_LOCKED`, key not in the ring, project locked, the one frame `{ lockWaiting: false, gone: true }` (no `projectsLocked`). **Failed first** with `{"unlocked":true}: expected 200 to be 423` (the reviewer's finding reproduced). The hold is at the service's call into the engine, not inside the key derivation (the engine has no seam there); it is the same overtake the reviewer's probe exercised.
+- Test `:434` "R789 I1: an unlock asked while it is gone answers 503 LIBRARY_OFFLINE with S6; no key in the ring". **Passed first** (a guard: `requireSession` already refused it in 9ed42e1); it pins the error body `{ code: "LIBRARY_OFFLINE", message: S6, reason: "offline" }`.
+- The overtaken unlock answers with the lock's existing 423 ("This project is locked…"), not S6 (the reviewer's optional point; not ruled, not done).
+
+### Minor 1: the stop runs once (72d5a46)
+- `state.ts:1624-1625` new `private readonly sessionWorkStopped = new WeakSet<Session>()`; `:1635-1636` at the top of `stopSessionWork`: a session already stopped returns `{ paused: [] }` at once, otherwise it is noted and the steps run. `closeLibrary` unchanged (it still awaits the gone stop, then calls `stopSessionWork`, which now returns at once). Test 13 (`["gone", "close"]`) passes unchanged.
+- Test `:642` "R789 Minor 1: a close after the folder went runs the stop's steps once and answers promptly …": service with `closeGraceMs: 600_000`; spies on `beginClosing` and `zoteroSync.stopScheduler`; gone, settled; then work tracked that never ends (released in `onTestFinished` and before close); `POST /libraries/close` within 20 s → 200; each step counted once. **Failed first**: "the close did not happen within 20000 ms".
+
+### Minor 2: an offline session's work is not started again (097d16b)
+- `state.ts:1212-1216` top of `activate`: if `this.libraryFolderWatches.get(s.lib)?.gone`, `publishState()` and return (no listeners, Bulk Import, Find, worker attach, disk cache, backup/look-up-again timers or Zotero scheduler started).
+- Test `:666` "R789 Minor 2: the folder goes during a move that is then not made …", through the move's own seam `beforeExecuteMove` (held, then throws "the destination went away" → the route's "Not moved" path → `activate`). The folder found gone during the hold; spies on `startBackupScheduler`, `startLookUpAgainTimer`, `startFind`, `zoteroSync.startScheduler`, `http.setDiskCache` set after the gone stop settled; none is called; the session is the same, read-only offline, gone; a `library.state` is published. **Failed first**: `expected "startBackupScheduler" to not be called at all, but actually been called 1 times`. (A first version checked the published state's count synchronously and failed once in nine runs: `publishState` publishes in the background; it now waits for it with `until`. Amended into the same commit.)
+- Left, not ruled: on that same path the route then calls `resumeBatches(paused)` and `restartStoppedWork()` (`routes/libraries.ts:396-397`) on the offline session. Batches paused by the move's quiesce would resume and fail on the offline handle rather than stay in `pendingResume`. Outside the methods I may touch; worth a line in T6 or a later fix.
+
+### Minor 4: the "nothing written" check can fail (no code change, no commit)
+Two scratch mutations in `folderGone`, each run on test 3 alone and then reverted with `git checkout -- apps/library-service/src/state.ts`:
+1. A write through the open index into the renamed folder (`s.index?.db.exec("CREATE TABLE IF NOT EXISTS planted_mutation (x)")`): test 3 failed at `library-gone.test.ts:354`, the snapshot of the renamed folder (`expected [ '.cache/', …(17) ] to deeply equal …`).
+2. A write at the old place (`mkdir(<root>/.tmp, { recursive: true })`, as the marker would): test 3 failed at `:355` (`promise resolved "Stats{…}" instead of rejecting`).
+Both places a write could land are covered; the test is unchanged.
+
+### Minor 3: not mine (T6).
+
+### Runs (each file alone, `nice -n 10`)
+- `library-gone.test.ts` three times in a row on the head: Tests 18 passed (18) ×3 (and 3 more full runs while finding the flake above: 18/18 each).
+- `library-folder` 15 passed; `close-during-attach` 14 passed; `source-stops` 18 passed; `source-wait` 16 passed; `open-library` 26 passed; `lock-during-change` 3 passed; `lock-during-lookups` 8 passed; `lock-during-zotero` 15 passed; `lock-clears-import-memory` 15 passed; `move-finish` 48 passed; `server` 166 passed | 1 skipped (167).
+- `pnpm --filter @ao/library-service typecheck`: clean.
+- (The service has no `key-lock*` test file; `key-lock-race.test.ts` is the engine's, untouched by this round. The lock-* files above are the service's key-lock tests.)
