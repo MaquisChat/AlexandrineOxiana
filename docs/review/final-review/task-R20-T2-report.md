@@ -103,3 +103,65 @@ None.
 `git status --short` is empty, and nothing is left under `/tmp`.
 
 **Permission check:** one command was refused by the safety check: an `rm` of a backup file whose path resolved to `/sources.ts.bak`. It was not run. I redid the mutation with the backup in the session scratchpad, and then removed that copy.
+
+## Fix round (R752)
+
+Head **1081a8a** (one commit on d163ee9). Not pushed; `git status --short` is empty.
+
+- **I1 — the pending-lock rule is now pinned by a test.**
+  - `virtualWaitClock.setTimeout` now stores `AsyncResource.bind(fn)` (`source-wait.test.ts:105`), so each timer runs in the context it was armed in, as a real timer does.
+  - With only that change, **the twelve earlier tests passed unchanged.** That is no finding: none of them begins a silence after a lock was asked.
+  - New test (:455) "R752 I1: a lock asked before the silence: the wait begins with no folder". The lock is asked 1 s into the copy, so a 29 000 ms limit is armed. Then `advance(SOURCE_STALL_MS)`. The wait begins `{ stopping: true }` with no folder, in the event, in the frame of a stream opened earlier, in the first `library.state` of a stream opened after, and in `libraryState()`. The clock then fires and the attach answers "locked".
+  - **Mutation check:** with the `lockStopOf(...).aborted` clause removed (before M4) the test FAILED (the view had five fields). The same holds with the `lockPending` clause removed after M4. Both mutations were restored.
+- **M3 — both stops are answered during a move.**
+  - `server.ts:149-159`: `POST /libraries/source-wait/stop` and `POST /projects/:id/attach/stop` are added to `WRITES_NOTHING`.
+  - The list already held three entries: `POST /settings/your-library/derive`, `POST /settings/your-library/test` and `POST /settings/search-sources/:group/:id/test`.
+  - These routes are also not counted as changes in flight, so they never hold a move up.
+  - Neither route writes anything. One calls `repo.stopSourceWait`, which aborts the running turn's stop. The other calls `AbortController.abort()` on a drop's stop. Neither writes a file, a setting, an audit line or a log line. The change they end is taken back through its existing path, which records nothing.
+  - Test (:622): `state.moving = true`, as server.test/device-notices do. With an unknown id, both routes answer `{ stopped: false }`. With a live wait and a live drop, both answer `{ stopped: true }`. Afterwards the attach answers with the folder sentence. It FAILED first with 503 `MOVE_IN_PROGRESS`.
+- **M4 — the view only reads.**
+  - The engine gains `lockPending(core, projectId)` (`packages/library/src/repo/projects.ts:629-635`): `pendingLocks.has(pid) && encrypted`. It is exposed as `Repo.lockPending` (`repo.ts:255-258`), and the service uses it (`state.ts:2059-2061`).
+  - New `packages/library/src/repo/lock-pending.test.ts`, 3 tests, which FAILED first ("lockPending is not a function"):
+    - a project never locked answers false and creates no `lockStops` entry;
+    - an encrypted project with its key answers true between the lock's request and its end, false after, and nothing is created;
+    - a project that is not encrypted answers false while its lock waits.
+  - This is the only change to `packages/library`.
+- **M5 — no made-up name.** `sourceWaitView` returns null when the project is not in the list (`state.ts:2044-2051`, with a comment on when it can happen). The event then says `{ wait: null }`, and `library.state.sourceWait` is null.
+  - Test (:488), at the smallest seam: `vi.spyOn(repo, "listProjects")` returns `[]` during the wait. No view is sent and "a project" appears nowhere; once restored, the view comes back. It FAILED first (the view was sent).
+- **M2 — the close's sentence with an `attachId` is asserted.**
+  - Test 11's attach item is now checked exactly: `cancelled` with `attachClosedSentence(FILE)`.
+  - New test (:654): the library closes while file 1's hash is held, two files, WITH an `attachId`. Both come back `cancelled` WITH the close's sentence.
+  - Both pass on the existing code. The behaviour was already right, so these tests pin it; they did not fail first.
+- **M1:** `state.ts:1184-1186` gets a comment that the guard is defensive only (`closeLibrary` unsubscribes first, and says "no wait" itself, once).
+- **M6:** `state.ts:2065-2066` gets a comment that the check is lexical and that no case reaches a difference today.
+
+**Existing tests changed:**
+- `source-wait.test.ts`: the clock is bound (I1), and test 11's assertion is tightened from `toMatchObject` to an exact `reason` (M2).
+- No other existing test changed.
+
+**Runs (last summary lines).**
+
+`source-wait.test.ts`: 16 passed (16), five times.
+
+Service tests:
+
+| File | Result |
+|---|---|
+| source-stops | 18 passed |
+| close-during-attach | 14 passed |
+| attach-asked-to-wait | 1 passed |
+| streams | 3 passed |
+| server | 160 passed, 1 skipped |
+| open-library | 26 passed |
+| move-finish | 48 passed |
+| watched-folders-routes | 59 passed |
+| lock-clears-import-memory | 15 passed |
+| ui-only-routes | 128 passed |
+| device-notices | 17 passed |
+| library-audit | 11 passed |
+
+The other service tests that touch a move: capture-queues 31, downloads-routes 46, fieldwork-governance 23, find-routes 47, transcription-jobs 40, transcription-list-routes 24, zotero-sync-routes 43, zotero-sync-scheduler 43, all passed.
+
+`@ao/library`: repo/lock-pending 3, repo/lock-stop 5, repo/key-lock-race 11, repo/source-wait-stop 9, all passed.
+
+Typecheck of `@ao/library` and `@ao/library-service`: clean.
