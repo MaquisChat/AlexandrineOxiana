@@ -14,7 +14,28 @@ export const BASE = "http://127.0.0.1:4318";
 export const TOKEN = "t".repeat(40) + "-task34e";
 export const url = (path: string) => `${BASE}${path}`;
 
-export const server = setupServer();
+/**
+ * FR-783 (R735 ruling 4 i): the app's screens all listen to GET /events (the App-level notice): by default the stream
+ * opens and stays open and silent until the page lets it go.
+ */
+export const server = setupServer(
+  http.get(url("/events"), ({ request }) => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        const end = () => {
+          try {
+            c.close();
+          } catch {
+            // already cancelled by the reader
+          }
+        };
+        if (request.signal.aborted) end();
+        else request.signal.addEventListener("abort", end, { once: true });
+      },
+    });
+    return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
+  }),
+);
 
 export function useMsw(): void {
   beforeAll(() => server.listen({ onUnhandledRequest: "error" }));

@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { App, ROUTES } from "./App";
 import { navigate, PATHS } from "./navigation";
 import { DEFAULT_APPEARANCE } from "./theme/appearance";
-import { BASE, libraryHandlers, PROJECTS, server, TOKEN, url, useMockService } from "./test/service";
+import { n1Text, stopWaitingName } from "./components/SourceWaitNotice";
+import { BASE, CURRENT_RW, libraryHandlers, PROJECTS, server, sse, TOKEN, url, useMockService } from "./test/service";
 
 const PID = "01890a5d-ac96-774b-bcce-b302099a8057";
 
@@ -246,5 +247,24 @@ describe("the app's one router (R118)", () => {
     expect(fireEvent.drop(field, { dataTransfer: { types: ["Files"], files: [] } })).toBe(false);
     expect(fireEvent.drop(document.body, text)).toBe(false);
     field.remove();
+  });
+});
+
+describe("the notice that saving waits on a silent file (FR-783)", () => {
+  it("the notice shows on the About screen", async () => {
+    const wait = { id: "w-1", projectId: "p2", project: "Clinic interviews", folder: "Fieldwork audio", stopping: false };
+    server.use(
+      ...appearance(),
+      http.get(url("/events"), () => sse([{ type: "library.state", data: { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: {}, sourceWait: wait } }])),
+    );
+    at(`${PATHS.about}?project=p1`);
+    render(<App service={service} />);
+    const stop = await screen.findByRole("button", { name: stopWaitingName("Clinic interviews") });
+    const notice = stop.closest('[role="status"]')!;
+    expect(notice.firstElementChild?.textContent).toBe(n1Text("Clinic interviews"));
+    // At the top of the screen, above "Back to library".
+    const back = screen.getByRole("link", { name: "Back to library" });
+    expect(notice.compareDocumentPosition(back) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(document.activeElement).toBe(document.body);
   });
 });

@@ -207,3 +207,19 @@ export const IN_LIBRARY_TEXT = {
   /** R379 (FR-A14): a reference export's destination (BibTeX, RIS, CSL-JSON) is never written inside the library. */
   exportFile: "That place is inside this library's own folder. Choose a place outside the library.",
 } as const;
+
+/**
+ * FR-783 (R735): a change that waits on a file whose folder has not answered for more than 30 seconds, as the service
+ * says it — the event `source.wait` (`{ wait: SourceWaitView | null, ended?: "given-up" }`) and `library.state`'s
+ * `sourceWait` (the same view, or null). `project` is the project's name; `folder` is the last name of the file's folder
+ * only (never a path, never the file's name), absent while the project is encrypted and locked (or its lock is pending)
+ * and for a file inside the library's own folder. `stopping`: the change has been asked to end (a stop, a lock with a
+ * key, the library's close). The stop: `POST /libraries/source-wait/stop { id }` → `{ stopped: boolean }`.
+ */
+export interface SourceWaitView {
+  id: string;
+  projectId: string;
+  project: string;
+  folder?: string;
+  stopping: boolean;
+}

@@ -19,6 +19,9 @@ export const url = (path: string) => `${BASE}${path}`;
  * reads of the two switches (whole channels, Task 9), for the screens that show one.
  */
 export const server = setupServer(
+  // FR-783 (R735 ruling 4 i): the App-level notice listens on every screen. Unless a test gives its own, the stream opens
+  // and stays OPEN AND SILENT until the page lets it go (never ended at once, or the notice would open it again and again).
+  http.get(url("/events"), ({ request }) => openSilentEvents(request)),
   http.get(url("/libraries/suggested-folder"), () => HttpResponse.json({})),
   http.post(url("/libraries/folder-room"), () => HttpResponse.json({})),
   // Whole channels (Task 9): the two switches' reads (Governance, Optional tools), with the service's defaults.
@@ -55,6 +58,27 @@ export function ndjson(lines: unknown[], gapMs = 30): HttpResponse<BodyInit> {
     },
   });
   return new HttpResponse(stream, { headers: { "content-type": "application/x-ndjson" } });
+}
+
+/**
+ * FR-783 (R735 ruling 4 i): a text/event-stream that sends nothing and stays open until `request` is aborted (the page
+ * lets the stream go), then ends. The default answer to GET /events in every screen test.
+ */
+export function openSilentEvents(request: Request): HttpResponse<BodyInit> {
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      const end = () => {
+        try {
+          c.close();
+        } catch {
+          // already cancelled by the reader
+        }
+      };
+      if (request.signal.aborted) end();
+      else request.signal.addEventListener("abort", end, { once: true });
+    },
+  });
+  return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
 }
 
 /** A text/event-stream that sends `events` then stays open until the client goes away. */
