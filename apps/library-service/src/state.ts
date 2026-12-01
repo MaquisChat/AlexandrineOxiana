@@ -25,6 +25,8 @@ import {
   oldCopiesBehindWarning,
   resumeDestruction,
   createBulkImport,
+  errorName,
+  withStoredAddress,
   createIndexSink,
   disposeOcrQueue,
   disposeProxyQueue,
@@ -89,7 +91,7 @@ import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStarted
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 
-import { ApiError } from "./errors.js";
+import { ApiError, eventError } from "./errors.js";
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
@@ -778,7 +780,7 @@ export class ServiceState {
       info.finished = true;
       this.captureAborts.delete(queueId);
       this.captureQueues.finish(queueId, { error: err });
-      this.events.publish("capture.progress", { queueId, projectId, finished: true, error: this.describe(err) } satisfies CaptureQueueProgressEvent);
+      this.events.publish("capture.progress", { queueId, projectId, finished: true, error: errorName(err) } satisfies CaptureQueueProgressEvent);
     };
     return this.startWork("capture", async (ctl) => {
       await at.after?.catch(() => {});
@@ -805,7 +807,7 @@ export class ServiceState {
             info.finished = info.done === total;
             this.captureQueues.progress(queueId, info.done, total, outcome);
             if (info.finished) this.captureQueues.finish(queueId, {});
-            this.events.publish("capture.progress", { queueId, projectId, done: info.done, total, outcome, finished: info.finished } satisfies CaptureQueueProgressEvent);
+            this.events.publish("capture.progress", { queueId, projectId, done: info.done, total, outcome: withStoredAddress(outcome), finished: info.finished } satisfies CaptureQueueProgressEvent);
           },
           { shouldStop: () => ctl.stopping, cancelled: ended, signal: this.captureSignal(queueId) },
         );
@@ -1037,7 +1039,10 @@ export class ServiceState {
         return r;
       } catch (err) {
         if (live()) {
-          const message = `The library's search index could not be rebuilt (${scrubPaths(err instanceof Error ? err.message : String(err), this.roots)}). Your sources are safe in the library folder; try "Rebuild library from folder" again.`;
+          // FR-652: the route's sentence for a failure it knows (a full disk), never the error's own message;
+          // scrubbed as every event's is (Minor 7).
+          const known = eventError(err, this.roots);
+          const message = `The library's search index could not be rebuilt.${known.code === "INTERNAL" ? "" : ` ${known.message}`} Your sources are safe in the library folder; try "Rebuild library from folder" again.`;
           s.indexStatus = { state: "failed", message, ...partialOf() };
           this.events.publish("job.progress", { kind: "index", ok: false, error: message });
           this.publishState();
@@ -1369,7 +1374,13 @@ export class ServiceState {
           const r = await h.done;
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: r.state, counts: r.counts });
         } catch (err) {
-          this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "failed", error: this.describe(err) });
+          // The event: the code and the sentence. The log keeps the trail by the KIND of error only (its name, and the
+          // system's code when it has one): a message can quote a project's folder, a file's name, a title or an address
+          // with its key, and no scrub recognises them all (R755).
+          const sysCode = typeof (err as { code?: unknown } | null)?.code === "string" ? (err as { code: string }).code : undefined;
+          // `errno`, not `code`: the log blanks every field called `code` (pairing and recovery codes).
+          this.opts.log.warn({ err: errorName(err), ...(sysCode !== undefined ? { errno: sysCode } : {}) }, "import batch failed");
+          this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "failed", error: eventError(err, this.roots) });
         } finally {
           if (s.batches.get(h.batchId)?.handle === h) s.batches.delete(h.batchId);
           if (this.session === s) this.publishState();
@@ -2232,7 +2243,7 @@ export class ServiceState {
       } catch (err) {
         // Kept as the project's warning `backup-failed` by the library; surfaced here too.
         out.push({ projectId: p.id, ok: false, backedUp: false, error: this.describe(err) });
-        this.events.publish("job.progress", { kind: "backup", projectId: p.id, ok: false, error: this.describe(err) });
+        this.events.publish("job.progress", { kind: "backup", projectId: p.id, ok: false, error: eventError(err, this.roots) });
       }
     }
     if (out.length || retried) this.publishState();

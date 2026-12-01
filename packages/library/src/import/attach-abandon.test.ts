@@ -571,3 +571,47 @@ describe("a dropped file that stops answering lets go at a stop (FR-780)", () =>
     expect(await snapshot(lib.root)).toEqual(before);
   });
 });
+
+describe("a link swapped in at the dropped file's own name between the hash and the copy is refused (FR-623, R373 c)", () => {
+  const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  /** At the first read of `path` after its hash (the copy's open, or the copy itself), the file becomes a link to `target`. */
+  const swapAfterHash = (path: string, target: string) => {
+    let hashed = false;
+    let swapped = false;
+    sourceTest.before = async (step, p) => {
+      seen.push([step, p]);
+      if (p !== path) return;
+      if (step === "hash") hashed = true;
+      else if (hashed && !swapped && (step === "open" || step === "copy")) {
+        swapped = true;
+        await rm(path);
+        await symlink(target, path);
+      }
+    };
+    return { swapped: () => swapped };
+  };
+
+  it.each([
+    ["onto an existing source", true],
+    ["as a new source", false],
+  ] as const)("%s: nothing of the linked file is stored", async (_what, onto) => {
+    const p = await project();
+    const secret = await put("secret.pdf", "Another file entirely", "Private");
+    let toSourceId: string | undefined;
+    if (onto) {
+      const first = await put("first.pdf", "The source's own paper");
+      const [r] = await attachWith().attachFiles(p.id, [first]);
+      toSourceId = r!.sourceId!;
+    }
+    const path = await put("paper.pdf", "A paper on tides");
+    const swap = swapAfterHash(path, secret);
+    const before = repo.listSourceIds(p.id);
+    const [out] = await attachWith().attachFiles(p.id, [path], toSourceId ? { toSourceId } : {});
+    expect(swap.swapped()).toBe(true);
+    expect(out!.outcome).toBe("failed");
+    expect(repo.listSourceIds(p.id)).toEqual(before);
+    const stored = (await Promise.all(before.map((id) => repo.getSource(p.id, id)))).flatMap((sf) => sf.assets.map((a) => a.sha256));
+    expect(stored).not.toContain(sha(secret));
+    expect(noTemp(await walk(lib.root))).toEqual([]);
+  });
+});

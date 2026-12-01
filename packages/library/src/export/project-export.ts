@@ -506,9 +506,13 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   await refuseInside(); // again, now that it exists (a link could have appeared meanwhile)
   // Leftovers of this project's crashed exports (R94): only an hour old or more, and never one
   // another export in this process is still writing.
-  const stem = `${sanitizeSegment(`${project.name} - export`)} - modified `;
+  // FR-638: a leading dot would hide the folder in the Finder, so it is prefixed, as a project's folder is.
+  const earlierStem = `${sanitizeSegment(`${project.name} - export`)} - modified `;
+  const stem = earlierStem.replace(/^\./u, "_.");
+  // The sweep takes this project's partials under either stem: one an earlier build made (a leading dot, no
+  // prefix) holds decrypted originals too (R94 after FR-638).
   for (const n of await fsp.readdir(dest)) {
-    if (!PARTIAL.test(n) || !n.startsWith(stem) || activePartials.has(join(dest, n))) continue;
+    if (!PARTIAL.test(n) || !(n.startsWith(stem) || n.startsWith(earlierStem)) || activePartials.has(join(dest, n))) continue;
     const st = await fsp.lstat(join(dest, n)).catch(() => null);
     if (st?.isDirectory() && Date.now() - st.mtimeMs > STALE_PARTIAL_MS) await shredPath(join(dest, n)).catch(() => {});
   }

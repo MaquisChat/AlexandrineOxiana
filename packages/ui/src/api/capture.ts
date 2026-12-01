@@ -408,12 +408,13 @@ export interface CaptureQueueState {
   itemsOmitted?: number;
 }
 
+/** Each address as the link capture stores and the service keeps it (FR-639): no user name, password or secret parameter on the screen. */
 export function linkQueue(queueId: string, urls: string[], startedAt = new Date().toISOString()): CaptureQueueState {
-  return { queueId, kind: "links", items: urls.map((url, i) => ({ url, state: i === 0 ? "capturing" : "waiting" })), done: 0, total: urls.length, finished: false, startedAt, startedBy: "desktop" };
+  return { queueId, kind: "links", items: urls.map((url, i) => ({ url: classifyUrl(url).canonicalUrl, state: i === 0 ? "capturing" : "waiting" })), done: 0, total: urls.length, finished: false, startedAt, startedBy: "desktop" };
 }
 
 export function profileQueue(queueId: string, url: string, startedAt = new Date().toISOString()): CaptureQueueState {
-  return { queueId, kind: "profile", url, items: [], done: 0, total: undefined, finished: false, startedAt, startedBy: "desktop" };
+  return { queueId, kind: "profile", url: classifyUrl(url).canonicalUrl, items: [], done: 0, total: undefined, finished: false, startedAt, startedBy: "desktop" };
 }
 
 const PENDING = (s: ItemState) => s === "waiting" || s === "capturing";

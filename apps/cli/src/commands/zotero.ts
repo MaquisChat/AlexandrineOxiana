@@ -31,7 +31,7 @@ import {
   type ZoteroSyncRun as SharedRun,
 } from "@ao/shared";
 import { EXIT, ExitError } from "../errors.js";
-import { createOut } from "../output.js";
+import { createOut, visible } from "../output.js";
 import { unlockIfNeeded } from "../session.js";
 import type { GlobalOpts } from "./common.js";
 import { withSession } from "./common.js";
@@ -299,9 +299,9 @@ export function registerZotero(program: Command): void {
         }
 
         out.data({ runs, ...(skipped.length ? { skipped } : {}), ...(notRun.length ? { notRun } : {}) });
-        for (const k of skipped) out.line(`${k.ref}: ${k.message}`);
-        for (const r of runs) out.line(`${r.run.ref}: ${r.status}`);
-        for (const n of notRun) out.line(`${n.ref}: Not synced. ${n.message}`);
+        for (const k of skipped) out.line(`${visible(k.ref)}: ${visible(k.message)}`);
+        for (const r of runs) out.line(`${visible(r.run.ref)}: ${visible(r.status)}`);
+        for (const n of notRun) out.line(`${visible(n.ref)}: Not synced. ${visible(n.message)}`);
         // Nothing could run because every library asked for is paused: the researcher has to turn syncing on again.
         if (!runs.length && !notRun.length && skipped.length && skipped.every((k) => k.reason !== "project-locked")) {
           if (o.ref === undefined) out.progress(ZOTERO_SYNC_SENTENCES.allPaused);

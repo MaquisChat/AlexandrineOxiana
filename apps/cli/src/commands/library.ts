@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import type { Command } from "commander";
 import { createLibrary, openLibrary } from "@ao/library";
 import { rememberRoot } from "../errors.js";
-import { createOut } from "../output.js";
+import { createOut, visible } from "../output.js";
 import { makeDeps, readOnlyText, resolveUserPath } from "../session.js";
 import type { GlobalOpts } from "./common.js";
 
@@ -21,7 +21,7 @@ export function registerLibrary(program: Command): void {
       const library = await createLibrary(root, o.name ?? basename(root), makeDeps());
       try {
         out.data({ libraryId: library.id, name: library.name, mode: library.mode });
-        out.line(`Created the library "${library.name}" at ${path}`);
+        out.line(`Created the library "${visible(library.name)}" at ${visible(path)}`);
         out.line("Next: create a project with  ao project create <name> --profile irb --capture downloader");
       } finally {
         await library.close();
@@ -40,7 +40,7 @@ export function registerLibrary(program: Command): void {
       try {
         const reason = library.readOnlyReason;
         out.data({ libraryId: library.id, name: library.name, mode: library.mode, ...(reason ? { readOnlyReason: reason, readOnlyExplanation: readOnlyText(reason) } : {}) });
-        out.line(`Library "${library.name}"`);
+        out.line(`Library "${visible(library.name)}"`);
         out.line(`Mode: ${library.mode}`);
         if (reason) out.line(`Read-only because ${readOnlyText(reason)}.`);
       } finally {

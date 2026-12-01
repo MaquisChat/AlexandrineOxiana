@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { rebuildIndex } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
+import { visible } from "../output.js";
 import { findProject } from "../session.js";
 import { withSession } from "./common.js";
 
@@ -40,15 +41,15 @@ export function registerMaintenance(program: Command): void {
           const altered = r.alteredAt.map((at) => at.slice(0, 10));
           out.data({ project: project.name, ok: r.ok, events: r.events, anchored: r.anchored, alteredAt: r.alteredAt, ...(r.problem ? { problem: r.problem } : {}) });
           if (!r.ok) {
-            out.line(`The audit log of "${project.name}" is NOT intact.`);
-            if (r.problem) out.line(`  ${r.problem.detail}.`);
+            out.line(`The audit log of "${visible(project.name)}" is NOT intact.`);
+            if (r.problem) out.line(`  ${visible(r.problem.detail)}.`);
             for (const d of [...new Set(altered)]) out.line(`  the audit log was found altered on ${d}.`);
             process.exitCode = EXIT.failure;
           } else if (!r.anchored) {
-            out.line(`The audit log of "${project.name}" is consistent (${r.events} events), but UNVERIFIED (no anchor on this device).`);
+            out.line(`The audit log of "${visible(project.name)}" is consistent (${r.events} events), but UNVERIFIED (no anchor on this device).`);
             out.progress("Warning: this computer has no record of the log's head to compare with, so a shortened or replaced log cannot be detected here.");
           } else {
-            out.line(`The audit log of "${project.name}" is intact (${r.events} events, matching the recorded head).`);
+            out.line(`The audit log of "${visible(project.name)}" is intact (${r.events} events, matching the recorded head).`);
           }
         },
         { noHeal: true },

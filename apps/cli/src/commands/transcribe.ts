@@ -2,7 +2,7 @@ import { DEFAULT_SPEECH_MODEL, SPEECH_MODELS } from "@ao/library";
 import type { Command } from "commander";
 import { NoMediaError, PolicyDeniedError, WorkerJobError, WorkerUnavailableError, createLinkCapture } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
-import { folderLabel } from "../output.js";
+import { folderLabel, visible } from "../output.js";
 import { parseLanguage, parseModel, withProject } from "./common.js";
 import { resolveSource } from "./sources.js";
 
@@ -32,7 +32,7 @@ export function registerTranscribe(program: Command): void {
           throw new ExitError("The transcript could not be made.", EXIT.failure, err instanceof Error ? err.message : undefined);
         }
         out.data({ sourceId: r.sourceId, folder: r.folder, files: r.files, flaggedSegments: r.flaggedSegments });
-        out.line(`transcribed  ${folderLabel(r.folder)}  →  ${r.folder}`);
+        out.line(`transcribed  ${visible(folderLabel(r.folder))}  →  ${visible(r.folder)}`);
         if (r.flaggedSegments) out.line(`${" ".repeat(13)}${r.flaggedSegments} passage(s) were flagged as possibly wrong; check them against the audio.`);
       });
     });

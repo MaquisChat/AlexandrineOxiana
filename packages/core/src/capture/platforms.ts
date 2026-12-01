@@ -221,7 +221,8 @@ export function cleanAddress(url: string): string {
 
 /**
  * The platform and kind of `url`. Never throws, for any input (R379): an input that cannot be read
- * as an address is the generic "other / unknown" with the input as given, and an address of another
+ * as an address is the generic "other / unknown" with the input through `cleanAddress` (no user
+ * information, FR-639; plain words come back as given), and an address of another
  * scheme is that too, without its user name and password (R415 e; no caller stores one that is not
  * http or https); anything unexpected while reading one gives `cleanAddress` (R391 f).
  */
@@ -250,7 +251,8 @@ function classify(raw: string): ClassifiedUrl {
   try {
     u = new URL(raw);
   } catch {
-    return { platform: "other", kind: "unknown", canonicalUrl: raw };
+    // Not an address the URL reader takes: still never kept with its user information (FR-639).
+    return { platform: "other", kind: "unknown", canonicalUrl: cleanAddress(raw) };
   }
   if (u.protocol !== "https:" && u.protocol !== "http:") return { platform: "other", kind: "unknown", canonicalUrl: withoutUser(u, raw) };
   const host = hostOf(u);

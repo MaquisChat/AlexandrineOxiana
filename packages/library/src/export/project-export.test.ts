@@ -40,6 +40,12 @@ async function readBib(path: string): Promise<ScanItem[]> {
 }
 
 describe("exportProjectOpenFormats", () => {
+  it("FR-638: a project whose name begins with a dot gets an export folder the Finder shows", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, ".Hidden Study");
+    const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+    expect(r.path).toBe(join(kit.tmp, "out", "_.Hidden Study - export - modified 2026-11-10 0930"));
+  });
+
   it("writes sources.csl.json, sources.bib (round-trips through bibtexAdapter), one Markdown and source.json per source, and the decrypted originals", async () => {
     const p = await makeProject(kit, PSEUDO_GOV, true, "Open Formats");
     const pdf = await scratchFile(kit, "paper.pdf", "%PDF-1.4 original bytes");
@@ -359,6 +365,32 @@ describe("R92: open export", () => {
     expect((await readdir(out)).sort()).toEqual(
       ["Other - export - modified 2026-11-01 0900.partial", "Part - export - modified 2026-11-10 0900.partial", "Part - export - modified 2026-11-10 0930"].sort(),
     );
+  });
+
+  it("R94 after FR-638: a crashed export an earlier build left for a project whose name begins with a dot (no prefix) is still swept", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, ".Hidden");
+    await addSource(kit, p, { title: "x" });
+    const out = await outDir();
+    const old = new Date(Date.now() - 2 * 3600_000);
+    // Left by an earlier build (the stem without the "_." prefix) and by this one: both stale, both swept.
+    const earlier = join(out, ".Hidden - export - modified 2026-11-01 0900.partial");
+    await mkdir(join(earlier, "Sources"), { recursive: true });
+    await writeFile(join(earlier, "Sources", "secret.txt"), "decrypted leftovers");
+    await utimes(earlier, old, old);
+    const now = join(out, "_.Hidden - export - modified 2026-11-01 0900.partial");
+    await mkdir(join(now, "Sources"), { recursive: true });
+    await writeFile(join(now, "Sources", "secret.txt"), "decrypted leftovers");
+    await utimes(now, old, old);
+    // Not swept: another project's fresh one, and this project's too recent one.
+    const other = join(out, ".Other - export - modified 2026-11-10 0900.partial");
+    await mkdir(other);
+    const young = join(out, ".Hidden - export - modified 2026-11-10 0900.partial");
+    await mkdir(young);
+    const r = await exportProjectOpenFormats(kit.repo, p.id, out);
+    expect((await readdir(out)).sort()).toEqual(
+      [".Hidden - export - modified 2026-11-10 0900.partial", ".Other - export - modified 2026-11-10 0900.partial", "_.Hidden - export - modified 2026-11-10 0930"].sort(),
+    );
+    expect(r.path).toBe(join(out, "_.Hidden - export - modified 2026-11-10 0930"));
   });
 
   it("R94 (P12): two exports of the project to the same folder at once both succeed", async () => {

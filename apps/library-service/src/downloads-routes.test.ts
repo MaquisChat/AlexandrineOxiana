@@ -392,6 +392,38 @@ describe("a run started from capture-profile", () => {
     expect(svc.state.downloads.held(runId)).toBe(false);
   });
 
+  it("FR-639: an address typed with a user name, a password and a key is journaled, served, sent and kept only as the link capture keeps it", async () => {
+    const KEY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9";
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const events = collect();
+    const r = await captureProfile(pid, `https://ana:hunter2@www.tiktok.com/@fake.dancer?access_token=${KEY}`);
+    expect(r.status, r.body).toBe(200);
+    const runId = r.json.queueId as string;
+    await svc.state.idle();
+    const secret = (text: string) => /hunter2|ana:|aB3dE5fG7hJ9kL1mN3pQ5rS7tU9|access_token/.test(text);
+    // The job journal on disk.
+    const s = svc.state.session!;
+    const journal = await readFile(join(s.lib.root, s.repo.getProject(pid).folder, "jobs", "journal.jsonl"), "utf8");
+    expect(journal).toContain(runId);
+    expect(secret(journal), journal.slice(0, 300)).toBe(false);
+    // run.url as served, every progress event, the queue's record, the log.
+    const run = await runOf(pid, runId);
+    expect(run).toMatchObject({ url: A, state: "finished", done: 3 });
+    expect(events.some((e) => e.type === "background.progress" && e.data.downloads?.runId === runId)).toBe(true);
+    expect(events.some((e) => e.type === "capture.progress" && e.data.queueId === runId && e.data.outcome)).toBe(true);
+    for (const e of events) expect(secret(JSON.stringify(e)), JSON.stringify(e).slice(0, 300)).toBe(false);
+    const queue = await call({ url: `/projects/${pid}/captures/${runId}` });
+    expect(queue.json).toMatchObject({ kind: "profile", url: A, finished: true });
+    expect(secret(queue.body)).toBe(false);
+    expect(secret((await call({ url: `/projects/${pid}/captures` })).body)).toBe(false);
+    expect(secret(logs)).toBe(false);
+    // What is fetched: as the link capture fetches, the cleaned address.
+    expect(runLog.length).toBeGreaterThan(0);
+    for (const fetched of runLog) expect(secret(fetched), fetched).toBe(false);
+  });
+
   it("a run with transcribe left out follows the project's automation switch", async () => {
     await start();
     await openLibrary();

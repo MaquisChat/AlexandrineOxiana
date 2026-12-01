@@ -452,7 +452,9 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       const c = classifyUrl(url);
       if (c.platform === "other" || (c.kind !== "profile" && c.kind !== "playlist")) throw new InvalidInputError(plainReason("UNSUPPORTED_URL"));
       if (ctl.cancelled()) throw new CaptureCancelledError();
-      const created = await createRun(repo, projectId, runId, { url, title: linkKey(c, url), platform: c.platform, options: storedOptions(opts), startedBy: "desktop" });
+      // The address as the link capture stores and fetches it (FR-639): no user name, password or secret
+      // parameter reaches the journal, the run's summary or the worker.
+      const created = await createRun(repo, projectId, runId, { url: c.canonicalUrl, title: linkKey(c, c.canonicalUrl), platform: c.platform, options: storedOptions(opts), startedBy: "desktop" });
       ctl.onChange(summarize(created, () => true));
       return segment(projectId, runId, ctl);
     },

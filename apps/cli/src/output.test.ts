@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { itemLines, itemView, profileLines, safeUrl } from "./output.js";
+import { createOut, itemLines, itemView, profileLines, safeUrl, visible } from "./output.js";
+import { vi } from "vitest";
 
 describe("the command line prints the cleaned address (R379, WB1 M7)", () => {
   it("no user name, password, secret parameter, tracking parameter or fragment; the rest stays", () => {
@@ -29,5 +30,38 @@ describe("a profile run's possible edits that could not be checked are counted (
   it("said when there are some, with what to do; nothing when there are none", () => {
     expect(profileLines({ ...base, editsNotChecked: 2 })).toContain("  2 possible edits could not be checked. Capture the profile again later to check them.");
     expect(profileLines({ ...base, editsNotChecked: 0 }).join("\n")).not.toContain("not checked");
+  });
+});
+
+describe("FR-651: text from outside is shown, never sent raw to the terminal", () => {
+  const NAME = "evil\x1b[2J\n\u202Ename\u009b\x7f\t.pdf";
+  it("visible(): C0, DEL, C1, ESC, newline and direction controls become visible escapes; ordinary text stays", () => {
+    expect(visible(NAME)).toBe("evil\\x1B[2J\\n\\u202Ename\\x9B\\x7F\\t.pdf");
+    expect(visible("Okafor – Feeding the City (2024) é ü 中文")).toBe("Okafor – Feeding the City (2024) é ü 中文");
+    for (const c of ["\u061c", "\u200e", "\u200f", "\u202a", "\u202d", "\u2066", "\u2069", "\u2028", "\r", "\x00"]) expect(visible(c)).toMatch(/^\\/u);
+  });
+
+  it("every line the tool writes (text, progress, JSON) carries no raw control or direction character but its own line breaks, and the JSON still reads back the same", () => {
+    const written: string[] = [];
+    const so = vi.spyOn(process.stdout, "write").mockImplementation((t) => (written.push(String(t)), true));
+    const se = vi.spyOn(process.stderr, "write").mockImplementation((t) => (written.push(String(t)), true));
+    try {
+      createOut(false).line(`failed  ${NAME}`);
+      createOut(false).progress(`note ${NAME}`);
+      createOut(true).data({ item: NAME });
+    } finally {
+      so.mockRestore();
+      se.mockRestore();
+    }
+    for (const w of written) expect(w).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u);
+    expect(written[0]).toBe("failed  evil\\x1B[2J\n\\u202Ename\\x9B\\x7F\\t.pdf\n");
+    expect(JSON.parse(written[2]!)).toEqual({ item: NAME });
+  });
+
+  it("a captured item's title, folder, address and reason are shown with the same escapes (newline included)", () => {
+    const lines = itemLines({ url: `not a link ${NAME}`, status: "failed", folder: `Projects/P/Sources/${NAME}`, title: NAME, reason: `quoted ${NAME}` });
+    expect(lines).toHaveLength(2);
+    for (const l of lines) expect(l).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202e]/u);
+    expect(itemLines({ url: `not a link ${NAME}`, status: "failed" })).toEqual(["failed      not a link evil\\x1B[2J\\n\\u202Ename\\x9B\\x7F\\t.pdf"]);
   });
 });

@@ -1,7 +1,7 @@
 import type { Command } from "commander";
 import type { SourceFile } from "@ao/core";
 import { EXIT, ExitError } from "../errors.js";
-import { folderLabel } from "../output.js";
+import { folderLabel, visible } from "../output.js";
 import { withProject } from "./common.js";
 import { findSourceFiles, resolveSource } from "./sources.js";
 
@@ -46,8 +46,8 @@ export function registerRecheck(program: Command): void {
         const savedCount = results.filter((r) => r.saved).length;
         out.line(savedCount ? `Saved the new result for ${savedCount} source(s).` : "Nothing had changed since the last check.");
         for (const r of flagged) {
-          out.line(`${folderLabel(r.sf.source.folder)}  →  ${r.sf.source.folder}`);
-          for (const f of r.fields) out.line(`  ${f.field}  ${f.status}${f.reason ? `: ${f.reason}` : ""}`);
+          out.line(`${visible(folderLabel(r.sf.source.folder))}  →  ${visible(r.sf.source.folder)}`);
+          for (const f of r.fields) out.line(`  ${visible(f.field)}  ${f.status}${f.reason ? `: ${visible(f.reason)}` : ""}`);
         }
       });
     });

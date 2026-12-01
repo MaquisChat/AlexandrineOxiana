@@ -401,3 +401,31 @@ describe("an address of another scheme loses its user information; what is no ad
     expect(classifyUrl(input).canonicalUrl).toBe(input);
   });
 });
+
+describe("FR-639: the stored and printed address, checked again (R379, R391)", () => {
+  const KEY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY";
+  it.each([
+    ["a user name with a password", "https://ana:hunter2@portal.example.org/case/7", "https://portal.example.org/case/7"],
+    ["a user name without a password", "https://ana@portal.example.org/case/7", "https://portal.example.org/case/7"],
+    ["a token beside ordinary parameters", `https://ex.example.org/a?id=7&token=${KEY}&page=2`, "https://ex.example.org/a?id=7&page=2"],
+    ["only a secret parameter", `https://ex.example.org/a?access_token=${KEY}`, "https://ex.example.org/a"],
+    ["an internationalised host with a user name and a token", `https://ana:pw@bücher.example/x?token=${KEY}`, "https://xn--bcher-kva.example/x"],
+    ["a parameter merely containing the word", "https://ex.example.org/nlp?tokenizer=spacy&tokens_per_line=40", "https://ex.example.org/nlp?tokenizer=spacy&tokens_per_line=40"],
+  ])("%s", (_what, input, stored) => {
+    const c = classifyUrl(input).canonicalUrl;
+    expect(c).toBe(stored);
+    for (const bad of ["ana", "hunter2", KEY]) expect(c).not.toContain(bad);
+  });
+});
+
+describe("FR-639 (R749): an address that does not parse loses its user information too; token= stays under R391", () => {
+  it("an address that will not parse goes through cleanAddress: no user name or password is kept", () => {
+    const c = classifyUrl("https://user:secret@ex ample.com/p");
+    expect(c).toEqual({ platform: "other", kind: "unknown", canonicalUrl: "https://ex ample.com/p" });
+    expect(c.canonicalUrl).not.toMatch(/user|secret/);
+  });
+  it("token= with an ordinary value is kept (R391 a); with a key-like value it is dropped", () => {
+    expect(classifyUrl("https://ex.example.org/a?token=abc&id=5").canonicalUrl).toBe("https://ex.example.org/a?token=abc&id=5");
+    expect(classifyUrl("https://ex.example.org/a?token=aB3dE5fG7hJ9kL1mN3pQ5rS7tU9&id=5").canonicalUrl).toBe("https://ex.example.org/a?id=5");
+  });
+});

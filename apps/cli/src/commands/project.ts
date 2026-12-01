@@ -2,6 +2,7 @@ import type { Command } from "commander";
 import { CAPTURE_METHODS, DEFAULT_GOVERNANCE, PROFILES, parseGovernance } from "@ao/core";
 import { GovernanceViolationError } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
+import { visible } from "../output.js";
 import { readPassphrase } from "../prompt.js";
 import { withSession } from "./common.js";
 
@@ -93,7 +94,7 @@ export function registerProject(program: Command): void {
         }
         const { project: p, recoveryCode } = created;
         out.data({ id: p.id, name: p.name, folder: p.folder, encrypted: p.encryption.enabled, ...(recoveryCode ? { recoveryCode } : {}) });
-        out.line(`Created the project "${p.name}"  →  ${p.folder}`);
+        out.line(`Created the project "${visible(p.name)}"  →  ${visible(p.folder)}`);
         if (recoveryCode && out.json) {
           out.progress("RECOVERY CODE shown only this once (see the JSON output). Write it down and keep it safe, apart from your computer.");
         }

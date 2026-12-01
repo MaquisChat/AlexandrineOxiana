@@ -80,12 +80,13 @@ export function sourceFolderName(
   templates: NamingTemplates = defaultTemplates,
 ): string {
   const creator = input.primaryCreator?.trim() ? input.primaryCreator : "Unknown";
+  // FR-638: a leading dot would hide the folder in the Finder, so it is prefixed, as a project's folder is.
   return render(templates.sourceFolder, {
     date: input.dateOrYear?.trim() ? sanitizeSegment(input.dateOrYear, 40) : "",
     creator: sanitizeSegment(creator, 60),
     title: sanitizeSegment(input.shortTitle, 100),
     id: sanitizeSegment(input.shortId, 16),
-  });
+  }).replace(/^\./u, "_.");
 }
 
 function sanitizeExt(ext: string): string {

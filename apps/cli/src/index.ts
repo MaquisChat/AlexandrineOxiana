@@ -15,6 +15,7 @@ import { registerZotero } from "./commands/zotero.js";
 import { registerTranscribe } from "./commands/transcribe.js";
 import { lastIntegrityWarnings } from "./commands/common.js";
 import { EXIT, describeError } from "./errors.js";
+import { jsonVisible, visibleLines } from "./output.js";
 import { hasEnvPassphrase, zoteroKeyFromEnv } from "./prompt.js";
 import { openSessions } from "./session.js";
 
@@ -150,10 +151,10 @@ export async function run(argv: string[]): Promise<number> {
     if (args.includes("--json")) {
       // A machine-readable error too, with whatever integrity problems opening the library found.
       const warnings = lastIntegrityWarnings();
-      process.stdout.write(`${JSON.stringify({ error: d.message, ...(d.hint ? { hint: d.hint } : {}), code: d.code, ...(warnings.length ? { integrityWarnings: warnings } : {}) }, null, 2)}\n`);
+      process.stdout.write(`${jsonVisible(JSON.stringify({ error: d.message, ...(d.hint ? { hint: d.hint } : {}), code: d.code, ...(warnings.length ? { integrityWarnings: warnings } : {}) }, null, 2))}\n`);
     }
-    process.stderr.write(`${d.message}\n`);
-    if (d.hint) process.stderr.write(`${d.hint}\n`);
+    process.stderr.write(`${visibleLines(d.message)}\n`);
+    if (d.hint) process.stderr.write(`${visibleLines(d.hint)}\n`);
     if (process.env.AO_DEBUG && err instanceof Error && err.stack) process.stderr.write(`${err.stack}\n`);
     return d.code;
   } finally {
@@ -167,7 +168,7 @@ if (isMain) {
   run(process.argv).then(
     (code) => deviceNoticesIdle().then(() => process.exit(code)),
     (err: unknown) => {
-      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.stderr.write(`${visibleLines(err instanceof Error ? err.message : String(err))}\n`);
       void deviceNoticesIdle().then(() => process.exit(EXIT.failure));
     },
   );

@@ -225,8 +225,8 @@ function document(body: string, format: CitationFormat, notes: string[]): string
 /**
  * The bibliography of `selection` in `styleId`, written to Exports/ (or the folder `dest`) under a
  * dated name. Throws PolicyDeniedError when the project's rules refuse it (nothing is written), and InvalidInputError
- * when `dest` lies inside the open library's own folder other than its `Exports` folder (R390 c, R408 c; nothing is
- * made or written).
+ * when the folder (`dest`, or the default `Exports`) lies inside the open library's own folder other than its
+ * `Exports` folder (R390 c, R408 c, FR-691; nothing is made or written).
  */
 export async function exportBibliography(
   repo: Repo,
@@ -238,10 +238,12 @@ export async function exportBibliography(
   opts: CiteOptions = {},
 ): Promise<BibliographyResult> {
   if (!(format in EXT)) throw new TypeError(`unknown format "${String(format)}"`);
-  // A folder the researcher names is never inside the open library's own folder, its `Exports` folder apart (R390 c,
-  // R408 c; the reference export's check: by real path, links followed): refused before anything is evaluated, made,
-  // written or audited.
-  if (dest !== undefined && (await exportDestinationInsideLibrary(dest, repoLibrary(repo)))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
+  // The folder written to is never inside the open library's own folder, its `Exports` folder apart (R390 c, R408 c;
+  // the reference export's check: by real path, links followed): a folder the researcher names, and the default
+  // `Exports` too (FR-691: replaced by a link that leads into a project, it is refused). Refused before anything is
+  // evaluated, made, written or audited.
+  const dir = dest ?? join(repoLibrary(repo).root, "Exports");
+  if (await exportDestinationInsideLibrary(dir, repoLibrary(repo))) throw new InvalidInputError(IN_LIBRARY_TEXT.exportFile);
   const project = repo.getProject(projectId);
   const ids = await selected(repo, projectId, selection);
   const prep = await prepare(repo, projectId, ids, "export.bibliography", opts.lang);
@@ -251,7 +253,6 @@ export async function exportBibliography(
   const content = document(body, format, notes);
 
   const { clock, tz } = await lookupPolicyInfo(repo, projectId);
-  const dir = dest ?? join(repoLibrary(repo).root, "Exports");
   await fsp.mkdir(dir, { recursive: true });
   const taken = await namesIn(dir);
   const name = withCollisionSuffix(datedFileName(`${project.name} - bibliography - ${styleId}`, clock(), EXT[format], tz), (n) => taken.has(foldName(n)));

@@ -48,6 +48,8 @@ export interface OriginalAssetInput {
   metadata?: Asset["metadata"];
   /** Find and acquire (F11): how the file was got, kept on the asset (set once, here). */
   acquired?: AcquiredFrom;
+  /** Open `fromPath` without following a link at its own name (FR-623, as `createSourceRefusing`'s inputs). */
+  noFollow?: boolean;
 }
 
 export async function addDerivedAsset(
@@ -364,6 +366,7 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
     encrypt: tx.encrypted,
     mode: fileMode(core, st, cur.source.provenance.identifiable),
     ...(input.fromEncrypted ? { sourceEncrypted: true } : {}),
+    ...(input.noFollow ? { noFollow: true } : {}),
   });
   const asset = Asset.parse({
     id: newId(),

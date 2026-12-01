@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decryptStream } from "../crypto/format.js";
 import { KeyRing, WrongPassphraseError } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
-import { createLibrary, type Library } from "../library.js";
+import { createLibrary, openLibrary, type Library } from "../library.js";
 import {
   GovernanceViolationError,
   ImmutableProvenanceError,
@@ -1413,5 +1413,38 @@ describe("incomplete audit and change-log lines (fix round 4, R28)", () => {
 
   it("TornFileError no longer promises that reopening recovers", () => {
     expect(new TornFileError("/x/audit/0001.jsonl").message).not.toMatch(/reopen the library to recover/);
+  });
+});
+
+describe("FR-638: a source's folder the Finder would hide", () => {
+  it("a source titled \".hidden\", or by a creator \".NET\": its folder begins with the date (always there), so the Finder shows it", async () => {
+    const repo = await repoFor();
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    const dated = await repo.createSource(project.id, draft({ title: { variants: [{ lang: "en", kind: "original", value: ".hidden" }] }, creators: [{ family: ".NET", role: "author" }] }), pdfFile(), { provenance: provenance() });
+    expect(dated.source.folder.split("/").pop()).toMatch(/^2025 \.NET - \.hidden \[[0-9a-z]{4,}\]$/u);
+    const undated = await repo.createSource(project.id, draft({ issued: undefined, title: { variants: [{ lang: "en", kind: "original", value: ".hidden" }] } }), pdfFile(), { provenance: provenance() });
+    expect(undated.source.folder.split("/").pop()).toMatch(/^2026-11-09 Smith - \.hidden \[[0-9a-z]{4,}\]$/u);
+    for (const sf of [dated, undated]) for (const a of sf.assets) expect(a.path.split("/").pop()).not.toMatch(/^\./u);
+  });
+
+  it("a library made before, with a source folder that begins with a dot, opens and works unchanged; the folder is not renamed", async () => {
+    let repo = await repoFor();
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    const made = await repo.createSource(project.id, draft(), pdfFile(), { provenance: provenance() });
+    // As an earlier version named it: the folder begins with a dot.
+    const old = made.source.folder;
+    const dotted = old.replace(/[^/]+$/u, (n) => `.${n}`);
+    await rename(join(lib.root, old), join(lib.root, dotted));
+    const json = join(lib.root, dotted, "source.json");
+    await writeFile(json, (await readFile(json, "utf8")).split(old).join(dotted));
+    await lib.close();
+    lib = await openLibrary(join(tmp, "Lib"), mkDeps());
+    repo = await repoFor();
+    const sf = await repo.getSource(project.id, made.source.id);
+    expect(sf.source.folder).toBe(dotted);
+    const changed = await repo.updateSource(project.id, made.source.id, { title: { variants: [{ lang: "en", kind: "original", value: "A new title" }] } } as never);
+    expect(changed.source.folder).toBe(dotted);
+    expect((await readFile(join(lib.root, sf.assets[0]!.path))).equals(pdfBytes)).toBe(true);
+    expect(await stat(join(lib.root, dotted, "source.json"))).toBeTruthy();
   });
 });

@@ -53,6 +53,28 @@ describe("sourceFolderName", () => {
   });
 });
 
+describe("FR-638: a source's folder never begins with a dot (the Finder would hide it)", () => {
+  const TITLE_FIRST = { ...defaultTemplates, sourceFolder: "{title} [{id}]" };
+  it("a creator or a title that begins with dots keeps its words, behind a visible mark", () => {
+    expect(sourceFolderName({ primaryCreator: ".NET Foundation", shortTitle: "Runtime notes", shortId: "a1b2" })).toBe("_.NET Foundation - Runtime notes [a1b2]");
+    expect(sourceFolderName({ shortTitle: ".hidden", shortId: "a1b2" }, TITLE_FIRST)).toBe("_.hidden [a1b2]");
+    expect(sourceFolderName({ shortTitle: "...hidden", shortId: "a1b2" }, TITLE_FIRST)).toBe("_...hidden [a1b2]");
+  });
+  it("a dot inside the name stays as it is", () => {
+    expect(sourceFolderName({ dateOrYear: "2025", primaryCreator: "Smith", shortTitle: ".hidden", shortId: "a1b2" })).toBe("2025 Smith - .hidden [a1b2]");
+  });
+  it("a title made only of dots gets the fallback name", () => {
+    expect(sourceFolderName({ shortTitle: "...", shortId: "a1b2" }, TITLE_FIRST)).toBe("_ [a1b2]");
+  });
+  it("two names that now meet are kept apart by the collision rule; the original inside is named after the folder", () => {
+    const a = sourceFolderName({ shortTitle: ".x", shortId: "a1b2" }, TITLE_FIRST);
+    const b = sourceFolderName({ shortTitle: "_.x", shortId: "a1b2" }, TITLE_FIRST);
+    expect(a).toBe(b);
+    expect(withCollisionSuffix(b, (n) => n === a, { isFile: false })).toBe("_.x [a1b2] (2)");
+    expect(originalFileName(sourceFolderName({ primaryCreator: ".NET", shortTitle: "T", shortId: "a1b2" }), "pdf")).toBe("_.NET - T.pdf");
+  });
+});
+
 describe("originalFileName", () => {
   it("drops the [id] suffix and appends the extension", () => {
     expect(originalFileName("2025 Smith - Title [a1b2]", "pdf")).toBe("2025 Smith - Title.pdf");
