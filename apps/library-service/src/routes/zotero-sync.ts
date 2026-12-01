@@ -65,7 +65,7 @@ import {
   type ZoteroSyncStateResponse,
   type ZoteroSyncStopResponse,
 } from "@ao/shared";
-import { ApiError, badRequest, errorLogFields } from "../errors.js";
+import { ApiError, badRequest, errorLogFields, kindNote } from "../errors.js";
 import type { ServiceState, Session } from "../state.js";
 import { ZoteroSyncScheduler } from "../zotero-sync-scheduler.js";
 import { bodyOf, type Ctx, type Obj, type Same } from "./util.js";
@@ -253,7 +253,7 @@ export class ZoteroSyncHolder {
             taken: () => !release,
             now,
             // A bounded note at most (the runner's notes name no key, no title and no server text).
-            debug: (note) => state.opts.log.info({ note: scrubPaths(String(note), state.roots).slice(0, 300) }, "zotero sync"),
+            debug: (note) => state.opts.log.info({ note: kindNote(scrubPaths(String(note), state.roots), ["zotero sync"], 300) }, "zotero sync"),
           },
           link,
           { trigger, signal: cur.ac.signal, ...(this.backoffUntil !== undefined ? { backoffUntil: this.backoffUntil } : {}) },
@@ -334,7 +334,7 @@ export class ZoteroSyncHolder {
         if (!o?.index || o.lib.mode !== "read-write") return Promise.reject(new Error("no library is open"));
         return this.start(state, o as Session & { index: IndexHandle }, [link], undefined, "automatic").then((r) => r ?? Promise.reject(new Error("no record")));
       },
-      debug: (note) => state.opts.log.info({ note }, "zotero sync"),
+      debug: (note) => state.opts.log.info({ note: kindNote(note, ["zotero sync scheduler"]) }, "zotero sync"),
     });
     if (open()) this.scheduler.start();
   }

@@ -86,12 +86,16 @@ import {
   MOVED_MARKER,
   MoveNotAllowedError,
   MoveFinishRefusedError,
+  WATCH_REASONS,
 } from "@ao/library";
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 
-import { ApiError, errorLogFields, eventError } from "./errors.js";
+import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
+
+/** The watched folders' own warnings (`WATCH_REASONS`, and the set-aside choices' sentence of `watch-choices.ts`). */
+const WATCH_WARNINGS = [WATCH_REASONS.settingsUnreadable, "This computer's choices for its watched folders were damaged"];
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
@@ -574,7 +578,7 @@ export class ServiceState {
         (cont) => {
           if (cont) this.stoppedWork.push({ root, cont });
         },
-        (err: unknown) => this.opts.log.warn(errorLogFields(err), `${kind} failed`),
+        (err: unknown) => this.opts.log.warn({ ...errorLogFields(err), work: kind }, "work failed"),
       )
       .finally(() => this.work.delete(id));
     this.work.set(id, { kind, ctl, done });
@@ -857,7 +861,7 @@ export class ServiceState {
   /** Runs `p` in the background; failures are logged (scrubbed), never thrown. */
   track<T>(p: Promise<T>, what = "background work"): void {
     const t = p.catch((err: unknown) => {
-      this.opts.log.warn(errorLogFields(err), `${what} failed`);
+      this.opts.log.warn({ ...errorLogFields(err), work: what }, "background work failed");
     });
     this.tasks.add(t);
     void t.finally(() => this.tasks.delete(t));
@@ -935,7 +939,8 @@ export class ServiceState {
         index = checked.handle;
         needsRebuild = checked.needsRebuild !== undefined;
         partial = checked.partial;
-        for (const w of checked.warnings) this.opts.log.warn({ warning: w }, "index");
+        // The index's own fixed sentence (R775: any other text is not logged).
+        for (const w of checked.warnings) this.opts.log.warn({ warning: kindNote(w, ["library.sqlite could not be opened"]) }, "index");
       }
       repo = await openRepo(lib, ring, {
         actor: actor(),
@@ -1259,7 +1264,8 @@ export class ServiceState {
       ...(this.opts.watchStabilityMs !== undefined ? { stabilityMs: this.opts.watchStabilityMs, pollMs: Math.max(50, this.opts.watchStabilityMs) } : {}),
       // Task W7: per-file events are no longer published; the folder's status is, as `watch.status` (routes/watched-folders.ts).
       onStatus: (st) => this.onWatchStatus?.(s, projectId, st),
-      onWarning: (w) => this.opts.log.warn({ warning: scrubPaths(w, this.roots) }, "watched folders"),
+      // The watched folders' own fixed sentences (R775: any other text is not logged).
+      onWarning: (w) => this.opts.log.warn({ warning: kindNote(w, WATCH_WARNINGS) }, "watched folders"),
     };
   }
 
@@ -1855,7 +1861,7 @@ export class ServiceState {
    * lookup's error text) are not, since they may hold a title or an address.
    */
   readonly importLog = (note: string): void => {
-    if (note.startsWith("bulk import")) this.opts.log.warn({ note }, "import");
+    if (note.startsWith("bulk import")) this.opts.log.warn({ note: kindNote(note, ["bulk import"]) }, "import");
   };
 
   /**
@@ -1864,7 +1870,7 @@ export class ServiceState {
    * address it asked) is dropped, as the import's sink does (R393 b).
    */
   readonly findLog = (note: string): void => {
-    if (note.startsWith("find:")) this.opts.log.info({ note }, "find and acquire");
+    if (note.startsWith("find:")) this.opts.log.info({ note: kindNote(note, ["find:"]) }, "find and acquire");
   };
 
   /**

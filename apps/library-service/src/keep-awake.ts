@@ -72,7 +72,8 @@ export class KeepAwake {
     try {
       child = this.spawn(CAFFEINATE, ["-i", "-w", String(this.pid)], { stdio: "ignore" });
     } catch (err) {
-      this.failed(err, "keeping the Mac awake could not start");
+      this.log?.warn(errorLogFields(err), "keeping the Mac awake could not start");
+      this.failed();
       return; // not there: the Mac sleeps as it would
     }
     this.child = child;
@@ -80,24 +81,23 @@ export class KeepAwake {
     child.on("error", (err) => {
       if (this.child !== child) return;
       this.child = undefined;
-      this.failed(err, "keeping the Mac awake could not start");
+      this.log?.warn(errorLogFields(err), "keeping the Mac awake could not start");
+      this.failed();
     });
     child.on("exit", (code, signal) => {
       if (this.child !== child) return; // ended because it was no longer wanted, or already told
       this.child = undefined;
       if (!this.wanted) return;
-      if (this.now() - startedAt >= RESTART_AFTER_MS) {
-        this.log?.warn({ errCode: code, signal }, "keeping the Mac awake stopped");
-        this.start();
-      } else this.failed({ errCode: code, signal }, "keeping the Mac awake stopped");
+      this.log?.warn({ errCode: code, signal }, "keeping the Mac awake stopped");
+      if (this.now() - startedAt >= RESTART_AFTER_MS) this.start();
+      else this.failed();
     });
     child.unref?.();
   }
 
-  /** `why`: the error of a start that failed (logged by its kind, never its message: FR-794), or how the child ended. */
-  private failed(why: unknown, msg: string): void {
+  /** A start that failed, or a process that ended at once (each logged where it is found: FR-794, R775). */
+  private failed(): void {
     this.held = true;
     this.failedAt = this.now();
-    this.log?.warn(why instanceof Error ? errorLogFields(why) : (why as object), msg);
   }
 }

@@ -231,7 +231,8 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     ...downloadSeams(opts),
     ...keepAwakeSeam(opts),
     ...(process.env.NODE_ENV === "test" && opts.transcriptionListTimer ? { transcriptionListTimer: opts.transcriptionListTimer } : {}),
-    log: { info: (o, m) => app.log.info(o, m), warn: (o, m) => app.log.warn(o, m) },
+    // The logger itself (R775): every call of it is one the log-fields guard reads.
+    log: app.log,
   });
   const pairing = new Pairing(deps.appConfigDir, opts.pairing);
   const folderGrants = opts.folderGrants ?? new FolderGrants();

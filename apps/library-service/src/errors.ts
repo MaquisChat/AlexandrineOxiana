@@ -300,6 +300,16 @@ export function errorLogFields(err: unknown): ErrorLogFields {
   return out;
 }
 
+/**
+ * A note another part of the app hands one of the service's sinks, as a log line may carry it (R775): kept only when it
+ * begins with one of `known` (the sink's own notes, or the app's own fixed sentences, which name kinds and codes only),
+ * and at most `max` characters; any other note (an error's text, which can hold a title or an address) is undefined.
+ */
+export function kindNote(note: unknown, known: readonly string[], max = 2000): string | undefined {
+  if (typeof note !== "string" || !known.some((k) => note.startsWith(k))) return undefined;
+  return note.slice(0, max);
+}
+
 /** The response body for an error, scrubbed of absolute paths (library-relative inside `roots`). */
 export function errorBody(e: ApiError, roots: Iterable<string>): ErrorBody {
   const rs = [...roots];
