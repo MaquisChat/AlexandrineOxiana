@@ -97,7 +97,7 @@ import { isStaleWorkDir } from "../tmp-registry.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
 import { closePendingWrite, completeRecordedResolves, incompleteDetail, pendingWrites, resolvePendingWrite, stateOf, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
-import { inspectMarkers, isOrphanBackup, markerPaths, pendingMarkers, recoverTransactions, type RecoveryOutcome } from "./txn.js";
+import { inspectMarkers, isOrphanBackup, isOrphanScratchTemp, markerPaths, pendingMarkers, recoverTransactions, type RecoveryOutcome } from "./txn.js";
 import {
   adoptRestoredProject as adoptRestoredIn,
   authorizeRestoreIn,
@@ -535,7 +535,7 @@ export class Repo {
 
 /**
  * Removes leftovers of interrupted work: project staging folders, trashed
- * folders and orphan backup copies. Runs after recoverTransactions; while any
+ * folders and orphan backup copies (with their temporary files and a marker's). Runs after recoverTransactions; while any
  * marker remains (invalid, skipped or incomplete) trash is kept, since that
  * marker may still need it, and backups of existing markers are never removed.
  */
@@ -555,7 +555,8 @@ async function sweep(core: RepoCore): Promise<void> {
   // output with request headers): never resumed, so removed unless in use in this process.
   // Bulk Import's unpacked archives (batch-*) too: a resumed batch unpacks its archives again.
   const staleWork = isStaleWorkDir;
-  await clear(join(core.root, ".tmp"), (n) => staleWork(n) || (n.startsWith("trash-") && !markersLeft) || isOrphanBackup(core.root, n));
+  // FR-784: also a temporary file of a marker, or of a copy of a replaced file, whose marker is gone.
+  await clear(join(core.root, ".tmp"), async (n) => staleWork(n) || (n.startsWith("trash-") && !markersLeft) || (await isOrphanBackup(core.root, n)) || isOrphanScratchTemp(core.root, n));
 }
 
 const RECOVERY_WARNINGS: Partial<Record<RecoveryOutcome, { kind: IntegrityWarning["kind"]; text: string }>> = {

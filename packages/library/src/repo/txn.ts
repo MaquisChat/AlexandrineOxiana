@@ -37,9 +37,9 @@
  */
 import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { LibraryRelativePath, isId, newId, verifyChain, type AuditEvent } from "@ao/core";
-import { copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
+import { copyFileAtomic, isTempNameOf, removeTempFilesOf, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { AuditStore, auditSegments, type Head } from "./audit-store.js";
 import { PathEscapeError } from "./errors.js";
 import { shredPath } from "../fs/shred.js";
@@ -686,7 +686,46 @@ export async function undoEntries(root: string, entries: MarkerEntry[]): Promise
     }
   }
   if (cut()) return { ok: false, causes };
+  // FR-784: the temporary files a write killed before its rename left beside the destinations the change named (each is
+  // named on a line before its write). One that cannot be removed is a step that failed: the marker is kept, the next
+  // run tries again.
+  if (!(await removeTempFilesNamed(root, entries))) {
+    ok = false;
+    stepFailed = true;
+  }
   return { ok, causes, ...(stepFailed ? { stepFailed: true as const } : {}) };
+}
+
+/**
+ * FR-784: removes the writers' temporary files beside every file a "created" or "replaced" line names (a file written
+ * inside a folder the change made has no line before its write: its temporary file goes with that folder). Reads only
+ * those folders, never the library; a folder that resolves outside the library is left alone. False when a leftover
+ * could not be removed (or looked at: the look seam, R47, reaches it by its library-relative path).
+ */
+async function removeTempFilesNamed(root: string, entries: MarkerEntry[]): Promise<boolean> {
+  const dests = new Set(entries.flatMap((e) => (e.kind === "created" || e.kind === "replaced" ? [e.path] : [])));
+  let all = true;
+  let realRoot: string | undefined;
+  for (const rel of dests) {
+    try {
+      realRoot ??= await fsp.realpath(root);
+      const abs = fromRel(root, rel);
+      const dir = await fsp.realpath(dirname(abs)).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+        throw err;
+      });
+      if (dir === null || !dir.startsWith(realRoot + sep)) continue;
+      const inRoot = realRoot;
+      await removeTempFilesOf(join(dir, rel.slice(rel.lastIndexOf("/") + 1)), {
+        beforeLook: (p) => {
+          if (process.env.NODE_ENV === "test" && seams.failLook === toRel(inRoot, p)) throw new Error("simulated read failure");
+        },
+      });
+    } catch {
+      all = false;
+    }
+  }
+  return all;
 }
 
 export async function removeMarker(root: string, m: TxnMarker): Promise<void> {
@@ -1168,6 +1207,20 @@ export async function recoverTransactions(
     }
   }
   return out;
+}
+
+/** `txn-<id>.json` or `txn-<id>.orig-<n>` with a writer's temporary suffix (FR-784): the marker's own scratch. */
+const SCRATCH_TEMP = /^(txn-([0-9a-f-]+)\.(?:json|orig-\d+))\.tmp-/u;
+
+/**
+ * FR-784: true when `name` (in `.tmp/`) is a regular file a kill left while the marker or a copy of a replaced file was
+ * being written (`txn-<id>.json.tmp-<hex>`, `txn-<id>.orig-<n>.tmp-<hex>`), and that marker no longer exists.
+ */
+export async function isOrphanScratchTemp(root: string, name: string): Promise<boolean> {
+  const m = SCRATCH_TEMP.exec(name);
+  if (!m || !isTempNameOf(name, m[1]!)) return false;
+  if (await exists(join(root, ".tmp", `txn-${m[2]!}.json`))) return false;
+  return (await fsp.lstat(join(root, ".tmp", name)).catch(() => null))?.isFile() === true;
 }
 
 /** True when `name` (in `.tmp/`) is a backup copy whose marker no longer exists. */
