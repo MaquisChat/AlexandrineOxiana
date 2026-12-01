@@ -2516,6 +2516,28 @@ describe("F8: an author alone — the person, then their works", () => {
     });
   }
 
+  // R767 (Minor 3): the same for a work added from a person's list (OpenAlex's alone too).
+  for (const [forbidden, reason] of [
+    ["both", { code: "not-allowed", by: "rules" }],
+    ["rules", { code: "not-allowed", by: "rules" }],
+    ["settings", { code: "switched-off", by: "settings" }],
+  ] as const) {
+    it(`FR-709 (R767): a work added from a person's list, then OpenAlex forbidden by ${forbidden === "both" ? "the settings and the rules" : `the ${forbidden} alone`}: failed, by ${reason.by}; the work is not asked`, async () => {
+      onePerson(5);
+      singlesFor("A5001");
+      const p = await project();
+      const r = runner();
+      const { added } = await r.add(p.id, [NAME]);
+      await stateIs(p, added[0]!.id, "choose-works");
+      if (forbidden !== "settings") await writeFile(join(lib.root, p.folder, "governance.yaml"), GOV().replace("[crossref, openalex]", "[crossref]"));
+      if (forbidden !== "rules") settings = { record: [{ id: "crossref", on: true }, { id: "openalex", on: false }] };
+      const { added: kids } = await r.chooseWorks(p.id, added[0]!.id, ["W1000"]);
+      await stateIs(p, kids[0]!.id, "failed");
+      expect((await entryOf(p, kids[0]!.id))!).toMatchObject({ state: "failed", reason });
+      expect(askedSingle).toEqual([]);
+    });
+  }
+
   it("OpenAlex refused by the rules or switched off: no people request, the works search decides as before", async () => {
     know(NAME, cr(), OA_EMPTY);
     peopleAnswers.set(NAME, peopleOf([oaPerson(5001, NAME)]));

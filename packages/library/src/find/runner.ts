@@ -1798,7 +1798,8 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     const chosenPerson = !addedWork && isPersonId(entry.chosen) && !!entry.people?.some((x) => x.id === entry.chosen);
     if (addedWork || chosenPerson) {
       // FR-709: the rules first, then the settings (as in the copy part).
-      if (on.includes("openalex") ? !allowed.includes("openalex") : !providerAllowed(ctx, "openalex")) {
+      // R767: `allowed` is `on` narrowed by `providerAllowed`, so for a source that is on the two say the same.
+      if (!providerAllowed(ctx, "openalex")) {
         await finish({ state: "failed", reason: RULES }, ["nextTryAt"]);
         return;
       }
