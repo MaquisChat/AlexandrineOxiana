@@ -1355,13 +1355,11 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
 type CertificateEntry = CertificateForReading & { certificate?: Record<string, unknown>; original?: Record<string, unknown> };
 
 /**
- * R706 I2: the certificate a destruction just answered with is the one that destruction wrote and recorded in the audit
- * log in the same change (its sha256 in the `retention.destroy` event), so it is drawn as matching it; the route's
- * record replaces it once the list holds it.
+ * The certificate a destruction just answered with: no `verified` (R709: its standing is said only from the route's
+ * verification, once the list read again after the destruction holds it; the route's record then replaces it).
  */
 const entryOfAnswer = (a: DestroyAnswer): CertificateEntry => ({
   certificateFile: a.certificateFile,
-  verified: true,
   certificate: a.certificate,
   ...(a.original ? { original: a.original } : {}),
   amendments: a.amendments ?? [],
@@ -1383,25 +1381,42 @@ const fileName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
 function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId: string; made?: DestroyAnswer | undefined }) {
   const [listed, setListed] = useState<CertificateEntry[] | null>(null);
   const [failed, setFailed] = useState(false);
+  /** A read of the list is on its way (R709: the just-made certificate's standing waits for it). */
+  const [checking, setChecking] = useState(false);
   const headingId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const reads = useLatestRead();
-  const load = useCallback(async () => {
-    const signal = reads.begin();
-    setFailed(false);
-    setListed(null);
-    try {
-      const r = await api.certificates(projectId, { signal });
-      if (!reads.settled(signal)) return;
-      setListed(r.certificates.map((c) => ({ ...c })));
-    } catch {
-      if (!reads.settled(signal)) return;
-      setFailed(true);
-    }
-  }, [api, projectId, reads]);
+  /** `keep`: the list already shown stays while it is read again (after a destruction, R709). */
+  const load = useCallback(
+    async (keep = false) => {
+      const signal = reads.begin();
+      setFailed(false);
+      setChecking(true);
+      if (!keep) setListed(null);
+      try {
+        const r = await api.certificates(projectId, { signal });
+        if (!reads.settled(signal)) return;
+        setListed(r.certificates.map((c) => ({ ...c })));
+        setChecking(false);
+      } catch {
+        if (!reads.settled(signal)) return;
+        setFailed(true);
+        setChecking(false);
+      }
+    },
+    [api, projectId, reads],
+  );
   useEffect(() => {
     void load();
   }, [load]);
+  // R709: after each destruction's answer, the list is read once more, so the route says how the new certificate stands.
+  // A lock or a project change unmounts this list, which cancels the read (useLatestRead).
+  const reread = useRef(made);
+  useEffect(() => {
+    if (!made || made === reread.current) return;
+    reread.current = made;
+    void load(true);
+  }, [made, load]);
   const fresh = made ? entryOfAnswer(made) : undefined;
   const shown = [...(fresh && !listed?.some((e) => e.certificateFile === fresh.certificateFile) ? [fresh] : []), ...(listed ?? [])].sort(newestFirst);
   return (
@@ -1420,7 +1435,7 @@ function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId:
         <p role="status">Checking…</p>
       ) : null}
       {shown.map((e) => (
-        <CertificateReading key={e.certificateFile} entry={e} focus={fresh?.certificateFile === e.certificateFile} />
+        <CertificateReading key={e.certificateFile} entry={e} focus={fresh?.certificateFile === e.certificateFile} checking={checking} />
       ))}
       {listed !== null && shown.length === 0 ? <p className="ao-hint">{CERTIFICATE_READING_TEXT.none}</p> : null}
     </section>
@@ -1431,9 +1446,10 @@ function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId:
  * One destruction certificate as a person reads it (FR-770, R704 3, R705): what was destroyed and when, how its backups
  * stood at the destruction and each later change (backupsReading), the files' disagreement with the audit log, the
  * notice and the file; "Copy the reading" copies the same as plain text (certificateReadingText). `focus`: just made
- * by "Destroy permanently": its heading takes the focus (R467 I2).
+ * by "Destroy permanently": its heading takes the focus (R467 I2). `checking`: the list is being read (R709: a
+ * certificate with no verification yet says "Checking…" where its standing will be).
  */
-function CertificateReading({ entry, focus }: { entry: CertificateEntry; focus: boolean }) {
+function CertificateReading({ entry, focus, checking }: { entry: CertificateEntry; focus: boolean; checking: boolean }) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const [copied, setCopied] = useState<string | undefined>(undefined);
@@ -1493,8 +1509,13 @@ function CertificateReading({ entry, focus }: { entry: CertificateEntry; focus: 
           </li>
         ))}
       </ol>
-      {/* R706 I2: one line on its standing: the route's problem; else confirmed, or not confirmed (a notice, not an alert). */}
-      {standing.kind === "problem" ? (
+      {/* R706 I2: one line on its standing: the route's problem; else confirmed, or not confirmed (a notice, not an alert).
+          R709: none before the route's verification has answered; "Checking…" in its place while the list is read. */}
+      {!standing ? (
+        checking ? (
+          <p role="status">Checking…</p>
+        ) : null
+      ) : standing.kind === "problem" ? (
         <UserText as="p" className="ao-warning">
           {standing.text}
         </UserText>

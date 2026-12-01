@@ -397,14 +397,122 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     expect(within(items()[0]!).getByText(problem)).toBeTruthy();
   });
 
-  it("I2: a certificate just made by Destroy permanently is shown as matching the audit log (its own destruction recorded it)", async () => {
-    serve(PID, () => HttpResponse.json({ certificates: [] }), [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }]);
+  // R709 (option b): the certificate just made has no standing line until the list, read again once after the destroy
+  // answer, says what the route's verification found.
+  /** The list: first read answers `first`; every later read waits for its own gate, then gives `then()`. */
+  function serveReread(first: unknown[], then: () => Response) {
+    const gates: Array<ReturnType<typeof held>> = [];
+    const asked = serve(
+      PID,
+      async () => {
+        if (asked.length === 1) return HttpResponse.json({ certificates: first });
+        const g = held();
+        gates.push(g);
+        await g.gate;
+        return then();
+      },
+      [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }],
+    );
     server.use(http.post(url(`/projects/${PID}/retention/destroy`), () => HttpResponse.json(DESTROYED)));
+    return { asked, gates };
+  }
+  const standingOf = (item: HTMLElement) => [VERIFIED, UNCONFIRMED].filter((t) => within(item).queryByText(t) !== null);
+  const installClipboard = () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    return writeText;
+  };
+
+  it("R709: just made, it has no standing line and copies none until the one re-read answers; then the route's line, drawn once, focus unchanged", async () => {
+    const { asked, gates } = serveReread([OLDER], () => HttpResponse.json({ certificates: [OLDER, TODAY] }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(1));
+    expect(asked).toHaveLength(1);
+    await destroyNow();
+    await waitFor(() => expect(items()).toHaveLength(2));
+    const made = items()[0]!;
+    const heading = within(made).getByRole("heading");
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    await waitFor(() => expect(asked).toHaveLength(2));
+    expect(standingOf(made)).toEqual([]);
+    expect(within(made).getByText("Checking…")).toBeTruthy();
+    const writeText = installClipboard();
+    fireEvent.click(within(made).getByRole("button", { name: /^Copy the reading/ }));
+    await within(made).findByText("The reading was copied.");
+    const before = writeText.mock.calls[0]![0].split("\n");
+    expect(before.at(-2)).toBe(`Saved as ${DIR}/destruction-2026-12-02 1015.json`);
+    expect(before).not.toContain(VERIFIED);
+    expect(before).not.toContain(UNCONFIRMED);
+    gates[0]!.release();
+    await waitFor(() => expect(within(items()[0]!).queryByText(VERIFIED)).not.toBeNull());
+    expect(items()).toHaveLength(2);
+    expect(screen.getAllByRole("region", { name: "Destruction certificate destruction-2026-12-02 1015.json" })).toHaveLength(1);
+    expect(items()[0]).toBe(made);
+    expect(within(made).getByRole("heading")).toBe(heading);
+    expect(document.activeElement).toBe(heading);
+    expect(within(made).queryByText("Checking…")).toBeNull();
+    expect(asked).toHaveLength(2);
+    fireEvent.click(within(made).getByRole("button", { name: /^Copy the reading/ }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(writeText.mock.calls[1]![0].split("\n").at(-2)).toBe(VERIFIED);
+  });
+
+  it("R709: when the route answers that the just-made file is not verified, the not-confirmed sentence is shown", async () => {
+    const { gates } = serveReread([], () => HttpResponse.json({ certificates: [{ ...TODAY, verified: false }] }));
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await within(await screen.findByRole("region", { name: "Destruction certificates" })).findByText("No destruction certificate has been written for this project.");
     await destroyNow();
+    await waitFor(() => expect(gates).toHaveLength(1));
+    expect(standingOf(items()[0]!)).toEqual([]);
+    gates[0]!.release();
+    await waitFor(() => expect(standingOf(items()[0]!)).toEqual([UNCONFIRMED]));
+    expect(items()).toHaveLength(1);
+  });
+
+  it("R709: a failed re-read keeps the certificate just made without a standing line; Try again brings it", async () => {
+    let fail = true;
+    const { asked, gates } = serveReread([], () =>
+      fail ? HttpResponse.json({ error: { code: "INTERNAL", message: "Something failed." } }, { status: 500 }) : HttpResponse.json({ certificates: [TODAY] }),
+    );
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Destruction certificates" })).findByText("No destruction certificate has been written for this project.");
+    await destroyNow();
+    await waitFor(() => expect(gates).toHaveLength(1));
+    gates[0]!.release();
+    expect((await within(list()).findByRole("alert")).textContent).toBe("The destruction certificates could not be read.");
+    expect(items()).toHaveLength(1);
+    expect(standingOf(items()[0]!)).toEqual([]);
+    expect(within(items()[0]!).queryByText("Checking…")).toBeNull();
+    fail = false;
+    fireEvent.click(within(list()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(gates).toHaveLength(2));
+    gates[1]!.release();
+    await waitFor(() => expect(standingOf(items()[0]!)).toEqual([VERIFIED]));
+    expect(items()).toHaveLength(1);
+    expect(asked).toHaveLength(3);
+  });
+
+  it("R709: a lock while the re-read is out drops its answer; unlocked, the list is read afresh", async () => {
+    const { asked, gates } = serveReread([], () => HttpResponse.json({ certificates: [{ ...TODAY, actor: "x" }] }));
+    const why = "This project is locked, so its rules cannot be changed until it is unlocked.";
+    const api = makeApi();
+    const view = render(<GovernanceSettings api={api} projectId={PID} />);
+    await within(await screen.findByRole("region", { name: "Destruction certificates" })).findByText("No destruction certificate has been written for this project.");
+    await destroyNow();
+    await waitFor(() => expect(gates).toHaveLength(1));
+    view.rerender(<GovernanceSettings api={api} projectId={PID} readOnlyReason={why} projectLocked />);
+    expect(asked[1]!.signal.aborted).toBe(true);
+    gates[0]!.release();
+    expect(screen.queryByRole("region", { name: "Destruction certificates" })).toBeNull();
+    expect(screen.queryByText(/Dr\. Ana Ruiz/)).toBeNull();
+    view.rerender(<GovernanceSettings api={api} projectId={PID} />);
+    await waitFor(() => expect(gates).toHaveLength(2));
+    expect(within(list()).getByText("Checking…")).toBeTruthy();
+    expect(items()).toHaveLength(0);
+    gates[1]!.release();
     await waitFor(() => expect(items()).toHaveLength(1));
-    expect(within(items()[0]!).getByText(VERIFIED)).toBeTruthy();
+    expect(standingOf(items()[0]!)).toEqual([VERIFIED]);
+    expect(asked).toHaveLength(3);
   });
 
   it("Minor 4: the file's path, its dates, the destroyed line and the notice are drawn with UserText (dir auto)", async () => {

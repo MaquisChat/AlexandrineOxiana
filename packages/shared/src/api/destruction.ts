@@ -191,8 +191,11 @@ export interface CertificateForReading {
   certificate?: unknown;
   /** As written at the destruction. */
   original?: unknown;
-  /** Whether the certificate file is the one the audit log records (the route's `verified`). */
-  verified: boolean;
+  /**
+   * Whether the certificate file is the one the audit log records: the route's `verified`, and only that (R709). Absent
+   * while no verification has answered (a certificate just made, before the list is read again): no standing line then.
+   */
+  verified?: boolean;
   amendments: ReadonlyArray<{ verified: boolean; content?: unknown }>;
   /** Where the files disagree with the audit log (the service's plain words). */
   problem?: string;
@@ -202,17 +205,19 @@ export interface CertificateForReading {
 
 /**
  * R706 I2: the one line on a certificate's standing, on the screen and in the copied reading: the route's `problem`
- * when it names one; else whether the audit log confirms the certificate.
+ * when it names one; else whether the route's verification confirms the certificate. None while no verification has
+ * answered (R709: the line says a check was made, so it is never inferred).
  */
-export function certificateStanding(c: Pick<CertificateForReading, "verified" | "problem">): { kind: "verified" | "unconfirmed" | "problem"; text: string } {
+export function certificateStanding(c: Pick<CertificateForReading, "verified" | "problem">): { kind: "verified" | "unconfirmed" | "problem"; text: string } | undefined {
   if (c.problem) return { kind: "problem", text: c.problem };
+  if (c.verified === undefined) return undefined;
   return c.verified ? { kind: "verified", text: CERTIFICATE_READING_TEXT.verified } : { kind: "unconfirmed", text: CERTIFICATE_READING_TEXT.unconfirmed };
 }
 
 /**
  * FR-770 (R705 b, R706): the plain-text reading of a certificate that "Copy the reading" copies: what was destroyed and
  * when; that it came with a restored project, when it did; the backups sentences with their dates, in order; the file as
- * the screen shows it; its standing (certificateStanding); and, last, that this is a reading and not the certificate.
+ * the screen shows it; its standing (certificateStanding), when a verification has answered; and, last, that this is a reading and not the certificate.
  */
 export function certificateReadingText(c: CertificateForReading): string {
   const d = destroyedParts(c.certificate ?? c.original);
@@ -221,7 +226,7 @@ export function certificateReadingText(c: CertificateForReading): string {
     ...(c.inheritedFrom ? [CERTIFICATE_READING_TEXT.inherited] : []),
     ...backupsReading(c.original ?? c.certificate, c.amendments).map(backupsLineText),
     `${CERTIFICATE_READING_TEXT.savedAs} ${c.certificateFile}`,
-    certificateStanding(c).text,
+    ...(certificateStanding(c) ? [certificateStanding(c)!.text] : []),
     CERTIFICATE_READING_TEXT.notTheCertificate,
   ].join("\n");
 }

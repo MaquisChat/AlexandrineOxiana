@@ -145,6 +145,13 @@ describe("FR-770 fix round (R706)", () => {
     expect(problem).toEqual(["Saved as P/retention/destruction-2026-12-02 1015.json", "The files disagree.", CERTIFICATE_READING_TEXT.notTheCertificate]);
   });
 
+  it("R709: before any verification has answered (verified absent, no problem) there is no standing line, on the screen or in the copy", () => {
+    expect(certificateStanding({})).toBeUndefined();
+    const lines = certificateReadingText({ certificateFile: "P/retention/x.json", amendments: [] }).split("\n");
+    expect(lines).toEqual(["Saved as P/retention/x.json", CERTIFICATE_READING_TEXT.notTheCertificate]);
+    expect(certificateStanding({ problem: "The files disagree." })).toEqual({ kind: "problem", text: "The files disagree." });
+  });
+
   it("I2: an amendment the route does not mark verified is never read out as a dated fact (as present() does)", () => {
     const original = { at: AT, backups: { status: "pending" } };
     expect(
