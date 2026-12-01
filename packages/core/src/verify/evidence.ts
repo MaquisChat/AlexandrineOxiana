@@ -77,8 +77,9 @@ const SPELLED: ReadonlyMap<string, number> = new Map(
     ["seven", "seventh"], ["eight", "eighth"], ["nine", "ninth"], ["ten", "tenth"], ["eleven", "eleventh"], ["twelve", "twelfth"],
   ].flatMap(([a, b], i) => [[a!, i + 1] as const, [b!, i + 1] as const]),
 );
-const ROMAN = /^m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/u;
-const ROMAN_VALUE: Readonly<Record<string, number>> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+/** R766 (M2): a well-formed roman numeral from I to XXXIX (the letters i, v, x only): "di", "mix", "cd" are words. */
+const ROMAN = /^x{0,3}(?:ix|iv|v?i{0,3})$/u;
+const ROMAN_VALUE: Readonly<Record<string, number>> = { i: 1, v: 5, x: 10 };
 
 /** A volume word followed directly by a full stop and a letter or digit ("Vol.II", "No.3", "pt.1"): R766 (M1 a). */
 const GLUED_VOLUME_WORD = new RegExp(`(?<![\\p{L}\\p{N}])(${[...VOLUME_WORDS].join("|")})\\.(?=[\\p{L}\\p{N}])`, "giu");
@@ -104,7 +105,7 @@ function romanValue(w: string): number | undefined {
 
 /**
  * The numbers of a title, in order (FR-695, R425), after normalizeTitle: every run of digits anywhere ("2019",
- * "2nd" is 2, "covid19" is 19; leading zeros dropped), and a roman numeral or a spelled-out number (one to twelve,
+ * "2nd" is 2, "covid19" is 19; leading zeros dropped), and a roman numeral (I to XXXIX) or a spelled-out number (one to twelve,
  * first to twelfth) only where it directly follows a volume word (volume, vol, part, pt, book, number, no, issue,
  * edition, band, teil, tome, tomo, parte). "Elizabeth II" has none.
  */

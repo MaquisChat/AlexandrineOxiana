@@ -125,6 +125,21 @@ describe("FR-695 (R425): two titles whose numbers differ do not agree, however s
     for (const [a, b] of agree) expect([a, b, titlesAgree(a, b)]).toEqual([a, b, true]);
   });
 
+  it("R766 (M2): after a volume word only a well-formed roman numeral from I to XXXIX counts; other words do not", () => {
+    const IT = "Storia sociale del lavoro e della migrazione nelle province settentrionali";
+    expect(titleNumbers(`${IT}, parte di un progetto comune`)).toEqual([]);
+    expect(titleNumbers("Part Mix and Vol. CD and Book Dim and No. Mi")).toEqual([]);
+    // "Parte di …" on both sides, and on one side only: agree.
+    expect(titlesAgree(`${IT}, parte di un progetto comune`, `${IT.toUpperCase()}, PARTE DI UN PROGETTO COMUNE`)).toBe(true);
+    expect(titleSimilarity(`${IT}, parte di un progetto comune`, `${IT}, di un progetto comune`)).toBeGreaterThanOrEqual(TITLE_AGREE);
+    expect(titlesAgree(`${IT}, parte di un progetto comune`, `${IT}, di un progetto comune`)).toBe(true);
+    // A real numeral still counts.
+    expect(titleNumbers("Part IV, Volume XXXIX, Book ix")).toEqual(["4", "39", "9"]);
+    expect(titlesAgree(`${B}, Part IV`, `${B}, Part VI`)).toBe(false);
+    // Accepted (R766): "XL" and above are not read as numbers after a volume word.
+    expect(titleNumbers("Volume XL")).toEqual([]);
+  });
+
   it("core's corroboration: a trusted source's title that differs by its volume is a conflict, not a slight difference; two such sources do not corroborate", () => {
     const d = draft({ title: mt(`${B}, Volume 1`) });
     const r = verifyDraft(d, [ev("/title", `${B}, Volume 2`, "lookup", { provider: "crossref" })], {});
