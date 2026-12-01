@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import type { FieldReview } from "@ao/shared";
 import { describe, expect, it, vi } from "vitest";
 import { FIELD_CREATORS_UNVERIFIED, FIELD_DOI_CONFIRMED, FIELD_ISSUED_CONFLICT, FIELD_PUBLISHER_SINGLE, FIELD_TITLE_VERIFIED } from "../test/verification";
-import { isConfirmable } from "./FieldEvidencePopover";
+import { FieldEvidencePopover, isConfirmable } from "./FieldEvidencePopover";
 import { FieldCheck, STATUS_WORDS, VerificationBadge } from "./VerificationBadge";
 
 const noop = () => Promise.resolve();
@@ -438,6 +438,71 @@ describe("FieldCheck: the badge and its evidence popover", () => {
       await user.keyboard("{Enter}");
       await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
       expect(onConfirm).toHaveBeenCalledWith("/issued", "2019");
+    });
+
+    it("FR-631: a second keydown of a key pressed inside the dialog and not yet released is not taken (a platform that does not mark its repeat)", async () => {
+      const { onConfirm, user } = openConflict();
+      await user.click(screen.getByRole("button", { name: "Date: Conflict" }));
+      const pop = screen.getByRole("dialog", { name: "Date: evidence" });
+      const radio = within(pop).getByRole("radio", { name: /2019/ });
+      const confirm = within(pop).getByRole("button", { name: "Confirm this value" });
+      // The first press is taken; the same key again, with no key-up between and no repeat mark, is not.
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter" })).toBe(true);
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter" })).toBe(false);
+      expect(fireEvent.keyDown(confirm, { key: "Enter", code: "Enter" })).toBe(false);
+      // Its key-up ends the press, and the next press is taken.
+      expect(fireEvent.keyUp(radio, { key: "Enter", code: "Enter" })).toBe(true);
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter" })).toBe(true);
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+
+    it("FR-631: the key-up of Enter or Space whose press the dialog never took is prevented (Space on a button acts on its key-up)", async () => {
+      const { onConfirm, user } = openConflict();
+      await user.keyboard("{Enter>}");
+      const pop = screen.getByRole("dialog", { name: "Date: evidence" });
+      const radio = within(pop).getByRole("radio", { name: /2019/ });
+      const confirm = within(pop).getByRole("button", { name: "Confirm this value" });
+      // Enter went down on the badge, before the dialog opened: its key-up inside is not a press.
+      expect(fireEvent.keyUp(radio, { key: "Enter", code: "Enter" })).toBe(false);
+      // Space never pressed inside the dialog: its key-up on Confirm is not a press either.
+      expect(fireEvent.keyUp(confirm, { key: " ", code: "Space" })).toBe(false);
+      // A key that does not act is left alone.
+      expect(fireEvent.keyUp(confirm, { key: "a", code: "KeyA" })).toBe(true);
+      // A key-up whose press the dialog took is left alone.
+      expect(fireEvent.keyDown(confirm, { key: " ", code: "Space" })).toBe(true);
+      expect(fireEvent.keyUp(confirm, { key: " ", code: "Space" })).toBe(true);
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+
+    it("FR-631: a key-up lost to the window losing focus does not swallow the next honest Enter", async () => {
+      const { onConfirm, user } = openConflict();
+      await user.click(screen.getByRole("button", { name: "Date: Conflict" }));
+      const pop = screen.getByRole("dialog", { name: "Date: evidence" });
+      const radio = within(pop).getByRole("radio", { name: /2019/ });
+      radio.focus();
+      // Enter goes down inside the dialog; the window loses focus and its key-up never arrives.
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter" })).toBe(true);
+      fireEvent.blur(window);
+      // A fresh Enter, once back: taken, once.
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+      expect(onConfirm).toHaveBeenCalledWith("/issued", "2019");
+    });
+
+    it("FR-631: a key held when the dialog opened, its key-up lost to the window losing focus, does not swallow the next honest Enter", async () => {
+      const onConfirm = vi.fn(noop);
+      render(<FieldEvidencePopover review={FIELD_ISSUED_CONFLICT} label="Date" value="2019" readOnly={false} onConfirm={onConfirm} onClose={() => {}} heldAtOpen={["Enter"]} />);
+      const pop = screen.getByRole("dialog", { name: "Date: evidence" });
+      const radio = within(pop).getByRole("radio", { name: /2019/ });
+      radio.focus();
+      // Without a blur, the held key's next keydown is not taken.
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter" })).toBe(false);
+      // The window loses focus and the key-up never arrives: the next Enter is a fresh press.
+      fireEvent.blur(window);
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter" })).toBe(true);
+      // A key the platform marks as repeated is still never taken.
+      expect(fireEvent.keyDown(radio, { key: "Enter", code: "Enter", repeat: true })).toBe(false);
+      expect(onConfirm).not.toHaveBeenCalled();
     });
 
     it("a mouse double click on the badge confirms nothing", async () => {
