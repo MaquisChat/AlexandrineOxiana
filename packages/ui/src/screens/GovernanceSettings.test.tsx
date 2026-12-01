@@ -1418,6 +1418,25 @@ describe("Automatic transcription, on the Governance screen (whole channels, Tas
     expect(screen.queryByText(/reset it\./)).toBeNull();
   });
 
+  it("FR-779: the project's switch refused by a 503 in the service's own words shows that sentence alone, the whole alert", async () => {
+    serve();
+    const m = mockBackground(
+      {
+        noEvents: true,
+        automationAnswer: () =>
+          HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The setting for keeping this Mac awake could not be read, so it was not changed.", reason: "background" } }, { status: 503 }),
+      },
+      BASE,
+    );
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} />);
+    const section = await screen.findByRole("region", { name: "Automatic transcription" });
+    const box = (await within(section).findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+    await userEvent.click(box);
+    expect((await within(section).findByRole("alert")).textContent).toBe("The setting for keeping this Mac awake could not be read, so it was not changed.");
+  });
+
   it("the project's switch is off on a read-only library, with the screen's reason", async () => {
     serve();
     const m = mockBackground({ noEvents: true }, BASE);

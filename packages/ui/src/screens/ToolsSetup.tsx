@@ -130,15 +130,12 @@ function KeepAwake({ background, firstReadMs }: { background: Pick<BackgroundApi
     if (focusHeading > 0) heading.current?.focus();
   }, [focusHeading]);
   const onSaveFailed = useCallback((e: unknown) => {
-    // The offer belongs to the refusal it stands in (one alert): another refusal has none.
-    if (!backgroundUnreadable(e)) {
-      setUnreadable(false);
-      return undefined;
-    }
-    setUnreadable(true);
-    setResetDone(false);
-    // The service's own sentence, without its reason word or the general lead for an unavailable service.
-    return e.message;
+    // The offer belongs to the refusal it stands in (one alert): another refusal has none. The refusal itself is said
+    // in the usual words, which give the service's own sentence alone (FR-779).
+    const unreadable = backgroundUnreadable(e);
+    setUnreadable(unreadable);
+    if (unreadable) setResetDone(false);
+    return undefined;
   }, []);
   const onSaved = useCallback(() => setUnreadable(false), []);
   const reset = async () => {

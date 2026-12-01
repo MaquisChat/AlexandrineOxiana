@@ -4,6 +4,7 @@
  */
 import { useId, type ReactNode, type Ref } from "react";
 import { ApiClientError } from "../../api/client";
+import { messageOf, reasonForPeople, unavailableInOwnWords } from "../../api/library";
 import { IMPORT_PATHS } from "../../navigation";
 
 const NUMBER = new Intl.NumberFormat("en");
@@ -62,11 +63,17 @@ const CODE_TEXT: Record<string, string> = {
   INTERNAL: "Something went wrong in the library service.",
 };
 
-/** The message to show for a failed request: what the code means, then the service's words and reason. */
+/**
+ * The message to show for a failed request: what the code means, then the service's words and a reason meant for
+ * people. FR-779: the app's one rule (api/library.ts) — an unavailable service that answered in its own words (or did not
+ * answer in time) is said in them alone, and a reason is shown only for the codes whose reasons are written for people (R718).
+ */
 export function errorText(err: unknown): string {
   if (err instanceof ApiClientError) {
-    const lead = CODE_TEXT[err.code];
-    const parts = [lead, err.message === lead ? undefined : err.message, err.reason ? `(${err.reason})` : undefined];
+    const lead = unavailableInOwnWords(err) ? undefined : CODE_TEXT[err.code];
+    const reason = reasonForPeople(err);
+    const message = messageOf(err);
+    const parts = [lead, message === lead ? undefined : message, reason ? `(${reason})` : undefined];
     return parts.filter(Boolean).join(" ");
   }
   if (err instanceof Error) return err.message;

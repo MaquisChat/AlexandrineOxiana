@@ -21,6 +21,7 @@ import type {
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 
 import { ApiClientError, type ApiClient, type EventsOptions, type ServiceError, type ServiceEvent } from "./client";
+import { isNoAnswerInTime } from "./firstRead";
 import { verificationApi } from "./verification";
 import { watchedFoldersApi } from "./watchedFolders";
 import { zoteroSyncApi } from "./zoteroSync";
@@ -484,16 +485,44 @@ const CODE_LEAD: Partial<Record<string, string>> = {
   WORKER_UNAVAILABLE: "The media helper is not running yet.",
 };
 
-/** What to show for a failed call: plain words for the code, then the service's message and reason. */
+/** R718: the service's message, a blank one counting as none. */
+export const messageOf = (err: ApiClientError): string => (err.message.trim() ? err.message : "");
+
+/**
+ * FR-779: an UNAVAILABLE said in its own sentence alone, never led by "could not be reached": one the service answered
+ * with a sentence of its own (an unreadable settings file, a missing resource: it WAS reached), and one given up at the
+ * client's own time limit (R716: "did not answer in time" is all that is known). The lead stays for a failed
+ * connection (status 0, `unreachable`) and for an answer with no message.
+ */
+export const unavailableInOwnWords = (err: ApiClientError): boolean =>
+  err.code === "UNAVAILABLE" && !!messageOf(err) && (err.status !== 0 || isNoAnswerInTime(err));
+
+/**
+ * R718: the codes whose every reason is a sentence written for a researcher, so it is shown after the message: only a
+ * project's rules — the policy engine's refusals (`packages/core/src/governance/engine.ts` deny(...),
+ * `packages/library/src/repo/restore.ts`, `export/backup.ts`, `repo/repo.ts`, an import's `REASONS.linkEncrypted`) and a
+ * library move's refusal (`packages/library/src/move.ts`, sent by `apps/library-service/src/errors.ts`). Every other
+ * code's reason is a code word or an internal note and is never shown.
+ */
+export const REASON_SHOWN_FOR: readonly string[] = ["POLICY_DENIED"];
+
+/** FR-779, R718: the error's reason when its code is on `REASON_SHOWN_FOR`; otherwise nothing. */
+export const reasonForPeople = (err: ApiClientError): string | undefined =>
+  err.reason?.trim() && REASON_SHOWN_FOR.includes(err.code) ? err.reason : undefined;
+
+/** What to show for a failed call: plain words for the code, then the service's message and a reason meant for people. */
 export function errorText(err: unknown, fallback: string): string {
   if (!(err instanceof ApiClientError)) return fallback;
   const parts: string[] = [];
   // A rate limit the service explains itself is said once, in its words.
   // So is a closed library's refusal: its own sentence (a cancelled backup's names the project), else the lead (R551 M5).
-  const lead = (err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && err.message ? undefined : CODE_LEAD[err.code];
+  // So is an unavailable service that answered in its own words, or did not answer in time (FR-779, R716).
+  const message = messageOf(err);
+  const lead = ((err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && message) || unavailableInOwnWords(err) ? undefined : CODE_LEAD[err.code];
   if (lead) parts.push(lead);
-  if (err.message && !parts.includes(err.message) && !(err.code === "PROJECT_LOCKED" || err.code === "READ_ONLY")) parts.push(err.message);
-  if (err.reason && !parts.some((p) => p.includes(err.reason!))) parts.push(err.reason);
+  if (message && !parts.includes(message) && !(err.code === "PROJECT_LOCKED" || err.code === "READ_ONLY")) parts.push(message);
+  const reason = reasonForPeople(err);
+  if (reason && !parts.some((p) => p.includes(reason))) parts.push(reason);
   return parts.join(" ") || fallback;
 }
 

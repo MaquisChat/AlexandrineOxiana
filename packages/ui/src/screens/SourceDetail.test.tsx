@@ -310,7 +310,7 @@ describe("SourceDetail: verification (Task 34d)", () => {
     const user = userEvent.setup();
     render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
     await user.click(await screen.findByRole("button", { name: "Recheck" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("The library service could not be reached.");
+    expect((await screen.findByRole("alert")).textContent).toBe("x");
     expect(screen.getByRole("button", { name: "Title: Verified" })).toBeTruthy();
   });
 
