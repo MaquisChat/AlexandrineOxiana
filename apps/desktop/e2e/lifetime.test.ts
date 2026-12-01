@@ -94,27 +94,28 @@ describe("processEnvProblems: a process caught in the act of ending (FR-712)", (
   it("unreadable while it still runs, then gone a moment later: no problem", () => {
     const { readers, waits } = scripted(["", ""], ["S", null]);
     expect(processEnvProblems(42, root, readers)).toEqual([]);
-    expect(waits).toHaveLength(1);
+    expect(waits).toEqual([200]);
   });
 
   it("unreadable while it still runs, then a zombie a moment later: no problem", () => {
     const { readers, waits } = scripted(["", ""], ["S", "Z"]);
     expect(processEnvProblems(42, root, readers)).toEqual([]);
-    expect(waits).toHaveLength(1);
+    expect(waits).toEqual([200]);
   });
 
   it("unreadable for a moment, readable a moment later: its folders are checked", () => {
     const { readers, waits } = scripted(["", goodEnv], ["S", "S"]);
     expect(processEnvProblems(42, root, readers)).toEqual([]);
-    expect(waits).toHaveLength(1);
+    expect(waits).toEqual([200]);
     const bad = scripted(["", "HOME=/home/someone"], ["S", "S"]);
     expect(processEnvProblems(42, root, bad.readers)).toContain("HOME is /home/someone, not under the run's folder");
+    expect(bad.waits).toEqual([200]);
   });
 
   it("still running and still unreadable a moment later: reported", () => {
     const { readers, waits } = scripted(["", ""], ["R", "R"]);
     expect(processEnvProblems(42, root, readers)).toEqual(["its environment cannot be read"]);
-    expect(waits).toHaveLength(1);
+    expect(waits).toEqual([200]);
   });
 
   it("readable at once, or already gone: no second look", () => {
