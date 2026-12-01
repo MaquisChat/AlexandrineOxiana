@@ -13,6 +13,12 @@
  * if the probe is still unanswered then.
  *
  * The time is the monotonic clock (`performance.now()`), never the wall clock (R735 2). Nothing is logged.
+ *
+ * FR-795 (R759 2, 3): an optional `onAnswer` is handed what each settled probe found (`folderAnswerOf`): the folder is
+ * `there`, `gone` (with the error's code, or `NOTFILE`), or the answer says nothing about it (`no-verdict`: a fault of
+ * this process, not of the folder). It is called once per settled probe, before `onChange(false)`, never after `stop()`;
+ * a throw from it is swallowed like one from `onChange`. The probe itself only reports: what two `gone` answers in a row
+ * mean is the caller's to decide. An answer carries an error code only, never a path or a name (R759 11).
  */
 import { stat as fsStat } from "node:fs/promises";
 import { join } from "node:path";
@@ -28,6 +34,54 @@ export interface FolderWatchClock {
   now(): number;
   /** Runs `fn` once the answers already waiting have run (`setImmediate`; R758 3). */
   defer(fn: () => void): void;
+}
+
+/** What one settled probe found (FR-795, R759 3). */
+export type FolderAnswer = { kind: "there" } | { kind: "gone"; code: string } | { kind: "no-verdict" };
+
+/**
+ * Error codes that are faults of this process or of the request (out of file handles, memory or buffers, a call
+ * interrupted, to be retried or cancelled, a resource busy), not of the folder: they say nothing about whether it is
+ * there (R759 3, with ENOBUFS and ECANCELED added in T4's fix round). Node's own codes (`ERR_…`) are such faults too
+ * (`folderAnswerOf`). A wrong "gone" is costly (two in a row lock projects and stop work), so a doubt is no verdict.
+ */
+export const NO_VERDICT_CODES: ReadonlySet<string> = new Set([
+  "EMFILE",
+  "ENFILE",
+  "ENOMEM",
+  "EAGAIN",
+  "EINTR",
+  "EBUSY",
+  "ENOBUFS",
+  "ECANCELED",
+]);
+
+/**
+ * Classifies a probe's outcome; it never throws. A resolved value whose `isFile` is a function returning exactly false
+ * (library.json is a folder or something else) is `gone` with code `NOTFILE`; any other resolved value is `there` (a
+ * `stat` that resolves to nothing, as an injected one may, says the folder answered). An `isFile` that throws is
+ * `no-verdict`. A rejection whose code is a non-empty string is `gone` with it, unless the code is in NO_VERDICT_CODES or
+ * is one of Node's own (`ERR_…`); one with no such code is `no-verdict`.
+ */
+export function folderAnswerOf(r: { ok: true; value: unknown } | { ok: false; error: unknown }): FolderAnswer {
+  try {
+    if (r.ok) {
+      const v = r.value as { isFile?: unknown } | null | undefined;
+      if (v !== null && typeof v === "object") {
+        const isFile = v.isFile;
+        if (typeof isFile === "function" && isFile.call(v) === false) return { kind: "gone", code: "NOTFILE" };
+      }
+      return { kind: "there" };
+    }
+    const e = r.error as { code?: unknown } | null | undefined;
+    const code = e !== null && typeof e === "object" ? e.code : undefined;
+    if (typeof code !== "string" || code === "" || NO_VERDICT_CODES.has(code) || code.startsWith("ERR_")) {
+      return { kind: "no-verdict" };
+    }
+    return { kind: "gone", code };
+  } catch {
+    return { kind: "no-verdict" }; // an `isFile` or a `code` that throws: a fault here, not an answer about the folder
+  }
 }
 
 export interface LibraryFolderWatch {
@@ -56,9 +110,10 @@ const realClock: FolderWatchClock = {
 export function watchLibraryFolder(
   root: string,
   onChange: (silent: boolean) => void,
-  opts: { stat?: (path: string) => Promise<unknown>; clock?: FolderWatchClock } = {},
+  opts: { stat?: (path: string) => Promise<unknown>; clock?: FolderWatchClock; onAnswer?: (a: FolderAnswer) => void } = {},
 ): LibraryFolderWatch {
   const stat = opts.stat ?? ((path: string) => fsStat(path));
+  const onAnswer = opts.onAnswer;
   const clock = opts.clock ?? realClock;
   const target = join(root, "library.json");
   /** The probe in flight, by identity: a settle of any other is ignored. */
@@ -79,24 +134,39 @@ export function watchLibraryFolder(
       /* swallowed on purpose */
     }
   };
+  /** Hands `onAnswer` what the probe found, swallowing its throw as `tell` does (the watch's state is already set). */
+  const hand = (r: { ok: true; value: unknown } | { ok: false; error: unknown }) => {
+    if (!onAnswer) return;
+    const answer = folderAnswerOf(r); // never throws, so every settled probe is handed one answer
+    try {
+      onAnswer(answer);
+    } catch {
+      /* swallowed on purpose */
+    }
+  };
 
   const probe = () => {
     const token = { started: clock.now() };
     inflight = token;
-    const answered = () => {
+    const answered = (r: { ok: true; value: unknown } | { ok: false; error: unknown }) => {
       if (inflight !== token) return;
       inflight = undefined;
-      if (stopped || !silent) return;
+      if (stopped) return;
+      hand(r);
+      if (!silent) return;
       silent = false;
       tell(false);
     };
     let pending: Promise<unknown>;
     try {
       pending = Promise.resolve(stat(target));
-    } catch {
-      pending = Promise.resolve(); // a stat that throws at once has answered
+    } catch (error) {
+      pending = Promise.reject(error); // a stat that throws at once has answered, with its error
     }
-    pending.then(answered, answered);
+    pending.then(
+      (value) => answered({ ok: true, value }),
+      (error: unknown) => answered({ ok: false, error }),
+    );
   };
 
   const tick = () => {
