@@ -1237,3 +1237,35 @@ describe("FR-789: one relink at a time, the shared staged name, and the target's
     expect((await readFile(target)).equals(content)).toBe(true);
   });
 });
+
+describe("R778 I3: Check library and relink read Sources/ by the one rule the repo and the index rebuild use", () => {
+  it("a missing file of a source whose folder name begins with a dot is found missing by the check and relinked", async () => {
+    const { lib, repo, assets } = await fixture();
+    const a = assets[1]!;
+    // The source's folder renamed by hand to begin with a dot; its record (folder and file paths) says so.
+    const oldFolder = a.path.slice(0, a.path.indexOf("/original/"));
+    const newFolder = `${oldFolder.slice(0, oldFolder.lastIndexOf("/") + 1)}.hand-made`;
+    await rename(join(lib.root, oldFolder), join(lib.root, newFolder));
+    const recordPath = join(lib.root, newFolder, "source.json");
+    await writeFile(recordPath, (await readFile(recordPath, "utf8")).split(oldFolder).join(newFolder));
+    const path = a.path.replace(oldFolder, newFolder);
+    const target = join(lib.root, path);
+    const content = await readFile(target);
+
+    // The Finder's own file beside them: not a source folder, and not an error.
+    await writeFile(join(lib.root, oldFolder, "..", ".DS_Store"), "the Finder's own file\n");
+    // Present: the check sees all three sources' files.
+    const present = await checkIntegrity(lib, "full");
+    expect(present.checked).toBe(3);
+    expect(present.errors).toEqual([]);
+    await unlink(target);
+    expect((await checkIntegrity(lib, "full")).missing).toEqual([{ assetId: a.id, path }]);
+
+    await mkdir(join(tmp, "Found"));
+    await writeFile(join(tmp, "Found", "copy.pdf"), content);
+    const r = await relinkMissing(lib, join(tmp, "Found"), repo, { keyRing: ring });
+    expect(r).toMatchObject({ relinked: 1, stillMissing: 0, relinkedPaths: [path], skipped: [], warnings: [] });
+    expect((await readFile(target)).equals(content)).toBe(true);
+    expect((await checkIntegrity(lib, "full")).missing).toEqual([]);
+  });
+});

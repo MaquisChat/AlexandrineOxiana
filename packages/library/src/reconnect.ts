@@ -32,7 +32,7 @@ import type { LocationEnv } from "./location.js";
 import { listUnfinishedMoves, movedToFor } from "./old-copies.js";
 import { recordLocation } from "./registry.js";
 import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "./repo/errors.js";
-import { assertContained } from "./repo/io.js";
+import { assertContained, maySourceFolder } from "./repo/io.js";
 import { holdsLock, newAttentionId, projectFolders, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import {
   appendLibraryEvent,
@@ -450,7 +450,8 @@ async function expectedFiles(
       if (!isGone(err)) errors.push({ path: `${e.rel}/Sources`, message: msg(err) });
     }
     for (const name of names) {
-      if (name.startsWith(".")) continue;
+      // R778 I3 (FR-792): the one rule of the repo and the index rebuild; an entry that is not a folder holds no record.
+      if (!maySourceFolder(name)) continue;
       const folder = `${e.rel}/Sources/${name}`;
       try {
         const sf = await readSource(absIn(root, folder), k);
