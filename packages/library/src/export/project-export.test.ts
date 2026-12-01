@@ -367,6 +367,32 @@ describe("R92: open export", () => {
     );
   });
 
+  it("R94 after FR-638: a crashed export an earlier build left for a project whose name begins with a dot (no prefix) is still swept", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, ".Hidden");
+    await addSource(kit, p, { title: "x" });
+    const out = await outDir();
+    const old = new Date(Date.now() - 2 * 3600_000);
+    // Left by an earlier build (the stem without the "_." prefix) and by this one: both stale, both swept.
+    const earlier = join(out, ".Hidden - export - modified 2026-11-01 0900.partial");
+    await mkdir(join(earlier, "Sources"), { recursive: true });
+    await writeFile(join(earlier, "Sources", "secret.txt"), "decrypted leftovers");
+    await utimes(earlier, old, old);
+    const now = join(out, "_.Hidden - export - modified 2026-11-01 0900.partial");
+    await mkdir(join(now, "Sources"), { recursive: true });
+    await writeFile(join(now, "Sources", "secret.txt"), "decrypted leftovers");
+    await utimes(now, old, old);
+    // Not swept: another project's fresh one, and this project's too recent one.
+    const other = join(out, ".Other - export - modified 2026-11-10 0900.partial");
+    await mkdir(other);
+    const young = join(out, ".Hidden - export - modified 2026-11-10 0900.partial");
+    await mkdir(young);
+    const r = await exportProjectOpenFormats(kit.repo, p.id, out);
+    expect((await readdir(out)).sort()).toEqual(
+      [".Hidden - export - modified 2026-11-10 0900.partial", ".Other - export - modified 2026-11-10 0900.partial", "_.Hidden - export - modified 2026-11-10 0930"].sort(),
+    );
+    expect(r.path).toBe(join(out, "_.Hidden - export - modified 2026-11-10 0930"));
+  });
+
   it("R94 (P12): two exports of the project to the same folder at once both succeed", async () => {
     const p = await makeProject(kit, OPEN_GOV, false, "Twice");
     for (let i = 0; i < 3; i++) await addSource(kit, p, { title: `s${i}`, files: [{ path: await scratchFile(kit, `f${i}.pdf`, "%PDF-1.4 x"), role: "original", handling: "copy" }] });
