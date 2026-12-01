@@ -3,7 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { act, fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LIBRARIES, server, serviceError, testApi, url, useMockService } from "../test/service";
+import { LIBRARY_CLOUD_FOLDER_TEXT } from "@ao/shared";
+import { LIBRARIES, server,serviceError, testApi, url, useMockService } from "../test/service";
 import { LibraryChooser, roomSentence } from "./LibraryChooser";
 
 useMockService();
@@ -225,6 +226,63 @@ describe("LibraryChooser", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(roomLine()).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("FR-707: a typed folder kept in step by a cloud service gets the note, announced politely, before the library is made; focus stays", async () => {
+    let created = 0;
+    server.use(
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [] })),
+      http.post(url("/libraries/folder-room"), async ({ request }) => {
+        const { path } = (await request.json()) as { path: string };
+        return HttpResponse.json(path.includes("/Dropbox/") ? { freeBytes: 212e9, cloudSynced: true } : { freeBytes: 212e9 });
+      }),
+      http.post(url("/libraries"), () => {
+        created++;
+        return HttpResponse.json({ libraryId: "l1", name: "Thesis", mode: "read-write" });
+      }),
+    );
+    const user = userEvent.setup();
+    render(<LibraryChooser api={testApi()} onOpened={vi.fn()} onNotFound={vi.fn()} />);
+    await screen.findByText(/No libraries yet/);
+    await user.type(folderBox(), "/Users/r/Dropbox/Thesis library");
+    const note = await screen.findByText(LIBRARY_CLOUD_FOLDER_TEXT);
+    const status = note.closest("[role=status]") as HTMLElement;
+    expect(status).toBeTruthy();
+    expect(status.getAttribute("aria-live") ?? "polite").toBe("polite");
+    // Focus is not taken from the box; the action that goes on is named by its words, and the note describes it.
+    expect(document.activeElement).toBe(folderBox());
+    const create = screen.getByRole("button", { name: "Create a new library in that folder", description: LIBRARY_CLOUD_FOLDER_TEXT });
+    expect(created).toBe(0);
+    // A note, not a refusal: the library can still be made there.
+    await user.type(screen.getByLabelText("New library name"), "Thesis");
+    await user.click(create);
+    await waitFor(() => expect(created).toBe(1));
+  });
+
+  it("FR-707: a folder not kept in step by a cloud service gets no note; one that is goes when the box changes", async () => {
+    server.use(
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [] })),
+      http.post(url("/libraries/folder-room"), async ({ request }) => {
+        const { path } = (await request.json()) as { path: string };
+        return HttpResponse.json(path.includes("/Dropbox/") ? { cloudSynced: true } : { freeBytes: 212e9 });
+      }),
+    );
+    const user = userEvent.setup();
+    render(<LibraryChooser api={testApi()} onOpened={vi.fn()} onNotFound={vi.fn()} />);
+    await screen.findByText(/No libraries yet/);
+    await user.type(folderBox(), "/Volumes/Big/Research library");
+    await screen.findByText("Free space on that disk: 212 GB.");
+    expect(screen.queryByText(LIBRARY_CLOUD_FOLDER_TEXT)).toBeNull();
+    expect(screen.getByRole("button", { name: "Create a new library in that folder" }).getAttribute("aria-describedby")).toBeNull();
+    // No figure, but the note all the same.
+    await user.clear(folderBox());
+    await user.type(folderBox(), "/Users/r/Dropbox/lib");
+    expect(await screen.findByText(LIBRARY_CLOUD_FOLDER_TEXT)).toBeTruthy();
+    await user.clear(folderBox());
+    expect(screen.queryByText(LIBRARY_CLOUD_FOLDER_TEXT)).toBeNull();
+    await user.type(folderBox(), "/Volumes/Big/Other");
+    await screen.findByText("Free space on that disk: 212 GB.");
+    expect(screen.queryByText(LIBRARY_CLOUD_FOLDER_TEXT)).toBeNull();
   });
 
   it("R447: by keyboard, in order — the box, Open library, “Use this folder” (Enter fills the box), the new library's name", async () => {

@@ -15,6 +15,7 @@ import {
   executeMove,
   findLibrary,
   freeRoomFor,
+  inCloudSyncedFolder,
   listLibraries,
   settleDamagedRegistry,
   suggestedLibraryFolder,
@@ -154,8 +155,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
 
   app.post("/libraries/folder-room", async (req): Promise<LibraryFolderRoomResponse> => {
     const path = absPath(bodyAs<LibraryFolderRoomRequest>(req), "path");
-    const freeBytes = await freeRoomFor(path);
-    return freeBytes === undefined ? {} : { freeBytes };
+    // FR-707: and whether the folder is kept in step by a cloud service, told as the Move library screen tells it.
+    const [freeBytes, cloudSynced] = await Promise.all([freeRoomFor(path), inCloudSyncedFolder(path, cheapLocationEnv())]);
+    return { ...(freeBytes === undefined ? {} : { freeBytes }), ...(cloudSynced ? { cloudSynced: true as const } : {}) };
   });
 
   app.post("/libraries/open", async (req) => {

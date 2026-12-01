@@ -8,6 +8,7 @@ import { dirname, isAbsolute, posix, win32 } from "node:path";
 import { statfsFree } from "./import/sqlite-copy.js";
 import { entriesBesidesFinderFiles } from "./library.js";
 import { classifyLocation, type LocationEnv } from "./location.js";
+import { locate } from "./move.js";
 
 /** The name of a suggested library folder. */
 export const LIBRARY_FOLDER_NAME = "Alexandrine Oxiana";
@@ -135,4 +136,19 @@ export async function freeRoomFor(path: string, looks: RoomLooks = {}): Promise<
       roomLookRunning = false;
     });
   return withinBound(run);
+}
+
+/**
+ * FR-707: whether a folder for a new library is kept in step by a cloud service (iCloud Drive, Dropbox, OneDrive …),
+ * told as the Move library screen tells a cloud-synced destination (`locate`: the typed path, then its real path, by
+ * classifyLocation). The path alone answers at once; the real path is looked up within FOLDER_ROOM_LOOK_MS, and a look
+ * that has not answered by then (or fails) counts as not found. Nothing is created.
+ */
+export async function inCloudSyncedFolder(path: string, env: LocationEnv): Promise<boolean> {
+  if (typeof path !== "string" || path === "" || path.includes("\0") || !isAbsolute(path)) return false;
+  if (classifyLocation(path, env).kind === "cloud_folder") return true;
+  const run = locate(path, env)
+    .then((r) => r.destination.kind === "cloud_folder")
+    .catch(() => false);
+  return (await withinBound(run)) === true;
 }

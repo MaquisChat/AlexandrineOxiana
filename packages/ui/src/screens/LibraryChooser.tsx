@@ -6,6 +6,7 @@
  * it reaches the service when Open or Create is used, and the service decides.
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
+import { LIBRARY_CLOUD_FOLDER_TEXT } from "@ao/shared";
 import { ApiClientError } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText, type CurrentLibrary, type LibraryApi, type LibraryEntry, type LibraryState } from "../api/library";
@@ -117,6 +118,8 @@ export function LibraryChooser({ api, onOpened, onNotFound, firstReadMs = FIRST_
   const [suggested, setSuggested] = useState<string | undefined>();
   // The room's line, as words (R449 e): kept while a newer answer is awaited, so it changes only when they change.
   const [roomWords, setRoomWords] = useState("");
+  // FR-707: the folder in the box is kept in step by a cloud service (from the same answer, kept and emptied as the room's line).
+  const [cloudSynced, setCloudSynced] = useState(false);
   const roomAsk = useRef(0);
 
   useEffect(() => {
@@ -138,6 +141,7 @@ export function LibraryChooser({ api, onOpened, onNotFound, firstReadMs = FIRST_
     // Emptied at once only when the box no longer holds a full path; otherwise the last words stay until the answer.
     if (!isAbsolute(p)) {
       setRoomWords("");
+      setCloudSynced(false);
       return;
     }
     const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -152,7 +156,9 @@ export function LibraryChooser({ api, onOpened, onNotFound, firstReadMs = FIRST_
     const askRoom = (attempt: number) => {
       // Not answered in time: the old figure is no longer vouched for. A late answer is still shown below.
       const limit = later(() => {
-        if (roomAsk.current === ask) setRoomWords("");
+        if (roomAsk.current !== ask) return;
+        setRoomWords("");
+        setCloudSynced(false);
       }, ROOM_ANSWER_LIMIT_MS);
       const noFigure = () => {
         const wait = ROOM_RETRY_MS[attempt];
@@ -165,6 +171,7 @@ export function LibraryChooser({ api, onOpened, onNotFound, firstReadMs = FIRST_
           timers.delete(limit);
           // An answer for a path the box no longer holds is dropped; no number, nothing said (never a guess).
           if (roomAsk.current !== ask) return;
+          setCloudSynced(r.cloudSynced === true);
           if (typeof r.freeBytes === "number" && Number.isFinite(r.freeBytes) && r.freeBytes >= 0) {
             setRoomWords(roomSentence(r.freeBytes));
           } else {
@@ -177,6 +184,7 @@ export function LibraryChooser({ api, onOpened, onNotFound, firstReadMs = FIRST_
           timers.delete(limit);
           if (roomAsk.current !== ask) return;
           setRoomWords("");
+          setCloudSynced(false);
           noFigure();
         });
     };
@@ -359,11 +367,15 @@ export function LibraryChooser({ api, onOpened, onNotFound, firstReadMs = FIRST_
           </p>
         )}
         <p role="status" className="ao-library-room">{roomWords}</p>
+        {/* FR-707: a note, as the room's line (a polite status; focus stays where it is); it describes the Create button. */}
+        <p role="status" id={`${id}-cloud`}>
+          {cloudSynced ? LIBRARY_CLOUD_FOLDER_TEXT : ""}
+        </p>
       </div>
       <form className="ao-inline-form" onSubmit={(e) => void openTyped(e, true)}>
         <label htmlFor={`${id}-name`}>New library name</label>
         <input id={`${id}-name`} dir="auto" value={name} onChange={(e) => setName(e.target.value)} />
-        <button type="submit" disabled={busy}>
+        <button type="submit" disabled={busy} aria-describedby={cloudSynced ? `${id}-cloud` : undefined}>
           Create a new library in that folder
         </button>
       </form>
