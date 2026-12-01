@@ -638,6 +638,30 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
     expect(spy.mock.calls.map((c) => c[1])).toEqual(["gone", "close"]);
   }, 60_000);
+
+  it("R789 Minor 1: a close after the folder went runs the stop's steps once and answers promptly (work still stuck is not waited for again)", async () => {
+    await svc!.close();
+    // A grace far longer than the test's limit on the close: waiting on it a second time could not pass.
+    svc = await start({ closeGraceMs: 600_000 });
+    await newLibrary();
+    const st = svc!.state as unknown as { beginClosing: (s: unknown) => Promise<void> };
+    const beginClosing = vi.spyOn(st, "beginClosing");
+    const stopScheduler = vi.spyOn(svc!.state.zoteroSync, "stopScheduler");
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(beginClosing).toHaveBeenCalledTimes(1);
+    expect(stopScheduler).toHaveBeenCalledTimes(1);
+    // Work that is stuck after the stop has run (its grace is over): a close must not wait the grace for it again.
+    let unstick!: () => void;
+    svc!.state.track(new Promise<void>((r) => (unstick = r)), "stuck work");
+    letGoBeforeClose.push(() => unstick());
+    onTestFinished(() => unstick());
+    const closed = await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close");
+    expect(closed.status, closed.body).toBe(200);
+    expect(beginClosing).toHaveBeenCalledTimes(1);
+    expect(stopScheduler).toHaveBeenCalledTimes(1);
+    unstick();
+  }, 60_000);
 });
 
 // ---- a download run cut when the folder goes (the media worker's in-process stand-in, as downloads-routes.test.ts) ----

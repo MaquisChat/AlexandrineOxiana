@@ -1615,13 +1615,19 @@ export class ServiceState {
     this.publishState();
   }
 
+  /** The sessions whose work `stopSessionWork` has stopped (R789 Minor 1: the stop runs once per session). */
+  private readonly sessionWorkStopped = new WeakSet<Session>();
+
   /**
    * FR-795 (R759 5): the session's work stops, as a close stops it: these are the close's own steps, moved here unchanged
    * (their order, waits and limits), and `closeLibrary` calls them. `"gone"` (the library's folder went) runs them on a
    * session that is kept: its index, its lock file and its handle stay; the library is already read-only (offline).
-   * Returns the imports left paused, to resume when the library is opened again.
+   * Returns the imports left paused, to resume when the library is opened again. R789 (Minor 1): it runs once per
+   * session; asked again (a close after the folder went) it returns at once, nothing waited for a second time.
    */
   async stopSessionWork(s: Session, why: "close" | "gone"): Promise<{ paused: Array<{ projectId: string; batchId: string }> }> {
+    if (this.sessionWorkStopped.has(s)) return { paused: [] };
+    this.sessionWorkStopped.add(s);
     // FR-783: a wait shown goes with the session, at once (the engine's later word of it is not published: activate).
     if (s.repo.sourceWait()) this.events.publish("source.wait", { wait: null });
     // An encrypted project's capture queues go with its key (R30, R50); a plain project's stay readable.
