@@ -174,7 +174,9 @@ export function NewRecoveryCode({ api, project, onClose, onLocked, returnFocusTo
 
   const titleId = `${id}-t`;
   const errId = `${id}-err`;
-  const backups = "Backups made before now still open with the old recovery code or the passphrase, not with the new code; they are not changed.";
+  // R743 (6): the project's key is never changed by a new code, so an older copy of the key file opens the live project.
+  const backups =
+    "Backups made before now still open with the old recovery code or the passphrase, not with the new code; they are not changed. The project's key itself stays the same, so someone who has the old recovery code and a copy of such a backup could still read this project, including what you add later.";
 
   return createPortal(
     <div className="ao-newproject-backdrop">
