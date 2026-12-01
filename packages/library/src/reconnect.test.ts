@@ -1194,7 +1194,12 @@ describe("FR-789: one relink at a time, the shared staged name, and the target's
         await firstMayGo;
       } else releaseFirst();
     };
-    relinkSeams.awaitingTurn = () => releaseFirst();
+    // R778 I1: only the SECOND relink's ask for its turn lets the first go. The first asks too, before its own copy: were
+    // it to release itself, it would never be held, and the test would pass with nothing serialising the two.
+    let asks = 0;
+    relinkSeams.awaitingTurn = () => {
+      if (++asks === 2) releaseFirst();
+    };
     const first = relinkMissing(lib, join(tmp, "Found"), repo, { keyRing: ring });
     await firstAtCopy;
     const second = relinkMissing(lib, join(tmp, "Found"), repo, { keyRing: ring });
