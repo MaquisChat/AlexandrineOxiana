@@ -29,6 +29,7 @@ import { batchDirs, readJournal } from "../../../packages/library/src/import/bul
 import { projectDataKey } from "../../../packages/library/src/repo/repo.js";
 import { pendingMarkers } from "../../../packages/library/src/repo/txn.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import { forceExitMsFromEnv } from "./end-process.js";
 import { FolderGrants } from "./folder-grants.js";
 import { createService, type LibraryService } from "./server.js";
 
@@ -611,6 +612,7 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
   const STOP = url("../../../packages/library/src/fs/source-stop.ts");
   const END = url("./end-process.ts");
   const EXTRACT = url("../../../packages/library/src/extract/index.ts");
+  const STATE = url("./state.ts");
 
   type Ended = { ended: boolean; exit?: { code: number | null; signal: NodeJS.Signals | null }; out: string };
 
@@ -628,7 +630,8 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
     let child: ReturnType<typeof spawn> | undefined;
     let limit: NodeJS.Timeout | undefined;
     try {
-      const c = spawn(process.execPath, argv, { cwd: SERVICE_DIR, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test", ...opts.env, STUCK_FIFO: fifo } });
+      // `opts.env`, when given, is the child's whole environment (serviceEnv: without the runner's AO_ variables).
+      const c = spawn(process.execPath, argv, { cwd: SERVICE_DIR, stdio: ["pipe", "pipe", "pipe"], env: { ...(opts.env ?? process.env), NODE_ENV: "test", STUCK_FIFO: fifo } });
       child = c;
       c.stdin!.on("error", () => {});
       if (opts.input !== undefined) c.stdin!.write(opts.input);
@@ -662,6 +665,25 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
     }
   }
   const evalArgs = (code: string) => ["--import", "tsx", "--input-type=module", "-e", code];
+  const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const SERVICE_TOKEN = "stdin-token-0123456789abcdefghijklmnopqrstuvwxyz";
+  /** The runner's environment without any AO_ variable (main.test.ts's `baseEnv`), plus the service's own. */
+  function serviceEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
+    return { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1", ...extra };
+  }
+  /** Runs `fn` with `name` set in this runner's environment, as a developer's shell might have it; restored after. */
+  async function withRunnerEnv<T>(name: string, value: string, fn: () => Promise<T>): Promise<T> {
+    const before = process.env[name];
+    process.env[name] = value;
+    try {
+      return await fn();
+    } finally {
+      if (before === undefined) delete process.env[name];
+      else process.env[name] = before;
+    }
+  }
 
   /** A process that is running (a zombie, ended but not yet reaped by its new parent, counts as ended). */
   function running(pid: number): boolean {
@@ -796,15 +818,108 @@ const fh = await open(process.env.STUCK_FIFO, "r");
 noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
 `,
     );
-    const env: NodeJS.ProcessEnv = {};
-    for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
-    const r = await withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, fileURLToPath(new URL("./main.ts", import.meta.url))], {
-      env: { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1" },
-      input: `${"stdin-token-0123456789abcdefghijklmnopqrstuvwxyz"}\n`,
-      marker: "AO_SERVICE_READY",
-      then: (c) => c.kill("SIGTERM"),
-    });
+    // R728 second look, Minor 3: an AO_ variable in the runner's environment does not reach main.ts (a token there
+    // would make the service refuse to start).
+    const r = await withRunnerEnv("AO_SERVICE_TOKEN", "runner-token-0123456789abcdefghijklmnopqrstuvwxyz", () =>
+      withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, MAIN], {
+        env: serviceEnv(),
+        input: `${SERVICE_TOKEN}\n`,
+        marker: "AO_SERVICE_READY",
+        then: (c) => c.kill("SIGTERM"),
+      }),
+    );
     expect(r.ended).toBe(true);
     expect(r.exit?.signal).toBe("SIGKILL");
   }, 120_000);
+
+  it("R728 second look, Minor 2: the real service (main.ts) whose close never finishes ends at the forced exit (the injected AO_TEST_FORCE_EXIT_MS), its exit listeners run: its exiftool child gone, the log's last line out", async () => {
+    // Loaded before main.ts: the service's close never finishes (its shutdown never settles), an exiftool child of the
+    // library reads the FIFO, and a read of the FIFO is stuck in a file thread WITHOUT being counted as abandoned (so
+    // only the forced exit's rule, always the listeners and then the kill, ends the process: `process.exit` would hang).
+    const preload = join(tmp, "close-never-ends.mjs");
+    await writeFile(
+      preload,
+      `import { execFileSync } from "node:child_process";
+import { open } from "node:fs/promises";
+const { ServiceState } = await import(${STATE});
+ServiceState.prototype.shutdown = () => new Promise(() => {});
+const { extractMetadata } = await import(${EXTRACT});
+const fifo = process.env.STUCK_FIFO;
+void extractMetadata(fifo, "image/jpeg").catch(() => {});
+const fh = await open(fifo, "r");
+void fh.read(Buffer.alloc(16), 0, 16, null);
+let pids = "";
+for (let i = 0; i < 400 && !pids; i++) {
+  await new Promise((r) => setTimeout(r, 50));
+  try { pids = execFileSync("pgrep", ["-P", String(process.pid)]).toString().trim(); } catch {}
+}
+process.stdout.write("pids:" + pids.split(/\\s+/).join(",") + "\\n");
+`,
+    );
+    const pids: number[] = [];
+    try {
+      await withStuckChild(["--import", "tsx", "--import", pathToFileURL(preload).href, MAIN], {
+        env: serviceEnv({ AO_TEST_FORCE_EXIT_MS: "1000" }),
+        input: `${SERVICE_TOKEN}\n`,
+        marker: "AO_SERVICE_READY",
+        then: (c) => c.kill("SIGTERM"),
+        extraPids: pids,
+        afterEnd: async (r) => {
+          const m = /pids:([\d,]*)\n/.exec(r.out);
+          for (const p of (m?.[1] ?? "").split(",").filter(Boolean)) pids.push(Number(p));
+          expect(pids.length, r.out).toBeGreaterThan(0); // exiftool was started for the read
+          expect(r.ended, r.out).toBe(true); // within the test's limit (5 s after the stop), not the shell's 95 s
+          expect(r.exit?.signal).toBe("SIGKILL");
+          // While the FIFO is still held open (so a stuck exiftool would still be stuck): none is left.
+          await until(() => pids.every((p) => !running(p)), 5_000, "every exiftool child of the service to be gone").catch(() => undefined);
+          expect(pids.filter(running)).toEqual([]);
+          // The log's last line, the stop's, arrived (pino's exit listener flushed it).
+          const msgs = r.out
+            .split("\n")
+            .filter((l) => l.startsWith("{"))
+            .map((l) => (JSON.parse(l) as { msg: string }).msg);
+          expect(msgs.at(-1)).toBe("shutting down");
+        },
+      });
+    } finally {
+      for (const p of pids) {
+        try {
+          process.kill(p, "SIGKILL");
+        } catch {
+          // gone
+        }
+      }
+    }
+  }, 120_000);
+
+  it.each([
+    ["after a clean close", "endService(0)"],
+    ["at the forced exit", "endService(1, { forced: true })"],
+  ])("R728 second look, Minor 1: %s, an exit listener that throws does not keep a later one from running, and the process still ends", async (_when, end) => {
+    const r = await withStuckChild(
+      evalArgs(`import { open } from "node:fs/promises";
+      import { writeSync } from "node:fs";
+      const { noteAbandonedRead } = await import(${STOP});
+      const { endService } = await import(${END});
+      const fh = await open(process.env.STUCK_FIFO, "r");
+      noteAbandonedRead(process.env.STUCK_FIFO, fh.read(Buffer.alloc(16), 0, 16, null));
+      process.on("exit", () => writeSync(1, "the later listener ran\\n"));
+      process.prependListener("exit", () => { throw new Error("a log flush that fails"); });
+      setTimeout(() => { process.stdout.write("ending\\n"); ${end}; }, 100);`),
+    );
+    expect(r.ended).toBe(true);
+    expect(r.exit).toEqual({ code: null, signal: "SIGKILL" });
+    expect(r.out).toContain("the later listener ran\n");
+  }, 90_000);
+
+  it("AO_TEST_FORCE_EXIT_MS shortens the forced exit only when NODE_ENV is exactly test, and only in its exact form", () => {
+    expect(forceExitMsFromEnv({ NODE_ENV: "test", AO_TEST_FORCE_EXIT_MS: "1000" }, 90_000)).toBe(1000);
+    expect(forceExitMsFromEnv({ NODE_ENV: "test" }, 90_000)).toBe(90_000);
+    for (const NODE_ENV of [undefined, "production", "development", "Test"]) {
+      expect(forceExitMsFromEnv({ ...(NODE_ENV === undefined ? {} : { NODE_ENV }), AO_TEST_FORCE_EXIT_MS: "1000" }, 90_000), String(NODE_ENV)).toBe(90_000);
+    }
+    for (const bad of ["", "0", "01", "12.5", "-1", "1e3", "soon", "1000000"]) {
+      expect(() => forceExitMsFromEnv({ NODE_ENV: "test", AO_TEST_FORCE_EXIT_MS: bad }, 90_000), bad).toThrow(/AO_TEST_FORCE_EXIT_MS/);
+    }
+  });
 });

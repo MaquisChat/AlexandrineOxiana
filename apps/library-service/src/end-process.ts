@@ -56,20 +56,47 @@ export function endService(code: number, opts: EndOptions = {}): void {
   );
 }
 
+/** Test-only (R47): a shorter forced exit, honoured ONLY when NODE_ENV is exactly "test" (main.ts). */
+export const TEST_FORCE_EXIT_ENV = "AO_TEST_FORCE_EXIT_MS";
+
+/**
+ * The forced exit's limit: `normal`, or in test mode the whole number of milliseconds in AO_TEST_FORCE_EXIT_MS (1 to
+ * 999,999). In test mode a value not in that exact form refuses the start, naming the variable; otherwise the variable
+ * is not looked at.
+ */
+export function forceExitMsFromEnv(env: NodeJS.ProcessEnv, normal: number): number {
+  if (env.NODE_ENV !== "test") return normal;
+  const raw = env[TEST_FORCE_EXIT_ENV];
+  if (raw === undefined) return normal;
+  if (!/^[1-9]\d{0,5}$/.test(raw)) throw new Error(`${TEST_FORCE_EXIT_ENV} must be a whole number of milliseconds, from 1 to 999999.`);
+  return Number(raw);
+}
+
 function killSelf(): void {
   process.kill(process.pid, "SIGKILL");
 }
 
-/** What `process.exit` does before it ends the process: the "exit" listeners run once, with `code`. */
+/**
+ * What `process.exit` does before it ends the process: the "exit" listeners run once, with `code`.
+ *
+ * Each listener runs in its own `try`, so that one that throws (a log flush failing on a closed pipe) cannot keep a
+ * later one from running (the one that ends the exiftool children). The order they run in (registration order, as
+ * `emit` would) then does not matter: no listener depends on what another did, each only ends or flushes its own
+ * thing, and every one runs whatever the others do. A listener that BLOCKS still holds the ones after it; at the
+ * forced exit that is the shell's 95-second kill's to end, as it was with `process.exit`.
+ */
 function runExitListeners(code: number): void {
   process.exitCode = code;
   const p = process as NodeJS.Process & { _exiting?: boolean };
   if (p._exiting) return;
   p._exiting = true;
-  try {
-    process.emit("exit", code);
-  } catch {
-    // a listener's own failure: the process ends all the same
+  // `rawListeners`: a `once` listener is called through its wrapper, which removes it, as `emit` does.
+  for (const listener of process.rawListeners("exit")) {
+    try {
+      (listener as (code: number) => void).call(process, code);
+    } catch {
+      // this listener's own failure: the others run, and the process ends all the same
+    }
   }
 }
 

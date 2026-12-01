@@ -40,6 +40,8 @@
  *   AO_SECRETS=memory     keys are kept in this process's memory only (a restart forgets them)
  *   AO_ZOTERO_API_ORIGIN  exactly http://127.0.0.1:<port>: a stand-in for Zotero, the API and the only file origin
  *   AO_TEST_FREE_BYTES    a whole number of bytes: the free space the download runs see (the disk floor, the estimate)
+ *   AO_TEST_FORCE_EXIT_MS a whole number of milliseconds (1 to 999999): FORCE_EXIT_MS shortened, so that a test reaches
+ *                         the forced exit (end-process.ts) in a few seconds
  * In test mode a value not in that exact form refuses the start, naming the variable.
  *
  * Once listening it prints `AO_SERVICE_READY port=<n>` on stdout. On SIGTERM (or SIGINT) it refuses
@@ -54,7 +56,7 @@ import { openLibrary, useSecretsFromEnv, useZoteroApiOriginFromEnv } from "@ao/l
 import { listenOnRememberedPort } from "./port-memory.js";
 import { createService } from "./server.js";
 import { downloadFreeBytesFromEnv } from "./downloads.js";
-import { endService } from "./end-process.js";
+import { endService, forceExitMsFromEnv } from "./end-process.js";
 import { FolderGrants } from "./folder-grants.js";
 import { inputLineHandler } from "./file-grants.js";
 import { libraryFileHandler } from "./routes/your-library.js";
@@ -77,6 +79,7 @@ async function main(): Promise<void> {
   useSecretsFromEnv(process.env);
   useZoteroApiOriginFromEnv(process.env);
   const downloadFreeBytes = downloadFreeBytesFromEnv(process.env);
+  const forceExitMs = forceExitMsFromEnv(process.env, FORCE_EXIT_MS);
   const folderGrants = new FolderGrants();
   const svc = await createService({ token, folderGrants, ...(downloadFreeBytes ? { downloadFreeBytes } : {}), ...(process.env.AO_NO_WORKER === "1" ? { worker: null } : {}) });
 
@@ -88,7 +91,7 @@ async function main(): Promise<void> {
     // FR-780 (R715 ruling 6, R728): with a read let go and still stuck in a file thread, `process.exit` would not
     // return. After the clean close `endService` then ends the process by SIGKILL, once the exit listeners have run
     // (exiftool's children ended, the log flushed) and the output is out; at the forced exit it always does, at once.
-    const force = setTimeout(() => endService(1, { forced: true }), FORCE_EXIT_MS);
+    const force = setTimeout(() => endService(1, { forced: true }), forceExitMs);
     force.unref();
     svc.close().then(
       () => endService(0, { log: svc.app.log }),
