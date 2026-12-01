@@ -1090,6 +1090,39 @@ describe("FR-672 (R397 g): readable rules this project cannot meet are named in 
     expect(refused.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
   });
 
+  it("R745 1: both unmet (an empty file): a change to the rules is refused, as the note now says, and what is unmet stays", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "");
+    const { sha256 } = (await call({ url: `/projects/${pid}/governance` })).json;
+    const put = (yaml: string) => call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml, baseSha256: sha256, reason: "test" } });
+    // Encryption made optional alone: the save is judged under the current rules (identifiable, pseudonymised names).
+    const optional = await put("encryption: {atRest: optional}\n");
+    expect(optional.status, optional.body).toBe(400);
+    expect(optional.body).toContain("This project contains identifiable data and pseudonymizes file names; that needs an encrypted project");
+    // Both changed: refused with the encryption reason (the current rules require it).
+    const both = await put("encryption: {atRest: optional}\nidentifiability: {pseudonymizeFileNames: false}\n");
+    expect(both.status, both.body).toBe(403);
+    expect(both.json.error.code).toBe("POLICY_DENIED");
+    expect(both.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+    // Names alone: refused with the encryption reason as well.
+    const names = await put("identifiability: {pseudonymizeFileNames: false}\n");
+    expect(names.status, names.body).toBe(400);
+    expect(names.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ yaml: "", readable: true, unmet: ["encryption", "pseudonymize-names"] });
+  });
+
+  it("R745 1: only pseudonymised names unmet: the change the note advises is saved, and nothing is unmet then", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "encryption: {atRest: optional}\n");
+    const g = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(g).toMatchObject({ readable: true, unmet: ["pseudonymize-names"] });
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: "encryption: {atRest: optional}\nidentifiability: {pseudonymizeFileNames: false}\n", baseSha256: g.sha256, reason: "test" } });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json).toMatchObject({ readable: true, unmet: [] });
+  });
+
   it("rules this project meets, and an encrypted project under the defaults: nothing named", async () => {
     await openNewLibrary();
     const open = await newProject();

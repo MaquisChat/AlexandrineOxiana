@@ -24,13 +24,13 @@ import {
   AUTOMATION_TEXT,
   CERTIFICATE_READING_TEXT,
   GOVERNANCE_UNMET,
-  GOVERNANCE_UNMET_LINES,
   GOVERNANCE_UNMET_TEXT,
   GOVERNANCE_UNREADABLE_TEXT,
   backupsReading,
   certificateReadingText,
   certificateStanding,
   destroyedParts,
+  governanceUnmetLines,
   GOVERNANCE_WARNINGS_TEXT,
   type CertificateForReading,
   type GovernanceReadability,
@@ -686,8 +686,8 @@ function RulesReadability({ readability }: { readability: GovernanceReadability 
     <div role="alert" className="ao-warning">
       <p>{GOVERNANCE_UNMET_TEXT}</p>
       <ul className="ao-list">
-        {unmet.map((u) => (
-          <li key={u}>{GOVERNANCE_UNMET_LINES[u]}</li>
+        {governanceUnmetLines(unmet).map((line) => (
+          <li key={line}>{line}</li>
         ))}
       </ul>
     </div>
