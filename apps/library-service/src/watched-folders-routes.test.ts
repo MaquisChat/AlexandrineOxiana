@@ -67,6 +67,16 @@ let svc: LibraryService | undefined;
 let grants: FolderGrants;
 /** Every answer of this file's requests, for the path check at the end of each test. */
 const answers: string[] = [];
+/**
+ * FR-776: what a test holds back (a register write) is let go at the start of `afterEach`, before the service closes:
+ * the close waits for the watch's write in hand, and vitest runs `onTestFinished` only after `afterEach`.
+ */
+const letGoBeforeClose: Array<() => void> = [];
+/** Lets `letGo` run when the test ends, whatever its end, and before the service's close. */
+function letGoAtEnd(letGo: () => void): void {
+  letGoBeforeClose.push(letGo);
+  onTestFinished(() => letGo());
+}
 
 function testDeps(dir: string): Deps {
   return { ...deviceDeps(join(dir, "config")), settleMs: 0 };
@@ -166,11 +176,18 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await svc?.close();
+  for (const letGo of letGoBeforeClose.splice(0)) letGo();
+  // FR-776: this test's own service, folder, answers and log, taken now: a close that ran past its limit and returned
+  // later touches nothing of the next test's.
+  const closing = svc;
   svc = undefined;
+  const dir = tmp;
+  const said = answers.splice(0);
+  const logged = logs;
+  await closing?.close();
   // No answer and no log line holds an absolute path of this test, except `place.display` (R96).
-  const real = await realpath(tmp).catch(() => tmp);
-  for (const body of answers) {
+  const real = await realpath(dir).catch(() => dir);
+  for (const body of said) {
     let text = body;
     try {
       const o = JSON.parse(body) as any;
@@ -184,10 +201,10 @@ afterEach(async () => {
     } catch {
       // not JSON
     }
-    expect(text.includes(tmp) || text.includes(real), text).toBe(false);
+    expect(text.includes(dir) || text.includes(real), text).toBe(false);
   }
-  expect(logs.includes(tmp) || logs.includes(real), "a log line holds a path").toBe(false);
-  await rm(tmp, { recursive: true, force: true });
+  expect(logged.includes(dir) || logged.includes(real), "a log line holds a path").toBe(false);
+  await rm(dir, { recursive: true, force: true });
 });
 
 describe("adding a folder by grant (A5)", () => {
@@ -679,7 +696,7 @@ describe("whether a changed file's new version is on this computer (R251, Task W
     // Each act has taken the session and found its origin; it is held there while the library closes.
     let letGo!: () => void;
     const held = new Promise<void>((r) => (letGo = r));
-    onTestFinished(() => letGo());
+    letGoAtEnd(letGo);
     let looks = 0;
     let bothIn!: () => void;
     const inside = new Promise<void>((r) => (bothIn = r));
@@ -846,7 +863,7 @@ describe("files and origins", () => {
     let letGo!: () => void;
     const held = new Promise<void>((r) => (letGo = r));
     // Released whatever the test's end, so a failure here is reported where it happened and the service can close (R499 M2).
-    onTestFinished(() => letGo());
+    letGoAtEnd(letGo);
     const record = repo.recordWatchedFiles.bind(repo);
     vi.spyOn(repo, "recordWatchedFiles").mockImplementation(async (...a) => {
       await held;
@@ -905,7 +922,7 @@ describe("files and origins", () => {
     let letGo!: () => void;
     const held = new Promise<void>((r) => (letGo = r));
     // Released whatever the test's end, so a failure here is reported where it happened and the service can close (R499 M2).
-    onTestFinished(() => letGo());
+    letGoAtEnd(letGo);
     const record = repo.recordWatchedFiles.bind(repo);
     vi.spyOn(repo, "recordWatchedFiles").mockImplementation(async (...a) => {
       await held;
@@ -974,7 +991,7 @@ describe("files and origins", () => {
     const repo = svc!.state.session!.repo;
     let letGo!: () => void;
     const held = new Promise<void>((r) => (letGo = r));
-    onTestFinished(() => letGo());
+    letGoAtEnd(letGo);
     const dir = await folder("Stopped");
     await pdf(join(dir, "paper.pdf"), "A Paper Whose Watch Stopped");
     const wid = (await add(pid, dir, { label: "Stopped" })).json.id as string;
@@ -993,15 +1010,22 @@ describe("files and origins", () => {
     await writeFile(aside, v2);
     await rename(aside, join(dir, "paper.pdf"));
     await until(async () => watch.status().counts.changed === 1, 30_000, "the change noted");
-    // The watch stops once the second act's look has been answered and its job queued (after every pending step).
+    // FR-776: each act's look is answered in turn, so that the first act's job is queued before the second is asked
+    // for (two looks at once may be answered in either order on a busy disk; the stop must not follow the first's).
+    // Each look's answer is taken up, and its act's job queued, before the next turn of the event loop.
     const look = repo.watchOrigins.bind(repo);
-    let looks = 0;
+    const answered: Array<() => void> = [];
     vi.spyOn(repo, "watchOrigins").mockImplementation(async (...a) => {
       const found = await look(...a);
-      if (++looks === 2) setImmediate(() => void watch.stop());
+      setImmediate(() => answered.shift()?.());
       return found;
     });
+    const queued = () => new Promise<void>((r) => answered.push(r));
+    const firstQueued = queued();
     const first = call({ method: "POST", url: `/projects/${pid}/sources/${sid}/watch-origin/action`, body: { watchId: wid, action: "keep-as-it-is" } });
+    await firstQueued;
+    // The watch stops once the second act's look has been answered and its job queued behind the first's.
+    void queued().then(() => watch.stop());
     const second = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/watch-origin/action`, body: { watchId: wid, action: "bring-in-new-version" } });
     expect([second.status, second.json]).toEqual([409, { error: { code: "CONFLICT", message: "Watching of this folder stopped before this could be done, so nothing was changed. Try again." } }]);
     expect((await repo.getSource(pid, sid)).assets.filter((a) => a.role === "original")).toHaveLength(1);

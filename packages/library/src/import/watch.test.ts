@@ -41,6 +41,7 @@ import {
   WATCH_STABILITY_MS,
   WATCH_STATUS_INTERVAL_MS,
   FolderNotAnsweringError,
+  WatchStoppedError,
   WatchFileNotLocalError,
   addWatchedFolder,
   folderCallOutstanding,
@@ -2180,6 +2181,68 @@ describe("the register: where a source came from, and what happened to its file 
     expect(most).toBe(1);
     expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]); // the second finds it no longer changed
     expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original")).toHaveLength(2);
+  }, 40_000);
+
+  it("FR-776: a stop while an act waits on the register's write returns once that write ends; the act queued behind it is refused; nothing is written after the stop", async () => {
+    const p = await project();
+    const wf = await addWatchedFolder({ repo, lib }, p.id, inbox);
+    const wid = wf.id;
+    const first = start(p, { ...W3, watchId: wid });
+    await first.w.ready;
+    const v1 = await buildPdf({ title: "Stopped under an act", extra: "fr776-1" });
+    const sid = await cameIn(p, wid, first.events, "paper.pdf", v1);
+    await first.w.stop();
+    const v2 = await buildPdf({ title: "Stopped under an act, edited", extra: "fr776-2" });
+    await writeFile(join(inbox, "paper.pdf"), v2);
+    const e = (await regOf(p, wid)).get("paper.pdf")!;
+    await repo.recordWatchedFiles(p.id, wid, [{ ...e, state: "changed", newSha256: sha256(v2), newSize: v2.length, at: new Date().toISOString() }]);
+    // The watch again, its lines written only by an act or at stop() (the timer is a minute): a new file's line waits.
+    const { w, events } = start(p, { stabilityMs: 200, pollMs: 50, registerFlushMs: 60_000, watchId: wid, attach: realishAttach() });
+    await w.ready;
+    await writeFile(join(inbox, "other.pdf"), await buildPdf({ title: "Came in meanwhile", extra: "fr776-3" }));
+    await until(() => events.some((x) => x.kind === "imported" && x.file === "other.pdf"));
+    // From here the register's writes wait until let go (always let go, so that the test's own end can stop the watch).
+    let letGo!: () => void;
+    const held = new Promise<void>((r) => (letGo = r));
+    const asked: string[][] = [];
+    /** What happened, in order: each write asked for and written, the act's end and the stop's return. */
+    const timeline: string[] = [];
+    const real = repo.recordWatchedFiles.bind(repo);
+    vi.spyOn(repo, "recordWatchedFiles").mockImplementation(async (...a: Parameters<Repo["recordWatchedFiles"]>) => {
+      const lines = a[2].map((x) => `${x.file}:${x.state}`);
+      asked.push(lines);
+      await held;
+      await real(...a);
+      timeline.push(`written ${lines.join(" ")}`);
+    });
+    try {
+      const settling = settleWatchedFile({ repo, http, lib }, p.id, wid, "paper.pdf").then(() => void timeline.push("act ended"));
+      // The act's job runs and writes the watch's waiting line first: that write is the one held.
+      await until(() => asked.length === 1);
+      expect(asked).toEqual([["other.pdf:in-library"]]);
+      const bringing = bringInNewVersion({ repo, http, lib, stabilityMs: 200 }, p.id, wid, "paper.pdf");
+      const stopping = w.stop().then(() => void timeline.push("stop returned"));
+      await expect(bringing).rejects.toBeInstanceOf(WatchStoppedError);
+      expect(timeline, "the stop waits for the act in hand").toEqual([]);
+      letGo();
+      await stopping;
+      await settling;
+      // The act in hand ended before the stop returned; nothing is written after it.
+      expect(timeline).toEqual(["written other.pdf:in-library", "written paper.pdf:settled", "act ended", "stop returned"]);
+      const writes = asked.length;
+      expect(asked).toEqual([["other.pdf:in-library"], ["paper.pdf:settled"]]);
+      expect(new Map([...(await regOf(p, wid)).values()].map((x) => [x.file, x.state]))).toEqual(
+        new Map([
+          ["paper.pdf", "settled"],
+          ["other.pdf", "in-library"],
+        ]),
+      );
+      expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original")).toHaveLength(1);
+      await w.stop();
+      expect(asked.length).toBe(writes);
+    } finally {
+      letGo();
+    }
   }, 40_000);
 
   it("a register that cannot be read stops imports from that folder and says so", async () => {
