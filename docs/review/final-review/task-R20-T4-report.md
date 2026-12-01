@@ -102,3 +102,57 @@ Each run is a single file at `nice -n 10`, `@ao/ui`:
 - lint:colours: "ok: no hard-coded colours in src/**/*.ts(x)".
 
 No permission refusals.
+
+## Fix round (R738)
+
+One commit on top of 2b43cb3: **cccc11a** (`fix(ui): Stop attaching sets nothing after the screen is left, …`). It changes only `packages/ui/src/screens/Library.tsx` and `Library.attachStop.test.tsx`. The three points raised in the first report were accepted as built.
+
+- **M1: no state is set after the screen is left.**
+  - **Change.** It uses the screen's existing `mounted` ref (`Library.tsx:484`); no second one was added.
+    - The attach checks it before setting its outcomes, calling `refresh()` or calling `fail()` (:775-783).
+    - The attach's `finally` sets nothing when the screen is gone (:784-793). It still clears `attachRun` in every case.
+    - The stop's `.then` and `.catch` return first when the screen is gone (:810, :816).
+  - **Test:** "R738 M1: leaving the screen while the stop is on its way and the attach runs: once both answer, no state is set and nothing is logged".
+    - Setters are counted through a pass-through `vi.mock("react")` wrapper of `useState`. The wrapper is cached per setter, so each setter stays the same function.
+    - `console.error` and `console.warn` are spied on.
+  - **Failed first:** "expected 6 to be +0".
+- **M2: a late stop answer is pinned.**
+  - **Change:** none to the code; the existing guard at :810 and :816 already drops a late answer.
+  - **Test:** `it.each` over a late `{ stopped: false }`, `{ stopped: true }` and a 503: "R738 M2: stop 1 answers %s after attach 1 ended and attach 2 is Stopping…: attach 2's button and the screen's sentences are unchanged".
+    - Attach 2's button stays "Stopping…" with `aria-disabled="true"`, and no alert appears.
+    - The text of `main` is identical before and after.
+  - **Proof.** These tests pass with the guard in place. Each guard was removed in turn:
+    - With the `.then` guard removed (`attachRun.current !== run` dropped), the `{ stopped: false }` case fails: "expected 'Stop attaching' to be 'Stopping…'".
+    - With the `.catch` guard removed, the 503 case fails.
+    - Both guards were restored.
+- **M3: a failed stop's sentence does not outlive its attach.**
+  - **Change.** The stop's failure now has its own state `stopError` (:165), filled through `fail(err, …, setStopError)` (:819). It is shown as its own `role="alert"` line under the button, only while `attaching` (:1211). It is cleared when an attach starts and when it ends.
+  - **Why this way.** The stop's sentence never enters the screen's `error`, so this cannot clear anyone else's sentence, even one with the same words.
+  - **Tests:**
+    - "R738 M3: a failed stop's sentence goes when its attach ends". Failed first: the alert was still there.
+    - "R738 M3: an error from something else, said while the attach runs, stays when the attach ends". The something else is a refused deletion of a workspace tag. This test passed before and after; it pins that nothing else is touched.
+- **M4: focus is taken at the start only from the drop zone.**
+  - **Change.** `attach()` records, before the render that disables the zone, whether focus is inside `.ao-drop` (`focusToStop`, :768). The effect moves focus to "Stop attaching" only then (:827). The end-of-attach rule is unchanged.
+  - **Tests:**
+    - Focus on "Attach files…" moves to the button: pins the rule; passed before.
+    - Focus on the search box stays: passed before.
+    - "…nothing focused leaves focus on the page's body, at the start and at the end". Failed first: focus went to the button.
+  - The existing keyboard test (typed paths, then "Attach") still passes: focus is on the form's submit button when `attach()` runs.
+  - Not covered by the rule: in a real WebView, "Choose files…" is disabled while the picker is open, so focus may already be on the body when the picker answers. Focus then stays put, as the ruling asks for the body.
+
+### Runs (fix round)
+
+Each run is a single file at `nice -n 10`:
+- Library.attachStop.test.tsx: Tests 22 passed (22).
+- Library.test.tsx: Tests 53 passed (53).
+- DropZone.test.tsx: Tests 5 passed (5).
+- DropZone.shell.test.tsx: Tests 7 passed (7).
+- Library.dismiss.test.tsx: Tests 4 passed (4).
+- Library.firstReads.test.tsx: Tests 18 passed (18).
+- Library.notices.test.tsx: Tests 4 passed (4).
+- Library.reader.test.tsx: Tests 9 passed (9).
+- Library.recheck.test.tsx: Tests 12 passed (12).
+- Library.zotero.test.tsx: Tests 15 passed (15).
+- `pnpm --filter @ao/ui typecheck`: 0 errors.
+- lint:css: exit 0.
+- lint:colours: "ok: no hard-coded colours in src/**/*.ts(x)".
