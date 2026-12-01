@@ -7,7 +7,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import type { SourceWaitView } from "@ao/shared";
+import { LIBRARY_FOLDER_GONE_TEXT, type SourceWaitView } from "@ao/shared";
 import { ApiClientError, SERVICE_UNREACHABLE, STREAM_LISTEN_AGAIN_MS, type ApiClient } from "../api/client";
 import { errorText } from "../api/library";
 import { server, serviceError, testClient, url, useMockService } from "../test/service";
@@ -20,6 +20,12 @@ import {
   N3_TEXT,
   n1Text,
   n2Text,
+  S1_TEXT,
+  S2_TEXT,
+  S3_TEXT,
+  S4_TEXT,
+  S5_TEXT,
+  S6_TEXT,
   SourceWaitNotice,
   STOP_FAILED_FALLBACK,
   STOP_WAITING,
@@ -857,5 +863,190 @@ describe("the service not answering (FR-786, L2; R758 ruling 4: two no-answers i
     act(() => s.at(4).noAnswer());
     await waitFor(() => expect(s.attempts()).toBe(5));
     expect(region().textContent).toBe(L2_TEXT);
+  });
+});
+
+/**
+ * FR-795 (R759): the library's folder is gone (`libraryFolder.gone`, two probe answers in a row): S1 and S2, then S3, S4,
+ * S5 by the frame's keys. Order of what is said: L2 over S over L1 over round 20's notices.
+ */
+const GONE = { lockWaiting: false, gone: true };
+const S12 = () => `${S1_TEXT} ${S2_TEXT}`;
+
+describe("the library's folder gone (FR-795, S1 to S5)", () => {
+  it("the sentences, word for word (R759 ruling 6)", () => {
+    expect(S1_TEXT).toBe(
+      "The folder your library is kept in cannot be found. If it is on an external disk, check that the disk is plugged in and switched on; if it is on a network drive, check that you are connected to it. Until the folder is back, nothing can be saved, and screens cannot load anything from the library. The app opens the library again by itself when the folder is back in its place.",
+    );
+    expect(S2_TEXT).toBe("If you renamed or moved the folder, or the disk now has a different name, use \u201cSwitch library\u201d on the Library screen and open the library from where it is now.");
+    expect(S3_TEXT).toBe("The projects you had unlocked were locked when the folder went; you will need their passphrases again.");
+    // R776 (amends R759 ruling 6): S4 names the button a cut run offers after the reopen.
+    expect(S4_TEXT).toBe("Downloads that were running stopped when the folder went; once the library is open, press \u201cResume downloads\u201d to start them again.");
+    expect(S5_TEXT).toBe("A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder.");
+    expect(S6_TEXT).toBe("The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.");
+    // The service answers with the same sentence (T5).
+    expect(LIBRARY_FOLDER_GONE_TEXT).toBe(S6_TEXT);
+  });
+
+  it.each([ABOUT, { pathname: "/", search: "?project=p2" }, { pathname: "/governance", search: "?project=p1" }])(
+    "gone: S1 and S2 on any screen, no button, focus unchanged (%o)",
+    async (loc) => {
+      const ev = eventsService({ state: { ...OPEN, mode: "read-only", readOnlyReason: "offline", sourceWait: null, libraryFolder: GONE } });
+      server.use(ev.handler);
+      render(
+        <>
+          <button type="button">Elsewhere</button>
+          <SourceWaitNotice client={testClient()} loc={loc} />
+        </>,
+      );
+      const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+      elsewhere.focus();
+      await waitFor(() => expect(region().textContent).toBe(S12()));
+      expect(said()).toBe(S1_TEXT);
+      expect(region().className).toContain("ao-banner--warn");
+      expect(region().querySelector("button")).toBeNull();
+      // It names no folder and no disk: nothing of the person's own text is in it.
+      expect(region().querySelector('[dir="auto"]')).toBeNull();
+      expect(document.activeElement).toBe(elsewhere);
+    },
+  );
+
+  it.each([
+    [{ projectsLocked: true }, () => [S3_TEXT]],
+    [{ downloadsStopped: true }, () => [S4_TEXT]],
+    [{ otherLibrary: true }, () => [S5_TEXT]],
+    [{ projectsLocked: true, downloadsStopped: true, otherLibrary: true }, () => [S3_TEXT, S4_TEXT, S5_TEXT]],
+    [{ otherLibrary: true, projectsLocked: true }, () => [S3_TEXT, S5_TEXT]],
+  ] as const)("projectsLocked / downloadsStopped / otherLibrary add S3 / S4 / S5, in that order (%o)", async (keys, more) => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: GONE } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+    // A frame of its own (T5 publishes them so) adds the keys; one without them takes their sentences away.
+    act(() => ev.push("source.wait", { libraryFolder: { ...GONE, ...keys } }));
+    await waitFor(() => expect(region().textContent).toBe([S1_TEXT, S2_TEXT, ...more()].join(" ")));
+    expect([...region().children].map((e) => e.textContent)).toEqual([S1_TEXT, S2_TEXT, ...more()]);
+    expect(region().querySelector("button")).toBeNull();
+    act(() => ev.push("source.wait", { libraryFolder: GONE }));
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+  });
+
+  // R776 point 3: only an exact `true` counts, for `gone` too. A frame whose `gone` is not exactly true is the folder
+  // not answering (L1), not gone; one whose other keys are not exactly true says no more than S1 and S2.
+  it.each([
+    [{ lockWaiting: false, gone: "yes" }, L1_TEXT],
+    [{ lockWaiting: false, gone: 1 }, L1_TEXT],
+    [{ lockWaiting: false, gone: "true", projectsLocked: true }, L1_TEXT],
+    [{ lockWaiting: false, gone: true, projectsLocked: 1, downloadsStopped: "true", otherLibrary: "yes" }, S12()],
+    [{ lockWaiting: false, gone: true, foldersGone: true, unknown: "x" }, S12()],
+  ] as const)("only an exact true counts: %o", async (libraryFolder, text) => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(text));
+  });
+
+  it("a key that is not exactly true adds nothing", async () => {
+    const ev = eventsService({ state: { ...OPEN, sourceWait: null, libraryFolder: { ...GONE, projectsLocked: "yes", downloadsStopped: 1, otherLibrary: false } } });
+    server.use(ev.handler);
+    render(<SourceWaitNotice client={testClient()} loc={ABOUT} />);
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+  });
+
+  it("S over L1; L2 over S; while S shows, round 20's N1 and its button are not shown", async () => {
+    let clock = 1_000;
+    const s = scriptedEvents();
+    render(<SourceWaitNotice client={s.client} loc={ABOUT} streamQuietMs={60_000} listenAgainMs={1} now={() => clock} />);
+    await waitFor(() => expect(s.attempts()).toBe(1));
+    act(() => {
+      s.at(1).open();
+      s.at(1).frame("library.state", { ...OPEN, sourceWait: WAIT, libraryFolder: { lockWaiting: true } });
+    });
+    await waitFor(() => expect(region().textContent).toBe(`${L1_TEXT} ${L1_LOCK_TEXT}`));
+    const seen = regionHistory();
+    // Gone: S alone, over L1 and its lock sentence, and over N1 and its button.
+    act(() => s.at(1).frame("source.wait", { libraryFolder: { lockWaiting: true, gone: true, projectsLocked: true } }));
+    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S3_TEXT}`));
+    expect(region().textContent).not.toContain(L1_TEXT);
+    expect(region().textContent).not.toContain(L1_LOCK_TEXT);
+    expect(screen.queryByRole("button")).toBeNull();
+    // One no-answer: S stays (still true), no L2.
+    clock += 60_000;
+    act(() => s.at(1).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(2));
+    expect(region().textContent).toBe(`${S12()} ${S3_TEXT}`);
+    // The second in a row, past the minute: L2 over S.
+    clock += 22_000;
+    act(() => s.at(2).noAnswer());
+    await waitFor(() => expect(s.attempts()).toBe(3));
+    expect(region().textContent).toBe(L2_TEXT);
+    // The stream opens again, still gone, with the source wait: S, and still no N1 and no button.
+    act(() => {
+      s.at(3).open();
+      s.at(3).frame("library.state", { ...OPEN, sourceWait: WAIT, libraryFolder: GONE });
+    });
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+    expect(screen.queryByRole("button")).toBeNull();
+    // The folder answers but slowly (L1 again): L1, still no N1.
+    act(() => s.at(3).frame("source.wait", { libraryFolder: FOLDER }));
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    // The folder is back: round 20's notice comes back with its button.
+    act(() => s.at(3).frame("source.wait", { libraryFolder: null }));
+    await waitFor(() => expect(said()).toBe(n1Text("Clinic interviews")));
+    expect(screen.getByRole("button", { name: stopWaitingName("Clinic interviews") }).textContent).toBe(STOP_WAITING);
+    expect(seen.filter((t) => t.includes(n1Text("Clinic interviews")))).toHaveLength(1);
+    expect(seen.slice(0, 4)).toEqual([`${L1_TEXT} ${L1_LOCK_TEXT}`, `${S12()} ${S3_TEXT}`, L2_TEXT, S12()]);
+  });
+
+  // R776 point 4: a closed library has no folder to miss. (L1 is not changed: it stays through open: false while
+  // libraryFolder says the folder is silent; see "library.state open: false with libraryFolder".)
+  it("library.state open: false carrying libraryFolder gone shows no S; L1 still stays through open: false", async () => {
+    const s = scriptedEvents();
+    render(<SourceWaitNotice client={s.client} loc={ABOUT} listenAgainMs={1} />);
+    await waitFor(() => expect(s.attempts()).toBe(1));
+    act(() => {
+      s.at(1).open();
+      s.at(1).frame("library.state", { ...OPEN, mode: "read-only", readOnlyReason: "offline", sourceWait: WAIT, libraryFolder: GONE });
+    });
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+    const seen = regionHistory();
+    act(() => s.at(1).frame("library.state", { open: false, libraryFolder: GONE }));
+    await waitFor(() => expect(region().textContent).toBe(""));
+    // A frame of its own saying gone while the library is closed says nothing either.
+    act(() => s.at(1).frame("source.wait", { libraryFolder: { ...GONE, projectsLocked: true } }));
+    act(() => s.at(1).frame("library.state", { open: false, libraryFolder: GONE }));
+    await waitFor(() => expect(seen).toEqual([S12(), ""]));
+    expect(region().textContent).toBe("");
+    expect(screen.queryByRole("button")).toBeNull();
+    // L1 through open: false, as before.
+    act(() => s.at(1).frame("library.state", { open: false, libraryFolder: FOLDER }));
+    await waitFor(() => expect(region().textContent).toBe(L1_TEXT));
+    // The library open again and still gone: S again.
+    act(() => s.at(1).frame("library.state", { ...OPEN, sourceWait: null, libraryFolder: GONE }));
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+    expect(seen).toEqual([S12(), "", L1_TEXT, S12()]);
+  });
+
+  it("a frame with libraryFolder null takes S away with no sentence", async () => {
+    const s = scriptedEvents();
+    render(<SourceWaitNotice client={s.client} loc={ABOUT} listenAgainMs={1} />);
+    await waitFor(() => expect(s.attempts()).toBe(1));
+    act(() => {
+      s.at(1).open();
+      s.at(1).frame("library.state", { ...OPEN, mode: "read-only", readOnlyReason: "offline", sourceWait: null, libraryFolder: { ...GONE, downloadsStopped: true } });
+    });
+    await waitFor(() => expect(region().textContent).toBe(`${S12()} ${S4_TEXT}`));
+    const seen = regionHistory();
+    // The reopened library's state carries no libraryFolder (T6); a source.wait frame with null says the same.
+    act(() => s.at(1).frame("library.state", { ...OPEN, sourceWait: null }));
+    await waitFor(() => expect(region().textContent).toBe(""));
+    expect(seen).toEqual([`${S12()} ${S4_TEXT}`, ""]);
+    act(() => s.at(1).frame("source.wait", { libraryFolder: GONE }));
+    await waitFor(() => expect(region().textContent).toBe(S12()));
+    act(() => s.at(1).frame("source.wait", { libraryFolder: null }));
+    await waitFor(() => expect(region().textContent).toBe(""));
+    expect(seen).toEqual([`${S12()} ${S4_TEXT}`, "", S12(), ""]);
+    expect(region().className).toBe("");
+    expect(screen.queryByRole("button")).toBeNull();
   });
 });

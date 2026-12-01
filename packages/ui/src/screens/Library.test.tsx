@@ -344,6 +344,48 @@ describe("Library screen", () => {
     expect((screen.getByRole("button", { name: "Rename tag to read" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  // FR-795 (R776 point 2): while the library's folder is gone (read-only, reason "offline") the drop zone says why in
+  // words that are true for a renamed folder too; nothing waits to be attached.
+  it("while the library's folder is gone (offline) the drop zone says nothing can be attached until the folder is back", async () => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "offline" };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByText("Ethnography at Work");
+    const zone = screen.getByRole("region", { name: /attach files/i });
+    await waitFor(() => expect(zone.textContent).toContain("Nothing can be attached until the library's folder is back."));
+    expect(zone.getAttribute("aria-disabled")).toBe("true");
+    expect(zone.textContent).not.toContain("offline");
+    expect(document.body.textContent).not.toContain("attaching waits");
+  });
+
+  // FR-795 (R759 ruling 6, R776 point 5): while the library's folder is gone the notice on every screen says it; this
+  // screen shows no "Offline —" banner, and its edits are off as for any read-only library.
+  it("while the library's folder is gone (offline): no Offline banner; edits disabled as for any read-only library", async () => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "offline" };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByText("Ethnography at Work");
+    await waitFor(() => expect(screen.getByRole("region", { name: /attach files/i }).getAttribute("aria-disabled")).toBe("true"));
+    expect((screen.getByRole("button", { name: "Attach files…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New collection" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New tag" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Rename tag to read" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New project" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("Offline —");
+    expect(document.body.textContent).not.toContain("reconnecting when");
+    for (const status of screen.queryAllByRole("status")) expect(status.textContent).not.toMatch(/offline|Read-only/i);
+  });
+
+  it.each(["not-writable", "locked-by-other-device"])("the other read-only reasons keep their drop zone sentence (%s)", async (reason) => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: reason };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByText("Ethnography at Work");
+    const zone = screen.getByRole("region", { name: /attach files/i });
+    await waitFor(() => expect(zone.textContent).toContain("This library is read-only."));
+    expect(zone.textContent).not.toContain("folder is back");
+  });
+
   it("the library state event's warnings appear in plain language", async () => {
     server.use(...libraryHandlers({ state: { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: { p1: ["backup-failed"] } } }));
     renderLibrary();

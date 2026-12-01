@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
+import { LIBRARY_CLOSED_TEXT, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import { ApiClientError } from "../../api/client";
 import { errorText } from "./shared";
 
@@ -13,6 +13,15 @@ describe("errorText of the import screens (R441 a)", () => {
   it("R551 M5: a change refused by a closed library is said in its one sentence", () => {
     const err = new ApiClientError(409, { code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT });
     expect(errorText(err)).toBe("That library has been closed, so nothing was changed.");
+  });
+});
+
+describe("errorText of the import screens: a LIBRARY_OFFLINE in the service's own words (FR-795, R776 point 7)", () => {
+  it("with S6 says S6 alone; with 'No library is open.' says that alone; with no message, the screens' lead", () => {
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: LIBRARY_FOLDER_GONE_TEXT, reason: "offline" }))).toBe(LIBRARY_FOLDER_GONE_TEXT);
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: "No library is open." }))).toBe("No library is open.");
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: "" }))).toBe("The library's folder cannot be reached (is the drive connected?).");
+    expect(errorText(new ApiClientError(503, { code: "LIBRARY_OFFLINE", message: " " }))).toBe("The library's folder cannot be reached (is the drive connected?).");
   });
 });
 

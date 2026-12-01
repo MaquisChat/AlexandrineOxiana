@@ -25,8 +25,15 @@
  *   own), with the lock sentence while a lock waits on it. No button: every way out writes to that folder. While it
  *   shows, round 20's notice is kept underneath, not shown. A frame without one key leaves that key's state as it was;
  *   `library.state` sets both (an absent `libraryFolder` is null), and its `open: false` clears the source wait only.
+ *
+ * FR-795 (R759): S, the library's folder is gone (`libraryFolder.gone`): S1 and S2, then S3, S4, S5 by the keys
+ * `projectsLocked`, `downloadsStopped`, `otherLibrary`, in that order. No button ("Switch library" is on the Library
+ * screen), and no folder or disk is named. Order: L2 over S over L1 over round 20's notices; round 20's wait is kept
+ * underneath, as under L1. A refusal while it is gone (503 LIBRARY_OFFLINE) is said in the service's words, S6. S is not
+ * said after a `library.state` with `open: false` (a closed library has no folder to miss, R776); L1 still is.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import {
   ApiClientError,
   SERVICE_NO_ANSWER,
@@ -69,6 +76,21 @@ export const L1_LOCK_TEXT = "A project you locked is shown as locked, but its ke
 /** FR-786 (R758 ruling 5), L2: the service itself has not answered (two no-answers in a row, ruling 4). */
 export const L2_TEXT =
   "The app's library service has not answered for more than a minute. This can happen when the folder your library is kept in stops answering, for example on a network drive or an external disk that is no longer connected. Check that it is connected and can be reached; the app goes on by itself when it answers. If it does not, quit the app: quitting can then take up to a minute and a half, and a change that could not be finished is undone the next time the library is opened.";
+/** FR-795 (R759 ruling 6), S1: the library's folder is gone (always). */
+export const S1_TEXT =
+  "The folder your library is kept in cannot be found. If it is on an external disk, check that the disk is plugged in and switched on; if it is on a network drive, check that you are connected to it. Until the folder is back, nothing can be saved, and screens cannot load anything from the library. The app opens the library again by itself when the folder is back in its place.";
+/** FR-795, S2: always, after S1. */
+export const S2_TEXT =
+  "If you renamed or moved the folder, or the disk now has a different name, use “Switch library” on the Library screen and open the library from where it is now.";
+/** FR-795, S3: when an encrypted project that was unlocked was locked as the folder went (`projectsLocked`). */
+export const S3_TEXT = "The projects you had unlocked were locked when the folder went; you will need their passphrases again.";
+/** FR-795, S4: when a download run was cut as the folder went (`downloadsStopped`); it names the run's button (R776). */
+export const S4_TEXT = "Downloads that were running stopped when the folder went; once the library is open, press “Resume downloads” to start them again.";
+/** FR-795, S5: when a different library is at the place (`otherLibrary`). */
+export const S5_TEXT = "A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder.";
+/** FR-795, S6: the service's refusal while the folder is gone (503 LIBRARY_OFFLINE), said in its own words by `errorText`. */
+export const S6_TEXT = LIBRARY_FOLDER_GONE_TEXT;
+
 /** FR-786: how long nothing must have been heard from the service before L2 is said. */
 export const L2_AFTER_MS = STREAM_QUIET_TIMEOUT_MS;
 
@@ -133,6 +155,8 @@ export function SourceWaitNotice({
   const askedRef = useRef<string | undefined>(undefined);
   /** FR-786, L1: the library's own folder has not answered (null: it has, or nothing was said). */
   const [folder, setFolder] = useState<LibraryFolderView | null>(null);
+  /** FR-795 (R776 point 4): the last `library.state` said `open: false`; a closed library has no folder to miss, so S is not said. */
+  const [closed, setClosed] = useState(false);
   /** FR-786, L2: the service itself has not answered (R758 ruling 4). */
   const [silent, setSilent] = useState(false);
   /** N3, on the screen it was said on. */
@@ -191,6 +215,7 @@ export function SourceWaitNotice({
       if (e.type === "library.state") {
         const d = e.data as { open?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
         setFolder(libraryFolderOf(d.libraryFolder));
+        setClosed(d.open === false);
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
         return;
       }
@@ -277,15 +302,39 @@ export function SourceWaitNotice({
   };
 
   const own = !!wait && projectInQuery(loc.search) === wait.projectId && wait.folder !== undefined;
-  const filled = silent || !!folder || !!wait || stoppedOn === here;
+  // S only while a library is open (R776 point 4); L1 stays through `open: false`, as before.
+  const shownFolder = folder?.gone && closed ? null : folder;
+  const filled = silent || !!shownFolder || !!wait || stoppedOn === here;
   return (
     <div ref={regionRef} role="status" className={filled ? "ao-banner ao-banner--warn ao-source-wait" : undefined}>
       {silent ? (
         <span>{L2_TEXT}</span>
-      ) : folder ? (
+      ) : shownFolder?.gone ? (
+        <>
+          <span>{S1_TEXT}</span> <span>{S2_TEXT}</span>
+          {shownFolder.projectsLocked && (
+            <>
+              {" "}
+              <span>{S3_TEXT}</span>
+            </>
+          )}
+          {shownFolder.downloadsStopped && (
+            <>
+              {" "}
+              <span>{S4_TEXT}</span>
+            </>
+          )}
+          {shownFolder.otherLibrary && (
+            <>
+              {" "}
+              <span>{S5_TEXT}</span>
+            </>
+          )}
+        </>
+      ) : shownFolder ? (
         <>
           <span>{L1_TEXT}</span>
-          {folder.lockWaiting && (
+          {shownFolder.lockWaiting && (
             <>
               {" "}
               <span>{L1_LOCK_TEXT}</span>

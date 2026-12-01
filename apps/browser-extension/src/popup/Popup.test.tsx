@@ -8,7 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CAPTURE_RULES_UNREADABLE_TEXT as EXT_RULES_UNREADABLE, createApi, unreachable, type LocalStorageArea } from "../api.js";
-import { CAPTURE_RULES_UNREADABLE_TEXT } from "../../../../packages/shared/src/index.js";
+import { CAPTURE_RULES_UNREADABLE_TEXT, LIBRARY_FOLDER_GONE_TEXT } from "../../../../packages/shared/src/index.js";
 import { ticketHash, type FindResult } from "../find.js";
 import type { BackgroundRequest } from "../types.js";
 import { Popup, type PopupBridge } from "./Popup.js";
@@ -156,6 +156,16 @@ describe("the desktop app does not answer on the saved port (R171)", () => {
     expect((host.textContent ?? "").match(/no library is open/gi)).toHaveLength(1);
   });
 
+  // FR-795 (R776 point 8): 503 LIBRARY_OFFLINE is also the answer while the library is open and its folder is gone.
+  it("while the library's folder is gone it says the app's own sentence once, not “no library is open”", async () => {
+    const net = fakeNet((port) => (port === OLD ? { status: 503, body: { error: { code: "LIBRARY_OFFLINE", message: LIBRARY_FOLDER_GONE_TEXT, reason: "offline" } } } : null));
+    await mount(net);
+    const text = host.textContent ?? "";
+    expect(text.split(LIBRARY_FOLDER_GONE_TEXT)).toHaveLength(2);
+    expect(text).not.toMatch(/no library is open/i);
+    expect(text).not.toMatch(/No project allows browser capture/);
+  });
+
   it("names the two possible causes and offers “Use a different port” beside “Unpair”", async () => {
     const net = appClosed();
     await mount(net);
@@ -236,6 +246,21 @@ describe("the desktop app does not answer on the saved port (R171)", () => {
     expect(storage.data.pairing).toMatchObject({ port: NEW });
     expect(status()).toMatch(/connected again/i);
     expect(host.textContent).toMatch(/no library is open/i);
+    expect(host.textContent).not.toMatch(/No project allows browser capture/);
+  });
+
+  it("connected again while the library's folder is gone: says the app's own sentence once, not “no library is open” (FR-795)", async () => {
+    const net = fakeNetFactory({ status: 503, body: { error: { code: "LIBRARY_OFFLINE", message: LIBRARY_FOLDER_GONE_TEXT, reason: "offline" } } })();
+    const storage = await mount(net);
+    await click(button("Use a different port"));
+    const input = inputLabelled(/new port/i)!;
+    await type(input, String(NEW));
+    await submit(input.form!);
+    await settle();
+    expect(storage.data.pairing).toMatchObject({ port: NEW });
+    expect(status()).toMatch(/connected again/i);
+    expect((host.textContent ?? "").split(LIBRARY_FOLDER_GONE_TEXT)).toHaveLength(2);
+    expect(host.textContent).not.toMatch(/no library is open/i);
     expect(host.textContent).not.toMatch(/No project allows browser capture/);
   });
 

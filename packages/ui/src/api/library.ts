@@ -523,8 +523,11 @@ export function errorText(err: unknown, fallback: string): string {
   // A rate limit the service explains itself is said once, in its words.
   // So is a closed library's refusal: its own sentence (a cancelled backup's names the project), else the lead (R551 M5).
   // So is an unavailable service that answered in its own words, or did not answer in time (FR-779, R716).
+  // So is a LIBRARY_OFFLINE with a message (FR-795, R759 ruling 6): the library's folder gone (S6), or "No library is
+  // open.", neither of which the lead's "reconnects when its drive returns" fits.
   const message = messageOf(err);
-  const lead = ((err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && message) || unavailableInOwnWords(err) ? undefined : CODE_LEAD[err.code];
+  const lead =
+    ((err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED" || err.code === "LIBRARY_OFFLINE") && message) || unavailableInOwnWords(err) ? undefined : CODE_LEAD[err.code];
   if (lead) parts.push(lead);
   if (message && !parts.includes(message) && !(err.code === "PROJECT_LOCKED" || err.code === "READ_ONLY")) parts.push(message);
   const reason = reasonForPeople(err);

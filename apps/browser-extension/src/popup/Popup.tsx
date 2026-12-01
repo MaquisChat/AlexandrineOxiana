@@ -57,6 +57,9 @@ async function readAlsoDownload(prefs: PopupBridge["prefs"]): Promise<boolean> {
 }
 
 /** R745 7: a project the app can read the rules of, which do not allow browser capture. */
+/** The popup's own words for "No library is open." (or no sentence); any other 503 LIBRARY_OFFLINE in the app's own (FR-795). */
+const NO_LIBRARY_TEXT = "No library is open in the desktop app. Open one, then open this popup again.";
+const offlineText = (said: string | undefined): string => (said?.trim() && said.trim() !== "No library is open." ? said : NO_LIBRARY_TEXT);
 const readableWithoutCapture = (p: ProjectChoice) => p.rulesUnreadable !== true && !p.captureMethods.includes("browser_capture");
 
 export function Popup({ bridge }: { bridge: PopupBridge }) {
@@ -82,8 +85,11 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
   const [pending, setPending] = useState<PendingByProject>({});
   /** The app did not answer on the saved port (R171). */
   const [unreachable, setUnreachable] = useState(false);
-  /** The app answered, but has no library open: said instead of "no project allows capture" (review M2). */
-  const [noLibrary, setNoLibrary] = useState(false);
+  /**
+   * The app answered 503 LIBRARY_OFFLINE: said instead of "no project allows capture" (review M2). It is the sentence to
+   * show: ours for "No library is open.", the app's own for anything else (FR-795: its library's folder gone).
+   */
+  const [noLibrary, setNoLibrary] = useState("");
   /** "Use a different port": the field is open, what is typed, the check under way, why it failed. */
   const [portOpen, setPortOpen] = useState(false);
   const [newPort, setNewPort] = useState("");
@@ -162,12 +168,12 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
       setReadableWithout(all.some(readableWithoutCapture));
       setProjectId((cur) => (list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? "")));
       setUnreachable(false);
-      setNoLibrary(false);
+      setNoLibrary("");
     } catch (e) {
       setProjects([]);
       setRulesUnreadable([]);
       setReadableWithout(false);
-      setNoLibrary(e instanceof ApiError && e.code === "LIBRARY_OFFLINE");
+      setNoLibrary(e instanceof ApiError && e.code === "LIBRARY_OFFLINE" ? offlineText(e.serviceShaped ? e.message : undefined) : "");
       // Not answering: said once, with both causes and what to do, in its own notice (R171).
       // No library open: said once, in the list area (re-review M9).
       if (e instanceof ApiError && e.code === "UNREACHABLE") setUnreachable(true);
@@ -359,7 +365,7 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
       setReadableWithout((r.projects ?? []).some(readableWithoutCapture));
       setProjectId((cur) => (list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? "")));
       setUnreachable(false);
-      setNoLibrary(r.projects === null);
+      setNoLibrary(r.projects === null ? offlineText(r.offline) : "");
       setStatus(
         r.projects === null
           ? `Connected again: this browser now uses port ${r.pairing.port}, and its pairing is unchanged.`
@@ -530,7 +536,7 @@ export function Popup({ bridge }: { bridge: PopupBridge }) {
       {projects === undefined ? (
         <p>Loading projects…</p>
       ) : projects.length === 0 && noLibrary ? (
-        <p className="hint">No library is open in the desktop app. Open one, then open this popup again.</p>
+        <p className="hint">{noLibrary}</p>
       ) : projects.length === 0 && (readableWithout || rulesUnreadable.length === 0) ? (
         <p className="hint">No project allows browser capture. Allow it in a project's rules in the desktop app.</p>
       ) : null}

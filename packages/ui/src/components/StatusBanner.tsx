@@ -1,6 +1,6 @@
 /**
  * The library's status, in plain language (spec 4.5; R113): read-only (locked by <hostname>,
- * newer format, other reasons), offline until the drive returns, the index rebuilding, and the
+ * newer format, other reasons), the index rebuilding, and the
  * library's integrity warnings and projects' standing warnings. Warning codes are never shown as
  * such; an unknown one shows the service's own (path-scrubbed) detail.
  */
@@ -392,7 +392,8 @@ export function StatusBanner({
 }
 
 /**
- * The drive or share a library path lives on, for "reconnecting when <volume> returns":
+ * The drive or share a library path lives on (the "Library not found" screen's "Wait for the drive"; and the kept
+ * "offline" variant, which no state produces since FR-795):
  * /Volumes/<name>, /media/<user>/<name>, /run/media/<user>/<name>, /mnt/<name>, a Windows drive
  * letter or a UNC share; otherwise "the drive holding <folder>".
  */
@@ -410,6 +411,7 @@ export function volumeOf(path: string): string {
 export interface BannerContext {
   projectNames?: Record<string, string>;
   index?: { done: number; total: number } | undefined;
+  /** Read by nothing since FR-795 (no banner for "offline"); kept for callers that still pass it. */
   volume?: string;
   hostname?: string;
 }
@@ -421,8 +423,10 @@ export function bannersFor(state: Partial<Pick<LibraryState, "mode" | "readOnlyR
     const r = state.readOnlyReason;
     if (r === "locked-by-other-device") out.push(ctx.hostname ? { kind: "read-only-locked", hostname: ctx.hostname } : { kind: "read-only-locked" });
     else if (r === "newer-format") out.push({ kind: "read-only-newer-format" });
-    else if (r === "offline") out.push({ kind: "offline", volume: ctx.volume ?? "the library's drive" });
-    else if (r === "moved" && state.moveUnfinishedTo) out.push({ kind: "read-only", reason: r, newRoot: state.moveUnfinishedTo, ...(state.moveCannotFinish ? { cannotFinish: true as const } : {}) });
+    else if (r === "offline") {
+      // FR-795 (R759 ruling 6): no banner for a library whose folder is gone; the notice on every screen says it (S1).
+      // The "offline" variant stays for StatusBanner itself; nothing makes it from the state any more.
+    } else if (r === "moved" && state.moveUnfinishedTo) out.push({ kind: "read-only", reason: r, newRoot: state.moveUnfinishedTo, ...(state.moveCannotFinish ? { cannotFinish: true as const } : {}) });
     else if (r === "move-incomplete" && state.staleMoveOf) out.push({ kind: "read-only", reason: r, oldRoot: state.staleMoveOf });
     else out.push(r ? { kind: "read-only", reason: r } : { kind: "read-only" });
   }
