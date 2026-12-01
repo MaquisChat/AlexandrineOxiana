@@ -389,11 +389,15 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
    * it never moves. First in the default window; then at a narrow width (420 px) and the app's largest text size
    * (150 %, set as the appearance setting sets it), where in the given-up state "Try the recording again" lies inside
    * the recording's box, is seen at its centre without scrolling anything, and takes focus; and the player's words never
-   * leave that box. The transcript is then opened again in that window and its phases measured the same way.
+   * leave that box. Then "Try the recording again" is pressed in that window and its phases are measured the same way
+   * (FR-782): they come back to the alert and its button by themselves, in WebKit too, whose loader may only stall there.
    * The audio player is reached by the same captured file, its recorded type read by the screens as audio (`audio/mp4`):
    * the player chooses its element by that type alone.
    */
   async function recordingHoldsStill(page: Page, app: AppHarness, kind: "video" | "audio") {
+    // FR-782: in WebKit each of the three loads after "Try the recording again" may only stall, and is given up at the
+    // player's limit (MEDIA_LOAD_QUIET_MS, 20 s, from its last sign of life): up to a minute more than the default.
+    test.setTimeout(240_000);
     const library = "Player library";
     const { projectId } = await libraryWithProject(app, page, { library, project: "Market study" });
     const fakes = fakesOf(app);
@@ -435,6 +439,8 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
     // (opening, reconnecting twice, given up) is reached in turn and measured while it lasts.
     const held: Array<() => void> = [];
     const isTicket = (u: URL) => u.pathname.endsWith("/media-ticket");
+    /** A load let through may only stall: it is then failed at the player's limit (20 s), so the next phase waits for longer. */
+    const afterLoad = { timeout: 20_000 + 15_000 };
     await page.route(isTicket, async (route) => {
       await new Promise<void>((r) => held.push(r));
       // A ticket let through only as the test ends (its page may be closing) is not this test's concern.
@@ -452,14 +458,18 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
         await expect.poll(() => held.length).toBe(first);
         await expect(region.getByText("Opening the recording…")).toBeVisible();
         const before = await top();
-        // Between the measured phases the player is briefly "ready" (no words at all): every frame's position is kept.
+        // Every frame's position is kept, and every frame's words: while each load is not ready (in WebKit it may only
+        // stall, for the player's limit) the attempt's words stay in the player (R716 M1), so no frame is silent.
         await firstEdit.evaluate((el) => {
-          const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+          const w = window as unknown as { aoTops: number[]; aoSilent: number; aoSampling: boolean };
           w.aoTops = [];
+          w.aoSilent = 0;
           w.aoSampling = true;
           const sample = () => {
             if (!w.aoSampling) return;
             if (el.isConnected) w.aoTops.push(el.getBoundingClientRect().top + window.scrollY);
+            const words = document.querySelector(".ao-tx__player-note");
+            if (!words || !words.textContent?.trim()) w.aoSilent++;
             requestAnimationFrame(sample);
           };
           requestAnimationFrame(sample);
@@ -468,23 +478,23 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
         for (const n of [first + 1, first + 2]) {
           await test.step(`the recording cannot be played: the player reconnects it (ticket ${n}); the Edit has not moved`, async () => {
             held[n - 2]!();
-            await expect.poll(() => held.length).toBe(n);
+            await expect.poll(() => held.length, afterLoad).toBe(n);
             await expect(region.getByText("Reconnecting the recording…")).toBeVisible();
             during.push(await top());
           });
         }
-        await test.step("it gives up with its alert and “Try the recording again”; the Edit has still not moved, at any frame", async () => {
+        await test.step("it gives up with its alert and “Try the recording again”; the Edit has still not moved, and the player had words, at every frame", async () => {
           held[first + 1]!();
-          await expect(region.getByRole("alert")).toContainText("The recording could not be played");
+          await expect(region.getByRole("alert")).toContainText("The recording could not be played", afterLoad);
           await expect(retry).toBeVisible();
           const after = await top();
-          const frames = await page.evaluate(() => {
-            const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+          const { frames, silent } = await page.evaluate(() => {
+            const w = window as unknown as { aoTops: number[]; aoSilent: number; aoSampling: boolean };
             w.aoSampling = false;
-            return w.aoTops;
+            return { frames: w.aoTops, silent: w.aoSilent };
           });
           expect(frames.length).toBeGreaterThan(0);
-          expect({ during, after, frames: [...new Set(frames)] }).toEqual({ during: [before, before], after: before, frames: [before] });
+          expect({ during, after, frames: [...new Set(frames)], silent }).toEqual({ during: [before, before], after: before, frames: [before], silent: 0 });
         });
       };
 
@@ -535,10 +545,10 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
         await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe("24px");
         await expect.poll(givenUpProblems).toEqual([]);
       });
-      // Opened again (not by "Try the recording again": WebKit's element does not report the second failure after it).
-      await test.step("in that window, the transcript opened again: through its phases nothing moves, and given up the button is again in the box", async () => {
-        await page.getByRole("link", { name: "Back to library" }).click();
-        await openTranscript();
+      // FR-782: tried again by its own button, in the same player. WebKit's element may report nothing after it; the
+      // player's limit then fails each load, and the alert and its button come back by themselves.
+      await test.step("in that window, “Try the recording again”: through its phases nothing moves, and given up the button is again in the box", async () => {
+        await retry.click();
         await phases(4);
         expect(await givenUpProblems()).toEqual([]);
       });

@@ -29,13 +29,26 @@
  * reports is the researcher's; after it, a pause is the browser's own (the source changed) unless the
  * researcher pressed play since.
  *
+ * A load that neither becomes ready nor fails (FR-782: WebKit's loader was seen to start, read once, report `stalled`
+ * and then nothing, with no `error`) would leave the player with no words and no button. So every load — the first, a
+ * renewal, and each one after "Try the recording again" — has a limit, MEDIA_LOAD_QUIET_MS, counted from its last sign
+ * of life (`progress`, or more of the recording buffered than at the last look): a slow load that is moving is not cut.
+ * It ends when the element has the recording's metadata (`loadedmetadata`, `loadeddata` or `canplay`). A load that
+ * passes it is treated exactly as an error of that attempt: renewed, then given up with "Try the recording again".
+ * A `progress` restarts the limit and takes what is buffered as the mark, so a load is given up exactly the limit
+ * after its last sign of life, whichever kind (R716 M4, review N1). Until the load is ready the attempt's words stay on screen ("Opening
+ * the recording…", or "Reconnecting the recording…" for a renewal), so a load is never silent (R716 M1). The ticket
+ * request itself has the app's limit for a first read (R716 I1): one that never answers is cancelled at
+ * FIRST_READ_TIMEOUT_MS and goes down the path of a refused ticket ("…did not answer in time." and the button).
+ *
  * The ticket address is a secret (R135 5): it goes to the element only — never shown as text,
  * logged, stored, or put in the page address. No `crossorigin` attribute: the service expects the
  * element's plain (no-cors) range reads.
  */
 import { MEDIA_FILE_CHANGED, MEDIA_FILE_DESTROYED, MEDIA_TICKET_IDLE_MS, MEDIA_TICKET_LIFETIME_MS, type MediaTicketResponse } from "@ao/shared";
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
-import { ApiClientError } from "../api/client";
+import { ApiClientError, SERVICE_NO_ANSWER } from "../api/client";
+import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { errorText, isProjectLocked } from "../api/library";
 import type { TranscriptApi } from "../api/transcripts";
 
@@ -100,6 +113,28 @@ export const REVOKE_WAIT_MS = 10_000;
 const RETRY = "Try the recording again";
 
 /**
+ * FR-782: how long a load may go without a sign of life before it is treated as failed. The app's own limit for the
+ * service on this machine not answering in time (FIRST_READ_TIMEOUT_MS, FR-750): the recording is read from the same
+ * service, and the limit runs from the last sign of life, not from the start, so a long recording from a slow disk
+ * still loads.
+ */
+export const MEDIA_LOAD_QUIET_MS = FIRST_READ_TIMEOUT_MS;
+/** HTMLMediaElement.HAVE_METADATA: the element knows the recording's length and can be played or sought. */
+const HAVE_METADATA = 1;
+/** The element's reports that a load is ready: its limit ends. */
+const READY_EVENTS = ["loadedmetadata", "loadeddata", "canplay"] as const;
+
+/** How far the element has buffered (the end of its last buffered range), 0 when it has nothing or cannot say. */
+function bufferedEnd(el: HTMLMediaElement): number {
+  try {
+    const b = el.buffered;
+    return b && b.length > 0 ? b.end(b.length - 1) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * How long the service lets this ticket go unused before it ends (R135 2), from its answer:
  * `expiresAt` is its issue time plus MEDIA_TICKET_LIFETIME_MS, `idleExpiresAt` its first idle end.
  * The shared constant when the answer does not say, or says less than it (R481 c): a shorter one would
@@ -121,9 +156,37 @@ function refusal(err: unknown, renewing: boolean): string {
   if (err instanceof ApiClientError && err.code === "RATE_LIMITED") {
     return `${renewing ? "The recording stopped" : "The recording could not be opened"}: too many recordings are open at once. Close another recording, then choose ${RETRY}.`;
   }
+  // R716 I1: a ticket request given up at its limit says that alone, never "could not be reached" before it (R586 M5).
+  if (isNoAnswerInTime(err)) return `${renewing ? "The recording stopped and could not be started again." : "The recording could not be opened."} ${SERVICE_NO_ANSWER}`;
   return renewing
     ? `The recording stopped and could not be started again. ${errorText(err, "The library service did not answer.")}`
     : `The recording could not be opened. ${errorText(err, "The library service did not answer.")}`;
+}
+
+/**
+ * The given-up sentence. In a narrow window at a large text size it may scroll inside its paragraph, which a WebKit
+ * keyboard cannot reach: while it does (and only then) it is a tab stop, as the reader's page scroller is (FR-782,
+ * R716 M3). Measured when shown and whenever its box or the player's words change size.
+ */
+function GivenUpSentence({ children }: { children: string }) {
+  const ref = useRef<HTMLParagraphElement | null>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useEffect(() => {
+    const p = ref.current;
+    if (!p) return;
+    const measure = () => setScrolls(p.scrollHeight > p.clientHeight);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(p);
+    if (p.parentElement) ro.observe(p.parentElement);
+    return () => ro.disconnect();
+  }, [children]);
+  return (
+    <p ref={ref} className="ao-error" role="alert" {...(scrolls ? { tabIndex: 0 } : {})}>
+      {children}
+    </p>
+  );
 }
 
 export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTime, onLocked, control }: MediaTicketPlayerProps) {
@@ -171,13 +234,59 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
      */
     let ticketAt = 0;
     let ticketIdleMs = MEDIA_TICKET_IDLE_MS;
+    /** FR-782: the limit of the load in hand (none once it is ready, failed or let go), and how far it had buffered. */
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    let buffered = 0;
+    /** R716 I1: cancels the ticket request still waited for (on close or a change of source). */
+    const asking = new AbortController();
 
     const revoke = (path: string) => {
       void api.revokeTicket(path).catch(() => {});
     };
 
+    const unwatch = () => {
+      clearTimeout(quiet);
+      quiet = undefined;
+    };
+    /**
+     * FR-782: (re)starts the load's limit. When it passes, a load that has buffered more since the last look is still
+     * alive and gets another; one that has its metadata is ready; any other has failed, as if the element said so.
+     */
+    const watch = () => {
+      unwatch();
+      quiet = setTimeout(() => {
+        quiet = undefined;
+        if (!live || halted || !ticket) return;
+        if (el.readyState >= HAVE_METADATA) {
+          onReady();
+          return;
+        }
+        const now = bufferedEnd(el);
+        if (now > buffered) {
+          buffered = now;
+          watch();
+          return;
+        }
+        onError();
+      }, MEDIA_LOAD_QUIET_MS);
+    };
+    /** The load in hand is ready: its limit ends and its words go (R716 M1). */
+    const onReady = () => {
+      unwatch();
+      if (!live || halted || !ticket) return;
+      setPhase((p) => (p.kind === "loading" || p.kind === "renewing" ? { kind: "ready" } : p));
+    };
+    /** A sign of life of the load in hand: its limit starts again. */
+    const onLoading = () => {
+      if (quiet === undefined) return;
+      // What it buffered is counted now, so the limit runs from this sign of life and not one limit later (second look, N1).
+      buffered = Math.max(buffered, bufferedEnd(el));
+      watch();
+    };
+
     /** Lets go of the ticket and stops the element reading. */
     const release = () => {
+      unwatch();
       if (ticket) revoke(ticket);
       ticket = null;
       el.removeAttribute("src");
@@ -199,7 +308,7 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
     const attach = async (renewing: boolean) => {
       let answer: MediaTicketResponse;
       try {
-        answer = await api.ticket(projectId, sourceId, asset.id);
+        answer = await readWithin((signal) => api.ticket(projectId, sourceId, asset.id, { signal }), FIRST_READ_TIMEOUT_MS, asking.signal);
       } catch (err) {
         if (!live) return;
         if (isProjectLocked(err)) lockedRef.current?.();
@@ -223,14 +332,16 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
       ticket = path;
       if (old && old !== path) revoke(old);
       el.src = address;
+      buffered = 0;
+      watch();
       ticketAt = Date.now();
       ticketIdleMs = idleLifetime(answer);
       if (pending) pending.srcSet = true;
-      setPhase({ kind: "ready" });
     };
 
     const onError = () => {
       if (!ticket || !live || halted) return;
+      unwatch();
       const at = pending ? pending.at : position;
       const play = pending ? pending.play : wantPlay;
       const idleExpiry = Date.now() - ticketAt >= ticketIdleMs;
@@ -339,6 +450,8 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
     el.addEventListener("pause", onPause);
     el.addEventListener("seeking", onSeeking);
     el.addEventListener("loadedmetadata", onMetadata);
+    el.addEventListener("progress", onLoading);
+    for (const ready of READY_EVENTS) el.addEventListener(ready, onReady);
     setPhase({ kind: "loading" });
     void attach(false);
 
@@ -369,6 +482,7 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
 
     return () => {
       live = false;
+      asking.abort();
       retryRef.current = null;
       el.removeEventListener("error", onError);
       el.removeEventListener("timeupdate", onTimeUpdate);
@@ -378,6 +492,8 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
       el.removeEventListener("pause", onPause);
       el.removeEventListener("seeking", onSeeking);
       el.removeEventListener("loadedmetadata", onMetadata);
+      el.removeEventListener("progress", onLoading);
+      for (const ready of READY_EVENTS) el.removeEventListener(ready, onReady);
       if (control) control.current = null;
       release();
     };
@@ -403,9 +519,7 @@ export function MediaTicketPlayer({ api, projectId, sourceId, asset, label, onTi
         )}
         {phase.kind === "failed" && (
           <div className="ao-row">
-            <p className="ao-error" role="alert">
-              {phase.message}
-            </p>
+            <GivenUpSentence>{phase.message}</GivenUpSentence>
             {phase.retry && (
               <button type="button" onClick={() => retryRef.current?.()}>
                 {RETRY}
