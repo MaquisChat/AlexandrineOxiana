@@ -88,6 +88,39 @@ export function bibDoubt(b: Pick<BibBlock, "state" | "innerEntry" | "textAfter">
   return b.textAfter ? BIB_DOUBTS.textAfter : b.innerEntry ? BIB_DOUBTS.innerEntry : undefined;
 }
 
+/**
+ * The braced or quoted field value whose opening "{" or '"' is at `at`, read up to `lim` (the entry's
+ * end): the one value scan of both BibTeX readers (FR-627). Braces nest (counted, not recursed); a
+ * backslash escapes the next character, never a line break (as the block scan counts). A "}" that
+ * would close nothing ends a quoted value that never closed; that brace closes the entry, so `next`
+ * stays on it. `value` is the raw text inside the delimiters; `next` is just past the closing one.
+ */
+export function scanBibValue(src: string, at: number, lim: number): { value: string; next: number } {
+  const c = src[at];
+  const vs = at + 1;
+  let depth = c === "{" ? 1 : 0;
+  let j = at + 1;
+  for (; j < lim; j++) {
+    const d = src[j];
+    if (d === "\\") {
+      if (src[j + 1] !== "\n") j++; // a backslash never hides a line break (the block scan counts the same way)
+      continue;
+    }
+    if (d === "{") depth++;
+    else if (d === "}") {
+      if (depth === 0) break; // stray close brace inside quotes: end of entry
+      depth--;
+      if (depth === 0 && c === "{") break;
+    } else if (d === '"' && c === '"' && depth === 0) break;
+  }
+  const value = src.slice(vs, Math.min(j, lim));
+  // Step past the closing brace or quote, but not past a stray "}" ending a quoted value that never
+  // closed (that brace closes the entry).
+  const strayClose = c === '"' && src[j] === "}";
+  if (j < lim && !strayClose) j++;
+  return { value, next: j };
+}
+
 /** A character of a field name after its first letter. */
 function isNameChar(c: string | undefined): boolean {
   return c !== undefined && (isLetter(c) || (c >= "0" && c <= "9") || c === "_" || c === ":" || c === "." || c === "+" || c === "-");

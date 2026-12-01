@@ -160,6 +160,28 @@ describe("parseBibtex", () => {
     });
   });
 
+  describe("FR-627: the sidecar reads a value with the export reader's scan, escapes included", () => {
+    it('an escaped "}" or quotation mark inside a title ends nothing: the title and the DOI after it are both read', () => {
+      const braced = parseBibtex("@article{k,\n  title = {Sets \\} and Braces},\n  doi = {10.5555/esc.1},\n  year = {2020}\n}\n");
+      expect(braced).toMatchObject({ doi: "10.5555/esc.1", issued: "2020" });
+      expect(braced.title).toMatch(/^Sets .*and Braces$/u);
+      expect(braced.doubt).toBeUndefined();
+      const quoted = parseBibtex('@article{k,\n  title = "Saying \\"No\\" Twice",\n  doi = {10.5555/esc.2},\n  year = {2021}\n}\n');
+      expect(quoted).toMatchObject({ doi: "10.5555/esc.2", issued: "2021" });
+      expect(quoted.title).toMatch(/^Saying .*No.* Twice$/u);
+      expect(quoted.doubt).toBeUndefined();
+    });
+
+    it("a value truly not closed still gives the doubt it gives today", () => {
+      const eof = parseBibtex("@article{k,\n  title = {Sets \\} and Braces,\n  doi = {10.5555/esc.3}\n}\n");
+      expect(eof.doubt).toBe(BIB_DOUBTS.eof);
+      expect(eof.doi).toBeUndefined();
+      const cut = parseBibtex("@article{k,\n  title = {Sets \\} and Braces,\n  doi = {10.5555/esc.4}\n}\n@book{n, title={Next}}\n");
+      expect(cut.doubt).toBe(BIB_DOUBTS.cut);
+      expect(cut.doi).toBeUndefined();
+    });
+  });
+
   it("skips @string, @comment and @preamble blocks and reads the first real entry", () => {
     const m = parseBibtex(`@string{jcs = {Journal of Craft Studies}}
 @comment{ exported by a tool, title = {Not this} }

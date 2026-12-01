@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
 import { fileTypeFromFile } from "file-type";
 import { biblioOf, toIsbn13, type Biblio, type Creator, type ImportBatch, type SourceDraft, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
-import { BibBlocks, TooManyBibBlocks, bibDoubt, type BibBlock } from "./bib-blocks.js";
+import { BibBlocks, TooManyBibBlocks, bibDoubt, scanBibValue, type BibBlock } from "./bib-blocks.js";
 import type { ImportSourceAdapter, ScanFile, ScanItem } from "./bulk/scan.js";
 import { scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
@@ -617,28 +617,10 @@ export function* parseBibtexEntries(src: string): Generator<BibEntry> {
         while (j < lim && isSpace(src[j])) j++;
         const c = j < lim ? src[j] : undefined;
         if (c === "{" || c === '"') {
-          // Braced or quoted value; braces nest (counted, not recursed).
-          const vs = j + 1;
-          let depth = c === "{" ? 1 : 0;
-          j++;
-          for (; j < lim; j++) {
-            const d = src[j];
-            if (d === "\\") {
-              if (src[j + 1] !== "\n") j++; // a backslash never hides a line break (bib-blocks counts the same way)
-              continue;
-            }
-            if (d === "{") depth++;
-            else if (d === "}") {
-              if (depth === 0) break; // stray close brace inside quotes: end of entry
-              depth--;
-              if (depth === 0 && c === "{") break;
-            } else if (d === '"' && c === '"' && depth === 0) break;
-          }
-          push(src.slice(vs, Math.min(j, lim)));
-          // Step past the closing brace or quote, but not past a stray "}" ending a quoted value
-          // that never closed (that brace closes the entry).
-          const strayClose = c === '"' && src[j] === "}";
-          if (j < lim && !strayClose) j++;
+          // Braced or quoted value: the one value scan of both BibTeX readers (bib-blocks, FR-627).
+          const v = scanBibValue(src, j, lim);
+          push(v.value);
+          j = v.next;
         } else if (c !== undefined && isNameChar(c)) {
           // Number or macro name.
           const ms = j;
