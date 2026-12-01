@@ -642,6 +642,15 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     }
   });
 
+  // FR-783 (R735 10): "Stop waiting" for a file whose folder has not answered: only when `id` is the wait of the change in
+  // progress is that change asked to end (as a lock asks it); an id that is no longer that wait stops nothing. Open to
+  // any window of the session; not a change, so no audit line; nothing of it is logged.
+  app.post("/libraries/source-wait/stop", async (req) => {
+    const s = state.requireSession();
+    const id = str(bodyOf(req), "id", 64);
+    return { stopped: s.repo.stopSourceWait(id) };
+  });
+
   // Server-sent events; read with fetch streaming and the Authorization header (never a query token).
   app.get("/events", async (_req: FastifyRequest, reply: FastifyReply) => {
     const s = state.session;
