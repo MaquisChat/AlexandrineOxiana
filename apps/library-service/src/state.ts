@@ -1844,8 +1844,7 @@ export class ServiceState {
           this.libraryHandOverAt = at;
         },
       },
-      // Error kinds only (never what was typed, never an error's text: the runner's promise).
-      debug: (note) => this.opts.log.info({ note }, "find and acquire"),
+      debug: this.findLog,
     });
     this.resumeFind(s);
   }
@@ -1857,6 +1856,15 @@ export class ServiceState {
    */
   readonly importLog = (note: string): void => {
     if (note.startsWith("bulk import")) this.opts.log.warn({ note }, "import");
+  };
+
+  /**
+   * R775 (FR-794 I1): find and acquire's debug sink, which the runner also hands to its look-ups. Only the runner's own
+   * notes ("find: …", which name kinds only) are logged; any other note (a look-up's error text, which can hold the
+   * address it asked) is dropped, as the import's sink does (R393 b).
+   */
+  readonly findLog = (note: string): void => {
+    if (note.startsWith("find:")) this.opts.log.info({ note }, "find and acquire");
   };
 
   /**
