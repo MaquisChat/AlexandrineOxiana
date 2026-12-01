@@ -484,6 +484,30 @@ describe("the service says when the library's own folder stops answering (FR-786
     expect(stateFolder()).toBeUndefined();
   }, 60_000);
 
+  it("Minor 8: under silence, a lock that changes nothing sends no second identical frame; a real change of lockWaiting still sends one", async () => {
+    await newLibrary();
+    const plain = await newProject("Open study");
+    await silence();
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }]);
+    const lock = await call({ method: "POST", url: `/projects/${plain}/lock` });
+    expect(lock.status, lock.body).toBe(200);
+    await turns(10);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }]);
+    // An encrypted project's lock that waits on a held change: said, and said again once it has ended.
+    const pid = await newProject("Sealed study", true);
+    const file = await pdf(FILE, "A sealed interview");
+    const hold = holdAt("copy", file);
+    const attaching = call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [file] } });
+    await within(hold.reached, 30_000, "the copy to reach the seam");
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }, { libraryFolder: { lockWaiting: true } }]);
+    hold.release();
+    await within(attaching, 30_000, "the attach");
+    await until(() => folderFrames().length === 3, 20_000, "lockWaiting false");
+    await turns(10);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false } }, { libraryFolder: { lockWaiting: true } }, { libraryFolder: { lockWaiting: false } }]);
+  }, 60_000);
+
   it("the library's close while the folder is silent: the closed library.state carries libraryFolder until the close has returned; afterwards null and no further frame", async () => {
     await newLibrary();
     await silence();
