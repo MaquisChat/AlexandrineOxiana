@@ -104,6 +104,8 @@ export interface CaptureMock {
   calls: Recorded[];
   bodies(key: string): unknown[];
   emit(type: string, data: unknown): void;
+  /** Writes the service's keep-alive comment (`: keep-alive`, every 25 s in the real service) on every open /events stream. */
+  keepAlive(): void;
   /** Open /events streams. */
   streams(): number;
   /** Ends every open /events stream (the client reconnects). */
@@ -274,6 +276,15 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
       for (const c of open) {
         try {
           c.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          open.delete(c);
+        }
+      }
+    },
+    keepAlive() {
+      for (const c of open) {
+        try {
+          c.enqueue(enc.encode(": keep-alive\n\n"));
         } catch {
           open.delete(c);
         }

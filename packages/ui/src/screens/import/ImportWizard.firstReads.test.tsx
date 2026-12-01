@@ -9,7 +9,8 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { STREAM_QUIET_TIMEOUT_MS } from "../../api/client";
 import { B1, BASE, mockService, P1, server, type ServiceSetup } from "../../test/importService";
 import { hang } from "../../test/service";
 import { ImportWizard } from "./ImportWizard";
@@ -291,6 +292,106 @@ describe("Import wizard, run step: its first read and its event stream (FR-756, 
     expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
     expect(events.n()).toBe(3);
     expect(screen.getByText("Starting…")).toBeTruthy();
+  });
+});
+
+describe("Import wizard, run step: a connection that stayed open its quiet limit proved itself (FR-772, R707)", () => {
+  /** `/events` answered as the real service does on an idle run: the opening `library.state`, then only what the test
+   *  writes (`keepAlive()`, as the service every 25 s), until `drop()` ends every open stream. `n()` counts connections. */
+  function kept() {
+    let n = 0;
+    const open = new Set<ReadableStreamDefaultController<Uint8Array>>();
+    const enc = new TextEncoder();
+    const opening = `event: library.state\ndata: ${JSON.stringify({ open: true, libraryId: "lib-1", mode: "read-write" })}\n\n`;
+    const each = (f: (c: ReadableStreamDefaultController<Uint8Array>) => void) => {
+      for (const c of [...open]) {
+        try {
+          f(c);
+        } catch {
+          open.delete(c);
+        }
+      }
+    };
+    return {
+      handler: http.get(url("/events"), ({ request }) => {
+        n++;
+        let ctl!: ReadableStreamDefaultController<Uint8Array>;
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) {
+            ctl = c;
+            open.add(c);
+            c.enqueue(enc.encode(opening));
+          },
+          cancel() {
+            open.delete(ctl);
+          },
+        });
+        request.signal.addEventListener("abort", () => open.delete(ctl));
+        return new HttpResponse(stream, { headers: { "Content-Type": "text/event-stream" } });
+      }),
+      n: () => n,
+      streams: () => open.size,
+      keepAlive: () => each((c) => c.enqueue(enc.encode(": keep-alive\n\n"))),
+      drop: () =>
+        each((c) => {
+          open.delete(c);
+          c.close();
+        }),
+    };
+  }
+  /** The open stream is kept for `ms` of the (fake) clock, with the service's keep-alive every 25 s. */
+  async function keptOpen(events: ReturnType<typeof kept>, ms: number) {
+    for (let t = 25_000; t <= ms; t += 25_000) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25_000);
+        events.keepAlive();
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms % 25_000);
+    });
+  }
+  function fakeClock() {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+  }
+
+  it("connections held open past the quiet limit with the service's keep-alives, then dropped, more times than the step's tries, never end in the notice: each is opened again", async () => {
+    fakeClock();
+    const events = kept();
+    open({ batches: [running], extra: [events.handler] });
+    await screen.findByRole("heading", { name: "Run" });
+    for (const n of [1, 2, 3, 4, 5]) {
+      await waitFor(() => expect(events.n()).toBe(n));
+      await waitFor(() => expect(events.streams()).toBe(1));
+      await keptOpen(events, STREAM_QUIET_TIMEOUT_MS + 15_000);
+      expect(events.streams()).toBe(1); // the keep-alives kept it open: the client did not give it up
+      await act(async () => events.drop());
+    }
+    await waitFor(() => expect(events.n()).toBe(6));
+    await waitFor(() => expect(events.streams()).toBe(1));
+    expect(screen.queryByText(/Progress updates are not available right now/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
+  it("connections that carry only the service's opening state and a keep-alive and drop before the quiet limit, again and again, end in the notice after the step's tries", async () => {
+    fakeClock();
+    const events = kept();
+    open({ batches: [running], extra: [events.handler] });
+    await screen.findByRole("heading", { name: "Run" });
+    for (const n of [1, 2, 3]) {
+      await waitFor(() => expect(events.n()).toBe(n));
+      await waitFor(() => expect(events.streams()).toBe(1));
+      expect(screen.queryByText(/Progress updates are not available right now/)).toBeNull();
+      await keptOpen(events, STREAM_QUIET_TIMEOUT_MS - 10_000);
+      await act(async () => events.drop());
+    }
+    await screen.findByText(/Progress updates are not available right now/);
+    expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+    expect(events.n()).toBe(3);
+    expect(events.streams()).toBe(0);
   });
 });
 

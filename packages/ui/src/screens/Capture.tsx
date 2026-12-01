@@ -673,10 +673,12 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
     const ctl = new AbortController();
     let stop = false;
     (async () => {
-      // FR-772 (R658, R659, as the import's run step): the tries in a row that did not prove themselves. A connection
-      // proves itself by delivering an event of this project that the screen follows (`capture.progress`, or the work
-      // lines' `background.progress`), or by staying open and silent to its quiet limit. Any other event proves nothing
-      // (the service's `library.state`, sent at every opening; another project's); nor does an opening alone.
+      // FR-772 (R658, R659, R707, as the import's run step): the tries in a row that did not prove themselves. A
+      // connection proves itself by delivering an event of this project that the screen follows (`capture.progress`, or
+      // the work lines' `background.progress`), or by staying open at least its quiet limit, silent or carrying the
+      // service's keep-alives (every 25 s, so a healthy idle connection is never silent to the limit). Any other event
+      // proves nothing (the service's `library.state`, sent at every opening; another project's); nor does an opening
+      // alone, nor a connection that drops before the limit.
       let tries = 0;
       let attempts = 0;
       while (!stop) {
@@ -684,10 +686,12 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         // unanswered are made again, without waiting for an event.
         const again = attempts++ > 0;
         let opened = false;
+        let openedAt = 0;
         let proved = false;
         try {
           const onOpen = () => {
             opened = true;
+            openedAt = Date.now();
             feed.opened();
             connected.current = true;
             conn.current++;
@@ -709,6 +713,8 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
           // time" is only its quiet limit: the stream was open and silent to it.
           if (opened && isNoAnswerInTime(err)) proved = true;
         }
+        // R707: it stayed open at least the quiet limit, whatever ended it.
+        if (opened && Date.now() - openedAt >= streamQuietMs) proved = true;
         if (stop || ctl.signal.aborted) return;
         // The stream ended: whatever is published until it is back is missed by every running queue.
         connected.current = false;

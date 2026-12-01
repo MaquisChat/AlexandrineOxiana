@@ -7,6 +7,7 @@ import { http } from "msw";
 import { ANON_RULES, BASE, errorResponse, exampleEstimate, mockCapture, P1, P2, server, STRICT_RULES, type CaptureSetup } from "../test/captureService";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
 import { Capture, CaptureRoute } from "./Capture";
+import { STREAM_QUIET_TIMEOUT_MS } from "../api/client";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
@@ -608,11 +609,29 @@ describe("Capture screen — progress", () => {
     expect(screen.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
   });
 
+  /** FR-772 (R707): the open stream is kept for `ms` of the (fake) clock, with the service's keep-alive every 25 s. */
+  const keptOpen = async (m: ReturnType<typeof mockCapture>, ms: number) => {
+    for (let t = 25_000; t <= ms; t += 25_000) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25_000);
+        m.keepAlive();
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms % 25_000);
+    });
+  };
+
   it("keeps reconnecting over the screen's life when each reconnection works (review M4)", async () => {
+    // FR-772 (R707): a reconnection "works" when it stayed open the screen's quiet limit (60 s), here with the
+    // service's keep-alives only, as on an idle project; then it drops.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const { m } = await setup();
     for (let i = 0; i < 4; i++) {
-      // FR-772 (R658, R659): a reconnection works when it proves itself, here by a capture event of this project.
-      await act(async () => m.emit("capture.progress", { queueId: "qx", projectId: P1, done: 0, total: 1, finished: false }));
+      await keptOpen(m, STREAM_QUIET_TIMEOUT_MS);
       await act(async () => m.closeStreams());
       await waitFor(() => expect(m.streams()).toBe(1));
     }
@@ -649,6 +668,43 @@ describe("Capture screen — progress", () => {
       expect(opens(m)).toBe(3);
       expect(m.streams()).toBe(0);
       expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    });
+
+    // FR-772 (R707): what the real service sends on an idle project is its opening `library.state` and then a keep-alive
+    // every 25 s, so a healthy connection is never silent to the quiet limit (60 s).
+    it("connections held open past the quiet limit with the service's keep-alives, then dropped, more times than the allowed tries, never end in the notice: each is opened again", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { m } = await setup();
+      for (const n of [1, 2, 3, 4, 5]) {
+        await openedFor(m, n);
+        await act(async () => m.emit("library.state", { mode: "read-write", integrity: "ok", projectWarnings: [] }));
+        await keptOpen(m, STREAM_QUIET_TIMEOUT_MS + 15_000);
+        expect(m.streams()).toBe(1); // the keep-alives kept it open: the client did not give it up
+        await act(async () => m.closeStreams());
+      }
+      await openedFor(m, 6);
+      expect(screen.queryByText(LOST)).toBeNull();
+    });
+
+    it("connections that carry only the library's state and a keep-alive and drop before the quiet limit, again and again, end in the notice after the allowed tries", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { m } = await setup();
+      for (const n of [1, 2, 3]) {
+        await openedFor(m, n);
+        expect(screen.queryByText(LOST)).toBeNull();
+        await act(async () => m.emit("library.state", { mode: "read-write", integrity: "ok", projectWarnings: [] }));
+        await keptOpen(m, STREAM_QUIET_TIMEOUT_MS - 10_000);
+        await act(async () => m.closeStreams());
+      }
+      await screen.findByText(LOST);
+      expect(opens(m)).toBe(3);
+      expect(m.streams()).toBe(0);
     });
 
     it.each([
