@@ -12,6 +12,50 @@
   border-radius: 6px;
 }
 
+/*
+ * FR-775 (R696): the Recording region keeps its height whatever the player's phase (opening, reconnecting, playing,
+ * given up), so the segments below it never move under the pointer. A video takes a fixed shape (its recording is
+ * letterboxed in it) and the player's words are laid over its top, scrolling inside if they need more room; an audio
+ * player keeps below it a strip as tall as its longest words (the alert and "Try the recording again").
+ */
+.ao-tx__player {
+  position: relative;
+}
+
+.ao-tx__player--video .ao-tx__media {
+  aspect-ratio: 16 / 9;
+  height: auto;
+  object-fit: contain;
+}
+
+.ao-tx__player--video .ao-tx__player-note {
+  position: absolute;
+  inset: var(--space-2) var(--space-2) auto;
+  max-height: calc(100% - 2 * var(--space-2));
+  overflow-y: auto;
+  padding: var(--space-2);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.ao-tx__player--video .ao-tx__player-note:empty {
+  display: none;
+}
+
+.ao-tx__player--audio .ao-tx__player-note {
+  height: 7rem;
+  overflow-y: auto;
+}
+
+.ao-tx__player-note p {
+  margin: 0;
+}
+
+.ao-tx__player--audio .ao-tx__player-note p {
+  margin-top: var(--space-2);
+}
+
 .ao-tx__toolbar {
   display: flex;
   flex-wrap: wrap;

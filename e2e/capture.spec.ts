@@ -383,6 +383,101 @@ test.describe("capture from the web (scenarios 9, 10, 11)", () => {
     });
   });
 
+  test("FR-775 (R695, R696): while the player opens the video's recording, retries it and gives up with its alert, nothing below the Recording region moves", async ({ page, app }) => {
+    const library = "Player library";
+    const { projectId } = await libraryWithProject(app, page, { library, project: "Market study" });
+    const fakes = fakesOf(app);
+
+    let video: SourceRecord | undefined;
+    await test.step("set-up: the video is captured and transcribed with the tiny model (the fake one)", async () => {
+      await fakes.installSpeechModel("tiny");
+      await allowCapture(page, library);
+      await openCapture(page, library);
+      await page.getByRole("textbox", { name: "Links, one per line" }).fill(YT_LINK);
+      await page.getByRole("radio", { name: "Transcribe", exact: true }).check();
+      await page.getByRole("combobox", { name: "Transcription model" }).selectOption("tiny");
+      await page.getByRole("button", { name: "Capture links" }).click();
+      await expect
+        .poll(
+          async () => {
+            video = (await storedSources(app, projectId)).find((s) => s.source.identifiers.platform === "youtube");
+            return !!video?.assets.some((a) => a.role === "derived" && a.kind === "transcript");
+          },
+          { message: "the video is stored with a transcript", timeout: 60_000 },
+        )
+        .toBe(true);
+      await page.getByRole("link", { name: "Back to library" }).click();
+    });
+
+    // Every media ticket the player asks for is held until the test lets it through, so each phase of the player
+    // (opening, reconnecting twice, given up) is reached in turn and measured while it lasts.
+    const held: Array<() => void> = [];
+    const isTicket = (u: URL) => u.pathname.endsWith("/media-ticket");
+    await page.route(
+      isTicket,
+      async (route) => {
+        await new Promise<void>((r) => held.push(r));
+        // A ticket let through only as the test ends (its page may be closing) is not this test's concern.
+        await route.continue().catch(() => {});
+      },
+    );
+    try {
+      const region = page.getByRole("region", { name: "Recording" });
+      const firstEdit = page.getByRole("list", { name: "Transcript segments" }).getByRole("listitem").first().getByRole("button", { name: /^Edit segment at / });
+      /** The first segment's "Edit", its top in the page. */
+      const top = () => firstEdit.evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+
+      await test.step("the transcript opens while the recording is being opened: where the first segment's Edit is", async () => {
+        await page.getByRole("table", { name: "Sources" }).getByRole("button", { name: YT_TITLE, exact: true }).click();
+        await page.getByRole("region", { name: "Source details" }).getByRole("link", { name: "Open the transcript" }).click();
+        await expect(page.getByRole("heading", { level: 1, name: `Transcript: ${YT_TITLE}` })).toBeVisible();
+        await expect(firstEdit).toBeVisible();
+        await expect.poll(() => held.length).toBe(1);
+        await expect(region.getByText("Opening the recording…")).toBeVisible();
+      });
+      const before = await top();
+      // Between the measured phases the player is briefly "ready" (no words at all): every frame's position is kept.
+      await firstEdit.evaluate((el) => {
+        const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+        w.aoTops = [];
+        w.aoSampling = true;
+        const sample = () => {
+          if (!w.aoSampling) return;
+          if (el.isConnected) w.aoTops.push(el.getBoundingClientRect().top + window.scrollY);
+          requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+      });
+
+      const during: number[] = [];
+      for (const n of [2, 3]) {
+        await test.step(`the recording cannot be played: the player reconnects it (ticket ${n}); the Edit has not moved`, async () => {
+          held[n - 2]!();
+          await expect.poll(() => held.length).toBe(n);
+          await expect(region.getByText("Reconnecting the recording…")).toBeVisible();
+          during.push(await top());
+        });
+      }
+
+      await test.step("it gives up with its alert and “Try the recording again”; the Edit has still not moved, at any frame", async () => {
+        held[2]!();
+        await expect(region.getByRole("alert")).toContainText("The recording could not be played");
+        await expect(region.getByRole("button", { name: "Try the recording again" })).toBeVisible();
+        const after = await top();
+        const frames = await page.evaluate(() => {
+          const w = window as unknown as { aoTops: number[]; aoSampling: boolean };
+          w.aoSampling = false;
+          return w.aoTops;
+        });
+        expect(frames.length).toBeGreaterThan(0);
+        expect({ during, after, frames: [...new Set(frames)] }).toEqual({ during: [before, before], after: before, frames: [before] });
+      });
+    } finally {
+      await page.unroute(isTicket);
+      held.forEach((r) => r());
+    }
+  });
+
   test("scenario 10: a profile captured twice with no maximum number of items (R43); the post missing the second time is shown as no longer available at its source (D17, Task 69), and nothing is deleted", async ({ page, app }) => {
     const run = await captureProfileTwice(page, app);
     // The mark's words, with the date the library stored in firstNoticedAt, in the app's medium date
