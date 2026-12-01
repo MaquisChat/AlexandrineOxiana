@@ -4068,6 +4068,32 @@ describe("FindAcquire: Get through my library (F18b; R340)", () => {
       expect(posts("/library/start")).toHaveLength(1);
     });
 
+    it("FR-617 (R364): the row leaves its wait while the retry waits for the leftover to close: the shell is not asked again, no window is opened", async () => {
+      const e = serveOne("left during the wait");
+      const shell = fake.shell!;
+      shell.openLibraryWindow.mockResolvedValueOnce(false).mockResolvedValue(true);
+      // The leftover's close is reported only when the test says so.
+      let reportClosed!: () => void;
+      shell.closeLibraryWindow.mockImplementation(async () => {
+        reportClosed = () => shell.libraryWindow({ ticket: null, state: "closed" });
+      });
+      const user = userEvent.setup();
+      show();
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      await waitFor(() => expect(events.open()).toBe(true));
+      await user.click(btn("left during the wait", "Get through my library"));
+      await waitFor(() => expect(shell.closeLibraryWindow).toHaveBeenCalledTimes(1));
+      // The service returns the entry by itself (its ticket ended there), and the page reads it so.
+      becomes(later(now(e), { state: "no-open-copy", reason: { code: "library-unfinished" }, library: { canStart: true } }, "2026-11-13T12:00:00.000Z"));
+      progress(e, "no-open-copy");
+      await waitFor(() => expect(row("left during the wait").textContent).toContain(FIND_REASON_TEXT["library-unfinished"]));
+      // The leftover reports its close (well within LIBRARY_CLOSE_WAIT_MS): the retry must stop here.
+      act(() => reportClosed());
+      await quiet();
+      expect(shell.openLibraryWindow).toHaveBeenCalledTimes(1);
+      expect(posts("/library/start")).toHaveLength(1);
+    });
+
     // ---- R342 c (M1): the focus after a start ----
 
     it("R342 c: Enter held or pressed twice on Get through my library starts once and takes nothing; the focus is on the row's own words", async () => {

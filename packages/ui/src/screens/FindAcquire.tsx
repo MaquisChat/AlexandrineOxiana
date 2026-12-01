@@ -1871,7 +1871,16 @@ function ProjectQueue(props: {
         // The screen was left (or the library changed) meanwhile: no window is opened, and the start is cancelled below.
         if (live() && ticket && address) {
           libTicket.current = { entryId: e.id, ticket };
-          opened = await openWindow(ticket, address, how.kind, live);
+          // FR-617 (R364): R342 b's retry also asks whether the row still waits — this start's ticket is still the
+          // page's, and no read started after the start's answer shows the row out of its wait (or gone) — so that a
+          // row the service returned meanwhile gets no window opened again.
+          const answeredAt = clock.current;
+          const stillWaits = () => {
+            if (libTicket.current?.ticket !== ticket) return false;
+            const h = held.current.get(e.id);
+            return !!h && (h.view.state === "waiting-sign-in" || !(h.from === "read" && h.n > answeredAt));
+          };
+          opened = await openWindow(ticket, address, how.kind, () => live() && stillWaits());
           if (opened && !live()) {
             // FR-734 (2), R503 i: the row left the screen (the screen was left, the project or the library changed)
             // while the shell was opening the window; the window the shell then opened is nobody's here, so it is
