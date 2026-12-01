@@ -19,7 +19,33 @@ export interface GovernanceReadability {
   issues: string[];
   /** Notes from reading readable rules (a key in an old spelling, an exception that waives nothing). Empty when none. Bounded as `issues`. */
   warnings: string[];
+  /**
+   * FR-672 (R397 g): what readable rules ask that this project cannot give, as the engine names it; empty when the rules
+   * cannot be read or ask nothing it cannot give. Absent from an older service.
+   */
+  unmet?: GovernanceUnmet[];
 }
+
+/**
+ * FR-672: the rules this project cannot meet, as the engine can tell them. "encryption": they require encryption at rest
+ * and the project is not encrypted; "pseudonymize-names": the project holds identifiable data, they pseudonymise
+ * its file names, and the project is not encrypted (the pseudonym map is kept only encrypted).
+ */
+export const GOVERNANCE_UNMET = ["encryption", "pseudonymize-names"] as const;
+export type GovernanceUnmet = (typeof GOVERNANCE_UNMET)[number];
+
+/** The refusal of a change when the rules require encryption at rest and the project is not encrypted. */
+export const GOVERNANCE_NEEDS_ENCRYPTION_REASON = "Governance requires encryption at rest, but this project is not encrypted";
+/** The refusal of an identifiable file when the rules pseudonymise names and the project is not encrypted. */
+export const GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON = "Pseudonymized names need the encrypted pseudonym map, but this project is not encrypted";
+
+/** FR-672: the Governance screen's note, in the place of the unreadable rules' alert, when readable rules cannot be met. */
+export const GOVERNANCE_UNMET_TEXT = "This project cannot meet its own rules.";
+/** FR-672: under that note, one line for each rule it cannot meet: the refusals' own reason, what is refused, and what can be done. */
+export const GOVERNANCE_UNMET_LINES: Record<GovernanceUnmet, string> = {
+  encryption: `${GOVERNANCE_NEEDS_ENCRYPTION_REASON}. Until that changes, the app refuses captures, imports, backups and most other changes in this project. To go on, change “Encryption at rest” below, or keep your sources in a new project that is encrypted.`,
+  "pseudonymize-names": `${GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON}. Until that changes, the app refuses every file a capture or an import would add to this project. To go on, change “Pseudonymise file and folder names” below, or keep your sources in a new project that is encrypted.`,
+};
 
 /** The Governance screen's alert when the rules cannot be read (R379 FR-A18). */
 export const GOVERNANCE_UNREADABLE_TEXT = "The app cannot read this project's rules. Until they are corrected it refuses every capture, import, change and export in this project.";

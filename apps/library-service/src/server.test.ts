@@ -40,7 +40,7 @@ import { shredSeams } from "../../../packages/library/src/fs/shred.js";
 import { seams as repoSeams } from "../../../packages/library/src/repo/seams.js";
 import * as authModule from "./auth.js";
 import { ApiError } from "./errors.js";
-import { CREDENTIAL_QUERY_KEYS, IN_LIBRARY_TEXT } from "@ao/shared";
+import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, IN_LIBRARY_TEXT } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 // The service has no undici of its own: the library's (the one its lookup client uses) sets the global dispatcher.
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
@@ -1058,6 +1058,43 @@ describe("FR-A18 (R379, R58): the rules' answer says whether the engine can read
     const r2 = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: r.json.sha256, reason: "back" } });
     expect(r2.json).toMatchObject({ readable: true, issues: [], warnings: [] });
     expect(r2.body).not.toContain(tmp);
+  });
+});
+
+describe("FR-672 (R397 g): readable rules this project cannot meet are named in the rules' answer", () => {
+  beforeEach(() => start());
+  const folderOf = async () => (await call({ url: "/projects" })).json.projects[0].folder as string;
+  const govFile = async () => join(tmp, "Lib", await folderOf(), "governance.yaml");
+
+  it("an empty file in a project that is not encrypted: the defaults ask for encryption and pseudonymised names; both named, and a change is refused with the reason", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "");
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json).toMatchObject({ yaml: "", readable: true, issues: [], unmet: ["encryption", "pseudonymize-names"] });
+    const refused = await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Delta" } });
+    expect(refused.status, refused.body).not.toBe(200);
+    expect(refused.body).toContain(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+  });
+
+  it("rules this project meets, and an encrypted project under the defaults: nothing named", async () => {
+    await openNewLibrary();
+    const open = await newProject();
+    expect((await call({ url: `/projects/${open}/governance` })).json).toMatchObject({ readable: true, unmet: [] });
+    const sealed = await newProject("", true, "Sealed");
+    expect((await call({ url: `/projects/${sealed}/governance` })).json).toMatchObject({ readable: true, unmet: [] });
+  });
+
+  it("rules that cannot be read name nothing (their own alert says it); a save answer names what the saved rules cannot meet", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "encryption: [broken");
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ readable: false, unmet: [] });
+    await writeFile(await govFile(), OPEN_GOV);
+    const { sha256 } = (await call({ url: `/projects/${pid}/governance` })).json;
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: true\n  pseudonymizeFileNames: false"), baseSha256: sha256, reason: "test" } });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json).toMatchObject({ readable: true, unmet: [] });
   });
 });
 

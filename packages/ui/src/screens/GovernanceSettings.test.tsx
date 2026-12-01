@@ -11,6 +11,7 @@ import { CAPTURE_METHODS } from "@ao/core/governance/schema";
 import { GovernanceSettings } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_TEXT } from "@ao/shared";
 
 useMsw();
 
@@ -1286,6 +1287,40 @@ describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     await screen.findByText("Saved.");
     expect(screen.queryByText("The rules were read, with these notes:")).toBeNull();
+  });
+
+  it("FR-672: readable rules this project cannot meet: said once, in the alert's place, with each reason and what can be done; focus is not moved; gone after a save that meets them", async () => {
+    serveRead({ yaml: "", readable: true, issues: [], warnings: [], unmet: ["encryption", "pseudonymize-names"] }, { unmet: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const lead = screen.getByText(GOVERNANCE_UNMET_TEXT);
+    const note = lead.closest("[role=alert]") as HTMLElement;
+    expect(note).toBeTruthy();
+    expect(note.className).toContain("ao-warning");
+    expect(screen.getAllByText(GOVERNANCE_UNMET_TEXT)).toHaveLength(1);
+    expect(within(note).getAllByRole("listitem").map((li) => li.textContent)).toEqual([GOVERNANCE_UNMET_LINES.encryption, GOVERNANCE_UNMET_LINES["pseudonymize-names"]]);
+    // The reasons are the refusals' own words.
+    expect(GOVERNANCE_UNMET_LINES.encryption.startsWith(`${GOVERNANCE_NEEDS_ENCRYPTION_REASON}. `)).toBe(true);
+    expect(GOVERNANCE_UNMET_LINES["pseudonymize-names"].startsWith(`${GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON}. `)).toBe(true);
+    expect(screen.queryByText(ALERT)).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "governance.yaml" }), { target: { value: "encryption: {atRest: optional}\nidentifiability: {containsIdentifiable: false}\n" } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(screen.queryByText(GOVERNANCE_UNMET_TEXT)).toBeNull();
+  });
+
+  it("FR-672: rules that are read and met, or an older service's answer without the field: no such note", async () => {
+    for (const get of [{ unmet: [] }, {}]) {
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], ...get });
+      const { unmount } = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      expect(screen.queryByText(GOVERNANCE_UNMET_TEXT)).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      unmount();
+    }
   });
 
   it("R397 a: a missing file: the alert with its issue; a save asks for a reason and an approver, then puts the rules back", async () => {
