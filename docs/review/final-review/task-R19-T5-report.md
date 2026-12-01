@@ -210,3 +210,122 @@ This was already so with `process.exit`.
 - typecheck of `@ao/library-service` and `@ao/library`: clean
 
 No exiftool process was left after the runs (`ps`). The Bulk Import test is still owed (T3).
+
+## Last piece (T5b): head 92d2d9e
+
+Fresh implementer. Worktree `.claude/worktrees/kg-2`, branch `r19-t5b-service`, base cb8d823. Two commits, not pushed:
+- 987d28e `test(service): a Bulk Import held in a hash at the service's close, and the import routes on a folder that did not answer (FR-780, T5b)`: items 1 and 2.
+- 92d2d9e `fix(service): every exit listener runs whatever another does; the forced exit is tested through the real service (FR-780, R728 second look)`: items 3 and 4.
+
+Files: `apps/library-service/src/source-stops.test.ts`, `end-process.ts`, `main.ts`. `errors.ts` and `routes/import.ts` needed no change. No researcher-visible sentence is new or changed. No existing assertion was loosened. One existing test changed: the R728 Minor 2 test (env, see item 4).
+
+### Shared test helpers (source-stops.test.ts)
+- A pass-through `vi.mock("node:fs/promises")` records real file-system calls (access, lstat, open, opendir, readFile, readdir, realpath, stat) while `fsCalls.on`. It is the same instrument as bulk-abandon.test.ts. The library's modules are inlined from `src`, so the mock reaches them. Item 2 proves this: after release, a dry run's calls under the folder are seen. `callsUnder(dir)` is at :53.
+- New helpers: `pdfFolder`, `journalKeys` (`batchDirs`/`readJournal`), `batchOf` (GET `/projects/:id/imports`), `startImport` (the route plus its running handle). They are at :240ff.
+
+### Item 1: the owed test (:419), which replaces the `it.todo`
+"the service's close with a Bulk Import held in a hash: the batch is cancelled after the injected suspendTimeoutMs and the close returns before release".
+
+Setup:
+- The test's service is replaced by one with `suspendTimeoutMs: 1000`.
+- A folder batch of three PDFs is started through `POST /projects/:id/import`.
+- Alpha's hash is held at the seam.
+- Then `svc.close()` runs.
+
+Asserts:
+- The close took at least the limit (≥ 980 ms). The suspend was waited for, because a read before the change is not let go by a suspend.
+- When the close returned, the run had already ended `cancelled`, so the cancel let go at once. Without that, `withTimeout` would have returned with the run still pending.
+- The hold was not released. No stall limit was armed. Nothing was stored in the project.
+- A new service (`cleanForANewService`) finds no lock, no marker and no warning.
+- The batch is listed `cancelled` with counts created 0, needsReview 0, failed 0. Alpha has no journal line, and there are no sources.
+- After release and settle, `POST /imports/:id/resume` on the new service gives `finished`: failed 0, created + needsReview = 3, three sources. Alpha appears once in the journal, the keys are exactly alpha, beta and gamma, and no key is repeated.
+
+The code was already right, so the test passed on its first run. Each of these mutations makes it fail; each was restored byte-equal (`cp`):
+- `state.ts` closeLibrary without `b.handle.cancel()`: "the service's close did not happen within 20000 ms".
+- `run.ts:1039` `scanStop` without `this.abort.signal` (a cancel no longer lets go of a read before the change): the same failure.
+
+### Item 2: the import routes on a folder whose read is outstanding (:535)
+Setup:
+- A batch of the folder in project First is started through the route, with alpha's hash held.
+- `POST /imports/:id/cancel` ends it `cancelled`. The read stays outstanding.
+- Each request below runs with real file-system calls recorded.
+
+The exact answers:
+- **(a) A new import of the folder, into project Second** (`POST /projects/:id/import`): **503** `{"code":"UNAVAILABLE","message":"The folder did not answer. Try again when it is reachable."}`.
+  - No call under the folder.
+  - No batch: GET imports gives `[]`, and `batchDirs` gives `[]`.
+- **(b) Its preview** (`POST /projects/:id/import/dry-run`): **503**, the same body. No call under the folder.
+- **(c) A resume of the batch** (`POST /imports/:id/resume`): **200** `{"batchId":…,"action":"resume"}`.
+  - The route starts the run. The run stops at once: `failed`, with failed 0. The batch is listed as `failed`.
+  - The report's `notes` contain ruling 5's sentence: "The import stopped because a folder it imports from did not answer; wait until that folder can be reached, then resume the batch to continue."
+  - No call under the folder, whether by the route or by the run.
+
+Also asserted:
+- The seam saw no read under the folder.
+- The journal is unchanged.
+- The hold was not released.
+- Neither project has a source.
+- After release, the same dry run answers 200 and its calls under the folder are seen, which proves the instrument works.
+
+None of the three answers is something a person should not read. **No route or mapping was changed.**
+
+The test passed on its first run. Each of these mutations makes it fail; each was restored:
+- `errors.ts` without the `SourceFolderNotAnsweringError` line: (a) answers 500 INTERNAL "Something went wrong…" ("expected 500 to be 503").
+- `run.ts:1031` (the run's not-answering check) commented out: the resume reads the folder ("expected [ Array(1) ] to deeply equal []").
+
+### Item 3: one listener's failure does not skip another
+- `end-process.ts:79-101` `runExitListeners` now calls each `process.rawListeners("exit")` in turn, each in its own `try`. `rawListeners` is used so that a `once` wrapper removes itself, as `emit` does.
+- The comment says why the order no longer matters: no listener depends on another, each only ends or flushes its own thing, and every one runs whatever the others do.
+- The comment also says what remains: a listener that BLOCKS still holds the ones after it. Only the shell's 95 s kill ends that, as it did under `process.exit`.
+
+Test: `it.each` "R728 second look, Minor 1: after a clean close / at the forced exit, an exit listener that throws does not keep a later one from running, and the process still ends" (:895).
+- Setup: a child with an abandoned FIFO read. A later listener does `writeSync(1, "the later listener ran\n")`. A listener that throws is put FIRST with `prependListener`. Then `endService(0)` or `endService(1, { forced: true })`.
+- Expected: it ends by SIGKILL, and the output holds the later listener's line.
+- **Failed first** (both cases): `expected 'ending\n' to contain 'the later listener ran\n'`.
+
+### Item 4: the forced exit through the real service, and Minor 3's filter
+**The FORCE_EXIT_MS seam.** `main.ts` had no injectable FORCE_EXIT_MS, so I added the narrowest test-only way (R47):
+- `forceExitMsFromEnv(env, normal)` and `TEST_FORCE_EXIT_ENV = "AO_TEST_FORCE_EXIT_MS"`, at `end-process.ts:59-72`.
+- It is honoured only when `NODE_ENV` is exactly `"test"`, and only as a whole number from 1 to 999999.
+- In test mode any other value refuses the start, naming the variable, like `AO_TEST_FREE_BYTES`.
+- `main.ts:82` reads it, `:94` arms the force timer with it, and the header's test-only list (:43-44) names it.
+- Unit test "AO_TEST_FORCE_EXIT_MS shortens the forced exit only when NODE_ENV is exactly test, and only in its exact form" (:915). Its red was the missing export.
+
+**The forced-path test**, "R728 second look, Minor 2: the real service (main.ts) whose close never finishes ends at the forced exit…" (:835). Main.test.ts uses no hold seam, so the hold is a preload loaded before `main.ts`. The preload:
+- sets `ServiceState.prototype.shutdown` to a promise that never settles. It is the same module instance `main.ts` loads, so the close never finishes;
+- starts a library exiftool read of the FIFO;
+- leaves a read of the FIFO stuck in a file thread, NOT counted as abandoned, so only the forced exit's rule can end the process;
+- reports its children's pids.
+
+The child runs with `AO_TEST_FORCE_EXIT_MS=1000` and gets SIGTERM after `AO_SERVICE_READY`. Expected:
+- it ends within the test's own 5 s limit, by SIGKILL;
+- while the FIFO is still held, every reported exiftool pid is gone;
+- the log's last JSON line is "shutting down".
+
+Pids are killed and the FIFO's end is closed in `finally`.
+- **Failed first:** without the seam's wiring (FORCE_EXIT_MS 90 s), the child had not ended within 5 s.
+- Mutations, each restored and checked with `cmp`:
+  - the forced branch reduced to `killSelf()` gives `expected [ 10549 ] to deeply equal []`: exiftool is left (the reviewer's N2 case);
+  - the forced branch as `process.exit(code)` means the child does not end within the limit.
+
+**Minor 3 (the filter that did nothing).**
+- Change: `withStuckChild` (:633-634) now uses `opts.env`, when given, as the child's whole environment: `{ ...(opts.env ?? process.env), NODE_ENV: "test", STUCK_FIFO }`.
+- New helper: `serviceEnv()` (:672), the runner's environment without AO_ variables plus the service's own.
+- Changed test: the R728 Minor 2 test (:810) now runs with `AO_SERVICE_TOKEN` set in the runner's own environment (`withRunnerEnv`, restored in `finally`).
+- **Red with the old spread:** the token reached `main.ts`, which refused to start. That `process.exit(1)` then hung on the preload's stuck read, so the test failed with "the child to print AO_SERVICE_READY did not happen within 60000 ms".
+
+### NEEDS A RULING
+None.
+
+For awareness:
+- Item 2(c): the resume answers 200 and then stops the batch. It is not refused with a 503, because the route cannot know before the run starts. The screen learns the outcome from the batch, as for any stopped batch.
+- The Minor 3 red showed something else: `main.ts`'s start-up refusal (`process.exit(1)`) also hangs while an unabandoned read is stuck in a file thread. That cannot happen in practice before the service has served anything. It is noted, not mended.
+
+### Runs (single files, `nice -n 10`, after the second commit)
+- source-stops.test.ts: Tests 18 passed (18)
+- main.test.ts: Tests 15 passed (15)
+- close-during-attach.test.ts: Tests 14 passed (14)
+- lock-clears-import-memory.test.ts: Tests 15 passed (15)
+- typecheck `@ao/library-service` and `@ao/library`: clean
+
+No exiftool process was left (`pgrep exiftool`: none). `git status --short` is empty.
