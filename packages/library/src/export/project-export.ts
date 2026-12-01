@@ -72,7 +72,7 @@ import {
 } from "../repo/repo.js";
 import { activeTemp } from "../tmp-registry.js";
 import { WITHHELD_NOTE } from "./bibliography.js";
-import { PARTICIPANT_CODE_MISSING_NOTE, PARTICIPANT_NO_LIST_NOTE, buildExport } from "./refman-export.js";
+import { PARTICIPANT_CODE_MISSING_NOTE, PARTICIPANT_NO_LIST_NOTE, PARTICIPANT_NO_NAMES_NOTE, buildExport } from "./refman-export.js";
 
 /** The export destination is inside the library (or not a folder). */
 export class ExportDestinationError extends Error {
@@ -652,6 +652,13 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     if (noList) {
       notes.push(
         `${plural(noList, "source is", "sources are")} not in sources.bib and sources.csl.json because ${noList === 1 ? "it involves" : "they involve"} a participant and this project keeps no list of participants' names (it is not encrypted), so the app cannot tell which names to replace. Cite them by hand, or keep such sources in an encrypted project.`,
+      );
+    }
+    // FR-689: an encrypted project whose list holds no name: the participant has a code, but no name is recorded to replace.
+    const noNames = csl.excluded.filter((e) => e.reason === PARTICIPANT_NO_NAMES_NOTE).length;
+    if (noNames) {
+      notes.push(
+        `${plural(noNames, "source is", "sources are")} not in sources.bib and sources.csl.json because ${noNames === 1 ? "it involves" : "they involve"} a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite ${noNames === 1 ? "it" : "them"} by hand.`,
       );
     }
     if (omittedLocated) {

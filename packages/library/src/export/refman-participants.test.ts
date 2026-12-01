@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project } from "@ao/core";
 import { exportBibliography } from "./bibliography.js";
 import { exportProjectOpenFormats } from "./project-export.js";
-import { PARTICIPANT_CODE_MISSING_NOTE, PARTICIPANT_NO_LIST_NOTE, exportRefman, type RefmanFormat } from "./refman-export.js";
+import { PARTICIPANT_CODE_MISSING_NOTE, PARTICIPANT_NO_LIST_NOTE, PARTICIPANT_NO_NAMES_NOTE, exportRefman, type RefmanFormat } from "./refman-export.js";
 import { OPEN_GOV, PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "./test-kit.js";
 
 let kit: Kit;
@@ -363,5 +363,59 @@ describe("R420 (b): a participant's whole name inside another creator's name nev
       expect(text.toLowerCase(), f).not.toContain("friendsofmariacocina");
       expect(text, f).toMatch(/ref-[0-9a-f]{8}/u);
     }
+  });
+});
+
+describe("FR-689: an encrypted project whose list of names is empty says the true reason, in both exports", () => {
+  const NOTE_ONE =
+    "1 source was left out because it involves a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite it by hand.";
+  const NOTE_TWO =
+    "2 sources were left out because they involve a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite them by hand.";
+
+  it("P-001 (a code, no details, no name in the list) linked to an interview: left out with the new sentences, not 'no participant code'", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    const part = await kit.repo.createParticipant(p.id, {});
+    const interview = (await addSource(kit, p, { type: "interview", title: "Interview 1", creators: [{ family: "Doe", given: "Ira", role: "interviewer" }], citationKey: "int1" })).source.id;
+    await kit.repo.linkSourceToFieldwork(p.id, interview, { participantIds: [part.id] });
+    const lit = (await addSource(kit, p, { type: "book", title: "A book", creators: [{ family: "Adams", given: "Ann", role: "author" }], citationKey: "adams" })).source.id;
+    expect(PARTICIPANT_NO_NAMES_NOTE).toBe("This source involves a participant, and no participant's name is recorded in this project yet, so it cannot be exported.");
+    for (const format of FORMATS) {
+      const r = await exportRefman(kit.repo, p.id, [interview, lit], format);
+      expect(r.exported, format).toBe(1);
+      expect(r.excluded, format).toEqual([{ sourceId: interview, reason: PARTICIPANT_NO_NAMES_NOTE }]);
+      expect(r.notes, format).toContain(NOTE_ONE);
+      expect(r.notes.join(" "), format).not.toContain("no participant code");
+      expect(r.notes.join(" "), format).not.toContain("not encrypted");
+    }
+    const second = (await addSource(kit, p, { type: "interview", title: "Interview 2", creators: [{ family: "Doe", given: "Ira", role: "interviewer" }] })).source.id;
+    await kit.repo.linkSourceToFieldwork(p.id, second, { participantIds: [part.id] });
+    expect((await exportRefman(kit.repo, p.id, [interview, second, lit], "ris")).notes).toContain(NOTE_TWO);
+    const dest = join(kit.tmp, "out");
+    await mkdir(dest, { recursive: true });
+    const open = await exportProjectOpenFormats(kit.repo, p.id, dest);
+    expect(open.notes).toContain(
+      "2 sources are not in sources.bib and sources.csl.json because they involve a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite them by hand.",
+    );
+    expect(open.notes.join(" ")).not.toContain("no participant code");
+  });
+
+  it("the other condition: once the list holds a name, a creator truly without a code keeps the old sentence", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    const coded = await addSource(kit, p, { type: "interview", title: "Interview", creators: [{ family: "Cocina", given: "Maria", role: "interviewee" }], identifiable: true });
+    const part = coded.source.participantIds[0]!;
+    const mixed = (await addSource(kit, p, { type: "interview", title: "Interview 2", creators: [{ family: "Doe", given: "Ira", role: "interviewer" }], identifiable: true })).source.id;
+    await kit.repo.linkSourceToFieldwork(p.id, mixed, { participantIds: [part] });
+    await kit.repo.updateSource(p.id, mixed, { creators: [{ family: "Doe", given: "Ira", role: "interviewer" }, { family: "Ruiz", given: "Tomasa", role: "author" }] });
+    for (const format of FORMATS) {
+      const r = await exportRefman(kit.repo, p.id, [mixed], format);
+      expect(r.excluded, format).toEqual([{ sourceId: mixed, reason: PARTICIPANT_CODE_MISSING_NOTE }]);
+      expect(r.notes.join(" "), format).toMatch(/1 source was left out because a participant in it has no participant code yet\./u);
+      expect(r.notes.join(" "), format).not.toContain("no participant's name is recorded");
+    }
+    const dest = join(kit.tmp, "out2");
+    await mkdir(dest, { recursive: true });
+    const open = await exportProjectOpenFormats(kit.repo, p.id, dest);
+    expect(open.notes.join(" ")).toMatch(/1 source is not in sources\.bib and sources\.csl\.json because a participant in it has no participant code yet\./u);
+    expect(open.notes.join(" ")).not.toContain("no participant's name is recorded");
   });
 });
