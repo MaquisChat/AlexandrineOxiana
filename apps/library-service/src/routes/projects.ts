@@ -192,7 +192,11 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     if (s.repo.getProject(id).encryption.enabled) state.stopFind(s, id);
     // R386 b: the project counts as locked for every read and every new change from here on (the list says so
     // too); the key itself is wiped when the change being saved, if any, ends (R379): the answer does not wait.
-    s.repo.lockProject(id).catch(() => {});
+    const locking = s.repo.lockProject(id).catch(() => {});
+    // FR-786: while the library's folder does not answer, a lock that waits on it is said (`lockWaiting`), and said
+    // again once it has ended. Published directly, and only when it changes what the screens were told (Minor 8).
+    state.publishLibraryFolder();
+    void locking.finally(() => state.publishLibraryFolder());
     // Its recordings stop playing: media tickets end with the key (R135 2).
     state.media.revokeProject(id);
     // Nothing looked up for an encrypted project stays in memory once it is locked (R30, R50),

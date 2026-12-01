@@ -90,6 +90,8 @@ import {
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
+import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
+import type { LibraryFolderView } from "@ao/shared";
 
 import { ApiError, eventError } from "./errors.js";
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
@@ -284,6 +286,8 @@ export interface StateOptions {
   keepAwake?: ConstructorParameters<typeof KeepAwake>[0];
   /** Test seam (honoured only when NODE_ENV is exactly "test", R47): the transcription list's retry timer; returns its cancel. */
   transcriptionListTimer?: (fire: () => void, ms: number) => () => void;
+  /** Test seam (honoured only when NODE_ENV is exactly "test", R47): starts the probe of a library's own folder (FR-786). */
+  watchLibraryFolder?: typeof watchLibraryFolder;
 }
 
 /** An entry's key for the look-ups under way. */
@@ -910,6 +914,7 @@ export class ServiceState {
     const unwanted = async (): Promise<never> => {
       // The reopen at start was superseded (I1): released at once, never replacing the open library.
       await lib.close().catch(() => {});
+      this.stopLibraryFolderWatch(lib);
       throw new Error("superseded");
     };
     if (opts.stillWanted && !opts.stillWanted()) return unwanted();
@@ -920,6 +925,8 @@ export class ServiceState {
     }
     if (this.session && this.session.lib !== lib) await this.closeLibrary();
     this.roots.add(lib.root);
+    // FR-786: the library's own folder is probed from here until its close has returned (or this adoption fails).
+    this.startLibraryFolderWatch(lib);
     const ring = new KeyRing();
     let index: IndexHandle | undefined;
     let repo: Repo;
@@ -945,8 +952,11 @@ export class ServiceState {
     } catch (err) {
       index?.close();
       await lib.close().catch(() => {});
+      this.stopLibraryFolderWatch(lib);
       throw err;
     }
+    const folderWatch = this.libraryFolderWatches.get(lib);
+    if (folderWatch) folderWatch.repo = repo;
     const s: Session = {
       lib,
       repo,
@@ -984,6 +994,8 @@ export class ServiceState {
     }
     this.session = s;
     this.notFound = undefined;
+    // FR-786 (I1): from here only this library's folder speaks; a frame that said another's was silent is taken back.
+    this.publishLibraryFolder();
     this.activate(s);
     await s.holdsCarried;
     if (index && !opts.newLibrary) this.startIndexRebuild(s, needsRebuild);
@@ -1623,6 +1635,9 @@ export class ServiceState {
         },
       })
       .catch(() => {});
+    // FR-786: only now, the close having returned, does the probe of the library's folder stop (a close stuck on that
+    // folder keeps the notice true); a silent folder is then said to be no longer waited on.
+    this.stopLibraryFolderWatch(s.lib);
     s.ring.clear();
     // R715 (FR-781): a close is at least a lock of every project in the library: what the import remembered of them goes
     // with the keys (its dry runs, kept under their folders' and approved files' paths).
@@ -2009,7 +2024,10 @@ export class ServiceState {
   /** `library.state` (also part of GET /libraries/integrity): mode, integrity and project warnings. */
   libraryState(): Record<string, unknown> {
     const s = this.session;
-    if (!s) return { open: false };
+    // FR-786: whether the library's own folder answers, present only while it does not (a close may still wait on it).
+    const folder = this.libraryFolderView();
+    const libraryFolder = folder ? { libraryFolder: folder } : {};
+    if (!s) return { open: false, ...libraryFolder };
     const names = new Map(s.repo.listProjects().map((p) => [p.id, p.name]));
     return {
       open: true,
@@ -2040,7 +2058,87 @@ export class ServiceState {
       notices: this.cachedNotices,
       // FR-783: the change that waits on a silent source file now, as `source.wait` says it; null when none.
       sourceWait: this.sourceWaitOf(s),
+      ...libraryFolder,
     };
+  }
+
+  // ---- the library's own folder (FR-786, R758) -------------------------------------------
+  //
+  // One probe per opened library (by its handle), started in `adopt` and stopped only once that library's `close()` has
+  // returned, or when its adoption fails. Said in `source.wait` frames of their own, `{ libraryFolder: view | null }`,
+  // published directly (never through `publishState`, which would read the same silent folder again). Nothing of it is
+  // logged; it carries no name and no path.
+
+  /** The probes of the opened libraries; `repo` once the library's repository is open (for `lockWaiting`). */
+  private readonly libraryFolderWatches = new Map<Library, { watch: LibraryFolderWatch; repo?: Repo }>();
+  /** The view the last `libraryFolder` frame said (null: none, or the folder answered): a frame goes only on a change. */
+  private libraryFolderSaid: LibraryFolderView | null = null;
+
+  /**
+   * The probes that speak to the screens (I1): while a library is open, only its own; with none open (the chooser, while
+   * a close still waits), the closing library's. A library whose close still waits never speaks for another one.
+   */
+  private libraryFolderSpeakers(): Array<{ watch: LibraryFolderWatch; repo?: Repo }> {
+    const s = this.session;
+    if (!s) return [...this.libraryFolderWatches.values()];
+    const own = this.libraryFolderWatches.get(s.lib);
+    return own ? [own] : [];
+  }
+
+  /** Whether the open library's folder (with none open: a closing library's) has not answered for 30 s. */
+  libraryFolderSilent(): boolean {
+    return this.libraryFolderSpeakers().some(({ watch }) => watch.silent());
+  }
+
+  /** What the screens are told (null while the folder answers): `lockWaiting` when a lock of an encrypted project waits on it. */
+  libraryFolderView(): LibraryFolderView | null {
+    let silent = false;
+    let lockWaiting = false;
+    for (const { watch, repo } of this.libraryFolderSpeakers()) {
+      if (!watch.silent()) continue;
+      silent = true;
+      if (repo && !lockWaiting) {
+        try {
+          lockWaiting = repo.listProjects().some((p) => repo.lockPending(p.id));
+        } catch {
+          // a repository that cannot say: no lock is claimed to wait
+        }
+      }
+    }
+    return silent ? { lockWaiting } : null;
+  }
+
+  /**
+   * Says the folder's state now, only when it differs from what the last frame said (Minor 8). Never throws: it runs as
+   * the probe's listener, from the lock route, at an adoption and at a watch's stop.
+   */
+  publishLibraryFolder(): void {
+    try {
+      const view = this.libraryFolderView();
+      const said = this.libraryFolderSaid;
+      if (view === null ? said === null : said !== null && said.lockWaiting === view.lockWaiting) return;
+      this.libraryFolderSaid = view;
+      this.events.publish("source.wait", { libraryFolder: view });
+    } catch {
+      // a listener's fault never reaches the probe; nothing is logged
+    }
+  }
+
+  private startLibraryFolderWatch(lib: Library): void {
+    if (this.libraryFolderWatches.has(lib)) return;
+    const watchFolder = (process.env.NODE_ENV === "test" ? this.opts.watchLibraryFolder : undefined) ?? watchLibraryFolder;
+    const watch = watchFolder(lib.root, () => this.publishLibraryFolder());
+    this.libraryFolderWatches.set(lib, { watch });
+  }
+
+  /** Stops `lib`'s probe (once its close has returned); a folder said silent is then said no longer waited on (if it spoke). */
+  private stopLibraryFolderWatch(lib: Library): void {
+    const entry = this.libraryFolderWatches.get(lib);
+    if (!entry) return;
+    this.libraryFolderWatches.delete(lib);
+    entry.watch.stop();
+    // Said only if it changes what the screens were told (with another library open, nothing: I1).
+    this.publishLibraryFolder();
   }
 
   /** FR-783: the wait of the open library's change in progress, as the screens are told it (null when none). */

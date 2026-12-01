@@ -10,7 +10,7 @@
  * `application/pdf`, streamed to a file — that type is parsed by that route only).
  */
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
-import { appConfigDir, deviceDeps, deviceNoticesIdle, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded } from "@ao/library";
+import { appConfigDir, deviceDeps, deviceNoticesIdle, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
 import { Pairing, SHELL_ORIGINS, bearerOf, hostAllowed, isExtensionOrigin, queryCarriesToken, sameSecret, type PairingOptions } from "./auth.js";
 import { ApiError, errorBody, toApiError } from "./errors.js";
 import { FolderGrants } from "./folder-grants.js";
@@ -113,6 +113,8 @@ export interface ServiceOptions {
   keepAwake?: { platform?: NodeJS.Platform; spawn?: typeof import("node:child_process").spawn; pid?: number };
   /** Test seam (only when NODE_ENV is exactly "test", R47): the transcription list's retry timer; returns its cancel. */
   transcriptionListTimer?: (fire: () => void, ms: number) => () => void;
+  /** Test seam (only when NODE_ENV is exactly "test", R47): starts the probe of a library's own folder (FR-786). */
+  watchLibraryFolder?: typeof watchLibraryFolder;
 }
 
 export interface LibraryService {
@@ -231,6 +233,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     ...downloadSeams(opts),
     ...keepAwakeSeam(opts),
     ...(process.env.NODE_ENV === "test" && opts.transcriptionListTimer ? { transcriptionListTimer: opts.transcriptionListTimer } : {}),
+    ...(process.env.NODE_ENV === "test" && opts.watchLibraryFolder ? { watchLibraryFolder: opts.watchLibraryFolder } : {}),
     log: { info: (o, m) => app.log.info(o, m), warn: (o, m) => app.log.warn(o, m) },
   });
   const pairing = new Pairing(deps.appConfigDir, opts.pairing);
