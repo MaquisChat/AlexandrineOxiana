@@ -32,10 +32,18 @@
  * further call is made on that folder until the stuck one settles — not by this watch, not by `stop()`, and
  * not by a new watch of the same folder (`outstandingFolders`); then the folder is checked again and scanned.
  *
- * Left as they are (review M2, M6): attach's own reads of a file judged local are not time-limited (they run
- * while this folder's worker waits, so they are still its one call, but a stuck one is not reported as "not
- * responding" and it holds the project's store queue); and what is kept per file (`Rec`, about 255 bytes at
- * 40,000 files) grows with the folder, not with time.
+ * Attach's own reads of a file judged local (FR-780, R715) run while this folder's worker waits, so they are still its
+ * one call; they are not time-limited while nobody asks for a stop (a slow file that answers is never cut). Each running
+ * watch has its own stop, aborted by `stop()` and given to the attaches it makes (its import, the researcher's bring-in;
+ * not an act made with no watch running): a read made before the file's change is then let go at once, a copy inside
+ * the change once its source has given nothing for SOURCE_STALL_MS (= WATCH_FS_TIMEOUT_MS). Nothing of the file is
+ * written: an import let go stays unregistered and is looked at at the next start; a bring-in let go rejects
+ * WatchStoppedError. A read let go goes on in its thread: until it settles, its folder counts as not answering — a
+ * running watch whose attach answers "The folder did not answer…" adopts it as the gate adopts a stuck call, and a
+ * stop records it (`noteFolderCallOutstanding`), so the next watch starts "not answering" and issues no call until it
+ * settles. A lock of an encrypted project lets go of attach's reads too (R715; a project that is not encrypted has
+ * nothing to lock, R717), and the watch pauses for the lock as before. What is kept per file (`Rec`, about 255 bytes at 40,000 files) grows with the folder, not with time
+ * (review M6).
  *
  * The register (Task W3; R207 2 and 3, which replace R81's "a changed file is imported again"): each watch keeps,
  * in the project, which file became which source (repo/watch-register.ts). The engine NOTES what a colleague later
@@ -113,6 +121,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { WatchedFolderOptions, isId, type WatchedFolder, type WatchedFolderOptions as WatchedFolderOptionsT } from "@ao/core";
 import { raiseDeviceNotice } from "../device-notices.js";
 import { writeSmallFileAtomic } from "../fs/atomic.js";
+import { SOURCE_STALL_MS, sourceReadsOutstandingUnder } from "../fs/source-stop.js";
 import { overlapsLibrary, within } from "../fs/inside-library.js";
 import { isClosed, type Library } from "../library.js";
 import type { LocationEnv } from "../location.js";
@@ -137,8 +146,11 @@ export const WATCH_RESCAN_MS = 300_000;
 export const WATCH_STATUS_INTERVAL_MS = 1000;
 /** File problems kept per watch, newest first. */
 export const WATCH_PROBLEMS_MAX = 5000;
-/** A file-system call on the folder unanswered for this long marks it "Cannot be reached". */
-export const WATCH_FS_TIMEOUT_MS = 30_000;
+/**
+ * A file-system call on the folder unanswered for this long marks it "Cannot be reached". The same 30 seconds, for the
+ * same reason, as the limit after which a source read under a stop is given up (FR-780, R715 8): one number.
+ */
+export const WATCH_FS_TIMEOUT_MS = SOURCE_STALL_MS;
 /** How often the files that were not downloaded are asked again (A6: not every poll — a standing cost on a laptop). */
 export const WATCH_RECHECK_MS = 60_000;
 /** How often the folder, the project's lock and the library are checked (R81: at most 10 s). */
@@ -655,6 +667,26 @@ export function noteFolderCallOutstanding(dir: string, call: Promise<unknown>): 
   });
 }
 
+/**
+ * FR-780: reads of the folder's files that a stopped watch let go and that have not answered (`reads`), recorded under
+ * each of `keys` (the folder as given and its real path) with `noteFolderCallOutstanding`. A call already recorded there
+ * (the gate's own, given up at the same stop) is kept: the entry then settles when both have, and keeps its words.
+ */
+function noteReadsOutstanding(keys: string[], reads: Promise<void>): void {
+  for (const k of new Set(keys.map((x) => resolve(x)))) {
+    const prior = outstandingFolders.get(k);
+    if (!prior) {
+      noteFolderCallOutstanding(k, reads);
+      continue;
+    }
+    const entry = { ...prior, settled: Promise.all([prior.settled, reads]).then(() => {}) };
+    outstandingFolders.set(k, entry);
+    void entry.settled.then(() => {
+      if (outstandingFolders.get(k) === entry) outstandingFolders.delete(k);
+    });
+  }
+}
+
 /** The folder checks of an add or a set-folder under a time limit (R234 I-B): past it, FolderNotAnsweringError, nothing written. */
 async function checkedFolderWithin(deps: WatchSettingsDeps, dir: string, timeoutMs: number | undefined): Promise<string> {
   if (timeoutMs === undefined) return checkedFolder(deps, dir);
@@ -776,6 +808,8 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
 
   let stopped = false;
   let stopReason: string | undefined;
+  /** FR-780 (R715): this watch's own stop, aborted by `stopWith`; its attaches let go of a file that stopped answering. */
+  const stopCtl = new AbortController();
   // One watch per watch id and per folder in this process (I1): a second is refused before it makes any call.
   const me = Symbol("watch");
   const ownKeys: string[] = [];
@@ -2006,7 +2040,7 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     current = { abs, b };
     let o: AttachOutcome | undefined;
     try {
-      [o] = await attach.attachFiles(projectId, [abs], { ...(persist ? { origin: { watchId: watchId! } } : {}), ...(collectionId ? { collectionId } : {}) });
+      [o] = await attach.attachFiles(projectId, [abs], { ...(persist ? { origin: { watchId: watchId! } } : {}), ...(collectionId ? { collectionId } : {}), stop: stopCtl.signal });
     } catch (err) {
       deps.debug?.(`watched folder: import failed (${err instanceof Error ? err.name : "error"})`);
       o = { path: abs, outcome: "failed", reason: WATCH_REASONS.failed };
@@ -2015,6 +2049,26 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     }
     if (gate.epoch !== epoch) throw new FolderNotAnsweringError(); // decided again once the folder answers
     if (!o) return;
+    if (o.outcome === "cancelled" && !o.reason) {
+      // FR-780 (R715): let go by this watch's own stop before anything of it was written: unregistered, looked at at the
+      // next start.
+      imports.unshift(job);
+      return;
+    }
+    if (o.outcome === "failed" && o.reason === ATTACH_REASONS.notAnswering) {
+      // FR-780: a read of this file (or of another of its folder) was let go at a stop. It is never a problem of the file:
+      // nothing of it was written, and it is looked at again. While the read has not answered, the folder counts as not
+      // answering, as when a call through the gate did not answer, and nothing is issued on it until the read settles. A
+      // read that answered meanwhile (during the change's take-back, R725 1) leaves the file simply to be looked at again
+      // (attach says this only after a stop, or for a folder still outstanding: no loop).
+      imports.unshift(job);
+      const outstanding = sourceReadsOutstandingUnder(realRoot);
+      if (outstanding) {
+        gate.adopt(outstanding);
+        goUnreachable(withProvider(WATCH_REASONS.notAnswering, provider));
+      }
+      return;
+    }
     if (o.outcome === "cancelled") {
       // FR-749 (R546 2): the library began to close while the file was being looked up; nothing of it was written. It
       // stays in its folder, unregistered, and is brought in at the next start; this watch stops, as when the library
@@ -2519,6 +2573,8 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     if (stopping && inside) return Promise.resolve();
     stopping ??= (async () => {
       stopped = true;
+      // FR-780: the attach in hand lets go of a file that stopped answering (a copy once the stall limit has run out).
+      stopCtl.abort(new WatchStoppedError());
       stopReason = reason;
       clearInterval(timer);
       // A download in hand is not waited for (it may take an hour): the folder counts as not answering until it settles,
@@ -2535,6 +2591,10 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
         await ready.catch(() => {});
         await loopDone.catch(() => {});
       }
+      // FR-780: a read of a file of the folder let go and not yet answered: the next watch of the folder adopts it and
+      // issues nothing until it settles (as a call through the gate that did not answer).
+      const outstanding = sourceReadsOutstandingUnder(realRoot);
+      if (outstanding) noteReadsOutstanding([root, realRoot], outstanding);
       // The register lines noted and not yet written (if the library or project allows it now; otherwise the next
       // start finds the same again: adoption, the readings, the listing).
       if (persist) await flush().catch(() => {});
@@ -2558,7 +2618,10 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     attach: async (abs, b, toSourceId) => {
       current = { abs, b };
       try {
-        return (await attach.attachFiles(projectId, [abs], { toSourceId }))[0];
+        const o = (await attach.attachFiles(projectId, [abs], { toSourceId, stop: stopCtl.signal }))[0];
+        // FR-780: let go by this watch's stop before anything was written (the act refuses as one asked of a stopped watch).
+        if (o?.outcome === "cancelled" && !o.reason && stopped) throw new WatchStoppedError();
+        return o;
       } finally {
         current = null;
       }
