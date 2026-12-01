@@ -197,6 +197,22 @@ describe("FR-695 (R425): a title whose numbers differ does not agree, however si
     expect(r.fieldEvidence.some((e) => e.field === "/title" && e.source.kind === "lookup")).toBe(true);
   });
 
+  it("R766 (M3): an identifier from the text whose work is the next volume is a title conflict; the file keeps its own values", async () => {
+    agent
+      .get("https://api.openalex.org")
+      .intercept({ path: (p: string) => p.startsWith("/works/doi:"), method: "GET" })
+      .reply(200, JSON.stringify({ id: "https://openalex.org/W8", doi: "https://doi.org/10.5555/v2", title: `${B}, Volume 2`, publication_year: 2002, type: "book", authorships: [], primary_location: null }), { headers: { "content-type": "application/json" } })
+      .persist();
+    const path = join(tmp, `${Math.random().toString(36).slice(2)}.pdf`);
+    await writeFile(path, await buildPdf({ title: `${B}, Volume 1`, lines: ["doi:10.5555/v2", "Some text on the first page of the book."] }));
+    const r = await resolveItem({ path, mime: "application/pdf" }, { projectId: "p", patterns: [], lookup: lookupCtx() });
+    expect(r.titleConflict).toBe(true);
+    expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
+    expect(r.draft.identifiers?.doi).toBeUndefined();
+    expect(r.verification.overall).toBe("needs-review");
+    expect(r.confidence).toBeLessThan(AUTO_ACCEPT_THRESHOLD);
+  });
+
   it("an embedded title with another volume than the reference manager's is a conflict, not the same title", async () => {
     const r = await withZotero(`${B}, Volume 2`, `${B}, Volume 1`);
     expect(primary(r.draft.title)).toBe(`${B}, Volume 1`);
