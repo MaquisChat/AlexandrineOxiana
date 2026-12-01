@@ -656,7 +656,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   // Server-sent events; read with fetch streaming and the Authorization header (never a query token).
   app.get("/events", async (_req: FastifyRequest, reply: FastifyReply) => {
     const s = state.session;
-    if (s) await state.projectWarnings(s).catch(() => {});
+    // FR-786 (R758 7): while the library's own folder does not answer, the stream opens at once with the warnings last
+    // read (reading them would wait on that folder).
+    if (s && !state.libraryFolderSilent()) await state.projectWarnings(s).catch(() => {});
     startStream(reply, "text/event-stream");
     // A client that falls too far behind is dropped (R99); it reconnects and gets a fresh state.
     const send = sseWriter(reply.raw);
