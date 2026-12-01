@@ -346,8 +346,21 @@ function whileOpenOrWaited(lib: Library, write: () => Promise<unknown>): Promise
   return inFlight(lib, write).then(() => undefined);
 }
 
+/**
+ * R796 (round 22): makes the library's `Backups` folder itself, never its parents. A library whose folder is gone (renamed,
+ * its disk removed) after it was opened gets the error it would have had without this (ENOENT), and nothing is created at
+ * its old place: re-created there, an empty folder under the old name would keep the library from being renamed back.
+ */
+async function makeBackupsDir(dir: string): Promise<void> {
+  try {
+    await fsp.mkdir(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+}
+
 const writeManifest = async (dir: string, m: BackupManifest) => {
-  await fsp.mkdir(dir, { recursive: true });
+  await makeBackupsDir(dir);
   await writeFileAtomic(join(dir, BACKUPS_MANIFEST), `${JSON.stringify(m, null, 2)}\n`, { mode: 0o600 });
 };
 
@@ -585,7 +598,7 @@ async function writeState(dir: string, fn: (s: BackupState) => void, dropIfEmpty
   // Written only when it holds something (R379): a library with no such note keeps the file as before.
   const { oldCopiesUndestroyed, ...rest } = s;
   const out = Object.keys(oldCopiesUndestroyed).length ? s : rest;
-  await fsp.mkdir(dir, { recursive: true });
+  await makeBackupsDir(dir);
   await writeFileAtomic(join(dir, BACKUPS_STATE), `${JSON.stringify(out, null, 2)}\n`, { mode: 0o600 });
 }
 
@@ -1255,7 +1268,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
   };
   step();
   const dir = backupsDir(repo);
-  await fsp.mkdir(dir, { recursive: true });
+  await makeBackupsDir(dir);
   await settlePending(repo);
   await sweepTemps(dir);
   const tz = repoTz(repo);
