@@ -107,7 +107,7 @@ import { activeTemp } from "../../tmp-registry.js";
 import { folderListing } from "./scan-read.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
-import { LOCATION_REASON, MANUAL_UPLOAD_CATEGORY, candidateKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
+import { MANUAL_UPLOAD_CATEGORY, candidateKey, locationNote, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
 import { pendingFor, planProxies, proxyQueueFor, type ProxyPlan, type ProxyQueue } from "../proxies.js";
 import { LOCATED_MEDIA, resolveItem, type Resolution } from "../resolve.js";
 import { BIB_DOUBTS } from "../bib-blocks.js";
@@ -2148,13 +2148,13 @@ class Run {
         provenance,
         fieldEvidence: r.fieldEvidence,
         verification: r.verification.fields,
-        ...(r.hasLocation || q.prep.plan.located ? { hasLocation: true } : {}),
+        ...(r.hasLocation || q.prep.plan.located ? { hasLocation: true, ...(locatedUnread(r, q.prep.plan) ? { locationUnread: true } : {}) } : {}),
         ...(reviewItem ? { reviewItem: { ...reviewItem, batchId: this.rec.id } } : {}),
         ...this.extraCreateOpts(item, q.prep, inputs, rule.mode),
       },
       rule.hook,
       async (tx, created) => {
-        this.notePending(item.key, created, rule.mode());
+        this.notePending(item.key, created, rule.mode(), locatedUnread(r, q.prep.plan));
         const files = fileCounts(inputs.map((f) => f.handling === "link"));
         entry = this.withNotes({ key: item.key, outcome, sourceId: created.source.id, ...(files ? { files } : {}) }, created.assets);
         await appendJournal(tx, this.projectRel, this.rec.dir, [...this.pending.slice(0, flush), entry]);
@@ -2170,13 +2170,15 @@ class Run {
 
   /**
    * Inside the change that stores a source (its decision known): a located file's viewing proxy
-   * that must wait for a media worker is noted on the item and in the report (R83, LOCATION_REASON).
+   * that must wait for a media worker is noted on the item and in the report (R83, LOCATION_REASON; FR-787: `unread`,
+   * located only because the details could not be read, LOCATION_UNREAD_REASON).
    */
-  private notePending(key: string, sf: SourceFile, mode: LocationMode | undefined): void {
+  private notePending(key: string, sf: SourceFile, mode: LocationMode | undefined, unread = false): void {
     if (!mode || !sf.pendingProxies?.some((j) => !j.failed) || this.proxies.available) return;
+    const note = locationNote(unread);
     const notes = this.fileNotes.get(key) ?? [];
-    if (!notes.includes(LOCATION_REASON)) this.fileNotes.set(key, [...notes, LOCATION_REASON]);
-    this.note(LOCATION_REASON);
+    if (!notes.includes(note)) this.fileNotes.set(key, [...notes, note]);
+    this.note(note);
   }
 
   /** Starts the stored source's viewing-proxy jobs (they stay pending in its source.json without a worker). */
@@ -2301,18 +2303,19 @@ class Run {
     const newInputs = v.inputs.filter((f) => !haveSha.has(prep.shaOf.get(f.path) ?? ""));
     const plan = await this.planProxies(newInputs);
     const located = r.hasLocation || plan.located;
+    const unread = locatedUnread(r, plan);
     const rule = locationRule();
     const zk = item.externalKeys?.zoteroKey;
     let dropped = 0;
     let deletedHere = 0;
-    const out = await this.changeSource(item, targetId, [{ action: "capture", capture: { method } }, storeRequest(target.source.provenance, located)], "import.merge", async (ops, cur) => {
+    const out = await this.changeSource(item, targetId, [{ action: "capture", capture: { method } }, storeRequest(target.source.provenance, located, unread)], "import.merge", async (ops, cur) => {
       const added = await this.addFiles(ops, cur, v.inputs);
       // The Zotero item merged in is remembered on the target (R74 M5).
       const merged = applyMerge(cur, added, missingFields(cur, r.draft), r.fieldEvidence, ops.tx.at, ops.tx.actor, tagIds, zk ? [zk] : []);
       const ann = this.annotationPlan(item, merged.next, prep, ops.tx.actor);
       dropped = ann.dropped;
       deletedHere = ann.deletedHere;
-      const next = this.withPendingProxies(item.key, ann.added.length ? { ...merged.next, annotations: [...merged.next.annotations, ...ann.added] } : merged.next, this.pendingForAdded(plan, newInputs, prep.shaOf, added, rule.mode()), rule.mode());
+      const next = this.withPendingProxies(item.key, ann.added.length ? { ...merged.next, annotations: [...merged.next.annotations, ...ann.added] } : merged.next, this.pendingForAdded(plan, newInputs, prep.shaOf, added, rule.mode()), rule.mode(), unread);
       return { next, record: ann.added.length ? { ...merged.record, addedAnnotationIds: ann.added.map((a) => a.id) } : merged.record, outcome: "merged" };
     }, () => ({ ...(dropped ? { annotationsDropped: dropped } : {}), ...(deletedHere ? { annotationsDeletedHere: deletedHere } : {}) }), rule.hook);
     dedupe.add(out.sf);
@@ -2417,6 +2420,7 @@ class Run {
     // New files may carry a location: location governance applies to them (R57; R74 I1; R83).
     const proxyPlan = await this.planProxies(newInputs);
     const located = proxyPlan.located;
+    const unread = proxyPlan.unread === true;
     const rule = locationRule();
     let dropped = 0;
     let deletedHere = 0;
@@ -2430,7 +2434,7 @@ class Run {
       item,
       sourceId,
       // The mark's removal alone captures nothing: it is a store change to the source, as the mark was.
-      markOnly ? [storeRequest(target.source.provenance, located)] : [{ action: "capture", capture: { method } }, storeRequest(target.source.provenance, located)],
+      markOnly ? [storeRequest(target.source.provenance, located, unread)] : [{ action: "capture", capture: { method } }, storeRequest(target.source.provenance, located, unread)],
       markOnly ? "import.zotero-mark" : "import.update",
       async (ops, cur) => {
         const back = cur.source.availability.zotero !== undefined ? this.restoreFor(cur.source.id, cur.source.availability) : undefined;
@@ -2492,6 +2496,7 @@ class Run {
           },
           this.pendingForAdded(proxyPlan, newInputs, prep.shaOf, added, rule.mode()),
           rule.mode(),
+          unread,
         );
         // R236 d (R38): a filled field whose entry said "confirmed by you" for a value the researcher's own evidence no
         // longer matches gets its fresh status from the evidence (Zotero's newest value alone counts, R236 c); recorded so
@@ -2538,10 +2543,10 @@ class Run {
   }
 
   /** `next` with more pending viewing proxies (inside the change; the item noted when they must wait for a worker). */
-  private withPendingProxies(key: string, next: SourceFile, more: PendingProxy[], mode: LocationMode | undefined): SourceFile {
+  private withPendingProxies(key: string, next: SourceFile, more: PendingProxy[], mode: LocationMode | undefined, unread = false): SourceFile {
     if (!more.length) return next;
     const sf = { ...next, pendingProxies: [...(next.pendingProxies ?? []), ...more] };
-    this.notePending(key, sf, mode);
+    this.notePending(key, sf, mode, unread);
     return sf;
   }
 
@@ -3243,4 +3248,13 @@ export async function dryRun(
     if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
   return summary;
+}
+
+/**
+ * FR-787: an item located only because its files' details could not be read — by the resolution's own read or the
+ * proxy plan's — with no location found in either: its note and a refusal say that the details could not be read.
+ */
+function locatedUnread(r: Pick<Resolution, "hasLocation" | "locationUnread">, plan: Pick<ProxyPlan, "located" | "unread">): boolean {
+  const found = (r.hasLocation && r.locationUnread !== true) || (plan.located && plan.unread !== true);
+  return (r.hasLocation || plan.located) && !found;
 }

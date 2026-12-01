@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LOCATION_NEEDS_ENCRYPTION, evaluate, type PolicyRequest } from "./engine.js";
+import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, evaluate, type PolicyRequest } from "./engine.js";
 import { ACQUIRE_METHODS, parseGovernance, type GovernanceConfig } from "./schema.js";
 
 const cfg = (yaml = ""): GovernanceConfig => parseGovernance(yaml);
@@ -128,6 +128,20 @@ describe("store", () => {
   it("denies location data when encryption is off and location is not kept", () => {
     const d = evaluate(cfg("encryption: { atRest: off }"), st({ hasLocation: true }));
     expect(denyReason(d)).toBe("Location data requires encryption or locationMetadata: keep");
+  });
+  it("FR-787: a file whose details could not be read is refused in words that say so; the decision is otherwise the same", () => {
+    for (const mode of ["coarsen", "strip"]) {
+      const off = cfg(`encryption: { atRest: off }\nsharing: { locationMetadata: ${mode} }`);
+      expect(denyReason(evaluate(off, st({ hasLocation: true, locationUnread: true })))).toBe(LOCATION_UNREAD_REFUSAL);
+      expect(denyReason(evaluate(off, st({ hasLocation: true })))).toBe(LOCATION_REFUSAL);
+      expect(denyReason(evaluate(off, st({ hasLocation: true, locationUnread: false })))).toBe(LOCATION_REFUSAL);
+    }
+    expect(LOCATION_REFUSAL).toBe("Location data requires encryption or locationMetadata: keep");
+    expect(LOCATION_UNREAD_REFUSAL).toBe("This file's details could not be read, so it is treated as if it contained location data, and location data requires encryption or locationMetadata: keep.");
+    // Where a located file is allowed, an unread one is allowed with the same conditions.
+    const opt = cfg("encryption: { atRest: optional }\nsharing: { locationMetadata: coarsen }");
+    expect(evaluate(opt, st({ hasLocation: true, locationUnread: true }))).toEqual(evaluate(opt, st({ hasLocation: true })));
+    expect(evaluate(cfg("encryption: { atRest: off }\nsharing: { locationMetadata: keep }"), st({ hasLocation: true, locationUnread: true })).result).toBe("allow");
   });
   it("R85 M5: location data under coarsen/strip must be stored encrypted (encrypt condition, also when encryption is optional)", () => {
     for (const mode of ["coarsen", "strip"]) {

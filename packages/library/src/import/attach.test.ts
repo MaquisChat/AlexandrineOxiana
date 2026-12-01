@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AuditEvent, SourceFile } from "@ao/core";
 import { MockAgent } from "undici";
-import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
+import { DEFAULT_GOVERNANCE, LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, findDuplicate, parseGovernanceWithWarnings } from "@ao/core";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExifTool } from "exiftool-vendored";
 import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildPdf, tinyPng } from "../../../../tests/fixtures/generate.mjs";
@@ -26,7 +26,7 @@ import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
 import { decryptBytes } from "../repo/io.js";
-import { ACCEPTED_EXTENSIONS, LOCATION_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
+import { ACCEPTED_EXTENSIONS, LOCATION_REASON, LOCATION_UNREAD_REASON, NOT_DOWNLOADED_REASON, acceptedType, createAttach, type Attach } from "./attach.js";
 import { findSidecars } from "./sidecar.js";
 import { ProxyQueue } from "./proxies.js";
 import { gpsOf, locationTags, proxyStub } from "./proxy-testing.js";
@@ -952,9 +952,10 @@ processing:
     try {
       const png = await put("photo.png", tinyPng());
       const [r] = await attach.attachFiles(p.id, [png]);
-      expect(r).toMatchObject({ note: LOCATION_REASON });
+      // FR-787: the note says the details could not be read, not that the file contains location data.
+      expect(r).toMatchObject({ note: LOCATION_UNREAD_REASON });
       created = r!.sourceId;
-      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_REASON }]);
+      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_UNREAD_REASON }]);
     } finally {
       setExifReaderForTests(undefined);
     }
@@ -1109,14 +1110,67 @@ processing:
     try {
       const png = await put("photo.png", tinyPng());
       const [r] = await attach.attachFiles(p.id, [png]);
-      expect(r).toMatchObject({ note: LOCATION_REASON });
+      expect(r).toMatchObject({ note: LOCATION_UNREAD_REASON });
       created = r!.sourceId;
-      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_REASON }]);
+      expect(await attach.attachFiles(p.id, [await put("photo2.png", tinyPng())], { toSourceId: made!.sourceId! })).toMatchObject([{ outcome: "attached", note: LOCATION_UNREAD_REASON }]);
     } finally {
       setExifReaderForTests(undefined);
     }
     expect((await repo.getSource(p.id, created!)).pendingProxies).toHaveLength(1);
     expect((await repo.getSource(p.id, made!.sourceId!)).assets).toHaveLength(2);
+  });
+
+  describe("FR-787: a file whose details could not be read is said to be so, not to contain location data", () => {
+    const OFF_STRIP = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: "off"
+sharing:
+  locationMetadata: strip
+captureMethods: [manual_upload]
+processing:
+  metadata_lookup: []
+`;
+    const LEAD = "This file's details could not be read, so the app treats it as if it contained location data.";
+
+    it("the note: its own first sentence, then the rest of the existing note", () => {
+      expect(LOCATION_REASON.startsWith("This file contains location data. ")).toBe(true);
+      expect(LOCATION_UNREAD_REASON).toBe(`${LEAD} ${LOCATION_REASON.slice("This file contains location data. ".length)}`);
+    });
+
+    it("refused where location must go without encryption: the read failed (new source and onto a source) → its own words; located → today's; neither → stored", async () => {
+      const p = await project(OFF_STRIP);
+      const [made] = await attach.attachFiles(p.id, [await put("figure.png", tinyPng())]);
+      expect(made!.sourceId).toBeTruthy();
+      const tif = join(files, "IMG_0001.tif");
+      await buildCameraTiff(tif);
+      expect(await attach.attachFiles(p.id, [tif])).toEqual([{ path: tif, outcome: "failed", reason: LOCATION_REFUSAL }]);
+      setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+      try {
+        const png = await put("photo.png", Buffer.concat([tinyPng(), Buffer.from("one")]));
+        expect(await attach.attachFiles(p.id, [png])).toEqual([{ path: png, outcome: "failed", reason: LOCATION_UNREAD_REFUSAL }]);
+        const onto = await put("photo2.png", Buffer.concat([tinyPng(), Buffer.from("two")]));
+        expect(await attach.attachFiles(p.id, [onto], { toSourceId: made!.sourceId! })).toEqual([{ path: onto, outcome: "failed", reason: LOCATION_UNREAD_REFUSAL }]);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+      const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny").map((e) => e.decision?.reason);
+      expect(denies).toEqual([LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, LOCATION_UNREAD_REFUSAL]);
+      expect(JSON.stringify(denies)).not.toContain("timed out");
+    });
+
+    it("encrypted coarsen project: a located file keeps today's note; an unread one gets its own", async () => {
+      const p = await project(COARSEN, true);
+      const tif = join(files, "IMG_0002.tif");
+      await buildCameraTiff(tif);
+      expect((await attach.attachFiles(p.id, [tif]))[0]!.note).toBe(LOCATION_REASON);
+      setExifReaderForTests(() => Promise.resolve({ Error: "File format error" }));
+      try {
+        expect((await attach.attachFiles(p.id, [await put("photo.png", tinyPng())]))[0]!.note).toBe(LOCATION_UNREAD_REASON);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
   });
 
   it("I-2: errors alone count too; warnings alone do not", async () => {

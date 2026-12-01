@@ -36,7 +36,7 @@
  * applies (R54a, R57, R58). A store allowed with a location condition (coarsen or strip) stores the
  * original as the decision says (encrypted where required) and queues its viewing proxy with the
  * location coarsened or removed (R83, proxies.ts); with no media worker configured the proxy stays
- * pending and the outcome carries the note LOCATION_REASON. A denied store (e.g. encryption off
+ * pending and the outcome carries the note LOCATION_REASON (LOCATION_UNREAD_REASON when its details could not be read, FR-787). A denied store (e.g. encryption off
  * with coarsen) fails with the policy's own reason.
  *
  * Each stored file is one governed mutation (`createSource` / an original added to a source): the
@@ -65,13 +65,13 @@ import { realInsideLibrary, realOrNearest } from "../fs/inside-library.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonable, sourceFolderOutstanding, withSourceStop } from "../fs/source-stop.js";
 import type { CreateInTx } from "../repo/sources.js";
 import { isAskedToWait } from "./look-up-state.js";
-import { ITEM_REASONS, LOCATION_REASON, candidateKey, dupKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs as sharedStoreInputs } from "./common.js";
+import { ITEM_REASONS, LOCATION_REASON, LOCATION_UNREAD_REASON, candidateKey, locationNote, dupKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs as sharedStoreInputs } from "./common.js";
 import { pendingFor, proxyQueueFor, proxyTypeFor, type ProxyPlan, type ProxyQueue } from "./proxies.js";
 import { serialStore, storeTurn } from "./project-queue.js";
-import { LOCATED_MEDIA, mayHaveLocation, resolveItem } from "./resolve.js";
+import { LOCATED_MEDIA, locationUnread, mayHaveLocation, resolveItem } from "./resolve.js";
 import { findSidecars } from "./sidecar.js";
 
-export { LOCATION_REASON };
+export { LOCATION_REASON, LOCATION_UNREAD_REASON };
 
 const VERSION: string = libraryVersion();
 
@@ -315,17 +315,22 @@ export function createAttach(deps: AttachDeps): Attach {
     // Media with GPS: location governance applies to the store (R54a).
     // Unreadable metadata counts as located (fail closed, R57); a thrown error is not swallowed.
     let hasLocation = false;
+    // FR-787: located only because the details could not be read: the words say so.
+    let unread = false;
     if (LOCATED_MEDIA.test(mime)) {
       if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the metadata read
-      hasLocation = mayHaveLocation(mime, await abandonable(now, "metadata", real, () => extractMetadata(real, mime)));
+      const extracted = await abandonable(now, "metadata", real, () => extractMetadata(real, mime));
+      hasLocation = mayHaveLocation(mime, extracted);
+      unread = locationUnread(mime, extracted);
     }
-    const plan = locatedPlan(hasLocation, mime);
+    const plan = locatedPlan(hasLocation, mime, unread);
     const rule = locationRule();
     const { ext, kind } = stored;
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy
     await withSourceStop(storeStop, () =>
       addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()), ...(!deps.readable ? { noFollow: true } : {}) }, "manual_upload", {
         hasLocation,
+        ...(unread ? { locationUnread: true } : {}),
         refuse: rule.hook,
         pendingProxies: (asset) => pendingFor(plan, [asset], rule.mode()),
       }),
@@ -334,9 +339,9 @@ export function createAttach(deps: AttachDeps): Attach {
   }
 
   /** A single dropped file's proxy plan: located photos and videos get one under a location rule. */
-  function locatedPlan(hasLocation: boolean, mime: string): ProxyPlan {
+  function locatedPlan(hasLocation: boolean, mime: string, unread: boolean | undefined): ProxyPlan {
     const type = proxyTypeFor(mime);
-    return { located: hasLocation, proxies: hasLocation && type ? [{ index: 0, type }] : [] };
+    return { located: hasLocation, ...(hasLocation && unread ? { unread: true } : {}), proxies: hasLocation && type ? [{ index: 0, type }] : [] };
   }
 
   /** Starts the stored file's proxy jobs; the note when they must wait for a media worker (R83). */
@@ -347,7 +352,7 @@ export function createAttach(deps: AttachDeps): Attach {
       proxies.enqueue(projectId, sourceId);
       return {};
     }
-    return { note: LOCATION_REASON };
+    return { note: locationNote(plan.unread) };
   }
 
   async function ontoLibrary(projectId: string, { path, real, now, storeStop }: Dropped, mime: string, stored: Stored, sha256: string, s: Session, opts: AttachOpts): Promise<AttachOutcome> {
@@ -383,7 +388,7 @@ export function createAttach(deps: AttachDeps): Attach {
     });
     // createSource evaluates capture and store again, right before writing (R42). Under a location
     // condition (coarsen/strip) the viewing proxy is queued in the same change (R83).
-    const plan = locatedPlan(r.hasLocation, mime);
+    const plan = locatedPlan(r.hasLocation, mime, r.locationUnread);
     const rule = locationRule();
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy, perhaps long after the lookups
     const create = (collectionIds: string[], inTx?: CreateInTx) =>
@@ -396,7 +401,7 @@ export function createAttach(deps: AttachDeps): Attach {
           provenance,
           fieldEvidence: r.fieldEvidence,
           verification: r.verification.fields,
-          ...(r.hasLocation ? { hasLocation: true } : {}),
+          ...(r.hasLocation ? { hasLocation: true, ...(r.locationUnread ? { locationUnread: true } : {}) } : {}),
           ...(reviewItem ? { reviewItem } : {}),
           pendingProxies: (assets) => pendingFor(plan, assets, rule.mode()),
         },

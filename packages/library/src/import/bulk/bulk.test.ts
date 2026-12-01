@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { ExifTool } from "exiftool-vendored";
-import { primary, type AuditEvent, type Project, type SourceDraft } from "@ao/core";
+import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, primary, type AuditEvent, type Project, type SourceDraft } from "@ao/core";
 import { FIXTURE_DOI, buildCameraTiff, buildImportFolder, buildPdf, buildZip, type ImportFolderFixture } from "../../../../../tests/fixtures/generate.mjs";
-import { LOCATION_REASON, createAttach } from "../attach.js";
+import { LOCATION_REASON, LOCATION_UNREAD_REASON, createAttach } from "../attach.js";
+import { setExifReaderForTests } from "../../extract/exif.js";
 import { ProxyQueue } from "../proxies.js";
 import { gpsOf, proxyStub } from "../proxy-testing.js";
 import { WorkerClient } from "../../worker-client.js";
@@ -867,6 +868,35 @@ processing:
     expect(result.counts.failed).toBe(1);
     const report = await bulk.batchReport(p.id, h.batchId);
     expect(report.failures).toEqual([{ item: "IMG_0001.tif", reason: "Location data requires encryption or locationMetadata: keep" }]);
+  });
+
+  describe("FR-787: a photo whose details could not be read", () => {
+    const failing = () => {
+      setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+      onTestFinished(() => setExifReaderForTests(undefined));
+    };
+
+    it("encryption off + coarsen: refused in words that say the details could not be read (a located photo keeps today's)", async () => {
+      expect(LOCATION_REFUSAL).toBe("Location data requires encryption or locationMetadata: keep");
+      const p = await project(gov("off"), false);
+      failing();
+      const h = await bulk.startBatch(p.id, folderAdapter(await photos()));
+      await h.done;
+      const report = await bulk.batchReport(p.id, h.batchId);
+      expect(report.failures).toEqual([{ item: "IMG_0001.tif", reason: LOCATION_UNREAD_REFUSAL }]);
+      expect(JSON.stringify(report)).not.toContain("timed out");
+    });
+
+    it("no media worker: stored, and the note says the details could not be read", async () => {
+      const p = await project(gov("required"), true);
+      failing();
+      const h = await bulk.startBatch(p.id, folderAdapter(await photos()));
+      expect((await h.done).counts.failed).toBe(0);
+      const report = await bulk.batchReport(p.id, h.batchId);
+      expect(report.notes).toContain(LOCATION_UNREAD_REASON);
+      expect(report.notes).not.toContain(LOCATION_REASON);
+      expect(report.fileNotes).toContainEqual({ item: "IMG_0001.tif", note: LOCATION_UNREAD_REASON });
+    });
   });
 });
 

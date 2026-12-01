@@ -65,6 +65,8 @@ export interface CreateSourceOptions {
   availability?: Availability;
   /** A file being stored carries location data (e.g. GPS in a photo): location governance applies (R54a). */
   hasLocation?: boolean;
+  /** FR-787: `hasLocation` only because the file's details could not be read (a refusal says so). */
+  locationUnread?: boolean;
   /** Also queue the new source for review (written to `review/pending.jsonl` in the same change, R31). */
   reviewItem?: Omit<ReviewInput, "sourceId">;
   /**
@@ -108,10 +110,10 @@ export function fileMode(core: RepoCore, st: ProjectState, identifiable: boolean
 }
 
 /** The store request for writing data that belongs to a source. */
-export function storeRequest(p: Provenance, hasLocation = false): MutateRequest {
+export function storeRequest(p: Provenance, hasLocation = false, locationUnread = false): MutateRequest {
   return {
     action: "store",
-    store: { identifiable: p.identifiable, hasLocation, ...(p.legal.basis ? { legalBasis: p.legal.basis } : {}) },
+    store: { identifiable: p.identifiable, hasLocation, ...(hasLocation && locationUnread ? { locationUnread: true } : {}), ...(p.legal.basis ? { legalBasis: p.legal.basis } : {}) },
   };
 }
 
@@ -463,7 +465,7 @@ function createRequests(draft: SourceDraft, provenance: Provenance, opts: Create
     ...(captureAuthorized
       ? []
       : [{ action: "capture" as const, capture: { method: provenance.captureMethod, ...(draft.identifiers.platform ? { platform: draft.identifiers.platform } : {}) } }]),
-    storeRequest(provenance, opts.hasLocation === true),
+    storeRequest(provenance, opts.hasLocation === true, opts.locationUnread === true),
   ];
 }
 

@@ -6,8 +6,9 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AuditEvent, Provenance, SourceDraft } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
+import { setExifReaderForTests } from "../extract/exif.js";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { decryptStream } from "../crypto/format.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -470,6 +471,21 @@ describe("consent forms follow attach's rules (R117 I4)", () => {
     await expect(attachConsentDocument(repo, coarse, c.id, tif)).rejects.toThrow(/[Ll]ocation/);
     expect(repo.listSourceIds(coarse)).toEqual([]);
     expect((await repo.getFieldwork(coarse)).consents[0]!.documentAssetId).toBeUndefined();
+  });
+
+  it("FR-787: encryption off and locations coarsened: a photo whose details could not be read is refused in words that say so", async () => {
+    const off = (await repo.createProject({ name: "Off", governanceYaml: IDENT_PLAIN_GOV.replace("atRest: optional", 'atRest: "off"') + "sharing:\n  locationMetadata: coarsen\n", encryption: { enabled: false } })).project.id;
+    const p = await repo.createParticipant(off, {});
+    const c = await repo.createConsent(off, { participantId: p.id, scope: "photos", date: "2026-03-14" });
+    const tif = join(tmp, "IMG_0002.tif");
+    await buildCameraTiff(tif);
+    await expect(attachConsentDocument(repo, off, c.id, tif)).rejects.toThrow(LOCATION_REFUSAL);
+    setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+    onTestFinished(() => setExifReaderForTests(undefined));
+    const png = join(tmp, "form.png");
+    await writeFile(png, tinyPng());
+    await expect(attachConsentDocument(repo, off, c.id, png)).rejects.toThrow(LOCATION_UNREAD_REFUSAL);
+    expect(repo.listSourceIds(off)).toEqual([]);
   });
 });
 
