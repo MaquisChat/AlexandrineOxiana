@@ -2404,7 +2404,68 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     expect(await backupsOf(f.lib.root)).toContain(stray);
   });
 
-  const UNMATCHED_ONE = "1 backup in the old library's Backups folder could not be matched to a project and was left where it is.";
+  /** R772 M1: notes of a destruction of each project in the old place's state, beside the failures `withBackups` records. */
+  async function withNotes(f: Fixture) {
+    const statePath = join(f.lib.root, "Backups", "backups-state.json");
+    const st = JSON.parse(await readFile(statePath, "utf8")) as Record<string, Record<string, unknown>>;
+    for (const id of [f.a.id, f.b.id]) {
+      st.undestroyed = { ...st.undestroyed, [id]: { [`cert-${id}.json`]: ["some backup.zip"] } };
+      st.destructionProblems = { ...st.destructionProblems, [id]: { [`cert-${id}.json`]: "A problem." } };
+      st.retries = { ...st.retries, [`${id}:cert-${id}.json`]: { attempts: 1 } };
+      st.oldCopiesUndestroyed = { ...st.oldCopiesUndestroyed, [id]: { [`cert-${id}.json`]: { copies: [{ id: "copy-1", movedAt: NOW }] } } };
+    }
+    await writeFile(statePath, JSON.stringify(st));
+  }
+  const KEYS = ["failures", "undestroyed", "destructionProblems", "oldCopiesUndestroyed"] as const;
+  const ofProject = (st: Record<string, Record<string, unknown>>, id: string): Record<string, unknown> => ({
+    ...Object.fromEntries(KEYS.map((k) => [k, st[k]?.[id]])),
+    retries: Object.fromEntries(Object.entries(st.retries ?? {}).filter(([k]) => k.startsWith(`${id}:`))),
+  });
+
+  it("R772 M1 (a): with the remaining library open here, 'Delete the old copy' has it forget the moved backups and the moved project's notes; the staying project's entries are untouched", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const rest = await openLibrary(f.lib.root, mkDeps());
+    open.push(rest);
+    const r = await openTestRepo(rest, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    const manifestBefore = await manifestOf(f.lib.root);
+    const stateBefore = await stateOf(f.lib.root);
+    expect(manifestBefore.backups.filter((b) => b.projectId === f.a.id)).toHaveLength(made.a!.length);
+    expect(ofProject(stateBefore, f.a.id).failures).toBeDefined();
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken, { remainingRepo: r });
+    expect(out.kept).toEqual([]);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    // The moved backups and the moved project's notes are forgotten...
+    const manifest = await manifestOf(f.lib.root);
+    expect(manifest.backups.filter((b) => made.a!.includes(b.file))).toEqual([]);
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, f.a.id)).toEqual({ failures: undefined, undestroyed: undefined, destructionProblems: undefined, oldCopiesUndestroyed: undefined, retries: {} });
+    // ...and the staying project's are exactly as they were.
+    expect(manifest.backups.filter((b) => b.projectId === f.b.id)).toEqual(manifestBefore.backups.filter((b) => b.projectId === f.b.id));
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+    expect(st.owners).toEqual(stateBefore.owners); // owners are kept, as a prune keeps them
+    expect((await listBackups(r, f.b.id)).map((b) => b.file)).toEqual(made.b);
+  });
+
+  it("R772 M1: without the remaining library open here (the service's usual case), or given another library, nothing of the old place's Backups bookkeeping is written", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    await withNotes(f);
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const moved = await openLibrary(dest, mkDeps());
+    open.push(moved);
+    const d = await openTestRepo(moved, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const bookkeeping = Object.fromEntries(["backups-manifest.json", "backups-state.json"].map((n) => [n, before[n]]));
+    await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: d, remainingRepo: d });
+    const after = await hashes(join(f.lib.root, "Backups"));
+    expect(Object.fromEntries(["backups-manifest.json", "backups-state.json"].map((n) => [n, after[n]]))).toEqual(bookkeeping);
+  });
+
+  const UNMATCHED_ONE ="1 backup in the old library's Backups folder could not be matched to a project and was left where it is.";
   const unmatchedMany = (n: number) => `${n} backups in the old library's Backups folder could not be matched to a project and were left where they are.`;
 
   it("R772 M4: 'Delete the old copy' says that one backup it could not match to a project was left where it is, and never deletes it", async () => {

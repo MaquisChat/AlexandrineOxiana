@@ -1644,7 +1644,7 @@ export interface DeleteOldCopyResult {
 export async function deleteOldCopy(
   oldRoot: string,
   auth: string | { confirm: true },
-  opts: { deps?: Deps; destRepo?: Repo; tz?: string; actor?: string } = {},
+  opts: { deps?: Deps; destRepo?: Repo; remainingRepo?: Repo; tz?: string; actor?: string } = {},
 ): Promise<DeleteOldCopyResult> {
   const root = resolve(oldRoot);
   let rec: PendingOldCopy | undefined;
@@ -1705,6 +1705,8 @@ export async function deleteOldCopy(
   let movedAwayKept: string[] = [];
   let filesDeleted = 0;
   let rootRemoved = false;
+  /** The moved projects' backups this deletion removed from the old place's Backups/ (names). */
+  const removedBackups: string[] = [];
   try {
     const hashes = await readVerifiedHashes(rec);
     // With a split, only the moved projects' folders may be touched (allow-list), and their backups the move verified
@@ -1750,6 +1752,7 @@ export async function deleteOldCopy(
       }
       await fsp.unlink(p);
       filesDeleted++;
+      if (rec.split && movedBackup(rel)) removedBackups.push(rel.slice("Backups/".length));
     };
     for (const [rel, hash] of Object.entries(hashes.files)) {
       if (!inScope(rel) || (!rec.split && rel === "library.json")) continue;
@@ -1792,6 +1795,15 @@ export async function deleteOldCopy(
     if (acquired) await releaseLock(root, deps).catch(() => {});
   }
   if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
+  // R772 M1 (a): the library that stayed, when it is open here, forgets the moved backups just removed and the moved
+  // projects' notes, through its own writer (never written from here). Not open here (the usual case: the service holds
+  // the library at its new place), its bookkeeping keeps them: nothing lists them, and a later backup of the same name
+  // replaces the entry. Bookkeeping only: a failure leaves it as it was.
+  const remaining = opts.remainingRepo;
+  if (rec.split && remaining && resolve(repoLibrary(remaining).root) === root && repoLibrary(remaining).id !== rec.libraryId && removedBackups.length > 0) {
+    const { forgetMovedAwayBackups } = await import("./export/backup.js");
+    await forgetMovedAwayBackups(remaining, removedBackups, rec.movedProjectIds).catch(() => {});
+  }
   // The record is not dropped while anything of the library stays at the old place (R409 a): it is
   // marked deleted (with `remains` when a file was kept or left, or the place still holds data of
   // the moved projects), so a destruction under the retention rule that names this copy goes on

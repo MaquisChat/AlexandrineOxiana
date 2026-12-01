@@ -567,6 +567,43 @@ describe("FR-755 (R583 I1): a split move (some projects stay behind) that fails 
     expect(await names()).toEqual(["Kept"]);
   });
 
+  it("R772 M1: after a split, with the library that stayed open in the service, 'Delete the old copy' has it forget the moved backups; the staying project's stay listed; at the new place (the usual case) the old bookkeeping is not written", async () => {
+    const manifestOf = async (root: string) => (JSON.parse(await readFile(join(root, "Backups", "backups-manifest.json"), "utf8")) as { backups: Array<{ file: string; projectId: string }> }).backups;
+    const run = async (openRemaining: boolean) => {
+      const f = await splitLibrary();
+      const backup = async (id: string) => {
+        const b = await call({ method: "POST", url: `/projects/${id}/backups` });
+        expect(b.status, b.body).toBe(200);
+        return b.json.backup.file as string;
+      };
+      const studyBackup = await backup(f.study);
+      const keptBackup = await backup(f.kept);
+      const done = lastLine(await move(f.dest, [f.kept]));
+      expect(done.done, JSON.stringify(done)).toBe(true);
+      if (openRemaining) {
+        const rest = await call({ method: "POST", url: "/libraries/open", body: { path: f.path } });
+        expect([rest.status, rest.json.mode]).toEqual([200, "read-write"]);
+        await svc!.state.idle();
+      }
+      const before = await readFile(join(f.path, "Backups", "backups-manifest.json"), "utf8");
+      const r = await call({ method: "POST", url: "/libraries/move/delete-old", body: { token: done.result.confirmToken } });
+      expect(r.status, r.body).toBe(200);
+      expect(existsSync(join(f.path, "Backups", studyBackup))).toBe(false);
+      expect(existsSync(join(f.path, "Backups", keptBackup))).toBe(true);
+      return { f, before, studyBackup, keptBackup };
+    };
+    const a = await run(true);
+    expect((await manifestOf(a.f.path)).map((b) => [b.file, b.projectId])).toEqual([[a.keptBackup, a.f.kept]]);
+    await svc!.close();
+    svc = undefined;
+    await rm(tmp, { recursive: true, force: true });
+    tmp = await mkdtemp(join(tmpdir(), "ao-move-finish-"));
+    deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
+    const b = await run(false);
+    expect(await readFile(join(b.f.path, "Backups", "backups-manifest.json"), "utf8")).toBe(b.before);
+    expect((await manifestOf(b.f.path)).map((x) => x.file).sort()).toEqual([b.studyBackup, b.keptBackup].sort());
+  });
+
   it("R590 N3: a moved project's mark removed by hand after the journal recorded it (the reviewer's C): not finished, the words say the app cannot finish it", async () => {
     const f = await splitLibrary();
     moveSeams.crashAfter = "register";

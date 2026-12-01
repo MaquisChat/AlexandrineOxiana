@@ -1597,6 +1597,29 @@ export async function forgetMissingBackups(repo: Repo, files: string[]): Promise
 }
 
 /**
+ * Package-internal (move, R772 M1): after "Delete the old copy" of a split move removed `files` (moved projects' backups)
+ * from this library's Backups/, this library — the one that stayed, open here — forgets them through its own writer: their
+ * manifest entries, only where the file is really absent (forgetMissingBackups), and the state's notes of `projectIds`
+ * (failures, destruction notes and problems, retries, old copies' notes), only of projects this library does not hold.
+ * Owners are kept, as a prune keeps them. In a library this computer does not hold for writing, nothing is written.
+ */
+export async function forgetMovedAwayBackups(repo: Repo, files: string[], projectIds: string[]): Promise<void> {
+  if (repoLibrary(repo).mode !== "read-write") return;
+  await forgetMissingBackups(repo, files);
+  const here = new Set(repo.listProjects().map((p) => p.id));
+  const gone = projectIds.filter((id) => !here.has(id));
+  const isGone = (k: string) => gone.includes(k);
+  const isGoneRetry = (k: string) => gone.some((id) => k.startsWith(`${id}:`));
+  const has = (s: BackupState) =>
+    [s.failures, s.undestroyed, s.destructionProblems, s.oldCopiesUndestroyed].some((x) => Object.keys(x).some(isGone)) || Object.keys(s.retries).some(isGoneRetry);
+  if (!gone.length || !has(await readState(backupsDir(repo)))) return;
+  await withState(repo, (s) => {
+    for (const x of [s.failures, s.undestroyed, s.destructionProblems, s.oldCopiesUndestroyed]) for (const k of Object.keys(x)) if (isGone(k)) delete x[k];
+    for (const k of Object.keys(s.retries)) if (isGoneRetry(k)) delete s.retries[k];
+  });
+}
+
+/**
  * Lists a backup that was just made and recorded. A name is only ever given while no file has it
  * (R138 b), so an entry already under this name is of a backup removed outside the app: replaced.
  */
