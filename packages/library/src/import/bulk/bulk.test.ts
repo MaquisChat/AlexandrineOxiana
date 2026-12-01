@@ -1176,19 +1176,26 @@ describe("review round 1: concurrency and resume (R61)", () => {
    */
   describe("a resumed batch tries its failed items again (FR-654 M3)", () => {
     const book = (key: string, title: string): ScanItem => ({ key, files: [], referenceMetadata: { type: "book", title: { variants: [{ lang: "en", kind: "original", value: title }] } } });
-    /** An adapter whose item B is unreadable with `reasonOf(run)` (none: readable), counting what each run yields. */
-    const flaky = (reasonOf: (run: number) => string | undefined, yielded: string[][]) => {
+    /**
+     * An adapter whose item B is unreadable with `reasonOf(run)` (none: readable), counting what each run yields. It
+     * yields nothing the engine says it passes by (`skip`); with `listings` > 1, a resumed run reads its list again from
+     * the start (as a Zotero Web listing that starts again), asking `skip` again for every key.
+     */
+    const flaky = (reasonOf: (run: number) => string | undefined, yielded: string[][], listings = 1) => {
       let runs = 0;
       const adapter: ImportSourceAdapter = {
         kind: "csl-json",
         location: "synthetic-flaky",
-        async *scan(): AsyncGenerator<ScanItem> {
+        async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
           const n = runs++;
           yielded[n] = [];
           const reason = reasonOf(n);
-          for (const it of [book("A", "Alpha only"), reason ? { key: "B", files: [], unreadable: reason } : book("B", "Beta only"), book("C", "Gamma only")]) {
-            yielded[n]!.push(it.key);
-            yield it;
+          for (let pass = 0; pass < (n === 0 ? 1 : listings); pass++) {
+            for (const it of [book("A", "Alpha only"), reason ? { key: "B", files: [], unreadable: reason } : book("B", "Beta only"), book("C", "Gamma only")]) {
+              if (ctx?.skip?.(it.key)) continue;
+              yielded[n]!.push(it.key);
+              yield it;
+            }
           }
         },
       };
@@ -1238,6 +1245,23 @@ describe("review round 1: concurrency and resume (R61)", () => {
       expect(repo.listSourceIds(p.id)).toHaveLength(2);
       expect((await lines(p)).filter((e) => e.key === "B").map((e) => e.reason)).toEqual(["First reason.", "Second reason."]);
       expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([{ item: "B", reason: "Second reason." }]);
+      // The first run read all three; the resumed run passed A and C by and took up B alone, once.
+      expect(yielded).toEqual([["A", "B", "C"], ["B"]]);
+    });
+
+    it("an item that failed is tried once in a run even where the source asks `skip` for it twice (its list read again)", async () => {
+      const p = await project();
+      const yielded: string[][] = [];
+      const adapter = flaky((n) => (n === 0 ? "First reason." : "Second reason."), yielded, 2);
+      const first = await (await bulk.startBatch(p.id, adapter)).done;
+      await interrupt(p);
+      const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+      expect(again.state).toBe("finished");
+      expect(again.counts.failed).toBe(1);
+      // The second reading of the list asks for B again: it is passed by, since it was tried in this run already.
+      expect(yielded).toEqual([["A", "B", "C"], ["B"]]);
+      expect((await lines(p)).filter((e) => e.key === "B").map((e) => e.reason)).toEqual(["First reason.", "Second reason."]);
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
     });
   });
 
