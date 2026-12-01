@@ -95,6 +95,7 @@ import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOpti
 import { loadPseudonyms, participantCodeOf } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
+import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
@@ -1587,6 +1588,18 @@ export function withProjectQueue<T>(repo: Repo, projectId: string, fn: (ctx: Pro
 export function writeQueueTurn(repo: Repo): <T>(fn: () => Promise<T>) => Promise<T> {
   const core = cores.get(repo)!;
   return <T>(fn: () => Promise<T>) => (core.holdsTurn() ? fn() : core.serial(fn));
+}
+
+/**
+ * R778 I2 (FR-789, FR-780, FR-783): a turn of the write queue for work that reads a SOURCE outside a change (a relink's
+ * copy back from a folder outside the library). `fn` is given the turn's stop — aborted when a lock with a key, the
+ * library's close or "Stop waiting" waits for this turn — and its source reads report their silence to the turn as a
+ * change's do, for `projectId` (`sourceWait()`). Called from inside a turn, `fn` runs there and then.
+ */
+export function sourceReadTurn(repo: Repo, projectId: string): <T>(fn: (stop: AbortSignal | undefined) => Promise<T>) => Promise<T> {
+  const core = cores.get(repo)!;
+  const run = <T>(fn: (stop: AbortSignal | undefined) => Promise<T>) => withSourceWaitReport(core.sourceWaitReport(projectId), () => fn(core.turnStop()));
+  return <T>(fn: (stop: AbortSignal | undefined) => Promise<T>) => (core.holdsTurn() ? run(fn) : core.serial(() => run(fn)));
 }
 
 /** Package-internal (restore): a key in the repo's key ring, if unlocked. */

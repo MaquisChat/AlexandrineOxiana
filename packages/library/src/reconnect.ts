@@ -11,7 +11,9 @@ import { LibraryRelativePath, type Asset } from "@ao/core";
 import { CHUNK_SIZE, HEADER_LEN, TAG_LEN, decryptStream, readKeyId } from "./crypto/format.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
+import { FOLDER_NOT_ANSWERING_TEXT } from "@ao/shared";
 import { copyFileAtomic, isTempNameOf, removeTempFilesIn, tempPathFor } from "./fs/atomic.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, sourceFolderOutstanding } from "./fs/source-stop.js";
 import { listProjectEntries, projectKey, type ProjectEntry } from "./index/changes.js";
 import { readSource } from "./index/load.js";
 import { openIndexChecked, rebuildIndexIfNeeded } from "./index/rebuild.js";
@@ -42,8 +44,8 @@ import {
   removeProjectAttention,
   repoLibrary,
   repoProjectInfo,
+  sourceReadTurn,
   writeProjectAttention,
-  writeQueueTurn,
   type Repo,
 } from "./repo/repo.js";
 import { SimulatedCrash } from "./repo/seams.js";
@@ -1097,7 +1099,6 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
   const placeholderOfSize = (size: number) => found.placeholders.some((c) => c.size === size);
   /** FR-789: missing files found restored, by the time this run's copy had its turn (another relink restored them). */
   let restoredMeanwhile = 0;
-  const inTurn = writeQueueTurn(repo);
 
   for (const f of missing) {
     opts.signal?.throwIfAborted();
@@ -1177,7 +1178,7 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
       const planned = [...(copied.get(f.projectId) ?? []), a.id];
       intent.details = { files: planned.length, assetIds: planned };
       await writeProjectAttention(repo, f.projectId, intent);
-      const placed = await copyBack(lib.root, src.abs, target, mode, verify, inTurn);
+      const placed = await copyBack(lib.root, src.abs, target, mode, verify, sourceReadTurn(repo, f.projectId));
       if (placed === "restored-meanwhile") {
         restoredMeanwhile++;
         continue;
@@ -1213,7 +1214,10 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
       }
     } catch (err) {
       // Its project was locked meanwhile: skipped as a locked project's file is (R35), never a warning (R404).
-      if (isLockedRefusal(err)) result.skipped.push({ path: f.path, reason: "project-locked" });
+      if (isLockedRefusal(err) || (err instanceof SourceAbandonedError && lockedOwn(err, f.projectId))) result.skipped.push({ path: f.path, reason: "project-locked" });
+      // R778 I2: its copy was let go under the write queue's stop (or its folder has a read let go and not yet answered):
+      // nothing was copied; said as an attach says it.
+      else if (err instanceof SourceAbandonedError || err instanceof SourceFolderNotAnsweringError) result.warnings.push(`${f.path}: ${FOLDER_NOT_ANSWERING_TEXT}`);
       else result.warnings.push(`${f.path}: ${msg(err)}`);
     }
   }
@@ -1251,6 +1255,11 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
     await removeProjectAttention(repo, projectId, intent.id).catch(() => {});
   }
   return result;
+}
+
+/** R778 I2: a copy let go because its OWN project was locked (an encrypted project's lock): "project-locked", as attach. */
+function lockedOwn(err: SourceAbandonedError, projectId: string): boolean {
+  return err.reason instanceof ProjectLockedError && err.reason.projectId === projectId;
 }
 
 /** Test seams (not exported from the package). */
@@ -1311,6 +1320,15 @@ async function removeStagedLeftovers(target: string): Promise<void> {
  * at once: a target that another relink restored meanwhile with the right content is `restored-meanwhile`. Relink as
  * a whole is not one turn: it searches and hashes a folder of any size, and its audit events and linked updates take
  * turns of their own (the queue is not re-entrant). The target's leftovers are removed before and after the copy.
+ *
+ * R778 I2 (FR-780, FR-783): `src` lies outside the library, and the turn holds the library-wide queue, so the copy obeys
+ * the queue's rules for a drive that stops answering, as an attach's copy does. A stop asked before the copy (a lock
+ * with a key, the library's close) lets go at once, before anything of `src` is read; a folder with a read let go and
+ * not yet answered is not read again. Inside the copy, once a stop has been asked, it is given up after `src` has
+ * given nothing for SOURCE_STALL_MS; before any stop nothing is given up, and a source that answers is never cut. A
+ * silence of SOURCE_STALL_MS is reported to the turn (`sourceWait()`), and "Stop waiting" asks the turn to end. A copy
+ * let go rejects with SourceAbandonedError and leaves nothing (the staged name and the leftovers are removed). The
+ * verify reads the staged copy on the library's own disk: not a source, no stop (as the copy's own write, R735 3).
  */
 async function copyBack(
   root: string,
@@ -1318,10 +1336,10 @@ async function copyBack(
   target: string,
   mode: number | undefined,
   verify: (staged: string) => Promise<boolean>,
-  inTurn: <T>(fn: () => Promise<T>) => Promise<T>,
+  inTurn: <T>(fn: (stop: AbortSignal | undefined) => Promise<T>) => Promise<T>,
 ): Promise<"ok" | "ok-mode-not-set" | "verify-failed" | "target-exists" | "restored-meanwhile"> {
   relinkSeams.awaitingTurn?.(target);
-  return inTurn(async () => {
+  return inTurn(async (stop) => {
     if (await pathExists(target)) return (await verify(target)) ? "restored-meanwhile" : "target-exists";
     await assertContained(root, target);
     await fsp.mkdir(dirname(target), { recursive: true });
@@ -1330,7 +1348,10 @@ async function copyBack(
     const staged = tempPathFor(target);
     try {
       await relinkSeams.beforeCopy?.(src, target);
-      await copyFileAtomic(src, staged, mode === undefined ? {} : { mode });
+      // Before anything of `src` is read: a stop already asked lets go at once; a folder not answering is not read again.
+      if (stop?.aborted) throw new SourceAbandonedError(stop.reason, "copy");
+      if (sourceFolderOutstanding(src)) throw new SourceFolderNotAnsweringError();
+      await copyFileAtomic(src, staged, { ...(mode === undefined ? {} : { mode }), ...(stop ? { stop } : {}) });
       if (!(await verify(staged))) return "verify-failed";
       try {
         if (relinkSeams.noHardLinks) throw Object.assign(new Error("hard links not supported (simulated)"), { code: "EPERM" });
