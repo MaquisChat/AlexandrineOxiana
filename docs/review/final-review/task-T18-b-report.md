@@ -65,3 +65,29 @@ None open. N1 below was ruled by the coordinator (R705: mend the stand-in) and i
 - `node --test scripts/mac-targets.test.mjs` (apps/desktop): pass 12, fail 0
 - `pnpm test:scripts`: tests 87, pass 87, fail 0
 - `git status --short`: empty
+
+## Fix round (review READY, six Minors, all ruled to be mended) — commit 1604bd4
+- **M1.** I read the whole of `apps/desktop/scripts/build-macos.test.mjs`. It imports only Node built-ins and `build-macos.mjs`, `node-release.mjs` and `build-common.mjs`, which also import only built-ins. It reads files that are in the repository (`paths.rs`, `Info.plist`, the constraints files, the workflow, `pins.json`), writes only under `os.tmpdir()`, makes symlinks (fine on Linux), and makes fake Mach-O files in memory. The only things it needs from the machine are `bash` and `jq`, for the FR-777 test. GitHub's `ubuntu-24.04` image, which `ci.yml` uses for `test:scripts`, has both: jq is preinstalled on GitHub's Ubuntu images. It needs no network, no macOS tool and no build output. So I added it to the root `test:scripts` in `package.json:13`. That run went from 87 to 123 tests.
+- **M2.** In the FR-777 test (`build-macos.test.mjs:583`), the step now runs with `PATH` set to the fake `bin` folder only. That folder holds the fake `sw_vers`, the fake `xcodebuild` (or none, for the "missing" case) and a symlink to the real `jq`. bash is spawned by its absolute path, and the fake tool writes its marker with `: >` rather than `touch`. The architecture comes from the real `uname -m`: `aarch64` or `arm64` gives `arm64`, anything else `x64`. **One more change, and why:** the step compares `uname -m` with `arm64`, but on Linux on ARM `uname -m` says `aarch64`. A link to the real `uname` would therefore fail the step's own machine check. So `uname` in the fake folder is a fake that answers as a Mac of this machine's kind would (`arm64` or `x86_64`). The test asserts that answer in the printed line. The test still fails on the old line: the fake writes to a closed pipe.
+- **M3.** Added these cases, each with the worker's answer today:
+  - TOOL_NOT_INSTALLED before PRIVATE: "Private video. Postprocessing: ffprobe and ffmpeg not found"
+  - PRIVATE before GEO_BLOCKED: "This account is private and not available in your country"
+  - GEO_BLOCKED before RATE_LIMITED: "… not made this video available in your country. HTTP Error 429 …"
+  - RATE_LIMITED before LOGIN_REQUIRED: "HTTP Error 429 … Use --cookies-from-browser or --cookies for the authentication."
+  - LOGIN_REQUIRED before DISK_FULL: "Sign in to confirm you're not a bot; … No space left on device"
+  - a bare "[Errno 8] nodename nor servname provided, or not known" (NETWORK_LOST)
+
+  The stand-in answers all of them as the worker does, so there is no new disagreement.
+- **M4.** "(constructed)" now ends the `why` of 58 existing cases and of the 6 new M3 cases. Unmarked cases are the texts of the worker's own tests (`test_map_error`, `test_map_error_gallery_dl_http_answers_and_fragments`, the two single cases, and `[Errno 54] … Giving up after 3 retries` from the partial-download test) and four lines of real yt-dlp or YouTube wording: "Sign in to confirm your age …", "… account associated with this video has been terminated.", "Unsupported URL", and the new geo text. I added yt-dlp's own geo text as a real case: "This video is not available from your location due to geo restriction. You might want to use a VPN or a proxy server (with --proxy) to workaround." (GEO_BLOCKED, found only through "geo restrict"). The R705 cases with `\r` are marked constructed.
+- **M5.** `download-error-cases.test.ts` now uses `it.each(CASES)("$why", …)`: one test per case.
+- **M6.** I checked mechanically that all 34 entries of `WORKER_CASES` are in the shared file with the same code. One was missing: the "abc" text of "Video unavailable. This video has been removed by the uploader" (only the "x" one was there). It is now added, with the same code. **I chose to delete** the copied table and its test, `testing.test.ts` › "the stand-in worker mirrors the real one (R674 B)" › "the stand-in names failures as the worker does". The shared test runs exactly the same assertion, `mapError(stderr)` equals the code, over a set that now contains every one of those texts. A comment in its place points to the shared file. The unused `mapError` import is removed. **Existing test changed, by this ruling:** that test is removed, and nothing it asserted is lost.
+- The shared file now has 103 cases.
+
+Runs (fix round, each alone at `nice -n 10`):
+- `pytest tests/test_download_error_cases.py -q`: 105 passed
+- `vitest run src/capture/download-error-cases.test.ts`: Tests 105 passed (105)
+- `vitest run src/capture/testing.test.ts`: Tests 6 passed (6)
+- `node --test scripts/build-macos.test.mjs`: tests 36, pass 36, fail 0
+- `pnpm test:scripts`: tests 123, pass 123, fail 0
+- `pnpm --filter @ao/library typecheck`: no errors
+- `git status --short`: empty
