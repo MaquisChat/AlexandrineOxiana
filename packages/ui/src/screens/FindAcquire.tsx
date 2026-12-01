@@ -281,16 +281,23 @@ function stampOrder(a: FindEntryView, b: FindEntryView): number {
 }
 
 /**
- * FR-734 (R516): the start through the sign-in window that is current for an entry on this page — one id per start,
- * 16 random bytes as hex from `crypto.getRandomValues` (as Library.tsx's attach id), set at the start's answer and
- * kept across the screen's leaving and opening again (module scope). The service's cancel names only the entry, so a
- * press's own cancel (the window not opened, or opened after its row left) is sent only while its start is still the
- * entry's current one: a newer start of the same entry (the screen left and opened again meanwhile) is never undone by
- * an older press's late cancel. The researcher's own "Cancel" is not such a cancel.
+ * FR-734 (R516, R767): the presses of a start through the sign-in window, per entry on this page, kept across the
+ * screen's leaving and opening again (module scope). The service's cancel names only the entry, so a press's own cancel
+ * (the window not opened, or opened after its row left) must never undo a newer start of the same entry. Each press is
+ * numbered AT THE PRESS; `pending` holds the presses whose start has no answer yet (settled at the answer or the
+ * refusal), `answered` the newest press whose start was answered (an older press's late answer never lowers it). A press
+ * about to send its cancel first waits until every newer press has its start's answer: if a newer start was answered it
+ * sends nothing; if every newer start was refused (R510 I1, "busy") it sends the cancel. The researcher's own "Cancel"
+ * and the window closed are not such cancels.
  */
-const currentStarts = new Map<string, string>();
+interface StartPresses {
+  last: number;
+  answered: number;
+  pending: Map<number, Promise<void>>;
+  inFlight: number;
+}
+const startPresses = new Map<string, StartPresses>();
 const startKey = (projectId: string, entryId: string) => `${projectId}\u0000${entryId}`;
-const newStartId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** The service's own sentence for a refusal (plain words, never what was typed), or a fallback. */
 const sentenceOf = (err: unknown, fallback: string): string => (err instanceof ApiClientError && err.message ? err.message : fallback);
@@ -1859,19 +1866,39 @@ function ProjectQueue(props: {
     handedOverRows.current.delete(e.id);
     const g = gen.current;
     const live = () => alive.current && g === gen.current;
+    // FR-734 (R767): this press's number is taken now, at the press; its start is pending until answered or refused.
     const key = startKey(projectId, e.id);
-    const startId = newStartId();
+    const presses = startPresses.get(key) ?? { last: 0, answered: 0, pending: new Map<number, Promise<void>>(), inFlight: 0 };
+    startPresses.set(key, presses);
+    const seq = ++presses.last;
+    presses.inFlight += 1;
+    let settle!: () => void;
+    presses.pending.set(seq, new Promise<void>((r) => (settle = r)));
+    const startSettled = () => {
+      presses.pending.delete(seq);
+      settle();
+    };
+    /** True when a newer press of this entry had its start answered — waiting first for every newer start still out. */
+    const newerAnswered = async (): Promise<boolean> => {
+      for (;;) {
+        const out = [...presses.pending].filter(([n]) => n > seq).map(([, p]) => p);
+        if (out.length === 0) return presses.answered > seq;
+        await Promise.all(out);
+      }
+    };
     try {
       let got: Partial<FindLibraryStartResponse> | FindBrowserStartResponse;
       try {
         got = how.kind === "link" ? await libApi.linkStart(projectId, e.id, how.url) : how.kind === "browser" ? await libApi.browserStart(projectId, e.id) : await libApi.start(projectId, e.id);
       } catch (err) {
+        startSettled();
         if (!live() || refused(err)) return;
         setErrorFor(e.id, sentenceOf(err, "That could not be done. Try again."));
         return;
       }
-      // FR-734: from its answer on, this start is the entry's current one (a newer start's answer replaces it).
-      currentStarts.set(key, startId);
+      // FR-734 (R767): this start was answered; it is the entry's current one unless a newer press's start already was.
+      presses.answered = Math.max(presses.answered, seq);
+      startSettled();
       const address = typeof got?.url === "string" ? got.url : "";
       let ticket = "";
       let opened = false;
@@ -1926,9 +1953,11 @@ function ProjectQueue(props: {
       }
       // Not opened (refused twice, failed, or no answer in time): the page forgets the ticket, and the entry goes back.
       if (ticket && libTicket.current?.ticket === ticket) libTicket.current = null;
-      // FR-734: a newer start of the entry (made after the screen was left and opened again) is not this press's to
-      // cancel; its own ticket ended before that start could be made (the service holds one at a time).
-      if (currentStarts.get(key) !== startId) return;
+      // FR-734 (R767): a newer start of the entry (pressed after the screen was left and opened again) is not this
+      // press's to cancel: wait for every newer start's answer; one answered → nothing is sent (its own ticket ended
+      // before that start could be made: the service holds one at a time); all refused → this start is still the one
+      // the service holds, and it is cancelled (R510 I1).
+      if (await newerAnswered()) return;
       try {
         const back = await libApi.cancel(projectId, e.id);
         if (!live()) return;
@@ -1946,7 +1975,9 @@ function ProjectQueue(props: {
         if (how.kind === "browser" && !ended) setNoteFor(e.id, { text: FIND_TEXT.browserNotOpenedStillWaiting, whileWaiting: true });
       }
     } finally {
-      if (currentStarts.get(key) === startId) currentStarts.delete(key);
+      startSettled();
+      presses.inFlight -= 1;
+      if (presses.inFlight === 0 && startPresses.get(key) === presses) startPresses.delete(key);
       acting.current.delete(e.id);
       if (alive.current) setBusyFor(e.id, undefined);
     }

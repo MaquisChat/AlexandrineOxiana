@@ -3877,6 +3877,142 @@ describe("FindAcquire: Get through my library (F18b; R340)", () => {
       });
     }
 
+    // ---- FR-734 (R767): a press's sequence is fixed at the press, not at its start's answer ----
+
+    /** The service's starts, each answered as `answer(n)` says (n counts from 1); a start records the wait at once. */
+    function holdStarts(answer: (n: number) => Promise<Response | "ticket">) {
+      let n = 0;
+      server.use(
+        http.post(url("/projects/:id/find/:eid/library/start"), async ({ params }) => {
+          const k = ++n;
+          const v = current.find((x) => x.id === params.eid)!;
+          becomes(later(v, { state: "waiting-sign-in", library: undefined }));
+          const r = await answer(k);
+          return r === "ticket" ? HttpResponse.json({ url: LIB_URL, ticket: k === 1 ? TICKET : SECOND }) : r;
+        }),
+      );
+    }
+
+    it("FR-734 (R767): the first open held, the screen left and opened again, Cancel, a start again whose answer is held; the first open then answers, then the second start: one cancel in all, and the new start waits", async () => {
+      const e = serveOne("pressed again");
+      const second = held<void>();
+      onTestFinished(() => second.release());
+      holdStarts(async (n) => {
+        if (n === 2) await second.p;
+        return "ticket";
+      });
+      const answer = held<boolean>();
+      onTestFinished(() => answer.release(false));
+      const shell = fake.shell!;
+      shell.openLibraryWindow.mockReturnValueOnce(answer.p).mockResolvedValue(true);
+      // The shell's report of the first window's closing is not this test's: on the page opened again it is taken for
+      // the one waiting row (R342 d) and cancels by its own path (windowClosed), which this mend does not touch.
+      shell.closeLibraryWindow.mockImplementation(async () => {});
+      const first = show();
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      fireEvent.click(btn("pressed again", "Get through my library"));
+      await waitFor(() => expect(shell.openLibraryWindow).toHaveBeenCalledTimes(1));
+      first.unmount();
+      show();
+      await waitFor(() => expect(stateOf("pressed again")).toBe("Waiting for you in the sign-in window"));
+      fireEvent.click(btn("pressed again", "Cancel"));
+      await waitFor(() => expect(stateOf("pressed again")).toBe("No open copy"));
+      await waitFor(() => expect(btn("pressed again", "Get through my library").getAttribute("aria-busy")).toBeNull());
+      fireEvent.click(btn("pressed again", "Get through my library"));
+      await waitFor(() => expect(posts("/library/start")).toHaveLength(2));
+      // The second start is out (the service has recorded it); the first open now answers that it opened the window.
+      act(() => answer.release(true));
+      await waitFor(() => expect(shell.closeLibraryWindow.mock.calls.some((c) => c[0] === TICKET)).toBe(true));
+      await quiet();
+      expect(posts("/library/cancel")).toHaveLength(1);
+      act(() => second.release());
+      await waitFor(() => expect(shell.openLibraryWindow).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(stateOf("pressed again")).toBe("Waiting for you in the sign-in window"));
+      await quiet();
+      expect(posts("/library/cancel")).toHaveLength(1);
+      expect(now(e).state).toBe("waiting-sign-in");
+      expect(shell.openLibraryWindow.mock.calls[1]![0]).toBe(SECOND);
+      expect(shell.closeLibraryWindow.mock.calls.some((c) => c[0] === SECOND)).toBe(false);
+    });
+
+    it("FR-734 (R767): the first press's own start answers late, after the second start was answered: its cancel is not sent; the second open then does not open, and ITS cancel is sent", async () => {
+      const e = serveOne("answered late");
+      const firstStart = held<void>();
+      onTestFinished(() => firstStart.release());
+      holdStarts(async (n) => {
+        if (n === 1) await firstStart.p;
+        return "ticket";
+      });
+      const open2 = held<boolean>();
+      onTestFinished(() => open2.release(false));
+      const shell = fake.shell!;
+      shell.openLibraryWindow.mockReturnValueOnce(open2.p).mockResolvedValue(false);
+      const first = show();
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      fireEvent.click(btn("answered late", "Get through my library"));
+      await waitFor(() => expect(posts("/library/start")).toHaveLength(1));
+      first.unmount();
+      show();
+      await waitFor(() => expect(stateOf("answered late")).toBe("Waiting for you in the sign-in window"));
+      fireEvent.click(btn("answered late", "Cancel"));
+      await waitFor(() => expect(stateOf("answered late")).toBe("No open copy"));
+      await waitFor(() => expect(btn("answered late", "Get through my library").getAttribute("aria-busy")).toBeNull());
+      fireEvent.click(btn("answered late", "Get through my library"));
+      // The second start answered: its open is out.
+      await waitFor(() => expect(shell.openLibraryWindow).toHaveBeenCalledTimes(1));
+      expect(shell.openLibraryWindow.mock.calls[0]![0]).toBe(SECOND);
+      // Now the first press's own start answers (its screen is gone: no window, and its cancel is not this entry's now).
+      act(() => firstStart.release());
+      await quiet();
+      expect(posts("/library/cancel")).toHaveLength(1);
+      expect(now(e).state).toBe("waiting-sign-in");
+      // The second open does not open (refused, and refused again): its own cancel is sent (R510 I1).
+      act(() => open2.release(false));
+      await waitFor(() => expect(posts("/library/cancel")).toHaveLength(2));
+      await waitFor(() => expect(stateOf("answered late")).toBe("No open copy"));
+      expect(now(e).state).toBe("no-open-copy");
+      expect(shell.openLibraryWindow).toHaveBeenCalledTimes(2);
+    });
+
+    it("FR-734 (R767), R510 I1: every newer start refused: the older press's cancel waits for that refusal, and is then sent", async () => {
+      serveOne("refused anew");
+      const second = held<void>();
+      onTestFinished(() => second.release());
+      holdStarts(async (n) => {
+        if (n === 1) return "ticket";
+        await second.p;
+        return refusal(409, "CONFLICT", FIND_LIBRARY_TEXT.busy, "library-busy");
+      });
+      const answer = held<boolean>();
+      onTestFinished(() => answer.release(false));
+      const shell = fake.shell!;
+      shell.openLibraryWindow.mockReturnValueOnce(answer.p).mockResolvedValue(true);
+      // The shell's report of the first window's closing is not this test's: on the page opened again it is taken for
+      // the one waiting row (R342 d) and cancels by its own path (windowClosed), which this mend does not touch.
+      shell.closeLibraryWindow.mockImplementation(async () => {});
+      const first = show();
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      fireEvent.click(btn("refused anew", "Get through my library"));
+      await waitFor(() => expect(shell.openLibraryWindow).toHaveBeenCalledTimes(1));
+      first.unmount();
+      show();
+      await waitFor(() => expect(stateOf("refused anew")).toBe("Waiting for you in the sign-in window"));
+      fireEvent.click(btn("refused anew", "Cancel"));
+      await waitFor(() => expect(stateOf("refused anew")).toBe("No open copy"));
+      await waitFor(() => expect(btn("refused anew", "Get through my library").getAttribute("aria-busy")).toBeNull());
+      fireEvent.click(btn("refused anew", "Get through my library"));
+      await waitFor(() => expect(posts("/library/start")).toHaveLength(2));
+      act(() => answer.release(true));
+      await waitFor(() => expect(shell.closeLibraryWindow.mock.calls.some((c) => c[0] === TICKET)).toBe(true));
+      // While the newer start is out, the older press sends nothing.
+      await quiet();
+      expect(posts("/library/cancel")).toHaveLength(1);
+      // The newer start is refused: the older press's cancel is sent.
+      act(() => second.release());
+      await waitFor(() => expect(posts("/library/cancel")).toHaveLength(2));
+      await waitFor(() => expect(row("refused anew").textContent).toContain(FIND_LIBRARY_TEXT.busy));
+    });
+
     it("FR-734 (2), the reverse: a row still on the screen when the shell answers that it opened the window keeps its window (no close), and waits", async () => {
       const e = serveOne("stays meanwhile");
       const answer = held<boolean>();
