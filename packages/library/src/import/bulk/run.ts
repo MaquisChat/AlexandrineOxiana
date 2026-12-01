@@ -104,7 +104,7 @@ import {
   recoveryPendingProjects,
 } from "../../repo/repo.js";
 import { activeTemp } from "../../tmp-registry.js";
-import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
 import { LOCATION_REASON, MANUAL_UPLOAD_CATEGORY, candidateKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
 import { pendingFor, planProxies, proxyQueueFor, type ProxyPlan, type ProxyQueue } from "../proxies.js";
@@ -195,6 +195,27 @@ async function refuseLibrarySource(repo: Repo, adapter: ImportSourceAdapter): Pr
   } else if (FILE_KINDS.has(adapter.kind)) {
     if (await insideLibrary(adapter.location, repoLibrary(repo))) throw new BatchRefusedError(IN_LIBRARY_TEXT.importFile);
   }
+}
+
+/**
+ * FR-780 (R724 I2): the folders a batch reads from — the adapter's roots (R67) and its own folder (the folder a folder
+ * kind reads, the folder of a file kind's export file). A Zotero Web batch has none.
+ */
+function sourceFolders(adapter: ImportSourceAdapter): string[] {
+  const own = FOLDER_KINDS.has(adapter.kind)
+    ? [adapter.kind === "zotero-local" ? adapter.location.replace(ZOTERO_LIBRARY_SUFFIX, "") : adapter.location]
+    : FILE_KINDS.has(adapter.kind)
+      ? [dirname(resolve(adapter.location))]
+      : [];
+  return [...(adapter.roots ?? []), ...own];
+}
+
+/**
+ * FR-780 (R724 I2): a read of a file under one of the batch's folders was given up and has not answered yet. Such a
+ * batch touches nothing of those folders (on a stalled drive its listing or open would hang): it stops at once, resumable.
+ */
+function sourceFoldersNotAnswering(adapter: ImportSourceAdapter): boolean {
+  return sourceFolders(adapter).some((f) => sourceReadsOutstandingUnder(f) !== undefined);
 }
 
 /**
@@ -977,6 +998,9 @@ class Run {
     delete this.rec.stopCause;
     unsavedStops.delete(this.rec.id);
     try {
+      // FR-780 (R724 I2): before the adapter is asked for anything (its count, its scan): a folder of the batch with a read
+      // still outstanding is not touched; the batch stops at once with its sentence (ruling 5), resumable.
+      if (sourceFoldersNotAnswering(this.adapter)) throw new SourceFolderNotAnsweringError();
       const dedupe = new BatchDedupe(this.deps.index.db, this.projectId, (id) => hasSource(this.repo, this.projectId, id));
       this.dedupe = dedupe;
       // FR-769 (R641 A1): the project's lock ends this run's lookups at once (nothing more is sent for it); the run then
@@ -2773,7 +2797,9 @@ export async function resumeBatch(deps: BulkImportDeps, projectId: string, batch
     if (rec.source.kind === "profile-capture") throw new BatchRefusedError("Profile captures are resumed by capturing the profile again.");
     const source = adapter ?? adapterFor(rec.source.kind, rec.source.location, rec.adapterOptions);
     if (!source) throw new BatchRefusedError("The source of this import is needed to resume it.");
-    await refuseLibrarySource(deps.repo, source);
+    // FR-780 (R724 I2): a source folder with a read still outstanding is not touched (not even its realpath for this check):
+    // the run stops at once, before it reads anything, with its sentence.
+    if (!sourceFoldersNotAnswering(source)) await refuseLibrarySource(deps.repo, source);
     const governance = await preflight(deps.repo, projectId, rec.source.kind, rec.options);
     await preflightDeleted(deps.repo, projectId, source, rec.options);
     if (rec.fieldwork) {

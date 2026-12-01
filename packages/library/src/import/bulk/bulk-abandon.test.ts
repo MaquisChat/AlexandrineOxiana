@@ -12,7 +12,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ImportOptionsInput, Project } from "@ao/core";
 import { buildCameraTiff, buildPdf } from "../../../../../tests/fixtures/generate.mjs";
 import { buildCalibreLibrary } from "../../../tests/fixtures/refman/calibre.mjs";
@@ -35,6 +35,24 @@ import { zoteroLocalAdapter } from "../zotero-local.js";
 import { batchDirs, readJournal } from "./batch.js";
 import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter } from "./index.js";
 import { folderListing } from "./scan-read.js";
+
+/**
+ * R724 I2: the real file-system calls this process makes (the library's own modules; a dependency that opens a file
+ * itself is not seen), recorded while `fsCalls.on` — every call passes through unchanged.
+ */
+const fsCalls = vi.hoisted(() => ({ on: false, made: [] as string[] }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const out: Record<string, unknown> = { ...real };
+  for (const name of ["access", "lstat", "open", "opendir", "readFile", "readdir", "realpath", "stat"] as const) {
+    const fn = real[name] as (...a: unknown[]) => unknown;
+    out[name] = (...a: unknown[]) => {
+      if (fsCalls.on) fsCalls.made.push(`${name} ${String(a[0])}`);
+      return fn(...a);
+    };
+  }
+  return { ...out, default: out };
+});
 
 const PASS = "pw";
 const GOV = `identifiability:
@@ -718,5 +736,49 @@ processing:
     const again = await within((await resume(p, h.batchId)).done, 60_000, "the resumed batch");
     expect(again.state).toBe("finished");
     expect(again.counts.created + again.counts.needsReview).toBe(3);
+  }, 120_000);
+});
+
+/**
+ * R724 I2: a resumed batch whose folder has a read still outstanding touches NOTHING of that folder (on a stalled drive
+ * its listing or the open of the very file would hang before any check could stop it): it stops at once with ruling 5's
+ * sentence, resumable. Counted on the real file-system calls, not on the seam.
+ */
+describe("a resume does not touch a folder with an outstanding read (R724 I2)", () => {
+  it("a resume while the folder's hash is outstanding makes no file-system call under the folder and stops with the sentence; after the read settles, a resume imports everything once", async () => {
+    const p = await project();
+    const { dir, files } = await pdfFolder();
+    const hold = holdAt("hash", files[0]!);
+    const h = await start(p, dir);
+    await within(hold.reached, 30_000, "the hash to be held");
+    h.cancel();
+    expect((await within(h.done, 30_000, "the cancel")).state).toBe("cancelled");
+    expect(sourceReadsOutstandingUnder(dir)).toBeDefined();
+
+    fsCalls.made = [];
+    fsCalls.on = true;
+    let r;
+    try {
+      r = await within((await resume(p, h.batchId)).done, 30_000, "the resumed batch to stop");
+    } finally {
+      fsCalls.on = false;
+    }
+    const underDir = fsCalls.made.filter((c) => c.slice(c.indexOf(" ") + 1) === dir || c.slice(c.indexOf(" ") + 1).startsWith(`${dir}${sep}`));
+    expect(underDir).toEqual([]);
+    expect(fsCalls.made.length).toBeGreaterThan(0); // the instrument saw the library's own calls
+    expect(hold.released()).toBe(false);
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(FOLDER_SENTENCE);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+
+    hold.release();
+    await within(sourceReadsOutstandingUnder(dir) ?? Promise.resolve(), 30_000, "the abandoned hash to settle");
+    const again = await within((await resume(p, h.batchId)).done, 60_000, "the batch resumed again");
+    expect(again.state).toBe("finished");
+    expect(again.counts.created + again.counts.needsReview).toBe(3);
+    const keys = await journalKeys(p);
+    expect([...keys].sort()).toEqual(["000-alpha.pdf", "001-beta.pdf", "002-gamma.pdf"]);
+    expect((await bulk.batchReport(p.id, h.batchId)).notes).not.toContain(FOLDER_SENTENCE);
   }, 120_000);
 });
