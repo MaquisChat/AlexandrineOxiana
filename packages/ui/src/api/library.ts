@@ -440,8 +440,14 @@ export function libraryApi(client: ApiClient) {
         }),
       get: (pid: string, sid: string, opts: { signal?: AbortSignal } = {}) => r<SourceFile>("GET", `${proj(pid)}/sources/${seg(sid)}`, opts.signal ? { signal: opts.signal } : {}),
       update: (pid: string, sid: string, patch: SourcePatch) => r<SourceFile>("PATCH", `${proj(pid)}/sources/${seg(sid)}`, { body: patch }),
-      attach: async (pid: string, paths: string[], toSourceId?: string) =>
-        (await r<{ items: AttachOutcome[] }>("POST", `${proj(pid)}/attach`, { body: { paths, ...(toSourceId ? { toSourceId } : {}) } })).items,
+      /** `attachId` (FR-783): the page's own id for this attach, so that `stopAttach` can stop it. */
+      attach: async (pid: string, paths: string[], toSourceId?: string, attachId?: string) =>
+        (await r<{ items: AttachOutcome[] }>("POST", `${proj(pid)}/attach`, { body: { paths, ...(toSourceId ? { toSourceId } : {}), ...(attachId ? { attachId } : {}) } })).items,
+      /**
+       * FR-783 ("Stop attaching"): asks the attach with this id to stop. Its own request then answers file by file; a file
+       * let go by the stop is `cancelled` with no reason. `stopped: false` when the service knows no running attach by it.
+       */
+      stopAttach: (pid: string, attachId: string) => r<{ stopped: boolean }>("POST", `${proj(pid)}/attach/stop`, { body: { attachId } }),
     },
     /** The project's whole review queue (Task 67): how many entries wait (only the total is asked for). */
     reviewQueue: {
