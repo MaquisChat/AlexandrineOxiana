@@ -706,6 +706,37 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     await until(() => events.filter((e) => e.type === "library.state").length > statesBefore, 20_000, "the state to be published");
     for (const spy of started) expect(spy).not.toHaveBeenCalled();
   }, 60_000);
+
+  it("R796 (T5's second look): the folder goes during a move that is then not made: the move's paused imports and stopped work are not started on the gone session; they wait for the reopen at this place", async () => {
+    await svc!.close();
+    let entered!: () => void;
+    const inMove = new Promise<void>((r) => (entered = r));
+    let fail!: () => void;
+    const gate = new Promise<void>((r) => (fail = r));
+    letGoBeforeClose.push(() => fail());
+    onTestFinished(() => fail());
+    svc = await start({
+      beforeExecuteMove: async () => {
+        entered();
+        await gate;
+        throw new Error("the destination went away");
+      },
+    });
+    const path = await newLibrary();
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved here"), attempt: "a1" } });
+    await within(inMove, 20_000, "the move to start copying");
+    await answers(ENOENT, 2);
+    await goneSettled();
+    const resumed = vi.spyOn(svc!.state, "resumeBatches");
+    const restarted = vi.spyOn(svc!.state, "restartStoppedWork");
+    fail();
+    const lines = (await within(moving, 30_000, "the move's answer")).body;
+    expect(lines).toContain("error");
+    expect(resumed).not.toHaveBeenCalled();
+    expect(restarted).not.toHaveBeenCalled();
+    // Kept for the library opened again at this place (where `activate` resumes them and restarts the stopped work).
+    expect(pendingResume()).toEqual({ root: path, batches: [] });
+  }, 60_000);
 });
 
 // ---- a download run cut when the folder goes (the media worker's in-process stand-in, as downloads-routes.test.ts) ----

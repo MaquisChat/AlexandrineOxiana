@@ -12,7 +12,7 @@
  * `watchLibraryFolder` with a manual clock and a `stat` that asks the real file system (or answers what the test says).
  * No real timer drives a product wait; every hold is let go in `onTestFinished` and before `afterEach` closes anything.
  */
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat as fsStat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat as fsStat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpRequest, type IncomingMessage } from "node:http";
@@ -632,5 +632,166 @@ describe("the same library back in its place is opened again (FR-795, R759 1, 7)
     expect(stateOf()).not.toHaveProperty("libraryFolder");
     // The first library was not opened again: no lock of this computer's is left in its folder.
     await expect(fsStat(join(path, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, 90_000);
+});
+
+describe("what T6's review found, mended (R796 ruling 20)", () => {
+  it("I2: GET /libraries during the quiet close names the library as current, read-only and offline; Minor 5: a switch asked then has not answered after a request served later", async () => {
+    const path = await newLibrary();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    const away = await goAway(path);
+    const realClose = old.close.bind(old);
+    const g = gateOf();
+    vi.spyOn(old, "close").mockImplementation(async (o) => {
+      await g.wait();
+      return realClose(o);
+    });
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the quiet close");
+    expect(svc!.state.session).toBeUndefined();
+    const r = await call({ url: "/libraries" });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.current).toEqual({ libraryId: id, name: LIB_NAME, mode: "read-only", readOnlyReason: "offline" });
+    expect(r.json).not.toHaveProperty("notFound");
+    expect(r.json).not.toHaveProperty("reopening");
+    // "Switch library" during the quiet close: its close waits for the quiet close it takes over.
+    const closes = vi.spyOn(svc!.state, "closeLibrary");
+    let settled = false;
+    const opening = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Second shelf"), name: "Second" } }).finally(() => (settled = true));
+    await until(() => closes.mock.calls.some((c) => c[0] === undefined || c[0]?.quiet !== true), 20_000, "the switch's close");
+    // A request asked after the switch's close began has been served, and the switch has still not answered.
+    expect((await call({ url: "/libraries" })).status).toBe(200);
+    expect(settled).toBe(false);
+    g.open();
+    expect((await within(opening, 30_000, "the switch")).status).toBe(200);
+    await backSettled();
+    expect(svc!.state.session!.lib.root).toBe(join(tmp, "Second shelf"));
+  }, 90_000);
+
+  it("Minor 2: the read of library.json when the folder answers again is bounded at 10 s; a read that does not answer is no verdict, and a later answer reads again", async () => {
+    await svc!.close();
+    const reads: string[] = [];
+    const timers: Array<{ fire: () => void; ms: number; cancelled: boolean }> = [];
+    let hang = true;
+    let unhang!: () => void;
+    const hung = new Promise<never>((_, rej) => (unhang = () => rej(new Error("let go at the test's end"))));
+    hung.catch(() => {});
+    onTestFinished(() => unhang());
+    letGoBeforeClose.push(() => unhang());
+    svc = await start({
+      folderGone: {
+        readLibraryJson: (p) => {
+          reads.push(p);
+          return hang ? hung : readFile(p, "utf8");
+        },
+        readTimer: (fire, ms) => {
+          const t = { fire, ms, cancelled: false };
+          timers.push(t);
+          return () => void (t.cancelled = true);
+        },
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    await rename(away, path);
+    await answers("real", 1);
+    await until(() => reads.length === 1, 20_000, "the read of library.json");
+    expect(timers.map((t) => t.ms)).toEqual([10_000]);
+    // While it hangs, further answers do not read again, and nothing is reopened.
+    await answers("real", 2);
+    expect(reads).toHaveLength(1);
+    expect(svc.state.folderBackRunning()).toBe(false);
+    expect(svc.state.session!.lib).toBe(old);
+    // The bound: no verdict; the next answer reads again (now answering), and the library is opened again.
+    hang = false;
+    timers[0]!.fire();
+    await turns();
+    await answers("real", 1);
+    await until(() => svc!.state.session?.lib !== old || svc!.state.folderBackRunning(), 20_000, "the reopen to begin");
+    await backSettled();
+    expect(reads).toHaveLength(2);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    // A read that answered in time cancels its bound.
+    expect(timers.at(-1)!.cancelled).toBe(true);
+  }, 90_000);
+
+  it("Minor 3: the quiet close publishes no library.state, to its end: none from the going until the adoption", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    await svc.state.idle();
+    const g = gateOf();
+    held = g.wait;
+    const statesBefore = states().length;
+    await comeBack(away, path, old);
+    // The quiet close has ended (the reopen's open is held after it): it said nothing.
+    await within(g.reached, 20_000, "the reopen's open");
+    expect(svc.state.session).toBeUndefined();
+    expect((await call({ url: "/libraries" })).status).toBe(200);
+    expect(states().slice(statesBefore)).toEqual([]);
+    g.open();
+    await backSettled();
+    await svc.state.idle();
+    // From the adoption on: the open state, read-write.
+    for (const st of states().slice(statesBefore)) expect(st).toMatchObject({ open: true, mode: "read-write" });
+  }, 90_000);
+
+  it("Minor 4: two 'there' answers during a reopen whose open is held begin ONE reopen (the session's change is the guard)", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    let opens = 0;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        opens++;
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    const before = opens;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    await answers("real", 2);
+    expect(opens - before).toBe(1);
+    g.open();
+    await backSettled();
+    expect(opens - before).toBe(1);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+  }, 90_000);
+
+  it("an older copy of the same library put back in its place: opened again, and the anchors check says its log is shorter", async () => {
+    const path = await newLibrary();
+    const pid = await newProject();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    await svc!.state.idle();
+    const older = join(tmp, "Older copy");
+    await cp(path, older, { recursive: true });
+    // A change after the copy was made: the copy's audit log is shorter than the library's anchor.
+    const att = await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await pdf("later.pdf", "Written after the copy")] } });
+    expect(att.status, att.body).toBe(200);
+    await svc!.state.idle();
+    await goAway(path, join(tmp, "Away"));
+    await comeBack(older, path, old);
+    await backSettled();
+    expect(svc!.state.session!.lib).not.toBe(old);
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-write" });
+    expect((stateOf().integrityWarnings ?? []).map((w) => w.kind)).toContain("truncated");
   }, 90_000);
 });

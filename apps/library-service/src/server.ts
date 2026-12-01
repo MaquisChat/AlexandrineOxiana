@@ -14,7 +14,7 @@ import { appConfigDir, deviceDeps, deviceNoticesIdle, type Deps, type LocationEn
 import { Pairing, SHELL_ORIGINS, bearerOf, hostAllowed, isExtensionOrigin, queryCarriesToken, sameSecret, type PairingOptions } from "./auth.js";
 import { ApiError, errorBody, errorLogFields, toApiError } from "./errors.js";
 import { FolderGrants } from "./folder-grants.js";
-import { ServiceState, defaultWorkerProvider, type WorkerProvider } from "./state.js";
+import { ServiceState, defaultWorkerProvider, type FolderGoneSeams, type WorkerProvider } from "./state.js";
 import { registerAnnotations } from "./routes/annotations.js";
 import { registerAppearance } from "./routes/appearance.js";
 import { registerAudit } from "./routes/audit.js";
@@ -115,6 +115,8 @@ export interface ServiceOptions {
   transcriptionListTimer?: (fire: () => void, ms: number) => () => void;
   /** Test seam (only when NODE_ENV is exactly "test", R47): starts the probe of a library's own folder (FR-786). */
   watchLibraryFolder?: typeof watchLibraryFolder;
+  /** Test seams (only when NODE_ENV is exactly "test", R47): the library's folder gone (FR-795, R796). */
+  folderGone?: FolderGoneSeams;
 }
 
 export interface LibraryService {
@@ -234,6 +236,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     ...keepAwakeSeam(opts),
     ...(process.env.NODE_ENV === "test" && opts.transcriptionListTimer ? { transcriptionListTimer: opts.transcriptionListTimer } : {}),
     ...(process.env.NODE_ENV === "test" && opts.watchLibraryFolder ? { watchLibraryFolder: opts.watchLibraryFolder } : {}),
+    ...(process.env.NODE_ENV === "test" && opts.folderGone ? { folderGone: opts.folderGone } : {}),
     // The logger itself (R775): every call of it is one the log-fields guard reads.
     log: app.log,
   });

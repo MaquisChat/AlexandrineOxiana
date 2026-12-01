@@ -294,7 +294,22 @@ export interface StateOptions {
   transcriptionListTimer?: (fire: () => void, ms: number) => () => void;
   /** Test seam (honoured only when NODE_ENV is exactly "test", R47): starts the probe of a library's own folder (FR-786). */
   watchLibraryFolder?: typeof watchLibraryFolder;
+  /** Test seams (honoured only when NODE_ENV is exactly "test", R47): the library's folder gone (FR-795, R796). */
+  folderGone?: FolderGoneSeams;
 }
+
+/**
+ * FR-795 (R796): the test seams of a library's folder gone, each honoured only when NODE_ENV is exactly "test" (R47).
+ * `readLibraryJson`: the read of `library.json` when the folder answers again (default `readFile`); `readTimer`: the
+ * bound on that read (FOLDER_BACK_READ_MS; returns its cancel).
+ */
+export interface FolderGoneSeams {
+  readLibraryJson?: (path: string) => Promise<string>;
+  readTimer?: (fire: () => void, ms: number) => () => void;
+}
+
+/** FR-795 (R796 ruling 20, T6 Minor 2): how long the read of `library.json` may take when the folder answers again. */
+export const FOLDER_BACK_READ_MS = 10_000;
 
 /** An entry's key for the look-ups under way. */
 const lookUpKey = (projectId: string, entryId: string) => JSON.stringify([projectId, entryId]);
@@ -2362,12 +2377,29 @@ export class ServiceState {
     const entry = this.libraryFolderWatches.get(s.lib);
     if (!entry?.gone || entry.reading) return;
     entry.reading = true;
+    const seams = this.folderGoneSeams();
+    const read = seams.readLibraryJson ?? ((path: string) => readFile(path, "utf8"));
+    const setTimer =
+      seams.readTimer ??
+      ((fire: () => void, ms: number) => {
+        const t = setTimeout(fire, ms);
+        t.unref();
+        return () => clearTimeout(t);
+      });
+    // R796 (T6 Minor 2): the read is bounded; one that has not answered by then is no verdict (a later "there" reads
+    // again). A read stuck in the operating system cannot be cancelled: its late answer is dropped.
+    let cancel = () => {};
+    const bound = new Promise<"timeout">((r) => (cancel = setTimer(() => r("timeout"), FOLDER_BACK_READ_MS)));
     void (async () => {
       let id: unknown;
       try {
-        id = (JSON.parse(await readFile(joinPath(s.lib.root, "library.json"), "utf8")) as { libraryId?: unknown }).libraryId;
+        const text = await Promise.race([read(joinPath(s.lib.root, "library.json")), bound]);
+        if (text === "timeout") return; // no verdict on what is there
+        id = (JSON.parse(text) as { libraryId?: unknown }).libraryId;
       } catch {
         return; // unreadable: no verdict on what is there
+      } finally {
+        cancel();
       }
       const gone = entry.gone;
       if (this.session !== s || !gone) return;
@@ -2400,6 +2432,8 @@ export class ServiceState {
    */
   async reopenAfterGone(s: Session): Promise<void> {
     const entry = this.libraryFolderWatches.get(s.lib);
+    // One at a time (R796, T6 Minor 4): the quiet close below clears `session` synchronously, so a second "there" meets
+    // `this.session !== s` (and `onFolderBack` reads one at a time); `goneReopen` is a second guard of the same rule.
     if (this.goneReopen || this.session !== s || !entry?.gone || this.shuttingDown) return;
     const { root, id: libraryId, name } = s.lib;
     const { otherLibrary: _other, ...gone } = entry.gone;
@@ -2435,6 +2469,37 @@ export class ServiceState {
     })();
     this.goneReopenDone = run.done;
     await run.done;
+  }
+
+  /** The test seams of a library's folder gone (R47: honoured only when NODE_ENV is exactly "test"). */
+  private folderGoneSeams(): FolderGoneSeams {
+    return (process.env.NODE_ENV === "test" ? this.opts.folderGone : undefined) ?? {};
+  }
+
+  /**
+   * R796 (T6 I2): from the reopen's quiet close to its adoption there is no session; `GET /libraries` names the library
+   * being opened again as it was when the reopen began (read-only, offline), never nothing (a screen would go to the
+   * chooser). Undefined when no such reopen runs.
+   */
+  libraryBeingReopened(): { libraryId: string; name: string; mode: "read-only"; readOnlyReason: "offline" } | undefined {
+    const run = this.goneReopen;
+    if (this.session || !run) return undefined;
+    const { libraryId, name } = run.state as { libraryId?: unknown; name?: unknown };
+    if (typeof libraryId !== "string" || typeof name !== "string") return undefined;
+    return { libraryId, name, mode: "read-only", readOnlyReason: "offline" };
+  }
+
+  /**
+   * R796 (T5's second look): the move's "not moved" path on a session whose folder is gone: what the move paused and
+   * stopped is NOT started on it (it would only fail on the offline handle); it waits for the library opened again at
+   * this place (`activate` resumes it there). Returns whether it was kept so.
+   */
+  keepForReopenIfGone(s: Session, paused: Array<{ projectId: string; batchId: string }>): boolean {
+    if (!this.libraryFolderWatches.get(s.lib)?.gone) return false;
+    const root = s.lib.root;
+    const kept = this.pendingResume?.root === root ? this.pendingResume.batches : [];
+    this.pendingResume = { root, batches: [...kept, ...paused] };
+    return true;
   }
 
   /** Whether a reopen begun by the folder back in its place is under way (diagnostics, tests). */

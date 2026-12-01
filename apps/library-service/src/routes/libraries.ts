@@ -125,7 +125,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       notices: state.notices,
       ...(state.session
         ? { current: libraryView(ctx) }
-        : state.reopening
+        : state.libraryBeingReopened()
+          ? { current: state.libraryBeingReopened() }
+          : state.reopening
           ? { reopening: state.reopening }
           : state.notFound
             ? { notFound: state.notFound }
@@ -393,8 +395,11 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         state.moving = false;
         if (state.session === s) {
           state.activate(s);
-          state.resumeBatches(paused);
-          state.restartStoppedWork();
+          // R796: with the library's folder gone, what the move paused waits for the reopen at this place instead.
+          if (!state.keepForReopenIfGone(s, paused)) {
+            state.resumeBatches(paused);
+            state.restartStoppedWork();
+          }
         }
         // FR-068 (R607 d): stopped after its switch began and before any mark of it (the switching journal at the new
         // place, this computer's record of it, the old place unmarked and still this library): the library was not
