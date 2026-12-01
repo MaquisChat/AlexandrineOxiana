@@ -642,8 +642,10 @@ describe("keeping the Mac awake, on the optional tools screen (whole channels, T
       const { section, box } = await refusedOnce();
       expect(box.checked).toBe(true);
       expect(box.disabled).toBe(false);
+      // ONE alert (as the appearance screen): the service's sentence, then the offer with its button (review Minor 3).
       const texts = within(section).getAllByRole("alert").map((a) => a.textContent);
-      expect(texts).toEqual([UNREADABLE_FILE, `${OFFER}${OPENER}`]);
+      expect(texts).toEqual([`${UNREADABLE_FILE}${OFFER}${OPENER}`]);
+      expect(within(section).getByRole("alert").contains(within(section).getByRole("button", { name: OPENER }))).toBe(true);
       expect(section.textContent).not.toMatch(/could not be reached|\bbackground\b/);
       expect(within(section).getByRole("button", { name: OPENER })).toBeTruthy();
     });
@@ -665,7 +667,12 @@ describe("keeping the Mac awake, on the optional tools screen (whole channels, T
       expect(dialog.textContent).toContain("This app's setting for keeping this Mac awake on this computer cannot be read. Resetting it puts the setting back to its default, on.");
       expect(dialog.textContent).toContain("The unreadable setting is not deleted: it is kept, renamed, in the app's settings folder.");
       expect(route.bodies).toHaveLength(0);
-      await userEvent.dblClick(within(dialog).getByRole("button", { name: "Reset the setting" }));
+      // Both presses land before the button re-renders (it is not yet disabled): the synchronous guard holds (R113).
+      const confirm = within(dialog).getByRole("button", { name: "Reset the setting" });
+      act(() => {
+        fireEvent.click(confirm);
+        fireEvent.click(confirm);
+      });
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(route.bodies).toEqual([{ file: "background", confirm: true }]);
       // The read after the reset is on its way: the box shows nothing assumed and cannot be changed.
@@ -680,6 +687,29 @@ describe("keeping the Mac awake, on the optional tools screen (whole channels, T
       await waitFor(() => expect(box.disabled).toBe(false));
       expect(box.checked).toBe(false);
       expect(route.bodies).toHaveLength(1);
+    });
+
+    // Only the refusal UNAVAILABLE with reason `background` is about the file (review Minor 1): a service that cannot be
+    // reached is also UNAVAILABLE (status 0), and a 503 may carry another reason or none.
+    it.each([
+      ["the service cannot be reached", () => HttpResponse.error(), "The library service could not be reached."],
+      ["a 503 with another reason", () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The appearance settings could not be read, so they were not changed.", reason: "appearance" } }, { status: 503 }), "The appearance settings could not be read, so they were not changed."],
+      ["a 503 with no reason", () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "The library is busy. Try again in a moment." } }, { status: 503 }), "The library is busy. Try again in a moment."],
+    ])("a change refused because %s offers no reset", async (_name, answer, words) => {
+      const m = mockBackground({ noEvents: true, settingsAnswer: answer }, BASE);
+      server.use(...m.handlers);
+      await shown(toolsService(), { background: backgroundApi(makeClient()) });
+      const section = screen.getByRole("region", { name: SECTION });
+      const box = (await within(section).findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+      await waitFor(() => expect(box.disabled).toBe(false));
+      await userEvent.click(box);
+      const alert = await within(section).findByRole("alert");
+      await waitFor(() => expect(box.disabled).toBe(false));
+      expect(alert.textContent).toContain(words);
+      expect(within(section).getAllByRole("alert")).toHaveLength(1);
+      expect(within(section).queryByText(OFFER)).toBeNull();
+      expect(within(section).queryByRole("button", { name: OPENER })).toBeNull();
+      expect(m.bodies("PUT /settings/background")).toEqual([{ keepAwake: false }]);
     });
 
     it("a reset that fails says so and leaves the offer", async () => {

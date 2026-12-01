@@ -13,10 +13,12 @@
  *   UserText). Answers that arrive after the screen was left or after a new read are dropped.
  * - `onSaveFailed` (FR-774): told of every failed save; it may give the sentence to say instead of the usual one (the
  *   keep-awake switch says its unreadable file in the service's own words, without the internal reason word).
+ *   `errorMore` is shown inside that same alert, after the sentence (the reset offer with its button: one alert, as the
+ *   appearance screen's refused save).
  * - `whyId`: the element saying why nothing may be changed now (a locked project, a read-only library): the box is then
  *   off and described by it.
  */
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { FIRST_READ_TIMEOUT_MS, readWithin } from "../api/firstRead";
 import { errorText } from "../api/library";
 import { TryAgain } from "./TryAgain";
@@ -36,6 +38,8 @@ export interface SavedSwitchProps {
   onSaveFailed?: ((err: unknown) => string | undefined) | undefined;
   /** Told of a save that succeeded (FR-774). */
   onSaved?: (() => void) | undefined;
+  /** Shown inside a failed save's alert, after its sentence (FR-774: the reset offer, one alert with the refusal). */
+  errorMore?: ReactNode | undefined;
 }
 
 /** Said when the saved value could not be read (it failed, or got no answer in time), with "Try again". */
@@ -43,7 +47,7 @@ export const SWITCH_READ_FAILED = "This setting could not be read.";
 /** Said when a save failed and the service gave no sentence of its own (the app's usual words). */
 const SAVE_FAILED = "That could not be done. Try again.";
 
-export function SavedSwitch({ label, hint, read, save, whyId, focusTo, firstReadMs = FIRST_READ_TIMEOUT_MS, onSaveFailed, onSaved }: SavedSwitchProps) {
+export function SavedSwitch({ label, hint, read, save, whyId, focusTo, firstReadMs = FIRST_READ_TIMEOUT_MS, onSaveFailed, onSaved, errorMore }: SavedSwitchProps) {
   const id = useId();
   const [saved, setSaved] = useState<boolean | undefined>();
   const [wanted, setWanted] = useState<boolean | undefined>();
@@ -132,7 +136,14 @@ export function SavedSwitch({ label, hint, read, save, whyId, focusTo, firstRead
       <p id={`${id}-hint`} className="ao-hint">
         {hint}
       </p>
-      {error ? (
+      {error && errorMore ? (
+        <div role="alert" className="ao-warning">
+          <p id={`${id}-error`}>
+            <UserText>{error}</UserText>
+          </p>
+          {errorMore}
+        </div>
+      ) : error ? (
         <p role="alert" id={`${id}-error`} className="ao-warning">
           <UserText>{error}</UserText>
         </p>

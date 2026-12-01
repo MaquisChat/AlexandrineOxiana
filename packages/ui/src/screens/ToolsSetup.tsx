@@ -130,7 +130,11 @@ function KeepAwake({ background, firstReadMs }: { background: Pick<BackgroundApi
     if (focusHeading > 0) heading.current?.focus();
   }, [focusHeading]);
   const onSaveFailed = useCallback((e: unknown) => {
-    if (!backgroundUnreadable(e)) return undefined;
+    // The offer belongs to the refusal it stands in (one alert): another refusal has none.
+    if (!backgroundUnreadable(e)) {
+      setUnreadable(false);
+      return undefined;
+    }
     setUnreadable(true);
     setResetDone(false);
     // The service's own sentence, without its reason word or the general lead for an unavailable service.
@@ -162,21 +166,34 @@ function KeepAwake({ background, firstReadMs }: { background: Pick<BackgroundApi
       <h2 id={id} ref={heading} tabIndex={-1}>
         {KEEP_AWAKE_TEXT.heading}
       </h2>
-      <SavedSwitch key={readAfterReset} label={KEEP_AWAKE_TEXT.label} hint={KEEP_AWAKE_TEXT.hint} read={read} save={save} focusTo={heading} firstReadMs={firstReadMs} onSaveFailed={onSaveFailed} onSaved={onSaved} />
-      {unreadable ? (
-        <div role="alert" className="ao-warning">
-          <p>The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it.</p>
-          <button
-            type="button"
-            onClick={() => {
-              setResetError(null);
-              setResetOpen(true);
-            }}
-          >
-            Reset the setting for keeping this Mac awake…
-          </button>
-        </div>
-      ) : null}
+      <SavedSwitch
+        key={readAfterReset}
+        label={KEEP_AWAKE_TEXT.label}
+        hint={KEEP_AWAKE_TEXT.hint}
+        read={read}
+        save={save}
+        focusTo={heading}
+        firstReadMs={firstReadMs}
+        onSaveFailed={onSaveFailed}
+        onSaved={onSaved}
+        // One alert (review Minor 3, as the appearance screen): the refusal's sentence, then the offer with its button.
+        errorMore={
+          unreadable ? (
+            <>
+              <p>The setting for keeping this Mac awake on this computer could not be read, so no change can be saved. If this does not go away, reset it.</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setResetError(null);
+                  setResetOpen(true);
+                }}
+              >
+                Reset the setting for keeping this Mac awake…
+              </button>
+            </>
+          ) : undefined
+        }
+      />
       {resetDone ? (
         <p role="status" className="ao-hint">
           The setting for keeping this Mac awake was reset.
