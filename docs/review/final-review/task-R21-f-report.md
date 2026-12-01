@@ -194,3 +194,130 @@ No CSS was touched. No browser scenario was run (the brief asks for none). Not r
 | src/downloads-routes.test.ts | Tests 47 passed (47) |
 | src/capture-routes.test.ts | Tests 11 passed (11) |
 | src/transcription-list-routes.test.ts | Tests 24 passed (24) |
+
+## Fix round (R775)
+
+Fresh implementer, same worktree and branch, on 1028fe8. Not pushed. Four commits, one per finding mended:
+- 15b4f4e — I1 (find and acquire's sink)
+- 26fbcea — Minor 1 (no frames when the message is not in the stack)
+- ad85d61 — Minor 4 (`code` → `errCode`)
+- 6f4760b — I2 (the guard as an allow-list; the calls it refused changed) (head)
+
+`git status --short` is empty.
+
+### I1 — find and acquire's debug sink
+- `apps/library-service/src/state.ts:1872` `findLog` (new, beside `importLog`), handed to the runner at `state.ts:1853` (`debug: this.findLog`): it logs a note only when it starts with `find:`. Any other note is dropped and no line is written: for example a look-up's ``metadata lookup via … failed: …``, which can quote the address asked.
+- Test: `import-log.test.ts`, "find and acquire's log (R775, FR-794 I1)". It hands `findLog` a `metadata lookup via openalex failed: … https://api.openalex.org/works/10.1234/…` note and a `find:` note. It asserts that exactly one "find and acquire" line is written, that it holds the `find:` note, and that nothing of the look-up note is in the log. Seen failing first ("expected … not to contain 'metadata lookup'"): `findLog` was extracted with the old raw behaviour, then mended.
+
+### I2 — the guard is an allow-list read with the TypeScript parser
+`apps/library-service/src/log-fields.test.ts` (from its "the guard" section on). `typescript` imports from the package's tests (`import ts from "typescript"`, the root's 5.9.3), so no tokenizer was written. `checkSource(text, file)` parses the text and walks every node:
+- **A logger's call.** It is a call of `<L>.<level>(…)`, where `<level>` is fatal, error, warn, info, debug or trace, and `<L>` is an identifier `log` or `logger`, or a property read ending in `.log` or `.logger`. That covers `this.opts.log`, `req.log`, `request.log`, `app.log`, `svc.app.log` and `this.log?.`. The call passes only if:
+  - the message is a string literal or a template with no substitution;
+  - a single literal argument stands alone, and a literal followed by more arguments is refused;
+  - there are at most two arguments;
+  - the fields are either a direct call of a helper (`errorLogFields`, `kindNote`) or an object literal. In the object literal, each property must be one of:
+    - a spread of a helper's call;
+    - shorthand whose name is on `NAMES`;
+    - `key: value`, where the value is a literal, `undefined`, a call of `errorLogFields`, `kindNote` or `errorName`, or an identifier or property read whose (last) name is on `NAMES`.
+- **Refused anywhere in a scanned file:**
+  - `<L>.<level>` not in the callee position (`.catch(log.warn)`, `x.then(null, log.error)`, `log.warn.bind(log)`);
+  - `<L>[…]`;
+  - `const { warn } = <L>`;
+  - the identifier `console` in any position except as a property name, unless the file is in `CONSOLE_FILES`. That list is empty today: no file needs `console.`, and `main.ts` writes to stderr through `process.stderr.write`, which the guard does not read (see Minor 5).
+- Each finding gives `file:line`, the rule and the text.
+- Files: every `src/**/*.ts` except `*.test.ts`.
+
+**The allow-list (`NAMES`, 7 names)**, with why each is safe:
+- `attempt`: a count.
+- `code`: an app code or an exit status. It is logged as `errCode`.
+- `kind`: the service's own work label.
+- `length`: a count.
+- `signal`: a signal's name.
+- `what`: the service's own work label.
+- `when`: one of two fixed phrases.
+
+The helper calls a value may hold are `errorLogFields`, `kindNote` and `errorName`.
+
+**Calls changed so that they pass** (the guard named 15 findings in 9 calls; they are listed by their current lines):
+- `state.ts:581`: `` `${kind} failed` `` became `{ ...errorLogFields(err), work: kind }, "work failed"`.
+- `state.ts:864`: `` `${what} failed` `` became `{ ...errorLogFields(err), work: what }, "background work failed"`. No test read either message.
+- `state.ts:943` (the index's warning) became `{ warning: kindNote(w, ["library.sqlite could not be opened"]) }`.
+- `state.ts:1268` (the watched folders' warning, was `scrubPaths(w)`) became `kindNote(w, WATCH_WARNINGS)`. `WATCH_WARNINGS` is at `state.ts:98`: `WATCH_REASONS.settingsUnreadable` and the beginning of `watch-choices.ts`'s set-aside sentence.
+- `state.ts:1864` (`importLog`) and `state.ts:1873` (`findLog`): the note goes through `kindNote(note, ["bulk import"])` and `kindNote(note, ["find:"])`.
+- `routes/zotero-sync.ts:256`: `kindNote(scrubPaths(String(note), roots), ["zotero sync"], 300)`. The same bound as before; a note that does not start "zotero sync" is now dropped.
+- `routes/zotero-sync.ts:337`: `kindNote(note, ["zotero sync scheduler"])`.
+- `keep-awake.ts`: `failed(why, msg)` logged a parameter as its message and a conditional as its fields. Each place now logs where the failure is found (`:75`, `:84` `errorLogFields(err)`; `:91` `{ errCode: code, signal }`), and `failed()` (`:99`) only holds. The messages and the number of lines are as before (keep-awake tests unchanged and passing).
+- `server.ts:235`: the forwarding wrappers `(o, m) => app.log.info(o, m)` became `log: app.log`. The logger itself is handed to the state, so every call of it is a call the guard reads.
+- `main.ts:122`: `warn: (m) => svc.app.log.warn(m)` became `warn: () => svc.app.log.warn("the port could not be remembered for next time")`. `port-memory`'s only warning is the fixed `PORT_NOT_REMEMBERED`. A log line, not seen by the researcher.
+
+**New helper.** `kindNote(note, known, max = 2000)` at `errors.ts:308`. It returns the note, at most `max` characters, only when it begins with one of `known`; otherwise it returns `undefined`, and pino leaves an undefined field out. NEEDS A RULING (small): the ruling named the helper of `errorLogFields` and `errorName`. This second helper is my addition, so that the six note and warning sinks pass without putting `note` or `warning` on the allow-list. The alternative was to drop those lines.
+
+**The guard's own tests:**
+- "refuses …": 45 rows. These are the review's 28 shapes, caught and missed alike (rows 1–31: the 28, plus the old table's `err` as the first argument, `e.stack` and `err.name`). After them come the brief's shapes:
+  - a message with a substitution, and a message held in a variable;
+  - the old keep-awake conditional;
+  - `x.then(null, log.error)`, `describe(…)`, `.message.slice`, a spread note;
+  - a `title` field;
+  - `log["warn"]`, `.bind`;
+  - `console.log`, `console` taken as a value;
+  - raw `{ note }`, and `scrubPaths(w)`.
+
+  Each row must give at least one finding.
+- "a finding names its file and line".
+- "lets through …": 16 rows, one for each shape the sources use.
+- "every log call in the service's sources …": no finding. Seen failing first with the 15 findings above. Proved again afterwards: I created `apps/library-service/src/r775-guard-probe.ts` holding `log.warn({ reason: err }, "probe")`. The test failed with 1 finding, and the file was removed by its exact name. No permission check refused this.
+- "kindNote (R775)": keeps, bounds, drops (a non-matching note, a note not at the start, a non-string).
+
+### Minor 1 — `errors.ts:285-291`
+- When the message is not empty and is not found in the stack, `at` is left out.
+- An empty message still drops only the stack's first line, which is the error's name.
+- Test: `log-fields.test.ts`, "a message changed after the stack was read …". This is the reviewer's probe: the stack is read, then the message is changed. It expects `{ err: "Error" }` and none of the planted text. Seen failing first: `at` held `https://host.example/x?key=SECRET123`.
+
+### Minor 4 — `media.ts:535-536`, `keep-awake.ts:91`
+- The field `code` became `errCode`.
+- Tests, each reading the line written by the service's own logger, with its redaction:
+  - `media.test.ts`, "R775 (FR-794 Minor 4) …" (a damaged recording): `{ errCode: "CONFLICT", when: "before the first byte" }`, with no `code` field.
+  - `keep-awake.test.ts`, "R775 (FR-794 Minor 4) …" (KeepAwake on `svc.app.log`): both exits, the long-run one and the quick one, log `{ errCode: <n>, signal: null }`.
+- Both were seen failing first: the field was `"[redacted]"` under `code`.
+
+### Existing tests and calls changed
+- `log-fields.test.ts`: the old regex guard (`LOG_CALL`, `ERR_NAME`, `RULES`, `scanSource`) and its two tables were replaced by the allow-list guard. All the old "refuses" rows are kept as rows. The old "allows" row `req.log.info({ code: e.code, when }, …)` became `errCode`. The old "allows" row `this.opts.log.info({ note }, "find and acquire")` is now a "refuses" row, because the call was changed.
+- No other existing test was changed. The calls changed are listed above.
+
+### Minor 5 — where the service's stderr goes (found out, not mended)
+1. The shell pipes the service's stdout and stderr (`apps/desktop/src-tauri/src/service.rs:214-262`). It echoes every line (pino's JSON lines included) to its own stderr as `[service] …` (`lib.rs:97-98`). No file is written. From Finder, a Mac app's stderr is not kept by the app; I could not check what macOS keeps.
+2. A stderr line that starts "The library service could not start:" is also taken as the start-up reason (`service.rs:165-167`, `plain_reason`). Only its absolute, home-relative or Windows paths are replaced by "[a folder]". It is then SHOWN in the shell's error window (`lib.rs:168-170` → `fail`, `user_message`).
+3. `startupErrorMessage` (`startup-token.ts:265`) is the raw message, with the token replaced. It can carry a library's path (scrubbed only if it is absolute) and a library's or a file's name or other text quoted in the error (not scrubbed). So it can reach the error window and the shell's stderr.
+
+### Known limits
+- Minor 2 (accepted): a frame carries its function's name. The app has no computed function names.
+- Minor 3 (accepted): `scrubPaths` on a code path outside the app leaves a fragment when the last part of the path has a space. This affects code paths only.
+- Minor 6 (accepted): `addressHeldSecret` is false where a short secret-named value, or a platform link's other parameters, are dropped anyway, and for an address with no scheme.
+- The guard trusts the names on `NAMES` by name. Also, `code` read from a third-party error could be any text: today it is read only from an `ApiError` (`media.ts`) and from a child's exit status (`keep-awake.ts`).
+- The guard does not read the arguments of a helper call.
+- The guard does not read `process.stderr.write` (Minor 5).
+- `kindNote` trusts what a sink's own notes say after their prefix. The `find:` notes quote `err.name` (runner.ts:1674) and a `FetchFileError`'s code.
+- A watched-folders or index warning not on the known list is logged without its text.
+
+### Runs
+Each command was `NODE_OPTIONS="--use-openssl-ca" nice -n 10 pnpm --filter @ao/library-service exec vitest run src/<file> --testTimeout 120000`, one at a time, after the last commit (6f4760b), except where noted.
+
+| file | result |
+|---|---|
+| log-fields | Tests 11 passed (11) |
+| import-log | Tests 2 passed (2) |
+| keep-awake | Tests 6 passed (6) |
+| event-errors | Tests 12 passed (12) |
+| capture-routes | Tests 11 passed (11) |
+| move-finish | Tests 48 passed (48) |
+| device-notices | Tests 17 passed (17) |
+| downloads-routes | Tests 47 passed (47) |
+| find-routes | Tests 47 passed (47) |
+| find-browser-routes | Tests 44 passed (44) |
+| zotero-sync-routes | Tests 43 passed (43) |
+| media | Tests 35 passed (35) (after ad85d61; `media.ts` was not changed later) |
+| port-memory | Tests 10 passed (10) |
+| transcription-list-routes | Tests 24 passed (24) |
+| main | Tests 15 passed (15) |
+
+`pnpm --filter @ao/library-service typecheck` passed. `server.test.ts` was not run (very long); the coordinator's full run covers it.

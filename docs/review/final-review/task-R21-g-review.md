@@ -128,3 +128,86 @@ All files restored; `git status --short` is empty. Probe tests (`PROBE-R21G`, th
 - The whole round under load. Minor 1's flakiness is shown by construction, not reproduced under load.
 - The service-side residual of Important 1. It needs a route change, so I did not probe it.
 - FR-756 (i) and (ii) were not re-run (I relied on R647 and R654).
+
+---
+
+# Second look (fix round e10a394..409910d, R767)
+
+## Verdict: READY
+
+Important 1 is mended as specified, and each of its three rules has a test that fails when the rule is broken. No Critical or Important finding remains. The Minors below are optional.
+
+## Important 1 (FR-734) as built — checked
+
+- **My probe, re-run.** Test 1 of the fix round is my probe as a test. It now passes: one cancel in all, and the entry ends "waiting-sign-in".
+- **The second variant** (test 2) passes:
+  - the first press's late start answer does not lower `answered` (`Math.max`, FindAcquire.tsx:1900), and its cancel is not sent;
+  - when the second open is refused twice, its own cancel IS sent.
+- **R510 I1, the "busy" case** (test 3). The older press waits for the newer start's refusal, then sends its cancel.
+
+**What the mend itself could break, by reading:**
+
+- **Waiting for ever.** `newerAnswered` (:1882) waits on the newer presses' `pending` promises. Each is settled at the start's answer, at its refusal (`catch`), and again in `finally`. The start request has no time limit, and it is not aborted on unmount, a lock or a library change, so each of those leaves it to settle when the service answers or the connection fails. Only a service that never answers holds the older cancel, and that cancel would hang in the same service anyway (Minor 3). There is no cycle: a press waits only for NEWER presses' answers, and those never wait on older ones. After unmount, the held promise lives in module scope only until the request settles.
+- **Three presses.** The wait re-reads `pending` in a loop, so a press made while another waits is waited for too.
+  - p1 answered, p2 answered, p3 refused: p1 sends nothing (`answered` = 2 > 1); p2 sends its cancel (no newer press was answered).
+- **Two entries at once.** The bookkeeping is per key (project + entry). A press on B never holds A's cancel. If B is refused "busy" because A's ticket is still held, A's cancel is still sent, since A has no newer press.
+- **Growth.** A key is dropped when `inFlight` reaches 0 (:1979–1980). `pending` entries are removed when they settle.
+- **Ids.** The random id is gone; numbers per key take its place. No `randomUUID` anywhere. After a reload the map is empty, so behaviour is as before.
+
+## The accepted residual (R342 d → `windowClosed`)
+
+It is the same path as the last row of my table.
+- **Probe.** Test 1 with the shell's close reported WITH ticket 1, and the row read as waiting before the first open answers: 2 cancels. The new start is undone through `windowClosed`.
+- **With the describe's own close (ticket null)** test 1 passes too. So the silent close hides only this path: it hides no other cancel and no retry.
+- **What closing it would take, in two lines.** The shell's `closed` event does carry the ticket (`LibraryWindowEvent.ticket`, desktopShell.ts:77). Keep a module-scope record of the tickets this module's presses held or ended (per project, like `startPresses`). The reopened page's `onWindowRef` (:2066, before the R342 d branch at :2079) then drops a `closed` event for such a ticket. No shell or service change is needed.
+
+## Minors (second look)
+
+1. **The person and added-work step still names "needs a key" where OpenAlex is switched off.** `runner.ts:1801` before `:1806`.
+   - **Where it shows.** The new test "the rules allowing OpenAlex: the key is named, as before" (`runner.test.ts:2545`) has Elicit as the only source on, so OpenAlex is switched off. The entry says "needs a key". Saving the key leads only to "switched off".
+   - **Why the key is the wrong reason.** For these steps `NEEDS_KEY` can never be "only the key missing": OpenAlex on and allowed always leaves it in `sources`.
+   - **Fix.** Move the `!on.includes("openalex")` → SETTINGS check up beside the moved rules check (before the key is read), and expect `switched-off` in that test.
+   - The brief said "unchanged" for this case, so this is the coordinator's call.
+2. **Test 3's mock records a wait for the start it then refuses.** `holdStarts` (`FindAcquire.test.tsx:3890`) calls `becomes(waiting)` before it answers, so in test 3 the refused start also puts the entry in its wait. A service that refuses "busy" changes nothing. The assertions still prove the rule, but the state the service ends in is not a real one. **Fix:** call `becomes` only when the answer is "ticket".
+3. **No time limit on the start the older press waits for.** See "Waiting for ever" above. I accept it as it is; I name it so that it is known.
+4. **Module-scope `startPresses` is shared across tests**, and entry ids repeat across tests. One failure carries held presses into later tests (the implementer saw this). **Fix:** a test-only reset in `afterEach`, or ids unique per test.
+
+## Other checks
+
+- **Minor 1.** I re-ran my 400 ms probe on the mended test: the row still says "Looking for a copy" (passed). The state the test waits for now lasts.
+- **Minor 3.** `!providerAllowed(ctx, "openalex")` is the same as the old condition, because `allowed = on.filter(providerAllowed)`. All 319 runner tests pass. The added-work branch now has three tests.
+- **Minor 4, first part.**
+  - No key and the rules forbidding: the rules are named.
+  - The rules allowing (OpenAlex switched off): `needs-key`, unchanged (see Minor 1 above).
+  - Nothing stored or shown depends on the order: `wakeSettings` reads only `switched-off`, and the UI maps the code.
+- **Minor 6.** The jobs ref is now set in `apply`'s finished branch. The reverse order (the answer first, then the finish event) is also safe: the event is taken up from "ended" as a finish with its tallies.
+- **Existing tests.** Only the Minor 1 handler line was replaced (made stricter). Nothing was deleted or loosened.
+
+## Mutations (all restored; `git status --short` empty)
+
+| Mutation | Result |
+|---|---|
+| `if (await newerAnswered()) return;` → `await newerAnswered();` (a newer press answered no longer stops the cancel) | 4 failed: R767 tests 1 and 2, and the two earlier FR-734 tests |
+| `presses.answered = Math.max(…)` → `= seq` (an older answer overwrites) | R767 test 2 failed |
+| any newer press still pending stops the cancel (no waiting) | R767 test 3 (R510 I1) failed |
+| Minor 6: the jobs-ref line removed | the RecheckProject.test failed |
+| Minor 4: the moved rules check disabled | 6 of the FR-709 and R767 runner tests failed |
+
+## Runs (nice -n 10, one at a time)
+
+| Run | Result |
+|---|---|
+| FindAcquire.test.tsx, run 1 | 242 passed (163 s) |
+| FindAcquire.test.tsx, run 2 | 242 passed (170 s) |
+| FindAcquire.test.tsx, run 3 | 242 passed (197 s) |
+| runner.test.ts | 319 passed |
+| RecheckProject.test.tsx | 1 passed |
+| Library.recheck.test.tsx | 13 passed |
+| `@ao/ui typecheck` | clean |
+| `@ao/library typecheck` | clean |
+
+## Could not check (second look)
+
+- The real shell's timing on a Mac, which decides whether the R342 d residual is reached in practice.
+- The service-side residual: a cancel sent before the new press but handled after the new start.
+- The whole round under load.
