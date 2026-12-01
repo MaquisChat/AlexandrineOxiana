@@ -117,6 +117,21 @@ describe("R447: the suggested folder and the free room, for the library chooser"
     }
   });
 
+  it("FR-707 (R745 4): a folder merely NAMED “Dropbox” somewhere else is not a cloud-synced one: no note", async () => {
+    const elsewhere = join(tmp, "Volumes", "X", "Dropbox");
+    await mkdir(elsewhere, { recursive: true });
+    await mkdir(join(home, "Research", "Dropbox"), { recursive: true });
+    try {
+      for (const p of ["/Volumes/X/Dropbox", "/Volumes/X/Dropbox/New library", elsewhere, join(elsewhere, "New library"), join(home, "Research", "Dropbox"), join(home, "Research", "Dropbox", "New library")]) {
+        const res = await room({ path: p });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(res.json(), p).not.toHaveProperty("cloudSynced");
+      }
+    } finally {
+      for (const d of [join(tmp, "Volumes"), join(home, "Research")]) await rm(d, { recursive: true, force: true });
+    }
+  });
+
   it("the room refuses a path that is not a full local one, in plain words that name no path", async () => {
     const huge = `/${"a".repeat(5000)}`;
     for (const body of [{ path: "Research/New library" }, { path: 42 }, { path: "" }, {}, { path: huge }, { path: "/a\0b" }]) {
