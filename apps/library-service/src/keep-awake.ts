@@ -87,9 +87,9 @@ export class KeepAwake {
       this.child = undefined;
       if (!this.wanted) return;
       if (this.now() - startedAt >= RESTART_AFTER_MS) {
-        this.log?.warn({ code, signal }, "keeping the Mac awake stopped");
+        this.log?.warn({ errCode: code, signal }, "keeping the Mac awake stopped");
         this.start();
-      } else this.failed({ code, signal }, "keeping the Mac awake stopped");
+      } else this.failed({ errCode: code, signal }, "keeping the Mac awake stopped");
     });
     child.unref?.();
   }
