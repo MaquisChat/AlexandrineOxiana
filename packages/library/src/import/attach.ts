@@ -324,7 +324,7 @@ export function createAttach(deps: AttachDeps): Attach {
     const { ext, kind } = stored;
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy
     await withSourceStop(storeStop, () =>
-      addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()) }, "manual_upload", {
+      addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()), ...(!deps.readable ? { noFollow: true } : {}) }, "manual_upload", {
         hasLocation,
         refuse: rule.hook,
         pendingProxies: (asset) => pendingFor(plan, [asset], rule.mode()),
