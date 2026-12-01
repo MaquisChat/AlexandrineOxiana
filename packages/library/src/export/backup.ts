@@ -98,7 +98,7 @@ import { candidates, locate } from "../move.js";
 import { AuditStore } from "../repo/audit-store.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
 import { isClosed, onClose, type Library } from "../library.js";
-import { backupClosedSentence } from "@ao/shared";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, backupClosedSentence } from "@ao/shared";
 import { SimulatedCrash } from "../repo/seams.js";
 import { foldName, namesIn, readMaybe } from "../repo/io.js";
 import type { ProjectKeyFile } from "../repo/projects.js";
@@ -1294,7 +1294,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
       const snap = await snapshot(repo, projectId);
       try {
         // Never an unsealed backup of a project whose rules require encryption (the engine's condition).
-        if (mustSeal && !snap.key) throw new PolicyDeniedError("Governance requires encryption at rest, but this project is not encrypted", "backup");
+        if (mustSeal && !snap.key) throw new PolicyDeniedError(GOVERNANCE_NEEDS_ENCRYPTION_REASON, "backup");
         await backupSeams.afterSnapshot?.();
         step();
         let wanted = datedFileName(`${snap.project.name} - backup`, new Date(snap.at), "zip", tz);
