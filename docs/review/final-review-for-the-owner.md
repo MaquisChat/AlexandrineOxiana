@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 1 December 2026, 5:28 pm Central: part 21, at the end, is new — BUILD REQUEST 21 is pushed (5:26 pm). It mends a fault that is in every build you have (a library that does not open after the Finder wrote a `.DS_Store` into a plain project's `Sources` folder), says on every screen when the library's own disk stops answering, and builds about fifty small listed items. It passed all my tests at the first go. **Your "attach" reply could not be carried out in this session** (the session cannot hold the repository under two owner names), so I still cannot read GitHub's check or the Mac build; part 21 says what the two ways on are. Nothing is in `main` beyond build 17. Part 21 has two new decisions for you (35, 36), a list of where I was wrong, and one caution until build 22: close the library before you rename or move its folder. Next, unless you say otherwise: build 22, "the library's folder is gone".*
+
 *Updated 1 December 2026, 12:10 pm Central: part 20, at the end, is new — BUILD REQUEST 20 is pushed. The app now says on every screen when saving waits on a drive and offers "Stop waiting"; leftover temporary files are swept; a dozen small edges are mended, one of them a real fault (a whole-profile capture wrote a typed address with its password or key to disk). It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build** until you reply "attach MaquisChat/AlexandrineOxiana". Nothing is in `main` beyond build 17. Part 20 has three new decisions for you (32–34) and a list of where I was wrong. Unless you say otherwise, I go on with the remaining small listed items.*
 
 *Updated 1 December 2026, 7:16 am Central: part 19, at the end, is new — BUILD REQUEST 19 is pushed. A drive that stops answering no longer holds up locking a project or closing the library; the player on the transcript screen can no longer be left silent; refusals read in the service's own words. It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build** until you reply "attach MaquisChat/AlexandrineOxiana"; part 19 says where you can see them yourself. Nothing is in `main` beyond build 17. Nothing is being built now: what comes next is yours to choose (part 19, "Waiting for you").*
@@ -1512,3 +1514,199 @@ Waiting for you, as before:
 3. **Which part of Phase 2 comes first**, or whether the remaining thirty small items come first. I recommend "capture more, and on a schedule" for Phase 2.
 4. **Saving a certificate out of the app** (part 18).
 5. Still open from before: your checks of the Mac builds (parts 17, 18, 19), the two decisions of part 15.
+
+## 21. Added on 1 December: a library that would not open, the library's own disk, and about fifty small listed items
+
+This part is round 21. It is the remaining small items from the list (the census of round 20 found them), built in nine batches by area, plus one piece that needed a design: saying so when the library's own disk stops answering. Each batch was built by one agent and gone through by another who had not built it. Every review found something, every batch had a fix round, and seven had a second look.
+
+- **Tested together on my side:** every step passed at the first go: the type check, 13,248 unit tests, 123 tests of the build scripts, the tests that must run as an ordinary user, the two style checks, the interface's build, 244 browser scenarios, 423 tests of the media helper, 143 tests of the desktop app, its Linux build, 10 scenarios in the desktop app and the launch check. No scenario needed a second try.
+- **Pushed as build request 21** at 5:26 pm Central.
+- **GitHub's own check and the Mac build:** GitHub is checking it and building the Mac app, but **I still cannot read the results from here**: your "attach" reply could not be carried out in this session ("Waiting for you", point 1). You can see them yourself on [the repository's Actions page](https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights): the two runs named "Build request 21: …". If the Mac run is green, its disk image is under "Artifacts" there, as for build 17.
+- **Not in `main`.** `main` holds build 17. Builds 18, 19, 20 and 21 wait for your word and for a check I have been able to read.
+
+### First: older faults that this round found, in every build you have
+
+The reviews found these while looking at other things. Each is older than this round.
+
+| Fault | In build 21 |
+|---|---|
+| **A library does not open** when a project that is not encrypted has a `.DS_Store` file (the Finder writes it when you look at a folder) or a `._name` file directly in its `Sources` folder, or when any loose file lies directly in the library's `Projects` folder. | **Mended.** A reviewer tried the Finder's files in every folder the app walks: the library opens, lists everything and takes a change. |
+| **A cancelled Zotero web import could store items without their files.** | **Mended.** |
+| **A full disk while a ZIP is unpacked was called an unsafe archive**, and a restore that met a full disk recorded the backup as unreadable. | **Mended.** It stops with "The import stopped because the disk is full. Free some space, then resume the import." |
+| **Renaming the library's folder while the app is open** can make a background backup check re-create the old folder name with an empty `Backups` in it; renaming back then fails. | **Not mended** (build 22). Until then, close the library before you rename or move its folder. |
+| **A project whose own record file is damaged** stops the whole library from opening. | **Not mended**, listed (FR-803). A backup is the way back. |
+| **The app never notices that the library's folder is gone** (a disk unplugged). After two minutes it says "locked by another device", which is false. | **Not mended**: see "What is not in this build". |
+
+### What changes for you
+
+**A. When the library's own disk stops answering, every screen says so.** Round 20 did this for a file being brought in from a silent drive. This is the library's own folder: a library on a network share or an external disk that stops answering in the middle of a save.
+
+- While the app's service still runs, a notice at the top of every screen says that the folder has not answered for more than 30 seconds, that nothing can be saved until it does, and what to check.
+- If the service itself has gone silent for more than a minute (a stuck save can freeze it whole), the screen says that on its own, and that quitting is the way out. It shows only after two unanswered attempts in a row, so a short hitch does not show it.
+- **There is no "Stop waiting" here.** Every way of undoing the stuck save writes to the same silent disk.
+- **Locking does not clear the key while a save is stuck.** The project shows as locked, but its key stays in the app's memory until the disk answers or you quit. Clearing it earlier would risk writing the rest of a file under a blank key. The notice says this in plain words.
+
+**B. Participants' names.** This is the code that replaces names with codes in everything that leaves the app. No real name leaked in any case the reviewers tried. Changed:
+
+- A participant recorded by separate first and family name now gets the right code when two participants' names differ only by an accent.
+- The participants screen says when two participants may be the same person. It names the two codes only, and merges nothing.
+- The same screen now states the limits of name matching, as things to check in an export.
+- When no participant's name is recorded yet, exports, the bibliography and "copy as citation" say that, not "has no participant code yet".
+- A Turkish name in capitals now matches its small-letter spelling.
+
+**C. Moving some projects out of a library.** Their backups now go with them and are removed by "Delete the old copy"; before, they stayed behind. A reviewer ran it with the old library's backup lists torn, empty and in the wrong shape: no backup was lost or wrongly deleted in any case. A backup that cannot be matched to a project stays where it is, and the app says so.
+
+**D. Bulk import and Zotero.**
+
+- An import that stopped as failed (a full disk, for example) now has a "Resume" button on its report. The sentence had promised one.
+- A resumed import tries its failed items once more.
+- A Zotero web import says that it is reading the list, with a count.
+- A Zotero sync that runs out of room says so; it used to say only that something went wrong.
+- Room on the disk is checked before an archive is unpacked.
+- If you change a project's rules to "holds identifiable data" in the middle of an import, the next item already makes no title search.
+
+**E. Reference files.** Two titles that differ by a number ("Volume 1" / "Volume 2", "Report 2019" / "Report 2020") no longer count as the same work. A title that only leaves out its year or volume at the end still matches. Some pairs now raise a conflict for you to settle where they matched before: "2nd edition" against "Second Edition", "21st Century" against "Twenty-First Century", a year in the middle of a title. Items already in a library can show such a conflict the next time the project is rechecked. An export file whose entries all sit inside a `@comment` now says so.
+
+**F. Nothing identifying of a project in the log.** A log line about a failure now carries the kind of the error and codes, never its text (a text can hold a file's name, a title or an address with its key). A test reads every log call in the service's code and fails for any that could carry more. A capture that fails after the app removed a password or key from its address now says why.
+
+**G. Governance and file details.** The Governance screen says in plain sentences when a line of the rules file is not used. A file whose details could not be read says that; it used to say "contains location data".
+
+**H. Smaller things.**
+
+- Reconnecting a missing file can no longer hold up all saving when its drive stops answering.
+- A source folder whose name begins with a dot is found by search and by "Check library".
+- In Find and acquire, a late cancel from a first press no longer undoes a second start; the project's rules are named before a setting or a missing key.
+- Six older tests that failed whenever the machine was busy now measure what they guard in a way load cannot disturb.
+
+### What is not in this build
+
+**"The library's folder is gone" (FR-795)** was designed and mostly built today, and I took it out at 3:40 pm. It would notice within ten seconds that the library's disk is gone, say so on every screen, stop all work, and open the library again by itself when the disk is back. The review of its last part found what one of my rulings costs (decision 35 below), two faults in how screens behave during the reopen, and the folder-rename fault in the table above. It is build 22.
+
+### Where I was wrong
+
+- **I ruled that unlocked projects be locked the moment the disk goes.** A reviewer traced the cost: a note being typed in an encrypted project is lost. I had not looked for that. The piece is held, and the choice is yours (decision 35).
+- **I asked for participants' names on a screen that has only ever shown codes.** The builder said so; I changed the ruling to codes only before it was reviewed.
+- **I ruled "as it was before" in a sentence, and the builder rebuilt it from the sentence.** "Santos" alone then got the wrong code where another participant's whole name is exactly "Santos". The reviewer caught it by comparing old and new row by row. A rule of that kind is now tested against the old behaviour.
+- **My brief for the silent-disk piece did not fit the code.** I had assumed the service could always report a stuck save. Most saves run on its one thread, so a stuck one freezes it. The design found this, and the notice comes from two sides because of it.
+- **I recorded that an opening stuck on a silent disk "is said too".** Only part of an opening is covered. Corrected in the record.
+- **I merged two batches into the joined code while a check was still running there.** I ran the checks again from a settled state before anything else went in.
+- **Twice I wrote a time into the record from memory.** Both were wrong by ten to thirty minutes and are corrected. Times come from the clock.
+- **A log guard I ruled was built as a list of forbidden spellings.** The reviewer got 17 of 28 bad lines past it. Rebuilt as a list of what is allowed, 11 of 22 new ones still got past, by reaching the logger under another name. Mended again; the three that remain are stated at the top of the guard.
+- **Several new tests could not fail.** Reviewers found them by breaking the code and seeing the test still pass. Each was made able to fail.
+- **One helper agent got stuck repeating its final report** every few seconds. I stopped it; its work was already committed.
+
+### Sentences that are new or changed
+
+Please correct any you would word differently.
+
+Every wording below was read from the code of this build, not from a report.
+
+**The notice when the library's own disk does not answer** (top of every screen, no button):
+
+- The folder silent for more than 30 seconds: "The folder your library is kept in has not answered for more than 30 seconds. Until it answers, nothing can be saved in any project, and some screens may not load. If the library is on a network drive or an external disk, check that it is connected and can be reached; the app goes on by itself when the folder answers."
+- Added while a lock is waiting on it: "A project you locked is shown as locked, but its key stays in the app's memory until the folder answers or you quit the app."
+- The service itself silent for more than a minute: "The app's library service has not answered for more than a minute. This can happen when the folder your library is kept in stops answering, for example on a network drive or an external disk that is no longer connected. Check that it is connected and can be reached; the app goes on by itself when it answers. If it does not, quit the app: quitting can then take up to a minute and a half, and a change that could not be finished is undone the next time the library is opened."
+
+**Governance screen**, under "The rules were read, with these notes:":
+
+- "This project's rules file gives a legal basis under the old name “manual_upload”. The app does not use that name: it uses this legal basis for files you add yourself, under the name “manual-upload”. Rename the line to “manual-upload” in the rules file."
+- "This project's rules file gives a legal basis under the old name “manual_upload” as well as under “manual-upload”. The app does not use the one under the old name: it uses the one under “manual-upload”."
+- "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and every rule applies as if the exception were not there. The exception is at: {the line's key}."
+- "A line of this project's rules file is not used by this version of the app: {the line's key}."
+
+**A file whose details could not be read** (a located file keeps the old sentences):
+
+- The note on the stored file: "This file's details could not be read, so the app treats it as if it contained location data. It was stored as this project's rules allow; the app will try to make its viewing copy, with the location coarsened or removed, once the media helper is available."
+- Refused, no encryption: "This file's details could not be read, so it is treated as if it contained location data, and location data requires encryption or locationMetadata: keep."
+- Refused, the project hides locations and is not encrypted: "This file's details could not be read, so it is treated as if it had a location, and this project hides locations, so such a file can only be stored in an encrypted project."
+
+**Participants screen:**
+
+- One note per likely pair, at most 20: "{P-001} and {P-002} may be the same person: their names are the same or differ only in capitals, accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and consent records; nothing has been merged, and this screen cannot merge them." Beyond 20: "and {N} more pairs."
+- The limits note: "Names are replaced by codes in citations, exports and file names, but not every way of writing a name is found. When you check an export, look for:"
+  - "a first name alone inside another author's or organisation's name (“Friends of Rosa”): it is kept as written;"
+  - "a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): it may be left as written;"
+  - "a Korean name written with a space between every syllable (“김 민 수”): it is not replaced;"
+  - "a first name or a family name alone, when two participants' names differ only in accents: it is given the code of the participant the source belongs to;"
+  - "the interviewer's own name: it is replaced by a code when it contains a participant's whole name;"
+  - "a word with an invisible (soft) hyphen in it: its parts are read as separate words, so a participant's name inside it may be replaced."
+
+**When no participant's name is recorded yet:**
+
+- Reference export, on the source: "This source involves a participant, and no participant's name is recorded in this project yet, so it cannot be exported."
+- Reference export, in its notes: "{N} sources were left out because they involve a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite them by hand." (and the same for 1 source)
+- Open export, `notes.txt`: "{N} sources are not in sources.bib and sources.csl.json because they involve a participant and no participant's name is recorded in this project yet, so the app cannot tell which names to replace. Cite them by hand."
+- Bibliography and "copy as citation": "A participant in these sources has no name recorded in this project yet, so the app cannot tell which names to replace, and they cannot be cited."
+
+**Bulk import and Zotero:**
+
+- While a Zotero web import reads the list: "Reading the list…", "Reading the list… 1,200 entries so far".
+- "Titles were not looked up online, because this project holds identifiable data. Look-ups by identifier (DOI, ISBN) are not affected." is unchanged, and now also shows on a dropped document's result and in the dry run.
+- "The import stopped because the disk is full. Free some space, then resume the import." is unchanged, and now also stops an archive before it is unpacked and a Zotero web import.
+- New, for a Zotero sync: "The sync stopped because the disk is full. Free some space, then sync again."
+- Restoring a backup onto a full disk now says the existing "The disk is full. Free some space and try again."
+- A BibTeX file with entries inside a `@comment`: "{N} lines inside a @comment look like entries; they were not imported." (for one: "1 line inside a @comment looks like an entry; it was not imported.") When no reference at all could be read, it follows "The export file contains no references that could be read, so nothing was imported from it."
+
+**Moving some projects out:**
+
+- After "Delete the old copy": "{N} backups in the old library's Backups folder could not be matched to a project and were left where they are." (for one: "1 backup … could not be matched to a project and was left where it is.")
+- "All {N} files were copied and verified." now counts the moved backups too.
+- In the notes of an export of a restored project, three existing sentences are now chosen more exactly: "1 file was destroyed under the project's retention rule and is not included."; "1 file is not included. It was left out when this project was restored from a backup, because a verified record in this library shows it was destroyed."; "1 file is not included. It was left out when this project was restored from a backup, because records the app could not verify name it as destroyed." Before, the first case read "…it, or another file with the same content, was destroyed under a retention rule", and an unverified record in one narrow case read as verified.
+
+**Capture**, after the usual sentence for a failed capture whose address had a password or key removed: "This address held a sign-in token or a password, which the app does not keep. Open the page in your own browser and save it with the browser extension instead."
+
+**Recheck project**, when the screen reconnects and cannot know how the recheck ended: "The project recheck is no longer running."
+
+**Find and acquire:** no new words. When both the project's rules and the Search sources settings forbid a step, the row now shows "This project's rules do not allow this." where it showed "Switched off in Search sources."
+
+### Things only you can check (with the Mac build of build 21, when it exists)
+
+Nothing here has met a real network drive, a real external disk or a real Mac.
+
+- [ ] Open a project's `Sources` folder in the Finder, change the view so that a `.DS_Store` appears, then open the library: does it open?
+- [ ] A library on an external disk or a network share: switch the share off in the middle of a large import. After about half a minute, does the notice about the library's folder appear? After the share is back, does saving go on by itself?
+- [ ] The same, left longer: does the "service has not answered" sentence appear, and does quitting then take no more than about a minute and a half?
+- [ ] A Mac that sleeps and wakes with the library open: does either notice appear wrongly?
+- [ ] The participants screen with two participants whose names differ only by an accent: is the note about the pair clear?
+- [ ] An import stopped by a full disk: is "Resume" there, and does it go on after you free some space?
+- [ ] Move one project of two into a new library, then "Delete the old copy": are that project's backups in the new library and gone from the old?
+
+What the reviewers could not check either, in short:
+
+- **On a real Mac:** what VoiceOver announces for the new notices and notes; how the timers behave across sleep; the Finder's real files on a disk that is not Mac-formatted; how file names in a ZIP that differ only in case behave on the Mac's disk.
+- **With a real drive:** a share or disk that truly stops answering (every silent drive in my tests is a stand-in); a disk that is truly full; a real 120-second wait for a video's details.
+- **With real services:** a real Zotero library and real BibTeX exports from other programs; a real look-up failure during Find and acquire.
+
+### Still open
+
+Listed in this round, not built:
+
+- **FR-795:** the library's folder is gone (build 22; decision 35).
+- **FR-796:** in Find and acquire, a row the rules refused is not woken when the rules are mended.
+- **FR-797:** the project export's "files with a location were left out" also counts files whose details could not be read.
+- **FR-798:** two "open library" requests at the same instant leave the first library open for good.
+- **FR-799:** after a split move, the old library's internal backup list still names the moved backups (nothing shows them).
+- **FR-800:** an archive whose files arrive only on a retry stays listed as failed in an import's report.
+- **FR-801:** one more test that rests on real timers.
+- **FR-802:** the service's start-up error goes to its error stream as raw text.
+- **FR-803:** a damaged project record stops the whole library from opening.
+- **FR-804:** the bibliography's refusal in a project that is NOT encrypted now also says "no name recorded in this project yet"; the true reason there is that such a project keeps no list of names (the reference export says that correctly).
+- **FR-692:** the service cannot require an approver for a repair of the rules, because the request has no approver field. Its own small task.
+- **FR-702:** a profile filed under one participant's code while its sources hang on another's: seeing it needs a scan. Its own small task.
+- **FR-710:** running the whole test suite as if just before midnight and on 31 December. Moved to round 22.
+- **Held until I can read GitHub's runs** (only GitHub's machines or a Mac can prove them): FR-708, FR-714, FR-716, FR-742.
+- **Left as documented:** FR-744, FR-746.
+
+**Decisions that are yours (new):**
+
+35. **What becomes of unlocked encrypted projects when the library's disk goes away.** (a) Lock them at once: safest for the key; a note being typed in such a project is lost, and you enter passphrases again after every replug. (b) Keep them unlocked for a limited time and carry their keys over the reopen; lock only when the time runs out: typed text survives a short loss; it needs a design. (c) Never lock for a lost disk: nothing is lost; keys stay in memory until you lock or quit. I recommend (b) and will design it for build 22 unless you say otherwise.
+36. **A name written alone, when two participants' names differ only by an accent.** Built: another participant's whole name spelled exactly wins ("Santos" where a participant is called just "Santos"); otherwise the name gets the code of the participant the source belongs to ("Entrevista con Lucía" in Lucia Lopez's interview gets her code, not Lucía Fernández's). The list had asked for exact spelling to win always. The two cases cannot be told apart by a rule, and I judged that a name alone in someone's own interview most often means that person. If you would rather have exact spelling win always, it is a small change.
+
+Waiting for you, as before:
+
+1. **GitHub.** Thank you for the "attach" reply. It could not be carried out: this session already holds the repository under its old owner name, and a session cannot hold two repositories of the same name. It is a limit of the session, not an access problem. Two ways remain. (a) You look at the Actions page (the link is at the top of this part) and tell me green or red for builds 18 to 21: the quickest. (b) A new session started with `MaquisChat/AlexandrineOxiana` selected can read the checks itself; the project's files are kept so that a new session can go on from them. With (b) goes one question: the held work for build 22 (the "folder is gone" pieces) exists only inside this session. **May I push it to GitHub as two extra branches, so that it cannot be lost?** I recommend yes.
+2. Your word about `main` for builds 18, 19, 20 and 21, once a check has been read (by you or by me).
+3. Decisions 35 and 36 above, and decisions 32–34 (part 20).
+4. **Which part of Phase 2 comes first.** I recommend "capture more, and on a schedule".
+5. **Saving a certificate out of the app** (part 18).
+6. Still open from before: your checks of the Mac builds (parts 17 to 20), the two decisions of part 15.
