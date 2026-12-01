@@ -377,7 +377,9 @@ export function PdfPages({ handle, scale, rotation, currentPage, onPageChange, r
     };
   }, [handle, live]);
 
-  useEffect(() => {
+  // A layout effect (FR-747): leaving lets go of every canvas, pdf.js's text-measuring one in the page's body included,
+  // in the same step that shows what replaces the pages, not a moment after it.
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
