@@ -936,15 +936,16 @@ describe("FR-677: likely pairs of participants are said; nothing is merged", () 
 });
 
 describe("FR-699 (b), FR-702: the limits of the name matching are stated where the app says how names are replaced", () => {
-  it("the note and its five points, word for word", async () => {
+  it("the note and its six points, word for word (R773: points 2 and 3 made true, one added for a lone name)", async () => {
     render(<Fieldwork api={makeApi()} projectId={PID} />);
     const region = await screen.findByRole("region", { name: "Participants" });
     expect(within(region).getByText("Names are replaced by codes in citations, exports and file names, but not every way of writing a name is found. When you check an export, look for:")).toBeTruthy();
     const list = within(region).getByRole("list", { name: "What to check in an export" });
     expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
       "a first name alone inside another author's or organisation's name (“Friends of Rosa”): it is kept as written;",
-      "a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): only the whole name is replaced;",
-      "a Korean name written with a space between every syllable (“김 민 수”): it is not replaced in a title;",
+      "a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): it may be left as written;",
+      "a Korean name written with a space between every syllable (“김 민 수”): it is not replaced;",
+      "a first name or a family name alone, when two participants' names differ only in accents: it is given the code of the participant the source belongs to;",
       "the interviewer's own name: it is replaced by a code when it contains a participant's whole name;",
       "a word with an invisible (soft) hyphen in it: its parts are read as separate words, so a participant's name inside it may be replaced.",
     ]);

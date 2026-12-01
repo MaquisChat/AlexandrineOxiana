@@ -377,10 +377,11 @@ export function Fieldwork({
         </p>
         <ul className="ao-hint" aria-label="What to check in an export">
           <li>a first name alone inside another author&apos;s or organisation&apos;s name (“Friends of Rosa”): it is kept as written;</li>
-          <li>a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): only the whole name is replaced;</li>
+          <li>a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): it may be left as written;</li>
           <li>
-            a Korean name written with a space between every syllable (“<span lang="ko">김 민 수</span>”): it is not replaced in a title;
+            a Korean name written with a space between every syllable (“<span lang="ko">김 민 수</span>”): it is not replaced;
           </li>
+          <li>a first name or a family name alone, when two participants&apos; names differ only in accents: it is given the code of the participant the source belongs to;</li>
           <li>the interviewer&apos;s own name: it is replaced by a code when it contains a participant&apos;s whole name;</li>
           <li>a word with an invisible (soft) hyphen in it: its parts are read as separate words, so a participant&apos;s name inside it may be replaced.</li>
         </ul>

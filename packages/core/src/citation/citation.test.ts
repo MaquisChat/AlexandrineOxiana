@@ -19,6 +19,7 @@ import type { Creator, SourceFile, SourceType } from "../model/source.js";
 import type { MultiText } from "../model/text.js";
 import type { Participant } from "../model/fieldwork.js";
 import { newId } from "../ids.js";
+import { pseudonymize } from "../naming.js";
 import {
   ParticipantCodeMissingError,
   UnknownStyleError,
@@ -1299,5 +1300,30 @@ describe("FR-699 (a): the citation codes a Turkish name in capitals as the parti
       expect(item.author).toEqual([{ literal: "P-001" }]);
       expect(item.title).toBe("P-001 ile söyleşi");
     }
+  });
+});
+
+describe("R773 (Minors 4, 5): the limits note on the participants screen holds against the code", () => {
+  const by = [{ role: "author" as const, given: "Wei", family: "Chen" }];
+  const title = (t: string, map: ReadonlyMap<string, string>) => toCslItem(source("webpage", mt(["en", "original", t]), by), { ...OPTS, pseudonyms: map }).title;
+
+  it("point 2: a name of three letters or fewer, alone or in a pair ('Li', 'Li Na' out of 'Wang Li Na'), may be left as written", () => {
+    const map = new Map([["Wang Li Na", "P-001"]]);
+    expect(title("Li and Li Na talk", map)).toBe("Li and Li Na talk");
+    expect(title("Wang Li Na talks", map)).toBe("P-001 talks");
+  });
+
+  it("point 3: a Korean name written with a space between every syllable is not replaced, in a title or a file name", () => {
+    const map = new Map([["김민수", "P-001"]]);
+    expect(title("김 민 수 인터뷰", map)).toBe("김 민 수 인터뷰");
+    expect(pseudonymize("김 민 수 인터뷰", map)).toBe("김 민 수 인터뷰");
+    expect(title("김민수 인터뷰", map)).toBe("P-001 인터뷰");
+    expect(pseudonymize("김 민수 인터뷰", map)).toBe("P-001 인터뷰");
+  });
+
+  it("the added point: a first or family name alone, two participants' names differing only in accents, is given the source's own participant's code", () => {
+    const map = new Map([["Lucía Fernández", "P-001"], ["Lucia Lopez", "P-002"]]);
+    const own = toCslItem(source("interview", mt(["es", "original", "Entrevista con Lucía"]), [{ role: "interviewee", given: "Lucia", family: "Lopez" }], { participantIds: [PARTICIPANT.id] }), { ...OPTS, pseudonyms: map });
+    expect(own.title).toBe("Entrevista con P-002");
   });
 });
