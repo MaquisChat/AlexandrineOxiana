@@ -158,3 +158,172 @@ None. Every addition is a new describe block at the end of an existing file.
 - ui `src/dialogs.r145.test.tsx`: Tests 42 passed (42); `src/screens/governance.firstReads.test.tsx`: Tests 37 passed (37); `src/routes/governance.test.tsx`: Tests 26 passed (26)
 - typecheck: @ao/core, @ao/library, @ao/library-service, @ao/ui clean
 - `lint:colours`: "ok: no hard-coded colours"; `lint:css`: clean
+
+---
+
+# Fix round (R773)
+
+Fresh implementer. Worktree `.claude/worktrees/kg-4`, branch `r21-e-names`, from d781652. Head **58989d5**: eight commits, one per finding, not pushed. `git status --short` is empty.
+
+| Commit | Finding |
+|---|---|
+| 07beb3f | I1: a span of two words takes only a participant's one-word names |
+| f4da8eb | I2: a lone word takes the source's own participant's code first |
+| 806a0ea | I3: a pair is two codes only; at most 20 notes; cleared at a lock |
+| 85fc8f0 | FR-689, the bibliography and "copy as citation" |
+| 3efbd5a | Minor 1: the locked service test can fail |
+| 2489ace | Minor 2: the joined-handle test |
+| eb055d7 | Minors 4 and 5: the limits note |
+| 58989d5 | Minor 7: the singular open-export sentence |
+
+"Failed first" below means I ran the test against the code before the mend and saw it fail for the right reason. For I1 and I2, I put HEAD's `participant-names.ts` (and `naming.ts`) back for one run from a copy in my scratchpad, and then restored my version. For Minors 1, 2 and 7 the test already passed, so I proved it can fail by removing the guarded line for one run and then restoring it with `git checkout -- <file>`. I did not use git stash.
+
+## I1: no pooling across names (`packages/core/src/participant-names.ts`)
+- The words index now records, for each word, whether its name is that one word (`WordCand.lone`, :445; set in `addWords`, :489).
+- `codeByWords` (:589) counts only `lone` words when the span has two or more words. A one-word span still takes the words of any name.
+- Tests (all failed first):
+  - naming.test "R773 I1": the review's two rows give P-001. In the other direction, separate one-word details ("Maria", "Lopez" → P-002) still give P-002, and "María López" gives P-001.
+  - citation.test "R773 I1": both rows in a title give P-001.
+- FR-698 (i) still holds: its tests are unchanged and pass, the mirror image included.
+
+## I2: the source's own participant first (by ruling; FR-698 ii is not mended)
+- `ScrubOptions.own` (participant-names.ts:282): the codes of the source's coded creators.
+- `ownCode` (:607): applies only to a one-word span. When an own code has a name that folds to the word (in the matched pattern's candidates, or as a word of any name in any index), that code is printed. If the exact candidate is one of the own codes, it is that one; otherwise the match's own code if it is an own code; otherwise the first found.
+- `chooseCode` (:622) tries `ownCode` first, then exact, then words, then the folded match.
+- Callers:
+  - `pseudonymize(text, map, own = [])` (naming.ts:195). The folder name passes the creators' codes (`repo/sources.ts:574`). The export's file names pass none.
+  - The citation's text scrub passes the coded creators' codes (`csl-map.ts:356`).
+- Tests:
+  - naming.test "R773 I2…": a source by Ana Pena (own P-002) and its mirror give P-002 throughout, while whole names are still chosen exactly. This failed first.
+  - naming.test "(ii) where the source's own participant is not a candidate…": the exact spelling and the words step decide. With own P-002 the result is P-002. This failed first on the own assertion; the rest is a guard.
+  - citation.test, four tests:
+    - "Ana Pena" plus its mirror: failed first.
+    - "Lucía" in Lucia Lopez's interview → P-002, and "Lucia" in Lucía Fernández's → P-001: failed first. On HEAD the second gave P-002, a further wrong code that the review had not listed.
+    - "Los García de Sevilla" → P-002: failed first.
+    - Own participant not a candidate, so the spelling picks between two others: a guard.
+  - pseudonyms.test:
+    - "(ii)" via `participantNames` with own codes: failed first.
+    - A real `addSource` in an encrypted project: "La familia García" by Luis Garcia gives the folder "… P-002 - La familia P-002". This failed first: it was P-001.
+- **Existing tests changed by the ruling** (all from the first implementer):
+  - naming.test "(ii) a lone family name written exactly…", now "R773 I2: a lone name in a source by Ana Pena…";
+  - citation.test "(ii) a lone family name in a source by Ana Pena…", now "R773 I2: …her own code, 'Peña' and 'Pena' alike…";
+  - pseudonyms.test "(ii) a source by Ana Pena (P-002)…", now "R773 I2: …alone are her own code…".
+
+## I3: codes only, at most 20 notes, cleared at a lock
+- core `likelyPairs` (:985) returns `Array<[string, string]>` (two codes). `NamedCode` is removed.
+- library `likelyParticipantPairs` (repo.ts:1735) returns codes. The service passes the result through unchanged.
+- The UI type is `LikelyPair = [string, string]` (`api/governance.ts`).
+- In `Fieldwork.tsx`, each note names the two codes through `UserText`. `MAX_PAIR_NOTES = 20`, and beyond that one line says how many more.
+- **Lock.** The sibling screen, the Governance form, learns of a lock through the route's `projectLocked` (the route already follows the event stream on /fieldwork, R463 M4). So:
+  - the route now passes `projectLocked` to Fieldwork (`routes/governance.tsx:37`);
+  - at a lock, Fieldwork clears the pairs and every participant's `details`, sets `complete` false (which shows the existing line "This project is locked: identifying details, places and notes are hidden until it is unlocked."), and reads the records again;
+  - at an unlock it reads them again;
+  - an answer that started before the lock is dropped by `useLatestRead`.
+  - This is about 15 lines (Fieldwork.tsx:216-229), so I built it.
+- Tests (all failed first):
+  - core "R773 I3: a pair carries the two codes only";
+  - Fieldwork.test:
+    - the note word for word, with the codes isolated;
+    - 23 pairs give 20 notes and "and 3 more pairs."; 21 give "and 1 more pair."; 20 give no line;
+    - the lock: with the re-read held back, the notes are gone at once and the locked line is shown; after the unlock the pair is said again;
+  - governance.test "R773 I3": a lock pushed on the stream while Fieldwork is open removes the note and shows the locked line. With the route's prop removed, this test fails.
+- **Existing tests changed:**
+  - naming.test FR-677: the `pair` helper now gives codes;
+  - pseudonyms.test FR-677 "two creators…": the pairs are now codes;
+  - fieldwork-governance.test FR-677 "two participants…": the pairs are now codes, and no name appears in `likelyPairs`;
+  - Fieldwork.test FR-677 "one note per pair…": replaced by "R773 I3: one note per pair, naming the two codes only".
+  - Each change is by ruling (3).
+
+## FR-689, the formatted bibliography and "copy as citation"
+- `ParticipantCodeMissingError` now has a `reason` (`csl-map.ts:92-104`):
+  - `"no-names"` when there are participants and the map is empty (:325);
+  - `"no-code"` for a creator without a code (:333), which is also the default.
+  - The message is unchanged.
+- `apps/library-service/src/errors.ts:165-169` maps `no-names` to the new sentence. Every other case keeps the existing sentence.
+- Tests (all failed first):
+  - citation.test "R773 (FR-689)": both reasons, from toCslItem.
+  - refman-participants.test "R773": `exportBibliography` and `citeSources` reject with `no-names` in an encrypted project with P-001 and no name, and with `no-code` in another project where a creator has no code.
+  - fieldwork-governance.test "R773 (FR-689)": `toApiError` gives the new sentence for `no-names` and the old one for `no-code` and for the default.
+
+## Minors
+- **Minor 1.** I changed the existing test fieldwork-governance.test "an encrypted project, locked: no pair is said". Its participants are now made through two identifiable interview sources in a project with `pseudonymizeFileNames: true`, so the map holds "Lucía Fernández" and "Lucia Fernandez" and the details are empty. With the route's `fw.complete ?` guard removed, it fails with 423. Restored, it passes.
+- **Minor 2.** naming.test "R773 (Minor 2)": "@mariacocina" against "Maria Cocina", both orders, plus "Maria Cocinas" not paired. With the space-stripping removed, it fails.
+- **Minors 4, 5.** The limits note was changed as ruled, and the existing UI test "the note and its five points" became "…six points…". It failed first.
+  - citation.test "R773 (Minors 4, 5)" checks each point against the code. These three are guards and pass on the code as it stands:
+    - "Li and Li Na talk" with {Wang Li Na} is kept, and "Wang Li Na" gives P-001;
+    - "김 민 수 인터뷰" is kept in a title and in a file name, while "김민수"/"김 민수" give P-001;
+    - "Entrevista con Lucía" in Lucia Lopez's interview gives P-002.
+- **Minor 7.** refman-participants.test FR-689: the open export with one such source says "1 source is not in … Cite it by hand.". With the singular branch removed, it fails.
+- **Minors 3, 6, 8**: see the known limits below.
+
+## The review's probe table, after the fix round
+Checked by a probe script on the current code: `pseudonymize`, with own codes where the row is a source's.
+
+| Map / creators | Text | Old | Review's "new" | After the fix round |
+|---|---|---|---|---|
+| {Ana, Peña→P1; Ana Pena→P2} | Ana Peña | P2 | P1 | P1 |
+| same | Ana Pena | P2 | P2 | P2 |
+| same | Peña, Ana / ANA PEÑA | P2 | P1 | P1 / P1 |
+| same | AnaPeña | P2 | P2 | P2 (M6, accepted) |
+| mirror {Ana, Pena→P1; Ana Peña→P2} | Ana Pena / Ana Peña | P2 / P2 | P1 / P2 | P1 / P2 |
+| {Hương, Trần→P1; Tran Huong→P2} | Trần Hương / Hương Trần | P2 | P1 | P1 / P1 |
+| same | Tran Huong / Trần Huong / Hường Trần | P2 | P2 | P2 / P2 / P2 |
+| {Nguyễn Văn An→P1; Nguyen Van An→P2} | three spellings | P1/P2/P1 | same | P1/P2/P1 |
+| {Abd al-Raḥmān→P1; Abd al-Rahman→P2} | three spellings | P1/P2/P1 | same | P1/P2/P1 |
+| {Ana Pérez-Gil→P1; Ana Perez-Gil→P2} | Pérez-Gil / Ana Pérez Gil | kept / P1 | same | kept / P1 |
+| {José Luis Rodríguez Zapatero…} | Rodríguez Zapatero / Rodriguez Zapatero | P1/P2 | same | P1/P2 |
+| folder, source by Luis Garcia | La familia García | P2 | P1 | **P2** (I2; also proved through a real addSource) |
+| citation, source by Luis Garcia (P2), {Ana García→P1} | Los García de Sevilla | P2 | P1 | **P2** (I2) |
+| citation, source by Ana Pena (P2) | La familia Peña; Peña y Pena | P2;P2;P2 | P1;P1;P2 | **P2;P2;P2** (I2) |
+| its mirror, source by Ana Peña (P1) | Peña; Pena | P2;P2 | P2;P1 | P1;P1 (own first) |
+| {Ana García→P1; Luis García, García→P2} | García / GARCIA | P2 | P2 | P2 / P2 |
+| {Santos→P1; María Santos→P2} | Santos / María Santos / SANTOS | P1/P2/P1 | same | P1/P2/P1 |
+| {Santós→P1; María Santos, Santos, María→P2} | Santos / Santós | P2/P1 | same | P2/P1 |
+| {María López→P1; Maria Ruiz, @lopez.fan→P2} | Maria Lopez | P1 | P2 (wrong) | **P1** (I1) |
+| {María López→P1; Maria Ruiz Lopez→P2} | Maria Lopez | P1 | P2 (wrong) | **P1** (I1) |
+| citation, source by Lucia Lopez (P2), {Lucía Fernández→P1} | Entrevista con Lucía | P2 | P1 | **P2** (I2) |
+| {Ana, Peña→P1; Ana Pena→P2} | Anabel y la peña flamenca | la P-001 | same | la P-001 |
+
+The same spans are replaced before and after; only codes differ. No existing test of participant-names, pseudonyms or the citation code had to change, apart from the ones named above as changed by ruling.
+
+## Researcher-visible sentences, new or changed (word for word)
+1. Participants screen, per pair (codes through `UserText`; replaces the first implementer's sentence with names): "‹P-001› and ‹P-002› may be the same person: their names are the same or differ only in capitals, accents, marks, spacing or punctuation, or as a handle and a name. They are kept as two participants, each with its own code, sources and consent records; nothing has been merged, and this screen cannot merge them."
+2. Beyond 20 notes: "and N more pairs." (N in digits). For N = 1: "and 1 more pair." (see NEEDS A RULING).
+3. Service, formatted bibliography and "copy as citation", when no name is recorded: "A participant in these sources has no name recorded in this project yet, so the app cannot tell which names to replace, and they cannot be cited."
+4. Limits note, points 2 and 3 changed and one point added:
+   - "a name of three letters or fewer, alone or in a pair (“Li”, or “Li Na” out of “Wang Li Na”): it may be left as written;"
+   - "a Korean name written with a space between every syllable (“김 민 수”): it is not replaced;"
+   - "a first name or a family name alone, when two participants' names differ only in accents: it is given the code of the participant the source belongs to;"
+   - The other points are word for word as before.
+
+## NEEDS A RULING
+1. **"and 1 more pair."** The ruling gives "and N more pairs.". I used the singular for N = 1, as the app's other counted sentences do (FR-689's notes, for example). This is a one-line change (Fieldwork.tsx, the `pairs.length - MAX_PAIR_NOTES === 1` branch) if the plural is wanted for every N.
+2. **Own first also beats a participant whose one-word WHOLE name is the text.** Example: map {"Santos"→P-001, "María Santos"→P-002}, in a source by María Santos. "Santos" alone was P-001 before this batch (written exactly as P-001's whole name), and is now P-002 by the letter of I2 ("even if another participant's spelling matches the text exactly"). The review's Santos row has no own participant, so it is unchanged. If the ruling meant only a word of a longer name, `ownCode` should skip an own code when another candidate's whole one-word name is exactly the span.
+3. **Not mine, seen in passing.** In an unencrypted project (no list possible), the formatted bibliography also gets the reason "no-names". So the service now says "has no name recorded in this project yet" where it used to say "no participant code yet". Neither sentence names "not encrypted", as the reference export's `PARTICIPANT_NO_LIST_NOTE` does. A third reason ("no-list") would be needed to say that.
+
+## Known limits
+- Minor 3 is closed by the new pair sentence ("are the same or differ only in capitals…").
+- Minor 6 (accepted): "AnaPeña", written joined, gives the folded match (P-002) where "Ana Peña" gives P-001.
+- Minor 8 (accepted): the pairs are computed on every read and are quadratic within one bucket of names that fold alike. The UI shows at most 20 notes and the rest as a count, but the service still computes and sends every pair (codes only).
+- `own` reaches folder names and citation text. The export's file names (`project-export.ts` `nameOf`) have no source context, so a lone word there is chosen by the exact choice.
+- The participants screen clears what it holds at a lock only through the route's `projectLocked`, which is followed on /fieldwork as on /governance. Rendered elsewhere without the prop, it does not clear.
+
+## Runs (single files, `nice -n 10`, one at a time)
+- core `src/naming.test.ts`: Tests 119 passed (119)
+- core `src/citation/citation.test.ts`: Tests 128 passed (128). The FR-A10 time test failed once under load in an earlier run while other tests ran, and passed in every run after that.
+- library `src/repo/pseudonyms.test.ts`: Tests 22 passed (22)
+- library `src/export/refman-export.test.ts`: Tests 21 passed (21)
+- library `src/export/refman-participants.test.ts`: Tests 17 passed (17)
+- library `src/export/bibliography.test.ts`: Tests 33 passed (33)
+- library `src/export/project-export.test.ts`: Tests 20 passed (20)
+- library `src/repo/fieldwork.test.ts`: Tests 31 passed (31)
+- library `src/repo/repo.test.ts`: Tests 63 passed (63)
+- service `src/fieldwork-governance.test.ts`: Tests 26 passed (26)
+- service `src/server.test.ts`: Tests 166 passed | 1 skipped (167)
+- ui `src/screens/Fieldwork.test.tsx`: Tests 36 passed (36)
+- ui `src/routes/governance.test.tsx`: Tests 27 passed (27)
+- ui `src/screens/governance.firstReads.test.tsx`: Tests 37 passed (37)
+- ui `src/dialogs.r145.test.tsx`: Tests 42 passed (42)
+- typecheck @ao/core, @ao/library, @ao/library-service, @ao/ui: no errors
+- No CSS was touched, so `lint:css` and `lint:colours` were not run.
+- **Refused:** a permission check refused my removal of my own scratch copies and probes, so they were not deleted. They are in this session's private scratchpad, not a shared folder: pn-i1.ts, pn-i2.ts, naming-i2.ts, pn-m2.ts, pe-m7.ts, fg-full.ts, probe-i1.ts, probe-table.ts, runs.sh and runs.out. They are left for the owner to delete.

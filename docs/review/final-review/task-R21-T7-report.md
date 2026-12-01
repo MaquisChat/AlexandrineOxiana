@@ -88,3 +88,101 @@ Mutation checks (each restored):
 - `lint:css` clean; `lint:colours` "ok: no hard-coded colours in src/**/*.ts(x)".
 - Scratch copy `SWN.orig.tsx` (in my own scratchpad) removed by exact name.
 - `git status --short`: empty.
+
+## Fix round (R776)
+
+Head **e3edbdc**: eight commits on ede9324, one per point. Not pushed.
+
+### 1. S4 names the button (32e2891)
+- **Code:** `SourceWaitNotice.tsx:88`.
+- **New sentence, word for word:** "Downloads that were running stopped when the folder went; once the library is open, press “Resume downloads” to start them again."
+- **Test:** the pin in "the sentences, word for word (R759 ruling 6)" changed. I saw it fail before the constant was changed. No other test pinned S4; they use `S4_TEXT`.
+
+### 2. The drop zone while the folder is gone (70eefb8)
+- **Code:** `Library.tsx:848`. For the reason `offline` the drop zone now says, word for word: "Nothing can be attached until the library's folder is back."
+- **It replaces:** "The library is offline; attaching waits until it is back."
+- **Tests** (`Library.test.tsx`):
+  - "while the library's folder is gone (offline) the drop zone says nothing can be attached until the folder is back" (:350): failed first; it received the old sentence.
+  - `it.each` "the other read-only reasons keep their drop zone sentence" (:379), for not-writable and locked-by-other-device: "This library is read-only." This one passed before and after, as it should.
+
+### 3. Only an exact `true` counts (2a82d43)
+- **Test:** `SourceWaitNotice.test.tsx:942`, `it.each` "only an exact true counts". It covers `gone: "yes"`, `gone: 1`, `gone: "true"` with `projectsLocked: true` (each shows L1, not S), `projectsLocked: 1` / `downloadsStopped: "true"` / `otherLibrary: "yes"` (S1+S2 only), and unknown keys (S1+S2 only).
+- **Seen failing:** with `d.gone === true` loosened to `d.gone`, the three `gone` cases failed. The code was restored and they pass.
+- **One slip, mended in a36ba26:** this commit's table used functions, and the typecheck refused them (TS7024). It now uses plain values.
+
+### 4. S is dropped on `open: false` (a36ba26)
+- **Code:** `SourceWaitNotice.tsx`:
+  - a `closed` state (:159), set from every `library.state` (:218);
+  - `shownFolder = folder?.gone && closed ? null : folder` (:306), used for S and L1 alike, so a gone folder while closed shows nothing;
+  - L1 (no `gone`) still stays through `open: false`. The existing test "library.state open: false with libraryFolder: L1 stays" passes unchanged.
+- **Test:** "library.state open: false carrying libraryFolder gone shows no S; L1 still stays through open: false" (:1003). It failed first.
+- **The sequence it runs:**
+  1. S.
+  2. `open: false` with `GONE`: the region is empty.
+  3. A `source.wait` frame saying gone while closed: still empty.
+  4. `open: false` with `{ lockWaiting: false }`: L1.
+  5. Open and gone again: S.
+- The history is asserted exactly: `[S, "", L1, S]`.
+
+### 5. No "Offline —" banner on the Library screen, and edits off (11ff8e9)
+- **Test:** `Library.test.tsx:363`, "while the library's folder is gone (offline): no Offline banner; edits disabled as for any read-only library". It checks:
+  - the drop zone has `aria-disabled`;
+  - Attach files…, New collection, New tag, Rename tag and New project are disabled;
+  - "Offline —" and "reconnecting when" are nowhere on the screen;
+  - no status region mentions offline or Read-only.
+- **No product change:** the behaviour was already there from ede9324, so the test passed on arrival. I showed it can fail with two mutations, each restored:
+  - the `bannersFor` offline banner pushed again: ×;
+  - the drop zone not disabled when read-only: ×.
+
+### 6. Stale comments and dead code (64a0159)
+- **Removed, since nothing read them any more:**
+  - the `volume: volumeOf(libraryPath)` computation and the `volumeOf` import (`Library.tsx:847`, :28);
+  - the Library screen's `libraryPath` prop and its doc;
+  - in `routes/library.tsx`, the `libraryPath` pass, the view's `path`, and the `known` libraries list, which fed only that path.
+- **Comments updated:**
+  - the `StatusBanner.tsx` header no longer says "offline until the drive returns";
+  - the `volumeOf` doc now names its real users: "Library not found", and the kept variant.
+- **Kept:**
+  - the `offline` variant and its render test, as ruled;
+  - `volumeOf`, which `LibraryNotFound.tsx:56` uses;
+  - `BannerContext.volume`, now documented as read by nothing. Removing the field would make an existing `StatusBanner.test.tsx` test, the one that passes `volume` in its context, fail the typecheck, so I left it.
+- **Runs:** `routes/library.test.tsx` 15 and `Library.test.tsx` 57 pass.
+
+### 7. The import screens (d85bbf9)
+- **Code:** `screens/import/shared.tsx:75`. A `LIBRARY_OFFLINE` with a message is said in it alone. With no message (or a blank one) it keeps "The library's folder cannot be reached (is the drive connected?)."
+- **Test:** `screens/import/shared.test.ts:19`, covering S6 alone, "No library is open." alone, and the lead with no message and with a blank message. It failed first; it received the lead plus S6.
+- **Also run:** `ImportWizard.test.tsx` 57. Nothing was left of this point.
+
+### 8. The browser extension (e3edbdc)
+- **Code:**
+  - `api.ts:188-224`: `changePort` returns `offline` (the app's own sentence) with `projects: null` for a 503 LIBRARY_OFFLINE.
+  - `Popup.tsx:60-62`: `NO_LIBRARY_TEXT` and `offlineText`.
+  - `Popup.tsx:176, :368`: `noLibrary` is now the sentence to show.
+  - `Popup.tsx:537`: renders that sentence.
+  - For "No library is open." (or none) the popup keeps its own "No library is open in the desktop app. Open one, then open this popup again." Any other message, such as S6, is shown in the app's words, as plain React text.
+- **Tests, each failed first:**
+  - `api.test.ts:224`: `changePort` hands on S6, and "No library is open.", as `offline`.
+  - `Popup.test.tsx:159`: at load while gone, S6 once, no "no library is open", and no "No project allows browser capture".
+  - `Popup.test.tsx:252`: the same after "Use a different port".
+- The existing popup and api tests pass unchanged (63, 30). The extension typecheck is clean. Nothing was left of this point.
+
+### Sentences new or changed in this round
+- S4: as in point 1.
+- The drop zone, reason `offline`: "Nothing can be attached until the library's folder is back."
+- Import screens: a LIBRARY_OFFLINE with a message is now that message alone (S6, or "No library is open.").
+- Extension popup: a LIBRARY_OFFLINE other than "No library is open." shows the app's own sentence (S6) in place of "No library is open in the desktop app. Open one, then open this popup again."
+
+### Runs (each alone, `nice -n 10`)
+- `SourceWaitNotice.test.tsx`: 71, 71, 71 passed.
+- `App.test.tsx`: 19.
+- `StatusBanner.test.tsx`: 82.
+- `library-error-text.test.ts`: 27.
+- `Library.test.tsx`: 57.
+- `routes/library.test.tsx`: 15.
+- `import/shared.test.ts`: 9.
+- `ImportWizard.test.tsx`: 57.
+- Extension: `api.test.ts` 30, `popup/Popup.test.tsx` 63.
+- Typecheck clean for `@ao/ui`, `@ao/shared` and the extension.
+- `lint:css` clean; `lint:colours` ok.
+- My scratch file `t7-p5-test.txt` (in my own scratchpad) was removed by exact name.
+- `git status --short`: empty.

@@ -132,3 +132,107 @@ Branch `r21-i-rules-details`, worktree `.claude/worktrees/kg-8`, base 7a7125e. C
 - `git status --short`: empty. No CSS was touched.
 
 minor (deferred): the bulk `planFor`/`pendingForAdded` do not carry `unread`, which is unused there.
+
+## Fix round (R770)
+
+A fresh implementer, branch `r21-i-rules-details`, from 8149778. One commit per finding:
+- 1a46164 Important (FR-636 sentence)
+- 547f705 FR-787's other refusal (`LOCATION_NEEDS_ENCRYPTION`)
+- 698a2c7 Minor 6 (the unread note)
+- 7e204b9 Minors 1 and 2 (notes bounded; "and N more." once)
+- db7ffd4 Minor 3 (malformed notes)
+- cc3f918 Minor 4 (bulk merge and update tests)
+- 7e5401d Minor 5 (the test's name made true)
+- 916664a Minor 7 (`pendingNote` removed)
+
+### Important — the unknown-exception sentence (FR-636)
+- `packages/shared/src/api/governance.ts:59-60`: the sentence changed as ruled. The schema's comment (`packages/core/src/governance/schema.ts:319-320`) says the same.
+- Tests:
+  - `packages/core/src/governance/merge.test.ts`, "FR-636 (R770): with a profile selected, an exception naming a misspelt rule waives nothing…". It uses `profiles: [hipaa]`, `atRest: off` and an exception on `encryption.atrest`. The note is `exception-unknown-control`. The policy has `atRest: required`, with violations on `encryption.atRest` and `sharing.locationMetadata`. Every rule and every violation equals the same file without the exception (the policy's own `exceptions` list aside). Spelt correctly, `off` applies.
+  - This test pins what the engine already does, so it passed at once; the review's probe had shown the same.
+  - The sentence itself is pinned word for word in `packages/ui/src/screens/GovernanceSettings.test.tsx`, in the first FR-636 test. **It failed first**: it received "…and the rules apply as written…".
+
+### FR-787's other refusal (`LOCATION_NEEDS_ENCRYPTION`)
+- Core `engine.ts:86`: `LOCATION_NEEDS_ENCRYPTION_UNREAD`, exported from `@ao/core` (`index.ts:71`).
+- `packages/library/src/repo/mutate.ts:379-383`: `enforceConditions(…, locationUnread = false)` picks the words.
+- `mutate.ts:439` passes `req.store?.locationUnread === true`.
+- The decision, the audit's shape and the order of the checks are unchanged.
+- Tests in `packages/library/src/import/attach.test.ts`, describe "FR-787…". Both **failed first**, with `mutate.ts` alone undone; both pass now.
+  - "R770: a project that hides locations but is not encrypted (optional with coarsen or strip)…". Through attach, a located TIFF gets `LOCATION_NEEDS_ENCRYPTION` and an unread PNG gets the new sentence. Nothing is stored. The audit's deny reasons are `[store, today's]` and `[store, new]`, and "timed out" appears nowhere.
+  - "R770: `atRest: required` in a project that is not encrypted…".
+    - Such a project cannot be created, so the rules file is written afterwards.
+    - Through `repo.createSource` with `hasLocation` and with `locationUnread`, each case gets its own sentence, and the audit says the same.
+- **Found:** in such a project, attach never reaches the location refusal. Its first check of the store (made with no location yet) is refused with "Governance requires encryption at rest, but this project is not encrypted" for every file. The test holds that too. No change was made there.
+
+### Minor 6 — the unread note
+- `packages/library/src/import/common.ts:21-29`: both notes are now written out whole, and the shared `LOCATION_NOTE_REST` is gone. `LOCATION_REASON` is unchanged, word for word.
+- Changed test: `attach.test.ts` "the note: its own first sentence, then the rest of the existing note" is now "the note: its own first sentence, and it promises no viewing copy that may not be made (R770); a located file's note is unchanged". It pins both notes word for word. It **failed first**.
+- The other tests that hold the unread note use the constant `LOCATION_UNREAD_REASON` and needed no change: attach I2 and I-2, the FR-787 attach tests, and the bulk tests.
+
+### Minors 1 and 2 — the notes bounded; "and N more." said once
+- `@ao/shared` (`api/governance.ts:67`): `andMoreText(n)`.
+- New optional answer field `notesMore?: number` (`:34`): how many notes beyond those sent. It is absent when none were left out. It is a new field, added rather than a changed one; without it the screen could not say a true N.
+- Service (`apps/library-service/src/routes/governance.ts`):
+  - `notes` is cut to `MAX_LINES`, with `notesMore` (`:88-96`).
+  - `MAX_LINES = GOVERNANCE_NOTES_SHOWN` (20, `:126`).
+  - `capped` uses `andMoreText` (`:137`).
+- Screen (`GovernanceSettings.tsx`):
+  - `readabilityOf` keeps `notesMore` only when it is a positive whole number (`:667`).
+  - The count shown is the notes beyond 20 plus `notesMore` (`:734`), said by `andMoreText` (`:748`).
+- Tests, all of which **failed first**:
+  - `packages/shared/src/shared.test.ts` "R770 (FR-636, R397 b): what follows a bounded list, said once".
+  - `server.test.ts` "FR-636: the answer carries each warning…" (extended): 23 unknown exceptions give 20 notes, `notesMore: 3`, and warnings[20] === `andMoreText(3)`. A file with no notes has no `notesMore`.
+  - Screen "R770: a service that sends twenty and says how many more…" gives "and 5 more.".
+
+### Minor 3 — malformed notes
+- `GovernanceSettings.tsx:680` `isNote`: `readabilityOf` keeps only objects whose `code` and `key` are strings.
+- Test "R770: a malformed or newer element of the notes shows nothing and takes nothing down…" uses `[null, {}, {code:"x"}, {code:"legal-basis-old-name", key:5}]` and one good note. Only the good sentence is shown, there is no "undefined", and the screen stays up.
+- It **failed first**: "Cannot read properties of null (reading 'code')", and the screen went down.
+
+### Minor 4 — bulk merge and update
+- `bulk.test.ts`, describe "R770 (review Minor 4): a merge into an existing source and an update of one". It has two tests, merge and update. In each, the exif reader fails.
+  - An encrypted coarsen project with no media worker: `notes` and `fileNotes` carry `LOCATION_UNREAD_REASON` and not `LOCATION_REASON`.
+  - Encryption off: the failure is `LOCATION_UNREAD_REFUSAL`.
+  - "timed out" appears nowhere.
+- The tests cover code that already works, so they passed at once.
+- Proof that they reach the paths: with `unread` forced to false at `run.ts:2306` (merge) and `:2423` (update), both failed. The original was restored from a copy, and `git status` was clean apart from the test.
+
+### Minor 5 — the test's name
+- `bulk.test.ts` "encryption off + coarsen: refused in words that say the details could not be read (a located photo keeps today's)".
+- The run now holds IMG_0001.tif, whose read gives a location, beside IMG_0002.tif (other bytes), whose read fails. It expects `LOCATION_REFUSAL` and `LOCATION_UNREAD_REFUSAL` respectively.
+- With the engine forced to always give the unread words, it failed (the engine was restored from a copy).
+
+### Minor 7 — `ProxyQueue.pendingNote`
+- A search of the whole repository (node_modules aside) found no caller, so it was removed. `LOCATION_REASON` is no longer imported there; `proxies.ts:34` now imports only the type.
+- Typechecks of core, shared, library, library-service, ui, cli, desktop and browser-extension all exit 0.
+
+### Sentences a researcher sees, new or changed (word for word)
+- "An exception in this project's rules file names a rule the app does not know. The app does not use it: it waives nothing, and every rule applies as if the exception were not there. The exception is at: {key}."
+- "This file's details could not be read, so it is treated as if it had a location, and this project hides locations, so such a file can only be stored in an encrypted project."
+- "This file's details could not be read, so the app treats it as if it contained location data. It was stored as this project's rules allow; the app will try to make its viewing copy, with the location coarsened or removed, once the media helper is available."
+- "and N more." is unchanged in words; it now lives once, in `@ao/shared`, as `andMoreText`.
+
+### Existing tests changed
+- `attach.test.ts` "the note: its own first sentence…" was renamed and now pins both notes word for word (Minor 6).
+- `bulk.test.ts` "encryption off + coarsen: refused in words that say the details could not be read (a located photo keeps today's)" now runs a located photo as well (Minor 5).
+- `server.test.ts` "FR-636: the answer carries each warning…" was extended with the bound. Nothing in any of these was loosened.
+
+### Runs (single files, nice 10; last summary line)
+- core: `merge.test.ts` 57 passed; `engine.test.ts` 145 passed.
+- shared: `shared.test.ts` 16 passed.
+- ui: `GovernanceSettings.test.tsx` 95 passed.
+- service: `server.test.ts` 2 failed | 165 passed | 1 skipped. The 2 are the known citation tests, "POST /cite returns an APA string; GET /styles searches styles" and "R390 (c): POST /bibliography refuses a dest…", which fail for want of the styles file.
+- library:
+  - `attach.test.ts` 74 passed
+  - `bulk/bulk.test.ts` 107 passed
+  - `repo/fieldwork.test.ts` 32 passed
+  - `zotero-web.test.ts` 95 passed
+  - `device.test.ts` 28 passed
+  - `zotero-local.test.ts` 85 passed
+  - `repo/audit-reasons.test.ts` 32 passed
+  - `attach-closing.test.ts` 5 passed
+  - `consent-docs-abandon.test.ts` 5 passed
+  - `watch.test.ts`: 1 failed | 143 passed. The failure is "status is coalesced to one per second during a burst of 2,000 files" (`until` "timed out"). It failed again alone, with the load average at 16 on 4 cores. It uses a stub attach (`quickAttach`) and touches no code this round changed; the first implementer saw it pass. See the last line.
+- Typechecks: core, shared, library, library-service, ui, cli, desktop and browser-extension all exit 0.
+- `git status --short`: empty.
+- `watch.test.ts` "status is coalesced…" was re-run alone a third time at the end (load average 11.6): it failed again, with the same `until` time-out waiting for 2,000 files to come in. I did not run it at the base commit, because that would mean leaving this worktree. It is left for the coordinator's verification run.
