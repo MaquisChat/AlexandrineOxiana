@@ -17,7 +17,7 @@ import { userInfo } from "node:os";
 import type { FastifyInstance } from "fastify";
 import { isAlias, isNode, parseDocument, visit } from "yaml";
 import { GovernanceParseError, effectivePolicy, parseGovernance, parseGovernanceWithWarnings } from "@ao/core";
-import type { GovernanceReadability, GovernanceUnmet } from "@ao/shared";
+import { GOVERNANCE_NOTES_SHOWN, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
 import {
   GOVERNANCE_MAX_BYTES,
   addProtocolDocuments,
@@ -85,7 +85,15 @@ export function governanceReadability(yaml: string, roots: Iterable<string>): Go
     const { config, warnings, notes } = parseGovernanceWithWarnings(yaml);
     effectivePolicy(config);
     // FR-636: the same warnings as a code and the rules file's key each (keys the parser makes; nothing is logged).
-    return { readable: true, issues: [], warnings: capped(warnings.map(clean).filter(Boolean)), notes };
+    // R770: bounded as the warnings are, with how many more there are.
+    const more = notes.length - MAX_LINES;
+    return {
+      readable: true,
+      issues: [],
+      warnings: capped(warnings.map(clean).filter(Boolean)),
+      notes: notes.slice(0, MAX_LINES),
+      ...(more > 0 ? { notesMore: more } : {}),
+    };
   } catch (err) {
     let issues: string[] = [];
     if (err instanceof GovernanceParseError && err.issues.length) issues = err.issues;
@@ -114,8 +122,8 @@ export function unmetRules(yaml: string, encrypted: boolean): GovernanceUnmet[] 
   return unmet;
 }
 
-/** At most this many issues (or warnings) are sent, then "and N more." (R397 b). */
-const MAX_LINES = 20;
+/** At most this many issues (or warnings, or notes) are sent, then "and N more." (R397 b, R770). */
+const MAX_LINES = GOVERNANCE_NOTES_SHOWN;
 /** Each issue or warning is at most this many characters (code points), cut with "…" (R397 b). */
 const MAX_LINE_CHARS = 300;
 /**
@@ -126,7 +134,7 @@ const MAX_LINE_CHARS = 300;
  */
 const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\u034F\u115F\u1160\u3164\uFE00-\uFE0F]/gu;
 
-const capped = (lines: string[]): string[] => (lines.length > MAX_LINES ? [...lines.slice(0, MAX_LINES), `and ${lines.length - MAX_LINES} more.`] : lines);
+const capped = (lines: string[]): string[] => (lines.length > MAX_LINES ? [...lines.slice(0, MAX_LINES), andMoreText(lines.length - MAX_LINES)] : lines);
 
 /** The single issue when the project's rules file is missing (a link to nothing cannot be opened: R421 b) (R397 a). */
 export const GOVERNANCE_MISSING_ISSUE = "The rules file (governance.yaml) is missing from this project's folder.";

@@ -40,7 +40,7 @@ import { shredSeams } from "../../../packages/library/src/fs/shred.js";
 import { seams as repoSeams } from "../../../packages/library/src/repo/seams.js";
 import * as authModule from "./auth.js";
 import { ApiError } from "./errors.js";
-import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NOTE_LINES, IN_LIBRARY_TEXT } from "@ao/shared";
+import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NOTE_LINES, IN_LIBRARY_TEXT, andMoreText } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 // The service has no undici of its own: the library's (the one its lookup client uses) sets the global dispatcher.
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
@@ -1079,6 +1079,16 @@ describe("FR-A18 (R379, R58): the rules' answer says whether the engine can read
     expect(r.json.notes).toEqual([{ code: "exception-unknown-control", key: "exceptions.0.control" }]);
     const r2 = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: r.json.sha256, reason: "back" } });
     expect(r2.json.notes).toEqual([]);
+    // R770: capped as the warnings are: twenty, and how many more (said once, by @ao/shared).
+    const many = `exceptions:\n${Array.from({ length: 23 }, (_, i) => `  - control: nope.${i}\n    value: [local]\n    reason: x\n    by: y\n    at: 2026-01-01T09:30:00Z\n`).join("")}`;
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), `${OPEN_GOV}${many}`);
+    const capped = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(capped.notes).toHaveLength(20);
+    expect(capped.notes[19]).toEqual({ code: "exception-unknown-control", key: "exceptions.19.control" });
+    expect(capped.notesMore).toBe(3);
+    expect(capped.warnings).toHaveLength(21);
+    expect(capped.warnings[20]).toBe(andMoreText(3));
+    expect(r2.json.notesMore).toBeUndefined();
     // Rules that cannot be read carry none.
     await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), "residencey: {allowed: [local]}\n");
     expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ readable: false, notes: [] });

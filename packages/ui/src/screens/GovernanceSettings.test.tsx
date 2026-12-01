@@ -11,7 +11,7 @@ import { CAPTURE_METHODS } from "@ao/core/governance/schema";
 import { GovernanceSettings } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
-import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT } from "@ao/shared";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
 
 useMsw();
 
@@ -1421,6 +1421,16 @@ describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
       const items = within(screen.getByText("The rules were read, with these notes:").closest("div")!).getAllByRole("listitem");
       expect(items).toHaveLength(21);
       expect(items[20]!.textContent).toBe("and 3 more.");
+    });
+
+    it("R770: a service that sends twenty and says how many more: twenty sentences, then \"and N more.\" with the whole count", async () => {
+      const sent = Array.from({ length: 20 }, (_, i) => ({ code: "exception-unknown-control", key: `exceptions.${i}.control` }));
+      serveRead({ yaml: YAML, readable: true, issues: [], warnings: [], notes: sent, notesMore: 5 });
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const items = within(screen.getByText("The rules were read, with these notes:").closest("div")!).getAllByRole("listitem");
+      expect(items).toHaveLength(21);
+      expect(items[20]!.textContent).toBe(andMoreText(5));
     });
 
     it("rules with no notes show nothing; a locked project shows nothing of them", async () => {

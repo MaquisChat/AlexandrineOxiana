@@ -26,9 +26,12 @@ export interface GovernanceReadability {
   unmet?: GovernanceUnmet[];
   /**
    * FR-636: the `warnings` of readable rules as a code and the rules file's key each, one for one and in the same order;
-   * empty when the rules cannot be read or have none. Absent from an older service.
+   * empty when the rules cannot be read or have none. Absent from an older service. At most GOVERNANCE_NOTES_SHOWN,
+   * as the warnings are bounded (R770); `notesMore` then says how many more there are.
    */
   notes?: GovernanceNote[];
+  /** R770: how many notes there are beyond those in `notes`; absent when none were left out. */
+  notesMore?: number;
 }
 
 /**
@@ -58,8 +61,10 @@ export const GOVERNANCE_NOTE_LINES: Record<GovernanceNoteCode, string> = {
 };
 /** FR-636: the sentence for a note the screen does not know, followed by its key. */
 export const GOVERNANCE_NOTE_UNKNOWN_TEXT = "A line of this project's rules file is not used by this version of the app:";
-/** FR-636: at most this many notes are shown, then "and N more." (as the service bounds its warnings, R397 b). */
+/** FR-636: at most this many notes are sent and shown, then "and N more." (as the service bounds its warnings, R397 b). */
 export const GOVERNANCE_NOTES_SHOWN = 20;
+/** R397 b, R770: what follows a bounded list of lines (the rules' issues, warnings and notes), said once. */
+export const andMoreText = (n: number): string => `and ${n} more.`;
 
 /**
  * FR-672: the rules this project cannot meet, as the engine can tell them. "encryption": they require encryption at rest

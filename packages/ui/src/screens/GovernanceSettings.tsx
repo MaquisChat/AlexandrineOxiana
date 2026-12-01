@@ -36,6 +36,7 @@ import {
   destroyedParts,
   governanceUnmetLines,
   GOVERNANCE_WARNINGS_TEXT,
+  andMoreText,
   type CertificateForReading,
   type GovernanceNote,
   type GovernanceNoteCode,
@@ -662,7 +663,16 @@ function readabilityOf(g: Partial<GovernanceReadability>): GovernanceReadability
   // FR-672: only the kinds this screen can name (an older or newer service may send none, or others).
   const unmet = (g.unmet ?? []).filter((u) => (GOVERNANCE_UNMET as readonly string[]).includes(u));
   // FR-636: an older service sends no `notes` (its raw warnings are shown then).
-  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [], unmet, ...(Array.isArray(g.notes) ? { notes: g.notes } : {}) };
+  // R770: how many notes the service left out (a whole number, else none).
+  const notesMore = typeof g.notesMore === "number" && Number.isSafeInteger(g.notesMore) && g.notesMore > 0 ? g.notesMore : 0;
+  return {
+    readable: g.readable !== false,
+    issues: g.issues ?? [],
+    warnings: g.warnings ?? [],
+    unmet,
+    ...(Array.isArray(g.notes) ? { notes: g.notes } : {}),
+    ...(notesMore ? { notesMore } : {}),
+  };
 }
 
 /** FR-636: one note in plain words; a key the sentence names, and a note this screen does not know, show the key as text. */
@@ -714,6 +724,8 @@ function RulesReadability({ readability, locked }: { readability: GovernanceRead
   // service); a locked project shows nothing of them.
   const notes = readability.notes;
   if (locked || !(notes ? notes.length : readability.warnings.length)) return unmetNote;
+  // R770: the notes beyond those shown, with those the service left out.
+  const more = notes ? Math.max(0, notes.length - GOVERNANCE_NOTES_SHOWN) + (readability.notesMore ?? 0) : 0;
   return (
     <>
       {unmetNote}
@@ -727,7 +739,7 @@ function RulesReadability({ readability, locked }: { readability: GovernanceRead
                   <NoteLine note={n} />
                 </li>
               ))}
-              {notes.length > GOVERNANCE_NOTES_SHOWN ? <li>and {notes.length - GOVERNANCE_NOTES_SHOWN} more.</li> : null}
+              {more > 0 ? <li>{andMoreText(more)}</li> : null}
             </>
           ) : (
             readability.warnings.map((w, i) => (
