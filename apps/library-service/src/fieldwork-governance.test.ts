@@ -470,12 +470,22 @@ describe("FR-677: the participants' list says the likely pairs; nothing is merge
   });
 
   it("an encrypted project, locked: no pair is said (nothing identifying is handed out)", async () => {
-    const enc = await call({ method: "POST", url: "/projects", body: { name: "Enc", governanceYaml: FIELD_GOV, encryption: { enabled: true, passphrase: "correct horse battery staple" } } });
+    // R773 (Minor 1): the participants are made through sources, so the pseudonym map holds their names and the pairs
+    // come from it: computing them while locked (without the route's guard) would read the map and fail this test.
+    const gov = FIELD_GOV.replace("pseudonymizeFileNames: false", "pseudonymizeFileNames: true");
+    const enc = await call({ method: "POST", url: "/projects", body: { name: "Enc", governanceYaml: gov, encryption: { enabled: true, passphrase: "correct horse battery staple" } } });
     expect(enc.status, enc.body).toBe(200);
     const eid = enc.json.project.id as string;
-    await call({ method: "POST", url: `/projects/${eid}/participants`, body: { details: { fullName: "Lucía Fernández" } } });
-    await call({ method: "POST", url: `/projects/${eid}/participants`, body: { details: { fullName: "Lucia Fernandez" } } });
-    expect((await call({ url: `/projects/${eid}/participants` })).json.likelyPairs).toHaveLength(1);
+    const repo = svc.state.session!.repo;
+    for (const [given, family] of [["Lucía", "Fernández"], ["Lucia", "Fernandez"]] as const) {
+      await repo.createSource(eid, { ...draft(), creators: [{ role: "interviewee", given, family }] }, [], {
+        provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "0" }, fileHashes: {}, legal: { status: "consented" }, identifiable: true },
+      });
+    }
+    const open = (await call({ url: `/projects/${eid}/participants` })).json;
+    expect(open.participants.map((x: { code: string }) => x.code)).toEqual(["P-001", "P-002"]);
+    expect(open.participants.every((x: { details?: Record<string, string> }) => Object.keys(x.details ?? {}).length === 0)).toBe(true);
+    expect(open.likelyPairs).toEqual([["P-001", "P-002"]]);
     expect((await call({ method: "POST", url: `/projects/${eid}/lock`, body: {} })).status).toBe(200);
     const locked = await call({ url: `/projects/${eid}/participants` });
     expect(locked.status, locked.body).toBe(200);
