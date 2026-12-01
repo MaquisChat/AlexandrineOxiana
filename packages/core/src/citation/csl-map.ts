@@ -198,8 +198,9 @@ function codeFor(c: Creator, map: ReadonlyMap<string, string>): string | undefin
  * names are always replaced, even where the word means something else ("Rose gardens"):
  * over-scrubbing a title is the fail-safe side (R88).
  */
-function scrubText(text: string, names: NameSet): string {
-  return scrubNames(text, names, { bareMinLength: 4 });
+function scrubText(text: string, names: NameSet, own: ReadonlySet<string>): string {
+  // R773 I2: a lone given or family name of the source's own (coded) creators takes their code first.
+  return scrubNames(text, names, own.size ? { bareMinLength: 4, own } : { bareMinLength: 4 });
 }
 
 /**
@@ -346,7 +347,8 @@ export function toCslItem(sf: SourceFile, opts: ToCslOptions): CslItem {
     (item[role] ??= []).push(name);
   }
   const names: NameSet = { map, forms };
-  const scrub = (text: string) => (keys.size || forms.length ? scrubText(text, names) : text);
+  const own = new Set(codes.filter((c): c is string => c !== undefined));
+  const scrub = (text: string) => (keys.size || forms.length ? scrubText(text, names, own) : text);
 
   const title = pickTitle(s.title, opts, true);
   if (title.value) item.title = scrub(title.value);

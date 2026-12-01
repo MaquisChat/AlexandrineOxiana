@@ -161,12 +161,31 @@ describe("FR-698: the folder-name list carries the exact choice to separate name
     expect(pseudonymize("Entrevista a Ana Peña", mirror)).toBe("Entrevista a P-002");
   });
 
-  it("(ii) a source by Ana Pena (P-002): 'Peña' is Ana Peña's code, 'Pena' her own; and the mirror image", () => {
+  it("R773 I2: a source by Ana Pena (P-002): 'Peña' and 'Pena' alone are her own code; and the mirror image", () => {
     const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
     const byPena = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Pena" }, code: "P-002" }]);
-    expect(pseudonymize("Peña y Pena hablan", byPena)).toBe("P-001 y P-002 hablan");
+    expect(pseudonymize("Peña y Pena hablan", byPena, ["P-002"])).toBe("P-002 y P-002 hablan");
     const byPenya = participantNames(map, [], [{ creator: { role: "interviewee", given: "Ana", family: "Peña" }, code: "P-001" }]);
-    expect(pseudonymize("Peña y Pena hablan", byPenya)).toBe("P-001 y P-002 hablan");
+    expect(pseudonymize("Peña y Pena hablan", byPenya, ["P-001"])).toBe("P-001 y P-001 hablan");
+  });
+});
+
+describe("R773 I2: a folder name gives a lone name the code of the participant the source belongs to", () => {
+  let kit: Kit;
+  beforeEach(async () => {
+    kit = await makeKit("ao-own-");
+  });
+  afterEach(async () => {
+    await kit.close();
+  });
+
+  it("'La familia García' in a source by Luis Garcia is his code, not Ana García's", async () => {
+    const p = await makeProject(kit, PSEUDO_GOV, true);
+    const ana = await addSource(kit, p, { type: "interview", title: "Entrevista", identifiable: true, creators: [{ role: "interviewee", given: "Ana", family: "García" }] });
+    expect(ana.source.folder).toContain("P-001 - Entrevista");
+    const luis = await addSource(kit, p, { type: "interview", title: "La familia García", identifiable: true, creators: [{ role: "interviewee", given: "Luis", family: "Garcia" }] });
+    expect(luis.source.folder).toContain("P-002 - La familia P-002");
+    expect(luis.source.folder).not.toContain("García");
   });
 });
 

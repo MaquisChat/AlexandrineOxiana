@@ -841,12 +841,26 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     expect(pseudonymize("Entrevista a Ana Peña", mirror)).toBe("Entrevista a P-002");
   });
 
-  it("(ii) a lone family name written exactly as a word of one participant's name takes that participant's code", () => {
+  it("R773 I2: a lone name in a source by Ana Pena (P-002) is her own code first, even where Ana Peña's spelling is exact; and the mirror image", () => {
     // The folder-name list of a source by Ana Pena (P-002): the map, then her creator texts.
     const list = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"], ["Pena", "P-002"], ["Ana", "P-002"]]);
-    expect(pseudonymize("La familia Peña; Peña y Pena", list)).toBe("La familia P-001; P-001 y P-002");
+    expect(pseudonymize("La familia Peña; Peña y Pena", list, ["P-002"])).toBe("La familia P-002; P-002 y P-002");
     const mirrorList = new Map([["Ana Pena", "P-001"], ["Ana Peña", "P-002"], ["Peña", "P-002"], ["Ana", "P-002"]]);
-    expect(pseudonymize("La familia Pena; Peña y Pena", mirrorList)).toBe("La familia P-001; P-002 y P-001");
+    expect(pseudonymize("La familia Pena; Peña y Pena", mirrorList, ["P-002"])).toBe("La familia P-002; P-002 y P-002");
+    // A whole name is still chosen exactly, own participant or not (only a lone word takes the own code).
+    expect(pseudonymize("Ana Peña y Ana Pena", list, ["P-002"])).toBe("P-001 y P-002");
+  });
+
+  it("(ii) where the source's own participant is not a candidate, the exact spelling picks the code of a lone family name", () => {
+    // P-002 is known by a lone family name (a detail); the source belongs to P-003 (Wei Chen).
+    const list = new Map([["Ana Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"], ["Wei", "P-003"], ["Chen", "P-003"]]);
+    for (const own of [["P-003"], []]) {
+      expect(pseudonymize("La familia Peña; Peña y Pena", list, own)).toBe("La familia P-001; P-001 y P-002");
+    }
+    // Two separate details, each exact to one: the spelling decides between the two others.
+    const two = new Map([["Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
+    expect(pseudonymize("Peña y Pena", two, ["P-003"])).toBe("P-001 y P-002");
+    expect(pseudonymize("Peña y Pena", two, ["P-002"])).toBe("P-002 y P-002");
   });
 
   it("R773 I1: a span of two words is given only to a participant whose ONE-WORD names hold its words, never pooled across several names", () => {

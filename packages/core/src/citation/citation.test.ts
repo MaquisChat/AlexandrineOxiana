@@ -1233,14 +1233,43 @@ describe("FR-698: the exact choice of R416 reaches separate name details and a l
     expect(story("Entrevista a Maria Lopez", by, inside).title).toBe("Entrevista a P-001");
   });
 
-  it("(ii) a lone family name in a source by Ana Pena: 'Peña' is Ana Peña's code, 'Pena' her own", () => {
+  it("R773 I2: a lone family name in a source by Ana Pena is her own code, 'Peña' and 'Pena' alike; and the mirror image", () => {
     const map = new Map([["Ana Peña", "P-001"], ["Ana Pena", "P-002"]]);
     const item = story("La familia Peña; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Pena" }], map, { participantIds: [PARTICIPANT.id] });
     expect(item.author).toEqual([{ literal: "P-002" }]);
-    expect(item.title).toBe("La familia P-001; P-001 y P-002");
+    expect(item.title).toBe("La familia P-002; P-002 y P-002");
     const mirror = story("La familia Pena; Peña y Pena", [{ role: "interviewee", given: "Ana", family: "Peña" }], map, { participantIds: [PARTICIPANT.id] });
     expect(mirror.author).toEqual([{ literal: "P-001" }]);
-    expect(mirror.title).toBe("La familia P-002; P-001 y P-002");
+    expect(mirror.title).toBe("La familia P-001; P-001 y P-001");
+    // A whole name is still chosen exactly in her source.
+    expect(story("Ana Peña y Ana Pena", [{ role: "interviewee", given: "Ana", family: "Pena" }], map, { participantIds: [PARTICIPANT.id] }).title).toBe("P-001 y P-002");
+  });
+
+  it("R773 I2: a given name alone in the interviewee's own interview is her code, though another participant's spelling is exact", () => {
+    const map = new Map([["Lucía Fernández", "P-001"], ["Lucia Lopez", "P-002"]]);
+    const item = story("Entrevista con Lucía", [{ role: "interviewee", given: "Lucia", family: "Lopez" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-002" }]);
+    expect(item.title).toBe("Entrevista con P-002");
+    // And in Lucía Fernández's interview, "Lucia" is hers.
+    const hers = story("Entrevista con Lucia", [{ role: "interviewee", given: "Lucía", family: "Fernández" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(hers.title).toBe("Entrevista con P-001");
+  });
+
+  it("R773 I2: a family name alone in a source by Luis Garcia is his code, not Ana García's", () => {
+    const map = new Map([["Ana García", "P-001"], ["Luis Garcia", "P-002"]]);
+    const item = story("Los García de Sevilla", [{ role: "interviewee", given: "Luis", family: "Garcia" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-002" }]);
+    expect(item.title).toBe("Los P-002 de Sevilla");
+  });
+
+  it("R773 I2: where the source's own participant is not a candidate, the exact spelling picks between two others", () => {
+    const map = new Map([["Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
+    const item = story("La familia Peña; Peña y Pena", [{ role: "interviewee", given: "Wei", family: "Chen" }], map, { participantIds: [PARTICIPANT.id] });
+    expect(item.author).toEqual([{ literal: "P-003" }]);
+    expect(item.title).toBe("La familia P-001; P-001 y P-002");
+    // A lone family name that is a word of another's whole name (FR-698 ii), in a source by someone else.
+    const words = new Map([["Ana Peña", "P-001"], ["Pena", "P-002"], ["Wei Chen", "P-003"]]);
+    expect(story("La familia Peña; Pena", [{ role: "interviewee", given: "Wei", family: "Chen" }], words, { participantIds: [PARTICIPANT.id] }).title).toBe("La familia P-001; P-002");
   });
 });
 

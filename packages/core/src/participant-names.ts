@@ -272,6 +272,14 @@ export interface ScrubOptions {
    * there. Inside a bidi override's reversed reading it is not asked (runs count there, the closed side).
    */
   runSpan?: (start: number, end: number) => boolean;
+  /**
+   * R773 I2: the codes of the participants the source belongs to (its coded creators). A LONE word
+   * (one word of a name, given or family) that a name of one of them folds to takes that code, even
+   * where another participant's spelling is exact: names that differ only in accents are most often
+   * one person recorded twice, and a name alone in a person's own interview most often means them.
+   * The exact choice (R416, FR-698) decides a lone word only when none of them is a candidate.
+   */
+  own?: ReadonlySet<string>;
 }
 
 const WORD = /[\p{L}\p{N}]/u;
@@ -591,9 +599,29 @@ function codeByWords(span: string, p: Pattern, indexes: readonly Index[]): strin
   return codes.find((code) => firstWord.some((c) => c.code === code) && rest.every((s) => s.has(code)));
 }
 
-/** The code a match gives (R416, R427 a, FR-698): the exact candidate; else the exact words' participant; else the folded match. */
-function chooseCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[]): string {
-  return exactCode(text, p, start, end) ?? codeByWords(text.slice(start, end), p, indexes) ?? p.code;
+/**
+ * R773 I2: for a lone word, the code of the participant the source belongs to (`own`) when a name of
+ * theirs folds to the word: the exact candidate if it is theirs, else the match's own code if it is,
+ * else the first of theirs found. Undefined for a span of two or more words, or when none is theirs.
+ */
+function ownCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[], own: ReadonlySet<string>): string | undefined {
+  if (p.units.length !== 1 || strictWords(text.slice(start, end)).length !== 1) return undefined;
+  const found = new Set<string>();
+  for (const c of p.cands) if (own.has(c.code)) found.add(c.code);
+  for (const ix of indexes) for (const c of ix.words.get(p.units[0]!) ?? []) if (own.has(c.code)) found.add(c.code);
+  if (found.size === 0) return undefined;
+  const exact = exactCode(text, p, start, end);
+  if (exact !== undefined && found.has(exact)) return exact;
+  return found.has(p.code) ? p.code : [...found][0];
+}
+
+/**
+ * The code a match gives (R416, R427 a, FR-698, R773 I2): for a lone word, the source's own
+ * participant first; then the exact candidate; else the exact words' participant; else the folded match.
+ */
+function chooseCode(text: string, p: Pattern, start: number, end: number, indexes: readonly Index[], own?: ReadonlySet<string>): string {
+  const mine = own && own.size > 0 ? ownCode(text, p, start, end, indexes, own) : undefined;
+  return mine ?? exactCode(text, p, start, end) ?? codeByWords(text.slice(start, end), p, indexes) ?? p.code;
 }
 
 /** The original-text index where the first `n` folded characters of a token starting at `start` end. */
@@ -916,7 +944,7 @@ function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, 
       i++;
       continue;
     }
-    hits.push({ start: tokens[i]!.start, end: best.end, code: chooseCode(text, best.p, tokens[i]!.start, best.end, indexes) });
+    hits.push({ start: tokens[i]!.start, end: best.end, code: chooseCode(text, best.p, tokens[i]!.start, best.end, indexes, opts.own) });
     if (firstOnly) break;
     while (i < n && tokens[i]!.start < best.end) i++;
   }
