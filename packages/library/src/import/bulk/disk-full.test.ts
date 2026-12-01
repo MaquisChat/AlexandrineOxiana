@@ -523,6 +523,30 @@ describe("a full disk during the scan stops the batch too (R436 a)", () => {
     expect(repo.listSourceIds(p.id).length).toBe(3);
   });
 
+  it("FR-654 M2: the margin counts: room for what the entries declare but not for the margin beyond it is refused before anything is unpacked", async () => {
+    const p = await project();
+    const { src } = await archiveFolder();
+    const margin = 1_000_000;
+    bulkSpaceSeams.minMargin = 0; // the start's check (R413 a) is another test's
+    bulkSpaceSeams.fileMargin = margin;
+    const z = await openZip(join(src, "a.zip"));
+    const declared = (await Promise.all(z.names().map(async (n) => (await z.read(n))!.length))).reduce((a, b) => a + b, 0);
+    z.close();
+    // At least what the entries declare (and room for any one PDF and the margin), but below the declared size plus the margin.
+    const free = declared + margin - 1;
+    const unpackedWhenAsked: string[][] = [];
+    bulkSpaceSeams.freeSpace = async () => {
+      unpackedWhenAsked.push(await leftInTmp());
+      return free;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await stoppedFull(p, h);
+    expect(await journal(p)).toEqual([]);
+    expect(unpackedWhenAsked.length).toBeGreaterThan(0);
+    expect(unpackedWhenAsked.flat()).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("an archive that truly cannot be read is still one failed line, and the batch goes on", async () => {
     const p = await project();
     const { src } = await archiveFolder();
