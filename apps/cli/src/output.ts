@@ -15,7 +15,12 @@ const escapeOf = (c: string): string => {
 /**
  * Text from outside (a file name, a title, a message quoted from a file) as the terminal may show it
  * (FR-651): every control or direction character becomes a visible escape (`\x1B`, `\n`, `\u202E`), so
- * nothing in it acts on the terminal or fakes a line. Every other character is kept as it is.
+ * nothing in it acts on the terminal or fakes a line. Every other character is kept as it is. Every
+ * command that prints one item per line (import, capture, capture-profile, list, recheck, transcribe, export,
+ * verify-audit, project create, library create/open, tools versions, zotero sync) puts outside text through
+ * it, so one item is one line; the passphrase prompt shows the project's name through it too.
+ * The debug-only sinks (AO_DEBUG: the stack in index.ts, the worker's log lines in worker.ts, the Zotero
+ * debug notes) stay raw on purpose: they are for a developer reading a trace.
  */
 export function visible(text: string): string {
   return text.replace(CONTROL, escapeOf);

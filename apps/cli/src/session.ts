@@ -16,6 +16,7 @@ import {
   type Repo,
 } from "@ao/library";
 import { EXIT, ExitError, rememberRoot } from "./errors.js";
+import { visible } from "./output.js";
 import { hasEnvPassphrase, isInteractive, readPassphrase } from "./prompt.js";
 import { startCaptureWorker, type CaptureWorker } from "./worker.js";
 
@@ -184,9 +185,9 @@ export async function unlockIfNeeded(repo: Repo, project: Project): Promise<void
   if (!project.encryption.enabled || repo.isUnlocked(project.id)) return;
   const attempts = isInteractive() && !hasEnvPassphrase() ? 3 : 1;
   for (let i = 0; i < attempts; i++) {
-    const pass = await readPassphrase(`Passphrase for project "${project.name}": `, false);
+    const pass = await readPassphrase(`Passphrase for project "${visible(project.name)}": `, false);
     if (pass === null) {
-      throw new ExitError(`The project "${project.name}" is encrypted and needs its passphrase.`, EXIT.failure, "Run in a terminal to be asked, or set the AO_PASSPHRASE environment variable.");
+      throw new ExitError(`The project "${visible(project.name)}" is encrypted and needs its passphrase.`, EXIT.failure, "Run in a terminal to be asked, or set the AO_PASSPHRASE environment variable.");
     }
     try {
       await repo.unlockProject(project.id, pass);

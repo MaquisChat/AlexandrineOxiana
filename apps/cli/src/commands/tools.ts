@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { createOut } from "../output.js";
+import { createOut, visible } from "../output.js";
 import { startCaptureWorker } from "../worker.js";
 import type { GlobalOpts } from "./common.js";
 
@@ -23,7 +23,7 @@ export function registerTools(program: Command): void {
       await withWorker(cmd, async (w, out) => {
         const v = await w.versions();
         out.data({ versions: v });
-        for (const [k, val] of Object.entries(v)) out.line(`${k.padEnd(14)}${val ?? "not found"}`);
+        for (const [k, val] of Object.entries(v)) out.line(`${k.padEnd(14)}${val === null || val === undefined ? "not found" : visible(val)}`);
       });
     });
 

@@ -5,7 +5,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -845,6 +845,60 @@ describe("import, export, secrets and maintenance", () => {
     expect(JSON.parse(err.stdout)).toMatchObject({ error: expect.any(String), code: 1, integrityWarnings: expect.arrayContaining([expect.objectContaining({ project: "AnchE" })]) });
     // The CLI's own settings folder is private.
     expect((await stat(join(tmp, "config"))).mode & 0o777).toBe(0o700);
+  }, 180_000);
+
+  it("FR-651 (R749): project create, list, recheck, export and verify-audit print one item on one line; a newline from outside is an escape", async () => {
+    const RAW = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f‪-‮⁦-⁩]/u;
+    const ODD = "\n\x1b[2J‮forged line";
+    const SHOWN = "\\n\\x1B[2J\\u202Eforged line";
+    const name = `Lines${ODD}`;
+    const lines = (text: string) => text.split("\n").filter((l) => l !== "");
+    // A project whose name holds a newline, ESC and a right-to-left override.
+    const made = await run(["project", "create", name, "--not-identifiable"]);
+    expect(made.code, made.stderr).toBe(0);
+    expect(lines(made.stdout)[0]).toMatch(new RegExp(`^Created the project "Lines${SHOWN.replace(/[\\[\]]/g, "\\$&")}"  →  Projects/`, "u"));
+    const project = json(await run(["--json", "list", "--project", name])).project as string;
+    expect(project).toBe(name);
+    const folder = (await readdir(join(lib, "Projects"))).find((n) => n.startsWith("Lines"))!;
+    await writeFile(join(lib, "Projects", folder, "governance.yaml"), GOV_NO_LOOKUPS);
+    expect((await run(["import", papers, "--project", name])).code).toBe(0);
+    // One source's folder renamed by hand to hold the same characters (the app never names one so).
+    const listed = json(await run(["--json", "list", "--project", name])).sources as Array<{ folder: string; title: string }>;
+    expect(listed).toHaveLength(2);
+    const old = listed[0]!.folder;
+    const odd = `${old}${ODD}`;
+    await rename(join(lib, old), join(lib, odd));
+    const file = join(lib, odd, "source.json");
+    const swap = (v: unknown): unknown => (typeof v === "string" ? v.split(old).join(odd) : Array.isArray(v) ? v.map(swap) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, swap(x)])) : v);
+    const sf = swap(JSON.parse(await readFile(file, "utf8"))) as { verification: Record<string, unknown> };
+    await writeFile(file, JSON.stringify(sf, null, 2));
+    const label = `${old.split("/").pop()!}${SHOWN}`;
+
+    const list = await run(["list", "--project", name]);
+    expect(list.code, list.stderr).toBe(0);
+    expect(lines(list.stdout)).toHaveLength(2);
+    expect(lines(list.stdout).some((l) => l.endsWith(label) || l.includes(`${label}   [needs review]`))).toBe(true);
+    expect(list.stdout + list.stderr).not.toMatch(RAW);
+
+    const recheck = await run(["recheck", "--all", "--project", name]);
+    expect(recheck.code, recheck.stderr).toBe(0);
+    const flagged = json(await run(["--json", "recheck", "--all", "--project", name])).sources.filter((x: { fields: unknown[] }) => x.fields.length > 0);
+    expect(flagged.map((x: { folder: string }) => x.folder)).toContain(odd);
+    expect(recheck.stdout).toContain(`${label}  →  ${old}${SHOWN}`);
+    // Each flagged source: one line for it, one per field.
+    expect(lines(recheck.stdout)).toHaveLength(2 + flagged.reduce((n: number, x: { fields: unknown[] }) => n + 1 + x.fields.length, 0));
+    expect(recheck.stdout + recheck.stderr).not.toMatch(RAW);
+
+    const out = join(tmp, `refs${ODD}.ris`);
+    const exported = await run(["export", "--project", name, "--format", "ris", "--output", out]);
+    expect(exported.code, exported.stderr).toBe(0);
+    expect(lines(exported.stdout)[0]).toBe(`Exported 2 source(s) as ris to refs${SHOWN}.ris.`);
+    expect(exported.stdout + exported.stderr).not.toMatch(RAW);
+
+    const audit = await run(["verify-audit", "--project", name]);
+    expect(audit.code, audit.stderr).toBe(0);
+    expect(lines(audit.stdout)).toEqual([expect.stringMatching(/^The audit log of "Lines\\n\\x1B\[2J\\u202Eforged line" is intact \(\d+ events, matching the recorded head\)\.$/u)]);
+    expect(audit.stdout + audit.stderr).not.toMatch(RAW);
   }, 180_000);
 
   it("import zotero needs --data-dir or --web; a bad --web is refused", async () => {

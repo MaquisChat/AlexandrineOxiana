@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { folderLabel } from "../output.js";
+import { folderLabel, visible } from "../output.js";
 import { findSourceFiles } from "./sources.js";
 import { withProject } from "./common.js";
 
@@ -21,7 +21,7 @@ export function registerList(program: Command): void {
           sources: rows.map((r) => ({ id: r.sf.source.id, type: r.sf.source.type, title: folderLabel(r.sf.source.folder), folder: r.sf.source.folder, needsReview: r.needsReview })),
         });
         if (rows.length === 0) out.line(o.needsReview ? "Nothing needs review." : "This project has no sources yet.");
-        for (const r of rows) out.line(`${r.sf.source.type.padEnd(13)}${folderLabel(r.sf.source.folder)}${r.needsReview ? "   [needs review]" : ""}`);
+        for (const r of rows) out.line(`${r.sf.source.type.padEnd(13)}${visible(folderLabel(r.sf.source.folder))}${r.needsReview ? "   [needs review]" : ""}`);
       });
     });
 }
