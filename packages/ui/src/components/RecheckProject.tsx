@@ -16,6 +16,8 @@ export type ProjectRecheck =
   | { state: "starting" }
   | { state: "running"; jobId: string; done: number; total: number }
   | { state: "finished"; total: number; changed?: number; failed?: number }
+  /** FR-717: found over at a reconnect, its end event lost — how it ended (finished, or stopped for a move) is not known. */
+  | { state: "ended" }
   | { state: "failed"; error: string };
 
 const isRecheck = (d: unknown): d is RecheckProgress => {
@@ -38,7 +40,11 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
 
   const apply = useCallback((projectId: string, e: RecheckProgress) => {
     if (e.finished) {
-      setJobs((all) => ({ ...all, [projectId]: { state: "finished", total: e.total, ...(e.changed !== undefined ? { changed: e.changed } : {}), ...(e.failed !== undefined ? { failed: e.failed } : {}) } }));
+      const finished: ProjectRecheck = { state: "finished", total: e.total, ...(e.changed !== undefined ? { changed: e.changed } : {}), ...(e.failed !== undefined ? { failed: e.failed } : {}) };
+      // R767 (FR-717): the ref at once, so that a reconnect's "none running" handled before the next render finds the
+      // finish (with its tallies) and does not replace it by "no longer running".
+      jobsRef.current = { ...jobsRef.current, [projectId]: finished };
+      setJobs((all) => ({ ...all, [projectId]: finished }));
       optsRef.current.onFinished(projectId);
     } else {
       setJobs((all) => ({ ...all, [projectId]: { state: "running", jobId: e.jobId, done: e.done, total: e.total } }));
@@ -56,7 +62,7 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
       // FR-348: a recheck of a project this screen is not following (started before the researcher left the library and
       // came back, so its start is not known here) is taken up from its event, so its progress and end are shown again
       // and the button stays off while it runs. A start being answered keeps its own job (its early events are kept above).
-      else if (!cur || cur.state === "finished" || cur.state === "failed") {
+      else if (!cur || cur.state === "finished" || cur.state === "ended" || cur.state === "failed") {
         if (!data.finished) jobsRef.current = { ...jobsRef.current, [data.projectId]: { state: "running", jobId: data.jobId, done: data.done, total: data.total } };
         apply(data.projectId, data);
       }
@@ -95,7 +101,8 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
    *
    * R515 N2: asked `again` when the screen's event stream has reconnected, events of the job shown as running may have
    * been lost meanwhile. If the service then says it runs no recheck, that job has ended (its entry goes only at its end,
-   * or when it stops for a move): it is no longer shown running, the button is free, and the badges are read again. If
+   * or when it stops for a move): it is no longer shown running, the button is free, and the badges are read again; the
+   * status line says it is no longer running (FR-717: how it ended is not known here, so no tallies are said). If
    * it still runs, its progress is brought up to date. Only for the job shown when the question was asked.
    */
   const ask = useCallback(async (projectId: string, live: () => boolean, o: { again?: boolean } = {}) => {
@@ -112,8 +119,9 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
     const cur = jobsRef.current[projectId];
     if (o.again && before?.state === "running" && cur?.state === "running" && cur.jobId === before.jobId) {
       if (!running) {
-        jobsRef.current = Object.fromEntries(Object.entries(jobsRef.current).filter(([id]) => id !== projectId));
-        setJobs((all) => Object.fromEntries(Object.entries(all).filter(([id]) => id !== projectId)));
+        const ended: ProjectRecheck = { state: "ended" };
+        jobsRef.current = { ...jobsRef.current, [projectId]: ended };
+        setJobs((all) => ({ ...all, [projectId]: ended }));
         optsRef.current.onFinished(projectId);
       } else if (running.jobId === cur.jobId && running.done > cur.done) {
         const shown: ProjectRecheck = { state: "running", jobId: running.jobId, done: running.done, total: running.total };
@@ -181,6 +189,7 @@ export function RecheckProjectButton({ control, projectId, readOnly, reconnects 
         {busy && "Rechecking the project's sources."}
         {job?.state === "finished" &&
           `Recheck finished: ${plural(job.changed ?? 0, "source changed", "sources changed")}${job.failed ? `, ${plural(job.failed, "source", "sources")} could not be checked` : ""}.`}
+        {job?.state === "ended" && "The project recheck is no longer running."}
       </span>
       {job?.state === "failed" && (
         <span role="alert" className="ao-error">

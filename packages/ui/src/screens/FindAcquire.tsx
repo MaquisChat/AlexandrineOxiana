@@ -280,6 +280,25 @@ function stampOrder(a: FindEntryView, b: FindEntryView): number {
   return 0;
 }
 
+/**
+ * FR-734 (R516, R767): the presses of a start through the sign-in window, per entry on this page, kept across the
+ * screen's leaving and opening again (module scope). The service's cancel names only the entry, so a press's own cancel
+ * (the window not opened, or opened after its row left) must never undo a newer start of the same entry. Each press is
+ * numbered AT THE PRESS; `pending` holds the presses whose start has no answer yet (settled at the answer or the
+ * refusal), `answered` the newest press whose start was answered (an older press's late answer never lowers it). A press
+ * about to send its cancel first waits until every newer press has its start's answer: if a newer start was answered it
+ * sends nothing; if every newer start was refused (R510 I1, "busy") it sends the cancel. The researcher's own "Cancel"
+ * and the window closed are not such cancels.
+ */
+interface StartPresses {
+  last: number;
+  answered: number;
+  pending: Map<number, Promise<void>>;
+  inFlight: number;
+}
+const startPresses = new Map<string, StartPresses>();
+const startKey = (projectId: string, entryId: string) => `${projectId}\u0000${entryId}`;
+
 /** The service's own sentence for a refusal (plain words, never what was typed), or a fallback. */
 const sentenceOf = (err: unknown, fallback: string): string => (err instanceof ApiClientError && err.message ? err.message : fallback);
 
@@ -1847,15 +1866,39 @@ function ProjectQueue(props: {
     handedOverRows.current.delete(e.id);
     const g = gen.current;
     const live = () => alive.current && g === gen.current;
+    // FR-734 (R767): this press's number is taken now, at the press; its start is pending until answered or refused.
+    const key = startKey(projectId, e.id);
+    const presses = startPresses.get(key) ?? { last: 0, answered: 0, pending: new Map<number, Promise<void>>(), inFlight: 0 };
+    startPresses.set(key, presses);
+    const seq = ++presses.last;
+    presses.inFlight += 1;
+    let settle!: () => void;
+    presses.pending.set(seq, new Promise<void>((r) => (settle = r)));
+    const startSettled = () => {
+      presses.pending.delete(seq);
+      settle();
+    };
+    /** True when a newer press of this entry had its start answered — waiting first for every newer start still out. */
+    const newerAnswered = async (): Promise<boolean> => {
+      for (;;) {
+        const out = [...presses.pending].filter(([n]) => n > seq).map(([, p]) => p);
+        if (out.length === 0) return presses.answered > seq;
+        await Promise.all(out);
+      }
+    };
     try {
       let got: Partial<FindLibraryStartResponse> | FindBrowserStartResponse;
       try {
         got = how.kind === "link" ? await libApi.linkStart(projectId, e.id, how.url) : how.kind === "browser" ? await libApi.browserStart(projectId, e.id) : await libApi.start(projectId, e.id);
       } catch (err) {
+        startSettled();
         if (!live() || refused(err)) return;
         setErrorFor(e.id, sentenceOf(err, "That could not be done. Try again."));
         return;
       }
+      // FR-734 (R767): this start was answered; it is the entry's current one unless a newer press's start already was.
+      presses.answered = Math.max(presses.answered, seq);
+      startSettled();
       const address = typeof got?.url === "string" ? got.url : "";
       let ticket = "";
       let opened = false;
@@ -1871,7 +1914,16 @@ function ProjectQueue(props: {
         // The screen was left (or the library changed) meanwhile: no window is opened, and the start is cancelled below.
         if (live() && ticket && address) {
           libTicket.current = { entryId: e.id, ticket };
-          opened = await openWindow(ticket, address, how.kind, live);
+          // FR-617 (R364): R342 b's retry also asks whether the row still waits — this start's ticket is still the
+          // page's, and no read started after the start's answer shows the row out of its wait (or gone) — so that a
+          // row the service returned meanwhile gets no window opened again.
+          const answeredAt = clock.current;
+          const stillWaits = () => {
+            if (libTicket.current?.ticket !== ticket) return false;
+            const h = held.current.get(e.id);
+            return !!h && (h.view.state === "waiting-sign-in" || !(h.from === "read" && h.n > answeredAt));
+          };
+          opened = await openWindow(ticket, address, how.kind, () => live() && stillWaits());
           if (opened && !live()) {
             // FR-734 (2), R503 i: the row left the screen (the screen was left, the project or the library changed)
             // while the shell was opening the window; the window the shell then opened is nobody's here, so it is
@@ -1901,6 +1953,11 @@ function ProjectQueue(props: {
       }
       // Not opened (refused twice, failed, or no answer in time): the page forgets the ticket, and the entry goes back.
       if (ticket && libTicket.current?.ticket === ticket) libTicket.current = null;
+      // FR-734 (R767): a newer start of the entry (pressed after the screen was left and opened again) is not this
+      // press's to cancel: wait for every newer start's answer; one answered → nothing is sent (its own ticket ended
+      // before that start could be made: the service holds one at a time); all refused → this start is still the one
+      // the service holds, and it is cancelled (R510 I1).
+      if (await newerAnswered()) return;
       try {
         const back = await libApi.cancel(projectId, e.id);
         if (!live()) return;
@@ -1918,6 +1975,9 @@ function ProjectQueue(props: {
         if (how.kind === "browser" && !ended) setNoteFor(e.id, { text: FIND_TEXT.browserNotOpenedStillWaiting, whileWaiting: true });
       }
     } finally {
+      startSettled();
+      presses.inFlight -= 1;
+      if (presses.inFlight === 0 && startPresses.get(key) === presses) startPresses.delete(key);
       acting.current.delete(e.id);
       if (alive.current) setBusyFor(e.id, undefined);
     }
