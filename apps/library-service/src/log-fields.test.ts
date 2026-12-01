@@ -92,9 +92,23 @@ describe("kindNote (R775)", () => {
     expect(kindNote(`a find: ${MESSAGE}`, ["find:"])).toBeUndefined();
     expect(kindNote(new Error("find: x"), ["find:"])).toBeUndefined();
   });
+
+  it("an empty beginning keeps nothing (it would keep any text) (R786)", () => {
+    expect(kindNote(`metadata lookup via openalex failed: ${MESSAGE}`, [""])).toBeUndefined();
+    expect(kindNote("find: x", ["", "find:"])).toBe("find: x");
+  });
 });
 
 // ---- the guard: what a log call of the service is handed (R775: an allow-list, read with the TypeScript parser) ----
+//
+// R786: every call `<anything>.<level>(…)` is a log call, whatever its receiver is called (an alias, `this["log"]`,
+// `(log as any)`, `log.child(…)`, a logger handed on under another name); a logger used as a value is refused except
+// as the value of a property (or member) named `log`; `<logger>.child(…)` is held to the rule for fields.
+//
+// What it does NOT catch (accepted, R786):
+// - A variable whose NAME is on the allow-list (`kind`, `what`, `code` …) can still hold anything: a guard by name
+//   cannot know a value (`const what = err.message; log.warn({ what }, "x")` passes).
+// - `err.code` taken from another library's error passes as `code`, whatever text that library put in it.
 
 interface Finding {
   file: string;
@@ -105,6 +119,8 @@ interface Finding {
 
 /** A logger's methods. */
 const LEVELS = new Set(["fatal", "error", "warn", "info", "debug", "trace"]);
+/** The names a logger is held by. */
+const LOGGER_NAMES = new Set(["log", "logger"]);
 /** Helpers whose result a log line may carry: they build it from an error's kind, codes and frames, or keep a note only when it names kinds. */
 const HELPERS = new Set(["errorLogFields", "kindNote"]);
 /** A call whose value a field may hold: the error's kind. */
@@ -122,17 +138,53 @@ const NAMES = new Set([
   "what", // the label the service gives its own background work (a literal at every call)
   "when", // "before the first byte" | "while sending"
 ]);
-/** Files allowed to use `console.`, each with its reason (none today: the launcher writes to stderr through `process.stderr`). */
+/** Files allowed to use `console`, each with its reason (none today: the launcher writes to stderr through `process.stderr`). */
 const CONSOLE_FILES: Record<string, string> = {};
-
-const isLogger = (e: ts.Expression): boolean => {
-  const x = skip(e);
-  if (ts.isIdentifier(x)) return x.text === "log" || x.text === "logger";
-  return ts.isPropertyAccessExpression(x) && (x.name.text === "log" || x.name.text === "logger");
+/** Receivers of a level-named method that are not loggers (`file: receiver`), each with its reason. */
+const RECEIVERS: Record<string, string> = {
+  "port-memory.ts: opts":
+    "`ListenOptions.warn`, a sink handed only the fixed PORT_NOT_REMEMBERED; main.ts turns it into a log call with a literal, which the guard reads",
 };
-const skip = (e: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) ? skip(e.expression) : e);
+/** Files that may hold a logger as a value for something other than logging, each with its reason. */
+const LOGGER_VALUE_FILES: Record<string, string> = {
+  "end-process.ts": "reads the logger's destination stream (pino's symbol) to wait for its last write before the exit; writes nothing to it",
+};
+
+/** Parentheses, `!`, `as`, `<T>` and `satisfies` are looked through. */
+const skip = (e: ts.Expression): ts.Expression =>
+  ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isSatisfiesExpression(e) ? skip(e.expression) : e;
+/** The node that stands in an expression for `e`, looking out through parentheses, `!`, `as`, `<T>` and `satisfies`. */
+const outer = (e: ts.Node): ts.Node => {
+  const p = e.parent;
+  return p && (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isAsExpression(p) || ts.isTypeAssertionExpression(p) || ts.isSatisfiesExpression(p)) ? outer(p) : e;
+};
+const keyOf = (e: ts.ElementAccessExpression): string | undefined => (isLiteralText(e.argumentExpression) ? (e.argumentExpression as ts.StringLiteral).text : undefined);
+const nameOf = (e: ts.Expression): string | undefined => {
+  const x = skip(e);
+  if (ts.isIdentifier(x)) return x.text;
+  if (ts.isPropertyAccessExpression(x)) return x.name.text;
+  return ts.isElementAccessExpression(x) ? keyOf(x) : undefined;
+};
+const isLoggerRef = (e: ts.Expression): boolean => LOGGER_NAMES.has(nameOf(e) ?? "");
 const isLiteralText = (e: ts.Expression): boolean => ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e);
-const isHelperCall = (e: ts.Expression, names: Set<string>): boolean => ts.isCallExpression(e) && ts.isIdentifier(e.expression) && names.has(e.expression.text);
+/** A call of one of `names`; `kindNote` also needs its beginnings, none of them an empty literal (which keeps any text). */
+const isHelperCall = (e: ts.Expression, names: Set<string>): boolean => {
+  if (!ts.isCallExpression(e) || !ts.isIdentifier(e.expression) || !names.has(e.expression.text)) return false;
+  if (e.expression.text !== "kindNote") return true;
+  const known = e.arguments[1];
+  if (!known) return false;
+  return !(ts.isArrayLiteralExpression(known) && known.elements.some((k) => isLiteralText(k) && (k as ts.StringLiteral).text === ""));
+};
+/** Whether an identifier is a name being declared, a property's name or part of a type, not a value read. */
+const isDeclarationOrType = (id: ts.Identifier): boolean => {
+  const p = id.parent;
+  if ((ts.isPropertyAccessExpression(p) && p.name === id) || (ts.isQualifiedName(p) && p.right === id)) return true;
+  if ((ts.isParameter(p) || ts.isVariableDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) || ts.isMethodDeclaration(p) || ts.isMethodSignature(p) || ts.isPropertyAssignment(p) || ts.isBindingElement(p) || ts.isFunctionDeclaration(p) || ts.isClassDeclaration(p) || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p) || ts.isEnumMember(p) || ts.isGetAccessor(p) || ts.isSetAccessor(p)) && p.name === id) return true;
+  if (ts.isBindingElement(p) && p.propertyName === id) return true;
+  if (ts.isImportSpecifier(p) || ts.isExportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) return true;
+  for (let n: ts.Node | undefined = p; n; n = n.parent) if (ts.isTypeNode(n)) return true;
+  return false;
+};
 
 /** Whether a field's value is one a log line may carry. */
 function allowedValue(x: ts.Expression): boolean {
@@ -145,9 +197,9 @@ function allowedValue(x: ts.Expression): boolean {
 }
 
 /**
- * Every call of a logger (`log.<level>(…)`, `x.log.<level>(…)`, `logger.<level>(…)`) in `src` must hand it a string
- * literal as its message and, as its fields, a helper's result or an object literal of allowed values; a logger's method
- * taken as a value, and `console.` outside the files named above, are refused.
+ * Every log call in `src` must hand its logger a string literal as its message and, as its fields, a helper's result or
+ * an object literal of allowed values. A level-named method taken as a value, a logger used as a value (except under a
+ * property or member named `log`), and `console` reached in any way outside the files named above, are refused.
  */
 function checkSource(src: string, file: string): Finding[] {
   const f = file.split(sep).join("/");
@@ -155,6 +207,20 @@ function checkSource(src: string, file: string): Finding[] {
   const out: Finding[] = [];
   const find = (node: ts.Node, rule: string): void => {
     out.push({ file: f, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, rule, text: node.getText(sf).replace(/\s+/gu, " ").slice(0, 120) });
+  };
+  const checkFields = (fields: ts.Expression): void => {
+    if (isHelperCall(fields, HELPERS)) return;
+    if (!ts.isObjectLiteralExpression(fields)) return find(fields, "fields not an object literal");
+    for (const p of fields.properties) {
+      if (ts.isSpreadAssignment(p)) {
+        if (!isHelperCall(p.expression, HELPERS)) find(p, "spread");
+      } else if (ts.isShorthandPropertyAssignment(p)) {
+        if (!NAMES.has(p.name.text)) find(p, "field");
+      } else if (ts.isPropertyAssignment(p)) {
+        if (ts.isComputedPropertyName(p.name)) find(p, "computed key");
+        else if (!allowedValue(p.initializer)) find(p, "field");
+      } else find(p, "field");
+    }
   };
   const checkCall = (call: ts.CallExpression): void => {
     const [first, second, ...more] = call.arguments;
@@ -165,31 +231,45 @@ function checkSource(src: string, file: string): Finding[] {
       return;
     }
     if (second && !isLiteralText(second)) find(second, "message not a literal");
-    if (isHelperCall(first, HELPERS)) return;
-    if (!ts.isObjectLiteralExpression(first)) return find(first, "fields not an object literal");
-    for (const p of first.properties) {
-      if (ts.isSpreadAssignment(p)) {
-        if (!isHelperCall(p.expression, HELPERS)) find(p, "spread");
-      } else if (ts.isShorthandPropertyAssignment(p)) {
-        if (!NAMES.has(p.name.text)) find(p, "field");
-      } else if (ts.isPropertyAssignment(p)) {
-        if (!allowedValue(p.initializer)) find(p, "field");
-      } else find(p, "field");
-    }
+    checkFields(first);
+  };
+  const isCallee = (e: ts.Node): boolean => {
+    const o = outer(e);
+    return ts.isCallExpression(o.parent) && o.parent.expression === o;
   };
   const visit = (node: ts.Node): void => {
-    if (ts.isIdentifier(node) && node.text === "console" && !(f.split("/").pop()! in CONSOLE_FILES)) {
-      const p = node.parent;
-      const isName = (ts.isPropertyAccessExpression(p) && p.name === node) || (ts.isPropertyAssignment(p) && p.name === node);
-      if (!isName) find(node, "console");
+    // `console`, however it is reached (`console.x`, `globalThis.console.x`, `window["console"]` …).
+    const consoleRef = (ts.isIdentifier(node) && node.text === "console" && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) || (ts.isElementAccessExpression(node) && keyOf(node) === "console");
+    if (consoleRef && !(f.split("/").pop()! in CONSOLE_FILES)) find(node, "console");
+    // A level-named method: called, it is a log call whatever its receiver; anything else is refused.
+    const level = ts.isPropertyAccessExpression(node) ? node.name.text : ts.isElementAccessExpression(node) ? keyOf(node) : undefined;
+    if (level !== undefined && LEVELS.has(level) && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) {
+      const receiver = `${f.split("/").pop()}: ${skip(node.expression).getText(sf)}`;
+      if (!(receiver in RECEIVERS)) {
+        if (ts.isElementAccessExpression(node)) find(node, "level method by a computed name");
+        if (isCallee(node)) checkCall(outer(node).parent as ts.CallExpression);
+        // (A property of that name read from anything else is data: an answer's `error`, say.)
+        else if (isLoggerRef(node.expression)) find(node, "level method as a value");
+      }
     }
-    if ((ts.isPropertyAccessExpression(node) && LEVELS.has(node.name.text) && isLogger(node.expression))) {
-      const p = node.parent;
-      if (ts.isCallExpression(p) && p.expression === node) checkCall(p);
-      else find(node, "logger method as a value");
+    // `<logger>.child(…)`: its fields are held to the same rule.
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(skip(node.expression)) && (skip(node.expression) as ts.PropertyAccessExpression).name.text === "child" && isLoggerRef((skip(node.expression) as ts.PropertyAccessExpression).expression)) {
+      const [fields, ...more] = node.arguments;
+      if (!fields || more.length) find(node, "child");
+      else checkFields(fields);
     }
-    if (ts.isElementAccessExpression(node) && isLogger(node.expression)) find(node, "logger method as a value");
-    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && isLogger(node.initializer)) find(node, "logger method as a value");
+    // A logger used as a value: only as the receiver of a level call or of `.child(…)`, or under a property or member named `log`.
+    const ref = (ts.isIdentifier(node) && LOGGER_NAMES.has(node.text) && !isDeclarationOrType(node)) || ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isLoggerRef(node));
+    if (ref) {
+      const o = outer(node);
+      const p = o.parent;
+      const receiverOf = (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === o && (LEVELS.has(nameOf(p) ?? "") || nameOf(p) === "child");
+      const underLog =
+        (ts.isPropertyAssignment(p) && p.initializer === o && nameOf(p.name as ts.Expression) === "log") ||
+        (ts.isShorthandPropertyAssignment(p) && p.name.text === "log") ||
+        (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && isLoggerRef(p.left) && nameOf(p.left) === "log");
+      if (!receiverOf && !underLog && !(f.split("/").pop()! in LOGGER_VALUE_FILES)) find(node, "logger as a value");
+    }
     ts.forEachChild(node, visit);
   };
   visit(sf);
@@ -265,6 +345,31 @@ describe("the service's log calls (FR-794, R775)", () => {
       `const c = console; c.warn("x");`,
       `log.warn({ note }, "find and acquire");`,
       `log.warn({ warning: scrubPaths(w, roots) }, "x");`,
+      // The second look's 22 shapes (R786): the 11 refused already, the 5 of I3, a computed key, an empty prefix, console reached through a member.
+      `log["warn"]({ err }, "x");`,
+      `log.warn?.({ err }, "x");`,
+      `const f = { err }; log.warn(f, "x");`,
+      `log.warn(fieldsOf(err), "x");`,
+      `log.warn(c ? {} : { err }, "x");`,
+      `log.warn({ a: { err } }, "x");`,
+      "log.warn({}, `N43 ${title}`);",
+      `const msg = "x"; log.warn({}, msg);`,
+      `log.warn(...args);`,
+      `log.warn({ kind: title as any as string }, "x");`,
+      `self.opts.log.info.call(self.opts.log, { err }, "x");`,
+      `const l = opts.log; l.warn({ err }, "x");`,
+      `log.child({ err }).warn({}, "x");`,
+      `(log as any).warn({ err }, "x");`,
+      `function f(sink) { sink.warn({ err }, "x"); }`,
+      `this["log"].warn({ err }, "x");`,
+      `log.warn({ [err.message]: 1 }, "x");`,
+      `log.warn({ note: kindNote(err.message, [""]) }, "x");`,
+      `globalThis.console.log(err);`,
+      // And their neighbours: a logger's child with no fields, another receiver's console, a logger handed on under another name.
+      `log.child(fieldsOf(err)).info("x");`,
+      `window.console.error("x");`,
+      `globalThis["console"].log("x");`,
+      `start({ sink: this.opts.log });`,
     ]) {
       expect(findingsOf(code), code).not.toEqual([]);
     }
@@ -292,6 +397,20 @@ describe("the service's log calls (FR-794, R775)", () => {
       `if (note.startsWith("find:")) this.opts.log.info({ note: kindNote(note, ["find:"]) }, "find and acquire");`,
       `state.opts.log.info({ note: kindNote(scrubPaths(String(note), state.roots), ["zotero sync"], 300) }, "zotero sync");`,
       `const state = new State({ log: app.log });`,
+      `new KeepAwake({ log: this.opts.log, ...rest });`,
+      `this.log = opts.log;`,
+      `log.child({ attempt }).info({}, "x");`,
+      `if (!this.failing) this.o.debug?.("zotero sync scheduler: nothing was started");`,
+    ]) {
+      expect(findingsOf(code), code).toEqual([]);
+    }
+  });
+
+  it("passes, known limits (R786; see the comment at the top of the guard): a name on the allow-list can hold anything, and a code from another library's error", () => {
+    for (const code of [
+      `function n(kind) { log.warn({ kind }, "x"); } n(err.message);`,
+      `const what = err.message; log.warn({ what }, "x");`,
+      `log.warn({ errCode: err.code }, "x");`,
     ]) {
       expect(findingsOf(code), code).toEqual([]);
     }

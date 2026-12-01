@@ -303,10 +303,12 @@ export function errorLogFields(err: unknown): ErrorLogFields {
 /**
  * A note another part of the app hands one of the service's sinks, as a log line may carry it (R775): kept only when it
  * begins with one of `known` (the sink's own notes, or the app's own fixed sentences, which name kinds and codes only),
- * and at most `max` characters; any other note (an error's text, which can hold a title or an address) is undefined.
+ * and at most `max` characters (an empty beginning matches nothing); any other note (an error's text, which can hold
+ * a title or an address) is undefined.
  */
 export function kindNote(note: unknown, known: readonly string[], max = 2000): string | undefined {
-  if (typeof note !== "string" || !known.some((k) => note.startsWith(k))) return undefined;
+  // R786: an empty beginning would keep any text, so it keeps nothing.
+  if (typeof note !== "string" || !known.some((k) => k !== "" && note.startsWith(k))) return undefined;
   return note.slice(0, max);
 }
 
