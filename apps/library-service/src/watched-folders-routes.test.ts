@@ -1016,9 +1016,12 @@ describe("files and origins", () => {
     const look = repo.watchOrigins.bind(repo);
     const answered: Array<() => void> = [];
     vi.spyOn(repo, "watchOrigins").mockImplementation(async (...a) => {
-      const found = await look(...a);
-      setImmediate(() => answered.shift()?.());
-      return found;
+      try {
+        return await look(...a);
+      } finally {
+        // Also when the look fails (M3): the test goes on, and fails on its answers, instead of waiting to its limit.
+        setImmediate(() => answered.shift()?.());
+      }
     });
     const queued = () => new Promise<void>((r) => answered.push(r));
     const firstQueued = queued();
@@ -1030,7 +1033,9 @@ describe("files and origins", () => {
     expect([second.status, second.json]).toEqual([409, { error: { code: "CONFLICT", message: "Watching of this folder stopped before this could be done, so nothing was changed. Try again." } }]);
     expect((await repo.getSource(pid, sid)).assets.filter((a) => a.role === "original")).toHaveLength(1);
     letGo();
-    await first;
+    // M4: the first act was the job in hand (a queued one would have been refused with the second): it was done.
+    const done = await first;
+    expect([done.status, done.json], done.body).toEqual([200, { done: "settled", sourceId: sid }]);
   }, 90_000);
 
   it("R474 M9: the origins keep the register's order (its files' names, as the library reads them), each folder's lines in their own order", () => {

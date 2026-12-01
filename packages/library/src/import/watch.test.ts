@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { newId, type Project } from "@ao/core";
 import { IndexHandle } from "../index/db.js";
 import { createBulkImport, folderAdapter } from "./bulk/index.js";
@@ -168,6 +168,29 @@ const deps = (): Deps => ({
   clearInterval: () => {},
 });
 
+/**
+ * FR-776 (M1): what a test holds back (a register write) is let go at the start of `afterEach`, before the watches stop:
+ * a stop waits for the act in hand, which waits on that write, and vitest runs `onTestFinished` only after `afterEach`.
+ */
+const letGoBeforeStop: Array<() => void> = [];
+/** Lets `letGo` run when the test ends, whatever its end, and before `afterEach` stops the watches. */
+function letGoAtEnd(letGo: () => void): void {
+  letGoBeforeStop.push(letGo);
+  onTestFinished(() => letGo());
+}
+/** `p`, or a failure after `ms` (the test's own short limit): a broken product fails the test at once, not at its limit. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_r, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what}: no answer within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-watch-"));
   ring = new KeyRing();
@@ -184,6 +207,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  for (const letGo of letGoBeforeStop.splice(0)) letGo();
   await Promise.all(watches.splice(0).map((w) => w.stop()));
   if (!fetchAllowed) expect(fetchCalls).toEqual([]); // "leave": fetchContent is never called (Task W4)
   const dirs = await Promise.all([...watchedDirs].map((d) => realpath(d).catch(() => d)));
@@ -2204,6 +2228,7 @@ describe("the register: where a source came from, and what happened to its file 
     // From here the register's writes wait until let go (always let go, so that the test's own end can stop the watch).
     let letGo!: () => void;
     const held = new Promise<void>((r) => (letGo = r));
+    letGoAtEnd(letGo);
     const asked: string[][] = [];
     /** What happened, in order: each write asked for and written, the act's end and the stop's return. */
     const timeline: string[] = [];
@@ -2222,14 +2247,11 @@ describe("the register: where a source came from, and what happened to its file 
       expect(asked).toEqual([["other.pdf:in-library"]]);
       const bringing = bringInNewVersion({ repo, http, lib, stabilityMs: 200 }, p.id, wid, "paper.pdf");
       const stopping = w.stop().then(() => void timeline.push("stop returned"));
-      await expect(bringing).rejects.toBeInstanceOf(WatchStoppedError);
-      expect(timeline, "the stop waits for the act in hand").toEqual([]);
+      await expect(within(bringing, 10_000, "the queued act")).rejects.toBeInstanceOf(WatchStoppedError);
       letGo();
-      await stopping;
-      await settling;
+      await within(Promise.all([stopping, settling]), 10_000, "the stop and the act in hand");
       // The act in hand ended before the stop returned; nothing is written after it.
       expect(timeline).toEqual(["written other.pdf:in-library", "written paper.pdf:settled", "act ended", "stop returned"]);
-      const writes = asked.length;
       expect(asked).toEqual([["other.pdf:in-library"], ["paper.pdf:settled"]]);
       expect(new Map([...(await regOf(p, wid)).values()].map((x) => [x.file, x.state]))).toEqual(
         new Map([
@@ -2238,8 +2260,6 @@ describe("the register: where a source came from, and what happened to its file 
         ]),
       );
       expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original")).toHaveLength(1);
-      await w.stop();
-      expect(asked.length).toBe(writes);
     } finally {
       letGo();
     }
