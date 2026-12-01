@@ -28,6 +28,7 @@ import { openTestRepo, seams } from "../../repo/testing.js";
 import { calibreAdapter } from "../calibre.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { createBulkImport, folderAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
+import { openZip } from "../../extract/zip.js";
 import { DISK_FULL_NOTE, RECOVERY_NOTE, bulkSpaceSeams } from "./space.js";
 
 /** Writes made to fail, each once per count, with this code. */
@@ -434,6 +435,39 @@ describe("a full disk during the scan stops the batch too (R436 a)", () => {
     expect(await journal(p)).toEqual([]);
     expect((await record(p)).stopCause).toBe("ENOSPC");
     expect(await leftInTmp()).toEqual([]);
+    const h2 = await bulk.resumeBatch(p.id, h.batchId);
+    expect((await h2.done).state).toBe("finished");
+    const lines = await journal(p);
+    expect(lines.map((e) => e.key).sort()).toEqual([...keys].sort());
+    expect(lines.filter((e) => e.outcome === "created" || e.outcome === "needs-review").length).toBe(3);
+    expect(repo.listSourceIds(p.id).length).toBe(3);
+  });
+
+  it("FR-654 M2: an archive whose entries need more room than is free: stopped with the sentence BEFORE anything is unpacked; with room, a resume imports its files once", async () => {
+    const p = await project();
+    const { src, keys } = await archiveFolder();
+    bulkSpaceSeams.minMargin = 0; // the start's check (R413 a) is another test's
+    bulkSpaceSeams.fileMargin = 0;
+    // More than any one of the three PDFs needs (the check before each item's files passes), less than all three together.
+    const z = await openZip(join(src, "a.zip"));
+    const sizes = await Promise.all(z.names().map(async (n) => (await z.read(n))!.length));
+    z.close();
+    let free = Math.max(...sizes) + 1;
+    expect(free).toBeLessThan(sizes.reduce((a, b) => a + b, 0));
+    /** What had been unpacked each time the free room was asked. */
+    const unpackedWhenAsked: string[][] = [];
+    bulkSpaceSeams.freeSpace = async () => {
+      unpackedWhenAsked.push(await leftInTmp());
+      return free;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await stoppedFull(p, h);
+    expect(await journal(p)).toEqual([]);
+    expect((await record(p)).stopCause).toBe("ENOSPC");
+    expect(unpackedWhenAsked.length).toBeGreaterThan(0);
+    expect(unpackedWhenAsked.flat()).toEqual([]);
+    expect(await leftInTmp()).toEqual([]);
+    free = 10e9;
     const h2 = await bulk.resumeBatch(p.id, h.batchId);
     expect((await h2.done).state).toBe("finished");
     const lines = await journal(p);
