@@ -29,7 +29,8 @@
  * FR-795 (R759): S, the library's folder is gone (`libraryFolder.gone`): S1 and S2, then S3, S4, S5 by the keys
  * `projectsLocked`, `downloadsStopped`, `otherLibrary`, in that order. No button ("Switch library" is on the Library
  * screen), and no folder or disk is named. Order: L2 over S over L1 over round 20's notices; round 20's wait is kept
- * underneath, as under L1. A refusal while it is gone (503 LIBRARY_OFFLINE) is said in the service's words, S6.
+ * underneath, as under L1. A refusal while it is gone (503 LIBRARY_OFFLINE) is said in the service's words, S6. S is not
+ * said after a `library.state` with `open: false` (a closed library has no folder to miss, R776); L1 still is.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
@@ -154,6 +155,8 @@ export function SourceWaitNotice({
   const askedRef = useRef<string | undefined>(undefined);
   /** FR-786, L1: the library's own folder has not answered (null: it has, or nothing was said). */
   const [folder, setFolder] = useState<LibraryFolderView | null>(null);
+  /** FR-795 (R776 point 4): the last `library.state` said `open: false`; a closed library has no folder to miss, so S is not said. */
+  const [closed, setClosed] = useState(false);
   /** FR-786, L2: the service itself has not answered (R758 ruling 4). */
   const [silent, setSilent] = useState(false);
   /** N3, on the screen it was said on. */
@@ -212,6 +215,7 @@ export function SourceWaitNotice({
       if (e.type === "library.state") {
         const d = e.data as { open?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
         setFolder(libraryFolderOf(d.libraryFolder));
+        setClosed(d.open === false);
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
         return;
       }
@@ -298,37 +302,39 @@ export function SourceWaitNotice({
   };
 
   const own = !!wait && projectInQuery(loc.search) === wait.projectId && wait.folder !== undefined;
-  const filled = silent || !!folder || !!wait || stoppedOn === here;
+  // S only while a library is open (R776 point 4); L1 stays through `open: false`, as before.
+  const shownFolder = folder?.gone && closed ? null : folder;
+  const filled = silent || !!shownFolder || !!wait || stoppedOn === here;
   return (
     <div ref={regionRef} role="status" className={filled ? "ao-banner ao-banner--warn ao-source-wait" : undefined}>
       {silent ? (
         <span>{L2_TEXT}</span>
-      ) : folder?.gone ? (
+      ) : shownFolder?.gone ? (
         <>
           <span>{S1_TEXT}</span> <span>{S2_TEXT}</span>
-          {folder.projectsLocked && (
+          {shownFolder.projectsLocked && (
             <>
               {" "}
               <span>{S3_TEXT}</span>
             </>
           )}
-          {folder.downloadsStopped && (
+          {shownFolder.downloadsStopped && (
             <>
               {" "}
               <span>{S4_TEXT}</span>
             </>
           )}
-          {folder.otherLibrary && (
+          {shownFolder.otherLibrary && (
             <>
               {" "}
               <span>{S5_TEXT}</span>
             </>
           )}
         </>
-      ) : folder ? (
+      ) : shownFolder ? (
         <>
           <span>{L1_TEXT}</span>
-          {folder.lockWaiting && (
+          {shownFolder.lockWaiting && (
             <>
               {" "}
               <span>{L1_LOCK_TEXT}</span>
