@@ -1,0 +1,21 @@
+# Round 19, batch F — the player must never be left silent (FR-782)
+
+## The fault
+On the transcript screen the Recording region holds a player (`packages/ui/src/components/MediaTicketPlayer.tsx`; its head comment explains tickets, retries, reconnects and the given-up state with "Try the recording again"). In WebKit — the engine the Mac app uses — after a person presses "Try the recording again" and the new load only STALLS (it neither plays nor reports an error), the player is left with no words and no button: a dead end. Chromium reports an error and shows the alert again. It is as old as build 17. Found in round 18: read `/home/user/AlexandrineOxiana/docs/review/final-review/task-T18-a-review2.md` (the WebKit section) and the "Fix round" of `task-T18-a-report.md` (same folder), and the entry FR-782 in the list. Round 18's browser scenario in `e2e/capture.spec.ts` (grep `FR-775`) works around it by opening the transcript again.
+
+## The rule
+1. **No dead end.** Whatever the engine reports or fails to report, every attempt to load the recording ends in one of two states the person can see: it plays (or is ready to play), or the existing given-up alert with "Try the recording again" is shown. This holds for the first load, for every automatic retry or reconnect, and for every press of "Try the recording again".
+2. **A load that neither becomes ready nor fails is given a time limit.** When the limit passes it is treated exactly as an error of that attempt: it goes down the existing path (the existing retries, then the existing alert). Find the player's existing numbers first (retry counts, delays, any limit it already has) and the app's existing limit for "no answer in time" (grep the interface for the first-read / no-answer limit); use an existing number and say which. If none fits, propose one under NEEDS A RULING and build with 20 seconds meanwhile.
+3. **A slow load that is making progress is not cut.** The limit runs from the last sign of life of the attempt (the media element's `progress` / `loadedmetadata` / `loadeddata` / `canplay` events, a growing `buffered` range), not from its start: a large video from a slow disk still loads. Say in the report which signs of life you count and what each engine was seen to fire.
+4. No new sentence, no change of an existing one. The layout rules of round 18 hold (nothing below the region moves; the button always in view).
+5. Timers go through the component's existing clock seam if it has one (or one you add as a prop/default for tests); tests use fake timers, never a real wait.
+
+## Tests (first, each failing first)
+- Unit (the player's test file, jsdom, fake timers, a media element whose events the test fires): a load that fires nothing → after the limit it is treated as failed, down to the given-up alert with the button; the same after a press of "Try the recording again" (the round-18 dead end: no words and no button must be impossible — assert that one of the two states is shown at every step); a load that fires `progress` again and again within the limit is not cut; a load that becomes ready just before the limit is not cut and the timer is cleared; unmount or a change of source while the limit runs leaves no timer and no state change.
+- Browser (`e2e/capture.spec.ts`, both engines): in round 18's scenario, REMOVE the workaround that opens the transcript again: after "Try the recording again" with the ticket requests still held, the alert and the button come back by themselves, in Chromium and in WebKit, and the first segment's "Edit" has not moved. It must fail in WebKit on today's code. You MAY run `nice -n 10 pnpm e2e -- --app-only e2e/capture.spec.ts --trace off` when no other command of yours is running.
+
+## Also (small, from the second look's Minor 1)
+At a narrow width and the app's largest text size the given-up sentence scrolls inside its paragraph (`TranscriptViewer.css`, `.ao-tx__player-note p`), with no scrollbar cue on a Mac, and a scrollable paragraph cannot be focused in WebKit, so a keyboard-only person cannot scroll it. If the interface already has a pattern for a keyboard-scrollable region (grep for `tabIndex={0}` on scrolling containers), apply it here; if it has none, leave this as it is and say so in one line.
+
+## Not yours
+The service's ticket routes, the transcript viewer beyond the player, any sentence.
