@@ -118,7 +118,8 @@ async function main(): Promise<void> {
     requested: port,
     configDir: svc.state.deps.appConfigDir,
     listen: (p) => svc.listen(p),
-    warn: (m) => svc.app.log.warn(m),
+    // Its only warning is PORT_NOT_REMEMBERED (a fixed sentence); the log line names it in its own words (R775).
+    warn: () => svc.app.log.warn("the port could not be remembered for next time"),
   });
   process.stdout.write(`AO_SERVICE_READY port=${listening}\n`);
 }

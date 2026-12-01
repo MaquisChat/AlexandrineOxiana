@@ -897,8 +897,11 @@ describe("around a Resume (R687)", () => {
     const mine = events.filter((e) => e.type === "background.progress" && e.data.downloads?.runId === runId).map((e) => e.data.downloads as DownloadRunSummary);
     expect(mine.at(-1)).toMatchObject({ state: "interrupted" });
     expect(svc.state.downloads.held(runId)).toBe(false);
-    expect(logs).toContain("the journal could not be written");
-    expect(logs).toContain("download-run failed");
+    // FR-794 (R755): the log line carries the kind of the error and its frames, never its message.
+    const line = logs.split("\n").find((l) => l.includes("download-run failed"));
+    expect(line, logs.slice(-500)).toBeDefined();
+    expect(JSON.parse(line!)).toMatchObject({ err: "Error", at: expect.any(Array) });
+    expect(logs).not.toContain("the journal could not be written");
   });
 
   it("a Resume that reaches the library after its run finished is 409 with the finished sentence", async () => {

@@ -86,6 +86,7 @@ import {
   MOVED_MARKER,
   MoveNotAllowedError,
   MoveFinishRefusedError,
+  WATCH_REASONS,
 } from "@ao/library";
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
@@ -93,7 +94,10 @@ import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked,
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
 
-import { ApiError, eventError } from "./errors.js";
+import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
+
+/** The watched folders' own warnings (`WATCH_REASONS`, and the set-aside choices' sentence of `watch-choices.ts`). */
+const WATCH_WARNINGS = [WATCH_REASONS.settingsUnreadable, "This computer's choices for its watched folders were damaged"];
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
@@ -537,8 +541,10 @@ export class ServiceState {
         this.opts.log.info({}, "an unfinished move was finished at the library's new place");
         return { kind: MOVE_FINISHED_AT_OPENING, detail: "" };
       } catch (err) {
-        this.opts.log.warn({ err: this.describe(err) }, "an unfinished move could not be finished at the library's new place");
-        return notFinishedNote(err, this.describe(err));
+        this.opts.log.warn(errorLogFields(err), "an unfinished move could not be finished at the library's new place");
+        // FR-793: the note's detail is the sentence a route would answer for this failure, never its raw text (the
+        // warning's kind is its code); the screen says each kind in its own words.
+        return notFinishedNote(err, eventError(err, this.roots).message);
       }
     })();
     this.finishing.set(key, run);
@@ -576,7 +582,7 @@ export class ServiceState {
         (cont) => {
           if (cont) this.stoppedWork.push({ root, cont });
         },
-        (err: unknown) => this.opts.log.warn({ err: this.describe(err) }, `${kind} failed`),
+        (err: unknown) => this.opts.log.warn({ ...errorLogFields(err), work: kind }, "work failed"),
       )
       .finally(() => this.work.delete(id));
     this.work.set(id, { kind, ctl, done });
@@ -630,7 +636,7 @@ export class ServiceState {
       try {
         cont(s);
       } catch (err) {
-        this.opts.log.warn({ err: this.describe(err) }, "resuming stopped work failed");
+        this.opts.log.warn(errorLogFields(err), "resuming stopped work failed");
       }
     }
   }
@@ -859,7 +865,7 @@ export class ServiceState {
   /** Runs `p` in the background; failures are logged (scrubbed), never thrown. */
   track<T>(p: Promise<T>, what = "background work"): void {
     const t = p.catch((err: unknown) => {
-      this.opts.log.warn({ err: this.describe(err) }, `${what} failed`);
+      this.opts.log.warn({ ...errorLogFields(err), work: what }, "background work failed");
     });
     this.tasks.add(t);
     void t.finally(() => this.tasks.delete(t));
@@ -940,7 +946,8 @@ export class ServiceState {
         index = checked.handle;
         needsRebuild = checked.needsRebuild !== undefined;
         partial = checked.partial;
-        for (const w of checked.warnings) this.opts.log.warn({ warning: w }, "index");
+        // The index's own fixed sentence (R775: any other text is not logged).
+        for (const w of checked.warnings) this.opts.log.warn({ warning: kindNote(w, ["library.sqlite could not be opened"]) }, "index");
       }
       repo = await openRepo(lib, ring, {
         actor: actor(),
@@ -999,7 +1006,7 @@ export class ServiceState {
     this.activate(s);
     await s.holdsCarried;
     if (index && !opts.newLibrary) this.startIndexRebuild(s, needsRebuild);
-    await rememberLastOpenLibrary(lib.id, this.deps).catch((err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "remembering the open library"));
+    await rememberLastOpenLibrary(lib.id, this.deps).catch((err: unknown) => this.opts.log.warn(errorLogFields(err), "remembering the open library"));
     return s;
   }
 
@@ -1141,7 +1148,7 @@ export class ServiceState {
         } catch (err) {
           if (dropped()) return; // superseded meanwhile: nothing to report
           this.notFound = { libraryId: entry.libraryId, name: entry.name };
-          this.opts.log.warn({ err: this.describe(err) }, "the last open library could not be reopened");
+          this.opts.log.warn(errorLogFields(err), "the last open library could not be reopened");
         }
       } finally {
         if (this.reopenAttempt === attempt) {
@@ -1149,7 +1156,7 @@ export class ServiceState {
           this.reopening = undefined;
         }
       }
-    })().catch((err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "reopening the last library"));
+    })().catch((err: unknown) => this.opts.log.warn(errorLogFields(err), "reopening the last library"));
     return this.startup;
   }
 
@@ -1184,7 +1191,7 @@ export class ServiceState {
   /** The researcher closed the library: the next start shows the chooser (D5). */
   async forgetOpenLibrary(): Promise<void> {
     this.notFound = undefined;
-    await forgetLastOpenLibrary(this.deps).catch((err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "forgetting the open library"));
+    await forgetLastOpenLibrary(this.deps).catch((err: unknown) => this.opts.log.warn(errorLogFields(err), "forgetting the open library"));
   }
 
   /**
@@ -1269,7 +1276,8 @@ export class ServiceState {
       ...(this.opts.watchStabilityMs !== undefined ? { stabilityMs: this.opts.watchStabilityMs, pollMs: Math.max(50, this.opts.watchStabilityMs) } : {}),
       // Task W7: per-file events are no longer published; the folder's status is, as `watch.status` (routes/watched-folders.ts).
       onStatus: (st) => this.onWatchStatus?.(s, projectId, st),
-      onWarning: (w) => this.opts.log.warn({ warning: scrubPaths(w, this.roots) }, "watched folders"),
+      // The watched folders' own fixed sentences (R775: any other text is not logged).
+      onWarning: (w) => this.opts.log.warn({ warning: kindNote(w, WATCH_WARNINGS) }, "watched folders"),
     };
   }
 
@@ -1386,12 +1394,10 @@ export class ServiceState {
           const r = await h.done;
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: r.state, counts: r.counts });
         } catch (err) {
-          // The event: the code and the sentence. The log keeps the trail by the KIND of error only (its name, and the
-          // system's code when it has one): a message can quote a project's folder, a file's name, a title or an address
-          // with its key, and no scrub recognises them all (R755).
-          const sysCode = typeof (err as { code?: unknown } | null)?.code === "string" ? (err as { code: string }).code : undefined;
-          // `errno`, not `code`: the log blanks every field called `code` (pairing and recovery codes).
-          this.opts.log.warn({ err: errorName(err), ...(sysCode !== undefined ? { errno: sysCode } : {}) }, "import batch failed");
+          // The event: the code and the sentence. The log keeps the trail by the KIND of error only (its name, its codes
+          // and its frames): a message can quote a project's folder, a file's name, a title or an address with its key,
+          // and no scrub recognises them all (R755, FR-794).
+          this.opts.log.warn(errorLogFields(err), "import batch failed");
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "failed", error: eventError(err, this.roots) });
         } finally {
           if (s.batches.get(h.batchId)?.handle === h) s.batches.delete(h.batchId);
@@ -1859,8 +1865,7 @@ export class ServiceState {
           this.libraryHandOverAt = at;
         },
       },
-      // Error kinds only (never what was typed, never an error's text: the runner's promise).
-      debug: (note) => this.opts.log.info({ note }, "find and acquire"),
+      debug: this.findLog,
     });
     this.resumeFind(s);
   }
@@ -1871,7 +1876,16 @@ export class ServiceState {
    * lookup's error text) are not, since they may hold a title or an address.
    */
   readonly importLog = (note: string): void => {
-    if (note.startsWith("bulk import")) this.opts.log.warn({ note }, "import");
+    if (note.startsWith("bulk import")) this.opts.log.warn({ note: kindNote(note, ["bulk import"]) }, "import");
+  };
+
+  /**
+   * R775 (FR-794 I1): find and acquire's debug sink, which the runner also hands to its look-ups. Only the runner's own
+   * notes ("find: …", which name kinds only) are logged; any other note (a look-up's error text, which can hold the
+   * address it asked) is dropped, as the import's sink does (R393 b).
+   */
+  readonly findLog = (note: string): void => {
+    if (note.startsWith("find:")) this.opts.log.info({ note: kindNote(note, ["find:"]) }, "find and acquire");
   };
 
   /**
@@ -1947,7 +1961,10 @@ export class ServiceState {
       },
       (err: unknown) => {
         this.workerStarting = undefined;
-        throw new WorkerUnavailableError(err instanceof Error ? err.message : String(err));
+        // FR-793: the helper's start-up text (it can name a program, a folder or a command) is not carried on: the
+        // answer says the helper is not running, and the log keeps the failure by its kind (FR-794).
+        this.opts.log.warn(errorLogFields(err), "the media helper could not be started");
+        throw new WorkerUnavailableError("the media helper could not be started");
       },
     );
     return this.workerStarting;
@@ -2321,7 +2338,7 @@ export class ServiceState {
       // (R147). Never for a locked project: nothing of it can be read or recorded.
       if (s.repo.isUnlocked(p.id)) {
         const worked = await resumeDestruction(s.repo, p.id).catch((err: unknown) => {
-          this.opts.log.warn({ err: this.describe(err) }, "resuming a destruction failed");
+          this.opts.log.warn(errorLogFields(err), "resuming a destruction failed");
           return ["failed"];
         });
         // A pass that only observes (the files and the audit log disagree) tries nothing, yet may
@@ -2415,7 +2432,7 @@ export class ServiceState {
       try {
         items = (await s.bulk.listProjectReview(p)).items;
       } catch (err) {
-        this.opts.log.warn({ err: this.describe(err) }, "looking up again: the review queue could not be read");
+        this.opts.log.warn(errorLogFields(err), "looking up again: the review queue could not be read");
         continue;
       }
       for (const e of items) {
@@ -2456,7 +2473,7 @@ export class ServiceState {
       try {
         due = await dueLookUps(s.repo, p.id, this.opts.now());
       } catch (err) {
-        this.opts.log.warn({ err: this.describe(err) }, "looking up again: the review queue could not be read");
+        this.opts.log.warn(errorLogFields(err), "looking up again: the review queue could not be read");
         continue;
       }
       // R608 n3: while the client holds a service, the entries' lookups are read once for the project, and an entry whose
@@ -2470,7 +2487,7 @@ export class ServiceState {
           r = await this.lookUpInTurn(p.id, d.entryId, () => lookUpAgain(s.repo, s.http, p.id, d.entryId, { by: "automatic", closing: s.closing.signal, now: this.opts.now() }));
         } catch (err) {
           // A refusal by the project's rules (audited by the library) or a failure of this one entry: the next goes on.
-          this.opts.log.warn({ err: this.describe(err) }, "looking up again: an entry was not looked up");
+          this.opts.log.warn(errorLogFields(err), "looking up again: an entry was not looked up");
           continue;
         }
         // R600 m6: the bound counts only the entries for which a request LEFT — not one every service of which is held,

@@ -532,8 +532,8 @@ function readFailure(err: unknown): ApiError {
 }
 
 const logFailure = (req: FastifyRequest, e: ApiError, when: "before the first byte" | "while sending") => {
-  if (e.code === "NOT_FOUND" || e.code === "PROJECT_LOCKED") req.log.info({ code: e.code, when }, "a media address ended");
-  else req.log.warn({ code: e.code, when }, "a stored file could not be read for display");
+  if (e.code === "NOT_FOUND" || e.code === "PROJECT_LOCKED") req.log.info({ errCode: e.code, when }, "a media address ended");
+  else req.log.warn({ errCode: e.code, when }, "a stored file could not be read for display");
 };
 
 export interface SendHooks {

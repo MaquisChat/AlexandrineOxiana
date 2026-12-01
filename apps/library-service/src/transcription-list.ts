@@ -36,6 +36,7 @@ import {
   type TranscriptionEntryView,
 } from "@ao/library";
 import type { TranscriptionJob, TranscriptionListSummary } from "@ao/shared";
+import { errorLogFields } from "./errors.js";
 import type { ServiceState, Session } from "./state.js";
 
 /** The last transcriptions per speech model the speed is measured over. */
@@ -162,7 +163,7 @@ export class TranscriptionListRunner {
       } catch (err) {
         if (!l.cut.signal.aborted) {
           // Never lost in silence (R687 I1): logged; tried once more, then paused (R692); the list published.
-          state.opts.log.warn({ err: state.describe(err) }, "transcription-list failed");
+          state.opts.log.warn(errorLogFields(err), "transcription-list failed");
           await this.failed(s, projectId);
           await this.publish(s, projectId);
         }
@@ -200,7 +201,7 @@ export class TranscriptionListRunner {
       if ((await readTranscriptionList(s.repo, projectId)).pending.length === 0) return;
       await setTranscriptionListState(s.repo, projectId, "paused", { stalled: true });
     } catch (err) {
-      this.state.opts.log.warn({ err: this.state.describe(err) }, "transcription-list could not be paused");
+      this.state.opts.log.warn(errorLogFields(err), "transcription-list could not be paused");
     }
   }
 

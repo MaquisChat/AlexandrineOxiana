@@ -171,7 +171,7 @@ export { untranscribedSources } from "./untranscribed.js";
 
 export { classifyUrl, isCollectionLink, isPostLink } from "./capture/platforms.js";
 export type { ClassifiedUrl, LinkKind, Platform } from "./capture/platforms.js";
-export { AcknowledgementRequiredError, CaptureCancelledError, COOKIES_ACKNOWLEDGEMENT, incompleteReason, plainReason } from "./capture/errors.js";
+export { AcknowledgementRequiredError, CaptureCancelledError, COOKIES_ACKNOWLEDGEMENT, incompleteReason, noteHeldSecret, plainReason } from "./capture/errors.js";
 export { stripSnapshot } from "./capture/snapshot.js";
 export { NoMediaError, createLinkCapture } from "./capture/link-capture.js";
 export type { BrowserName, CaptureControl, CaptureOptions, CaptureOutcome, CaptureStatus, LinkCapture, LinkCaptureDeps, TranscribeSourceResult } from "./capture/link-capture.js";

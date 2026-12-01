@@ -97,6 +97,39 @@ function cleanPath(path: string): string {
     .join("/");
 }
 
+/** True when the raw `name=value` (or bare `name`) part carries a secret (`secretName`, R391): not tracking. */
+function secretPart(part: string, query: boolean): boolean {
+  const eq = part.indexOf("=");
+  return secretName(decodePart(eq < 0 ? part : part.slice(0, eq), query), eq < 0 ? "" : decodePart(part.slice(eq + 1), query));
+}
+
+/**
+ * FR-665 (R389 a): true when the address as stored (`classifyUrl(url).canonicalUrl`) lost a user name, a password or a
+ * secret-named parameter (in the query or the path) of `url` — what a capture job remembers of what was removed, never
+ * the removed text, so that its failure can say why. Tracking parameters and a fragment are not secrets.
+ */
+export function addressHeldSecret(url: string): boolean {
+  const raw = typeof url === "string" ? url.trim() : "";
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    // Not an address the URL reader takes: its user information is what the cut-short form drops for certain.
+    return /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw);
+  }
+  if (u.username || u.password) return true;
+  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+  if (u.search.length > 1 && u.search.slice(1).split("&").some((p) => secretPart(p, true))) return true;
+  return u.pathname.includes(";") && u.pathname.split("/").some((seg) => seg.split(";").slice(1).some((p) => secretPart(p, false)));
+}
+
+/**
+ * FR-665: what follows the sentence of a failed capture whose address held a secret the app does not keep (the app's
+ * words for the way round it: the page saved from the researcher's own browser with the browser extension).
+ */
+export const HELD_SECRET_NOTE =
+  "This address held a sign-in token or a password, which the app does not keep. Open the page in your own browser and save it with the browser extension instead.";
+
 /**
  * The query without tracking and secret parameters (R379, R391 b): one pass over the raw `&`-separated
  * parts; every part kept is kept byte for byte and in its order (no re-serialising).

@@ -12,7 +12,7 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { appConfigDir, deviceDeps, deviceNoticesIdle, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
 import { Pairing, SHELL_ORIGINS, bearerOf, hostAllowed, isExtensionOrigin, queryCarriesToken, sameSecret, type PairingOptions } from "./auth.js";
-import { ApiError, errorBody, toApiError } from "./errors.js";
+import { ApiError, errorBody, errorLogFields, toApiError } from "./errors.js";
 import { FolderGrants } from "./folder-grants.js";
 import { ServiceState, defaultWorkerProvider, type WorkerProvider } from "./state.js";
 import { registerAnnotations } from "./routes/annotations.js";
@@ -234,7 +234,8 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     ...keepAwakeSeam(opts),
     ...(process.env.NODE_ENV === "test" && opts.transcriptionListTimer ? { transcriptionListTimer: opts.transcriptionListTimer } : {}),
     ...(process.env.NODE_ENV === "test" && opts.watchLibraryFolder ? { watchLibraryFolder: opts.watchLibraryFolder } : {}),
-    log: { info: (o, m) => app.log.info(o, m), warn: (o, m) => app.log.warn(o, m) },
+    // The logger itself (R775): every call of it is one the log-fields guard reads.
+    log: app.log,
   });
   const pairing = new Pairing(deps.appConfigDir, opts.pairing);
   const folderGrants = opts.folderGrants ?? new FolderGrants();
@@ -383,7 +384,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
         reply.raw.removeHeader(h);
       }
     }
-    if (e.status >= 500) req.log.error({ err: state.describe(err) }, "request failed");
+    if (e.status >= 500) req.log.error(errorLogFields(err), "request failed");
     void fail(reply, e);
   });
   app.setNotFoundHandler((_req, reply) => fail(reply, new ApiError(404, "NOT_FOUND", "There is no such route.")));

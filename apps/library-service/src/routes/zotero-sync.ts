@@ -65,7 +65,7 @@ import {
   type ZoteroSyncStateResponse,
   type ZoteroSyncStopResponse,
 } from "@ao/shared";
-import { ApiError, badRequest } from "../errors.js";
+import { ApiError, badRequest, errorLogFields, kindNote } from "../errors.js";
 import type { ServiceState, Session } from "../state.js";
 import { ZoteroSyncScheduler } from "../zotero-sync-scheduler.js";
 import { bodyOf, type Ctx, type Obj, type Same } from "./util.js";
@@ -253,13 +253,13 @@ export class ZoteroSyncHolder {
             taken: () => !release,
             now,
             // A bounded note at most (the runner's notes name no key, no title and no server text).
-            debug: (note) => state.opts.log.info({ note: scrubPaths(String(note), state.roots).slice(0, 300) }, "zotero sync"),
+            debug: (note) => state.opts.log.info({ note: kindNote(scrubPaths(String(note), state.roots), ["zotero sync"], 300) }, "zotero sync"),
           },
           link,
           { trigger, signal: cur.ac.signal, ...(this.backoffUntil !== undefined ? { backoffUntil: this.backoffUntil } : {}) },
           );
         } catch (err) {
-          state.opts.log.info({ note: err instanceof Error ? err.name : "error" }, "zotero sync: the run stopped on an unexpected error");
+          state.opts.log.info(errorLogFields(err), "zotero sync: the run stopped on an unexpected error");
         } finally {
           release?.();
         }
@@ -334,7 +334,7 @@ export class ZoteroSyncHolder {
         if (!o?.index || o.lib.mode !== "read-write") return Promise.reject(new Error("no library is open"));
         return this.start(state, o as Session & { index: IndexHandle }, [link], undefined, "automatic").then((r) => r ?? Promise.reject(new Error("no record")));
       },
-      debug: (note) => state.opts.log.info({ note }, "zotero sync"),
+      debug: (note) => state.opts.log.info({ note: kindNote(note, ["zotero sync scheduler"]) }, "zotero sync"),
     });
     if (open()) this.scheduler.start();
   }
@@ -565,7 +565,7 @@ export function registerZoteroSync(app: FastifyInstance, ctx: Ctx): void {
       await clearZoteroKeyPauses(dir(), s.lib.id, a);
     } catch (err) {
       // A settings file of a newer version, or one that cannot be read: left as it is; the check's answer stands.
-      state.opts.log.info({ note: err instanceof Error ? err.name : "error" }, "zotero key check: the pauses could not be cleared");
+      state.opts.log.info(errorLogFields(err), "zotero key check: the pauses could not be cleared");
     }
   }
 
@@ -587,7 +587,7 @@ export function registerZoteroSync(app: FastifyInstance, ctx: Ctx): void {
       access = await checkZoteroKey();
     } catch (err) {
       if (!(err instanceof ZoteroAccountError)) {
-        state.opts.log.info({ note: err instanceof Error ? err.name : "error" }, "zotero key check");
+        state.opts.log.info(errorLogFields(err), "zotero key check");
         throw new ApiError(500, "INTERNAL", "The key could not be checked. Try again in a moment.");
       }
       if (err.backoffUntil !== undefined) holder.noteAsked(err.backoffUntil, now().getTime());

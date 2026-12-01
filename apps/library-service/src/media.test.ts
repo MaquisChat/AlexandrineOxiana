@@ -945,6 +945,21 @@ describe("fix round 1 (R140): an error before the first byte", () => {
     quietLogs();
   });
 
+  it("R775 (FR-794 Minor 4): the logged line names the failure's code under a field the logger's redaction keeps", async () => {
+    await start();
+    await openLibrary();
+    const pid = await newProject(true);
+    const { sid, aid } = await sourceWith(pid, await scratch("a.mp4", randomBytes(3 * CHUNK)), "video");
+    const t = await ticket(pid, sid, aid);
+    await tamper(pid, sid, aid);
+    expect((await media(t.path)).status).toBe(409);
+    const line = logs.split("\n").find((l) => l.includes("a stored file could not be read for display"));
+    expect(line).toBeDefined();
+    const o = JSON.parse(line!) as Record<string, unknown>;
+    expect(o).toMatchObject({ errCode: "CONFLICT", when: "before the first byte" });
+    expect(o).not.toHaveProperty("code");
+  });
+
   it("a damaged picture: the same", async () => {
     await start();
     await openLibrary();

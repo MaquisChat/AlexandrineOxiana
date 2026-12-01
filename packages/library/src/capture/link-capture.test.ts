@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { REQUIRED_FIELDS, type AuditEvent, type SourceFile } from "@ao/core";
+import { HELD_SECRET_NOTE, REQUIRED_FIELDS, type AuditEvent, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -15,7 +15,7 @@ import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
-import { WorkerClient, devWorkerPython, startWorker } from "../worker-client.js";
+import { WorkerClient, WorkerUnavailableError, devWorkerPython, startWorker } from "../worker-client.js";
 import { AcknowledgementRequiredError, COOKIES_ACKNOWLEDGEMENT, plainReason, toolMissingReason } from "./errors.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { classifyUrl } from "./platforms.js";
@@ -280,6 +280,39 @@ describe("captureUrl", () => {
     // The stand-in gives the platform's own words as the worker does (R674 B), cut where yt-dlp speaks.
     expect(out).toEqual({ url: YT, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE, platformReason: "Sign in to confirm you're not a bot." });
     expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
+    const p = await project();
+    const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";
+    const held = `https://ana:hunter2pass@www.youtube.com/watch?v=aoTest00001&access_token=${SECRET}`;
+    process.env.FAKE_TOOL_MODE = "login";
+    const out = await capture.captureUrl(p.id, held, { transcribe: false });
+    expect(out).toMatchObject({ status: "failed", errorCode: "LOGIN_REQUIRED", heldSecret: true, reason: `${LOGIN_SENTENCE} ${HELD_SECRET_NOTE}` });
+    // The same in a queue of links.
+    const [queued] = await capture.captureUrls(p.id, [held], { transcribe: false });
+    expect(queued).toMatchObject({ status: "failed", heldSecret: true, reason: `${LOGIN_SENTENCE} ${HELD_SECRET_NOTE}` });
+    // An address that held nothing secret: the failure's sentence alone.
+    const plain = await capture.captureUrl(p.id, YT, { transcribe: false });
+    expect(plain).toMatchObject({ status: "failed", reason: LOGIN_SENTENCE });
+    expect(plain).not.toHaveProperty("heldSecret");
+    // A failure that is not the fetch's (no media helper): no note.
+    const noWorker = createLinkCapture({ repo, worker: { submit: () => Promise.reject(new WorkerUnavailableError("x")) } as unknown as WorkerClient });
+    const down = await noWorker.captureUrl(p.id, held, { transcribe: false });
+    expect(down).toMatchObject({ status: "failed", errorCode: "WORKER_UNAVAILABLE" });
+    expect(down).not.toHaveProperty("heldSecret");
+    // Succeeding: nothing said.
+    delete process.env.FAKE_TOOL_MODE;
+    const ok = await capture.captureUrl(p.id, held, { transcribe: false });
+    expect(ok.status).toBe("created");
+    expect(ok).not.toHaveProperty("heldSecret");
+    expect(ok.reason ?? "").not.toContain(HELD_SECRET_NOTE);
+    // What was removed is nowhere in the library (its journals, audit logs and sources).
+    for (const e of await readdir(lib.root, { recursive: true, withFileTypes: true })) {
+      if (!e.isFile()) continue;
+      const text = await readFile(join(e.parentPath, e.name), "latin1");
+      for (const bad of [SECRET, "hunter2pass"]) expect(text.includes(bad), `${e.name}: ${bad}`).toBe(false);
+    }
   });
 
   it("a partial download (media saved, then an error) creates an incomplete source", async () => {

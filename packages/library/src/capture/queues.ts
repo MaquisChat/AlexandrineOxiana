@@ -11,7 +11,7 @@
  *
  * Every address is kept as the link capture stores it (`classifyUrl`'s canonical form: no user name,
  * password or secret parameter, FR-639). Outcomes are carried through with their known fields only (url, status, sourceId, the library's
- * own sentence, its code and a missing tool's id); a queue's error is kept as the kind of error only,
+ * own sentence, its code, a missing tool's id and whether its address held a secret the app does not keep, FR-665); a queue's error is kept as the kind of error only,
  * never its message (which could name a path).
  */
 import {
@@ -83,6 +83,8 @@ function outcomeOf(o: CaptureOutcome): CaptureItemOutcome {
     ...(typeof o.reason === "string" ? { reason: o.reason } : {}),
     ...(typeof o.errorCode === "string" ? { errorCode: o.errorCode } : {}),
     ...(typeof o.tool === "string" ? { tool: o.tool } : {}),
+    // FR-665: only that the address held a secret, never what it was.
+    ...(o.heldSecret === true ? { heldSecret: true as const } : {}),
   };
 }
 
@@ -104,6 +106,7 @@ function reportOf(r: ProfileCaptureReport): CaptureRunReport {
   if (r.errorCode !== undefined) out.errorCode = r.errorCode;
   if (r.reason !== undefined) out.reason = r.reason;
   if (r.tool !== undefined) out.tool = r.tool;
+  if (r.heldSecret === true) out.heldSecret = true;
   return out;
 }
 

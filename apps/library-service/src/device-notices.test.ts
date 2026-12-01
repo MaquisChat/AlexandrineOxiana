@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { addWatchedFolder, deviceDeps, deviceNoticesIdle, raiseDeviceNotice, type Deps } from "@ao/library";
+import { WatchedFoldersUnreadableError, addWatchedFolder, deviceDeps, deviceNoticesIdle, raiseDeviceNotice, type Deps } from "@ao/library";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import { eventError } from "./errors.js";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -167,6 +168,8 @@ describe("watched folders that cannot be read when a library opens (review round
     const w = s.integrityWarnings.find((x) => x.kind === "watched-folders-unreadable");
     expect(w).toMatchObject({ project: "library" });
     expect(w!.detail).not.toContain(tmp);
+    // FR-793 (a guard: it held already): the sentence a route answers for the failure, the app's own; the kind is its code.
+    expect(w!.detail).toBe(eventError(new WatchedFoldersUnreadableError(), []).message);
     // A session warning, not a stored notice.
     expect((await stateNow()).notices).toEqual([]);
   });

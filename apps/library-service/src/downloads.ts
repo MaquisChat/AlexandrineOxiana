@@ -56,7 +56,7 @@ import {
   type DownloadRunState,
   type DownloadRunSummary,
 } from "@ao/shared";
-import { ApiError, notFound } from "./errors.js";
+import { ApiError, errorLogFields, notFound } from "./errors.js";
 import { requireUnlocked } from "./routes/capture.js";
 import type { ServiceState, Session } from "./state.js";
 
@@ -331,7 +331,7 @@ export class DownloadRunner {
       // Never lost in silence: logged as registered work's failures are, and the run published as it now reads
       // (interrupted, or failed with its reason). Not for a run a lock or a close cut: nothing more is told of it.
       if (late && !h.cancelled) {
-        state.opts.log.warn({ err: state.describe(failure) }, "download-run failed");
+        state.opts.log.warn(errorLogFields(failure), "download-run failed");
         await this.publishRun(s, h);
       }
       return;

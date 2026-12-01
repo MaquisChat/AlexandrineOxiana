@@ -3,6 +3,8 @@
  * absolute paths scrubbed from `message` and `reason`. Library errors are mapped to codes here, in
  * one place.
  */
+import { basename, dirname, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { CslBundleMissingError, CustomStyleSandboxError, GovernanceParseError, ParticipantCodeMissingError, UnknownStyleError } from "@ao/core";
 import { FOLDER_NOT_ANSWERING_TEXT, LIBRARY_CLOSED_TEXT, RECOVERY_PENDING_REOPEN_TEXT, RECOVERY_PENDING_TEXT, type ResettableSetting, type ServiceErrorBody, type ServiceErrorCode } from "@ao/shared";
 import {
@@ -74,6 +76,7 @@ import {
   WorkerUnavailableError,
   WrongLibraryError,
   WrongPassphraseError,
+  errorName,
   scrubPaths,
 } from "@ao/library";
 
@@ -215,7 +218,8 @@ export function toApiError(err: unknown): ApiError {
     return new ApiError(403, "POLICY_DENIED", "The library cannot be moved there.", err.message);
   }
   if (err instanceof InvalidConfirmTokenError) return new ApiError(400, "VALIDATION", "That confirmation is not valid (it is single use and expires).");
-  if (err instanceof WorkerUnavailableError) return new ApiError(503, "WORKER_UNAVAILABLE", "The media helper is not running.", err.message);
+  // FR-793: no reason: the error's text (the helper's start-up output) never reaches an answer or an event.
+  if (err instanceof WorkerUnavailableError) return new ApiError(503, "WORKER_UNAVAILABLE", "The media helper is not running.");
   // An optional tool (Task 48a, R126): a missing one is named (reason = its tool id) so the interface
   // can offer the Optional tools screen; a failed install or update keeps the worker's code (reason).
   if (err instanceof WorkerToolError && err.code === "TOOL_NOT_INSTALLED") return new ApiError(409, "TOOL_NOT_INSTALLED", TOOL_NOT_INSTALLED_TEXT, err.tool);
@@ -241,6 +245,75 @@ export function toApiError(err: unknown): ApiError {
  */
 export function eventError(err: unknown, roots: Iterable<string>): ErrorBody["error"] {
   return errorBody(toApiError(err), roots).error;
+}
+
+/**
+ * The app's own folder, which each logged frame's path is made relative to: the repository (the service runs from
+ * `apps/library-service/src`), or the built service's folder (its bundle stands at the folder's top).
+ */
+const APP_ROOT = ((here: string) => (basename(here) === "src" ? resolvePath(here, "..", "..", "..") : here))(dirname(fileURLToPath(import.meta.url)));
+
+/** What a log line about a failure carries (FR-794, R755). */
+export interface ErrorLogFields {
+  /** The kind of the error: its class name (`errorName`). */
+  err: string;
+  /** The app's own code of the error, where its class has one (`err.code` is blanked by the logger's redaction). */
+  errCode?: string;
+  /** The system's code (`ENOENT`, `EACCES` …). */
+  errno?: string;
+  /** The program's stack frames, without the stack's first line (which repeats the message), relative to the app. */
+  at?: string[];
+}
+
+/** A system error's code. */
+const SYSTEM_CODE = /^E[A-Z0-9]{2,31}$/u;
+/** An app's code: one word of letters, digits, `_`, `-` or `.` (`CONFLICT`, `TOOL_FAILED`, `move-unfinished`). */
+const APP_CODE = /^[A-Za-z][\w.-]{0,63}$/u;
+/** A frame of the stack as V8 writes it. */
+const FRAME = /^\s+at \S/u;
+const MAX_FRAMES = 20;
+
+/**
+ * A failure as a log line carries it (FR-794, R755): the KIND of the error and its codes, never its message — which may
+ * hold a path inside the library, a file's name, a title, a person's name or an address with its key. The frames are
+ * the stack's lines after its message (a message's own lines are never taken for frames), each path in them made
+ * relative to the app as `scrubPaths` does (any other absolute path becomes `<path>`).
+ */
+export function errorLogFields(err: unknown): ErrorLogFields {
+  // Only an Error has a kind: anything else thrown (a string's first word may be a name) is "Error".
+  if (!(err instanceof Error)) return { err: "Error" };
+  const out: ErrorLogFields = { err: errorName(err) };
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === "string" && SYSTEM_CODE.test(code)) out.errno = code;
+  else if (typeof code === "string" && APP_CODE.test(code)) out.errCode = code;
+  const msg = typeof err.message === "string" ? err.message : "";
+  const at = msg ? (typeof err.stack === "string" ? err.stack.indexOf(msg) : -1) : 0;
+  // R775 (Minor 1): a message not found in the stack (changed after the stack was read) leaves no way to tell its
+  // own lines from the frames, so no frames are logged.
+  if (typeof err.stack === "string" && at >= 0) {
+    // The stack begins with the message as it was when the error was made: everything up to its end is left out (an
+    // empty message: the stack's first line, which is the error's name).
+    const rest = msg ? err.stack.slice(at + msg.length) : err.stack.slice(err.stack.indexOf("\n") + 1 || err.stack.length);
+    const frames = rest
+      .split("\n")
+      .filter((l) => FRAME.test(l))
+      .slice(0, MAX_FRAMES)
+      .map((l) => scrubPaths(l.trim().replace(/file:\/\//gu, ""), [APP_ROOT]));
+    if (frames.length) out.at = frames;
+  }
+  return out;
+}
+
+/**
+ * A note another part of the app hands one of the service's sinks, as a log line may carry it (R775): kept only when it
+ * begins with one of `known` (the sink's own notes, or the app's own fixed sentences, which name kinds and codes only),
+ * and at most `max` characters (an empty beginning matches nothing); any other note (an error's text, which can hold
+ * a title or an address) is undefined.
+ */
+export function kindNote(note: unknown, known: readonly string[], max = 2000): string | undefined {
+  // R786: an empty beginning would keep any text, so it keeps nothing.
+  if (typeof note !== "string" || !known.some((k) => k !== "" && note.startsWith(k))) return undefined;
+  return note.slice(0, max);
 }
 
 /** The response body for an error, scrubbed of absolute paths (library-relative inside `roots`). */

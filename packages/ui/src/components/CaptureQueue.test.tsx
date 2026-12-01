@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { HELD_SECRET_NOTE } from "@ao/core/capture/platforms";
 import { applyProgress, linkQueue, markGap, profileQueue, UNKNOWN_OUTCOME_TEXT, type CaptureQueueState } from "../api/capture";
 import { CaptureQueue } from "./CaptureQueue";
 
@@ -32,6 +33,30 @@ describe("CaptureQueue", () => {
     render(<CaptureQueue queues={[three()]} />);
     const row = screen.getAllByRole("listitem")[1]!;
     expect(within(row).getByText("This post needs a signed-in session. Try again with “Use my browser session”.")).toBeTruthy();
+  });
+
+  it("FR-665: a failed link whose address held a secret the app does not keep: its sentence, then why; another failed link does not say it", () => {
+    let q = linkQueue("q1", [A, B]);
+    q = applyProgress(q, { queueId: "q1", projectId: P, done: 1, total: 2, finished: false, outcome: { url: A, status: "failed", errorCode: "LOGIN_REQUIRED", reason: "service words", heldSecret: true } });
+    q = applyProgress(q, { queueId: "q1", projectId: P, done: 2, total: 2, finished: true, outcome: { url: B, status: "failed", errorCode: "LOGIN_REQUIRED", reason: "service words" } });
+    render(<CaptureQueue queues={[q]} />);
+    const [held, plain] = screen.getAllByRole("listitem");
+    expect(within(held!).getByText(`This post needs a signed-in session. Try again with “Use my browser session”. ${HELD_SECRET_NOTE}`)).toBeTruthy();
+    expect(plain!.textContent).not.toContain(HELD_SECRET_NOTE);
+    expect(within(plain!).getByText("This post needs a signed-in session. Try again with “Use my browser session”.")).toBeTruthy();
+  });
+
+  it("FR-665: a profile run whose address held a secret: the run's own sentence, which says so, is shown", () => {
+    let q = profileQueue("q9", "https://www.tiktok.com/@x");
+    const reason = `This post needs a signed-in session. Try again with 'Use my browser session'. ${HELD_SECRET_NOTE}`;
+    q = applyProgress(q, {
+      queueId: "q9",
+      projectId: P,
+      finished: true,
+      report: { status: "failed", listComplete: false, created: 0, duplicates: 0, incomplete: 0, failed: 0, newlyUnavailable: 0, reappeared: 0, edited: 0, items: [], errorCode: "LOGIN_REQUIRED", reason, heldSecret: true },
+    });
+    const { container } = render(<CaptureQueue queues={[q]} />);
+    expect(container.textContent).toContain(reason);
   });
 
   it("links are shown as user text (dir=auto), never as live links", () => {

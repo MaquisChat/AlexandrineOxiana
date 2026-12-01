@@ -96,3 +96,18 @@ describe("the import's log (R393 b)", () => {
     expect(log).not.toContain("too many open files");
   });
 });
+
+describe("find and acquire's log (R775, FR-794 I1)", () => {
+  it("logs the runner's own notes (`find: …`, kinds only); a look-up's error text, which can hold the address asked, is not logged", () => {
+    const address = "https://api.openalex.org/works/10.1234/interview-maria-okafor";
+    svc.state.findLog(`metadata lookup via openalex failed: The look-up service answered 404 for ${address}`);
+    svc.state.findLog("find: a search did not answer in time");
+    const log = lines.join("");
+    expect(log).not.toContain("metadata lookup");
+    expect(log).not.toContain("10.1234");
+    expect(log).not.toContain("maria-okafor");
+    const kept = lines.filter((l) => l.includes("find and acquire"));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toContain("find: a search did not answer in time");
+  });
+});

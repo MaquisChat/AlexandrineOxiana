@@ -239,4 +239,33 @@ describe("keeping awake in the service", () => {
     expect(sp.children[2]!.killed).toEqual(["SIGTERM"]);
     expect(sp.calls).toHaveLength(3);
   });
+
+  it("R775 (FR-794 Minor 4): how the process ended is logged under fields the logger's redaction keeps", async () => {
+    const lines: string[] = [];
+    svc = await createService({
+      token: "ui-token-0123456789abcdefghijklmnopqrstuvwxyz",
+      deps: { ...deviceDeps(join(tmp, "config")), settleMs: 0 },
+      worker: null,
+      logStream: new Writable({
+        write: (c, _e, cb) => {
+          lines.push(String(c));
+          cb();
+        },
+      }),
+      pairing: { confirmPerMinute: 100 },
+    });
+    let now = 1_000_000;
+    const sp = fakeSpawn();
+    const k = new KeepAwake({ platform: "darwin", spawn: sp.fn, pid: 1, log: svc.app.log, now: () => now });
+    k.update(true);
+    now += 3 * 3600_000;
+    sp.children[0]!.emit("exit", 3, null); // after a long run: logged and started again
+    now += 2_000;
+    sp.children[1]!.emit("exit", 4, null); // at once: logged and held
+    const stopped = lines.filter((l) => l.includes("keeping the Mac awake stopped")).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(stopped).toHaveLength(2);
+    expect(stopped[0]).toMatchObject({ errCode: 3, signal: null });
+    expect(stopped[1]).toMatchObject({ errCode: 4, signal: null });
+    for (const o of stopped) expect(o).not.toHaveProperty("code");
+  });
 });
