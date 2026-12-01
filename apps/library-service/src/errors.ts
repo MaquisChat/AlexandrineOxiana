@@ -231,6 +231,14 @@ export function toApiError(err: unknown): ApiError {
   return new ApiError(500, "INTERNAL", "Something went wrong. Nothing was changed by this request unless it says otherwise.");
 }
 
+/**
+ * A failure as a live event tells it (FR-652, R96): what a route answers for the same failure, its code and a
+ * sentence a person can read (an unknown error: the general sentence), never the error's name, message or stack.
+ */
+export function eventError(err: unknown, roots: Iterable<string>): ErrorBody["error"] {
+  return errorBody(toApiError(err), roots).error;
+}
+
 /** The response body for an error, scrubbed of absolute paths (library-relative inside `roots`). */
 export function errorBody(e: ApiError, roots: Iterable<string>): ErrorBody {
   const rs = [...roots];

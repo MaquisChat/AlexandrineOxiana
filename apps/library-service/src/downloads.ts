@@ -34,6 +34,7 @@ import {
   InvalidInputError,
   WorkerUnavailableError,
   checkCaptureAllowed,
+  errorName,
   plainReason,
   setRunState,
   createDownloadRuns,
@@ -357,7 +358,7 @@ export class DownloadRunner {
       state.events.publish("capture.progress", { queueId: h.runId, projectId: pid, finished: true, report: h.report } satisfies CaptureQueueProgressEvent);
     } else if (failure !== undefined) {
       state.captureQueues.finish(h.runId, { error: failure });
-      state.events.publish("capture.progress", { queueId: h.runId, projectId: pid, finished: true, error: state.describe(failure) } satisfies CaptureQueueProgressEvent);
+      state.events.publish("capture.progress", { queueId: h.runId, projectId: pid, finished: true, error: errorName(failure) } satisfies CaptureQueueProgressEvent);
     } else {
       // Stopped while it waited its turn: nothing was asked of the platform.
       state.captureQueues.finish(h.runId, {});

@@ -219,7 +219,7 @@ export interface CaptureProfileReport extends CaptureRunReport {
 /**
  * A `capture.progress` event of a queue: after each item (`done`, `total`, `outcome`), and at its
  * end (`finished: true`, with a profile run's `report`, or `error` when the queue stopped as a
- * whole: the error's kind and message, which are never shown).
+ * whole: the kind of error only, never its message (FR-652)).
  */
 export interface CaptureQueueProgressEvent {
   queueId: string;

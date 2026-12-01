@@ -95,7 +95,8 @@ function reportOf(r: ProfileCaptureReport): CaptureRunReport {
   return out;
 }
 
-function errorName(err: unknown): string {
+/** The kind of error only (its class name), never its message: what a queue's record keeps, and what its live end says (FR-652). */
+export function errorName(err: unknown): string {
   if (err instanceof Error) return /^\w{1,64}$/.test(err.name) ? err.name : "Error";
   if (typeof err === "string") return /^(\w{1,64})/.exec(err)?.[1] ?? "Error";
   return "Error";
