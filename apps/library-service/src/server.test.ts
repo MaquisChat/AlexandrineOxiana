@@ -3234,6 +3234,33 @@ describe("FR-736: an interrupted change whose undo is not complete, as the servi
     expect(integrity.filter((w) => w.projectId === pid).map((w) => w.kind)).toEqual(["interrupted-change-closed"]);
     expect((await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } })).status).toBe(200);
   });
+
+  it("FR-701 (i): a change whose own undo fails in the running app: the warning reaches the main screen at once, and the refusal of a later write points to it", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await svc.state.idle();
+    const states: Array<{ integrityWarnings: Array<{ kind: string; projectId?: string; state?: string }> }> = [];
+    svc.state.events.subscribe((e) => {
+      if (e.type === "library.state") states.push(e.data as (typeof states)[number]);
+    });
+    // The change fails at its audit entry, and the undo of what it had appended fails too.
+    repoSeams.failAuditAppendFor = pid;
+    repoSeams.failUndo = "append";
+    try {
+      expect((await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } })).status).toBe(500);
+    } finally {
+      repoSeams.failAuditAppendFor = undefined;
+      repoSeams.failUndo = undefined;
+    }
+    await svc.state.idle();
+    // The banner follows the event stream: the library's state is published with the warning and its state.
+    expect(states.at(-1)?.integrityWarnings.find((w) => w.kind === "rolled-back-incomplete-write")).toMatchObject({ projectId: pid, state: "try-again" });
+    const integrity = (await call({ url: "/libraries/integrity" })).json.integrityWarnings as Array<Record<string, unknown>>;
+    expect(integrity.find((w) => w.kind === "rolled-back-incomplete-write")).toMatchObject({ projectId: pid, state: "try-again" });
+    const write = await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } });
+    expect([write.status, write.json.error.message]).toEqual([409, "This project takes no changes until an interrupted change is resolved. The warning on the library's main screen says what to do."]);
+    expect((await call({ url: "/libraries/pending-writes" })).json.pendingWrites).toEqual([expect.objectContaining({ projectId: pid, rollback: "try-again" })]);
+  });
 });
 
 describe("R530: a change resolved while its audit log does not match this computer's record, as the service says it", () => {

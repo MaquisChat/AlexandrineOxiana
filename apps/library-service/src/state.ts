@@ -2189,9 +2189,27 @@ export class ServiceState {
     return w.map((x) => (x.reason ? { ...x, reason: scrubPaths(x.reason, this.roots) } : x));
   }
 
+  /**
+   * FR-701 (i): the open library's integrity warnings as last published. A change whose own undo fails during a request
+   * raises its warning in the engine while the request fails; `publishIfWarningsChanged` then publishes the state, so the
+   * main screen's banner (which follows `library.state`) shows the warning that the refusal of every later write points to.
+   */
+  private publishedWarnings = "";
+
+  private warningsMark(s: Session): string {
+    return s.repo.integrityWarnings.map((w) => [w.projectId, w.kind, w.rollback ?? "", w.keptId ?? "", w.detail].join("\u0000")).join("\n");
+  }
+
+  /** FR-701 (i): publishes the library's state when its integrity warnings changed since it was last published. */
+  publishIfWarningsChanged(): void {
+    const s = this.session;
+    if (s && this.warningsMark(s) !== this.publishedWarnings) this.publishState();
+  }
+
   /** Recomputes the project warnings, then sends `library.state`. */
   publishState(): void {
     const s = this.session;
+    this.publishedWarnings = s ? this.warningsMark(s) : "";
     if (!s) {
       this.cachedProjectWarnings = {};
       this.cachedBackupFailures = {};
