@@ -148,3 +148,118 @@ None were changed in what they assert. `in-library.test.ts` gained a `stat` fiel
 - typecheck @ao/core: clean; typecheck @ao/library: clean
 
 No permission check refused anything. I created no scratch files.
+
+## Fix round (R766)
+
+A fresh implementer took over the branch at 839f8ef. Each finding mended follows the coordinator's ruling. There is one commit per finding, nothing is pushed, and `git status --short` is empty.
+
+| Commit | Finding |
+|---|---|
+| 640e990 | I1: the part ways of agreeing come before the numbers |
+| 5f6af41 | M1: "Vol.II" glued, and digits of every script |
+| a336974 | M2: a roman numeral after a volume word only from I to XXXIX |
+| 822592f | M3: a test for the identifier lookup |
+| 73fd7b0 | M4: the @comment line after the unreadable reason |
+| (none) | M5 accepted; M6 not built (more than one call); M7 accepted |
+
+### I1: numbers differ, but one title is a part of the other
+- **Change:** `packages/library/src/import/resolve.ts:148-153` `embeddedAgainstReference`. The line that returned "other" for every pair at or above 0.9 whose numbers differ is removed. Such a pair now goes on to the R410 part ways (the title without its subtitle, a run of real words, the reference without the subtitle). It is "other" (a conflict) only when none of them holds. The `TITLE_AGREE` import, now unused, is gone.
+- **Existing test changed:** in `resolve-titles.test.ts`, the test "an embedded title with another volume than the reference manager's is a conflict, not the same title" has a `cut` sub-case: the bare title against "…, Volume 1". It is now "part": it agrees (`expectAgrees`) and is not recorded (title evidence is `["zotero"]` only). Before, it was a conflict. The ruling asked for this change.
+- **New tests** (`resolve-titles.test.ts`, describe "FR-695"):
+  - The review's table, rows that must agree, through `resolveItem` with a Zotero record:
+    - "The Making of the Modern Commonwealth: 1945–1965" against the same without the dates (0.909);
+    - "The Making of the Commonwealth: 1945–1965" (0.889);
+    - "World Development Report 2019" against "World Development Report" (0.857);
+    - "Annual Report on Migration and International Protection Statistics 2018" without the year (0.941).
+    
+    Each agrees and is not recorded. **Failed first:** rows 1 and 4 (the two at or above 0.9) were conflicts. Rows 2 and 3 passed before and are guards.
+  - The table's row that **stays a conflict:** "World Development Report 2019: The Changing Nature of Work" against "World Development Report: The Changing Nature of Work". The year sits inside the title, so the embedded title is not a prefix of the reference, not a run of whole words in it, and not the reference without its subtitle. No part way holds and the numbers differ.
+  - At or above 0.9, numbers differ, neither title a part of the other: a conflict. The pairs are "…Northern Provinces, Report 2019" against "…, Report 2020", and "…, Volume 2" against "…, Volume 1". This guards the new path; it passed before and after.
+- **What the researcher sees:** no sentence changes. The five reviewed pairs are back to how they were before this batch: four agree, and the fifth was a conflict before and still is.
+
+### M1: numbers written in other ways
+- **(a) A volume word glued to its numeral.** `packages/core/src/verify/evidence.ts:84` `GLUED_VOLUME_WORD`, used at `:115`, adds a space after a volume word that is followed directly by a full stop and a letter or digit. This happens on the original text, before `normalizeTitle`. So "Vol.II" is read as "Vol. II" and "No.three" as "No. three".
+- **(b) Digits of every script.** `evidence.ts:119` matches `\p{Nd}+`, and `digitValue` (`:87`) reads each digit by its value. Unicode's decimal digits come in runs of ten, each starting at zero, so the value is the digit's distance from the start of its run, modulo 10. "Has a digit" (`:120`) is `\p{Nd}` too.
+- **Tests** (`verify.test.ts`), each **seen failing first:**
+  - "R766 (M1 a)": these pairs differ: "Vol.II" / "Vol.III", "No.3" / "No.4", "pt.1" / "pt.2", "Pt.IV" / "Pt.VI". These agree: "Vol.II" / "Vol.2" and "Vol.II" / "VOL.II". `titleNumbers("Vol.II, No.three, pt.iv")` is ["2","3","4"]. The test failed first on "Vol.II" / "Vol.III".
+  - "R766 (M1 b)": "٢٠١٩" / "٢٠٢٠", "२०१९" / "२०२०" and "٢٠١٩" / "2020" differ. "٢٠١٩" / "2019", "२०१९" / "2019" and "٢٠١٩" / "२०१९" agree. Bengali "০০৭" is 7. The test failed first because `titleNumbers("Report ٢٠١٩")` returned [].
+
+### M2: words read as roman numerals
+- **Change:** `evidence.ts:80-82`. After a volume word, a roman numeral counts only when it is well formed, from I to XXXIX, using the letters i, v and x only (`/^x{0,3}(?:ix|iv|v?i{0,3})$/`). The doc comment at `:108` says so.
+- **Test** "R766 (M2)" (`verify.test.ts`), **seen failing first** ("parte di" read as 501):
+  - "…, parte di un progetto comune" has no numbers;
+  - "Part Mix and Vol. CD and Book Dim and No. Mi" has none;
+  - "parte di …" on both sides agrees, and with "parte" on one side only it agrees too;
+  - "Part IV, Volume XXXIX, Book ix" gives 4, 39, 9;
+  - "Part IV" / "Part VI" still do not agree.
+- **Accepted:** "Volume XL" is NOT read as a number (`titleNumbers("Volume XL")` is []). The test pins this.
+
+### M3: a test for the identifier lookup
+- **New test** in `resolve-titles.test.ts`: "R766 (M3): an identifier from the text whose work is the next volume is a title conflict; the file keeps its own values".
+  - The PDF has the embedded title "…, Volume 1" and "doi:10.5555/v2" in its text. The OpenAlex DOI lookup (MockAgent) answers "…, Volume 2".
+  - Expected: `titleConflict` true, the title still "…, Volume 1", no DOI taken, needs-review, confidence below auto-accept.
+- **Proved:** I reverted `resolve.ts:502` and `:508` to plain `titleSimilarity(...) >= 0.9`. The test failed with `expected false to be true`, on `titleConflict`: the pair had become a near match. I restored the file with `git checkout -- packages/library/src/import/resolve.ts`. No product code changed.
+
+### M4: an export whose only entries are inside a @comment
+- **Change:** `packages/library/src/import/refman.ts:462-463`. When an export has no readable reference, the unreadable reason is the reason followed by the parser's notes, joined by a space. Only the BibTeX parser gives such notes; RIS, CSL-JSON and Zotero RDF ignore the callback.
+- **Where it is shown:** wherever an unreadable reason appears.
+  - The dry run's `unreadable[].reason`. The screen `StepScan.tsx` shows it, but the interface is not mine.
+  - The batch report's `failures[].reason`: report.json and report.md, and `StepReport.tsx`.
+  - The command line: the dry run's `  <path>: <reason>` line, and the import's `  failed  <item>: <reason>`.
+
+  In this case the note is no longer a separate `notes` line, so it is not said twice.
+- **Tests,** each **seen failing first:**
+  - `refman.test.ts` "R766 (M4)…": through the Bulk Import engine, the dry run's reason, the dry run's notes empty, and the batch report's failure reason. The singular form is checked in the dry run.
+  - `apps/cli/src/cli.test.ts` "R766 (M4)…": the dry run's printed line, and the import's `failed` line.
+- **New sentences a researcher sees,** word for word:
+  - "The export file contains no references that could be read, so nothing was imported from it. N lines inside a @comment look like entries; they were not imported."
+  - "The export file contains no references that could be read, so nothing was imported from it. 1 line inside a @comment looks like an entry; it was not imported."
+
+### M5: accepted, not changed
+See known limits.
+
+### M6: not built (it is more than one call)
+The export reader does not turn LaTeX into text at one point for all fields:
+- `bibText` (`refman.ts:804`, `clean(latexToText(cap(v)))`) is applied field by field (`bibFields`, `:909`): title, container, publisher, the biblio fields and keywords.
+- The DOI, ISBN, ISSN and URL are read raw.
+- Names go through `bibName` (`:876`), which splits at " and " outside braces before decoding each part.
+
+The sidecar applies one cleaning to every field (`sidecar.ts`, `clean(cap(value).replace(/[{}]/gu, ""))`), the DOI included. Putting `latexToText` there would decode the DOI and ISBN as well: "--" becomes a dash and "~" a space. These are not "the same fields".
+
+Doing it rightly would need three things:
+- a raw read for doi and isbn, and the decoded read for the other fields (two getters);
+- names decoded per part after the split;
+- an import of `latexToText` from `refman.ts` into `sidecar.ts`, which is a cycle, since `refman.ts` imports `sidecar.ts`. The function would better move to `bib-blocks.ts`.
+
+No sidecar test changed.
+
+### M7: accepted
+Nothing added.
+
+### Existing tests changed
+- `resolve-titles.test.ts`, "an embedded title with another volume than the reference manager's is a conflict, not the same title": the `cut` sub-case went from conflict to "part" (agrees, not recorded), as R766 I1 rules.
+
+No other existing assertion changed.
+
+### Known limits
+- **M5:** a quoted value with an unbalanced "{" (`title = "A { B",`) is not valid BibTeX. The one scanner reads it as the export reader does: the next field is swallowed, and the eof doubt is given. Separately, and as before this batch, a quoted value never closed and followed by "}" loses the fields after it with no doubt.
+- **M1 a:** the split needs the full stop ("Vol.II"). A volume word glued with no full stop ("VolII", "No3" works through its digit) is not split, because "voli", "noi" and "nov" are words.
+- **M2:** roman numerals from XL upwards after a volume word are not numbers ("Volume XL" against "Volume XLI" is decided by similarity alone), as R766 accepts.
+- Similarity itself is unchanged. "٢٠١٩" and "2019" are different words to `titleSimilarity`, so a short title written both ways can fall below 0.9 on similarity alone.
+
+### Runs (single files, `nice -n 10`, at 73fd7b0; load average about 12 on 4 cores)
+- @ao/core `src/verify/verify.test.ts`: Tests 117 passed (117)
+- @ao/core `src/import/import.test.ts`: Tests 30 passed (30)
+- @ao/library `src/import/resolve-titles.test.ts`: Tests 35 passed (35)
+- @ao/library `src/import/sidecar.test.ts`: Tests 19 passed (19)
+- @ao/library `src/import/in-library.test.ts`: Tests 34 passed (34)
+- @ao/library `src/import/bulk/bulk.test.ts`: Tests 103 passed (103)
+- @ao/library `src/import/refman.test.ts`: Tests 4 failed | 144 passed (148).
+  - The 4 failures are only the timing tests "linear parsing… < 1 s", at 1.1 to 2.2 s: BibTeX unterminated, BibTeX many entries, RIS many records, Zotero RDF many items.
+  - Re-run alone (`-t "linear parsing"`), the same 4 fail at load average 12, and RIS and RDF are code I did not touch. The review saw the same failures on base 7a7125e.
+  - The change in `refman.ts` runs only after parsing, so it is the machine, not the change. Every other test in the file passes, the new M4 test included.
+- @ao/library-service `src/project-recheck.test.ts`: Tests 5 passed (5)
+- @ao/cli `src/cli.test.ts`: Tests 43 passed (43)
+- typecheck @ao/core, @ao/library, @ao/cli: clean
+
+No permission check refused anything. One scratch file, `m2-block.txt`, was used in my own session scratchpad (not a shared folder) and removed by its exact name.
