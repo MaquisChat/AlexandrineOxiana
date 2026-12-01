@@ -1,7 +1,7 @@
 import { blank } from "../blank.js";
 import type { Provenance } from "../model/source.js";
 import { effectivePolicy } from "./merge.js";
-import { ACQUIRE_METHODS, ENCRYPTION_LEVELS, LOCATION_LEVELS, PROCESSING_OPS, RESIDENCY_KINDS, type GovernanceConfig, type ProcessingOp, type ResidencyKind } from "./schema.js";
+import { ACQUIRE_METHODS, ENCRYPTION_LEVELS, LOCATION_LEVELS, PROCESSING_OPS, RESIDENCY_KINDS, storageWords, type GovernanceConfig, type ProcessingOp, type ResidencyKind } from "./schema.js";
 
 /** `close-change` (R509, FR-736): closing, as it is, an interrupted change whose undo can never complete; deletes nothing. */
 export type PolicyAction =
@@ -300,16 +300,6 @@ function move(p: GovernanceConfig, req: PolicyRequest, warnings: string[]): Poli
   return allow(warnings);
 }
 
-/** Plain words for a kind of storage, in refusal reasons. */
-const STORAGE_WORDS: Record<ResidencyKind, string> = {
-  device: "this computer's disk",
-  removable: "a removable drive",
-  network: "a network drive",
-  cloud_folder: "a cloud-synced folder",
-  own_server: "your own server",
-  cloud: "a cloud service",
-};
-const storageWords = (kind: string): string => (Object.hasOwn(STORAGE_WORDS, kind) ? STORAGE_WORDS[kind as ResidencyKind] : `storage of kind "${kind}"`);
 const onOrIn = (kind: string): string => `${kind === "cloud_folder" ? "in" : "on"} ${storageWords(kind)}`;
 
 /** The words of a refusal for a full copy of a project kept where the library lives (a backup, a restore). */
