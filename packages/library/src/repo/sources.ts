@@ -1,6 +1,6 @@
 /** Sources: create (capture + store), read, update, delete; source.json / source.json.enc and manifest.json. */
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
@@ -26,6 +26,7 @@ import {
   type PendingProxy,
 } from "@ao/core";
 import { GovernanceViolationError, ImmutableProvenanceError, NotFoundError } from "./errors.js";
+import { hashSource } from "../fs/atomic.js";
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type MutateRequest, type Tx } from "./mutate.js";
 import { readFullData, writeProjectData } from "./projects.js";
@@ -451,14 +452,9 @@ async function noteFolder(dir: string, name: string): Promise<void> {
   c.mtimeMs = st.mtimeMs;
 }
 
-async function sha256File(path: string): Promise<{ sha256: string; bytes: number }> {
-  const h = createHash("sha256");
-  let bytes = 0;
-  for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) {
-    h.update(chunk);
-    bytes += chunk.length;
-  }
-  return { sha256: h.digest("hex"), bytes };
+/** The SHA-256 and byte count of a file; with a stop, given up as `hashSource` says (FR-780). */
+function sha256File(path: string, opts?: { stop?: AbortSignal; rule?: "at-once" | "when-stalled" }): Promise<{ sha256: string; bytes: number }> {
+  return hashSource(path, opts);
 }
 
 /** The policy requests creating a source evaluates: its capture method (unless pre-authorized) and `store`. */
@@ -617,7 +613,8 @@ async function writeNewSource(
         throw new Error("This file cannot be linked from where it is (another drive than the library); copy it instead");
       }
       if (rel === ".tmp" || rel.startsWith(".tmp/")) throw new Error("Files in the library's work folder cannot be linked");
-      content = await sha256File(abs);
+      // FR-780: a linked file is read inside the change: given up under a stop once it has given nothing for the limit.
+      content = await sha256File(abs, { stop: tx.sourceStop(), rule: "when-stalled" });
       linked = { absolutePath: abs, libraryRelativePath: rel };
     } else {
       if (f.encrypted && !tx.encrypted) throw new TypeError("an encrypted input file needs an encrypted project");
@@ -960,7 +957,8 @@ export async function relinkLinkedAsset(
       // Re-check inside the mutation: the file may have changed since the caller matched it.
       const abs = core.abs(libraryRelativePath);
       const fst = await fsp.lstat(abs).catch(() => null);
-      if (!fst?.isFile() || (await sha256File(abs)).sha256 !== before.sha256) throw new LinkedContentChangedError(libraryRelativePath);
+      // FR-780 (R717): read inside the change, so given up under a stop once the file has given nothing for the limit.
+      if (!fst?.isFile() || (await sha256File(abs, { stop: tx.sourceStop(), rule: "when-stalled" })).sha256 !== before.sha256) throw new LinkedContentChangedError(libraryRelativePath);
       const after: Asset = {
         ...before,
         path: libraryRelativePath,

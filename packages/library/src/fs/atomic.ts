@@ -10,6 +10,7 @@ import { createReadStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Transform, type Readable } from "node:stream";
+import { SourceAbandonedError, abandonable, noteAbandonedRead, stallWatch, stallable } from "./source-stop.js";
 
 const TEMP_PATTERN = /\.tmp-[0-9a-f]+$/;
 const TEMP_MAX_AGE_MS = 60 * 60 * 1000;
@@ -197,6 +198,13 @@ export interface CopyOptions {
   noFollow?: boolean;
   /** POSIX permission bits for `dest`, e.g. 0o600. Ignored on Windows. */
   mode?: number;
+  /**
+   * FR-780 (R715): a stop asked of the change this copy is made for (a lock, the library's close, the caller's own).
+   * Once it has aborted (or when it already has), the copy is given up — SourceAbandonedError, the temporary file
+   * removed — only when the source has given nothing for SOURCE_STALL_MS; every chunk re-arms the limit, so a copy
+   * that keeps answering, however slowly, finishes. Without an abort there is no limit at all.
+   */
+  stop?: AbortSignal;
 }
 
 /**
@@ -215,16 +223,24 @@ export async function copyFileAtomic(
   // there lets that error arrive with no listener — an uncaught exception, which stops the service — and leaves the
   // copy waiting for ever on a stream that is already dead. So both files are opened and the mode applied first.
   const tmp = tempPathFor(dest);
-  // With noFollow, the source is opened first, without following a link at its path (ELOOP).
+  const stop = opts.stop;
+  // With noFollow, the source is opened first, without following a link at its path (ELOOP). The open is a read of the
+  // source: given up under a stop that has run out its limit, and a handle that arrives late is closed (FR-780).
   const nf = opts.noFollow ? fs.constants.O_NOFOLLOW : undefined;
-  const srcFh = nf ? await fsp.open(src, fs.constants.O_RDONLY | nf) : undefined;
+  const srcFh = nf ? await stallable(stop, "open", src, () => fsp.open(src, fs.constants.O_RDONLY | nf), { onLate: (h) => h.close() }) : undefined;
+  /** Set once the copy has been given up (FR-780): the source handle's close is then started and never awaited. */
+  let abandoned: SourceAbandonedError | undefined;
   let fh: fsp.FileHandle | undefined;
   try {
     fh = await fsp.open(tmp, "wx", opts.mode);
     await applyMode(fh, opts.mode);
+    // The test seam of a held copy (R47), here so that a temporary file exists when it is given up.
+    await stallable(stop, "copy", src, async () => {});
   } catch (err) {
+    if (err instanceof SourceAbandonedError) abandoned = err;
     await fh?.close().catch(() => {});
-    await srcFh?.close().catch(() => {});
+    if (abandoned) void srcFh?.close().catch(() => {});
+    else await srcFh?.close().catch(() => {});
     if (fh) await removeQuietly(tmp); // a failed exclusive open made no temp file (it may be another's)
     throw err;
   }
@@ -232,8 +248,20 @@ export async function copyFileAtomic(
   /** Of the bytes as written to `dest` (after `transform`), in the same pass (R519 (2)): differs from `hash` when encrypting. */
   const stored = createHash("sha256");
   let bytes = 0;
+  // FR-780: the stall limit, armed only once `stop` has aborted, re-armed by every chunk the source gives (and by every
+  // write of ours, so that a slow library disk holding the source back is not taken for a source that stopped).
+  const watch = stallWatch(stop, () => {
+    abandoned = new SourceAbandonedError(stop!.reason, "copy");
+    // A destroyed read stream does not end while its read is in flight (it closes its descriptor when that read
+    // returns), so the copy's own streams are destroyed: the `for await` below rejects at once.
+    const r = raw;
+    noteAbandonedRead(src, r ? new Promise<void>((done) => (r.closed ? done() : r.once("close", () => done()))) : Promise.resolve());
+    hasher.destroy(abandoned);
+    out.destroy(abandoned);
+  });
   const hasher = new Transform({
     transform(chunk: Buffer, _enc, cb) {
+      watch.progress();
       hash.update(chunk);
       bytes += chunk.length;
       cb(null, chunk);
@@ -256,28 +284,88 @@ export async function copyFileAtomic(
     out = opts.transform ? opts.transform(hashed) : hashed;
     if (out !== hashed) hashed.on("error", (err) => out.destroy(err));
     for await (const chunk of out as AsyncIterable<Uint8Array>) {
+      if (abandoned) throw abandoned;
       stored.update(chunk);
       for (let off = 0; off < chunk.length; ) {
         off += (await fh.write(chunk, off)).bytesWritten;
       }
+      watch.progress();
     }
+    if (abandoned) throw abandoned;
     if (!hasher.writableFinished) {
       throw new Error("copyFileAtomic: transform did not consume the whole source");
     }
+    watch.dispose();
     await fh.sync();
     await fh.close();
     fh = undefined;
     await commit(tmp, dest);
     return { sha256: hash.digest("hex"), bytes, storedSha256: stored.digest("hex") };
   } catch (err) {
+    watch.dispose();
     raw?.destroy();
     source?.destroy();
     hasher.destroy();
     out.destroy();
     await fh?.close().catch(() => {});
-    await srcFh?.close().catch(() => {});
+    // A source handle with a read in flight closes only once that read returns: when the copy was given up, its close
+    // is started and not awaited (the read may never answer).
+    if (abandoned) void srcFh?.close().catch(() => {});
+    else await srcFh?.close().catch(() => {});
     await removeQuietly(tmp);
-    throw err;
+    throw abandoned ?? err;
+  }
+}
+
+/**
+ * The SHA-256 and byte count of a source file (FR-780, R715). With a `stop`: "at-once" (the default) gives the read up
+ * as soon as the stop aborts; "when-stalled" (inside a change) only once the stop has aborted and the file has given
+ * nothing for SOURCE_STALL_MS, every chunk re-arming the limit. Given up, the stream is destroyed (its descriptor
+ * closes when the read in flight returns) and the read stays registered until then.
+ */
+export async function hashSource(path: string, opts: { stop?: AbortSignal; rule?: "at-once" | "when-stalled" } = {}): Promise<{ sha256: string; bytes: number }> {
+  const { stop } = opts;
+  if (!stop) return hashStream(path);
+  if ((opts.rule ?? "at-once") === "at-once") {
+    let stream: fs.ReadStream | undefined;
+    return abandonable(stop, "hash", path, () => hashStream(path, undefined, (s) => (stream = s)), { onAbandon: () => stream?.destroy() });
+  }
+  await stallable(stop, "hash", path, async () => {}); // the test seam of a held hash (R47)
+  return hashStream(path, stop);
+}
+
+async function hashStream(path: string, stop?: AbortSignal, made?: (s: fs.ReadStream) => void): Promise<{ sha256: string; bytes: number }> {
+  const h = createHash("sha256");
+  let bytes = 0;
+  const stream = createReadStream(path);
+  made?.(stream);
+  let abandoned: SourceAbandonedError | undefined;
+  let giveUp!: (e: SourceAbandonedError) => void;
+  const givenUp = new Promise<never>((_, reject) => (giveUp = reject));
+  givenUp.catch(() => {});
+  const watch = stallWatch(stop, () => {
+    abandoned = new SourceAbandonedError(stop!.reason, "hash");
+    const closed = new Promise<void>((done) => (stream.closed ? done() : stream.once("close", () => done())));
+    noteAbandonedRead(path, closed);
+    stream.destroy();
+    giveUp(abandoned);
+  });
+  const run = (async () => {
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      watch.progress();
+      h.update(chunk);
+      bytes += chunk.length;
+    }
+    return { sha256: h.digest("hex"), bytes };
+  })();
+  try {
+    if (!stop) return await run;
+    run.catch(() => {});
+    const r = await Promise.race([run, givenUp]);
+    if (abandoned) throw abandoned;
+    return r;
+  } finally {
+    watch.dispose();
   }
 }
 

@@ -3,8 +3,7 @@
  * (R83), the legal-basis category of user files, duplicate keys, the review entry of a resolved
  * item and the item's provenance. Both callers create, merge and queue items under these rules.
  */
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { hashSource } from "../fs/atomic.js";
 import { nonBlank, primary, type DupKey, type PolicyDecision, type PolicyRequest, type Provenance, type SourceFile } from "@ao/core";
 import { LOOKUP_WAITING_TEXT } from "@ao/shared";
 import type { ReviewInput } from "../repo/review.js";
@@ -52,10 +51,13 @@ export const ITEM_REASONS = {
   waiting: LOOKUP_WAITING_TEXT,
 };
 
-export async function sha256File(path: string): Promise<string> {
-  const h = createHash("sha256");
-  for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) h.update(chunk);
-  return h.digest("hex");
+/**
+ * The SHA-256 (hex) of a file. FR-780 (R715): with a `stop`, a read that stops answering is given up — at once
+ * ("at-once", the default: before a change) or once it has given nothing for SOURCE_STALL_MS after the stop
+ * ("when-stalled": inside a change) — with SourceAbandonedError (see `hashSource`).
+ */
+export async function sha256File(path: string, opts?: { stop?: AbortSignal; rule?: "at-once" | "when-stalled" }): Promise<string> {
+  return (await hashSource(path, opts)).sha256;
 }
 
 /** Projects whose legacy `manual_upload` legal-basis key was already reported. */

@@ -140,6 +140,12 @@ export interface ProjectState {
 /** One turn of a repo's write queue. */
 interface Turn {
   readonly core: RepoCore;
+  /**
+   * FR-780 (R715): the turn's own stop, aborted when a lock of any project or the library's close waits for this turn
+   * (`askRunningTurnToEnd`). A copy of a source inside the change is then given up if its source stops answering
+   * (`Tx.sourceStop`); a change that answers is never cut. A new one per turn: a stop never reaches the next turn.
+   */
+  readonly stop: AbortController;
 }
 /**
  * The write-queue turn the current code runs in, if any. A timer or callback started inside a turn carries the
@@ -229,7 +235,30 @@ export class RepoCore {
     this.auditSegmentSize = opts.auditSegmentSize;
     // FR-749 (R546 1, R247 d): the handle's close() waits for the change in its store turn before the lock goes; the
     // turns still waiting are refused as they come up (`enqueue`), so the queue empties without writing.
-    onClose(library, { drain: () => this.whenIdle(), holdsTurn: () => this.inRunningTurn() });
+    // FR-780 (R715): the close first asks the change in its turn to end — only a copy whose source stopped answering
+    // is then given up (after SOURCE_STALL_MS without a chunk); any other change finishes as before.
+    onClose(library, {
+      drain: () => {
+        this.askRunningTurnToEnd(new LibraryClosedError());
+        return this.whenIdle();
+      },
+      holdsTurn: () => this.inRunningTurn(),
+    });
+  }
+
+  /** FR-780 (R715): the stop of the write-queue turn the caller runs in (none outside a turn of this repo). */
+  turnStop(): AbortSignal | undefined {
+    const t = inTurn.getStore();
+    return t !== undefined && t.core === this ? t.stop.signal : undefined;
+  }
+
+  /**
+   * FR-780 (R715): a lock (of any project: the queue is library-wide) or the library's close waits for the running turn;
+   * its stop is aborted with `reason`, which arms the stall limit of a source read inside its change. No-op when idle.
+   */
+  askRunningTurnToEnd(reason: Error): void {
+    // R717 (accepted): an AbortController keeps the FIRST reason it was given; a later lock or close leaves it as it is.
+    this.running?.stop.abort(reason);
   }
 
   /** Resolves when no turn is running or waiting. */
@@ -312,7 +341,7 @@ export class RepoCore {
           this.startNext();
           return;
         }
-        const turn: Turn = { core: this };
+        const turn: Turn = { core: this, stop: new AbortController() };
         this.running = turn;
         let run: Promise<T>;
         try {
