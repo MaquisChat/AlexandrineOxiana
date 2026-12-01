@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import { bulkSpaceSeams, deviceDeps, folderAdapter, rememberedScanKeysOf, type BatchHandle, type Deps } from "@ao/library";
+import { bulkSpaceSeams, deviceDeps, folderAdapter, rememberedScanKeysOf, type BatchHandle, type Deps, type ImportSourceAdapter } from "@ao/library";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { findBatch, type BatchRecord } from "../../../packages/library/src/import/bulk/batch.js";
 import { createService, type LibraryService } from "./server.js";
@@ -163,6 +163,31 @@ async function pausedBatch(pid: string, src: { dir: string; approveOutside: { fo
   return h;
 }
 
+/**
+ * R716 M1, M2: a folder's adapter whose scan, once it has yielded every item (the folder fully read), waits at a gate
+ * before it ends: the dry run's next step is to remember the scan. Released when the test ends.
+ */
+function heldAtScanEnd(dir: string): { adapter: ImportSourceAdapter; ended: Promise<void>; release: () => void } {
+  const inner = folderAdapter(dir);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let end!: () => void;
+  const ended = new Promise<void>((r) => (end = r));
+  onTestFinished(() => release());
+  return {
+    adapter: {
+      ...inner,
+      async *scan(signal, ctx) {
+        yield* inner.scan(signal, ctx);
+        end();
+        await gate;
+      },
+    },
+    ended,
+    release,
+  };
+}
+
 describe("FR-781: at an encrypted project's lock, the import's remembered dry runs of it are dropped", () => {
   it("the scans of the locked project go, with its location and approved paths; another project's stay", async () => {
     await library();
@@ -189,7 +214,9 @@ describe("FR-781: at an encrypted project's lock, the import's remembered dry ru
     expect(rememberedScanKeysOf(a)).toEqual([]);
   });
 
-  it("a dry run whose scan ended just before the lock remembers nothing of it, and is refused as locked", async () => {
+  // R716 M1: renamed (it was "a dry run whose scan ended just before the lock remembers nothing of it, …"): its scan is
+  // remembered before the lock, so what it shows is the lock's purge of a scan in flight; the late store is the next test.
+  it("a dry run locked while it asks for the free room (its scan already remembered) is refused as locked and keeps nothing", async () => {
     await library();
     const a = await project("Sealed A", true);
     const srcA = await papers("Maria Lopez", 2);
@@ -211,6 +238,22 @@ describe("FR-781: at an encrypted project's lock, the import's remembered dry ru
     const r = await pending;
     expect(r.status, r.body).toBe(423);
     expect(r.json.error.reason).toBe("The project is locked. Unlock it, then try again.");
+    expect(rememberedScanKeysOf(a)).toEqual([]);
+  });
+
+  it("R716 M1: a dry run whose scan ends, then is held until after the lock, BEFORE it is remembered: nothing of it is remembered, and it is refused as locked", async () => {
+    await library();
+    const a = await project("Sealed A", true);
+    const srcA = await papers("Maria Lopez", 2);
+    const held = heldAtScanEnd(srcA.dir);
+    const pending = svc.state.session!.bulk!.dryRun(a, held.adapter, { approveOutside: srcA.approveOutside }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    await held.ended;
+    await lock(a);
+    held.release();
+    expect(await pending).toMatchObject({ name: "BatchRefusedError", kind: "locked", reason: "The project is locked. Unlock it, then try again." });
     expect(rememberedScanKeysOf(a)).toEqual([]);
   });
 
@@ -372,6 +415,23 @@ describe("R715: at a close of the library, its projects' remembered dry runs are
     expect((await call({ method: "POST", url: `/imports/${h.batchId}/resume` })).status).toBe(200);
     expect((await end).data.state).toBe("finished");
     expect(await sourceCount(c)).toBe(2 + 3);
+  });
+
+  it("R716 M2: a dry run that finishes after the library's close (held after its scan, before the remembering) remembers nothing", async () => {
+    await library();
+    const c = await project("Open C", false);
+    const srcC = await papers("Ana Silva", 2);
+    const held = heldAtScanEnd(srcC.dir);
+    const pending = svc.state.session!.bulk!.dryRun(c, held.adapter, { approveOutside: srcC.approveOutside }).then(
+      (summary) => ({ summary }),
+      (e: unknown) => ({ e }),
+    );
+    await held.ended;
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    held.release();
+    // Its summary is still answered (nothing of it is written); only the remembering is left out.
+    expect(await pending).toMatchObject({ summary: { items: 2, byType: { pdf: 2 }, unreadable: [], outsideFiles: [] } });
+    expect(rememberedScanKeysOf(c)).toEqual([]);
   });
 
   it("a move goes through the same close: nothing of the moved library's projects is remembered; at its new place a Start goes by the rule for none", async () => {
