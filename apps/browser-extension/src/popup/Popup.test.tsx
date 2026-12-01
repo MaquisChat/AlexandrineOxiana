@@ -858,10 +858,30 @@ describe("FR-673 (R397 g): a project whose rules the desktop app cannot read", (
     expect(button("Capture this page")).toBeDefined();
   });
 
-  it("the only project: named so, beside the line that no project allows capture", async () => {
+  const NONE_ALLOWS = "No project allows browser capture. Allow it in a project's rules in the desktop app.";
+
+  it("R745 7: every project that cannot be captured into has rules that cannot be read: each is named, and the general line is not shown", async () => {
     await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }] }));
-    expect(host.textContent).toContain("No project allows browser capture.");
     expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+    expect(host.textContent).not.toContain(NONE_ALLOWS);
+  });
+
+  it("R745 7: two such projects, and one that allows capture: each named, no general line", async () => {
+    await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }, { id: "p8", name: "Also broken", captureMethods: [], rulesUnreadable: true }, ...PROJECTS.projects] }));
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`, `Also broken: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+    expect(host.textContent).not.toContain(NONE_ALLOWS);
+  });
+
+  it("R745 7: one project's readable rules do not allow browser capture: the general line is shown beside the unreadable one's", async () => {
+    await mount(answers({ projects: [{ id: "p9", name: "Broken rules", captureMethods: [], rulesUnreadable: true }, { id: "p2", name: "No capture", captureMethods: ["manual_upload"] }] }));
+    expect(host.textContent).toContain(NONE_ALLOWS);
+    expect(notes()).toEqual([`Broken rules: ${CAPTURE_RULES_UNREADABLE_TEXT}`]);
+  });
+
+  it("R745 7: no project at all: the general line, as before", async () => {
+    await mount(answers({ projects: [] }));
+    expect(host.textContent).toContain(NONE_ALLOWS);
+    expect(notes()).toEqual([]);
   });
 
   it("readable rules: no such note", async () => {
