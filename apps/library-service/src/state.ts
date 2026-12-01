@@ -1181,7 +1181,9 @@ export class ServiceState {
     // `sourceWait` for a stream opened meanwhile). Nothing of it is logged.
     s.unsubscribe.push(
       s.repo.onSourceWait((w, ended) => {
-        if (this.session !== s) return; // closing: the close says it once (closeLibrary)
+        // Defensive only (R752 M1): `closeLibrary` unsubscribes this listener (with `s.unsubscribe`) before the engine's
+        // close can say anything more, and the close says "no wait" itself, once.
+        if (this.session !== s) return;
         this.events.publish("source.wait", { wait: w ? this.sourceWaitView(s, w) : null, ...(ended ? { ended } : {}) });
       }),
     );
@@ -2041,10 +2043,12 @@ export class ServiceState {
    * included) and the last name of the file's folder only — never the path, never the file's name. The folder is left
    * out while the project is encrypted and locked, or a lock of it is pending, and for a file inside the library's own
    * folder (a capture's or Zotero's own copy). Computed afresh each time from the engine's wait: the service keeps
-   * nothing of it, and nothing of it is logged.
+   * nothing of it, and nothing of it is logged. R752 M5: a wait whose project the list no longer has (it could vanish
+   * only if a project were taken out of the library while a change of it runs) is not said at all — no made-up name.
    */
-  private sourceWaitView(s: Session, w: SourceWait): SourceWaitView {
-    const project = s.repo.listProjects().find((p) => p.id === w.projectId)?.name ?? "a project";
+  private sourceWaitView(s: Session, w: SourceWait): SourceWaitView | null {
+    const project = s.repo.listProjects().find((p) => p.id === w.projectId)?.name;
+    if (project === undefined) return null;
     const view: SourceWaitView = { id: w.id, projectId: w.projectId, project, stopping: w.stopping };
     const folder = this.waitFolderShown(s, w) ? basename(dirname(w.path)) : "";
     return folder ? { ...view, folder } : view;
@@ -2052,10 +2056,14 @@ export class ServiceState {
 
   private waitFolderShown(s: Session, w: SourceWait): boolean {
     try {
-      if (!s.repo.isUnlocked(w.projectId) || s.repo.lockStopOf(w.projectId).aborted) return false;
+      // R752 I1, M4: a lock asked and pending counts as locked — inside the waiting change's turn (where the wait's timer
+      // runs) the key is still visible to `isUnlocked`. `lockPending` only reads (`lockStopOf` would create a stop).
+      if (!s.repo.isUnlocked(w.projectId) || s.repo.lockPending(w.projectId)) return false;
     } catch {
       return false; // the project is gone: nothing more is said of it
     }
+    // R752 M6: lexical, not through the real path. No case reaches a difference today: attach copies through the file's
+    // real path, and captures and Zotero copy by paths made from the library's root.
     const inside = (root: string) => {
       const rel = relative(resolvePath(root), resolvePath(w.path));
       return rel === "" || (rel.split(pathSep)[0] !== ".." && !isAbsolute(rel));

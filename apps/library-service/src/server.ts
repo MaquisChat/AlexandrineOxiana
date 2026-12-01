@@ -145,8 +145,18 @@ declare module "fastify" {
 const MOVE_DEVICE_TEXT = "While the library is being moved, this app changes nothing, not even its own settings or its list of paired browsers. Try again when the move has finished.";
 /** During a move: the optional tools on this computer (installed, updated, removed, or an install stopped). */
 const MOVE_TOOLS_TEXT = "While the library is being moved, this app installs, updates and removes no tools, and stops none being installed. Try again when the move has finished.";
-/** Requests that are not GETs but write nothing (no file, no setting, nothing in a library): not changes (R466 M4). */
-const WRITES_NOTHING = new Set(["POST /settings/your-library/derive", "POST /settings/your-library/test", "POST /settings/search-sources/:group/:id/test"]);
+/**
+ * Requests that are not GETs but write nothing (no file, no setting, nothing in a library): not changes (R466 M4).
+ * FR-783 (R752 M3): the two stops — "Stop waiting" and "Stop attaching" — only ask a change already running to end; a
+ * move waits for exactly such a change, so they are answered during a move too.
+ */
+const WRITES_NOTHING = new Set([
+  "POST /settings/your-library/derive",
+  "POST /settings/your-library/test",
+  "POST /settings/search-sources/:group/:id/test",
+  "POST /libraries/source-wait/stop",
+  "POST /projects/:id/attach/stop",
+]);
 
 const EXTENSION_ROUTES = new Set(["POST /capture/browser", "POST /capture/browser/links", "GET /projects", "POST /find/browser/waiting", "POST /find/browser/file/:ticket"]);
 /** The browser's file route as a preflight asks for it (R353 c). */

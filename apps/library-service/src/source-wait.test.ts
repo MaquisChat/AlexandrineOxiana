@@ -17,10 +17,11 @@
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { AsyncResource } from "node:async_hooks";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import { FOLDER_NOT_ANSWERING_TEXT, type SourceWaitView } from "@ao/shared";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { FOLDER_NOT_ANSWERING_TEXT, attachClosedSentence, type SourceWaitView } from "@ao/shared";
 import { deviceDeps, type Deps } from "@ao/library";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { SOURCE_STALL_MS, sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep, type WaitClock } from "../../../packages/library/src/fs/source-stop.js";
@@ -88,7 +89,11 @@ function manualClock(): SourceClock & { fire(): void; armed(): number; lastMs():
   };
 }
 
-/** A wait clock with virtual time: `advance(ms)` moves `now()` and runs every timer whose time has come, in order. */
+/**
+ * A wait clock with virtual time: `advance(ms)` moves `now()` and runs every timer whose time has come, in order, each in
+ * the async context it was armed in (as a real timer: inside a change's turn, the key of a project whose lock is pending
+ * is still visible there, R752 I1).
+ */
 function virtualWaitClock(): WaitClock & { advance(ms: number): void } {
   let now = 0;
   let n = 0;
@@ -96,7 +101,8 @@ function virtualWaitClock(): WaitClock & { advance(ms: number): void } {
   return {
     now: () => now,
     setTimeout(fn, ms) {
-      timers.set(++n, { at: now + ms, fn });
+      // As a real timer does, the callback runs in the async context it was armed in (the change's turn, R752 I1).
+      timers.set(++n, { at: now + ms, fn: AsyncResource.bind(fn) });
       return n;
     },
     clearTimeout(h) {
@@ -446,6 +452,59 @@ describe("the service says a change waits on a silent file (FR-783, R735)", () =
     expect(hold.released()).toBe(false);
   }, 60_000);
 
+  it("R752 I1: a lock asked before the silence: the wait begins with no folder", async () => {
+    await newLibrary();
+    const pid = await newProject("Sealed study", true);
+    const file = await pdf(FILE, "A sealed interview");
+    const early = await openStream();
+    expect((await early.next("library.state")).data).toMatchObject({ sourceWait: null });
+    const { hold, attaching } = await dropHeldAtCopy(pid, [file], file);
+    wclock.advance(1_000);
+    const lock = await call({ method: "POST", url: `/projects/${pid}/lock` });
+    expect(lock.status, lock.body).toBe(200);
+    expect(waits()).toEqual([]); // nothing silent yet
+    // The limit counts from the last answer (R735 1 a): 29 s remain; the wait clock reaches 30 s of silence first.
+    expect(clock.lastMs()).toBe(SOURCE_STALL_MS - 1_000);
+    wclock.advance(SOURCE_STALL_MS);
+    const view = lastWait()!.wait!;
+    expect(view).toEqual({ id: view.id, projectId: pid, project: "Sealed study", stopping: true });
+    const frame = await early.next("source.wait");
+    expect(frame.data).toEqual({ wait: view });
+    expect(frame.raw).not.toContain(FOLDER);
+    expect(stateWait()).toEqual(view);
+    // A stream opened now learns it, with no folder either.
+    const late = await openStream();
+    const first = await late.next("library.state");
+    expect(first.data.sourceWait).toEqual(view);
+    expect(first.raw).not.toContain(FOLDER);
+    for (const w of waits()) expect(JSON.stringify(w)).not.toContain(FOLDER);
+    clock.fire();
+    const att = await within(attaching, 20_000, "the attach to answer");
+    expect(att.json.items).toEqual([{ path: file, outcome: "failed", reason: LOCKED }]);
+    expect(lastWait()).toEqual({ wait: null, ended: "given-up" });
+    expect(hold.released()).toBe(false);
+  }, 60_000);
+
+  it("R752 M5: a wait whose project can no longer be found is not said at all (no made-up name)", async () => {
+    await newLibrary();
+    const pid = await newProject();
+    const file = await pdf(FILE, "An interview whose project went");
+    const { hold, attaching } = await dropHeldAtCopy(pid, [file], file);
+    const repo = svc!.state.session!.repo;
+    // The smallest seam: the project list no longer has it (as if it vanished mid-wait).
+    const gone = vi.spyOn(repo, "listProjects").mockReturnValue([]);
+    onTestFinished(() => gone.mockRestore());
+    wclock.advance(SOURCE_STALL_MS);
+    expect(repo.sourceWait()).toBeDefined();
+    expect(waits()).toEqual([{ wait: null }]);
+    expect(stateWait()).toBeNull();
+    expect(JSON.stringify(waits())).not.toContain("a project");
+    gone.mockRestore();
+    expect(stateWait()).toMatchObject({ projectId: pid, project: PROJECT });
+    hold.release();
+    await within(attaching, 30_000, "the attach");
+  }, 60_000);
+
   it("a file inside the library's folder is reported with no folder", async () => {
     const root = await newLibrary();
     const pid = await newProject();
@@ -560,6 +619,56 @@ describe("a drop that can be stopped (FR-783, R735 5)", () => {
     expect(svc!.state.session!.repo.listSourceIds(pid)).toEqual([]);
   }, 60_000);
 
+  it("R752 M3: both stop routes answer during a move as at any other time (they write nothing)", async () => {
+    await newLibrary();
+    const pid = await newProject();
+    const file = await pdf(FILE, "An interview during a move");
+    const attachId = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    const { attaching } = await dropHeldAtCopy(pid, [file], file, { attachId });
+    wclock.advance(SOURCE_STALL_MS);
+    const id = lastWait()!.wait!.id;
+    svc!.state.moving = true; // as the move sets it while it waits for the changes in flight
+    try {
+      for (const [url, body] of [
+        ["/libraries/source-wait/stop", { id: "no-such-wait" }],
+        [`/projects/${pid}/attach/stop`, { attachId: "ffffffffffffffffffffffffffffffff" }],
+      ] as const) {
+        const r = await call({ method: "POST", url, body });
+        expect(r.status, r.body).toBe(200);
+        expect(r.json).toEqual({ stopped: false });
+      }
+      const wait = await call({ method: "POST", url: "/libraries/source-wait/stop", body: { id } });
+      expect(wait.status, wait.body).toBe(200);
+      expect(wait.json).toEqual({ stopped: true });
+      const drop = await call({ method: "POST", url: `/projects/${pid}/attach/stop`, body: { attachId } });
+      expect(drop.status, drop.body).toBe(200);
+      expect(drop.json).toEqual({ stopped: true });
+    } finally {
+      svc!.state.moving = false;
+    }
+    clock.fire();
+    const att = await within(attaching, 20_000, "the attach to answer");
+    expect(att.json.items).toEqual([{ path: file, outcome: "failed", reason: FOLDER_NOT_ANSWERING_TEXT }]);
+  }, 60_000);
+
+  it("R752 M2: the library's close while file 1's hash is held, WITH an attachId: both files cancelled with the close's sentence, never without a reason", async () => {
+    await newLibrary();
+    const pid = await newProject();
+    const f1 = await pdf("one.pdf", "The first paper", "Desk");
+    const f2 = await pdf("two.pdf", "The second paper", "Desk");
+    const attachId = "1234567890abcdef1234567890abcdef";
+    const hold = holdAt("hash", f1);
+    const attaching = call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [f1, f2], attachId } });
+    await within(hold.reached, 30_000, "file 1's hash to reach the seam");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const att = await within(attaching, 20_000, "the attach to answer");
+    expect(att.json.items).toEqual([
+      { path: f1, outcome: "cancelled", reason: attachClosedSentence("one.pdf") },
+      { path: f2, outcome: "cancelled", reason: attachClosedSentence("two.pdf") },
+    ]);
+    expect(hold.released()).toBe(false);
+  }, 60_000);
+
   it("aborting the attach request does not stop the attach: its file is created", async () => {
     await newLibrary();
     const pid = await newProject();
@@ -595,7 +704,7 @@ describe("nothing of a wait is left behind (FR-783)", () => {
     clock.fire();
     expect((await within(closing, 30_000, "the close")).status).toBe(200);
     const att = await within(attaching, 20_000, "the attach to answer");
-    expect(att.json.items[0]).toMatchObject({ path: file, outcome: "cancelled" });
+    expect(att.json.items).toEqual([{ path: file, outcome: "cancelled", reason: attachClosedSentence(FILE) }]);
     const cleared = events.findIndex((e) => e.type === "source.wait" && (e.data as { wait: unknown }).wait === null);
     const closed = events.findIndex((e) => e.type === "library.state" && (e.data as { open: boolean }).open === false);
     expect(cleared).toBeGreaterThanOrEqual(0);
