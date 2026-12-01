@@ -12,8 +12,13 @@
  * read of the same folder is not started meanwhile (`sourceFolderOutstanding`), and its late answer goes to
  * `onLate` (which closes a handle) and is otherwise dropped.
  *
- * Tests: `sourceTest.before` holds a read before it starts and `sourceTest.clock` replaces the timers of the stall
- * limit; both are honoured only when NODE_ENV is "test" (R47).
+ * FR-783 (R735): a read inside a change also reports to that change's turn (`withSourceWaitReport`, set by
+ * `runMutation`) when it has given nothing for SOURCE_STALL_MS, so that the person can be told what saving waits on and
+ * stop waiting (`SourceWaitStoppedError`). The silence is measured on the monotonic clock (`performance.now()`), never
+ * the wall clock: setting the Mac's clock neither makes a silence nor hides one (R735 2).
+ *
+ * Tests: `sourceTest.before` holds a read before it starts, `sourceTest.clock` replaces the timers of the stall limit
+ * and `sourceTest.waitClock` the clock of the silence; all are honoured only when NODE_ENV is "test" (R47).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -42,6 +47,14 @@ export class SourceFolderNotAnsweringError extends Error {
   }
 }
 
+/** FR-783 (R735): the reason a change is asked to end when the person stops waiting for its silent source. */
+export class SourceWaitStoppedError extends Error {
+  override name = "SourceWaitStoppedError";
+  constructor() {
+    super("Waiting for a file was stopped.");
+  }
+}
+
 export interface AbandonHooks<T> {
   /** Called once, when the read is given up. */
   onAbandon?: () => void;
@@ -54,8 +67,13 @@ export interface SourceClock {
   clearTimeout(handle: unknown): void;
 }
 
+/** The clock of a source's silence (FR-783): its timers, and the time now in milliseconds (monotonic). */
+export interface WaitClock extends SourceClock {
+  now(): number;
+}
+
 /** Test seams (R47): honoured only when NODE_ENV is "test". */
-export const sourceTest: { before?: (step: SourceStep, path: string) => Promise<void>; clock?: SourceClock } = {};
+export const sourceTest: { before?: (step: SourceStep, path: string) => Promise<void>; clock?: SourceClock; waitClock?: WaitClock } = {};
 
 const isTest = () => process.env.NODE_ENV === "test";
 
@@ -75,6 +93,14 @@ export function sourceClock(): SourceClock {
   return (isTest() && sourceTest.clock) || realClock;
 }
 
+/** R735 2: the monotonic clock, never `Date.now()`; its timers unref'd (a wait never keeps the process up). */
+const realWaitClock: WaitClock = { ...realClock, now: () => performance.now() };
+
+/** The clock of a source's silence: the test's in tests, else the monotonic one. */
+export function waitClock(): WaitClock {
+  return (isTest() && sourceTest.waitClock) || realWaitClock;
+}
+
 async function seamBefore(step: SourceStep, path: string): Promise<void> {
   const before = isTest() ? sourceTest.before : undefined;
   if (before) await before(step, path);
@@ -88,12 +114,62 @@ export function abandonReason(err: SourceAbandonedError): Error {
   return e;
 }
 
+/** FR-783: what a read inside a change tells its turn's report (`SourceWaitReport.begin`). */
+export interface SourceWaitHandle {
+  /** The source gave something (a chunk, or the read itself answered). */
+  answered(): void;
+  /**
+   * R735 3: the copy turns to its own write to the library's disk (`true`), or that write returned and the next read of
+   * the source begins (`false`, counted as an answer). Time spent in the copy's own write is not the source's silence.
+   */
+  writing(on: boolean): void;
+  /** The read is over: it ended (`false`) or was given up under a stop (`true`). */
+  end(givenUp: boolean): void;
+}
+
+/** FR-783: where the reads of a source inside a change report (one per change's turn). */
+export interface SourceWaitReport {
+  begin(path: string): SourceWaitHandle;
+}
+
+/** The report of the change the current code runs in, if any (`runMutation`). */
+const scopeReport = new AsyncLocalStorage<SourceWaitReport | undefined>();
+
+/** Runs `fn` with `report` as the place a source read inside it reports its silence (none: a read reports nothing). */
+export function withSourceWaitReport<T>(report: SourceWaitReport | undefined, fn: () => Promise<T>): Promise<T> {
+  return scopeReport.run(report, fn);
+}
+
+/** The stall limit of one read, and what it tells the report of its change. */
+export interface StallWatch {
+  /** A chunk arrived: the time of the last answer; re-arms a running limit. */
+  progress(): void;
+  /** R735 3: the copy turns to its own write; for the report only (the limit is unchanged). */
+  ownWrite(): void;
+  /** The copy's own write returned and the next read begins: an answer, as `progress`. */
+  nextRead(): void;
+  dispose(): void;
+}
+
+const NO_WATCH: StallWatch = { progress() {}, ownWrite() {}, nextRead() {}, dispose() {} };
+
 /**
  * A limit of SOURCE_STALL_MS that runs only once `stop` has aborted (at once when it already has): `progress()` re-arms
  * a running limit (a chunk arrived), `dispose()` clears it and the listener. `onStall` runs at most once.
+ *
+ * It always keeps the time of the source's last answer (the start of the read, before any). R735 1 (a): once the stop
+ * has aborted, the limit is counted from that last answer, not from the stop: a read already silent for 31 s is let go
+ * at once (a 0-ms timer), one silent for 10 s after 20 s more. Before any stop there is still no limit at all (R715).
+ *
+ * FR-783: with `path`, inside a change (a report in scope), the read reports to the change's turn: `begin(path)`,
+ * `answered()` at each answer, `end(false)` at dispose, `end(true)` when given up.
  */
-export function stallWatch(stop: AbortSignal | undefined, onStall: () => void): { progress(): void; dispose(): void } {
-  if (!stop) return { progress() {}, dispose() {} };
+export function stallWatch(stop: AbortSignal | undefined, onStall: () => void, path?: string): StallWatch {
+  const report = path !== undefined ? scopeReport.getStore() : undefined;
+  if (!stop && !report) return NO_WATCH;
+  const wclock = waitClock();
+  let last = wclock.now();
+  const handle = report?.begin(path!);
   const clock = sourceClock();
   let timer: unknown;
   let armed = false;
@@ -102,27 +178,152 @@ export function stallWatch(stop: AbortSignal | undefined, onStall: () => void): 
     if (over) return;
     over = true;
     armed = false;
-    stop.removeEventListener("abort", arm);
+    stop?.removeEventListener("abort", arm);
+    handle?.end(true);
     onStall();
   };
   function arm() {
     if (over) return;
     if (armed) clock.clearTimeout(timer);
-    timer = clock.setTimeout(fire, SOURCE_STALL_MS);
+    timer = clock.setTimeout(fire, Math.max(0, SOURCE_STALL_MS - (wclock.now() - last)));
     armed = true;
   }
-  if (stop.aborted) arm();
-  else stop.addEventListener("abort", arm, { once: true });
+  if (stop?.aborted) arm();
+  else stop?.addEventListener("abort", arm, { once: true });
+  const answer = () => {
+    last = wclock.now();
+    if (armed) arm();
+  };
   return {
     progress() {
-      if (armed && !over) arm();
+      if (over) return;
+      handle?.answered();
+      answer();
+    },
+    ownWrite() {
+      if (over) return;
+      handle?.writing(true);
+    },
+    nextRead() {
+      if (over) return;
+      handle?.writing(false);
+      answer();
     },
     dispose() {
       if (over) return;
       over = true;
       if (armed) clock.clearTimeout(timer);
       armed = false;
-      stop.removeEventListener("abort", arm);
+      stop?.removeEventListener("abort", arm);
+      handle?.end(false);
+    },
+  };
+}
+
+/** A silent read as a report gives it: its path, and the wait clock's time of its last answer. */
+export interface SilentRead {
+  readonly path: string;
+  readonly since: number;
+}
+
+/** A report that can be closed: its reads' timers cleared, nothing reported any more (the turn has ended). */
+export interface SourceWaitTracker extends SourceWaitReport {
+  close(): void;
+}
+
+const INERT_HANDLE: SourceWaitHandle = { answered() {}, writing() {}, end() {} };
+
+/**
+ * FR-783: a report that tells `onChange` which read, if any, has been silent for SOURCE_STALL_MS. One lazy timer per
+ * begun read, on the wait clock: when it fires it compares the time now with the read's last answer; silent long
+ * enough, it is reported (`onChange({ path, since })`, the same object until it changes); not yet, it is re-armed for
+ * the remainder. So an answer costs an assignment, not a timer. An answer after a report clears it (`onChange(undefined)`)
+ * and a later silence is a new report; a read given up while reported ends it with "given-up". While the copy is in its
+ * own write (R735 3) nothing is reported. Of several silent reads, the first reported is the one given.
+ */
+export function sourceWaitTracker(onChange: (silent: SilentRead | undefined, ended?: "given-up") => void): SourceWaitTracker {
+  const clock = waitClock();
+  interface Read {
+    readonly path: string;
+    last: number;
+    writing: boolean;
+    view: SilentRead | undefined;
+    timer: unknown;
+    over: boolean;
+  }
+  const live = new Set<Read>();
+  const silent: Read[] = [];
+  let shown: SilentRead | undefined;
+  let closed = false;
+  const emit = (ended?: "given-up") => {
+    const top = silent[0]?.view;
+    if (top === shown) return;
+    shown = top;
+    onChange(top, top === undefined ? ended : undefined);
+  };
+  return {
+    begin(path) {
+      if (closed) return INERT_HANDLE;
+      const r: Read = { path, last: clock.now(), writing: false, view: undefined, timer: undefined, over: false };
+      const check = () => {
+        r.timer = undefined;
+        if (r.over || r.view) return;
+        if (r.writing) {
+          r.timer = clock.setTimeout(check, SOURCE_STALL_MS);
+          return;
+        }
+        const quiet = clock.now() - r.last;
+        if (quiet >= SOURCE_STALL_MS) {
+          r.view = { path: r.path, since: r.last };
+          silent.push(r);
+          emit();
+        } else r.timer = clock.setTimeout(check, SOURCE_STALL_MS - quiet);
+      };
+      /** An answer (or a turn to the copy's own write) after a report: it is cleared, and the next silence watched. */
+      const unreport = () => {
+        if (!r.view) return;
+        r.view = undefined;
+        silent.splice(silent.indexOf(r), 1);
+        emit();
+        if (r.timer === undefined) r.timer = clock.setTimeout(check, SOURCE_STALL_MS);
+      };
+      r.timer = clock.setTimeout(check, SOURCE_STALL_MS);
+      live.add(r);
+      return {
+        answered() {
+          if (r.over) return;
+          r.last = clock.now();
+          unreport();
+        },
+        writing(on) {
+          if (r.over) return;
+          r.writing = on;
+          if (!on) r.last = clock.now();
+          unreport();
+        },
+        end(givenUp) {
+          if (r.over) return;
+          r.over = true;
+          live.delete(r);
+          if (r.timer !== undefined) clock.clearTimeout(r.timer);
+          r.timer = undefined;
+          if (!r.view) return;
+          r.view = undefined;
+          silent.splice(silent.indexOf(r), 1);
+          emit(givenUp ? "given-up" : undefined);
+        },
+      };
+    },
+    close() {
+      closed = true;
+      for (const r of live) {
+        r.over = true;
+        if (r.timer !== undefined) clock.clearTimeout(r.timer);
+        r.timer = undefined;
+      }
+      live.clear();
+      silent.length = 0;
+      shown = undefined;
     },
   };
 }
@@ -206,7 +407,7 @@ export function stallable<T>(stop: AbortSignal | undefined, step: SourceStep, pa
       done = true;
       reject(new SourceAbandonedError(stop.reason, step));
       giveUp(path, run, hooks);
-    });
+    }, path);
     run.then(
       (v) => {
         if (done) return;

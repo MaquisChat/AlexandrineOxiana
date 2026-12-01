@@ -1,5 +1,6 @@
 /** Repository state: the open library, its projects, and helpers every repo module uses. */
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -15,6 +16,7 @@ import {
   type AuditEvent,
 } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
+import { SourceWaitStoppedError, sourceWaitTracker, type SilentRead, type SourceWaitReport, type SourceWaitTracker } from "../fs/source-stop.js";
 import { closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
 import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning } from "./audit-store.js";
 import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
@@ -146,6 +148,21 @@ interface Turn {
    * (`Tx.sourceStop`); a change that answers is never cut. A new one per turn: a stop never reaches the next turn.
    */
   readonly stop: AbortController;
+  /** FR-783: the reports of source waits begun in this turn (`sourceWaitReport`), closed when it ends. */
+  waitReports?: SourceWaitTracker[];
+}
+
+/**
+ * FR-783 (R735): a change that waits on a source file which has given nothing for SOURCE_STALL_MS (a read of it inside
+ * the change, not the copy's own write). `id` is new for each silence; `stopping` is true once the change has been asked
+ * to end (`askRunningTurnToEnd`: a lock with a key, the library's close, `stopSourceWait`). The full `path` stays in the
+ * engine and the service; it is never logged.
+ */
+export interface SourceWait {
+  readonly id: string;
+  readonly projectId: string;
+  readonly path: string;
+  readonly stopping: boolean;
 }
 /**
  * The write-queue turn the current code runs in, if any. A timer or callback started inside a turn carries the
@@ -218,6 +235,9 @@ export class RepoCore {
    * (`lockStopOf`): aborted at the project's lock, then dropped, so the next one given after an unlock is fresh.
    */
   readonly lockStops = new Map<string, AbortController>();
+  /** FR-783: the wait of the running turn, if one of its reads is silent (at most one is shown). */
+  private wait: { readonly turn: Turn; readonly silent: SilentRead; view: SourceWait } | undefined;
+  private readonly waitListeners = new Set<(wait: SourceWait | undefined, ended?: "given-up") => void>();
 
   constructor(
     readonly library: Library,
@@ -259,6 +279,81 @@ export class RepoCore {
   askRunningTurnToEnd(reason: Error): void {
     // R717 (accepted): an AbortController keeps the FIRST reason it was given; a later lock or close leaves it as it is.
     this.running?.stop.abort(reason);
+    // FR-783: a wait reported in the running turn now says that it is being ended.
+    const w = this.wait;
+    if (w && w.turn === this.running && !w.view.stopping) {
+      w.view = { ...w.view, stopping: true };
+      this.emitWait(w.view);
+    }
+  }
+
+  /**
+   * FR-783: where the source reads of the change running now report (`runMutation`); called inside its turn. A read
+   * silent for SOURCE_STALL_MS becomes this repo's `sourceWait()`, until it answers, ends or is given up, or the turn
+   * ends. Outside a running turn of this repo: a report that reports nothing.
+   */
+  sourceWaitReport(projectId: string): SourceWaitReport {
+    const turn = inTurn.getStore();
+    if (turn === undefined || turn.core !== this || turn !== this.running) return { begin: () => ({ answered() {}, writing() {}, end() {} }) };
+    const tracker = sourceWaitTracker((silent, ended) => {
+      if (this.running !== turn) return; // the turn has ended: its wait was cleared then
+      const w = this.wait;
+      if (!silent) {
+        if (w?.turn !== turn) return;
+        this.wait = undefined;
+        this.emitWait(undefined, ended);
+        return;
+      }
+      if (w?.turn === turn && w.silent === silent) return;
+      const view: SourceWait = { id: randomUUID(), projectId, path: silent.path, stopping: turn.stop.signal.aborted };
+      this.wait = { turn, silent, view };
+      this.emitWait(view);
+    });
+    (turn.waitReports ??= []).push(tracker);
+    return tracker;
+  }
+
+  /** FR-783: the wait of the change running now, if one of its source reads has been silent for SOURCE_STALL_MS. */
+  sourceWait(): SourceWait | undefined {
+    return this.wait?.view;
+  }
+
+  /** FR-783: `fn` is told each change of `sourceWait()` (undefined when it ends; "given-up" when its read was let go). */
+  onSourceWait(fn: (wait: SourceWait | undefined, ended?: "given-up") => void): () => void {
+    this.waitListeners.add(fn);
+    return () => {
+      this.waitListeners.delete(fn);
+    };
+  }
+
+  /**
+   * FR-783 (R735): the person stops waiting for the file of wait `id`. Only when `id` is the wait of the RUNNING turn
+   * is that turn asked to end (as a lock asks it, with SourceWaitStoppedError): true. A stale id (that turn has ended,
+   * and another may be running) stops nothing: false. Writes no audit line (R735 10).
+   */
+  stopSourceWait(id: string): boolean {
+    const w = this.wait;
+    if (!w || w.view.id !== id || w.turn !== this.running) return false;
+    this.askRunningTurnToEnd(new SourceWaitStoppedError());
+    return true;
+  }
+
+  private emitWait(wait: SourceWait | undefined, ended?: "given-up"): void {
+    for (const fn of [...this.waitListeners]) {
+      try {
+        fn(wait, ended);
+      } catch {
+        // a listener's own failure: the engine goes on
+      }
+    }
+  }
+
+  /** FR-783: a turn has ended: its reports report nothing more, and a wait still recorded for it is cleared. */
+  private endWaits(turn: Turn): void {
+    for (const r of turn.waitReports?.splice(0) ?? []) r.close();
+    if (this.wait?.turn !== turn) return;
+    this.wait = undefined;
+    this.emitWait(undefined);
   }
 
   /** Resolves when no turn is running or waiting. */
@@ -349,10 +444,22 @@ export class RepoCore {
         } catch (err) {
           run = Promise.reject(err);
         }
-        run.then(resolve, reject).finally(() => {
-          if (this.running === turn) this.running = undefined;
-          this.startNext();
-        });
+        // FR-783: a wait still recorded for the turn is cleared before its caller hears the turn's answer.
+        run
+          .then(
+            (v) => {
+              this.endWaits(turn);
+              resolve(v);
+            },
+            (err: unknown) => {
+              this.endWaits(turn);
+              reject(err);
+            },
+          )
+          .finally(() => {
+            if (this.running === turn) this.running = undefined;
+            this.startNext();
+          });
       });
       (next ? this.urgent : this.waiting).push(start);
       if (!this.writing) {

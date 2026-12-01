@@ -40,7 +40,7 @@ import type { Readable } from "node:stream";
 import { decryptStream, encryptStream } from "../crypto/format.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
-import { currentSourceStop } from "../fs/source-stop.js";
+import { currentSourceStop, withSourceWaitReport } from "../fs/source-stop.js";
 import { scrubPaths } from "../app-settings.js";
 
 const SMALL_FILE_BYTES = 256 * 1024;
@@ -493,7 +493,8 @@ export async function runMutation<T>(
   opts: InternalMutateOptions = {},
 ): Promise<T> {
   core.assertWritable();
-  return core.serial(async () => {
+  // FR-783: a source read of the change that falls silent is reported to this turn (`RepoCore.sourceWait`).
+  return core.serial(() => withSourceWaitReport(core.sourceWaitReport(projectId), async () => {
     core.assertWritable();
     const st = core.state(projectId);
     if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
@@ -608,5 +609,5 @@ export async function runMutation<T>(
       }
     }
     return result;
-  });
+  }));
 }

@@ -258,7 +258,7 @@ export async function copyFileAtomic(
     noteAbandonedRead(src, r ? new Promise<void>((done) => (r.closed ? done() : r.once("close", () => done()))) : Promise.resolve());
     hasher.destroy(abandoned);
     out.destroy(abandoned);
-  });
+  }, src);
   const hasher = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       watch.progress();
@@ -286,10 +286,12 @@ export async function copyFileAtomic(
     for await (const chunk of out as AsyncIterable<Uint8Array>) {
       if (abandoned) throw abandoned;
       stored.update(chunk);
+      // R735 3: the copy's own write to the library's disk is not the source's silence (FR-783's report).
+      watch.ownWrite();
       for (let off = 0; off < chunk.length; ) {
         off += (await fh.write(chunk, off)).bytesWritten;
       }
-      watch.progress();
+      watch.nextRead();
     }
     if (abandoned) throw abandoned;
     if (!hasher.writableFinished) {
@@ -349,7 +351,7 @@ async function hashStream(path: string, stop?: AbortSignal, made?: (s: fs.ReadSt
     noteAbandonedRead(path, closed);
     stream.destroy();
     giveUp(abandoned);
-  });
+  }, path);
   const run = (async () => {
     for await (const chunk of stream as AsyncIterable<Buffer>) {
       watch.progress();

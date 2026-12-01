@@ -62,7 +62,7 @@ import { storeRequest } from "../repo/sources.js";
 import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, projectCollectionsAndTags, repoLibrary, type Repo } from "../repo/repo.js";
 import { FOLDER_NOT_ANSWERING_TEXT, IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
 import { realInsideLibrary, realOrNearest } from "../fs/inside-library.js";
-import { SourceAbandonedError, SourceFolderNotAnsweringError, abandonable, sourceFolderOutstanding, withSourceStop } from "../fs/source-stop.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonable, sourceFolderOutstanding, withSourceStop } from "../fs/source-stop.js";
 import type { CreateInTx } from "../repo/sources.js";
 import { isAskedToWait } from "./look-up-state.js";
 import { ITEM_REASONS, LOCATION_REASON, candidateKey, dupKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs as sharedStoreInputs } from "./common.js";
@@ -568,6 +568,8 @@ export function createAttach(deps: AttachDeps): Attach {
     // The write queue's turn stop keeps the FIRST lock's reason (another project's), so this project's own lock stop
     // is asked too.
     if (err.reason instanceof ProjectLockedError && (err.reason.projectId === projectId || repo.lockStopOf(projectId).aborted)) return failed(path, REASONS.locked);
+    // FR-783 (R735): the person stopped waiting for this file inside its change: its folder did not answer, whatever the step.
+    if (err.reason instanceof SourceWaitStoppedError) return failed(path, REASONS.notAnswering);
     if (err.step === "copy" || err.step === "open") return failed(path, REASONS.notAnswering);
     return stoppedByCaller(path);
   }
