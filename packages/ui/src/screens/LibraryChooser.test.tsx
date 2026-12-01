@@ -436,7 +436,7 @@ describe("LibraryChooser", () => {
 // R450 (round 4): the room's line over time. A fake service answers `folderRoom`; the clock is faked, nothing is sent.
 describe("LibraryChooser: the room's line over time (R450)", () => {
   afterEach(() => vi.useRealTimers());
-  type Answer = { freeBytes?: number } | "fail" | "never";
+  type Answer = { freeBytes?: number; cloudSynced?: true } | "fail" | "never";
   const setup = (answerFor: (path: string, n: number) => Answer) => {
     vi.useFakeTimers();
     const asked: string[] = [];
@@ -444,7 +444,7 @@ describe("LibraryChooser: the room's line over time (R450)", () => {
     const folderRoom = vi.fn((path: string) => {
       asked.push(path);
       const a = answerFor(path, asked.filter((x) => x === path).length);
-      if (a === "never") return new Promise<{ freeBytes?: number }>(() => {});
+      if (a === "never") return new Promise<{ freeBytes?: number; cloudSynced?: true }>(() => {});
       if (a === "fail") return Promise.reject(new Error("failed"));
       return Promise.resolve(a);
     });
@@ -527,6 +527,83 @@ describe("LibraryChooser: the room's line over time (R450)", () => {
     type("not a path");
     await wait(60_000);
     expect(asked).toEqual(["/A"]);
+  });
+
+  // R745 3: the cloud note does not depend on the room look. Once the service has said the path in the box is in a
+  // cloud-synced folder, the note stays while the box holds that path, whatever the room look then does.
+  const cloudNote = () => screen.queryByText(LIBRARY_CLOUD_FOLDER_TEXT);
+
+  it("R745 3: a cloud answer without a figure, then the room look asked again and held past its limit: the note still shows", async () => {
+    const { asked } = setup((_p, n) => (n === 1 ? { cloudSynced: true } : "never"));
+    type("/Users/r/Dropbox/Thesis library");
+    await wait(600);
+    expect(cloudNote()).not.toBeNull();
+    await wait(2000);
+    expect(asked).toHaveLength(2);
+    await wait(4000);
+    expect(line()).toBe("");
+    expect(cloudNote()).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Create a new library in that folder", description: LIBRARY_CLOUD_FOLDER_TEXT })).toBeTruthy();
+  });
+
+  it("R745 3: a cloud answer without a figure, then the room look failing: the note still shows", async () => {
+    const { asked } = setup((_p, n) => (n === 1 ? { cloudSynced: true } : "fail"));
+    type("/Users/r/Dropbox/Thesis library");
+    await wait(600);
+    expect(cloudNote()).not.toBeNull();
+    await wait(2000);
+    expect(asked).toHaveLength(2);
+    expect(cloudNote()).not.toBeNull();
+    await wait(4000);
+    expect(asked).toHaveLength(3);
+    expect(cloudNote()).not.toBeNull();
+  });
+
+  it("R745 3: a first answer held past its limit that says cloud, when it comes, shows the note", async () => {
+    let release!: (r: { cloudSynced: true }) => void;
+    vi.useFakeTimers();
+    const base = testApi();
+    const api = {
+      libraries: { ...base.libraries, list: () => Promise.resolve({ libraries: [] }), suggestedFolder: () => Promise.resolve({}), folderRoom: () => new Promise<{ cloudSynced: true }>((r) => (release = r)) },
+    } as unknown as ReturnType<typeof testApi>;
+    render(<LibraryChooser api={api} onOpened={vi.fn()} onNotFound={vi.fn()} />);
+    type("/Users/r/Dropbox/A");
+    await wait(600 + 4000);
+    expect(cloudNote()).toBeNull();
+    await act(async () => release({ cloudSynced: true }));
+    expect(cloudNote()).not.toBeNull();
+  });
+
+  it("R745 3: the note is for the path in the box only: gone when the box changes, and an answer for an older path is dropped", async () => {
+    const releases = new Map<string, (r: { freeBytes?: number; cloudSynced?: true }) => void>();
+    vi.useFakeTimers();
+    const base = testApi();
+    const api = {
+      libraries: {
+        ...base.libraries,
+        list: () => Promise.resolve({ libraries: [] }),
+        suggestedFolder: () => Promise.resolve({}),
+        folderRoom: (p: string) => (p === "/Users/r/Dropbox/A" ? Promise.resolve({ freeBytes: 11e9, cloudSynced: true as const }) : new Promise((r) => releases.set(p, r))),
+      },
+    } as unknown as ReturnType<typeof testApi>;
+    render(<LibraryChooser api={api} onOpened={vi.fn()} onNotFound={vi.fn()} />);
+    type("/Users/r/Dropbox/A");
+    await wait(600);
+    expect(cloudNote()).not.toBeNull();
+    // Another path: the note is not vouched for it.
+    type("/Volumes/Big/B");
+    expect(cloudNote()).toBeNull();
+    await wait(600);
+    // Back to a cloud path whose answer is held; then away again before it comes: the late answer is dropped.
+    type("/Users/r/Dropbox/C");
+    await wait(600);
+    type("/Volumes/Big/D");
+    await wait(600);
+    await act(async () => releases.get("/Users/r/Dropbox/C")!({ cloudSynced: true }));
+    expect(cloudNote()).toBeNull();
+    await act(async () => releases.get("/Volumes/Big/D")!({ freeBytes: 11e9 }));
+    expect(line()).toBe("Free space on that disk: 11 GB.");
+    expect(cloudNote()).toBeNull();
   });
 
   it("an error for a new path after a figure empties the line", async () => {
