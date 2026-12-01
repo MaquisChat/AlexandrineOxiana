@@ -584,7 +584,11 @@ export class ServiceState {
         },
         (err: unknown) => this.opts.log.warn({ ...errorLogFields(err), work: kind }, "work failed"),
       )
-      .finally(() => this.work.delete(id));
+      .finally(() => {
+        this.work.delete(id);
+        // R778 M4 (FR-701 i): work outside any request whose change's own undo failed: the main screen is told at its end.
+        this.publishIfWarningsChangedQuietly();
+      });
     this.work.set(id, { kind, ctl, done });
     this.track(done, kind);
     return done;
@@ -1275,7 +1279,11 @@ export class ServiceState {
       proxies: proxyQueueFor(s.repo),
       ...(this.opts.watchStabilityMs !== undefined ? { stabilityMs: this.opts.watchStabilityMs, pollMs: Math.max(50, this.opts.watchStabilityMs) } : {}),
       // Task W7: per-file events are no longer published; the folder's status is, as `watch.status` (routes/watched-folders.ts).
-      onStatus: (st) => this.onWatchStatus?.(s, projectId, st),
+      onStatus: (st) => {
+        this.onWatchStatus?.(s, projectId, st);
+        // R778 M4: a file brought in (or refused) changes the folder's status: an undo that failed in it is told.
+        if (this.session === s) this.publishIfWarningsChangedQuietly();
+      },
       // The watched folders' own fixed sentences (R775: any other text is not logged).
       onWarning: (w) => this.opts.log.warn({ warning: kindNote(w, WATCH_WARNINGS) }, "watched folders"),
     };
@@ -2306,9 +2314,40 @@ export class ServiceState {
     return w.map((x) => (x.reason ? { ...x, reason: scrubPaths(x.reason, this.roots) } : x));
   }
 
+  /**
+   * FR-701 (i): the open library's integrity warnings as last published. A change whose own undo fails during a request
+   * raises its warning in the engine while the request fails; `publishIfWarningsChanged` then publishes the state, so the
+   * main screen's banner (which follows `library.state`) shows the warning that the refusal of every later write points to.
+   */
+  private publishedWarnings = "";
+
+  private warningsMark(s: Session): string {
+    return s.repo.integrityWarnings.map((w) => [w.projectId, w.kind, w.rollback ?? "", w.keptId ?? "", w.detail].join("\u0000")).join("\n");
+  }
+
+  /** FR-701 (i): publishes the library's state when its integrity warnings changed since it was last published. */
+  publishIfWarningsChanged(): void {
+    const s = this.session;
+    if (s && this.warningsMark(s) !== this.publishedWarnings) this.publishState();
+  }
+
+  /**
+   * R778 M4: as `publishIfWarningsChanged`, at the end of work that runs outside any request (background work, a Zotero
+   * sync's link, a watched folder's intake), so the main screen is told when the undo of one of its changes failed. Never
+   * in the way of that work's own end.
+   */
+  publishIfWarningsChangedQuietly(): void {
+    try {
+      this.publishIfWarningsChanged();
+    } catch {
+      // the next publish carries it
+    }
+  }
+
   /** Recomputes the project warnings, then sends `library.state`. */
   publishState(): void {
     const s = this.session;
+    this.publishedWarnings = s ? this.warningsMark(s) : "";
     if (!s) {
       this.cachedProjectWarnings = {};
       this.cachedBackupFailures = {};

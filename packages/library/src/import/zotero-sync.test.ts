@@ -27,6 +27,9 @@ import { useMemorySecrets, useNoSecretStore } from "../secrets-testing.js";
 import { setSecret } from "../secrets.js";
 import { FakeZotero, guardNetwork, type FakeRequest, type FakeResponse } from "../../tests/zotero/fake-zotero.js";
 import { findBatch, batchDirs } from "./bulk/batch.js";
+import { decryptBytes, encryptBytes } from "../repo/io.js";
+import { projectDataKey } from "../repo/repo.js";
+import { openingSeam } from "../repo/testing.js";
 import { createBulkImport } from "./bulk/index.js";
 import type { BatchCounts, BatchHandle } from "./bulk/run.js";
 import { startZoteroWebImport, zoteroWebSince } from "./zotero-web.js";
@@ -56,6 +59,22 @@ import {
 
 /** M9: how many batch records are read through readBatchAt (the runner's own reads; the engine's findBatch reads inside its module). */
 const batchReads = vi.hoisted(() => ({ n: 0, after: undefined as undefined | (() => void) }));
+/** FR-700: runs once a resume of a batch has failed, before the runner decides what to do about it. */
+const resumes = vi.hoisted(() => ({ failed: undefined as undefined | (() => void) }));
+vi.mock("./bulk/run.js", async (orig) => {
+  const m = await orig<typeof import("./bulk/run.js")>();
+  return {
+    ...m,
+    resumeBatch: async (...a: Parameters<typeof m.resumeBatch>) => {
+      try {
+        return await m.resumeBatch(...a);
+      } catch (err) {
+        resumes.failed?.();
+        throw err;
+      }
+    },
+  };
+});
 vi.mock("./bulk/batch.js", async (orig) => {
   const m = await orig<typeof import("./bulk/batch.js")>();
   return {
@@ -1079,6 +1098,64 @@ describe("R244 (b) M4: an own batch that can never be resumed", () => {
     expect(resumed).toMatchObject({ outcome: "finished", batchId: stopped.batchId });
     expect((await batchDirs(repo, p.id)).length).toBe(dirs);
     expect(sourceCount(p)).toBe(24);
+  });
+
+  it("FR-700: a lock landing while the batch is looked up by the scan is 'locked', never 'no batch': the hint stays and the next run resumes the batch", async () => {
+    const p = await project({ encrypted: true });
+    const stopped = await stoppedFirstSync(p);
+    // The hint says a batch may exist, but not which: the runner looks through the project's batch records.
+    await setZoteroSyncUnfinished(config, lib.id, U, p.id, "unknown");
+    openingSeam.onOpen = () => {
+      openingSeam.onOpen = undefined;
+      void repo.lockProject(p.id);
+    };
+    let r: ZoteroSyncRun;
+    try {
+      r = await sync(await stored());
+    } finally {
+      openingSeam.onOpen = undefined;
+    }
+    expect(r.reason).toBe("project-locked");
+    expect((await stored()).unfinished).toBe("unknown");
+    await repo.unlockProject(p.id, "pw");
+    expect((await findBatch(repo, p.id, stopped.batchId!))!.state).toBe("paused");
+    const resumed = await sync(await stored());
+    expect(resumed).toMatchObject({ outcome: "finished", batchId: stopped.batchId });
+  });
+
+  it("FR-700: a lock landing while a batch that can never be resumed is looked up to be ended: the run is locked, never 'ended' with its record not ended", async () => {
+    const p = await project({ encrypted: true });
+    const stopped = await stoppedFirstSync(p);
+    const hint = (await stored()).unfinished;
+    // As in M4 above, sealed: the batch now links its sources to a fieldwork session that does not exist.
+    const k = projectDataKey(repo, p.id)!;
+    const rec = (await findBatch(repo, p.id, stopped.batchId!))!;
+    const file = join(lib.root, repo.getProject(p.id).folder, rec.dir, "batch.json.enc");
+    const body = JSON.parse((await decryptBytes((id) => (id === k.keyId ? k.key : undefined), await readFile(file))).toString("utf8")) as Record<string, unknown>;
+    await writeFile(file, await encryptBytes(k.key, k.keyId, JSON.stringify({ ...body, fieldwork: { sessionId: "gone-session" } })));
+    // The project is locked at the next opening after the resume failed: the look-up of the batch to end it.
+    resumes.failed = () => {
+      resumes.failed = undefined;
+      openingSeam.onOpen = () => {
+        openingSeam.onOpen = undefined;
+        void repo.lockProject(p.id);
+      };
+    };
+    let r: ZoteroSyncRun;
+    try {
+      r = await sync(await stored());
+    } finally {
+      resumes.failed = undefined;
+      openingSeam.onOpen = undefined;
+    }
+    expect(r.reason).toBe("project-locked");
+    expect((await stored()).unfinished).toBe(hint);
+    await repo.unlockProject(p.id, "pw");
+    expect((await findBatch(repo, p.id, stopped.batchId!))!.state).toBe("paused");
+    // Unlocked, the next run ends it for good, as M4 does.
+    const next = await sync(await stored());
+    expect(next).toMatchObject({ outcome: "failed", reason: "batch-ended", batchId: stopped.batchId });
+    expect((await findBatch(repo, p.id, stopped.batchId!))!.state).toBe("finished");
   });
 
   it("a passing failure (the project's rules refuse for now) leaves the batch to be resumed", async () => {

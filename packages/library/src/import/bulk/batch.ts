@@ -19,7 +19,7 @@ import { decryptBytes, namesIn, openLine, readMaybe, sealLine } from "../../repo
 import type { MutateRequest, Tx } from "../../repo/mutate.js";
 import { projectDataKey, repoLibrary, type Repo } from "../../repo/repo.js";
 import { KeyNotAvailableError } from "../../crypto/format.js";
-import { isLockedRefusal } from "../../repo/errors.js";
+import { ProjectLockedError, isLockedRefusal } from "../../repo/errors.js";
 
 /** Batches running (or being undone) in this process (a `running` batch.json not listed here was interrupted, R45). */
 export const activeBatches = new Set<string>();
@@ -459,14 +459,16 @@ export function countOutcomes(latest: Iterable<JournalEntry>): {
   return c;
 }
 
-/** The ids of the project's batches whose record says undone (an unreadable record is taken as standing). */
+/** The ids of the project's batches whose record says undone (an unreadable record is taken as standing; a locked project throws). */
 export async function undoneBatchIds(repo: Repo, projectId: string): Promise<Set<string>> {
   const out = new Set<string>();
   for (const d of await batchDirs(repo, projectId)) {
     try {
       const r = await readBatchAt(repo, projectId, d.name);
       if (r?.state === "undone") out.add(r.id);
-    } catch {
+    } catch (err) {
+      // FR-700: a lock is "locked", never "not undone": an undo would put back a mark whose own batch was undone (R404).
+      if (isLockedRefusal(err)) throw new ProjectLockedError(projectId);
       // unreadable: not known to be undone
     }
   }

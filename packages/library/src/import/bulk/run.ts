@@ -2735,13 +2735,16 @@ const WITH_VERSION = new Set(["created", "needs-review", "merged", "updated", "u
  * newest journal line of the project's batches of this kind that were not undone. With `marks` (Z5), also each
  * source's "gone from Zotero" marks, oldest first, from the same lines.
  */
-async function knownVersions(repo: Repo, projectId: string, kind: ImportBatch["source"]["kind"], marks?: Marks): Promise<Map<string, Known>> {
+export async function knownVersions(repo: Repo, projectId: string, kind: ImportBatch["source"]["kind"], marks?: Marks): Promise<Map<string, Known>> {
   const out = new Map<string, Known>();
   for (const d of await batchDirs(repo, projectId)) {
     let rec: BatchRecord | undefined;
     try {
       rec = await readBatchAt(repo, projectId, d.name);
-    } catch {
+    } catch (err) {
+      // FR-700: a lock is "locked", never a batch left out: its items would be taken as new (R404). The run ends as at
+      // any lock ("The project was locked during the import; …").
+      if (isLockedRefusal(err)) throw new ProjectLockedError(projectId);
       continue;
     }
     if (!rec || rec.source.kind !== kind || rec.state === "undone") continue;

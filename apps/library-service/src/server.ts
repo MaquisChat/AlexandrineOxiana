@@ -385,6 +385,12 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
       }
     }
     if (e.status >= 500) req.log.error(errorLogFields(err), "request failed");
+    // FR-701 (i): a change whose own undo failed in this request raised a warning: the main screen is told at once.
+    try {
+      state.publishIfWarningsChanged();
+    } catch {
+      // never in the way of the answer
+    }
     void fail(reply, e);
   });
   app.setNotFoundHandler((_req, reply) => fail(reply, new ApiError(404, "NOT_FOUND", "There is no such route.")));

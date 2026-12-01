@@ -22,6 +22,41 @@ export async function readMaybe(path: string): Promise<Buffer | null> {
   }
 }
 
+/** The prefix of the app's own staging folders (`.creating-<id>`): a folder made under it and renamed into place. */
+const STAGING_FOLDER_PREFIX = ".creating-";
+
+/**
+ * FR-792: the one rule, for the repo and the index rebuild alike, of which entries of a project's `Sources/` are read
+ * as a source folder: every one, whatever its name (one that begins with a dot too, made by hand or by an early
+ * version), except the app's own staging folders. Whether it is one is then whether it holds a source record
+ * (`readSourceRecord`).
+ */
+export function maySourceFolder(name: string): boolean {
+  return !name.startsWith(STAGING_FOLDER_PREFIX);
+}
+
+/**
+ * A source record (`<entry>/source.json` or `source.json.enc`); null when there is none — also when the entry of
+ * `Sources/` is not a folder (the Finder's `.DS_Store`): it is not a source folder (FR-792).
+ */
+export async function readSourceRecord(path: string): Promise<Buffer | null> {
+  return readEntryRecord(path);
+}
+
+/**
+ * R778 M5: the record of an entry of a folder (`<entry>/<record>`); null when there is none, also when the entry is not
+ * a folder: a file directly in `Projects/` (the Finder's `Icon\r`, a note dropped there) is not a project, as one in
+ * `Sources/` is not a source.
+ */
+export async function readEntryRecord(path: string): Promise<Buffer | null> {
+  try {
+    return await readMaybe(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
 export async function exists(path: string): Promise<boolean> {
   try {
     await fsp.lstat(path);

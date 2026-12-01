@@ -97,8 +97,11 @@ function capSet(sourceId: string, cjk: boolean): Annotation[] {
   });
 }
 
-/** Runs `fn` while a worker thread samples the process's RSS every 2 ms; returns time and peak growth. */
-async function measure(fn: () => void): Promise<{ ms: number; peakMb: number }> {
+/**
+ * Runs `fn` while a worker thread samples the process's RSS every 2 ms; returns its elapsed time (`ms`, logged), the CPU
+ * time it took (`cpuMs`, asserted) and the peak growth.
+ */
+async function measure(fn: () => void): Promise<{ ms: number; cpuMs: number; peakMb: number }> {
   const shared = new SharedArrayBuffer(16);
   const cells = new Float64Array(shared);
   const worker = new Worker(
@@ -112,12 +115,14 @@ async function measure(fn: () => void): Promise<{ ms: number; peakMb: number }> 
   const base = process.memoryUsage.rss();
   cells[0] = base;
   const t = performance.now();
+  const cpu0 = process.cpuUsage();
   fn();
+  const cpu = process.cpuUsage(cpu0);
   const ms = performance.now() - t;
   await new Promise((r) => setTimeout(r, 20));
   cells[1] = 1;
   await worker.terminate();
-  return { ms, peakMb: (cells[0]! - base) / (1024 * 1024) };
+  return { ms, cpuMs: (cpu.user + cpu.system) / 1000, peakMb: (cells[0]! - base) / (1024 * 1024) };
 }
 
 describe("N1: a search of several terms over many annotated sources", () => {
@@ -238,7 +243,10 @@ describe("R161 (b): annotation indexing at the R74 cap has a bounded cost", () =
         console.log(`Task 58 cap (${label}): first ${Math.round(first.ms)} ms / +${first.peakMb.toFixed(1)} MB; unchanged ${Math.round(same.ms)} ms / +${same.peakMb.toFixed(1)} MB; one changed ${Math.round(edit.ms)} ms / +${edit.peakMb.toFixed(1)} MB`);
         for (const m of [first, same, edit]) {
           expect(m.peakMb).toBeLessThan(MEMORY_LIMIT_MB);
-          expect(m.ms).toBeLessThan(TIME_LIMIT_MS);
+          // R778 M3: the bound is on the CPU time of the synchronous call, not its elapsed time. On a machine shared with
+          // other work the elapsed time grows with the load (the call waits for a core), so a bound on it fails by
+          // construction; the CPU time is the work the write itself costs, whatever else runs.
+          expect(m.cpuMs).toBeLessThan(TIME_LIMIT_MS);
         }
         const text = db
           .prepare(`SELECT COALESCE(SUM(LENGTH(CAST(a.annotations AS BLOB))), 0) AS text FROM ${store}_chunks c JOIN ${store}_text a ON a.rowid = c.fts_rowid WHERE c.source_id = ?`)

@@ -40,7 +40,7 @@ import { findSourceBy, getMeta } from "../index/db.js";
 import { activeTemp } from "../tmp-registry.js";
 import { decryptBytes, encryptBytes } from "../repo/io.js";
 import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoLibrary, type Repo } from "../repo/repo.js";
-import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import type { SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
@@ -280,7 +280,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       try {
         const sf = await repo.getSource(projectId, id);
         if (sf.source.identifiers.platform === platform && sf.source.identifiers.platformPostId === postId) return id;
-      } catch {
+      } catch (err) {
+        // FR-700: a lock is "locked", never "not a match": the post would be taken as new and downloaded again (R404).
+        if (isLockedRefusal(err)) throw new ProjectLockedError(projectId);
         // unreadable source: not a match
       }
     }
@@ -299,16 +301,28 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     return true;
   }
 
+  /**
+   * A JSON file the worker wrote in the work folder; undefined when it is not there or is not JSON. FR-700: a lock (before
+   * or during the read) is the project's locked error, never "nothing" (which would say "nothing was saved"); any other
+   * failure is thrown as it is.
+   */
   async function readAny(path: string, encrypted: boolean, projectId: string): Promise<unknown> {
+    let raw: Buffer;
     try {
-      let raw: Buffer = await fsp.readFile(path);
+      raw = await fsp.readFile(path);
       if (encrypted) {
         const k = projectDataKey(repo, projectId)!;
         raw = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
       }
+    } catch (err) {
+      if (isLockedRefusal(err)) throw new ProjectLockedError(projectId);
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw err;
+    }
+    try {
       return JSON.parse(raw.toString("utf8")) as unknown;
     } catch {
-      return undefined;
+      return undefined; // not JSON
     }
   }
 
