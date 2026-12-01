@@ -344,7 +344,7 @@ describe("Governance settings", () => {
     expect(go.disabled).toBe(false);
     await user.click(go);
     expect(destroyed).toEqual({ assetIds: ["a1", "a2"], confirm: true });
-    const cert = await screen.findByRole("region", { name: "Destruction certificate" });
+    const cert = await screen.findByRole("region", { name: "Destruction certificate destruction-2026-11-11 0930.json" });
     expect(cert.textContent).toMatch(/2 files destroyed/);
     expect(cert.textContent).toMatch(/overwritten with zeros/);
     expect(cert.textContent).toMatch(/destruction-2026-11-11 0930\.json/);
@@ -379,7 +379,7 @@ describe("Governance settings", () => {
       const dialog = screen.getByRole("dialog", { name: "Destroy raw data" });
       await user.type(within(dialog).getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
       await user.click(within(dialog).getByRole("button", { name: "Destroy permanently" }));
-      const cert = await screen.findByRole("region", { name: "Destruction certificate" });
+      const cert = await screen.findByRole("region", { name: "Destruction certificate destruction-2026-11-11 0930.json" });
       expect(within(cert).getByText(sentence)).toBeTruthy();
       expect(cert.textContent).not.toContain(`Backups holding them: ${status}.`);
     });
@@ -402,7 +402,7 @@ describe("Governance settings", () => {
     const dialog = screen.getByRole("dialog", { name: "Destroy raw data" });
     await user.type(within(dialog).getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
     await user.click(within(dialog).getByRole("button", { name: "Destroy permanently" }));
-    return screen.findByRole("region", { name: "Destruction certificate" });
+    return screen.findByRole("region", { name: "Destruction certificate destruction-2026-11-11 0930.json" });
   }
   const certAt = (status: string, actor = "ana") => ({
     kind: "destruction-certificate",

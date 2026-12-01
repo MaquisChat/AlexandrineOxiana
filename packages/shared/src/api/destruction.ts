@@ -127,3 +127,63 @@ export function backupsReading(original: unknown, amendments: ReadonlyArray<{ co
   if (!original || typeof original !== "object") return [];
   return [lineOf(objectOf(original)), ...amendments.flatMap((a) => (a.content && typeof a.content === "object" ? [lineOf(objectOf(a.content))] : []))];
 }
+
+/** FR-770 (R705): the words of the Governance screen's destruction certificates and of the reading copied from one. */
+export const CERTIFICATE_READING_TEXT = {
+  heading: "Destruction certificates",
+  /** The heading of one certificate (its file name follows it). */
+  certificate: "Destruction certificate",
+  none: "No destruction certificate has been written for this project.",
+  readFailed: "The destruction certificates could not be read.",
+  savedAs: "Saved as",
+  copy: "Copy the reading",
+  copied: "The reading was copied.",
+  copyFailed: "The reading could not be copied. Select it and copy it by hand.",
+  notTheCertificate: "This is a reading of the certificate, not the certificate itself.",
+};
+
+/**
+ * What was destroyed and when, as the screen says it ("2 files destroyed on {at} by {actor}."), in parts around the
+ * researcher's name (shown apart, as outside text). Undefined when the certificate does not give its time, its actor
+ * and its list of files.
+ */
+export function destroyedParts(certificate: unknown): { before: string; actor: string; after: string } | undefined {
+  const c = objectOf(certificate);
+  if (typeof c.at !== "string" || typeof c.actor !== "string" || !Array.isArray(c.assets)) return undefined;
+  const n = c.assets.length;
+  return { before: `${n === 1 ? "1 file destroyed" : `${n} files destroyed`} on ${c.at} by `, actor: c.actor, after: "." };
+}
+
+/** One line of `backupsReading` as plain text: "{at} — {sentence}", and " ({code})" for a code this version does not know. */
+export function backupsLineText(line: BackupsReadingLine): string {
+  return `${line.at ? `${line.at} — ` : ""}${line.text}${line.unknownCode ? ` (${line.unknownCode})` : ""}`;
+}
+
+/** One certificate as the list of the project's certificates gives it (`GET …/retention/certificates`), or as a destruction answers. */
+export interface CertificateForReading {
+  /** Library-relative path of the certificate file. */
+  certificateFile: string;
+  /** As presented (its backups brought up to date). */
+  certificate?: unknown;
+  /** As written at the destruction. */
+  original?: unknown;
+  amendments: ReadonlyArray<{ content?: unknown }>;
+  /** Where the files disagree with the audit log (the service's plain words). */
+  problem?: string;
+}
+
+/**
+ * FR-770 (R705 b): the plain-text reading of a certificate that "Copy the reading" copies: what was destroyed and when;
+ * the backups sentences with their dates, in order; the file as the screen shows it; the files' disagreement with the
+ * audit log, when there is one; and, last, that this is a reading and not the certificate.
+ */
+export function certificateReadingText(c: CertificateForReading): string {
+  const d = destroyedParts(c.certificate ?? c.original);
+  return [
+    ...(d ? [`${d.before}${d.actor}${d.after}`] : []),
+    ...backupsReading(c.original ?? c.certificate, c.amendments).map(backupsLineText),
+    `${CERTIFICATE_READING_TEXT.savedAs} ${c.certificateFile}`,
+    ...(c.problem ? [c.problem] : []),
+    CERTIFICATE_READING_TEXT.notTheCertificate,
+  ].join("\n");
+}

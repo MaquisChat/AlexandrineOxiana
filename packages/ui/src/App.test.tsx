@@ -140,6 +140,7 @@ describe("the app's one router (R118)", () => {
       http.get(url("/projects"), () => HttpResponse.json(TWO)),
       http.get(url("/projects/:id/governance"), () => HttpResponse.json({ yaml: "", sha256: "a".repeat(64), violations: [] })),
       http.get(url("/projects/:id/retention"), () => HttpResponse.json({ destroyAfter: null, due: [] })),
+      http.get(url("/projects/:id/retention/certificates"), () => HttpResponse.json({ certificates: [] })),
       http.get(url("/projects/:id/protocol/documents"), () => HttpResponse.json({ documents: [] })),
       ...libraryHandlers(),
     ];

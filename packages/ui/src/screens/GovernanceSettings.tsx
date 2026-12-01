@@ -20,7 +20,17 @@
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
-import { AUTOMATION_TEXT, GOVERNANCE_UNREADABLE_TEXT, backupsReading, GOVERNANCE_WARNINGS_TEXT, type GovernanceReadability } from "@ao/shared";
+import {
+  AUTOMATION_TEXT,
+  CERTIFICATE_READING_TEXT,
+  GOVERNANCE_UNREADABLE_TEXT,
+  backupsReading,
+  certificateReadingText,
+  destroyedParts,
+  GOVERNANCE_WARNINGS_TEXT,
+  type CertificateForReading,
+  type GovernanceReadability,
+} from "@ao/shared";
 import type { BackgroundApi } from "../api/background";
 import { ApiClientError } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
@@ -440,7 +450,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
             />
             <Required cfg={cfg} control="retention.rawDataDestroyAfter" />
           </div>
-          <Retention api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+          <Retention api={api} projectId={projectId} locked={projectLocked} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Audit log" controls={["audit"]}>
@@ -1177,19 +1187,20 @@ function ProtocolDocuments({ api, projectId, whyId }: { api: GovernanceApi; proj
   );
 }
 
-/** `whyId`: as for ProtocolDocuments; the time zone and destruction are then shown but off. */
-function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: string; whyId?: string }) {
+/**
+ * `whyId`: as for ProtocolDocuments; the time zone and destruction are then shown but off. `locked`: the project is
+ * locked; its destruction certificates are then neither read nor shown, and nothing of them is kept (FR-770, R705).
+ */
+function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean }) {
   const [due, setDue] = useState<RetentionDue | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [cert, setCert] = useState<DestroyAnswer | null>(null);
-  const certId = useId();
-  /** After a destruction nothing may be left to destroy (its button is then disabled): focus goes to the certificate's heading (R467 I2). */
-  const certHeading = useRef<HTMLHeadingElement>(null);
+  /** The certificate just made by "Destroy permanently", for its project: shown in the list at once (FR-770, R705). */
+  const [made, setMade] = useState<{ projectId: string; answer: DestroyAnswer } | null>(null);
   useEffect(() => {
-    if (cert) certHeading.current?.focus();
-  }, [cert]);
+    if (locked) setMade(null);
+  }, [locked]);
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
@@ -1243,7 +1254,9 @@ function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
     if (whyId) return;
     setBusy(true);
     try {
-      setCert(await api.destroyRaw(projectId, assetIds));
+      const pid = projectId;
+      const answer = await api.destroyRaw(pid, assetIds);
+      if (current.current.live && current.current.projectId === pid) setMade({ projectId: pid, answer });
       setConfirming(false);
       load();
     } catch (err) {
@@ -1328,45 +1341,151 @@ function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
           </p>
         </ConfirmDialog>
       ) : null}
-      {cert ? (
-        <section className="ao-certificate" aria-labelledby={certId}>
-          <h3 id={certId} ref={certHeading} tabIndex={-1}>
-            Destruction certificate
-          </h3>
-          <p>
-            {cert.certificate.assets.length === 1 ? "1 file destroyed" : `${cert.certificate.assets.length} files destroyed`} on {cert.certificate.at} by <UserText>{cert.certificate.actor}</UserText>.
-          </p>
-          {/* FR-770 (R704 3): how the backups stood at the destruction, then each later change, from the codes in the files. */}
-          <ol className="ao-list">
-            {backupsReading(cert.original ?? cert.certificate, cert.amendments ?? []).map((line, i) => (
-              <li key={i}>
-                {line.at ? (
-                  <>
-                    <time dateTime={line.at}>{line.at}</time> —{" "}
-                  </>
-                ) : null}
-                <span>{line.text}</span>
-                {line.unknownCode ? (
-                  <>
-                    {" "}
-                    (
-                    <code>
-                      <UserText>{line.unknownCode}</UserText>
-                    </code>
-                    )
-                  </>
-                ) : null}
-              </li>
-            ))}
-          </ol>
-          <p className="ao-hint">{cert.certificate.notice}</p>
-          {cert.certificateFile ? (
-            <p>
-              Saved as <code>{cert.certificateFile}</code>
-            </p>
-          ) : null}
-        </section>
-      ) : null}
+      {locked ? null : <Certificates key={projectId} api={api} projectId={projectId} made={made?.projectId === projectId ? made.answer : undefined} />}
     </div>
+  );
+}
+
+/** One certificate as the list draws it: the route's record, or the answer of a destruction just made. */
+type CertificateEntry = CertificateForReading & { certificate?: Record<string, unknown>; original?: Record<string, unknown> };
+
+const entryOfAnswer = (a: DestroyAnswer): CertificateEntry => ({
+  certificateFile: a.certificateFile,
+  certificate: a.certificate,
+  ...(a.original ? { original: a.original } : {}),
+  amendments: a.amendments ?? [],
+});
+
+/** Newest first: by the time of the destruction, then by the file's name (a second certificate of one minute is " (2)"). */
+const whenOf = (e: CertificateEntry) => {
+  const at = (e.original ?? e.certificate)?.at;
+  return typeof at === "string" ? at : "";
+};
+const newestFirst = (a: CertificateEntry, b: CertificateEntry) => whenOf(b).localeCompare(whenOf(a)) || b.certificateFile.localeCompare(a.certificateFile);
+const fileName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
+
+/**
+ * FR-770 (R705 a): the project's destruction certificates (GET …/retention/certificates), newest first, each drawn by
+ * CertificateReading. `made`: the certificate a destruction just answered with, shown at once and only once (the
+ * route's record of the same file replaces it). Not rendered while the project is locked: nothing of it is kept then.
+ */
+function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId: string; made?: DestroyAnswer | undefined }) {
+  const [listed, setListed] = useState<CertificateEntry[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const headingId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const reads = useLatestRead();
+  const load = useCallback(async () => {
+    const signal = reads.begin();
+    setFailed(false);
+    setListed(null);
+    try {
+      const r = await api.certificates(projectId, { signal });
+      if (!reads.settled(signal)) return;
+      setListed(r.certificates.map((c) => ({ ...c })));
+    } catch {
+      if (!reads.settled(signal)) return;
+      setFailed(true);
+    }
+  }, [api, projectId, reads]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const fresh = made ? entryOfAnswer(made) : undefined;
+  const shown = [...(fresh && !listed?.some((e) => e.certificateFile === fresh.certificateFile) ? [fresh] : []), ...(listed ?? [])].sort(newestFirst);
+  return (
+    <section aria-labelledby={headingId}>
+      <h3 id={headingId} ref={heading} tabIndex={-1}>
+        {CERTIFICATE_READING_TEXT.heading}
+      </h3>
+      {failed ? (
+        <>
+          <p role="alert" className="ao-warning">
+            {CERTIFICATE_READING_TEXT.readFailed}
+          </p>
+          <TryAgain focusTo={heading} onPress={() => (reads.out() ? undefined : void load())} />
+        </>
+      ) : listed === null ? (
+        <p role="status">Checking…</p>
+      ) : null}
+      {shown.map((e) => (
+        <CertificateReading key={e.certificateFile} entry={e} focus={fresh?.certificateFile === e.certificateFile} />
+      ))}
+      {listed !== null && shown.length === 0 ? <p className="ao-hint">{CERTIFICATE_READING_TEXT.none}</p> : null}
+    </section>
+  );
+}
+
+/**
+ * One destruction certificate as a person reads it (FR-770, R704 3, R705): what was destroyed and when, how its backups
+ * stood at the destruction and each later change (backupsReading), the files' disagreement with the audit log, the
+ * notice and the file; "Copy the reading" copies the same as plain text (certificateReadingText). `focus`: just made
+ * by "Destroy permanently": its heading takes the focus (R467 I2).
+ */
+function CertificateReading({ entry, focus }: { entry: CertificateEntry; focus: boolean }) {
+  const id = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [copied, setCopied] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (focus) heading.current?.focus();
+  }, [focus]);
+  const c = entry.certificate ?? entry.original;
+  const destroyed = destroyedParts(c);
+  const notice = c?.notice;
+  const copy = async () => {
+    let said = CERTIFICATE_READING_TEXT.copied;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(certificateReadingText(entry));
+    } catch {
+      said = CERTIFICATE_READING_TEXT.copyFailed;
+    }
+    setCopied(said);
+  };
+  return (
+    <section className="ao-certificate" aria-labelledby={`${id}-title`}>
+      <h4 id={`${id}-title`} ref={heading} tabIndex={-1}>
+        {CERTIFICATE_READING_TEXT.certificate} <UserText>{fileName(entry.certificateFile)}</UserText>
+      </h4>
+      {destroyed ? (
+        <p>
+          {destroyed.before}
+          <UserText>{destroyed.actor}</UserText>
+          {destroyed.after}
+        </p>
+      ) : null}
+      {/* FR-770 (R704 3): how the backups stood at the destruction, then each later change, from the codes in the files. */}
+      <ol className="ao-list">
+        {backupsReading(entry.original ?? entry.certificate, entry.amendments).map((line, i) => (
+          <li key={i}>
+            {line.at ? (
+              <>
+                <time dateTime={line.at}>{line.at}</time> —{" "}
+              </>
+            ) : null}
+            <span>{line.text}</span>
+            {line.unknownCode ? (
+              <>
+                {" "}
+                (
+                <code>
+                  <UserText>{line.unknownCode}</UserText>
+                </code>
+                )
+              </>
+            ) : null}
+          </li>
+        ))}
+      </ol>
+      {entry.problem ? <UserText as="p" className="ao-warning">{entry.problem}</UserText> : null}
+      {typeof notice === "string" ? <p className="ao-hint">{notice}</p> : null}
+      <p>
+        {CERTIFICATE_READING_TEXT.savedAs} <code>{entry.certificateFile}</code>
+      </p>
+      <button type="button" id={`${id}-copy`} aria-labelledby={`${id}-copy ${id}-title`} onClick={() => void copy()}>
+        {CERTIFICATE_READING_TEXT.copy}
+      </button>
+      <p role="status">{copied ?? ""}</p>
+    </section>
   );
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { backupsReading, backupsStatusText } from "./destruction.js";
+import { CERTIFICATE_READING_TEXT, backupsLineText, backupsReading, backupsStatusText, certificateReadingText, destroyedParts } from "./destruction.js";
 
 /** FR-770 (R704 3, 6): a certificate's backups line and its amendments, read in the sentences of `backupsStatusText`. */
 const KNOWN = ["none", "pending", "unknown-pending", "deleted", "no-longer-present"] as const;
@@ -64,5 +64,59 @@ describe("backupsReading (FR-770)", () => {
       { text: backupsStatusText("") },
     ]);
     expect(backupsReading(undefined, [])).toEqual([]);
+  });
+});
+
+describe("certificateReadingText (FR-770, R705): the plain-text reading that is copied", () => {
+  it("says what was destroyed and when, the backups sentences with their dates in order, the file as the screen shows it, and the last line", () => {
+    const text = certificateReadingText({
+      certificateFile: "Projects/Field/retention/destruction-2026-12-02 1015.json",
+      certificate: { at: "2026-12-02T10:15:00.000Z", actor: "Dr. Nadia حداد", assets: [{}, {}], backups: { status: "deleted" } },
+      original: { at: "2026-12-02T10:15:00.000Z", actor: "Dr. Nadia حداد", assets: [{}, {}], backups: { status: "unknown-pending" } },
+      amendments: [
+        { content: { at: "2026-12-02T10:15:01.000Z", backups: { status: "pending" } } },
+        { content: { at: "2026-12-04T09:00:00.000Z", backups: { status: "kept-offsite" } } },
+      ],
+    });
+    expect(text).toBe(
+      [
+        "2 files destroyed on 2026-12-02T10:15:00.000Z by Dr. Nadia حداد.",
+        "2026-12-02T10:15:00.000Z — Backups holding them: at least one listed backup that may still hold them is still there.",
+        "2026-12-02T10:15:01.000Z — Backups holding them: at least one listed backup is still to be removed; the app will try again.",
+        "2026-12-04T09:00:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)",
+        "Saved as Projects/Field/retention/destruction-2026-12-02 1015.json",
+        "This is a reading of the certificate, not the certificate itself.",
+      ].join("\n"),
+    );
+    expect(text.split("\n").at(-1)).toBe(CERTIFICATE_READING_TEXT.notTheCertificate);
+  });
+
+  it("one file; the files' disagreement with the audit log is said before the last line; a certificate with no readable content keeps only its file and the last line", () => {
+    expect(
+      certificateReadingText({
+        certificateFile: "Projects/Field/retention/destruction-2026-12-02 1015.json",
+        certificate: { at: "2026-12-02T10:15:00.000Z", actor: "ana", assets: [{}], backups: { status: "none" } },
+        amendments: [],
+        problem: "The destruction certificate \"destruction-2026-12-02 1015.json\" is not the file the audit log recorded at the destruction: it was changed afterwards.",
+      }).split("\n"),
+    ).toEqual([
+      "1 file destroyed on 2026-12-02T10:15:00.000Z by ana.",
+      "2026-12-02T10:15:00.000Z — Backups holding them: no listed backup held these files.",
+      "Saved as Projects/Field/retention/destruction-2026-12-02 1015.json",
+      "The destruction certificate \"destruction-2026-12-02 1015.json\" is not the file the audit log recorded at the destruction: it was changed afterwards.",
+      "This is a reading of the certificate, not the certificate itself.",
+    ]);
+    expect(certificateReadingText({ certificateFile: "Projects/Field/retention/destruction-2026-12-02 1015.json", amendments: [] }).split("\n")).toEqual([
+      "Saved as Projects/Field/retention/destruction-2026-12-02 1015.json",
+      "This is a reading of the certificate, not the certificate itself.",
+    ]);
+  });
+
+  it("the destruction line is the screen's: its parts put together around the researcher's name", () => {
+    expect(destroyedParts({ at: "2026-12-02T10:15:00.000Z", actor: "ana", assets: [{}, {}, {}] })).toEqual({ before: "3 files destroyed on 2026-12-02T10:15:00.000Z by ", actor: "ana", after: "." });
+    expect(destroyedParts({ at: "2026-12-02T10:15:00.000Z", assets: [] })).toBeUndefined();
+    expect(backupsLineText({ at: "2026-12-02T10:15:00.000Z", text: "Backups holding them: the app cannot tell how they stand.", unknownCode: "x" })).toBe(
+      "2026-12-02T10:15:00.000Z — Backups holding them: the app cannot tell how they stand. (x)",
+    );
   });
 });
