@@ -1128,6 +1128,25 @@ processing:
     expect((await bulk.batchReport(p.id, h.batchId)).notes).toContain(NOTE);
   });
 
+  it("R766 (M4): an export whose only entries are inside a @comment: the unreadable reason is followed by the @comment line, in the dry run and the report", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const bib = await writeExport("only-comment.bib", "@comment{ old entries\n@article{b, title={Lost B}}\n@book{c, title={Lost C}}\n}\n");
+    const REASON =
+      "The export file contains no references that could be read, so nothing was imported from it. 2 lines inside a @comment look like entries; they were not imported.";
+    const dry = await bulk.dryRun(p.id, bibtexAdapter(bib));
+    expect(dry.unreadable.map((u) => u.reason)).toEqual([REASON]);
+    expect(dry.notes).toEqual([]);
+    const h = await bulk.startBatch(p.id, bibtexAdapter(bib));
+    await h.done;
+    expect((await bulk.batchReport(p.id, h.batchId)).failures.map((f) => f.reason)).toEqual([REASON]);
+    // One such line: the singular form.
+    const one = await writeExport("only-comment-one.bib", "@comment{\n@misc{x, title={X}}\n}\n");
+    expect((await bulk.dryRun(p.id, bibtexAdapter(one))).unreadable.map((u) => u.reason)).toEqual([
+      "The export file contains no references that could be read, so nothing was imported from it. 1 line inside a @comment looks like an entry; it was not imported.",
+    ]);
+  });
+
   it("report labels are the citation key (or 'item N') with an 8-hex HMAC; skipped empty records are a report note", async () => {
     const p = await project();
     const bulk = bulkImport();

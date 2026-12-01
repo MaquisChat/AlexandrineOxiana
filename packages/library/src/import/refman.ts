@@ -459,7 +459,8 @@ export function exportAdapter<R>(
           if (records.length >= MAX_EXPORT_RECORDS) throw new ExportUnreadable(REFMAN_REASONS.tooMany);
           records.push(r);
         }
-        if (!records.length && text.trim()) throw new ExportUnreadable(REFMAN_REASONS.empty);
+        // R766 (M4): with no readable reference, the parser's line (entries inside a @comment) follows the reason.
+        if (!records.length && text.trim()) throw new ExportUnreadable([REFMAN_REASONS.empty, ...parseNotes].join(" "));
         if (legacy) ctx?.note?.(LEGACY_ENCODING_NOTE);
         for (const t of parseNotes) ctx?.note?.(t);
       } catch (err) {
