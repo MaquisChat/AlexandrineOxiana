@@ -100,3 +100,33 @@ FR-623, FR-691 and FR-651 (sinks) hold up under probing. FR-639 is closed on the
 - Finder visibility on a real Mac.
 - A real worker start failure (its text).
 - The interface's own rendering of the capture-queue URL with userinfo (read from code only).
+
+## Second look (after 6994c28)
+
+**Verdict: READY WITH FIXES** (one Important, small; the rest holds).
+
+### What holds (own probes)
+- **FR-639 / I1 closed.** Profile run started with `https://ana:hunter2@www.tiktok.com/@fake.dancer?access_token=<key-like>` through the service (probe appended to `downloads-routes.test.ts`, removed): a walk of EVERY file under the test's temp folder (library, audit, jobs journal, device config) finds neither `hunter2` nor the key; no event (background.progress, capture.progress) and no log line carries either; GET `/projects/:id/downloads` serves `"url":"https://www.tiktok.com/@fake.dancer"`; the worker was handed only canonical addresses (`…/@fake.dancer`, `…/video/71…`). Queue of links (`capture-queues.test.ts` probe, removed; three links with `ana:hunter2@`, `access_token`, `token=<key>`, incl. a `youtu.be` form and TikTok): no file, event, log line or `GET …/captures/:id` answer holds either; worker inputs canonical. Address comparisons still find their run: `runningConflict` keys and `addressKey` (`downloads.ts:458,474,512`) both go through `classifyUrl`, so a typed address with credentials and an OLDER journal entry holding the raw form compare equal; resume passes the old `run.url`, whose listings are rebuilt from `classifyUrl(...).canonicalUrl` (`profile-capture.ts:299-301`); the old raw string stays in that old journal line and its `run.url` (ruled: not rewritten). Unparseable input: `classify` now uses `cleanAddress` (`platforms.ts:255`). Existing tests green (below).
+- **FR-638 / I2 closed.** The sweep takes either stem (`project-export.ts:510-516`); the new test covers my `.Hidden` case; a fresh partial of another project is untouched (probe).
+- **FR-652 / I3 closed.** The four mutations (links-queue end `state.ts:777`, profile end `downloads.ts:362`, backup `state.ts:2182`, index message with the raw description) applied together: 5 tests fail, one per path (plus Minor 7's). No real-timer polling left in `event-errors.test.ts`. The import-failure log line as printed: `{"level":40,…,"err":"TypeError: Cannot read properties of undefined (reading 'files') at <path>","msg":"import batch failed"}`.
+- **FR-651 sinks.** Passphrase prompt and its refusal through `visible()` (`session.ts:188,190`); list/recheck/transcribe/export/verify-audit/project create/library/tools/zotero lines wrapped; `cli.test` FR-651 tests green.
+
+### New
+**Important**
+- **N1. The new import-failure log line carries what the scrub cannot recognise: a library-relative path, a file name, a title quoted in a message, and a URL with its key** (`apps/library-service/src/state.ts:1361`, `scrubPaths` with no roots). Probe of `scrubPaths` (library, removed): `…open 'Projects/Interviews with Maria Okafor/original/consent.pdf'` kept whole; `could not parse Interviews with Maria Okafor.bib line 3` kept; `(… "title": "Maria Okafor diary")` kept; `fetch failed https://api.zotero.org/…?key=<key>` kept (URLs are explicitly protected by `scrubPaths`). R749 asked for "no file name or path of a project in the line", and R96 forbids a secret in a log line. An import batch fails as a whole precisely on errors that quote the file being read. Smallest fix: log the kind only (`errorName(err)`, plus `err.code` when it is an errno code), not the message.
+
+**Minor**
+1. `.Hidden` and `_.Hidden` now share the export stem, so an export of either sweeps the other's stale (>1 h) partials — probe: exporting `.Hidden` removed `_.Hidden - export - modified … .partial`. This contradicts R94's "never another project's" for this name pair (the report notes it). Fix if wanted: also require that the partial is not the stem of another project in the library.
+2. Newline still splits a line in a few outside strings: `projectHint` (`session.ts:180`, project names joined in the hint), `ExitError` with `err.message` in `project.ts:72` and `err.reason` in `import.ts:215`. Terminal-acting characters are escaped there (sink filter); only the line split remains.
+3. The interface now builds its own queue items from `classifyUrl` (`ui/src/api/capture.ts:413,417`): a second caller of the rule in the screen — consistent with the service today; noted only because a later change to one side must follow the other.
+
+### Runs (HEAD 6994c28, single files)
+- **core:** `platforms` 269; `naming` 107.
+- **cli:** `output` 6; `cli` 42; `commands/import` 3; `commands/zotero` 30.
+- **library:** `queues` 14; `download-run` 36; `link-capture` 66; `project-export` 20; `bibliography` 33; `attach-abandon` 22; `copy-abandon` 9.
+- **service:** `downloads-routes` 47; `capture-queues` 33; `event-errors` 11; `capture-routes` 10; `import-setup` 25; `streams` 3.
+- **ui:** `CaptureQueue` 26; `api/capture` 42; `Capture` 114.
+- All the runs above passed.
+- **Typecheck:** core, cli, library, library-service, shared and ui are clean.
+- Every probe has been removed. `git status --short` is empty.
+- I deleted only files I created, each by its exact name.
