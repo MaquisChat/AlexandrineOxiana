@@ -574,7 +574,11 @@ export class ServiceState {
         },
         (err: unknown) => this.opts.log.warn({ err: this.describe(err) }, `${kind} failed`),
       )
-      .finally(() => this.work.delete(id));
+      .finally(() => {
+        this.work.delete(id);
+        // R778 M4 (FR-701 i): work outside any request whose change's own undo failed: the main screen is told at its end.
+        this.publishIfWarningsChangedQuietly();
+      });
     this.work.set(id, { kind, ctl, done });
     this.track(done, kind);
     return done;
@@ -1256,7 +1260,11 @@ export class ServiceState {
       proxies: proxyQueueFor(s.repo),
       ...(this.opts.watchStabilityMs !== undefined ? { stabilityMs: this.opts.watchStabilityMs, pollMs: Math.max(50, this.opts.watchStabilityMs) } : {}),
       // Task W7: per-file events are no longer published; the folder's status is, as `watch.status` (routes/watched-folders.ts).
-      onStatus: (st) => this.onWatchStatus?.(s, projectId, st),
+      onStatus: (st) => {
+        this.onWatchStatus?.(s, projectId, st);
+        // R778 M4: a file brought in (or refused) changes the folder's status: an undo that failed in it is told.
+        if (this.session === s) this.publishIfWarningsChangedQuietly();
+      },
       onWarning: (w) => this.opts.log.warn({ warning: scrubPaths(w, this.roots) }, "watched folders"),
     };
   }
@@ -2204,6 +2212,19 @@ export class ServiceState {
   publishIfWarningsChanged(): void {
     const s = this.session;
     if (s && this.warningsMark(s) !== this.publishedWarnings) this.publishState();
+  }
+
+  /**
+   * R778 M4: as `publishIfWarningsChanged`, at the end of work that runs outside any request (background work, a Zotero
+   * sync's link, a watched folder's intake), so the main screen is told when the undo of one of its changes failed. Never
+   * in the way of that work's own end.
+   */
+  publishIfWarningsChangedQuietly(): void {
+    try {
+      this.publishIfWarningsChanged();
+    } catch {
+      // the next publish carries it
+    }
   }
 
   /** Recomputes the project warnings, then sends `library.state`. */

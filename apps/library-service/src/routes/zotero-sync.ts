@@ -278,6 +278,8 @@ export class ZoteroSyncHolder {
         cur.last = shown;
         linkEnded = true;
         publish({ ref: link.ref, projectId: link.projectId, state: "finished", run: shown });
+        // R778 M4 (FR-701 i): a sync runs outside any request; a change of it whose own undo failed is told at the link's end.
+        if (state.session === s) state.publishIfWarningsChangedQuietly();
         // R708 I2 (a): a link its own project's lock ended does not end the links of other projects (a stop by the person
         // or a close ends the loop at its top).
         if ((shown.outcome === "stopped" && shown.reason !== "project-locked") || shown.reason === "key-refused" || this.backoffInForce(now()) !== undefined) break;

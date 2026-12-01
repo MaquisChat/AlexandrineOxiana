@@ -3261,6 +3261,37 @@ describe("FR-736: an interrupted change whose undo is not complete, as the servi
     expect([write.status, write.json.error.message]).toEqual([409, "This project takes no changes until an interrupted change is resolved. The warning on the library's main screen says what to do."]);
     expect((await call({ url: "/libraries/pending-writes" })).json.pendingWrites).toEqual([expect.objectContaining({ projectId: pid, rollback: "try-again" })]);
   });
+
+  it("R778 M4: a change outside any request (background work: a capture, a download, a look-up) whose own undo fails reaches the main screen when that work ends", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await svc.state.idle();
+    const states: Array<{ integrityWarnings: Array<{ kind: string; projectId?: string; state?: string }> }> = [];
+    svc.state.events.subscribe((e) => {
+      if (e.type === "library.state") states.push(e.data as (typeof states)[number]);
+    });
+    const repo = svc.state.session!.repo;
+    repoSeams.failAuditAppendFor = pid;
+    repoSeams.failUndo = "append";
+    let failed: unknown;
+    try {
+      // The registry every background capture, download and look-up runs in: no request, so no error handler.
+      await svc.state.startWork("capture", async () => {
+        failed = await repo.createCollection(pid, "Chapter").catch((e: unknown) => e);
+      });
+    } finally {
+      repoSeams.failAuditAppendFor = undefined;
+      repoSeams.failUndo = undefined;
+    }
+    expect(failed).toBeInstanceOf(Error);
+    await svc.state.idle(); // the state is published once the project warnings are recomputed
+    expect(states.at(-1)?.integrityWarnings.find((w) => w.kind === "rolled-back-incomplete-write")).toMatchObject({ projectId: pid, state: "try-again" });
+    // Published once: work that ends with the warnings unchanged publishes nothing more.
+    const published = states.length;
+    await svc.state.startWork("capture", async () => {});
+    await svc.state.idle();
+    expect(states.length).toBe(published);
+  });
 });
 
 describe("R530: a change resolved while its audit log does not match this computer's record, as the service says it", () => {
