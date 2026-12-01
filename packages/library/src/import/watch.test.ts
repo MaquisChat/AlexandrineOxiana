@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { newId, type Project } from "@ao/core";
 import { IndexHandle } from "../index/db.js";
 import { createBulkImport, folderAdapter } from "./bulk/index.js";
@@ -41,6 +41,7 @@ import {
   WATCH_STABILITY_MS,
   WATCH_STATUS_INTERVAL_MS,
   FolderNotAnsweringError,
+  WatchStoppedError,
   WatchFileNotLocalError,
   addWatchedFolder,
   folderCallOutstanding,
@@ -167,6 +168,29 @@ const deps = (): Deps => ({
   clearInterval: () => {},
 });
 
+/**
+ * FR-776 (M1): what a test holds back (a register write) is let go at the start of `afterEach`, before the watches stop:
+ * a stop waits for the act in hand, which waits on that write, and vitest runs `onTestFinished` only after `afterEach`.
+ */
+const letGoBeforeStop: Array<() => void> = [];
+/** Lets `letGo` run when the test ends, whatever its end, and before `afterEach` stops the watches. */
+function letGoAtEnd(letGo: () => void): void {
+  letGoBeforeStop.push(letGo);
+  onTestFinished(() => letGo());
+}
+/** `p`, or a failure after `ms` (the test's own short limit): a broken product fails the test at once, not at its limit. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_r, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what}: no answer within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-watch-"));
   ring = new KeyRing();
@@ -183,6 +207,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  for (const letGo of letGoBeforeStop.splice(0)) letGo();
   await Promise.all(watches.splice(0).map((w) => w.stop()));
   if (!fetchAllowed) expect(fetchCalls).toEqual([]); // "leave": fetchContent is never called (Task W4)
   const dirs = await Promise.all([...watchedDirs].map((d) => realpath(d).catch(() => d)));
@@ -2180,6 +2205,64 @@ describe("the register: where a source came from, and what happened to its file 
     expect(most).toBe(1);
     expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]); // the second finds it no longer changed
     expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original")).toHaveLength(2);
+  }, 40_000);
+
+  it("FR-776: a stop while an act waits on the register's write returns once that write ends; the act queued behind it is refused; nothing is written after the stop", async () => {
+    const p = await project();
+    const wf = await addWatchedFolder({ repo, lib }, p.id, inbox);
+    const wid = wf.id;
+    const first = start(p, { ...W3, watchId: wid });
+    await first.w.ready;
+    const v1 = await buildPdf({ title: "Stopped under an act", extra: "fr776-1" });
+    const sid = await cameIn(p, wid, first.events, "paper.pdf", v1);
+    await first.w.stop();
+    const v2 = await buildPdf({ title: "Stopped under an act, edited", extra: "fr776-2" });
+    await writeFile(join(inbox, "paper.pdf"), v2);
+    const e = (await regOf(p, wid)).get("paper.pdf")!;
+    await repo.recordWatchedFiles(p.id, wid, [{ ...e, state: "changed", newSha256: sha256(v2), newSize: v2.length, at: new Date().toISOString() }]);
+    // The watch again, its lines written only by an act or at stop() (the timer is a minute): a new file's line waits.
+    const { w, events } = start(p, { stabilityMs: 200, pollMs: 50, registerFlushMs: 60_000, watchId: wid, attach: realishAttach() });
+    await w.ready;
+    await writeFile(join(inbox, "other.pdf"), await buildPdf({ title: "Came in meanwhile", extra: "fr776-3" }));
+    await until(() => events.some((x) => x.kind === "imported" && x.file === "other.pdf"));
+    // From here the register's writes wait until let go (always let go, so that the test's own end can stop the watch).
+    let letGo!: () => void;
+    const held = new Promise<void>((r) => (letGo = r));
+    letGoAtEnd(letGo);
+    const asked: string[][] = [];
+    /** What happened, in order: each write asked for and written, the act's end and the stop's return. */
+    const timeline: string[] = [];
+    const real = repo.recordWatchedFiles.bind(repo);
+    vi.spyOn(repo, "recordWatchedFiles").mockImplementation(async (...a: Parameters<Repo["recordWatchedFiles"]>) => {
+      const lines = a[2].map((x) => `${x.file}:${x.state}`);
+      asked.push(lines);
+      await held;
+      await real(...a);
+      timeline.push(`written ${lines.join(" ")}`);
+    });
+    try {
+      const settling = settleWatchedFile({ repo, http, lib }, p.id, wid, "paper.pdf").then(() => void timeline.push("act ended"));
+      // The act's job runs and writes the watch's waiting line first: that write is the one held.
+      await until(() => asked.length === 1);
+      expect(asked).toEqual([["other.pdf:in-library"]]);
+      const bringing = bringInNewVersion({ repo, http, lib, stabilityMs: 200 }, p.id, wid, "paper.pdf");
+      const stopping = w.stop().then(() => void timeline.push("stop returned"));
+      await expect(within(bringing, 10_000, "the queued act")).rejects.toBeInstanceOf(WatchStoppedError);
+      letGo();
+      await within(Promise.all([stopping, settling]), 10_000, "the stop and the act in hand");
+      // The act in hand ended before the stop returned; nothing is written after it.
+      expect(timeline).toEqual(["written other.pdf:in-library", "written paper.pdf:settled", "act ended", "stop returned"]);
+      expect(asked).toEqual([["other.pdf:in-library"], ["paper.pdf:settled"]]);
+      expect(new Map([...(await regOf(p, wid)).values()].map((x) => [x.file, x.state]))).toEqual(
+        new Map([
+          ["paper.pdf", "settled"],
+          ["other.pdf", "in-library"],
+        ]),
+      );
+      expect((await repo.getSource(p.id, sid)).assets.filter((a) => a.role === "original")).toHaveLength(1);
+    } finally {
+      letGo();
+    }
   }, 40_000);
 
   it("a register that cannot be read stops imports from that folder and says so", async () => {
