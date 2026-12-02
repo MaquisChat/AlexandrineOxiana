@@ -14,6 +14,17 @@
 // process starts at the instant too, unless it inherits AO_CLOCK_OFFSET_MS from a parent that is shifted, in which
 // case it keeps that parent's offset: a service or a command that a test spawns reads the same clock as the test.
 // The module itself sets AO_CLOCK_OFFSET_MS for its process's children.
+//
+// What it cannot reach (R814): the file system's clock. A file's times (mtime, ctime) are set by the system at the
+// real time, so code that compares a FILE's time with `Date.now()` sees every fresh file as old (or as dated in the
+// future) whenever the shift is larger than its window. Such tests are red under any instant further from the real
+// time than that window, with no fault of the product or the test, and cannot be run under the shift:
+//   packages/library  src/fs/file-lock.test.ts and src/import/zotero-sync-settings.processes.test.ts (a lock is stale
+//                     by its file's time, 30 s, fs/file-lock.ts), src/export/project-export.test.ts (a .partial
+//                     folder is a crashed export's by its time, 1 hour);
+//   apps/cli          src/commands/zotero.test.ts (the settings' lock, as above);
+//   apps/library-service src/zotero-sync-routes.test.ts (the same lock).
+// Each passes alone under the real clock and with the shift set a few seconds from the real time.
 
 const at = process.env.AO_CLOCK_AT;
 

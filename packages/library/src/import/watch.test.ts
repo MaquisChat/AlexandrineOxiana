@@ -353,10 +353,19 @@ describe("watchFolder", () => {
     const lastWrite = Date.now();
     await until(() => events.some((e) => e.kind === "imported"));
     const at = Date.now();
-    await sleep(2500); // nothing more arrives for the same file
+    // FR-806: no sleep for "nothing more arrives": the engine's resting state is awaited. The file is registered whole
+    // (its register entry, held in memory until written, has the last chunk's size), nothing is waiting and no listing
+    // is under way: a later look at the file finds it unchanged, so nothing more can come of it.
+    const sid = events.find((e) => e.kind === "imported")!.sourceId!;
+    await until(() => {
+      const s = w.status();
+      return !s.scanning && s.counts.waiting === 0 && (w.origins(sid) ?? []).some((o) => o.file === "chunked.pdf" && o.size === pdf.length);
+    });
     const forFile = events.filter((e) => e.file === "chunked.pdf");
     expect(forFile).toHaveLength(1);
     expect(forFile[0]).toMatchObject({ kind: "imported", outcome: expect.stringMatching(/created|needs-review/u), sourceId: expect.any(String) });
+    expect(w.origins(sid)).toEqual([expect.objectContaining({ file: "chunked.pdf", size: pdf.length, state: "in-library" })]);
+    expect(w.status().counts).toMatchObject({ cameIn: 1, waiting: 0 });
     expect(at - lastWrite).toBeGreaterThanOrEqual(1900);
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
     const sf = await repo.getSource(p.id, repo.listSourceIds(p.id)[0]!);
