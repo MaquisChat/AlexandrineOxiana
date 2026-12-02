@@ -1682,15 +1682,19 @@ export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> 
   if (rec.state === "absent" || rec.state === "unreadable") return;
   if (rec.state === "valid") {
     const gone: string[] = [];
-    for (const n of rec.names) if (!(await isThere(join(dir, n)))) gone.push(n);
+    const present: string[] = [];
+    for (const n of rec.names) (await isThere(join(dir, n)) ? present : gone).push(n);
     if (gone.length) {
       // Whose they were, from this library's own books, before anything of them is forgotten.
       const m = await withManifest(repo, async (x) => x);
       const { owners } = await readState(dir);
+      const ownerOf = (n: string) => m.backups.find((b) => b.file === n)?.projectId ?? (Object.hasOwn(owners, n) ? owners[n] : undefined);
+      // R799 2: a project's notes are forgotten only when none of its recorded backups is still there.
+      const stillThere = new Set(present.map(ownerOf));
       const ids = new Set<string>();
       for (const n of gone) {
-        const owner = m.backups.find((b) => b.file === n)?.projectId ?? (Object.hasOwn(owners, n) ? owners[n] : undefined);
-        if (typeof owner === "string") ids.add(owner);
+        const owner = ownerOf(n);
+        if (typeof owner === "string" && !stillThere.has(owner)) ids.add(owner);
       }
       await forgetNotesOfProjectsAway(repo, [...ids]);
       await forgetMissingBackups(repo, gone);

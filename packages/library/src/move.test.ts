@@ -2588,6 +2588,26 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     }
   });
 
+  it("FR-799 (R799 2): killed after one moved backup is removed, the moved project's notes stay while another of its recorded backups is still there, and go once the last is gone", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const stateBefore = await stateOf(f.lib.root);
+    moveSeams.crashInDelete = { afterBackups: 1 };
+    await expect(deleteOldCopy(f.lib.root, res.confirmToken)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    expect((await backupsOf(f.lib.root)).filter((n) => made.a!.includes(n))).toHaveLength(1);
+    const { lib: rest } = await openRemaining(f.lib.root);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    expect(ofProject(await stateOf(f.lib.root), f.a.id)).toEqual(ofProject(stateBefore, f.a.id));
+    await rest.close();
+    await deleteOldCopy(f.lib.root, { confirm: true }, { deps: mkDeps() });
+    await openRemaining(f.lib.root);
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, f.a.id)).toEqual({ failures: undefined, undestroyed: undefined, destructionProblems: undefined, oldCopiesUndestroyed: undefined, retries: {} });
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+  });
+
   it("FR-799 (R799 1): when the record cannot be written (its name taken by a folder; a write that fails), the moved backups are deleted all the same, as before the record, with the same result; the remaining library's list keeps their names", async () => {
     const results: Record<string, unknown> = {};
     for (const how of ["written", "folder", "fails"] as const) {
