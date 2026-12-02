@@ -296,8 +296,11 @@ describe("download runs in the job journal", () => {
       return { v: 1, id: `ocr-${i}`, projectId: p.id, kind: "pdf.ocr", status: "failed", error: "WORKER_FAILED", createdAt: t, updatedAt: t };
     }));
     // Two compactions: items of a run dropped in the first would go in the second.
-    await compactJobJournal(kit.lib.root, folder, p.id, null, 0);
-    await compactJobJournal(kit.lib.root, folder, p.id, null, 0);
+    // FR-710 (R814): "all-done" was finished at the kit's clock (2026-11-10T09:30Z), so the compactions read the age of
+    // a succeeded job (SUCCEEDED_MAX_AGE_DAYS) on that clock too: on the computer's, every day after 2026-12-10T09:30Z
+    // it is over 30 days old and rightly let go, which is not what this test is about.
+    await compactJobJournal(kit.lib.root, folder, p.id, null, 0, kit.clock.now.getTime());
+    await compactJobJournal(kit.lib.root, folder, p.id, null, 0, kit.clock.now.getTime());
     const run = (await readRun(kit.repo, p.id, "r"))!;
     expect(run.record.run).toMatchObject({ state: "finished", total: 2, done: 1, failed: 1 });
     expect((await readRunItems(kit.repo, p.id, "r")).map((i) => [i.status, i.item.errorCode])).toEqual([["done", undefined], ["failed", "PRIVATE"]]);
