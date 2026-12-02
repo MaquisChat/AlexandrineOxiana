@@ -125,3 +125,55 @@ and "a holder that died" is `utimes` into the past. Not testable here, and not c
   not touch `lock.ts`'s rules.
 - The e2e suite was not run, as the brief says. `e2e/reader.spec.ts` fabricates a live lock and needs no change.
 - Scratch: one output file of mine, `scratchpad/r23l-server.txt`, removed by its exact name.
+
+## Fix round (review READY WITH FIXES; rulings R819)
+
+### What changed (packages/library/src/lock.ts)
+- :80 `ONE_CLOCK_MS = 2_000`. :95 in `writtenLongAgo`, "cannot be measured" (so `true`, and the clock alone decides, as
+  at the base) now also covers: `made === held` (Minor 1, an exact zero), and `held − made > ONE_CLOCK_MS` (I-1, a lock
+  file stamped more than 2 s after the probe). A lock file stamped 0 to 2 s after the probe, or any time before it
+  within STALE_MS, is "written just now". The comment at :73–78 says why, and that on 1 s or 2 s file systems an exact
+  zero lets that one attempt follow the clock alone (accepted).
+- :134–142 `acquireLock` (Minor 2): on "written just now" the lock is read again. If it is readable and not ours, the
+  refusal names that holder. If it is absent, corrupt or ours, the loop goes round again: the next attempt decides by the
+  same rules, as for a lock that vanished. This path never answers `acquired: true` itself. If it happens on the last
+  attempt, the answer is a refusal naming the holder read in that attempt.
+- Minor 3 not built (listed).
+
+### Tests (lock.test.ts:230 onwards, 5 new, each seen FAILING against 981e46e's lock.ts with the same test file)
+1. I-1, the reviewer's case: a heartbeat 3 h old and the file's time 2 h ahead: taken over. Failed first: refused.
+2. The 2 s line, with the file system's times reported through the mocked `stat`: lock = probe + 2000 ms is refused (the
+   lock byte for byte the same); probe + 2001 ms is taken over. Failed first (2001: refused).
+3. Minor 1: equal times (0 and T) are taken over; a difference of 1 ms either way is refused. Failed first (0: refused).
+4. Minor 2: the lock is replaced by host-C's just before the probe: `{acquired:false, holder: C}`, C's lock untouched.
+   Failed first (named host-A).
+5. Minor 2: refused by (b), then the lock is found gone or corrupt: round again, so taken over (B's lock). Failed first
+   (refused).
+
+**A finding that changed existing tests (no loosening):** on this machine's ext4, two files written one after the
+other get the SAME modification time (200 of 200 pairs in a scratch measurement). With R819 2 (exact zero = cannot
+be measured), a fabricated live lock written just before the probe was therefore taken over: the `peekLock` test and
+the new Minor 2 test went red. `plantLock` now gives a planted lock a time 1 s in the past by default (a live holder's
+heartbeat, which is up to 30 s old). The new Minor 2 test and the skewed `openLibrary` test do the same with `setAge(1_000)`.
+The ruling's premise, "on a file system with nanosecond or 100 ns times a live holder never gives an exact zero", is
+**not true here**. A live holder gives an exact zero when its heartbeat lands within the file system's tick before the
+probe (a window of a few ms out of every 30 s). That attempt then follows the base's rule, which is the accepted
+outcome, but the comment's wording should be read with this in mind.
+
+### Rows of the reviewer's table that change
+| case | base | head before | head now |
+|---|---|---|---|
+| lock file time more than 2 s AFTER the probe's (I-1) | write | refuse for the difference + 120 s | write (clock alone, as base) |
+| lock file 0 to 2 s after the probe's | write | refuse | refuse (written just now; a live holder) |
+| both times equal (constant-time fs, or the same tick) | write | refuse always | write (clock alone, as base) |
+| lock replaced by a third opener C between read and probe | write over C | refuse naming A | refuse naming C |
+| refused by (b), then the lock is gone or corrupt | (base wrote) | refuse naming the gone holder | round again, then write as for a vanished lock |
+The rule holds: every new path either refuses or falls back to `true`, which is the base's own decision. A second
+attempt decides by the same rules as the first. No path writes a lock where the base would not.
+
+### Runs (foreground, nice -n 10, one at a time)
+- `@ao/library` src/lock.test.ts 19/19; src/library.test.ts 35/35.
+- `@ao/library-service` src/open-library.test.ts 26/26; src/library-back.test.ts 34/34.
+- `pnpm --filter @ao/library typecheck`: clean.
+- Scratch: two scratch dirs `r23l-*` made by the measurement scripts. Each removed its own files and its folder by exact
+  name in the same script. My temporary copy `scratchpad/r23l-lock-fixed.ts` was removed by its exact name.
