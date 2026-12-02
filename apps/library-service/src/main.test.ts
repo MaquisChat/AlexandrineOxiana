@@ -331,3 +331,58 @@ describe("this computer's identity cannot be read (Task 68, ruling 2)", () => {
     expect((await stat(join(deps.appConfigDir, "device.json"))).isDirectory()).toBe(true);
   }, 60_000);
 });
+
+// FR-802 (R775, R786): what the service writes on its error stream when it cannot start is what a log line may carry
+// (the error's kind and code) and, where it has one, the service's own fixed sentence — never a raw message from Node or
+// a library. The desktop shell shows the LAST line that begins "The library service could not start:" (service.rs,
+// `plain_reason`), so that line is read here as the shell reads it.
+describe("FR-802: a failed start on the error stream", () => {
+  const PREFIX = "The library service could not start:";
+  const shown = (err: string) => err.split("\n").filter((l) => l.trim().startsWith(PREFIX)).at(-1);
+
+  it("a system error naming a folder (the settings folder cannot be made): its kind and code, no path, no raw message", async () => {
+    const blocker = join(tmp, "a file in the way");
+    await writeFile(blocker, "not a folder");
+    const r = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_CONFIG_DIR: join(blocker, "settings") }), stdin: `${TOKEN}\n` });
+    const { code } = await r.exit;
+    expect(code).not.toBe(0);
+    expect(r.out()).not.toMatch(/AO_SERVICE_READY/);
+    expect(r.err()).not.toContain(tmp);
+    expect(r.err()).not.toContain("a file in the way");
+    expect(r.err()).not.toMatch(/not a directory|mkdir|open|\[a folder\]/iu);
+    expect(shown(r.err())).toBe(`${PREFIX} Error (ENOTDIR).`);
+    expect(r.err()).toBe(`${PREFIX} Error (ENOTDIR).\n`);
+  }, 60_000);
+
+  it("the port asked for is taken: its kind and code, not the address", async () => {
+    const held = await new Promise<Server>((resolve, reject) => {
+      const s = createNetServer();
+      s.once("error", reject);
+      s.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    try {
+      const port = (held.address() as { port: number }).port;
+      const r = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_SERVICE_PORT: String(port) }), stdin: `${TOKEN}\n` });
+      const { code } = await r.exit;
+      expect(code).not.toBe(0);
+      expect(r.err()).not.toContain(String(port));
+      expect(r.err()).not.toMatch(/127\.0\.0\.1|address already in use|listen/iu);
+      expect(shown(r.err())).toBe(`${PREFIX} Error (EADDRINUSE).`);
+    } finally {
+      await new Promise<void>((res) => held.close(() => res()));
+    }
+  }, 60_000);
+
+  it("the service's own sentence (a refusal of the token's way in; a port that is not a number): its kind, then the sentence, which the shell shows as before", async () => {
+    const a = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_SERVICE_TOKEN: TOKEN }), stdin: `${TOKEN}\n` });
+    expect((await a.exit).code).not.toBe(0);
+    expect(a.err()).toBe(
+      `${PREFIX} StartupTokenError.\n${PREFIX} An access token was found in the environment (AO_SERVICE_TOKEN). The service takes its token only on standard input, as one line; start it without that variable.\n`,
+    );
+    expect(shown(a.err())).toBe(`${PREFIX} An access token was found in the environment (AO_SERVICE_TOKEN). The service takes its token only on standard input, as one line; start it without that variable.`);
+    const b = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_SERVICE_PORT: "not a port" }), stdin: `${TOKEN}\n` });
+    expect((await b.exit).code).not.toBe(0);
+    expect(b.err()).toBe(`${PREFIX} Error.\n${PREFIX} AO_SERVICE_PORT must be a port number\n`);
+    expect(b.err()).not.toContain(TOKEN);
+  }, 60_000);
+});

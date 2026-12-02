@@ -7,11 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { deviceDeps } from "@ao/library";
+import { DeviceIdUnreadableError, deviceDeps, secretsBackendFromEnv, zoteroApiOriginFromEnv } from "@ao/library";
+import { downloadFreeBytesFromEnv } from "./downloads.js";
+import { forceExitMsFromEnv } from "./end-process.js";
 import { FolderGrants, grantLineHandler } from "./folder-grants.js";
 import { inputLineHandler, type FileGrant } from "./file-grants.js";
 import { createService } from "./server.js";
-import { INPUT_LINE_MAX_BYTES, InputLines, onInputLines, readStartupToken, startupErrorMessage, StartupTokenError, TOKEN_STDIN_TIMEOUT_MS } from "./startup-token.js";
+import { INPUT_LINE_MAX_BYTES, InputLines, onInputLines, readStartupToken, START_FAILED, startupErrorMessage, startupFailureText, StartupTokenError, TOKEN_STDIN_TIMEOUT_MS } from "./startup-token.js";
 
 const TOKEN = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8._~+/=-";
 const GRANT_ID = "0123456789abcdef0123456789abcdef";
@@ -389,5 +391,52 @@ describe("startupErrorMessage", () => {
     expect(startupErrorMessage(new Error(`bad ${TOKEN} and ${TOKEN}`), TOKEN)).toBe("bad [token] and [token]");
     expect(startupErrorMessage(`plain ${TOKEN}`, TOKEN)).toBe("plain [token]");
     expect(startupErrorMessage(new Error("no token read yet"), undefined)).toBe("no token read yet");
+  });
+});
+
+// FR-802: the start-up failure on the error stream — the kind and code; the service's own sentence where it has one.
+describe("startupFailureText (FR-802)", () => {
+  const thrown = (f: () => unknown): unknown => {
+    try {
+      f();
+    } catch (err) {
+      return err;
+    }
+    throw new Error("nothing was thrown");
+  };
+  it("a system error: its kind and code only — no path, no system text", () => {
+    const err = Object.assign(new Error("ENOTDIR: not a directory, mkdir '/Users/maria santos/Library/Application Support/x'"), { code: "ENOTDIR" });
+    expect(startupFailureText(err, undefined)).toBe(`${START_FAILED} Error (ENOTDIR).\n`);
+  });
+  it("an error of a library with its own code: its kind and code; a message of another kind is never written", () => {
+    class LibraryLockedSomewhere extends Error {
+      override name = "LibraryLockedSomewhere";
+      code = "LOCKED";
+    }
+    expect(startupFailureText(new LibraryLockedSomewhere("The library /Volumes/Field Notes/Lib is open on maria-macbook"), undefined)).toBe(`${START_FAILED} LibraryLockedSomewhere (LOCKED).\n`);
+    expect(startupFailureText(new TypeError("Cannot read properties of undefined (reading '/home/r/secret')"), undefined)).toBe(`${START_FAILED} TypeError.\n`);
+    expect(startupFailureText("a string thrown, /home/r/x", undefined)).toBe(`${START_FAILED} Error.\n`);
+  });
+  it("the service's own refusals: the kind, then the sentence (the shell shows the last line); the token replaced all the same", () => {
+    expect(startupFailureText(new StartupTokenError(`not ${TOKEN}`), TOKEN)).toBe(`${START_FAILED} StartupTokenError.\n${START_FAILED} not [token]\n`);
+    const device = new DeviceIdUnreadableError();
+    expect(startupFailureText(device, TOKEN)).toBe(`${START_FAILED} DeviceIdUnreadableError.\n${START_FAILED} ${device.message}\n`);
+    expect(startupFailureText(new Error("AO_SERVICE_PORT must be a port number"), TOKEN)).toBe(`${START_FAILED} Error.\n${START_FAILED} AO_SERVICE_PORT must be a port number\n`);
+  });
+  it("the test-only switches' refusals, as their own functions throw them, are the service's own sentences", () => {
+    const test = { NODE_ENV: "test" } as NodeJS.ProcessEnv;
+    for (const err of [
+      thrown(() => secretsBackendFromEnv({ ...test, AO_SECRETS: "keyring" })),
+      thrown(() => zoteroApiOriginFromEnv({ ...test, AO_ZOTERO_API_ORIGIN: "http://localhost:4567" })),
+      thrown(() => downloadFreeBytesFromEnv({ ...test, AO_TEST_FREE_BYTES: "lots" })),
+      thrown(() => forceExitMsFromEnv({ ...test, AO_TEST_FORCE_EXIT_MS: "0" }, 90_000)),
+    ]) {
+      expect(startupFailureText(err, TOKEN)).toBe(`${START_FAILED} Error.\n${START_FAILED} ${(err as Error).message}\n`);
+    }
+  });
+  it("an own sentence's words in an error of another kind, or with anything added, are not the service's own", () => {
+    expect(startupFailureText(new TypeError("AO_SERVICE_PORT must be a port number"), undefined)).toBe(`${START_FAILED} TypeError.\n`);
+    expect(startupFailureText(new Error("AO_SERVICE_PORT must be a port number /home/r"), undefined)).toBe(`${START_FAILED} Error.\n`);
+    expect(startupFailureText(Object.assign(new Error("AO_SERVICE_PORT must be a port number"), { code: "EACCES" }), undefined)).toBe(`${START_FAILED} Error (EACCES).\n${START_FAILED} AO_SERVICE_PORT must be a port number\n`);
   });
 });
