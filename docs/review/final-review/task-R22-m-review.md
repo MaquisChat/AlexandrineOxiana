@@ -111,3 +111,53 @@ FR-797 and FR-804 hold as built. FR-799's record, hook and count work in every c
 - A real Mac.
 - The screen in a UI test. Its text was read from `MoveLibrary.tsx`.
 - Whether the retention destruction's retry for an old place relies on the notes M2 forgets.
+
+## Second look (fix round 0204501..f5e7167, Ruling R799)
+
+`git status --short` was empty at the start and is empty at the end. The probes were added to `move.test.ts` and removed (`git checkout --`), and every mutation was restored.
+
+### Verdict: READY
+
+### Each ruling, checked
+1. **I1: the record cannot be written** (`move.ts:1719-1731`).
+   - **Probe: the record's path made a folder.** Result: `{"filesDeleted":12,"kept":[],"leftovers":[],"movedAwayKept":[],"rootRemoved":false,"warnings":[]}`. Only B's backup is left on disk. This matches what the base gives: no record existed then, and the record is outside the split's scan and its verified list, so it can add no leftover. The first look's run gave 10 deleted and 2 kept; now it is 12 deleted.
+   - **What the remaining library then does.** Its next opening keeps A's two stale names in the manifest. `listBackups(B)` gives only B's backup and `listBackups(A)` gives `[]`, so nothing shows the stale names. A new backup of B, a prune (keep 1) and a restore all work. The stale A names stay in the manifest, as at the base and as ruled. The folder is left.
+   - **Is "The old copy was deleted." true?** For the moved backups, yes. It is still said without a word when a file is kept because it changed after the move. That is the base's behaviour, not this batch's.
+   - **Mutation:** with the `.catch` around the record's write removed, the "R799 1" test fails.
+2. **M2: notes forgotten only when none of the project's recorded backups is left** (`backup.ts:1708-1724`). The "R799 2" test covers the kill after one removal, then a second delete and another opening. Mutation: with the `stillThere` filter dropped, that test fails.
+3. **M1 and M4: a record that is not ours.**
+   - Mutation: with the control-character filter and both size checks removed, the control-character test and the 1 MB test fail.
+   - Probe, a record that is a symlink to a valid record outside `Backups/`: it is never read, it is left, the opening succeeds, the manifest is unchanged, and the target is untouched.
+   - Probe, a record whose only name holds a control character: the record is removed and nothing is forgotten.
+   - The folder case: the opening succeeds and nothing is written (the implementer's test).
+4. **M3: the export's note.** Both sentences match the fix brief word for word. The sentence for located files is unchanged. The only test change in `project-export.test.ts` is the two `UNREAD_*` constants. The rows still assert the files left out and `omittedFiles`, and the counting code is untouched.
+
+### Minor
+- **N1 (by reading only; it was there at the first look and I missed it). A well-formed hand-edited record can still forget the notes of a project that is not in this library.** `backup.ts:1712-1723`.
+  - **How.** The record names a backup file that is gone but whose owner is still on record in the state's `owners`. Owners are kept after a prune or a destruction. That owner is not a project of this library and not a moved project; for example, a project whose notes about undestroyed old copies or retries still matter.
+  - **What happens.** That project's failures, undestroyed notes, destruction problems, retries and old-copies notes are forgotten.
+  - **When.** Only through a record the app did not write. I did not build a destruction to prove that such notes exist in practice.
+  - **Smallest fix.** Write the moved project ids into the record beside the names. Forget notes only for those ids, or only for names the record lists under them.
+
+### Kill points, again
+The table above holds, with two changes:
+- A kill during the record's write deletes nothing; it happens before the first removal.
+- A record write that FAILS now lets the deletion go on, with stale names as at the base. That is ruled behaviour.
+
+Between deletions, the moved project's notes now stay while one of its recorded backups is still there.
+
+### Runs (`@ao/library`, single files, `nice -n 10`)
+- move.test 181
+- backup-closing 5, backup-governed 23, backup-manifest-d15 13, backup-r138 20, backup-read-fails 1, backup-state-closing 6, backup.test 23
+- restore-governed 77
+- project-export-anchors-locked 2, project-export-read-fails 4, project-export.test 24
+- retention-old-copies 41
+- repo/kept-warnings 13
+- library.test 35
+
+All passed.
+
+### Not checked
+- A real full disk; a folder and the move's seam were used instead.
+- N1 by probe, because it needs a retention destruction with notes.
+- A real Mac.

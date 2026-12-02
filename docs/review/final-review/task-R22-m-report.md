@@ -136,3 +136,54 @@ None. Only new tests were added, plus two lines in `move.test.ts`'s `afterEach` 
 - `@ao/core`: citation.test 129 passed.
 - `@ao/library-service`: fieldwork-governance 28, move-finish 49, open-library 26.
 - Typechecks: `@ao/core`, `@ao/library` and `@ao/library-service` are clean.
+
+## Fix round (Ruling R799)
+
+Fresh implementer. Same worktree and branch. Base of the round 0204501, head **f5e7167**. Four commits, one per point, not pushed. `git status --short` is empty.
+
+| Commit | Point |
+|---|---|
+| b6e230e | 1 (I1): the record cannot be written → the moved backups are deleted all the same |
+| 6d050c2 | 2 (Minor 2): a moved project's notes are forgotten only when none of its recorded backups is left |
+| defb92c | 3 (Minor 1, Minor 4): a record that is not ours is put aside safely |
+| f5e7167 | 4 (Minor 3): FR-797's sentence, fixed wording |
+
+### 1. The record cannot be written
+- `move.ts:1719-1731`: the record is still written first. A failure is caught and the deletion goes on as at the base; the `!backupsRecorded → kept` branch and the `backupsRecorded` flag are gone. The comment says why.
+- Seam: `moveSeams.fail = { at: "moved-away-record" }` (`move.ts:249`, `:254`, thrown at `:1727` before the write), the seam the move's other write-failure tests use.
+- Test `move.test.ts:2611` "FR-799 (R799 1) …": three runs — record written; its path made a folder; the seam. In each: `kept` is `[]`, the moved backups are gone from the old place, B's stay. With no record the manifest is unchanged (stale names, as at the base) and the folder is still a folder. `{filesDeleted, kept, warnings}` of the folder and seam runs equal those of the written run. Failed first in both failing cases (`folder: expected [ …(2) ] to deeply equal []`; reordered to run the seam case first: `fails: expected [ …(2) ] …`).
+- The branch is held: with the `.catch` removed the test fails (`EISDIR … rename … backups-moved-away.json`); restored.
+
+### 2. Notes forgotten only when none of the project's recorded backups is left
+- `export/backup.ts:1708-1724`: the pass splits the recorded names into present and gone, and a project's notes are forgotten only when no present recorded name belongs to it. The manifest is still forgotten name by name (gone only).
+- Test `move.test.ts:2591` "FR-799 (R799 2) …": kill after one removal, with notes. After the opening A's notes are exactly as before; after "Delete the old copy" again and another opening they are gone; B's unchanged. Failed first (`expected { failures: undefined, …} to deeply equal { failures: { …(2) }, …}`).
+
+### 3. A record that is not ours
+- `export/backup.ts:1638-1683` (`readMovedAwayRecord`): `lstat` first. Not a file (folder, link) → new state `not-a-file`: ignored and left, with the comment at the read (`:1651-1655`); the pass and the removal step return on it (`:1702`, `:1734`). Larger than 1 MB (`MOVED_AWAY_RECORD_MAX_BYTES = 1024 * 1024`, checked on the size and on the bytes read) → invalid. Names with a control character (`/\p{Cc}/u`, NUL, BEL and DEL included) are dropped before the check; every other invalid name still makes the record invalid, as before.
+- Tests (`move.test.ts`):
+  - `:2676` control characters: NUL, BEL and DEL names beside A's two → A forgotten, record removed. Failed first (the list still held A's three entries… `expected [ …(3) ] to deeply equal [ Array(1) ]`).
+  - `:2688` 1 MB + 1 byte, valid JSON naming A's gone backups → record removed, manifest and state equal, A still listed. Failed first (A forgotten).
+  - `:2705` a folder (with a file inside) by the record's name → the opening succeeds, `listBackups` works, Backups byte-identical, the folder and its file left. **Passed at once**: the old code already left it (EISDIR → "unreadable"). Kept as a guard; it cannot tell "not-a-file" from "unreadable", which act the same.
+
+### 4. FR-797's sentence
+- `export/project-export.ts:703-707`. Test constants changed in the batch's own test `project-export.test.ts:337-339`; "only unread" and "both" failed first with the old sentence.
+
+### Sentences new or changed (word for word)
+- "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."
+- "{N} files whose details could not be read were left out: the app treats them as if they contained location data, and this project hides locations."
+- No other. FR-804's sentences, the located sentence and `omittedFiles` are unchanged. "The old copy was deleted." is now true when the record cannot be written.
+
+### Existing tests changed
+- `project-export.test.ts` FR-797's `UNREAD_ONE`/`UNREAD_TWO` (this batch's own test): the ruled wording.
+- None of the base's.
+
+### NEEDS A RULING
+None.
+
+### Found
+- A folder by the record's name also makes the record's write fail, so a later split's delete then goes on without a record (point 1's path); the folder stays as ruled.
+
+### Runs (`nice -n 10`, one file at a time; last line)
+- `@ao/library`: move.test 181 passed; project-export.test 24; backup.test 23; backup-closing 5; backup-governed 23; backup-manifest-d15 13; backup-r138 20; backup-read-fails 1; backup-state-closing 6; closed-reads 3; project-export-anchors-locked 2; project-export-read-fails 4; refman-participants 18; restore-governed 77; restore-lock-state 15; retention-check-unmade 1; retention-r147 37; retention-restore 9; library.test 35; retention-old-copies 41; kept-warnings 13; retention 23; retention-closing 10; reconnect 61; destruction-reading 4; lock-guards 7; lock-mid-read 44; key-read-race 32; restore-sealed-purposes 12; recovery-code 31; review-held 67; audit-reasons 32; in-library 34; index.test 60.
+- `@ao/library-service`: move-finish 49, open-library 26, close-during-attach 14.
+- Typecheck `@ao/library`: clean. No log call added or touched; `@ao/core` and the service's code unchanged.
