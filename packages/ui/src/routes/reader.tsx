@@ -150,11 +150,14 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
    */
   const [folderGone, setFolderGone] = useState(false);
   /**
-   * FR-795 (fix round, I1): moves on with each `library.state` that says this library open with no `libraryFolder` (after
-   * a gone folder: the adoption's state). Only this lets the parts of the file that waited for the folder be asked again;
-   * the folder's own `source.wait` frame `{ libraryFolder: null }` comes inside the adoption, before it is complete.
+   * FR-795 (fix round, I1; second fix round, point 3): moves on with the adoption's state, the `library.state` that says
+   * this library open with no `libraryFolder` after the folder was said gone (the change from gone to back, counted once;
+   * a state of a healthy library is not one). Only this lets the parts of the file that waited for the folder be asked
+   * again; the folder's own `source.wait` frame `{ libraryFolder: null }` comes inside the adoption, before it is complete.
    */
   const [openAgain, setOpenAgain] = useState(0);
+  /** The folder has been said gone since the last adoption (kept through a lost stream). */
+  const goneSaid = useRef(false);
   /**
    * FR-795 (second fix round, point 1): whether the project is encrypted, as the last answer to the A9 question said;
    * undefined until one came. A frame that says `projectsLocked` (the keys kept while the folder was gone are wiped) ends
@@ -337,16 +340,26 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
             if (!e.data || typeof e.data !== "object") continue;
             if (e.type === "source.wait") {
               const w = e.data as { libraryFolder?: unknown };
-              if ("libraryFolder" in w) setFolderGone(libraryFolderOf(w.libraryFolder)?.gone === true);
+              // Second fix round (point 3): this frame can say the folder is gone, never that it is back; only the
+              // library's state clears it, so that a refusal handled after the folder's null frame still waits.
+              if (libraryFolderOf(w.libraryFolder)?.gone === true) {
+                goneSaid.current = true;
+                setFolderGone(true);
+              }
               if (lockedWhileGone(w.libraryFolder)) return end("locked");
               continue;
             }
             if (e.type !== "library.state") continue;
             const d = e.data as LibraryState & { libraryFolder?: unknown };
-            setFolderGone(d.open !== false && libraryFolderOf(d.libraryFolder)?.gone === true);
+            const gone = d.open !== false && libraryFolderOf(d.libraryFolder)?.gone === true;
+            if (gone) goneSaid.current = true;
+            setFolderGone(gone);
             if (d.open === false || (d.libraryId !== undefined && d.libraryId !== watching)) return end("closed");
             if (lockedWhileGone(d.libraryFolder)) return end("locked");
-            if (libraryFolderOf(d.libraryFolder) === null) setOpenAgain((n) => n + 1);
+            if (libraryFolderOf(d.libraryFolder) === null && goneSaid.current) {
+              goneSaid.current = false;
+              setOpenAgain((n) => n + 1);
+            }
             if (d.mode) {
               const readOnly = d.mode !== "read-write";
               setLoaded((l) => (l.kind === "ready" && l.readOnly !== readOnly ? { ...l, readOnly } : l));

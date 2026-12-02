@@ -2016,6 +2016,8 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
     // No spin: nothing is asked again until the next adoption's state.
     expect(svc.lateAsked).toHaveLength(4);
 
+    // Second fix round (point 3): only the change from gone to back is an adoption, so the folder is said gone first.
+    svc.events.send("library.state", GONE_STATE);
     svc.events.send("library.state", OPEN_STATE);
     await waitFor(() => expect(handed).toContain(SECOND));
     await flush();
@@ -2023,6 +2025,119 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
     expect(svc.lateAsked).toHaveLength(5);
     expect(f.destroy).not.toHaveBeenCalled();
     expect(noteText()).toBe("Half a thought about page 1");
+  });
+
+  // Second fix round (point 3): a refusal that arrives late does not end the document. Each part asked for remembers
+  // whether the folder was said gone when it was SENT, and which adoption was the last one then.
+  describe("a refusal that arrives late", () => {
+    /** The later part's answers, each held until the test lets it go with the answer it chooses. */
+    function serveHeld() {
+      const held: Array<(answer: "ok" | Response) => void> = [];
+      const svc = serveGone({ late: () => "ok", projects: () => offline() });
+      // The later part's route again, holding each answer.
+      server.use(
+        http.get(url(DOC), async ({ request }) => {
+          const m = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "")!;
+          const start = Number(m[1]);
+          const end = Math.min(Number(m[2]), 4095);
+          const ok = () => new HttpResponse(new Uint8Array(end - start + 1), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-${end}/4096` } }) as unknown as Response;
+          if (start < LATE) return ok();
+          svc.lateAsked.push(start);
+          const answer = await new Promise<"ok" | Response>((r) => {
+            held.push(r);
+            onTestFinished(() => r("ok"));
+          });
+          return answer === "ok" ? ok() : answer;
+        }),
+      );
+      return { svc, held };
+    }
+
+    it("the folder gone, then its null frame, then the refusal of a part asked for while it was gone: the reader and the note stay, and the part is asked for again at the adoption", async () => {
+      const { svc, held } = serveHeld();
+      const { f, handed, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+      await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      // The folder's null frame (inside the adoption) is handled before the refusal sent while it was gone.
+      svc.events.send("source.wait", { libraryFolder: null });
+      await flush();
+      held[0]!(offline());
+      await flush();
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+      expect(noteText()).toBe("Half a thought about page 1");
+      expect(svc.lateAsked).toHaveLength(1);
+
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(held).toHaveLength(2));
+      held[1]!("ok");
+      await waitFor(() => expect(handed).toContain(LATE));
+      expect(svc.lateAsked).toHaveLength(2);
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(noteText()).toBe("Half a thought about page 1");
+    });
+
+    it("a refusal handled just after the adoption's state, of a part asked for before it: asked for again at once, once, then handed over", async () => {
+      const { svc, held } = serveHeld();
+      const { f, handed, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      // The adoption's state is handled first, then the refusal of the part sent while the folder was gone.
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(screen.queryByText(SENTENCES.readOnly)).toBeNull());
+      held[0]!(offline());
+      await waitFor(() => expect(held).toHaveLength(2));
+      held[1]!("ok");
+      await waitFor(() => expect(handed).toContain(LATE));
+      await flush();
+      expect(svc.lateAsked).toHaveLength(2);
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+    });
+
+    it("no spin: the part asked for again at once and refused again waits for the next adoption; a library.state of a healthy library asks for nothing", async () => {
+      const { svc, held } = serveHeld();
+      const { f, handed, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(screen.queryByText(SENTENCES.readOnly)).toBeNull());
+      held[0]!(offline());
+      await waitFor(() => expect(held).toHaveLength(2));
+      held[1]!(offline());
+      await flush();
+      await flush();
+      expect(svc.lateAsked).toHaveLength(2);
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      // States of a healthy library (no gone said before them) are not an adoption: nothing is asked.
+      svc.events.send("library.state", OPEN_STATE);
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      await flush();
+      expect(svc.lateAsked).toHaveLength(2);
+      // The folder goes and comes back: that adoption asks for it again.
+      svc.events.send("library.state", GONE_STATE);
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(held).toHaveLength(3));
+      held[2]!("ok");
+      await waitFor(() => expect(handed).toContain(LATE));
+      expect(svc.lateAsked).toHaveLength(3);
+      expect(f.destroy).not.toHaveBeenCalled();
+    });
   });
 
   // Fix round (I2 ii): the document ending in its failure view while a note is being written does not throw the text away.

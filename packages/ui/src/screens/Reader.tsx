@@ -303,6 +303,9 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   goneRef.current = folderGone;
   const waitingForFolder = useRef(new Set<() => void>());
   const openAgainSeen = useRef(openAgain);
+  /** The adoption heard last (second fix round, point 3): a part remembers it when it is sent. */
+  const openAgainNow = useRef(openAgain);
+  openAgainNow.current = openAgain;
   /** FR-795 (fix round, point 4): the annotation list shown now was refused LIBRARY_OFFLINE (the folder gone). */
   const listRefusedOffline = useRef(false);
   useEffect(() => {
@@ -438,13 +441,25 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       // needs it stays an empty box). Any other failure, or that refusal with the folder not said gone, fails the range.
       // A part that has waited once and is refused so again (a folder that comes and goes) waits again, whatever the
       // folder is said to be at that moment (fix round, I2 i); nothing is asked meanwhile.
+      // Second fix round (point 3): a refusal may arrive late, after the frames that say the folder is back. Each request
+      // remembers whether the folder was said gone when it was SENT, and the adoption heard last then. Its refusal is not
+      // a failure if it was sent while gone or before the latest adoption: with an adoption heard since it was sent, it is
+      // asked for again at once, ONCE; otherwise (or refused again) it waits for the next adoption. No spin.
       const askOpen = async (start: number, end: number, signal?: AbortSignal) => {
         let waited = false;
+        let askedAgain = false;
         for (;;) {
+          const sentGone = goneRef.current;
+          const sentAt = openAgainNow.current;
           try {
             return await ask(start, end, signal);
           } catch (e) {
-            if (!isLibraryOffline(e) || !(waited || goneRef.current) || signal?.aborted) throw e;
+            const adoptedSince = openAgainNow.current !== sentAt;
+            if (!isLibraryOffline(e) || !(waited || askedAgain || sentGone || adoptedSince || goneRef.current) || signal?.aborted) throw e;
+            if (adoptedSince && !askedAgain) {
+              askedAgain = true;
+              continue;
+            }
             waited = true;
             await folderBack(signal);
           }
