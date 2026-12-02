@@ -369,6 +369,9 @@ describe("ZoteroSync", () => {
   });
 
   it("a failed run reads as a failure, never up to date; a failed, stopped or problem run shows nothing that reads as success", async () => {
+    // FR-710: the clock is pinned to midday, as in the back-off test: these runs ended five minutes ago, and the line
+    // says "today" only while that is the same day (with the real clock this test failed in a day's first minutes).
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true, now: new Date(2026, 10, 12, 12, 0, 0) });
     const failed = run({ outcome: "failed", reason: "offline", counts: ZERO });
     const stopped = run({ ref: "group:7", outcome: "stopped", reason: "stopped-by-you", batchId: B1, counts: { ...ZERO, new: 4 } });
     const problems = run({ ref: "group:8", projectId: P3, outcome: "finished-with-problems", counts: { ...ZERO, failed: 2, new: 1 } });
@@ -546,6 +549,9 @@ describe("ZoteroSync", () => {
   });
 
   it("each pause says why and offers its remedy", async () => {
+    // FR-710: the clock is pinned to midday, as in the back-off test: these runs ended five minutes ago, and the line
+    // says "today" only while that is the same day (with the real clock this test failed in a day's first minutes).
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true, now: new Date(2026, 10, 12, 12, 0, 0) });
     const svc = useSvc({
       links: [
         { ref: "user:42", projectId: P1, paused: "undone" },

@@ -245,6 +245,24 @@ describe("Fieldwork", () => {
     expect(within(c).queryByRole("button", { name: "Withdraw consent of P-001" })).toBeNull();
   });
 
+  // FR-710 (a product fault, for a ruling; not mended): the screen shows a withdrawal's date as its UTC day
+  // (Fieldwork.tsx, `c.withdrawn.at.slice(0, 10)`). A consent withdrawn at 20:00 on 3 December in Chicago reads
+  // "Withdrawn on 2026-12-04" on that researcher's screen.
+  it.fails("FR-710: a withdrawal is dated by the computer's day, not UTC's (Chicago, 20:00 local)", async () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/Chicago";
+    onTestFinished(() => {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    });
+    const p = id();
+    db.participants.push({ id: p, code: "P-001", consentIds: [] });
+    db.consents.push({ id: id(), participantId: p, scope: "audio", date: "2026-03-14", withdrawn: { at: "2026-12-04T02:00:00.000Z" } });
+    render(<Fieldwork api={makeApi()} projectId={PID} />);
+    const strong = await screen.findByText((_, el) => el?.tagName === "STRONG" && /^Withdrawn on /.test(el.textContent ?? ""));
+    expect(strong.textContent).toBe("Withdrawn on 2026-12-03");
+  });
+
   it("a form that was detached before is offered for re-attaching, only after a confirmation (R119 carry-over)", async () => {
     const pid0 = id();
     db.participants.push({ id: pid0, code: "P-001", consentIds: [] });
