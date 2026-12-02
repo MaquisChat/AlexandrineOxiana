@@ -449,3 +449,76 @@ describe("FR-803: a project whose project.json is damaged", () => {
     expect(await hashes(folder)).toEqual(kept);
   });
 });
+
+describe("FR-803, second look S1: the old copy left by a whole move", () => {
+  const deps = () => ({
+    clock: () => new Date(),
+    deviceId: "dev-A",
+    hostname: "host-A",
+    pid: process.pid,
+    isPidAlive: () => true,
+    appConfigDir: join(kit.tmp, "config"),
+    settleMs: 0,
+    setInterval: () => ({}),
+    clearInterval: () => {},
+  });
+  const saidOf = (r: { integrityWarnings: ReadonlyArray<{ kind: string; file?: string }> }) =>
+    r.integrityWarnings.filter((w) => w.kind === "project-record-damaged" || w.kind === "project-record-unreadable");
+
+  /** The library at `root` opened by another handle, with its repository. */
+  async function openAt(root: string) {
+    const lib = await openLibrary(root, { ...deps(), deviceId: "dev-B", hostname: "host-B" });
+    onTestFinished(() => lib.close());
+    const ring = new KeyRing();
+    onTestFinished(() => ring.clear());
+    const repo = await openTestRepo(lib, ring, { tz: "UTC", scryptN: 2 ** 10 });
+    return { lib, repo };
+  }
+
+  it("a file added in the old copy's Sources after the move, then \"Delete the old copy\": the old copy opens read-only as moved and calls nothing damaged; the leftover is untouched", async () => {
+    const field = await makeProject(kit, OPEN_GOV, false, "Field");
+    await addSource(kit, field, { title: "Moves with the library" });
+    const env = { homeDir: join(kit.tmp, "home"), platform: "linux" as const, mounts: [{ path: "/", removable: false, network: false }] };
+    const res = await executeMove(kit.lib, join(kit.tmp, "Moved"), { deps: deps(), env, sourceRepo: kit.repo });
+    await kit.lib.close();
+    const note = join(kit.lib.root, "Projects", "Field", "Sources", "my-note.txt");
+    await writeFile(note, "a note written after the move\n");
+    await deleteOldCopy(kit.lib.root, res.confirmToken, { deps: deps() });
+    // What "Delete the old copy" kept: the note, the top MOVED.json; the project's record went.
+    await expect(readFile(join(kit.lib.root, "Projects", "Field", "project.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await readFile(join(kit.lib.root, "MOVED.json"));
+    const { lib, repo } = await openAt(kit.lib.root);
+    expect(lib.mode).toBe("read-only");
+    expect(lib.readOnlyReason).toBe("moved");
+    expect(saidOf(repo)).toEqual([]);
+    expect(await readFile(note, "utf8")).toBe("a note written after the move\n");
+  });
+
+  it("a deletion of the old copy cut short (the top MOVED.json, a project folder with Sources/ and no project.json): nothing is called damaged", async () => {
+    await makeProject(kit, OPEN_GOV, false, "Field");
+    await kit.lib.close();
+    const folder = join(kit.lib.root, "Projects", "Field");
+    await rm(join(folder, "project.json"));
+    await rm(join(folder, "governance.yaml"), { force: true });
+    await rm(join(folder, "audit"), { recursive: true, force: true });
+    await mkdir(join(folder, "Sources"), { recursive: true });
+    await writeFile(join(kit.lib.root, "MOVED.json"), JSON.stringify({ libraryId: kit.lib.id, movedAt: new Date().toISOString() }));
+    const kept = await hashes(folder);
+    const { lib, repo } = await openAt(kit.lib.root);
+    expect(lib.mode).toBe("read-only");
+    expect(lib.readOnlyReason).toBe("moved");
+    expect(saidOf(repo)).toEqual([]);
+    expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("guard: in such an old copy a project.json that is present and torn is still said as damaged", async () => {
+    await makeProject(kit, OPEN_GOV, false, "Good");
+    await makeProject(kit, OPEN_GOV, false, "Damaged");
+    await kit.lib.close();
+    await damage(join(kit.lib.root, "Projects", "Damaged"), "torn");
+    await writeFile(join(kit.lib.root, "MOVED.json"), JSON.stringify({ libraryId: kit.lib.id, movedAt: new Date().toISOString() }));
+    const { lib, repo } = await openAt(kit.lib.root);
+    expect(lib.readOnlyReason).toBe("moved");
+    expect(saidOf(repo)).toEqual([expect.objectContaining(DAMAGED_WARNING)]);
+  });
+});

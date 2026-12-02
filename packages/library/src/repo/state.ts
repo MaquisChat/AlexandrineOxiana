@@ -17,7 +17,7 @@ import {
 } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
 import { SourceWaitStoppedError, sourceWaitTracker, type SilentRead, type SourceWaitReport, type SourceWaitTracker } from "../fs/source-stop.js";
-import { closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
+import { MOVED_MARKER, closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
 import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning } from "./audit-store.js";
 import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
 import { absPath, maySourceFolder, readEntryRecord, readMaybe, readSourceRecord } from "./io.js";
@@ -145,6 +145,10 @@ export async function readProjectRecord(root: string, name: string): Promise<Pro
   }
   if (!raw) {
     if (!(await fsp.lstat(dir).then((st) => st.isDirectory(), () => false))) return { kind: "none" };
+    // Second look S1: in the old copy of a move (its top MOVED.json, read-only as "moved"), a folder with no record is
+    // what "Delete the old copy" keeps (a file added after the move) or one cut short leaves: not a project, as before
+    // FR-803. A record that exists and is damaged there is still said, below.
+    if (await fsp.stat(join(root, MOVED_MARKER)).then((st) => st.isFile(), () => false)) return { kind: "none" };
     for (const mark of PROJECT_MARKS) {
       if (await fsp.lstat(join(dir, mark)).then(() => true, () => false)) return { kind: "damaged", damage: "missing", message: "project.json: missing" };
     }
