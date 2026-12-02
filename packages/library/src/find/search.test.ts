@@ -522,7 +522,10 @@ describe("what is sent, and to whom", () => {
     crossref(line, "crossref-weak-ties.json");
     openalex(line, "openalex-empty.json");
     await search(line, ctx(client()));
-    expect(seen.map((s) => `${s.origin}${s.path}`)).toEqual([
+    // FR-811: the two services are asked at once, and which request reaches the wire first is the file system's to say
+    // (each first looks for the lookup cache's folder, and those two looks can end in either order): the requests are
+    // compared in a fixed order, each exactly, and there are exactly these two.
+    expect(seen.map((s) => `${s.origin}${s.path}`).sort()).toEqual([
       `https://api.crossref.org/works?query.bibliographic=%22weak%20ties%22%20Granovetter%20%26%20co%20%2F%201973%3F%23&rows=5&select=${SELECT}`,
       "https://api.openalex.org/works?search=%22weak%20ties%22%20Granovetter%20%26%20co%20%2F%201973%3F%23&per-page=5",
     ]);
