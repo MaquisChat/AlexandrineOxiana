@@ -437,6 +437,23 @@ describe("attachFiles: drop onto a source", () => {
     });
   }
 
+  it("FR-807: on the night the clocks go back, the repeated hour gives the same label; the second file's name takes \" (2)\"", async () => {
+    let now = new Date("2026-11-01T06:30:00.000Z"); // 01:30 CDT in Chicago
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => now, tz: "America/Chicago" });
+    const a = createAttach({ repo: r, http });
+    const { project: p } = await r.createProject({ name: "Fall back", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
+    const [made] = await a.attachFiles(p.id, [await put("slides.pdf", await slidesPdf())]);
+    const one = await put("one.pdf", await buildPdf({ title: "One", lines: ["One"] }));
+    const two = await put("two.pdf", await buildPdf({ title: "Two", lines: ["Two"] }));
+    expect((await a.attachFiles(p.id, [one], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
+    now = new Date("2026-11-01T07:30:00.000Z"); // 01:30 CST, an hour later
+    expect((await a.attachFiles(p.id, [two], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
+    const names = (await r.getSource(p.id, made!.sourceId!)).assets.map((x) => x.path.slice(x.path.lastIndexOf("/") + 1)).filter((n) => n.includes(" added "));
+    expect(names).toHaveLength(2);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0130.pdf"))).toHaveLength(1);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0130 (2).pdf"))).toHaveLength(1);
+  });
+
   it("adds the file as an original of that source (metadata unchanged); the same file again is a duplicate", async () => {
     const p = await project();
     crossref().intercept({ path: `/works/${FIXTURE_DOI}`, method: "GET" }).reply(200, fixture("crossref-work.json"), JSON_HEADERS).times(1);
