@@ -51,7 +51,7 @@ import * as fsp from "node:fs/promises";
 import { basename } from "node:path";
 import { libraryVersion } from "../resources.js";
 import { fileTypeFromFile } from "file-type";
-import { findDuplicate, type DupKey, type FileNamePattern, type SourceFile } from "@ao/core";
+import { eventStamp, findDuplicate, type DupKey, type FileNamePattern, type SourceFile } from "@ao/core";
 import { UnsafeFileError, extractMetadata } from "../extract/index.js";
 import { TITLES_WITHHELD_NOTE, forgetSensitiveIfLocked, lookupContextFor, titlesWithheld, type HttpClient, type LookupContext } from "../lookup/index.js";
 import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
@@ -59,7 +59,7 @@ import { whileOpen } from "../library.js";
 import { LookupCancelledError } from "../lookup/http.js";
 import { kindFor, mimeFor } from "../repo/io.js";
 import { storeRequest } from "../repo/sources.js";
-import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, projectCollectionsAndTags, repoLibrary, type Repo } from "../repo/repo.js";
+import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, projectCollectionsAndTags, repoClock, repoLibrary, repoTz, type Repo } from "../repo/repo.js";
 import { FOLDER_NOT_ANSWERING_TEXT, IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
 import { realInsideLibrary, realOrNearest } from "../fs/inside-library.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonable, sourceFolderOutstanding, withSourceStop } from "../fs/source-stop.js";
@@ -203,9 +203,12 @@ const cancelled = (path: string): AttachOutcome => ({ path, outcome: "cancelled"
 /** Thrown inside the creating change when the collection was deleted meanwhile: that change is taken back. */
 class CollectionGone extends Error {}
 
-/** A short label for an added original's file name: its kind and when it was added (no user file name). */
-function addedLabel(kind: string, at: Date): string {
-  return `${kind} added ${at.toISOString().slice(0, 16).replace("T", " ").replace(":", "")}`;
+/**
+ * A short label for an added original's file name: its kind and when it was added (no user file name), by the
+ * repository's clock, as the researcher reads it (FR-807, `eventStamp`).
+ */
+function addedLabel(repo: Repo, projectId: string, kind: string): string {
+  return `${kind} added ${eventStamp(repoClock(repo)(), repo.getProject(projectId), repoTz(repo))}`;
 }
 
 export function createAttach(deps: AttachDeps): Attach {
@@ -328,7 +331,7 @@ export function createAttach(deps: AttachDeps): Attach {
     const { ext, kind } = stored;
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy
     await withSourceStop(storeStop, () =>
-      addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()), ...(!deps.readable ? { noFollow: true } : {}) }, "manual_upload", {
+      addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(repo, projectId, kind), ...(!deps.readable ? { noFollow: true } : {}) }, "manual_upload", {
         hasLocation,
         ...(unread ? { locationUnread: true } : {}),
         refuse: rule.hook,
