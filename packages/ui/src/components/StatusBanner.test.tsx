@@ -553,6 +553,18 @@ describe("FR-803 (R796, R798 2): a project whose record file (project.json) is d
     expect([...st.querySelectorAll("[dir='auto']")].map((e) => e.textContent)).toEqual([place]);
     cleanup();
   });
+
+  it("R798 3: a record that cannot be opened says its own fixed sentence, the folder's name isolated", () => {
+    const place = "Ledger ‮gpj Ward";
+    const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "project-record-unreadable", detail: "the service's detail", place }] });
+    render(<StatusBanner variant={b!} />);
+    const st = screen.getByRole("status");
+    expect(st.textContent).toBe(
+      `A project's folder in this library could not be read, because its record file (project.json) could not be opened: ${place}. The other projects are not affected. Nothing in that folder has been changed. Check that the file can be read (its permissions, the disk it is on), then open the library again.`,
+    );
+    expect([...st.querySelectorAll("[dir='auto']")].map((e) => e.textContent)).toEqual([place]);
+    cleanup();
+  });
 });
 
 describe("R590 (FR-755): what the app cannot finish", () => {

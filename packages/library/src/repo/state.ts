@@ -103,23 +103,46 @@ export function parseProjectJson(v: unknown): ProjectJson {
 const PROJECT_MARKS = ["governance.yaml", "Sources", "audit"] as const;
 
 /** How the record file of a project folder is damaged (FR-803): what the integrity warning's detail says. */
-export type ProjectRecordDamage = "torn or not JSON" | "not a project record" | "empty" | "missing";
+export type ProjectRecordDamage = "torn or not JSON" | "not a project record" | "empty" | "missing" | "a folder";
+
+/**
+ * R798 3: the errors of reading an existing `project.json` that belong to that file or the disk it is on (a permission
+ * refused, a disk error): its project is left out and said, as a damaged one is. Any other (EMFILE, ENOMEM and the like:
+ * this process, not the file) still fails the opening, as before.
+ */
+const RECORD_CANNOT_BE_OPENED = new Set(["EACCES", "EPERM", "EIO", "ENXIO", "ENODEV", "ESTALE", "ELOOP", "ETIMEDOUT"]);
+
+/** What `readProjectRecord` finds at an entry of `Projects/`. */
+export type ProjectRecord =
+  | { kind: "none" }
+  | { kind: "project"; data: ProjectJson }
+  | { kind: "damaged"; damage: ProjectRecordDamage; message: string }
+  | { kind: "unreadable"; code: string; message: string };
+
+/** A project folder the opening leaves out (FR-803, R798 3): its record is damaged, or cannot be opened. */
+export type LeftOutRecord = Extract<ProjectRecord, { kind: "damaged" | "unreadable" }>;
 
 /**
  * FR-803 (R796): the one rule, for the opening, the index rebuild and "Check library" alike, of what the entry `name` of
  * `Projects/` is: `none` (not a project: an entry that is not a folder, R778 M5, or a folder with neither a record nor
- * another mark of a project), `project` (its record, read), or `damaged` (a project whose record file is damaged: torn,
- * not JSON, of the wrong shape, empty, or missing while the folder keeps the other marks of a project). Reads only. An
- * error reading the record other than its absence (a permission refused, a disk error) is thrown, as before.
+ * another mark of a project), `project` (its record, read), `damaged` (a project whose record file is damaged: torn,
+ * not JSON, of the wrong shape, empty, a folder (R798 3), or missing while the folder keeps the other marks of a
+ * project), or `unreadable` (R798 3: its record exists and cannot be opened: `RECORD_CANNOT_BE_OPENED`). Reads only.
+ * Any other error reading the record is thrown, as before.
  */
-export async function readProjectRecord(
-  root: string,
-  name: string,
-): Promise<{ kind: "none" } | { kind: "project"; data: ProjectJson } | { kind: "damaged"; damage: ProjectRecordDamage; message: string }> {
+export async function readProjectRecord(root: string, name: string): Promise<ProjectRecord> {
   const dir = join(root, "Projects", name);
-  const raw = await readEntryRecord(join(dir, "project.json"));
+  let raw: Buffer | null;
   // `message`: what the index rebuild and "Check library" say of such a folder when the opening did not (as before
-  // FR-803: the parser's own words after "project.json: ").
+  // FR-803: the error's or the parser's own words).
+  try {
+    raw = await readEntryRecord(join(dir, "project.json"));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "";
+    if (code === "EISDIR") return { kind: "damaged", damage: "a folder", message: (err as Error).message };
+    if (RECORD_CANNOT_BE_OPENED.has(code)) return { kind: "unreadable", code, message: (err as Error).message };
+    throw err;
+  }
   if (!raw) {
     if (!(await fsp.lstat(dir).then((st) => st.isDirectory(), () => false))) return { kind: "none" };
     for (const mark of PROJECT_MARKS) {
@@ -144,7 +167,7 @@ export async function readProjectRecord(
 /**
  * FR-803 (R798 1): what the opening of a library said of its project folders, for the index rebuild and "Check library"
  * on the same library (the handle it was opened with). They leave out exactly the folders the opening left out (said by
- * a `project-record-damaged` warning), even once repaired, until the library is opened again; any other folder whose
+ * a `project-record-damaged` or `project-record-unreadable` warning), even once repaired, until the library is opened again; any other folder whose
  * record cannot be read is reported by them as before, and a project the repository still holds keeps its rows in the
  * index (`held`: its record as loaded).
  */
@@ -155,8 +178,8 @@ export interface ProjectsAsOpened {
   held(rel: string): ProjectJson | undefined;
 }
 
-/** Kinds of the opening's warning of a folder it left out (FR-803). */
-export const LEFT_OUT_AT_OPENING: ReadonlySet<IntegrityWarning["kind"]> = new Set(["project-record-damaged"]);
+/** Kinds of the opening's warning of a folder it left out (FR-803; R798 3). */
+export const LEFT_OUT_AT_OPENING: ReadonlySet<IntegrityWarning["kind"]> = new Set(["project-record-damaged", "project-record-unreadable"]);
 
 const openings = new WeakMap<object, RepoCore>();
 
@@ -176,7 +199,7 @@ export function projectsAsOpened(library: object | undefined): ProjectsAsOpened 
 }
 
 /**
- * FR-803: the folders of `Projects/` (by name) whose record file is damaged, found before the opening acts on anything,
+ * FR-803: the folders of `Projects/` (by name) whose record file is damaged or cannot be opened (R798 3), found before the opening acts on anything,
  * so that nothing is done in them (no roll-back of an interrupted change there). Hidden folders and projects moved away
  * are not projects of this library. A folder that cannot be read now is left to the loading, which says it as before.
  */
@@ -191,7 +214,7 @@ export async function damagedProjectFolders(root: string): Promise<Set<string>> 
   for (const name of names) {
     if (name.startsWith(".") || (await projectMovedAway(root, name))) continue;
     const r = await readProjectRecord(root, name).catch(() => null);
-    if (r?.kind === "damaged") out.add(name);
+    if (r?.kind === "damaged" || r?.kind === "unreadable") out.add(name);
   }
   return out;
 }
@@ -658,16 +681,26 @@ export async function loadProjects(
     if (name.startsWith(".")) continue;
     // A project moved to another library (split move): its old folder is not part of this one.
     if (await projectMovedAway(core.root, name)) continue;
-    const loaded = await loadProjectFolder(core, name, beforeAudit, (rel, damage) => {
+    const loaded = await loadProjectFolder(core, name, beforeAudit, (rel, rec) => {
       // FR-803 (R796): the library opens without it; it is said, by its folder (the researcher's own name, never in the
-      // detail), and nothing in its folder is read further or ever written, moved or removed.
-      if (core.integrityWarnings.some((w) => w.kind === "project-record-damaged" && w.file === rel)) return;
-      core.integrityWarnings.push({
-        projectId: "*",
-        kind: "project-record-damaged",
-        file: rel,
-        detail: `a project folder's record file (project.json) is damaged (${damage}); that project was not opened and nothing in its folder was changed`,
-      });
+      // detail), and nothing in its folder is read further or ever written, moved or removed. R798 3: so is a record
+      // that cannot be opened, by a warning of its own kind.
+      if (core.integrityWarnings.some((w) => LEFT_OUT_AT_OPENING.has(w.kind) && w.file === rel)) return;
+      core.integrityWarnings.push(
+        rec.kind === "damaged"
+          ? {
+              projectId: "*",
+              kind: "project-record-damaged",
+              file: rel,
+              detail: `a project folder's record file (project.json) is damaged (${rec.damage}); that project was not opened and nothing in its folder was changed`,
+            }
+          : {
+              projectId: "*",
+              kind: "project-record-unreadable",
+              file: rel,
+              detail: `a project folder's record file (project.json) could not be opened (${rec.code}); that project was not opened and nothing in its folder was changed`,
+            },
+      );
     });
     if (loaded) out.push(loaded);
   }
@@ -675,22 +708,22 @@ export async function loadProjects(
 }
 
 /**
- * Reads one project folder `Projects/<name>`: null when it holds no project, or a project whose record is damaged
- * (FR-803: then `onDamaged` is told, and nothing more of the folder is read).
+ * Reads one project folder `Projects/<name>`: null when it holds no project, or a project whose record is damaged or
+ * cannot be opened (FR-803, R798 3: then `onDamaged` is told, and nothing more of the folder is read).
  */
 export async function loadProjectFolder(
   core: RepoCore,
   name: string,
   beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
-  onDamaged?: (rel: string, damage: ProjectRecordDamage) => void,
+  onDamaged?: (rel: string, rec: LeftOutRecord) => void,
 ): Promise<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] } | null> {
   const projectsDir = join(core.root, "Projects");
   // R778 M5: an entry of Projects/ that is not a folder holds no project: skipped, silently.
   const rec = await readProjectRecord(core.root, name);
   if (rec.kind === "none") return null;
   const rel = `Projects/${name}`;
-  if (rec.kind === "damaged") {
-    onDamaged?.(rel, rec.damage);
+  if (rec.kind === "damaged" || rec.kind === "unreadable") {
+    onDamaged?.(rel, rec);
     return null;
   }
   const data = rec.data;

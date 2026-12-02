@@ -222,6 +222,9 @@ const PLACE_WARNINGS: Record<string, (n: number, place: string) => string> = {
   // FR-803 (R796, R798 2): a project whose record file is damaged; `place` is its folder's name (the researcher's own text).
   "project-record-damaged": (_n, place) =>
     `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. To get the project back, restore it from a backup, or put back a good copy of the file and open the library again. A restored project comes back in a new folder; this message stays until the damaged folder is moved out of the library's Projects folder.`,
+  // R798 3: a project whose record file exists and cannot be opened (a permission refused, a disk error).
+  "project-record-unreadable": (_n, place) =>
+    `A project's folder in this library could not be read, because its record file (project.json) could not be opened: ${place}. The other projects are not affected. Nothing in that folder has been changed. Check that the file can be read (its permissions, the disk it is on), then open the library again.`,
 };
 
 /**

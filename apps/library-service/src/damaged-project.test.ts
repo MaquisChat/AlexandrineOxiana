@@ -4,11 +4,11 @@
  * the warning `project-record-damaged` with the folder's name as its place (the researcher's own text, for the screen
  * only): never in the detail, never in a log line.
  */
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { deviceDeps, type Deps } from "@ao/library";
 import { createService, type LibraryService } from "./server.js";
 
@@ -22,6 +22,7 @@ consent:
   requireLegalBasis: false
 `;
 
+const asRoot = process.getuid?.() === 0;
 let tmp: string;
 let deps: Deps;
 let svc: LibraryService | undefined;
@@ -73,6 +74,32 @@ describe("FR-803: a project whose project.json is damaged, as the service says i
     expect(String(state.integrityWarnings[0]!.detail)).not.toContain("Ledger");
     const check = await call({ url: "/libraries/integrity?sample=full" });
     expect(check.status, check.body).toBe(200);
+    expect(check.json.integrityWarnings).toEqual([expect.objectContaining(expected)]);
+    expect(check.json.report.errors).toEqual([]);
+    expect(logged.join("")).not.toContain("Ledger");
+  });
+
+  // R798 3: root reads every file whatever its permissions; this runs as another user (`pnpm test:nonroot`).
+  it.skipIf(asRoot)("a project.json that cannot be opened (EACCES): the library opens and the warning project-record-unreadable carries the folder's name as its place", async () => {
+    svc = await createService({ token: TOKEN, deps, worker: null, logStream: new Writable({ write: (c, _e, cb) => (logged.push(String(c)), cb()) }) });
+    const path = join(tmp, "Lib");
+    expect((await call({ method: "POST", url: "/libraries", body: { path, name: "Lib" } })).status).toBe(200);
+    const good = await call({ method: "POST", url: "/projects", body: { name: "Good", governanceYaml: OPEN_GOV, encryption: { enabled: false } } });
+    expect(good.status, good.body).toBe(200);
+    expect((await call({ method: "POST", url: "/projects", body: { name: "Ledger Ward 7", governanceYaml: OPEN_GOV, encryption: { enabled: false } } })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const record = join(path, "Projects", "Ledger Ward 7", "project.json");
+    await chmod(record, 0o000);
+    onTestFinished(() => chmod(record, 0o644).catch(() => {}));
+
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path } });
+    expect(opened.status, opened.body).toBe(200);
+    expect((await call({ url: "/projects" })).json.projects.map((p: { id: string }) => p.id)).toEqual([good.json.project.id]);
+    const expected = { projectId: "*", kind: "project-record-unreadable", place: "Ledger Ward 7" };
+    const state = svc.state.libraryState() as { integrityWarnings: Array<Record<string, unknown>> };
+    expect(state.integrityWarnings).toEqual([expect.objectContaining(expected)]);
+    expect(String(state.integrityWarnings[0]!.detail)).not.toContain("Ledger");
+    const check = await call({ url: "/libraries/integrity?sample=full" });
     expect(check.json.integrityWarnings).toEqual([expect.objectContaining(expected)]);
     expect(check.json.report.errors).toEqual([]);
     expect(logged.join("")).not.toContain("Ledger");

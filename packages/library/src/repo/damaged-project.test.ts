@@ -8,7 +8,7 @@
  * project, a restore, or a move (which refuses, as it did). Real files under a temporary root.
  */
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
@@ -72,8 +72,8 @@ async function hashes(dir: string): Promise<Record<string, string>> {
   return out;
 }
 
-type Damage = "torn" | "not JSON" | "the wrong shape" | "empty" | "missing";
-const DAMAGES: Damage[] = ["torn", "not JSON", "the wrong shape", "empty", "missing"];
+type Damage = "torn" | "not JSON" | "the wrong shape" | "empty" | "missing" | "a folder";
+const DAMAGES: Damage[] = ["torn", "not JSON", "the wrong shape", "empty", "missing", "a folder"];
 
 async function damage(folder: string, how: Damage): Promise<void> {
   const file = join(folder, "project.json");
@@ -82,10 +82,17 @@ async function damage(folder: string, how: Damage): Promise<void> {
   else if (how === "not JSON") await writeFile(file, "this is not a project record\n");
   else if (how === "the wrong shape") await writeFile(file, JSON.stringify({ formatVersion: 1, project: { id: 7, name: ["not", "a", "name"] } }));
   else if (how === "empty") await writeFile(file, "");
-  else await rm(file);
+  else if (how === "a folder") {
+    // R798 3: a project.json that is a folder (EISDIR) is damaged too.
+    await rm(file);
+    await mkdir(file);
+  } else await rm(file);
 }
 
 const DAMAGED_WARNING = { projectId: "*", kind: "project-record-damaged", file: "Projects/Damaged" };
+const UNREADABLE_WARNING = { projectId: "*", kind: "project-record-unreadable", file: "Projects/Damaged" };
+/** Root reads every file whatever its permissions: the tests of a record that cannot be opened run as another user (`pnpm test:nonroot`). */
+const asRoot = process.getuid?.() === 0;
 
 describe("FR-803: a project whose project.json is damaged", () => {
   it.each(DAMAGES)("%s: the library opens, the other project loads, takes a change, is indexed and checked; the damaged one is said once and its folder is unchanged", async (how) => {
@@ -116,6 +123,35 @@ describe("FR-803: a project whose project.json is damaged", () => {
     onTestFinished(() => handle.close());
     expect(await rebuildIndex(handle, ring, lib)).toMatchObject({ indexed: 2, errors: [] });
     expect((await checkIntegrity(lib, "full", { keyRing: ring })).errors).toEqual([]);
+    expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it.skipIf(asRoot)("R798 3: a project.json that cannot be opened (EACCES): the library opens without that project, says it by a warning of its own kind, and nothing in its folder changes", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    await addSource(kit, bad, { title: "In the unreadable project" });
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    const record = join(folder, "project.json");
+    const kept = await hashes(folder);
+    await chmod(record, 0o000);
+    onTestFinished(() => chmod(record, 0o644).catch(() => {}));
+    await expect(readFile(record)).rejects.toMatchObject({ code: "EACCES" });
+
+    const { lib, repo, ring } = await openAgain();
+    expect(lib.mode).toBe("read-write");
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    const said = repo.integrityWarnings.filter((w) => w.kind === "project-record-unreadable");
+    expect(said).toEqual([expect.objectContaining(UNREADABLE_WARNING)]);
+    expect(said[0]!.detail).not.toContain("Damaged");
+    expect(repo.integrityWarnings.filter((w) => w.kind !== "project-record-unreadable")).toEqual([]);
+    await addSource(kit, repo.getProject(good.id), { title: "After" });
+    const handle = new IndexHandle(lib.root);
+    onTestFinished(() => handle.close());
+    expect(await rebuildIndex(handle, ring, lib)).toMatchObject({ indexed: 1, errors: [] });
+    expect((await checkIntegrity(lib, "full", { keyRing: ring })).errors).toEqual([]);
+    const fresh = await repo.createProject({ name: "Damaged", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(fresh.project.folder).not.toBe("Projects/Damaged");
+    await chmod(record, 0o644);
     expect(await hashes(folder)).toEqual(kept);
   });
 
