@@ -1118,6 +1118,91 @@ describe("FR-796: a save of the rules wakes the entries the rules had refused", 
     expect(await queueFile(other)).toEqual(before);
     expect(asked.map((a) => a.text)).not.toContain(parseReference(LINE_2)!.text);
   });
+
+  // FR-796 fix round (the review's I1): a row woken by a save of the rules starts its fresh attempt without what "Try
+  // again" drops. The table is written from the base's `retry` (e793996, runner.ts :2578-2587), row by row: the reason,
+  // the next try, `duplicateOf`, `elsewhere` and `match` always go; the candidates stay only for a work added from a
+  // person's list, resting "failed", whose candidates hold its work; `chosen`, `people` and `morePeople` stay only when
+  // `chosen` is one of the entry's people; everything else (the work added, its parent, a person's works) stays.
+  const W = (id: string) => ({ id, title: "Zorblatt Grammar of Habitus", creators: [], type: "article-journal" as const, identifiers: {}, providers: ["openalex"] });
+  const PEOPLE = [{ id: "A5001", name: "Ottoline Brackwater", worksCount: 3, subjects: [] }];
+  const FIELDS = ["candidates", "people", "morePeople", "works", "moreWorks", "chosen", "match", "duplicateOf", "elsewhere", "nextTryAt", "reason", "work", "parentId"] as const;
+  const FRESH: Array<{ what: string; fields: () => Partial<FindEntry>; keeps: ReadonlyArray<(typeof FIELDS)[number]> }> = [
+    {
+      what: "a line whose work was chosen and matched, its duplicate question and next try",
+      fields: () => ({ candidates: [W("c-1"), W("c-2")], chosen: "c-1", match: { method: "find-chosen", confidence: 1 }, duplicateOf: newId(), elsewhere: true, nextTryAt: new Date(NOW + 60_000).toISOString() }),
+      keeps: [],
+    },
+    { what: "a work added from a person's list, its line for choosing being its work", fields: () => ({ parentId: newId(), work: "W1000", candidates: [W("W1000")], match: { method: "find-match", confidence: 0.9 } }), keeps: ["candidates", "work", "parentId"] },
+    { what: "a work added whose line for choosing is not its work", fields: () => ({ parentId: newId(), work: "W1000", candidates: [W("W2000")] }), keeps: ["work", "parentId"] },
+    { what: "a work added known by its chosen id alone", fields: () => ({ parentId: newId(), chosen: "W1000", candidates: [W("W1000")] }), keeps: ["candidates", "parentId"] },
+    // (`morePeople` goes all the same: the store's fitting of a line with a person chosen drops it, R271 M6.)
+    { what: "a person chosen among the entry's people, with their works", fields: () => ({ chosen: "A5001", people: PEOPLE, morePeople: true, works: [W("W1000")], moreWorks: true }), keeps: ["chosen", "people", "works", "moreWorks"] },
+    { what: "a person's id chosen that is not among the entry's people", fields: () => ({ chosen: "A5009", people: PEOPLE, morePeople: true }), keeps: [] },
+  ];
+  /** The first line of the entry going back to "looking-up", as the queue file holds it (before any lookup of it). */
+  async function firstLookingUp(p: Project, id: string): Promise<FindEntry | undefined> {
+    const lines = (await queueFile(p)).toString("utf8").split("\n").filter(Boolean);
+    for (const l of lines) {
+      let x: unknown;
+      try {
+        x = JSON.parse(l);
+      } catch {
+        continue;
+      }
+      const e = x as FindEntry;
+      if (e?.id === id && e.state === "looking-up") return e;
+    }
+    return undefined;
+  }
+  for (const path of ["Try again", "a save of the rules", "a save of Search sources"] as const) {
+    for (const c of FRESH) {
+      it(`a fresh attempt by ${path} (FR-796 I1): ${c.what} — as the base's "Try again" leaves it`, async () => {
+        const p = await project();
+        const r = runner();
+        const at = new Date(NOW).toISOString();
+        const reason: FindEntry["reason"] = path === "a save of Search sources" ? { code: "switched-off", by: "settings" } : { code: "not-allowed", by: "rules" };
+        const e: FindEntry = { id: newId(), projectId: p.id, typed: "Quillfeather, Zorblatt Grammar of Habitus", state: "failed", reason, createdAt: at, updatedAt: at, attempts: 2, ...c.fields() };
+        await appendFindEntries(coreOf(), p.id, [e], "add");
+        if (path === "Try again") await r.retry(p.id, e.id);
+        else if (path === "a save of the rules") await saveRules(r, p, `${GOV()}\n# saved again\n`);
+        else {
+          await r.resume(p.id); // the project's queue running, as at an opening (it leaves an entry resting "switched off")
+          await r.wakeSettings(p.id);
+        }
+        await until(async () => (await firstLookingUp(p, e.id)) !== undefined, "the fresh attempt's line");
+        const fresh = (await firstLookingUp(p, e.id))!;
+        expect(fresh).toMatchObject({ state: "looking-up", attempts: 0, typed: e.typed });
+        for (const f of FIELDS) expect(fresh[f], f).toEqual(c.keeps.includes(f) ? e[f] : undefined);
+        // Its lookup is let end before the test does (nothing of it left writing).
+        await until(async () => (await entryOf(p, e.id))?.state !== "looking-up" && !r.atWork(p.id, e.id), "its lookup to end");
+      });
+    }
+  }
+
+  it("FR-796 (I1): a choice the store refused, the rules mended: the line is looked up afresh, with no earlier choice or match above it", async () => {
+    const other: Work = { doi: "10.5555/ao.f4.zorblatt.2", title: "Zorblatt Grammar of Habitus Revisited", family: "Quillfeather", year: 2001 };
+    const line = "Quillfeather, Zorblatt Grammar";
+    know(line, cr(ZORBLATT, other));
+    const p = await project({ gov: GDPR(false) });
+    const r = runner();
+    const id = (await r.add(p.id, [line])).added[0]!.id;
+    await settled(p, id);
+    const choose = (await entryOf(p, id))!;
+    expect(choose.state).toBe("choose");
+    const pick = choose.candidates!.find((x) => x.identifiers.doi === other.doi)!;
+    await r.choose(p.id, id, pick.id).catch(() => undefined);
+    await until(async () => (await entryOf(p, id))?.state === "failed", "the store's refusal");
+    expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { by: "rules" }, chosen: pick.id, match: { method: "find-chosen" } });
+    await saveRules(r, p, GDPR(true));
+    await until(async () => (await entryOf(p, id))?.state === "choose", "the line to be looked up afresh");
+    const again = (await entryOf(p, id))!;
+    expect(again.chosen).toBeUndefined();
+    expect(again.match).toBeUndefined();
+    expect(again.reason).toBeUndefined();
+    expect(again.candidates!.length).toBeGreaterThanOrEqual(2);
+    expect(await sourcesOf(p)).toEqual([]);
+  });
 });
 
 describe("failures are told truthfully and retried politely", () => {

@@ -222,6 +222,22 @@ const recordRestsRuled = (e: FindEntry): boolean => !e.sourceId && e.state === "
 /** A work added from a person's list, or a person chosen: OpenAlex's alone (as `lookup` and `wakeSettings` decide). */
 const openAlexOnly = (e: FindEntry): boolean => !!workOfAdded(e) || (isPersonId(e.chosen) && !!e.people?.some((x) => x.id === e.chosen));
 
+/**
+ * FR-796 (the review's I1): the fields a fresh attempt of the record part starts without — "Try again" (`retry`), and the
+ * wakes by a save of the rules (`wakeRuled`) and of Search sources (`wakeSettings`) alike, so that a row woken comes back
+ * exactly as "Try again" would leave it: the reason, the next try, the duplicate question, "elsewhere" and the match
+ * always go. F8: a work added from a person's list keeps its work (never dropped); the line kept for choosing (its
+ * candidate) is kept only when no fresh record replaced it — a "failed" entry — so that a researcher's "None of these"
+ * is never undone by a retry: with nothing to compare with, the work is asked about again. An author's entry keeps the
+ * person whose works did not come. F8b: otherwise it starts afresh — people stored for an author offer are not kept
+ * (R279 c).
+ */
+function freshAttemptDrops(cur: FindEntry): Array<keyof FindEntry> {
+  const keepCandidates = workOfAdded(cur) !== undefined && cur.state === "failed" && cur.candidates?.some((c) => c.id === workOfAdded(cur));
+  const keepChosen = isPersonId(cur.chosen) && !!cur.people?.some((x) => x.id === cur.chosen);
+  return ["reason", "nextTryAt", "duplicateOf", "elsewhere", "match", ...(keepCandidates ? [] : (["candidates"] as const)), ...(keepChosen ? [] : (["chosen", "people", "morePeople"] as const))];
+}
+
 const VERSION: string = libraryVersion();
 
 /** The entry is not (or no longer) in the state the action needs. Nothing was changed. */
@@ -2576,15 +2592,8 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
         return next!;
       }
       // F8: a work added from a person's list keeps its work (it is asked again by its id, never searched by text),
-      // and an author's entry keeps the person whose works did not come.
-      // An added work keeps `work` (never dropped); the line kept for choosing (its candidate) is kept only when no fresh
-      // record replaced it — a "failed" entry — so that a researcher's "None of these" is never undone by a retry: with
-      // nothing to compare with, the work is asked about again.
-      const keepCandidates = workOfAdded(cur) !== undefined && cur.state === "failed" && cur.candidates?.some((c) => c.id === workOfAdded(cur));
-      const keepChosen = isPersonId(cur.chosen) && !!cur.people?.some((x) => x.id === cur.chosen);
-      // F8b: otherwise it starts afresh — people stored for an author offer are not kept (R279 c).
-      const drop: Array<keyof FindEntry> = ["reason", "nextTryAt", "duplicateOf", "elsewhere", "match", ...(keepCandidates ? [] : (["candidates"] as const)), ...(keepChosen ? [] : (["chosen", "people", "morePeople"] as const))];
-      const [next] = await write(projectId, [evolve(cur, { state: "looking-up", attempts: 0 }, drop, stamp())], "update");
+      // and an author's entry keeps the person whose works did not come; otherwise it starts afresh (`freshAttemptDrops`).
+      const [next] = await write(projectId, [evolve(cur, { state: "looking-up", attempts: 0 }, freshAttemptDrops(cur), stamp())], "update");
       return next!;
     });
     enqueue(projectId, entryId);
@@ -2700,7 +2709,8 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
         const q = [...(await readFindQueueIn(repo, projectId)).values()];
         const copy = copiesOn ? q.filter(copyRestsSwitchedOff) : [];
         const record = q.filter(recordRestsSwitchedOff).filter(recordNeeds);
-        if (record.length) await write(projectId, record.map((e) => evolve(e, { state: "looking-up", attempts: 0 }, ["reason", "nextTryAt"], stamp())), "update");
+        // FR-796 (I1): woken as "Try again" wakes it (a row can rest "switched off" holding an earlier attempt's fields).
+        if (record.length) await write(projectId, record.map((e) => evolve(e, { state: "looking-up", attempts: 0 }, freshAttemptDrops(e), stamp())), "update");
         return [...copy, ...record].map((e) => e.id);
       });
     } catch {
@@ -2800,9 +2810,9 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
    * FR-796 (R282 f, R767): at a resume (a save of the rules, an opening, an unlocking), each entry of the record part
    * resting as refused by the rules (`recordRestsRuled`) is judged under the rules as they are now, with the settings
    * as they are now, by the lookup's own rule (`recordRuled`) and the store's (`storeRuled`): one they now allow goes
-   * back to "looking-up" (attempts back to 0; reason and next try dropped), all in one write, each only on the version
-   * judged, and is returned to be queued — the lookup then says what stops it, if anything does (the settings: it
-   * rests "switched off", which a save of Search sources wakes). One the rules still refuse is left as it is: nothing
+   * back to "looking-up" as "Try again" leaves it (attempts back to 0, without the fields `freshAttemptDrops` gives),
+   * all in one write, each only on the version judged, and is returned to be queued — the lookup then says what stops
+   * it, if anything does (the settings: it rests "switched off", which a save of Search sources wakes). One the rules still refuse is left as it is: nothing
    * asked, nothing written. Settings that do not answer, or rules that cannot be read, leave them all as they are.
    */
   async function wakeRuled(pid: string, gen: number, q: ReadonlyMap<string, FindEntry>): Promise<string[]> {
@@ -2827,7 +2837,8 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       const next: FindEntry[] = [];
       for (const e of wake) {
         const c = cur.get(e.id);
-        if (c && sameVersion(c, e) && recordRestsRuled(c)) next.push(evolve(c, { state: "looking-up", attempts: 0 }, ["reason", "nextTryAt"], stamp()));
+        // FR-796 (I1): woken as "Try again" wakes it — a row the store refused had reached a record, and holds its choice.
+        if (c && sameVersion(c, e) && recordRestsRuled(c)) next.push(evolve(c, { state: "looking-up", attempts: 0 }, freshAttemptDrops(c), stamp()));
       }
       return next.length ? write(pid, next, "update") : [];
     });
