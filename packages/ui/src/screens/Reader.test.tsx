@@ -2118,4 +2118,53 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
       expect(anywhere()).not.toContain("Half a thought");
     });
   });
+
+  // Fix round (point 4): the annotation list refused while the folder was gone asks again by itself at the adoption.
+  describe("the annotation list refused while the folder was gone", () => {
+    function serveList(answer: () => Response) {
+      const asked = { n: 0 };
+      server.use(
+        http.get(url("/projects/:id/sources/:sid/annotations"), () => {
+          asked.n++;
+          return answer();
+        }),
+      );
+      return asked;
+    }
+
+    it("is asked for again by itself when the adoption's library.state arrives, and shows the annotations", async () => {
+      const flag = { gone: true };
+      const svc = serveGone({ late: () => "ok", projects: () => (flag.gone ? offline() : plainProject()) });
+      const list = serveList(() => (flag.gone ? offline() : (HttpResponse.json({ annotations: [note], count: 1, textChars: 0 }) as unknown as Response)));
+      openGoneRoute();
+      svc.events.send("library.state", GONE_STATE);
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain(S6);
+      expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+      expect(list.n).toBe(1);
+
+      flag.gone = false;
+      svc.events.send("library.state", OPEN_STATE);
+      expect(await screen.findByRole("button", { name: /^Add note to/ })).toBeTruthy();
+      await flush();
+      expect(list.n).toBe(2);
+      expect(screen.queryByText(S6)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    });
+
+    it("a list that failed for any other reason keeps its “Try again” and is not asked for again by the library's state", async () => {
+      const svc = serveGone({ late: () => "ok", projects: plainProject });
+      const list = serveList(() => serviceError(500, "INTERNAL", "The service could not read the annotations.") as unknown as Response);
+      openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      expect((await screen.findByRole("alert")).textContent).toContain("The service could not read the annotations.");
+      svc.events.send("library.state", OPEN_STATE);
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      await flush();
+      expect(list.n).toBe(1);
+      expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    });
+  });
 });

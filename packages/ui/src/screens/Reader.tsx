@@ -303,12 +303,20 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   goneRef.current = folderGone;
   const waitingForFolder = useRef(new Set<() => void>());
   const openAgainSeen = useRef(openAgain);
+  /** FR-795 (fix round, point 4): the annotation list shown now was refused LIBRARY_OFFLINE (the folder gone). */
+  const listRefusedOffline = useRef(false);
   useEffect(() => {
     if (openAgainSeen.current === openAgain) return;
     openAgainSeen.current = openAgain;
     const waiting = [...waitingForFolder.current];
     waitingForFolder.current.clear();
     for (const w of waiting) w();
+    // The list refused while the folder was gone is asked for again by itself; its "Try again" stays for any other failure.
+    if (listRefusedOffline.current) {
+      listRefusedOffline.current = false;
+      setAnnotationsError(undefined);
+      setListAttempt((n) => n + 1);
+    }
   }, [openAgain]);
   /** Settles at the next `openAgain` (the library open again); rejects (AbortError) if `signal` aborts first (the document ended). */
   const folderBack = useCallback(
@@ -542,6 +550,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   // aborted, and a late answer dropped, when the document ends or the list is asked for again.
   useEffect(() => {
     // R470 b: a look asks nothing of the source's annotations.
+    listRefusedOffline.current = false;
     if (!handle || lookRef.current) return;
     let on = true;
     const ac = new AbortController();
@@ -566,6 +575,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
           return;
         }
         if (e instanceof ApiClientError && e.status === 404) inDoubt.current?.();
+        listRefusedOffline.current = isLibraryOffline(e);
         setAnnotationsError(e instanceof Error && e.message ? e.message : "The library service did not answer.");
       });
     return () => {
