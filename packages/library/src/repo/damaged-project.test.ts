@@ -18,7 +18,8 @@ import { IndexHandle } from "../index/db.js";
 import { rebuildIndex } from "../index/rebuild.js";
 import { search } from "../index/search.js";
 import { openLibrary } from "../library.js";
-import { planMove } from "../move.js";
+import { deleteOldCopy, executeMove, planMove } from "../move.js";
+import { destroyRaw } from "../retention.js";
 import { checkIntegrity } from "../reconnect.js";
 import type { Tx } from "./mutate.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
@@ -379,6 +380,61 @@ describe("FR-803: a project whose project.json is damaged", () => {
     onTestFinished(() => h2.close());
     expect(await rebuildIndex(h2, again.ring, again.lib)).toMatchObject({ indexed: 2, errors: [] });
     expect(search(h2.db, { projectId: bad.id }).total).toBe(1);
+  });
+
+  it("R798 8: what the app itself leaves in Projects/ (an interrupted creation, a destruction under the retention rule, a split move and the deletion of its old copy) is never called damaged", async () => {
+    const leaving = await makeProject(kit, OPEN_GOV, false, "Leaving");
+    const staying = await makeProject(kit, OPEN_GOV, false, "Staying");
+    const destroyed = await makeProject(kit, OPEN_GOV, false, "Destroyed");
+    await addSource(kit, leaving, { title: "Goes with the split" });
+    const raw = await addSource(kit, destroyed, {
+      title: "Raw interview",
+      files: [{ path: await scratchFile(kit, "raw.pdf", "%PDF-1.4 raw"), role: "original", handling: "copy" }],
+    });
+    // A destruction under the retention rule: the file goes, a certificate stays in the project's retention/ folder.
+    await destroyRaw(kit.repo, destroyed.id, [raw.assets[0]!.id], "tester");
+    expect(await readdir(join(kit.lib.root, destroyed.folder, "retention"))).not.toEqual([]);
+    // What a crash in the middle of creating a project leaves: its staging folder, with no record yet.
+    const staging = join(kit.lib.root, "Projects", ".creating-00000000-0000-4000-8000-000000000000");
+    await mkdir(join(staging, "Sources"), { recursive: true });
+    await mkdir(join(staging, "audit"));
+    await writeFile(join(staging, "governance.yaml"), OPEN_GOV);
+    const saidOf = (r: { integrityWarnings: ReadonlyArray<{ kind: string }> }) =>
+      r.integrityWarnings.filter((w) => w.kind === "project-record-damaged" || w.kind === "project-record-unreadable");
+    const opened = await openAgain();
+    expect(saidOf(opened.repo)).toEqual([]);
+    expect(opened.repo.listProjects()).toHaveLength(3);
+
+    // A split move: "Leaving" goes to a new library; the old folder stays as the library of the other two.
+    const deps = {
+      clock: () => new Date(),
+      deviceId: "dev-A",
+      hostname: "host-A",
+      pid: process.pid,
+      isPidAlive: () => true,
+      appConfigDir: join(kit.tmp, "config"),
+      settleMs: 0,
+      setInterval: () => ({}),
+      clearInterval: () => {},
+    };
+    const env = { homeDir: join(kit.tmp, "home"), platform: "linux" as const, mounts: [{ path: "/", removable: false, network: false }] };
+    const res = await executeMove(opened.lib, join(kit.tmp, "Split"), { deps, env, excludeProjectIds: [staying.id, destroyed.id], sourceRepo: opened.repo });
+    expect(Object.keys(await hashes(join(kit.lib.root, leaving.folder)))).toContain("MOVED.json");
+    await opened.lib.close();
+    const first = await openAgain();
+    expect(first.repo.listProjects().map((p) => p.id).sort()).toEqual([staying.id, destroyed.id].sort());
+    expect(saidOf(first.repo)).toEqual([]);
+    // Its old copy deleted (the remaining library closed): the moved folder goes.
+    await first.lib.close();
+    await deleteOldCopy(kit.lib.root, res.confirmToken, { deps });
+    expect(await readdir(join(kit.lib.root, "Projects"))).not.toContain(leaving.folder.slice("Projects/".length));
+    const second = await openAgain();
+    expect(saidOf(second.repo)).toEqual([]);
+    expect(second.repo.listProjects().map((p) => p.id).sort()).toEqual([staying.id, destroyed.id].sort());
+    const handle = new IndexHandle(second.lib.root);
+    onTestFinished(() => handle.close());
+    expect((await rebuildIndex(handle, second.ring, second.lib)).errors).toEqual([]);
+    expect((await checkIntegrity(second.lib, "full", { keyRing: second.ring })).errors).toEqual([]);
   });
 
   it("Move library refuses before it copies anything, as it did, naming the folder; the folder is unchanged", async () => {
