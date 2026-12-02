@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 // The service has no undici of its own: the library's (the one its Web import uses) sets the global dispatcher.
 import { getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from "../../../packages/library/node_modules/undici/index.js";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ZOTERO_SYNC_REASONS, deviceDeps, proxyQueueFor, startZoteroWebImport, type Deps } from "@ao/library";
 import { ZOTERO_SYNC_REASON_TEXT, ZOTERO_SYNC_SENTENCES } from "@ao/shared";
 import { useMemorySecrets, useNoSecretStore } from "../../../packages/library/src/secrets-testing.js";
@@ -824,6 +824,12 @@ describe("running (Accept 3–5)", () => {
 
 describe("a sync running in another process (R474 M8, FR-477)", () => {
   it("a record with no end, started while another live process on this computer holds the library, reads as running there; an older one does not", async () => {
+    // FR-710: the clock is pinned to midday. The record started a minute ago and the line says "today" only while that
+    // is the same day: with the real clock this test failed in a day's first minute.
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true, now: new Date(2026, 10, 12, 12, 0, 0) });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const libPath = await openLibrary();
     const pid = await newProject();
     addItems(U, 2);
