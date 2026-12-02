@@ -1670,6 +1670,9 @@ export class ServiceState {
    * this first, so it is also where the reopen at start is superseded (I1).
    */
   async closeLibrary(opts: { quiet?: boolean } = {}): Promise<void> {
+    // R801 (keys review I1): the FIRST step, before anything is waited for: the keys kept while the library's folder is
+    // gone are locked through the lock's own steps (R379, R386 b), so that no close held on that folder keeps them.
+    this.lockKeptKeys(this.session);
     this.supersedeReopen();
     // FR-795 (T6): a close, a switch or another library's opening during the reopen of a library whose folder is back
     // supersedes it (nothing is adopted afterwards); the reopen's own quiet close, if under way, is this close's work.
@@ -1691,9 +1694,6 @@ export class ServiceState {
       return;
     }
     this.session = undefined;
-    // R796 (ruling 18): the time the kept keys wait ends with the session; the keys themselves go below (`ring.clear`).
-    const goneEntry = this.libraryFolderWatches.get(s.lib);
-    if (goneEntry) this.stopKeysTimer(goneEntry);
     // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
     this.publishLibraryFolder();
     // FR-795: a stop begun when the folder went ends first (the same steps, never two at once).
@@ -2598,21 +2598,36 @@ export class ServiceState {
   private keysTimeUp(s: Session): void {
     const entry = this.libraryFolderWatches.get(s.lib);
     if (!entry) return;
+    if (this.session !== s || !entry.gone || !entry.kept?.size) {
+      this.stopKeysTimer(entry);
+      entry.kept = undefined;
+      return;
+    }
+    this.lockKeptKeys(s);
+    delete entry.gone.projectsKept;
+    entry.gone.projectsLocked = true;
+    this.publishLibraryFolder();
+    this.publishState();
+  }
+
+  /**
+   * R796 (ruling 15), R801: every key kept while `s`'s folder is gone is locked through the lock's own steps
+   * (`lockEncryptedNow(…, "gone")`: hidden at once, wiped as soon as no write of the app's own holds it, R379, R386 b),
+   * and the time's timer ends. Publishes nothing. Run at the time's end and as the first step of every close.
+   */
+  private lockKeptKeys(s: Session | undefined): void {
+    const entry = s && this.libraryFolderWatches.get(s.lib);
+    if (!s || !entry) return;
     this.stopKeysTimer(entry);
     const kept = entry.kept;
     entry.kept = undefined;
-    if (this.session !== s || !entry.gone || !kept?.size) return;
-    for (const id of kept) {
+    for (const id of kept ?? []) {
       try {
         void this.lockEncryptedNow(s, id, "gone");
       } catch {
         // a project that cannot be found any more has nothing to lock
       }
     }
-    delete entry.gone.projectsKept;
-    entry.gone.projectsLocked = true;
-    this.publishLibraryFolder();
-    this.publishState();
   }
 
   /**

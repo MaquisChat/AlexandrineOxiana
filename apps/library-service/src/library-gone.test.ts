@@ -1036,6 +1036,38 @@ describe("R796 (rulings 13 to 15, 18): the keys of the projects unlocked when th
     expect(probe.intervals.size).toBe(0);
   }, 60_000);
 
+  it("R801 (keys review I1): a close while it is gone locks the kept keys as its FIRST step: with the engine's close held, the key is already zeroed", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    const s = svc!.state.session!;
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    // The engine's close does not return (a lost network share).
+    const realClose = s.lib.close.bind(s.lib);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    letGoBeforeClose.push(() => release());
+    onTestFinished(() => release());
+    vi.spyOn(s.lib, "close").mockImplementation(async (o) => {
+      reach();
+      await gate;
+      return realClose(o);
+    });
+    const locks = vi.spyOn(svc!.state, "lockEncryptedNow");
+    const closing = call({ method: "POST", url: "/libraries/close" });
+    await within(reached, 20_000, "the engine's close");
+    // Locked through the lock's own steps (R379, R386 b), and wiped while the close is still held.
+    expect(locks.mock.calls.map((c) => [c[1], c[2]])).toEqual([[a.id, "gone"]]);
+    await until(() => zeroed(a.key), 20_000, "the kept key to be wiped while the engine's close is held");
+    expect(s.ring.size).toBe(0);
+    release();
+    expect((await within(closing, 20_000, "the close")).status).toBe(200);
+    expect(stateOf()).toEqual({ open: false });
+  }, 60_000);
+
   it("with GONE_KEYS_KEPT_MINUTES at Infinity no lock comes from a lost folder (and no timer runs)", async () => {
     await svc!.close();
     svc = await start({ folderGone: { keysKeptMinutes: Number.POSITIVE_INFINITY } });
