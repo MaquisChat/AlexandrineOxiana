@@ -1,0 +1,30 @@
+# Round 22, task U — fix round after the review (FR-795, the screens; Ruling R797)
+
+You are a FRESH implementer taking over a reviewed piece of work for its fix round. Worktree `/home/user/AlexandrineOxiana/.claude/worktrees/kg-2`, branch `r22-u-gone-screens`, head eb87c3f (three commits on base a9ebdbf). You touch ONLY `packages/ui/`.
+
+## Read first, in this order
+1. `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/r22-common.md` (it sends you to `r21-common.md`), then `r21-795-common.md` ("How to work" binds you).
+2. The first brief: `task-R22-u-brief.md`; the plan `/home/user/AlexandrineOxiana/docs/superpowers/plans/2026-12-01-a-library-folder-that-is-gone.md`, section 2 ("What the person sees") and section 7 in full (rulings 19, 21, 26, 27).
+3. The first implementer's report `task-R22-u-report.md` and **the review `task-R22-u-review.md` in full** (its probes A to F tell you how to stand each case up).
+4. The diff `git diff a9ebdbf..eb87c3f`.
+
+## The coordinator's rulings on the review — build each, one commit per point, tests first and each seen failing
+
+1. **I1: the waits are released only by the adoption's `library.state`.** A `source.wait` frame with `libraryFolder: null` no longer lets the waiting ranges go; only a `library.state` that says open, the same library, with no `libraryFolder` does (read-write or read-only). `folderGone` as a displayed state may still follow both kinds of frame; the RELEASE follows `library.state` alone. A `library.state` with `open: false` drops the waits without asking again (the reader ends as "closed" as today, with no "PDF not shown" in between: the review's Minor 1). Tests: the null frame alone asks for nothing; the adoption's state asks once; `open: false` asks for nothing and shows no failure view first.
+2. **I2 (i): a range that has waited once and is refused `LIBRARY_OFFLINE` again waits again** (a folder that comes and goes), whatever `folderGone` says at that moment, until the next adoption's `library.state`. No spin: nothing is asked again except on such a frame. Test: two ranges waiting, one answered and one refused again → the reader and the note stay; the next adoption's state asks for the one again.
+3. **I2 (ii): when the document ends in its failure view while a note is being written, the text is not thrown away.** The document's failure view (the state view that says the PDF is not shown, with "Open again") shows, below what it says today, the unsaved text of the note that was open, read-only, selectable, in a labelled field, under this sentence, fixed: "The note you were writing was not saved. Copy it from here if you want to keep it." Only when there was an open note editor with text that differs from what is saved. NOT when the reader ends as "locked" or as "closed" (nothing of a locked project stays on a screen or in memory: clear the kept text on those ends and on unmount; test that). The text is outside text: through `UserText` or a read-only `textarea`, never `innerHTML`. "Open again" works as today and does not put the text back into an editor (say so in your report; do not build it). If lifting the draft out of the note editor needs more than about 80 changed product lines, build points 1 and 2, and put this one under NEEDS A RULING with what you found.
+   - Also here: for a file whose length changed (`FileChangedError`) the failure view says "This PDF could not be opened." Find whether the Reader already has a sentence for a file that changed since it was opened; if it has, that sentence is shown for this failure; if it has not, change nothing and say so.
+4. **The annotation list asks again by itself** when the adoption's `library.state` arrives and the list is showing its load error from the gone time (its "Try again" stays for every other failure).
+5. **"Lock project" while the folder is gone** (the review's Minor 6; the service will accept a lock while gone and answer as a lock answers): after an accepted lock while the folder is said gone, the Library screen shows the project locked and shows NO error from re-reading lists that are refused (do not re-read them while the folder is said gone; they are read again at the adoption as today). When a frame says `projectsLocked`, the Library screen marks its unlocked encrypted projects as locked, so that "Lock project" is no longer offered for them. The button gets a busy guard only if the screen's other buttons of that kind have one (a double click sends one request: house rule; if "Lock project" breaks it today, mend it and say so).
+6. **S3a's last sentence changes** (the button exists and works). S3a, fixed, word for word: "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, use “Lock project” on the Library screen or quit the app." (curly quotes around the button's name, as the app's other sentences that name a button have them: check one and match it; the number still comes from `GONE_KEYS_KEPT_MINUTES`). S3b is unchanged.
+7. **Minor 2:** in a read-only library "Save note" is `aria-disabled` and described by the panel's existing read-only sentence (`aria-describedby`); a press still does nothing. No new sentence.
+8. **Minor 4** (the "no loop" test checks again after a later event) and **Minor 7** (the test of the gone check fails visibly, within the test's time limit, when the check is removed: prove it by removing the check).
+
+## Accepted, not to be built
+Minor 3 (a deliberate close waits for one look); Minor 5 (the sentences under the constant 0 or Infinity: the owner's decision); the report's NEEDS A RULING 2 and 3.
+
+## Must not change
+S1, S2, S3b, S4, S5, S6, FR-786's L1 and L2, the order of the notices; every existing test, except the S3a tests changed for point 6 (name them).
+
+## Report and final message
+Append a section "## Fix round" to `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/task-R22-u-report.md`: per point what you built with file:line, each test and that it failed first, every sentence new or changed word for word, NEEDS A RULING, the runs. Final message at most 150 words.
