@@ -150,3 +150,121 @@ Worktree `.claude/worktrees/kg-2`, branch `r22-u-gone-screens`, base a9ebdbf, he
 - `@ao/ui` typecheck: clean.
 - `lint:css` / `lint:colours`: not run (no CSS touched).
 - The scratch copy `u-reader-route.orig.tsx` in my own scratchpad was removed by exact name.
+
+## Fix round
+
+A fresh implementer, on the coordinator's eight rulings on the review. Branch `r22-u-gone-screens`, from eb87c3f to head **6b7b782**: eight commits, one per point. Not pushed. Only `packages/ui/` changed. No CSS was touched. `git status --short` is empty. Every new test was seen failing first unless it says otherwise.
+
+### 1. The waits are released only by the adoption's `library.state` (310d993)
+- `routes/reader.tsx:152-157, 338, 471`: a new counter, `openAgain`. It moves on with each `library.state` that says this library open with no `libraryFolder`. The `source.wait` frames still set the displayed `folderGone` (`:330-334`).
+- `screens/Reader.tsx:203-211` (the prop), `:300-325`: the waiting parts are released only when `openAgain` moves on. They are no longer released when `folderGone` turns false. `folderBack` (`:326-342`) no longer resolves at once.
+- A `library.state` with `open: false` ends the reader as "closed" (the route unmounts the screen). The waits end with an AbortError and nothing is asked.
+- **Tests** (`screens/Reader.test.tsx`, in the describe "the library's folder gone while reading"):
+  - "the folder's null frame alone asks for nothing; the adoption's library.state asks for the waiting part once". It failed first: `[2048, 2048]`, length 2, where 1 was expected.
+  - "a library.state that says the library closed drops the waiting parts without asking for them, and no failure view comes first". A MutationObserver records every h2: only "Library closed" is seen. It failed first the same way.
+
+### 2. A part refused again waits again (e96ea33)
+- `screens/Reader.tsx:437-452`, `askOpen`:
+  - a part that has waited once and is refused `LIBRARY_OFFLINE` again waits again, whatever `folderGone` says (`waited || goneRef.current`);
+  - it waits until the next `openAgain`, so nothing is asked meanwhile.
+- **Test:** "of two parts that waited, one answered and one refused again: the reader and the note stay, and the next adoption's state asks for that one again". It checks that nothing is asked between the two states (4 requests, then 5). It failed first: the failure view replaced the reader.
+
+### 3. The unsaved note in the failure view (6191b2a), about 45 product lines
+- `reader/AnnotationList.tsx:446-476`: the `NoteDraftKeeper` context.
+  - The `NoteEditor` (of the list, and the page note of `useKeyboardMaking`) tells it its text whenever that differs from what is saved, and `undefined` otherwise or when the field goes.
+- `screens/Reader.tsx`:
+  - `:381-402`: `fail` keeps that text in `unsavedNote`. For "locked" it keeps nothing and clears it.
+  - `:460`: a new opening ("Open again") clears it.
+  - `:391-396`: the ref is cleared on unmount. The route's "closed" or "locked" end unmounts the screen, so nothing of it stays.
+  - `:1008-1013`: the failure view shows, after its sentence and button, the fixed sentence and a read-only `textarea` labelled by it (`aria-labelledby`, value only, not `disabled`, no `data-act`).
+  - `:1031`: the provider wraps the open view.
+- "Open again" works as today. It does **not** put the text back into an editor, and the text is cleared when the new opening begins (not built, as ruled).
+- **`FileChangedError`:** the Reader already has a sentence for it, and it is already shown in this failure: "The file changed while it was being read. Open it again to read it as it is now." (`reader/pdfjs.ts:92, :124`). The test asserts it. Nothing changed. The review's "This PDF could not be opened." for Probe D is not what the code shows.
+- **Tests** (a nested describe "the unsaved note shown in the failure view"):
+  - "a file that changed (an older copy of the library) … the note's text is shown read-only under the fixed sentence, to copy". It failed first: no such field.
+  - "the library closed after the failure view showed the note: the reader ends as closed and the text goes with it". It failed first: no field to begin with.
+  - Two guards that passed before and after: "nothing is shown when no note was being written, or the note open was not changed", and "a project locked meanwhile: … nothing of the note is kept on screen".
+
+### 4. The annotation list asks again by itself (3dd1ed0)
+- `screens/Reader.tsx:306-320, 553, 578`: a list refused `LIBRARY_OFFLINE` is marked. At the next `openAgain` it is asked again and its error is taken down. Any other failure keeps "Try again".
+- **Tests** (describe "the annotation list refused while the folder was gone"):
+  - "is asked for again by itself when the adoption's library.state arrives, and shows the annotations". It failed first.
+  - "a list that failed for any other reason keeps its “Try again” and is not asked for again by the library's state". A guard: it passed before and after.
+
+### 5. "Lock project" while the folder is gone (b24f5ba)
+- **A lock accepted while gone:** the fault does not exist. After the lock, the project is locked, and the collections, sources and review effects skip a locked project (`screens/Library.tsx` `if (!projectId || locked)`). `refresh` therefore reads nothing, and no error is shown. No product change. Kept as a guard: "a lock accepted while the folder is said gone shows the project locked, reads nothing again and shows no error" (no refused request after the lock, no alert, no S6).
+- **`projectsLocked`:** `screens/Library.tsx:355-368, 421`. A `library.state` or `source.wait` frame whose `libraryFolder` says `projectsLocked` marks every unlocked encrypted project locked and clears `unlockedHere`. If the selected project is encrypted, what was read from it is forgotten (`forgetDecrypted`, R114). A plain project is untouched.
+  - Test: the `it.each` "projectsLocked in %s marks the unlocked encrypted projects locked: Lock project is no longer offered", once with the library's state and once with the folder's own frame. Both failed first.
+- **Double click:** it sent two lock requests today, which breaks the house rule. Mended with a ref guard (`:369-370`, `:878-889`); nothing on screen changes. The screen's other `edit` buttons have no busy guard; this one alone was mended, as the brief's parenthesis says.
+  - Test: "a double click on Lock project sends one request". It failed first: 2 requests.
+
+### 6. S3a (c60a381)
+- `components/SourceWaitNotice.tsx:91`. The quotes are curly, matched to S2's “Switch library”. The number still comes from `GONE_KEYS_KEPT_MINUTES`.
+- **Existing test changed (named):** `SourceWaitNotice.test.tsx` "the sentences, word for word (R759 ruling 6)", where the S3a pin has the new sentence. It failed first. The other S3a tests use the constant and pass unchanged.
+
+### 7. "Save note" in a read-only library (0e2b523)
+- `reader/AnnotationList.tsx:477, 491-494`: `NoteEditor` takes `readOnlyReasonId`. "Save note" is then `aria-disabled` and `aria-describedby` that sentence.
+  - The list passes its `why` (`:396`). The page note passes the keyboard's `${id}-ro` (`reader/useKeyboardMaking.tsx:768`).
+  - A press still does nothing (the list's `saveNote` returns on `readOnly`). There is no new sentence.
+- **Test** (`reader/AnnotationList.test.tsx`): "a note open when the library becomes read-only: Save note is aria-disabled, described by the read-only sentence, and a press sends nothing". It failed first: `aria-disabled` was null.
+
+### 8. Minor 4 and Minor 7 (6b7b782)
+- **Minor 4, existing tests changed (named):** in `routes/library.test.tsx`, "a failed automatic reopen … the look is made once" and "a deliberate close … with no loop". Both now check the count again after a later event (`afterALaterEvent`: one more round trip through the mock service, then the due timers).
+  - Proof by mutation (restored): a slow loop (one more look 20 ms after each answer).
+  - The first test's old check passes, and its new check fails (`expected 3 to be 2`, line 343). The second test fails at its old check already.
+- **Minor 7: no test change was needed.** With point 1, a refused part waits for the next adoption and never resolves at once, so it cannot spin. Proof by removing the gone check from `askOpen` (restored): "LIBRARY_OFFLINE while the folder is NOT said gone ends the document as before" fails at its find limit in 5.3 s ("Unable to find role=heading … PDF not shown"), with no hang.
+
+### Sentences new or changed (word for word)
+- S3a: "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, use “Lock project” on the Library screen or quit the app."
+- New, in the Reader's failure view: "The note you were writing was not saved. Copy it from here if you want to keep it."
+- Nothing else. S1, S2, S3b, S4, S5, S6, L1, L2 and the order of the notices are unchanged.
+
+### NEEDS A RULING
+- **"Open again" clears the kept note text** when the new opening begins: once pressed, the text is gone, whether or not it was copied. Options:
+  - (a) accept: the sentence asks to copy it first;
+  - (b) keep it until a later failure view, or until the reader ends.
+  - **Recommendation:** (a), as ruled ("works as today").
+- **The window between the folder's null frame and the adoption's state:** the displayed `folderGone` turns false on the null frame (allowed by ruling 1). A part refused for the FIRST time in that window ends the document, as a refusal before the going is said does.
+  - **Recommendation:** list it with the accepted 5 to 10 s window. If it is not accepted, the smallest fix is to let only `library.state` clear the displayed `folderGone` in the route.
+
+### Runs (each file alone, `nice -n 10`; all passed)
+- **The reader:**
+  - `screens/Reader.test.tsx`: 72
+  - `Reader.find`: 25
+  - `Reader.firstReads`: 4
+  - `Reader.highlights`: 31
+  - `Reader.keyboard`: 43
+  - `ReaderHandover`: 3
+  - `reader/AnnotationList.test`: 39
+  - `AnnotationList.find`: 13
+  - `routes/reader.test`: 13
+  - `routes/reader.find`: 22
+  - `routes/reader.firstReads`: 7
+- **The notice and the routes:**
+  - `SourceWaitNotice.test`: 78
+  - `routes/library.test`: 17
+  - `App.test`: 19
+  - `api/library-error-text.test`: 27
+  - `dialogs.r145.test`: 42
+  - `reachability.test`: 3
+- **The Library screen:**
+  - `Library.test`: 61
+  - `Library.attachStop`: 22
+  - `Library.dismiss`: 4
+  - `Library.firstReads`: 18
+  - `Library.notices`: 4
+  - `Library.reader`: 9
+  - `Library.recheck`: 13
+  - `Library.zotero`: 15
+- **Other screens:**
+  - `About.test`: 18
+  - `LibraryChooser.lostCreate`: 2
+  - `NewProject.outcome`: 26
+  - `NewProject.test`: 14
+  - `NewRecoveryCode.test`: 12
+  - `SourceDetail.firstReads`: 10
+  - `WatchedFolders.test`: 66
+- **Typecheck:** `@ao/ui` typecheck is clean.
+- `lint:css` and `lint:colours` were not run: no CSS was touched.
+- The scratch copies `library.tsx.orig` and `Reader.tsx.orig` were made in my own scratchpad folder and removed by exact name.
+- No command was refused.
