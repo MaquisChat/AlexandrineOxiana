@@ -18,7 +18,7 @@ export function formatModified(date: Date, tz?: string): string {
     hourCycle: "h23",
   }).formatToParts(date);
   const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}${get("minute")}`;
+  return `${get("year").padStart(4, "0")}-${get("month")}-${get("day")} ${get("hour")}${get("minute")}`; // "0999", as the base wrote it
 }
 
 /** The day (`YYYY-MM-DD`) of an instant in `tz`. */

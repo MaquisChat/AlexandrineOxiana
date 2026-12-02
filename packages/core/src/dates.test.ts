@@ -36,4 +36,9 @@ describe("FR-807: the day an instant means, in one place", () => {
     // One formatter: naming's is this one.
     expect(fromNaming).toBe(formatModified);
   });
+  it("review M2: a year below 1000 is written with four digits, as the base's UTC text was", () => {
+    expect(formatModified(new Date("0999-01-01T00:00:00.000Z"), "UTC")).toBe("0999-01-01 0000");
+    expect(eventDay("0999-01-01T00:00:00.000Z", {}, "UTC")).toBe("0999-01-01");
+    expect(eventStamp("0042-06-30T12:34:00.000Z", {}, "UTC")).toBe("0042-06-30 1234");
+  });
 });
