@@ -1284,6 +1284,10 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     if (old.kind === "nd" || old.kind === "unknown") ndBytes -= old.size;
   }
   function setRec(rel: string, r: Reading, kind: Kind) {
+    // FR-805: a reading is the file's presence; one made while a listing is under way counts as found by that listing
+    // (a file that came in after its folder was listed is not dropped, noted "gone" or counted as disappeared). One that
+    // went again before the listing ends is noted gone at the next listing.
+    walk?.found.add(rel);
     const old = records.get(rel);
     if (old) untally(old);
     records.set(rel, { ino: Number(r.ino), size: r.size, blocks: r.blocks, mtimeUs: Number(r.mtimeNs / 1000n), kind });
