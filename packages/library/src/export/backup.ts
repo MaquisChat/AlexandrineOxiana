@@ -1635,22 +1635,45 @@ async function forgetNotesOfProjectsAway(repo: Repo, projectIds: string[]): Prom
  */
 export const MOVED_AWAY_RECORD = "backups-moved-away.json";
 
-type MovedAwayRecord = { state: "absent" } | { state: "unreadable" } | { state: "invalid" } | { state: "valid"; names: string[]; raw: string };
+type MovedAwayRecord =
+  | { state: "absent" }
+  | { state: "unreadable" }
+  | { state: "not-a-file" }
+  | { state: "invalid" }
+  | { state: "valid"; names: string[]; raw: string };
 
-/** The record in `dir`: valid (format 1, every name a backup's file name), invalid (torn or foreign), absent, or unreadable (cannot tell). */
+/** R799 3: a record larger than this is not one the app wrote (invalid). */
+const MOVED_AWAY_RECORD_MAX_BYTES = 1024 * 1024;
+/** R799 3: a name with a control character (NUL included) is not a valid name: skipped. */
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+/**
+ * The record in `dir`: valid (format 1, every name a backup's file name, names with a control character skipped),
+ * invalid (torn, foreign or larger than 1 MB), absent, unreadable (cannot tell), or not a file.
+ * R799 3: something by that name that is not a file (a folder, a link) is not the app's: it is ignored and LEFT
+ * (never read, never removed: the app never removes a folder it did not make), and nothing is forgotten.
+ */
 async function readMovedAwayRecord(dir: string): Promise<MovedAwayRecord> {
+  const path = join(dir, MOVED_AWAY_RECORD);
   let raw: Buffer | null;
   try {
-    raw = await readMaybe(join(dir, MOVED_AWAY_RECORD));
-  } catch {
+    const st = await fsp.lstat(path);
+    if (!st.isFile()) return { state: "not-a-file" };
+    if (st.size > MOVED_AWAY_RECORD_MAX_BYTES) return { state: "invalid" };
+    raw = await readMaybe(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
     return { state: "unreadable" };
   }
   if (!raw) return { state: "absent" };
+  if (raw.length > MOVED_AWAY_RECORD_MAX_BYTES) return { state: "invalid" };
   const text = raw.toString("utf8");
   try {
     const r = JSON.parse(text) as { formatVersion?: unknown; forget?: unknown };
-    if (!isObject(r) || r.formatVersion !== 1 || !Array.isArray(r.forget) || !r.forget.every((f) => typeof f === "string" && isBackupFileName(f))) return { state: "invalid" };
-    return { state: "valid", names: r.forget as string[], raw: text };
+    if (!isObject(r) || r.formatVersion !== 1 || !Array.isArray(r.forget)) return { state: "invalid" };
+    const names = r.forget.filter((f) => !(typeof f === "string" && CONTROL_CHARACTER.test(f)));
+    if (!names.every((f) => typeof f === "string" && isBackupFileName(f))) return { state: "invalid" };
+    return { state: "valid", names: names as string[], raw: text };
   } catch {
     return { state: "invalid" };
   }
@@ -1679,7 +1702,7 @@ export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> 
   if (repoLibrary(repo).mode !== "read-write") return;
   const dir = backupsDir(repo);
   const rec = await readMovedAwayRecord(dir);
-  if (rec.state === "absent" || rec.state === "unreadable") return;
+  if (rec.state === "absent" || rec.state === "unreadable" || rec.state === "not-a-file") return;
   if (rec.state === "valid") {
     const gone: string[] = [];
     const present: string[] = [];
@@ -1704,7 +1727,7 @@ export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> 
   // Removed only while it is the record acted on (a later one is left for the next opening).
   await whileOpenOrWaited(repoLibrary(repo), async () => {
     const now = await readMovedAwayRecord(dir);
-    if (now.state === "absent" || now.state === "unreadable") return;
+    if (now.state === "absent" || now.state === "unreadable" || now.state === "not-a-file") return;
     if (rec.state === "valid" && (now.state !== "valid" || now.raw !== rec.raw)) return;
     if (rec.state === "invalid" && now.state !== "invalid") return;
     await fsp.rm(join(dir, MOVED_AWAY_RECORD), { force: true });

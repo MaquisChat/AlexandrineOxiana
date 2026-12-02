@@ -2673,6 +2673,51 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     }
   });
 
+  it("FR-799 (R799 3): a name with a control character in the record is skipped; the valid names beside it are acted on and the record is removed", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const odd = ["x\u0000 - backup - modified 2026-11-09 1200.zip", "y\u0007 - backup - modified 2026-11-09 1200.zip", "z\u007f - backup - modified 2026-11-09 1200.zip"];
+    await writeFile(recordAt(f.lib.root), JSON.stringify({ formatVersion: 1, forget: [odd[0], ...made.a!, odd[1], odd[2]] }));
+    await openRemaining(f.lib.root);
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+  });
+
+  it("FR-799 (R799 3): a record larger than 1 MB is invalid: nothing is forgotten, and it is removed", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const body = JSON.stringify({ formatVersion: 1, forget: [...made.a!].sort() });
+    await writeFile(recordAt(f.lib.root), `${body}${" ".repeat(1024 * 1024 + 1 - body.length)}`);
+    expect((await stat(recordAt(f.lib.root))).size).toBe(1024 * 1024 + 1);
+    const manifestBefore = await manifestOf(f.lib.root);
+    const stateBefore = await stateOf(f.lib.root);
+    await openRemaining(f.lib.root);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    expect(await manifestOf(f.lib.root)).toEqual(manifestBefore);
+    expect(await stateOf(f.lib.root)).toEqual(stateBefore);
+    expect((await listedFiles(f.lib.root)).filter((n) => made.a!.includes(n))).toEqual([...made.a!].sort());
+  });
+
+  it("FR-799 (R799 3): a folder by the record's name is ignored and left: the opening succeeds and nothing is written", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    await rm(recordAt(f.lib.root));
+    await mkdir(recordAt(f.lib.root));
+    await writeFile(join(recordAt(f.lib.root), "inside.txt"), "not the app's");
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const { repo: r } = await openRemaining(f.lib.root);
+    expect((await listBackups(r, f.b.id)).map((b) => b.file)).toEqual(made.b);
+    expect(await hashes(join(f.lib.root, "Backups"))).toEqual(before);
+    expect((await stat(recordAt(f.lib.root))).isDirectory()).toBe(true);
+    expect(await readFile(join(recordAt(f.lib.root), "inside.txt"), "utf8")).toBe("not the app's");
+  });
+
   it("FR-799 (R779): a moved project's backups the move could not match (no manifest entry, no owner), listed by the remaining library's rebuilt list before the delete, are counted in the 'could not be matched' sentence", async () => {
     const f = await fixture();
     const made = await withBackups(f);
