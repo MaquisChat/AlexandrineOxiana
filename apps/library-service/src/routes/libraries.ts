@@ -125,7 +125,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       notices: state.notices,
       ...(state.session
         ? { current: libraryView(ctx) }
-        : state.reopening
+        : state.libraryBeingReopened()
+          ? { current: state.libraryBeingReopened() }
+          : state.reopening
           ? { reopening: state.reopening }
           : state.notFound
             ? { notFound: state.notFound }
@@ -138,11 +140,16 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const path = absPath(b, "path");
     const name = str(b, "name", 200);
     state.roots.add(path);
-    await state.closeLibrary();
-    if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
-    const lib = await createLibrary(path, name, state.deps);
-    await state.adopt(lib, { newLibrary: true });
-    return libraryView(ctx);
+    // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+    return state.openSuperseding(async ({ stillWanted, check }) => {
+      await state.closeLibrary();
+      if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+      await check();
+      const lib = await createLibrary(path, name, state.deps);
+      await check(lib);
+      await state.adopt(lib, { newLibrary: true, stillWanted });
+      return libraryView(ctx);
+    });
   });
 
   // R447: for "Choose a library", shown before any library is open. The folder to offer for a new library (nothing is
@@ -163,10 +170,15 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   app.post("/libraries/open", async (req) => {
     const path = absPath(bodyOf(req), "path");
     state.roots.add(path);
-    await state.closeLibrary();
-    const lib = await state.openLibrary(path);
-    await state.adopt(lib);
-    return libraryView(ctx);
+    // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+    return state.openSuperseding(async ({ stillWanted, check }) => {
+      await state.closeLibrary();
+      await check();
+      const lib = await state.openLibrary(path);
+      await check(lib);
+      await state.adopt(lib, { stillWanted });
+      return libraryView(ctx);
+    });
   });
 
   app.post("/libraries/close", async () => {
@@ -203,13 +215,19 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const path = absPath(b, "path");
     const libraryId = str(b, "libraryId", 64);
     state.roots.add(path);
-    await state.closeLibrary();
-    if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
-    // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
-    const note = await state.finishUnfinishedMove(path);
-    const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState() });
-    if (note) state.noteOpening(r.library, note);
-    await state.adopt(r.library);
+    // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+    const r = await state.openSuperseding(async ({ stillWanted, check }) => {
+      await state.closeLibrary();
+      if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+      await check();
+      // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
+      const note = await state.finishUnfinishedMove(path);
+      const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState() });
+      await check(r.library);
+      if (note) state.noteOpening(r.library, note);
+      await state.adopt(r.library, { stillWanted });
+      return r;
+    });
     return {
       ...libraryView(ctx),
       integrity: r.integrity,
@@ -393,8 +411,11 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         state.moving = false;
         if (state.session === s) {
           state.activate(s);
-          state.resumeBatches(paused);
-          state.restartStoppedWork();
+          // R796: with the library's folder gone, what the move paused waits for the reopen at this place instead.
+          if (!state.keepForReopenIfGone(s, paused)) {
+            state.resumeBatches(paused);
+            state.restartStoppedWork();
+          }
         }
         // FR-068 (R607 d): stopped after its switch began and before any mark of it (the switching journal at the new
         // place, this computer's record of it, the old place unmarked and still this library): the library was not

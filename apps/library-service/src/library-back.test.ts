@@ -12,14 +12,14 @@
  * `watchLibraryFolder` with a manual clock and a `stat` that asks the real file system (or answers what the test says).
  * No real timer drives a product wait; every hold is let go in `onTestFinished` and before `afterEach` closes anything.
  */
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat as fsStat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat as fsStat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { deviceDeps, openLibrary, watchLibraryFolder, type Deps, type FolderWatchClock, type Library } from "@ao/library";
-import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { KeyRing, Repo, deviceDeps, openLibrary, watchLibraryFolder, type Deps, type FolderWatchClock, type Library } from "@ao/library";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { sourceTest, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
@@ -127,6 +127,13 @@ function seam(): Pick<ServiceOptions, "watchLibraryFolder"> {
   return { watchLibraryFolder: (root, onChange, opts = {}) => watchLibraryFolder(root, onChange, { ...opts, stat: answeringStat, clock: probeClock }) };
 }
 
+/** The service's wall clock (`now`), moved by a test: the time the keys are kept is counted on it (R796 ruling 13). */
+let wall = Date.now();
+const KEPT_MS = GONE_KEYS_KEPT_MINUTES * 60_000;
+const zeroed = (b: Uint8Array) => b.length > 0 && b.every((x) => x === 0);
+/** The key buffers the reopen carried (R796 ruling 17: seen zeroed by the test). */
+let carriedKeys: Uint8Array[][] = [];
+
 async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryService> {
   const s = await createService({
     token: TOKEN,
@@ -135,7 +142,10 @@ async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryServic
     logLevel: "trace",
     logStream: new Writable({ write: (c, _e, cb) => ((logs += c.toString()), cb()) }),
     ...seam(),
+    now: () => new Date(wall),
     ...extra,
+    // R796: the time the keys are kept ticks on the probe's manual clock (no real timer in a test).
+    folderGone: { keysClock: probeClock, onKeysCarried: (keys) => void carriedKeys.push([...keys]), ...extra.folderGone },
   });
   s.state.events.subscribe((e) => events.push(e));
   return s;
@@ -151,6 +161,8 @@ beforeEach(async () => {
   logs = "";
   events = [];
   probe.reset();
+  wall = Date.now();
+  carriedKeys = [];
   holds.clear();
   sourceTest.before = async (step, path) => {
     const h = holds.get(`${step}\0${path}`);
@@ -632,5 +644,731 @@ describe("the same library back in its place is opened again (FR-795, R759 1, 7)
     expect(stateOf()).not.toHaveProperty("libraryFolder");
     // The first library was not opened again: no lock of this computer's is left in its folder.
     await expect(fsStat(join(path, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+  }, 90_000);
+});
+
+describe("what T6's review found, mended (R796 ruling 20)", () => {
+  it("I2: GET /libraries during the quiet close names the library as current, read-only and offline; Minor 5: a switch asked then has not answered after a request served later", async () => {
+    const path = await newLibrary();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    const away = await goAway(path);
+    const realClose = old.close.bind(old);
+    const g = gateOf();
+    vi.spyOn(old, "close").mockImplementation(async (o) => {
+      await g.wait();
+      return realClose(o);
+    });
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the quiet close");
+    expect(svc!.state.session).toBeUndefined();
+    const r = await call({ url: "/libraries" });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.current).toEqual({ libraryId: id, name: LIB_NAME, mode: "read-only", readOnlyReason: "offline" });
+    expect(r.json).not.toHaveProperty("notFound");
+    expect(r.json).not.toHaveProperty("reopening");
+    // "Switch library" during the quiet close: its close waits for the quiet close it takes over.
+    const closes = vi.spyOn(svc!.state, "closeLibrary");
+    let settled = false;
+    const opening = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Second shelf"), name: "Second" } }).finally(() => (settled = true));
+    await until(() => closes.mock.calls.some((c) => c[0] === undefined || c[0]?.quiet !== true), 20_000, "the switch's close");
+    // A request asked after the switch's close began has been served, and the switch has still not answered.
+    expect((await call({ url: "/libraries" })).status).toBe(200);
+    expect(settled).toBe(false);
+    g.open();
+    expect((await within(opening, 30_000, "the switch")).status).toBe(200);
+    await backSettled();
+    expect(svc!.state.session!.lib.root).toBe(join(tmp, "Second shelf"));
+  }, 90_000);
+
+  it("Minor 2: the read of library.json when the folder answers again is bounded at 10 s; a read that does not answer is no verdict, and a later answer reads again", async () => {
+    await svc!.close();
+    const reads: string[] = [];
+    const timers: Array<{ fire: () => void; ms: number; cancelled: boolean }> = [];
+    let hang = true;
+    let unhang!: () => void;
+    const hung = new Promise<never>((_, rej) => (unhang = () => rej(new Error("let go at the test's end"))));
+    hung.catch(() => {});
+    onTestFinished(() => unhang());
+    letGoBeforeClose.push(() => unhang());
+    svc = await start({
+      folderGone: {
+        readLibraryJson: (p) => {
+          reads.push(p);
+          return hang ? hung : readFile(p, "utf8");
+        },
+        readTimer: (fire, ms) => {
+          const t = { fire, ms, cancelled: false };
+          timers.push(t);
+          return () => void (t.cancelled = true);
+        },
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    await rename(away, path);
+    await answers("real", 1);
+    await until(() => reads.length === 1, 20_000, "the read of library.json");
+    expect(timers.map((t) => t.ms)).toEqual([10_000]);
+    // While it hangs, further answers do not read again, and nothing is reopened.
+    await answers("real", 2);
+    expect(reads).toHaveLength(1);
+    expect(svc.state.folderBackRunning()).toBe(false);
+    expect(svc.state.session!.lib).toBe(old);
+    // The bound: no verdict; the next answer reads again (now answering), and the library is opened again.
+    hang = false;
+    timers[0]!.fire();
+    await turns();
+    await answers("real", 1);
+    await until(() => svc!.state.session?.lib !== old || svc!.state.folderBackRunning(), 20_000, "the reopen to begin");
+    await backSettled();
+    expect(reads).toHaveLength(2);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    // A read that answered in time cancels its bound.
+    expect(timers.at(-1)!.cancelled).toBe(true);
+  }, 90_000);
+
+  it("Minor 3: the quiet close publishes no library.state, to its end: none from the going until the adoption", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    await svc.state.idle();
+    const g = gateOf();
+    held = g.wait;
+    const statesBefore = states().length;
+    await comeBack(away, path, old);
+    // The quiet close has ended (the reopen's open is held after it): it said nothing.
+    await within(g.reached, 20_000, "the reopen's open");
+    expect(svc.state.session).toBeUndefined();
+    expect((await call({ url: "/libraries" })).status).toBe(200);
+    expect(states().slice(statesBefore)).toEqual([]);
+    g.open();
+    await backSettled();
+    await svc.state.idle();
+    // From the adoption on: the open state, read-write.
+    for (const st of states().slice(statesBefore)) expect(st).toMatchObject({ open: true, mode: "read-write" });
+  }, 90_000);
+
+  it("Minor 4: two 'there' answers during a reopen whose open is held begin ONE reopen (the session's change is the guard)", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    let opens = 0;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        opens++;
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    const before = opens;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    await answers("real", 2);
+    expect(opens - before).toBe(1);
+    g.open();
+    await backSettled();
+    expect(opens - before).toBe(1);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+  }, 90_000);
+
+  it("an older copy of the same library put back in its place: opened again, and the anchors check says its log is shorter", async () => {
+    const path = await newLibrary();
+    const pid = await newProject();
+    const old = svc!.state.session!.lib;
+    const id = old.id;
+    await svc!.state.idle();
+    const older = join(tmp, "Older copy");
+    await cp(path, older, { recursive: true });
+    // A change after the copy was made: the copy's audit log is shorter than the library's anchor.
+    const att = await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await pdf("later.pdf", "Written after the copy")] } });
+    expect(att.status, att.body).toBe(200);
+    await svc!.state.idle();
+    await goAway(path, join(tmp, "Away"));
+    await comeBack(older, path, old);
+    await backSettled();
+    expect(svc!.state.session!.lib).not.toBe(old);
+    expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-write" });
+    expect((stateOf().integrityWarnings ?? []).map((w) => w.kind)).toContain("truncated");
+  }, 90_000);
+});
+
+describe("the keys kept while the folder was gone are carried over the reopen (R796 rulings 16, 17, 26)", () => {
+  const PASS = "correct horse battery";
+  const SEALED = "Sealed study";
+  /** An unlocked sealed project with one source: its ids, and its key's buffer in the ring (by reference). */
+  async function sealedProject(name = SEALED, title = "Interviews kept under lock") {
+    const r = await call({ method: "POST", url: "/projects", body: { name, governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } } });
+    expect(r.status, r.body).toBe(200);
+    const id = r.json.project.id as string;
+    const att = await call({ method: "POST", url: `/projects/${id}/attach`, body: { paths: [await pdf(`${id}.pdf`, title)] } });
+    expect(att.status, att.body).toBe(200);
+    const sid = att.json.items[0].sourceId as string;
+    const s = svc!.state.session!;
+    const keyId = s.repo.getProject(id).encryption.keyId!;
+    return { id, sid, keyId, key: s.ring.get(keyId)!, title };
+  }
+  const unlockedOf = async (id: string) => ((await call({ url: "/projects" })).json.projects as Array<{ id: string; unlocked: boolean }>).find((p) => p.id === id)?.unlocked;
+
+  it("the same library back in time: unlocked after the reopen without a passphrase, before anything of the adoption is seen or answered (ruling 26); its sources read; what an unlock starts has started; every other copy zeroed", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc!.state.session!.lib;
+    await svc!.state.idle();
+    const away = await goAway(path);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } }]);
+    const looked = vi.spyOn(svc!.state, "startLookUpAgain");
+    const kicked = vi.spyOn(svc!.state.transcriptionList, "kick");
+    const found = vi.spyOn(svc!.state, "resumeFind");
+    // Ruling 26 (widened): at the FIRST frame of any kind the new session publishes (adopt's `source.wait
+    // { libraryFolder: null }`, then its `library.state`), the project is already unlocked, and the first requests the new
+    // session answers say so; the adoption's library.state too.
+    const atFirstState: Array<{ type: string; unlocked: boolean; answers: Promise<[unknown, unknown]> }> = [];
+    const atFirstOpenState: boolean[] = [];
+    const off = svc!.state.events.subscribe((e) => {
+      const now = svc!.state.session;
+      if (!now || now.lib === old) return;
+      if (!atFirstState.length) {
+        atFirstState.push({
+          type: e.type,
+          unlocked: now.repo.isUnlocked(a.id),
+          answers: Promise.all([unlockedOf(a.id), call({ url: `/projects/${a.id}/sources/${a.sid}` })]),
+        });
+      }
+      if (e.type === "library.state" && !atFirstOpenState.length) atFirstOpenState.push(now.repo.isUnlocked(a.id));
+    });
+    onTestFinished(() => off());
+    await comeBack(away, path, old);
+    await backSettled();
+    await svc!.state.idle();
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(atFirstState).toHaveLength(1);
+    expect(atFirstState[0]!.type).toBe("source.wait");
+    expect(atFirstState[0]!.unlocked).toBe(true);
+    expect(atFirstOpenState).toEqual([true]);
+    const [unlocked, read] = (await atFirstState[0]!.answers) as [boolean, { status: number; body: string }];
+    expect(unlocked).toBe(true);
+    expect(read.status, read.body).toBe(200);
+    expect(read.body).toContain(a.title);
+    // Unlocked in the new session, with a buffer of its own; the old ring's and the carried copy are zeroed.
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    const now = s.ring.get(a.keyId)!;
+    expect(now).not.toBe(a.key);
+    expect(zeroed(now)).toBe(false);
+    expect(zeroed(a.key)).toBe(true);
+    expect(carriedKeys).toHaveLength(1);
+    expect(carriedKeys[0]).toHaveLength(1);
+    expect(zeroed(carriedKeys[0]![0]!)).toBe(true);
+    // What an unlock starts has started (R801: by the adoption's `activate`, which covers every unlocked project, and,
+    // with no worker, the transcription list's loop as the unlock route starts it).
+    expect(looked.mock.calls.some((c) => c[0] === undefined || c[0].includes(a.id))).toBe(true);
+    expect(kicked.mock.calls.some((c) => c[1] === a.id)).toBe(true);
+    expect(found.mock.calls.some((c) => c[0] === s && (c[1] === undefined || c[1] === a.id))).toBe(true);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    // The time's end, later, does nothing: its timer went when the reopen began.
+    wall += KEPT_MS;
+    await answers("real", 2);
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    expect(probe.intervals.size).toBe(1);
+  }, 90_000);
+
+  it("R801 (general review Minor 3, keys review M4): the hand-over starts nothing twice: one backup pass, one look-up-again pass and one Find resumption cover a handed-over project", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc!.state.session!.lib;
+    await svc!.state.idle();
+    const away = await goAway(path);
+    const backups = vi.spyOn(svc!.state, "runScheduledBackups");
+    const looked = vi.spyOn(svc!.state, "startLookUpAgain");
+    const found = vi.spyOn(svc!.state, "resumeFind");
+    const holds = vi.spyOn(svc!.state, "carryLookUpHolds");
+    await comeBack(away, path, old);
+    await backSettled();
+    await svc!.state.idle();
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    const covers = (arg: unknown) => arg === undefined || arg === a.id || (Array.isArray(arg) && arg.includes(a.id));
+    expect(backups.mock.calls.filter((c) => covers(c[0]))).toHaveLength(1);
+    expect(looked.mock.calls.filter((c) => covers(c[0]))).toHaveLength(1);
+    expect(found.mock.calls.filter((c) => c[0] === s && covers(c[1]))).toHaveLength(1);
+    expect(holds.mock.calls.filter((c) => c[0] === s && covers(c[1]))).toHaveLength(1);
+  }, 90_000);
+
+  it("back after the time: the project is locked, and nothing was carried", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc!.state.session!.lib;
+    const away = await goAway(path);
+    wall += KEPT_MS;
+    await answers("real", 1);
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped at the time's end");
+    await comeBack(away, path, old);
+    await backSettled();
+    expect(svc!.state.session!.lib).not.toBe(old);
+    expect(svc!.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc!.state.session!.ring.size).toBe(0);
+    expect(carriedKeys.flat()).toEqual([]);
+    expect(await unlockedOf(a.id)).toBe(false);
+  }, 90_000);
+
+  it("a key that no longer fits the project on disk: that project stays locked, the others are unlocked, nothing is thrown or said", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const b = await sealedProject("Second sealed study", "Another locked set");
+    const old = svc!.state.session!.lib;
+    const folderB = svc!.state.session!.repo.getProject(b.id).folder;
+    const folderA = svc!.state.session!.repo.getProject(a.id).folder;
+    const away = await goAway(path);
+    // While it is away, b's key file is replaced (as by another copy of the library): its key no longer fits.
+    await writeFile(join(away, folderB, "keys", "project-key.json"), await readFile(join(away, folderA, "keys", "project-key.json")));
+    const logsBefore = logs.length;
+    await comeBack(away, path, old);
+    await backSettled();
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    expect(s.repo.isUnlocked(b.id)).toBe(false);
+    expect(s.ring.has(b.keyId)).toBe(false);
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    expect(zeroed(a.key) && zeroed(b.key)).toBe(true);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    expect(logs.slice(logsBefore)).not.toContain("CarriedKey");
+  }, 90_000);
+
+  it("R801 (ruling 30, changing ruling 17): a reopen whose open is held past the time: every carried copy is zeroed while it is held, and the frame says projectsLocked; let go, the reopen goes on and the project comes back locked", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    const carried = carriedKeys[0]!;
+    expect(carried).toHaveLength(1);
+    expect(zeroed(carried[0]!)).toBe(false);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } }]);
+    // One millisecond short: nothing.
+    wall += KEPT_MS - 1;
+    await answers("real", 1);
+    expect(zeroed(carried[0]!)).toBe(false);
+    // The time counted from the going runs out while the open is still held: the copy is zeroed, the frame says so.
+    wall += 1;
+    await answers("real", 1);
+    expect(carried.every(zeroed)).toBe(true);
+    expect(folderFrames()).toEqual([
+      { libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } },
+      { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } },
+    ]);
+    g.open();
+    await backSettled();
+    await svc.state.idle();
+    // The reopen went on and handed nothing over.
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    expect(svc.state.session!.lib).not.toBe(old);
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc.state.session!.ring.size).toBe(0);
+    expect(await unlockedOf(a.id)).toBe(false);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    // No keys timer is left (only the new library's probe).
+    expect(probe.intervals.size).toBe(1);
+  }, 90_000);
+
+  it("a lock asked during the reopen for a carried key: wiped, answered as a lock, not handed over", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    const r = await call({ method: "POST", url: `/projects/${a.id}/lock` });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json).toEqual({ unlocked: false });
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    g.open();
+    await backSettled();
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc.state.session!.ring.size).toBe(0);
+  }, 90_000);
+
+  it("R801 (general review Minor 2): during the reopen, a lock of the last carried key takes projectsKept out of the frame at once (one frame)", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const b = await sealedProject("Second sealed study", "Another locked set");
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    const kept = { libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };
+    expect(folderFrames()).toEqual([kept]);
+    expect((await call({ method: "POST", url: `/projects/${a.id}/lock` })).status).toBe(200);
+    // One carried key is left: still said kept.
+    expect(folderFrames()).toEqual([kept]);
+    expect((await call({ method: "POST", url: `/projects/${b.id}/lock` })).status).toBe(200);
+    expect(folderFrames()).toEqual([kept, { libraryFolder: { lockWaiting: false, gone: true } }]);
+    expect(svc.state.libraryFolderView()).toEqual({ lockWaiting: false, gone: true });
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    g.open();
+    await backSettled();
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc.state.session!.repo.isUnlocked(b.id)).toBe(false);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+  }, 90_000);
+
+  it.each(["fails", "close", "another library created", "another library opened", "quit"] as const)(
+    "the reopen %s while its open is held: no key is left anywhere (the old ring's and the carried buffers zeroed, nothing adopted)",
+    async (how) => {
+      await svc!.close();
+      let held: (() => Promise<void>) | undefined;
+      let fail = false;
+      svc = await start({
+        openLibrary: async (root, d, o) => {
+          const lib = await openLibrary(root, d, o);
+          await held?.();
+          if (fail) {
+            await lib.close();
+            throw new Error("the folder could not be opened");
+          }
+          return lib;
+        },
+      });
+      const other = join(tmp, "Second shelf");
+      if (how === "another library opened") {
+        await newLibrary("Second shelf", "Second");
+        expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      }
+      const path = await newLibrary();
+      const a = await sealedProject();
+      const old = svc.state.session!.lib;
+      const away = await goAway(path);
+      const g = gateOf();
+      held = g.wait;
+      await comeBack(away, path, old);
+      await within(g.reached, 20_000, "the reopen's open");
+      expect(carriedKeys).toHaveLength(1);
+      const carried = carriedKeys[0]!;
+      expect(carried).toHaveLength(1);
+      expect(zeroed(a.key)).toBe(true); // the quiet close cleared the old ring
+      // R801 (ruling 30): a reopen that is superseded zeroes its carried copies AT ONCE, while its open is still held.
+      const zeroedWhileHeld = () => within(until(() => carried.every(zeroed), 20_000, "the carried copies zeroed while the open is held"), 30_000, "the check");
+      if (how === "fails") {
+        fail = true;
+        g.open();
+      } else if (how === "close") {
+        expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+        await zeroedWhileHeld();
+        g.open();
+      } else if (how === "another library created") {
+        const opening = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Third shelf"), name: "Third" } });
+        await zeroedWhileHeld();
+        g.open();
+        expect((await within(opening, 30_000, "the other library")).status).toBe(200);
+      } else if (how === "another library opened") {
+        held = undefined;
+        const opening = call({ method: "POST", url: "/libraries/open", body: { path: other } });
+        await zeroedWhileHeld();
+        g.open();
+        expect((await within(opening, 30_000, "the other library")).status).toBe(200);
+      } else {
+        const quitting = svc.close();
+        await zeroedWhileHeld();
+        g.open();
+        await within(quitting, 30_000, "the quit");
+      }
+      await backSettled();
+      expect(carried.every(zeroed)).toBe(true);
+      if (how === "quit") {
+        svc = undefined;
+        return;
+      }
+      await svc.state.idle();
+      const s = svc.state.session;
+      if (s) {
+        expect(s.lib.root).not.toBe(path);
+        expect(s.ring.size).toBe(0);
+      }
+    },
+    90_000,
+  );
+
+  it.each(["close", "another library opened"] as const)(
+    "R801 (keys review I3): a reopen superseded (%s) DURING the hand-over, the second carried unlock held: the key already handed over to the new, not-yet-adopted ring is wiped at once, while the unlock is held; let go, every project is locked and no key is anywhere",
+    async (how) => {
+      const other = join(tmp, "Second shelf");
+      if (how === "another library opened") {
+        await newLibrary("Second shelf", "Second");
+        expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      }
+      const path = await newLibrary();
+      const sealed = [await sealedProject(), await sealedProject("Second sealed study", "Another locked set"), await sealedProject("Third sealed study", "A third locked set")];
+      const old = svc!.state.session!.lib;
+      await svc!.state.idle();
+      const away = await goAway(path);
+      // The new ring (the adoption's) is seen through its own `add`; the new repository through its unlock by key, whose
+      // SECOND call is held in flight: its request is noted before the gate (as one waiting on a disk), let go after it.
+      const added = vi.spyOn(KeyRing.prototype, "add");
+      const unlockWithKey = Repo.prototype.unlockProjectWithKey;
+      const g = gateOf();
+      const handedOver: string[] = [];
+      let repo: Repo | undefined;
+      vi.spyOn(Repo.prototype, "unlockProjectWithKey").mockImplementation(async function (this: Repo, id: string, keyId: string, key: Uint8Array, asked?: number) {
+        repo = this;
+        handedOver.push(id);
+        if (handedOver.length !== 2) return unlockWithKey.call(this, id, keyId, key, asked);
+        const at = asked ?? this.lockAsksOf(id);
+        await g.wait();
+        return unlockWithKey.call(this, id, keyId, key, at);
+      });
+      try {
+        await comeBack(away, path, old);
+        await within(g.reached, 20_000, "the second carried unlock");
+        const first = sealed.find((p) => p.id === handedOver[0])!;
+        const ring = added.mock.contexts.find((r) => (r as KeyRing).has(first.keyId)) as KeyRing;
+        const buf = ring.get(first.keyId)!;
+        expect(zeroed(buf)).toBe(false);
+        expect(repo!.isUnlocked(first.id)).toBe(true);
+        if (how === "close") {
+          expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+        } else {
+          expect((await within(call({ method: "POST", url: "/libraries/open", body: { path: other } }), 30_000, "the other library")).status).toBe(200);
+        }
+        // WHILE THE UNLOCK IS STILL HELD: the handed-over buffer is zeroed, the new ring holds no key, nothing is unlocked.
+        await until(() => zeroed(buf) && ring.size === 0, 5_000, "the handed-over key wiped while the unlock is held");
+        for (const p of sealed) {
+          expect(ring.has(p.keyId)).toBe(false);
+          expect(repo!.isUnlocked(p.id)).toBe(false);
+        }
+        expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+        expect(handedOver).toHaveLength(2);
+        g.open();
+        await backSettled();
+        await svc!.state.idle();
+        expect(ring.size).toBe(0);
+        for (const p of sealed) {
+          expect(repo!.isUnlocked(p.id)).toBe(false);
+          expect(zeroed(p.key)).toBe(true);
+        }
+        expect(carriedKeys).toHaveLength(1);
+        expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+        const s = svc!.state.session;
+        if (how === "close") expect(s).toBeUndefined();
+        else {
+          expect(s!.lib.root).not.toBe(path);
+          expect(s!.ring.size).toBe(0);
+        }
+      } finally {
+        g.open();
+      }
+    },
+    90_000,
+  );
+});
+
+describe("FR-798 (R801 ruling 31): a later open, create or reconnect supersedes the one in hand", () => {
+  const SUPERSEDED = { code: "OPEN_SUPERSEDED", message: "Another library was opened in the meantime, so this one was not opened." };
+  /** Two libraries made and closed, then a service whose engine open of each waits at its own gate. */
+  async function twoLibraries(opts: { sealedInA?: boolean } = {}) {
+    const a = await newLibrary("Shelf A", "Library A");
+    if (opts.sealedInA) expect((await call({ method: "POST", url: "/projects", body: { name: "Sealed", governanceYaml: GOV, encryption: { enabled: true, passphrase: "correct horse battery" } } })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const b = await newLibrary("Shelf B", "Library B");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    await svc!.close();
+    const gates = new Map<string, ReturnType<typeof gateOf>>();
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await gates.get(root)?.wait();
+        return lib;
+      },
+    });
+    return { a, b, gates };
+  }
+  /** What the library that lost left: no lock file of ours, and only the open library's probe. */
+  async function closedInFull(root: string): Promise<void> {
+    await expect(fsStat(join(root, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(probe.intervals.size).toBe(svc!.state.session ? 1 : 0);
+  }
+
+  it("P1: an open stuck on a drive that does not answer, then a close, then an open of another library: the later open answers 200 at once; the stuck one, let go, is closed in full and answered 409", async () => {
+    const { a, b, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the first open");
+    // A close during it answers and frees nothing it did not free before FR-798 (the open in hand goes on).
+    expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+    const second = await within(call({ method: "POST", url: "/libraries/open", body: { path: b } }), 30_000, "the later open");
+    expect(second.status, second.body).toBe(200);
+    expect(svc!.state.session!.lib.root).toBe(b);
+    // The stuck open returns at last: what it opened is closed in full and never becomes the session.
+    gates.get(a)!.open();
+    const r1 = await within(first, 30_000, "the stuck open's answer");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(b);
+    await closedInFull(a);
+    expect(JSON.parse(await readFile(join(b, ".lock"), "utf8"))).toMatchObject({ deviceId: deps.deviceId });
+  }, 90_000);
+
+  it("P2: a create behind an open stuck on a drive: the create answers 200 at once; the stuck open is answered 409", async () => {
+    const { a, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the first open");
+    const third = join(tmp, "Shelf C");
+    const created = await within(call({ method: "POST", url: "/libraries", body: { path: third, name: "Library C" } }), 30_000, "the create");
+    expect(created.status, created.body).toBe(200);
+    expect(svc!.state.session!.lib.root).toBe(third);
+    gates.get(a)!.open();
+    const r1 = await within(first, 30_000, "the stuck open's answer");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(third);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("two opens at the same instant (the original FR-798): exactly one session, the later one; the earlier is closed in full and answered 409", async () => {
+    const { a, b, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    gates.set(b, gateOf());
+    const adopted: string[] = [];
+    const off = svc!.state.events.subscribe(() => {
+      const s = svc!.state.session;
+      if (s && !adopted.includes(s.lib.root)) adopted.push(s.lib.root);
+    });
+    onTestFinished(() => off());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the first open");
+    const second = call({ method: "POST", url: "/libraries/open", body: { path: b } });
+    await within(gates.get(b)!.reached, 20_000, "the second open");
+    // Both let go at the same instant.
+    gates.get(a)!.open();
+    gates.get(b)!.open();
+    const [r1, r2] = await within(Promise.all([first, second]), 60_000, "the two opens");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    expect(r2.status, r2.body).toBe(200);
+    await svc!.state.idle();
+    expect(adopted).toEqual([b]);
+    expect(svc!.state.session!.lib.root).toBe(b);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    await closedInFull(a);
+  }, 90_000);
+
+  it("the earlier open already the session with a project UNLOCKED, and a later open of another library while it is still in hand: the earlier is closed in full (its key zeroed, its lock file, its probe) and answered 409", async () => {
+    const { a, b } = await twoLibraries({ sealedInA: true });
+    // The earlier open is held after its adoption has made it the session (at the carrying of the look-up holds).
+    const g = gateOf();
+    const real = svc!.state.carryLookUpHolds.bind(svc!.state);
+    vi.spyOn(svc!.state, "carryLookUpHolds").mockImplementationOnce(async (s, ids) => {
+      await g.wait();
+      return real(s, ids);
+    });
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(g.reached, 20_000, "the earlier open's adoption");
+    const sa = svc!.state.session!;
+    expect(sa.lib.root).toBe(a);
+    const pid = sa.repo.listProjects().find((p) => p.encryption.enabled)!.id;
+    const unlocked = await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: "correct horse battery" } });
+    expect(unlocked.status, unlocked.body).toBe(200);
+    const key = sa.ring.get(sa.repo.getProject(pid).encryption.keyId!)!;
+    expect(zeroed(key)).toBe(false);
+    const closes = vi.spyOn(svc!.state, "closeLibrary");
+    const second = call({ method: "POST", url: "/libraries/open", body: { path: b } });
+    await until(() => closes.mock.calls.length > 0, 20_000, "the later open's close");
+    g.open();
+    const [r1, r2] = await within(Promise.all([first, second]), 60_000, "the two opens");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    expect(r2.status, r2.body).toBe(200);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(b);
+    expect(zeroed(key)).toBe(true);
+    expect(sa.ring.size).toBe(0);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("a create racing an open: the later (the create) is the session; the open is closed in full and answered 409", async () => {
+    const { a, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the open");
+    const third = join(tmp, "Shelf C");
+    const created = call({ method: "POST", url: "/libraries", body: { path: third, name: "Library C" } });
+    gates.get(a)!.open();
+    const [r1, r2] = await within(Promise.all([first, created]), 60_000, "the open and the create");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    expect(r2.status, r2.body).toBe(200);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(third);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("a reconnect supersedes an open stuck on a drive: the reconnect answers 200; the stuck open is answered 409", async () => {
+    const { a, b, gates } = await twoLibraries();
+    const libraryId = JSON.parse(await readFile(join(b, "library.json"), "utf8")).libraryId as string;
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the open");
+    const r2 = await within(call({ method: "POST", url: "/libraries/reconnect", body: { path: b, libraryId } }), 30_000, "the reconnect");
+    expect(r2.status, r2.body).toBe(200);
+    gates.get(a)!.open();
+    const r1 = await within(first, 30_000, "the stuck open's answer");
+    expect(r1.status, r1.body).toBe(409);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(b);
+    await closedInFull(a);
   }, 90_000);
 });

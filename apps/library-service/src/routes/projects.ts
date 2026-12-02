@@ -10,7 +10,7 @@ import { basename } from "node:path";
 import { InvalidRecoveryCodeError, WrongPassphraseError, backupProject, setBackupSettings, type Repo } from "@ao/library";
 import type { AcknowledgeRequest, AcknowledgeResponse } from "@ao/shared";
 import { ApiError, badRequest } from "../errors.js";
-import { bodyAs, bodyOf, optBool, optObj, projectParam, str, strArray, type Ctx } from "./util.js";
+import { bodyAs, bodyOf, optBool, optObj, paramsOf, projectParam, str, strArray, type Ctx } from "./util.js";
 
 /**
  * The capture methods the project's rules allow; null when the rules cannot be read — missing, not openable or not
@@ -169,23 +169,18 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     const secret = str(bodyOf(req), "secret", 1024);
     // An unlock a lock overtakes rejects as locked (R435 a): 423, and nothing below is resumed.
     await limit.guard(id, () => s.repo.unlockProject(id, secret, lockAsks));
-    // Work that waited for the key: viewing proxies, OCR and worker jobs of this project (R142), and its daily backup (R99 I7).
-    state.resumeProject(s, id, { workerJobs: true });
-    // Its transcription list carries on by itself (whole channels, R669: nothing leaves the Mac); downloads do not.
-    state.transcriptionList.kick(s, id);
-    state.resumeFind(s, id); // Find and acquire (Task F5): its queue goes on (the runner waits for the index itself)
-    state.startWork("backup", async () => {
-      await state.runScheduledBackups(id);
-    });
-    // Decision 31 (c), R566 (4): a locked project's left-out lookups waited for its unlock; the automatic pass runs now,
-    // after the holds its entries keep are carried to the lookup client (R600 I1).
-    await state.carryLookUpHolds(s, [id]);
-    state.startLookUpAgain([id]);
+    // Work that waited for the key (R142, R99 I7, R566 (4), R600 I1): one method (R796; the reopen's hand-over of a key
+    // carried over a gone folder leaves it to the adoption's `activate`, R801).
+    await state.afterUnlock(s, id);
     state.publishState();
     return { unlocked: true };
   });
 
   app.post("/projects/:id/lock", async (req) => {
+    // R796 (ruling 14): while the library's folder is gone a lock of an encrypted project needs no disk and is answered
+    // as a lock (a kept key wiped at once); every other request, and a lock of anything else, is S6 below.
+    // (`lockWhileGone` checks the project is one of the open library's itself: `projectParam` would answer S6.)
+    if (state.lockWhileGone(paramsOf(req).id ?? "")) return { unlocked: false };
     const s = state.requireSession();
     const id = projectParam(ctx, req);
     // The lock's own steps (R386 b, R379, R135 2, R30, R50; FR-786's lockWaiting), factored so that the library's folder

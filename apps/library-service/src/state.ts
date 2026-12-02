@@ -93,8 +93,8 @@ import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@a
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
-import { markOffline, type FolderAnswer } from "@ao/library";
-import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { LIBRARY_PROBE_EVERY_MS, markOffline, type FolderAnswer, type FolderWatchClock } from "@ao/library";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT, OPEN_SUPERSEDED_TEXT } from "@ao/shared";
 
 import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
 
@@ -294,7 +294,37 @@ export interface StateOptions {
   transcriptionListTimer?: (fire: () => void, ms: number) => () => void;
   /** Test seam (honoured only when NODE_ENV is exactly "test", R47): starts the probe of a library's own folder (FR-786). */
   watchLibraryFolder?: typeof watchLibraryFolder;
+  /** Test seams (honoured only when NODE_ENV is exactly "test", R47): the library's folder gone (FR-795, R796). */
+  folderGone?: FolderGoneSeams;
 }
+
+/**
+ * FR-795 (R796): the test seams of a library's folder gone, each honoured only when NODE_ENV is exactly "test" (R47).
+ * `readLibraryJson`: the read of `library.json` when the folder answers again (default `readFile`); `readTimer`: the
+ * bound on that read (FOLDER_BACK_READ_MS; returns its cancel).
+ */
+export interface FolderGoneSeams {
+  readLibraryJson?: (path: string) => Promise<string>;
+  readTimer?: (fire: () => void, ms: number) => () => void;
+  /** R796 ruling 13: GONE_KEYS_KEPT_MINUTES overridden (0: locked at once, as R759's ruling 4; Infinity: never). */
+  keysKeptMinutes?: number;
+  /**
+   * R796 ruling 13: the interval the time the keys are kept is checked on (default: an unref'd timer, every 5 s), and
+   * R801 ruling 30: its monotonic clock (`now`, ms; default `performance.now()`).
+   */
+  keysClock?: Pick<FolderWatchClock, "setInterval" | "clearInterval" | "now">;
+  /** R796 ruling 17: told the reopen's carried key buffers when it takes them, so that a test can see them zeroed. */
+  onKeysCarried?: (keys: readonly Uint8Array[]) => void;
+}
+
+/** FR-795 (R796 ruling 20, T6 Minor 2): how long the read of `library.json` may take when the folder answers again. */
+export const FOLDER_BACK_READ_MS = 10_000;
+/**
+ * R801 (ruling 30, keys review M5): the kept keys' time is up when the wall clock reads MORE than this earlier than at
+ * the going. Time synchronisation corrects a clock backward by milliseconds; with no tolerance such a step would lock
+ * every kept key and lose what a person was typing. A clock set back further still locks at the next tick.
+ */
+export const KEYS_WALL_CLOCK_BACK_TOLERANCE_MS = 5_000;
 
 /** An entry's key for the look-ups under way. */
 const lookUpKey = (projectId: string, entryId: string) => JSON.stringify([projectId, entryId]);
@@ -395,9 +425,15 @@ interface LibraryFolderEntry {
   watch: LibraryFolderWatch;
   repo?: Repo;
   goneRun: number;
-  gone?: { otherLibrary?: true; projectsLocked?: true; downloadsStopped?: true };
+  gone?: { otherLibrary?: true; projectsKept?: true; projectsLocked?: true; downloadsStopped?: true };
   reading?: boolean;
   stopping?: Promise<void>;
+  /** R796 (ruling 13): the projects whose keys are kept in the session's ring while the folder is gone (memory only). */
+  kept?: Set<string>;
+  /** R796 (ruling 13): cancels the one timer that wipes the kept keys when the time runs out. */
+  keysTimer?: () => void;
+  /** R801 (ruling 30): whether the ONE time limit counted from the going has run out (it outlives a reopen's start). */
+  keysUp?: () => boolean;
 }
 
 /** FR-795 (T6): the reopen of a library whose folder is back, while it runs (`ServiceState.goneReopen`). */
@@ -410,6 +446,19 @@ interface GoneReopen {
   /** The reopen's quiet close, once begun: a close that supersedes the reopen waits for it. */
   closing?: Promise<void>;
   done?: Promise<void>;
+  /**
+   * R796 (rulings 16, 17): the keys kept while the folder was gone, copied from the old session's ring when the reopen
+   * began, by project; memory only. Each is zeroed once used, and all of them in the reopen's `finally`.
+   */
+  carried: Map<string, { keyId: string; key: Buffer }>;
+  /** The new repository, once the adoption hands the keys over (a lock asked meanwhile locks there). */
+  repo?: Repo;
+  /** The projects unlocked by their carried key in the new repository. */
+  unlocked: Set<string>;
+  /** The projects a lock was asked for during the reopen: their keys are not handed over. */
+  lockAsked: Set<string>;
+  /** R801 (ruling 30): cancels the going's time limit, which covers the carried copies until the hand-over. */
+  keysTimer?: () => void;
 }
 
 export class ServiceState {
@@ -950,7 +999,7 @@ export class ServiceState {
    * (D5). A read-write library's index is checked: missing or unreadable, it is rebuilt from the
    * files in the background, as is a stale one (D8); `newLibrary` skips that (nothing to index).
    */
-  async adopt(lib: Library, opts: { newLibrary?: boolean; stillWanted?: () => boolean } = {}): Promise<Session> {
+  async adopt(lib: Library, opts: { newLibrary?: boolean; stillWanted?: () => boolean; unlockCarried?: (repo: Repo) => Promise<void> } = {}): Promise<Session> {
     const unwanted = async (): Promise<never> => {
       // The reopen at start was superseded (I1): released at once, never replacing the open library.
       await lib.close().catch(() => {});
@@ -1024,8 +1073,12 @@ export class ServiceState {
     if (!index) s.indexStatus = { state: "unavailable", reason: lib.readOnlyReason ?? "read-only" };
     // Never shown as an empty library while the index is rebuilt (D8).
     else if (needsRebuild) s.indexStatus = { state: "rebuilding", done: 0, total: 0, ...(partial ? { partial: true as const } : {}) };
+    // R796 (ruling 26): the keys carried over the reopen of a library whose folder was gone are handed over BEFORE the
+    // library is said open, so that the first state, and every answer from then on, find those projects unlocked.
+    if (opts.unlockCarried) await opts.unlockCarried(repo);
     if (opts.stillWanted && !opts.stillWanted()) {
       index?.close();
+      ring.clear(); // a key handed over to a library no longer wanted goes with it
       return unwanted();
     }
     const note = this.openingNotes.get(lib);
@@ -1192,6 +1245,38 @@ export class ServiceState {
       }
     })().catch((err: unknown) => this.opts.log.warn(errorLogFields(err), "reopening the last library"));
     return this.startup;
+  }
+
+  /** FR-798: the open, create or reconnect of a library in hand; a later one supersedes it. */
+  private openAttempt: { superseded: boolean } | undefined;
+
+  /**
+   * FR-798 (R801 ruling 31): a later open, create or reconnect SUPERSEDES the one in hand, as the reopen at start is
+   * superseded (`reopenLast`); it never waits behind it. The superseded one goes on until its open returns (a read stuck
+   * in the operating system cannot be cancelled); what it opened is then closed in full and never becomes the session
+   * (`check(lib)`, or `adopt`'s `stillWanted`: its lock file, its keys, its folder probe), and it is answered 409
+   * OPEN_SUPERSEDED. A close does not supersede it (as before FR-798, an open in hand goes on).
+   */
+  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void> }) => Promise<T>): Promise<T> {
+    if (this.openAttempt) this.openAttempt.superseded = true;
+    const attempt = { superseded: false };
+    this.openAttempt = attempt;
+    const stillWanted = () => !attempt.superseded;
+    const check = async (lib?: Library) => {
+      if (stillWanted()) return;
+      await lib?.close().catch(() => {});
+      throw new Error("superseded");
+    };
+    try {
+      const r = await fn({ stillWanted, check });
+      await check();
+      return r;
+    } catch (err) {
+      if (!stillWanted()) throw new ApiError(409, "OPEN_SUPERSEDED", OPEN_SUPERSEDED_TEXT);
+      throw err;
+    } finally {
+      if (this.openAttempt === attempt) this.openAttempt = undefined;
+    }
   }
 
   /** The researcher chose (opened, created or closed a library): the reopen at start no longer applies (I1). */
@@ -1615,12 +1700,19 @@ export class ServiceState {
    * this first, so it is also where the reopen at start is superseded (I1).
    */
   async closeLibrary(opts: { quiet?: boolean } = {}): Promise<void> {
+    // R801 (keys review I1): the FIRST step, before anything is waited for: the keys kept while the library's folder is
+    // gone are locked through the lock's own steps (R379, R386 b), so that no close held on that folder keeps them.
+    this.lockKeptKeys(this.session);
     this.supersedeReopen();
     // FR-795 (T6): a close, a switch or another library's opening during the reopen of a library whose folder is back
     // supersedes it (nothing is adopted afterwards); the reopen's own quiet close, if under way, is this close's work.
     const reopen = opts.quiet ? undefined : this.goneReopen;
     if (reopen) {
       reopen.superseded = true;
+      // R801 (ruling 30): its carried copies are zeroed AT ONCE, not when its open (which may hang) returns; and (keys
+      // review I3) a key already handed over into the new, not-yet-adopted ring is locked there now, not when the unlock
+      // in flight (which may wait on a disk gone again) returns.
+      this.lockCarried(reopen);
       this.goneReopen = undefined;
       await reopen.closing?.catch(() => {});
     }
@@ -2064,6 +2156,9 @@ export class ServiceState {
 
   /** Worker ready for this library: queues get it, and interrupted jobs and pending proxies / OCR resume. */
   private attachWorker(s: Session, w: ServiceWorker): void {
+    // R801 (general review Minor 6): nothing is attached to a session whose folder is gone (its stop has run once and
+    // would never close the client); the library opened again at its place attaches the worker in its `activate`.
+    if (this.libraryFolderWatches.get(s.lib)?.gone) return;
     const client = w.clientFor(s.repo, s.index);
     s.workerClient = client;
     proxyQueueFor(s.repo).setWorker(client);
@@ -2231,6 +2326,7 @@ export class ServiceState {
         ? {
             gone: true as const,
             ...(gone.otherLibrary ? { otherLibrary: true as const } : {}),
+            ...(gone.projectsKept ? { projectsKept: true as const } : {}),
             ...(gone.projectsLocked ? { projectsLocked: true as const } : {}),
             ...(gone.downloadsStopped ? { downloadsStopped: true as const } : {}),
           }
@@ -2276,6 +2372,7 @@ export class ServiceState {
     const entry = this.libraryFolderWatches.get(lib);
     if (!entry) return;
     this.libraryFolderWatches.delete(lib);
+    this.stopKeysTimer(entry);
     entry.watch.stop();
     // Said only if it changes what the screens were told (with another library open, nothing: I1).
     this.publishLibraryFolder();
@@ -2325,17 +2422,27 @@ export class ServiceState {
     const projects = s.repo.listProjects();
     const ids = new Set(projects.map((p) => p.id));
     if (this.downloads.memory().some((r) => ids.has(r.projectId))) gone.downloadsStopped = true;
-    // R789 (I1): said only for the projects that were in fact unlocked; but EVERY encrypted project is locked, so that
-    // an unlock in flight is overtaken (R435 a) and no key comes back while the folder is gone.
+    // R796 (ruling 13, replacing R759's ruling 4): the keys of the projects unlocked at this moment are KEPT in the ring
+    // for GONE_KEYS_KEPT_MINUTES (said `projectsKept`); every OTHER encrypted project is locked, so that an unlock in
+    // flight is overtaken (R435 a, R789 I1) and no key comes back while the folder is gone. With the time at 0 every
+    // encrypted project is locked at once, said `projectsLocked` if one was unlocked (R759's ruling 4 as first built).
+    const minutes = this.goneKeysKeptMinutes();
     const encrypted = projects.filter((p) => p.encryption.enabled).map((p) => p.id);
-    if (encrypted.some((id) => s.repo.isUnlocked(id))) gone.projectsLocked = true;
+    const unlocked = encrypted.filter((id) => s.repo.isUnlocked(id));
+    const kept = minutes > 0 ? new Set(unlocked) : new Set<string>();
+    if (kept.size) {
+      gone.projectsKept = true;
+      entry.kept = kept;
+    } else if (unlocked.length) gone.projectsLocked = true;
     for (const id of encrypted) {
+      if (kept.has(id)) continue;
       try {
         void this.lockEncryptedNow(s, id, "gone");
       } catch {
         // a project that cannot be found any more has nothing to lock
       }
     }
+    if (kept.size && Number.isFinite(minutes)) this.startKeysTimer(s, entry, minutes);
     // 3, 4. The work stops; what was paused is kept to resume when this library is opened again at this place.
     const root = s.lib.root;
     entry.stopping = this.stopSessionWork(s, "gone").then(
@@ -2344,7 +2451,7 @@ export class ServiceState {
         const kept = this.pendingResume?.root === root ? this.pendingResume.batches : [];
         this.pendingResume = { root, batches: [...kept, ...paused] };
       },
-      (err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "stopping the work when the library's folder went"),
+      (err: unknown) => this.opts.log.warn(errorLogFields(err), "stopping the work when the library's folder went"),
     );
     // 5. Said once, with every key that applies: by now the handle is offline, the keys are locked (each from the moment
     //    it was asked, R386 b) and the download runs cut (the stop's first, synchronous steps). The screens' read-only
@@ -2362,12 +2469,29 @@ export class ServiceState {
     const entry = this.libraryFolderWatches.get(s.lib);
     if (!entry?.gone || entry.reading) return;
     entry.reading = true;
+    const seams = this.folderGoneSeams();
+    const read = seams.readLibraryJson ?? ((path: string) => readFile(path, "utf8"));
+    const setTimer =
+      seams.readTimer ??
+      ((fire: () => void, ms: number) => {
+        const t = setTimeout(fire, ms);
+        t.unref();
+        return () => clearTimeout(t);
+      });
+    // R796 (T6 Minor 2): the read is bounded; one that has not answered by then is no verdict (a later "there" reads
+    // again). A read stuck in the operating system cannot be cancelled: its late answer is dropped.
+    let cancel = () => {};
+    const bound = new Promise<"timeout">((r) => (cancel = setTimer(() => r("timeout"), FOLDER_BACK_READ_MS)));
     void (async () => {
       let id: unknown;
       try {
-        id = (JSON.parse(await readFile(joinPath(s.lib.root, "library.json"), "utf8")) as { libraryId?: unknown }).libraryId;
+        const text = await Promise.race([read(joinPath(s.lib.root, "library.json")), bound]);
+        if (text === "timeout") return; // no verdict on what is there
+        id = (JSON.parse(text) as { libraryId?: unknown }).libraryId;
       } catch {
         return; // unreadable: no verdict on what is there
+      } finally {
+        cancel();
       }
       const gone = entry.gone;
       if (this.session !== s || !gone) return;
@@ -2400,11 +2524,33 @@ export class ServiceState {
    */
   async reopenAfterGone(s: Session): Promise<void> {
     const entry = this.libraryFolderWatches.get(s.lib);
+    // One at a time (R796, T6 Minor 4): the quiet close below clears `session` synchronously, so a second "there" meets
+    // `this.session !== s` (and `onFolderBack` reads one at a time); `goneReopen` is a second guard of the same rule.
     if (this.goneReopen || this.session !== s || !entry?.gone || this.shuttingDown) return;
     const { root, id: libraryId, name } = s.lib;
+    // R801 (ruling 30, changing ruling 17): the time counted from the going is NOT cancelled by the reopen; it covers the
+    // carried copies until the hand-over. Already up (between two ticks): the kept keys are locked now, none carried.
+    if (entry.keysUp?.()) this.keysTimeUp(s);
+    const keysUp = entry.keysUp;
     const { otherLibrary: _other, ...gone } = entry.gone;
-    const run: GoneReopen = { superseded: false, gone, state: this.libraryState() };
+    // R796 (ruling 16): the kept keys are copied out of the old session's ring before its quiet close (which zeroes the
+    // ring); a key being locked is hidden by the ring and not carried. The old session's timer gives way to the reopen's.
+    this.stopKeysTimer(entry);
+    const carried = new Map<string, { keyId: string; key: Buffer }>();
+    for (const id of entry.kept ?? []) {
+      try {
+        const keyId = s.repo.getProject(id).encryption.keyId;
+        const key = keyId ? s.ring.get(keyId) : undefined;
+        if (keyId && key) carried.set(id, { keyId, key: Buffer.from(key) });
+      } catch {
+        // a project that cannot be found any more has no key to carry
+      }
+    }
+    entry.kept = undefined;
+    const run: GoneReopen = { superseded: false, gone, state: this.libraryState(), carried, unlocked: new Set(), lockAsked: new Set() };
     this.goneReopen = run;
+    if (keysUp && carried.size) run.keysTimer = this.everyKeysTick(keysUp, () => this.carriedTimeUp(run));
+    this.folderGoneSeams().onKeysCarried?.([...carried.values()].map((c) => c.key));
     const dropped = () => run.superseded || this.shuttingDown;
     run.done = (async () => {
       try {
@@ -2421,20 +2567,285 @@ export class ServiceState {
           throw new Error("another library is at the library's place");
         }
         this.roots.add(lib.root);
-        await this.adopt(lib, { stillWanted: () => !dropped() });
+        const adopted = await this.adopt(lib, { stillWanted: () => !dropped(), unlockCarried: (repo) => this.unlockCarried(run, repo) });
+        // R801 (general review Minor 3): the keys went in before `activate`, which has already started for these projects
+        // what an unlock starts (Find, the scheduled backups with the destruction retry, the look-up holds and the
+        // look-up-again pass, and, with the worker attached, its jobs and the transcription lists). Only what it has not
+        // done runs now: without a worker, the transcription list's loop, as the unlock route starts it.
+        if (this.session === adopted && !adopted.workerClient) {
+          for (const id of run.unlocked) if (adopted.repo.isUnlocked(id)) this.transcriptionList.kick(adopted, id);
+        }
       } catch (err) {
         if (dropped()) return; // superseded meanwhile: nothing to report
         this.goneReopen = undefined;
         this.notFound = { libraryId, name };
-        this.opts.log.warn({ err: this.describe(err) }, "the library could not be opened again when its folder was back");
+        this.opts.log.warn(errorLogFields(err), "the library could not be opened again when its folder was back");
         this.publishLibraryFolder();
         this.publishState();
       } finally {
+        // R796 (ruling 17): no carried copy outlives the reopen, whatever its end.
+        this.dropCarried(run);
         if (this.goneReopen === run) this.goneReopen = undefined;
       }
     })();
     this.goneReopenDone = run.done;
     await run.done;
+  }
+
+  /** R796 (ruling 13): how long the keys are kept after the folder went, in minutes (the constant; a test may override it). */
+  private goneKeysKeptMinutes(): number {
+    const m = this.folderGoneSeams().keysKeptMinutes ?? GONE_KEYS_KEPT_MINUTES;
+    return Number.isNaN(m) || m < 0 ? 0 : m;
+  }
+
+  /**
+   * R796 (ruling 13): ONE timer per going. It ticks every LIBRARY_PROBE_EVERY_MS and compares the service's wall clock
+   * (`opts.now`) with the going's time plus the minutes kept, so that a machine that slept through the time locks the
+   * kept keys on its first tick after waking. Cancelled when the time is up, at the last kept key's lock, when a reopen
+   * begins, and at every close.
+   */
+  private startKeysTimer(s: Session, entry: LibraryFolderEntry, minutes: number): void {
+    this.stopKeysTimer(entry);
+    // R801 (ruling 30): up when the wall clock has reached the deadline (a machine that slept locks on waking), OR reads
+    // earlier than at the going (set back; by more than KEYS_WALL_CLOCK_BACK_TOLERANCE_MS, keys review M5), OR the
+    // monotonic clock says the minutes have passed — whichever comes first.
+    const ms = minutes * 60_000;
+    const clock = this.keysClock();
+    const wallAt = this.opts.now().getTime();
+    const monoAt = clock.now();
+    entry.keysUp = () => {
+      const wall = this.opts.now().getTime();
+      return wall >= wallAt + ms || wall < wallAt - KEYS_WALL_CLOCK_BACK_TOLERANCE_MS || clock.now() - monoAt >= ms;
+    };
+    entry.keysTimer = this.everyKeysTick(entry.keysUp, () => this.keysTimeUp(s));
+  }
+
+  /** The keys' clock (a test's manual one, else an unref'd timer). */
+  private keysClock(): Pick<FolderWatchClock, "setInterval" | "clearInterval" | "now"> {
+    return (
+      this.folderGoneSeams().keysClock ?? {
+        now: () => performance.now(),
+        setInterval: (fn: () => void, ms: number) => {
+          const t = setInterval(fn, ms);
+          t.unref();
+          return t;
+        },
+        clearInterval: (h: unknown) => clearInterval(h as NodeJS.Timeout),
+      }
+    );
+  }
+
+  /** Every LIBRARY_PROBE_EVERY_MS: `then` once `up` says the time is up. Returns the cancel. */
+  private everyKeysTick(up: () => boolean, then: () => void): () => void {
+    const clock = this.keysClock();
+    const handle = clock.setInterval(() => {
+      try {
+        if (up()) then();
+      } catch {
+        // nothing is logged; the next tick tries again
+      }
+    }, LIBRARY_PROBE_EVERY_MS);
+    return () => clock.clearInterval(handle);
+  }
+
+  /** R801 (ruling 30): the reopen's carried copies are zeroed and forgotten, and its share of the time limit ends. */
+  private dropCarried(run: GoneReopen): void {
+    run.keysTimer?.();
+    run.keysTimer = undefined;
+    for (const c of run.carried.values()) c.key.fill(0);
+    run.carried.clear();
+  }
+
+  /**
+   * R801 (ruling 30, keys review I3): every project carried or already handed over is asked to lock (not handed over
+   * after this), every carried copy is zeroed, and, once the new repository exists, each is locked through the
+   * repository's own lock: one handed over into the new, not-yet-adopted ring is hidden at once and wiped at once, or as
+   * soon as a write of the app's own that holds it returns (R379, R386 b); an unlock in flight is overtaken (R435 a).
+   * Run when the time runs out during the reopen and when the reopen is superseded.
+   */
+  private lockCarried(run: GoneReopen): void {
+    for (const id of [...run.carried.keys(), ...run.unlocked]) run.lockAsked.add(id);
+    this.dropCarried(run);
+    if (run.repo) for (const id of run.lockAsked) void run.repo.lockProject(id).catch(() => {});
+  }
+
+  /**
+   * R801 (ruling 30): the time ran out during the reopen, before the hand-over: every carried copy is zeroed at once,
+   * a project whose unlock by key is under way in the new repository is locked there (the lock overtakes it, R435 a), and
+   * the frame says `projectsLocked`. The reopen goes on and hands nothing over.
+   */
+  private carriedTimeUp(run: GoneReopen): void {
+    this.lockCarried(run);
+    delete run.gone.projectsKept;
+    run.gone.projectsLocked = true;
+    this.publishLibraryFolder();
+  }
+
+  private stopKeysTimer(entry: LibraryFolderEntry): void {
+    const stop = entry.keysTimer;
+    entry.keysTimer = undefined;
+    stop?.();
+  }
+
+  /**
+   * R796 (ruling 15): the time ran out with the folder still gone: every kept key is wiped through the lock's own steps
+   * (`lockEncryptedNow(…, "gone")`: R379 and R386 b unchanged), and ONE frame says `projectsLocked` without `projectsKept`.
+   */
+  private keysTimeUp(s: Session): void {
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry) return;
+    if (this.session !== s || !entry.gone || !entry.kept?.size) {
+      this.stopKeysTimer(entry);
+      entry.kept = undefined;
+      return;
+    }
+    this.lockKeptKeys(s);
+    delete entry.gone.projectsKept;
+    entry.gone.projectsLocked = true;
+    this.publishLibraryFolder();
+    this.publishState();
+  }
+
+  /**
+   * R796 (ruling 15), R801: every key kept while `s`'s folder is gone is locked through the lock's own steps
+   * (`lockEncryptedNow(…, "gone")`: hidden at once, wiped as soon as no write of the app's own holds it, R379, R386 b),
+   * and the time's timer ends. Publishes nothing. Run at the time's end and as the first step of every close.
+   */
+  private lockKeptKeys(s: Session | undefined): void {
+    const entry = s && this.libraryFolderWatches.get(s.lib);
+    if (!s || !entry) return;
+    this.stopKeysTimer(entry);
+    const kept = entry.kept;
+    entry.kept = undefined;
+    for (const id of kept ?? []) {
+      try {
+        void this.lockEncryptedNow(s, id, "gone");
+      } catch {
+        // a project that cannot be found any more has nothing to lock
+      }
+    }
+  }
+
+  /**
+   * R796 (ruling 14): a lock asked while the folder is gone, for an encrypted project of the open library. Every other
+   * request is answered S6, but a lock needs no disk: a kept key is wiped at once (between write turns: R379), a locked
+   * project is locked again as a lock of a locked project is today; the answer is a lock's. When the last kept key is
+   * locked so, `projectsKept` goes (one frame) and the time's timer with it. False when this is not such a lock.
+   */
+  lockWhileGone(id: string): boolean {
+    const s = this.session;
+    if (!s) {
+      // During the reopen (from its quiet close to the adoption): a carried key is wiped and not handed over; one already
+      // handed over is locked in the new repository (a lock overtakes an unlock in flight, R435 a).
+      const run = this.goneReopen;
+      if (!run || !(run.carried.has(id) || run.unlocked.has(id))) return false;
+      run.lockAsked.add(id);
+      const c = run.carried.get(id);
+      if (c) {
+        c.key.fill(0);
+        run.carried.delete(id);
+      }
+      if (run.repo) void run.repo.lockProject(id).catch(() => {});
+      // R801 (general review Minor 2): the last carried key locked: `projectsKept` goes at once (one frame).
+      if (!run.carried.size && ![...run.unlocked].some((u) => !run.lockAsked.has(u)) && run.gone.projectsKept) {
+        run.keysTimer?.();
+        run.keysTimer = undefined;
+        delete run.gone.projectsKept;
+        this.publishLibraryFolder();
+      }
+      return true;
+    }
+    const entry = this.libraryFolderWatches.get(s.lib);
+    if (!entry?.gone) return false;
+    let encrypted: boolean;
+    try {
+      encrypted = s.repo.getProject(id).encryption.enabled;
+    } catch {
+      return false; // not a project of this library: answered S6 as every request
+    }
+    if (!encrypted) return false;
+    void this.lockEncryptedNow(s, id, "gone");
+    if (entry.kept?.delete(id) && entry.kept.size === 0) {
+      entry.kept = undefined;
+      this.stopKeysTimer(entry);
+      delete entry.gone.projectsKept;
+      this.publishLibraryFolder();
+    }
+    this.publishState();
+    return true;
+  }
+
+  /** The test seams of a library's folder gone (R47: honoured only when NODE_ENV is exactly "test"). */
+  private folderGoneSeams(): FolderGoneSeams {
+    return (process.env.NODE_ENV === "test" ? this.opts.folderGone : undefined) ?? {};
+  }
+
+  /**
+   * R796 (T6 I2): from the reopen's quiet close to its adoption there is no session; `GET /libraries` names the library
+   * being opened again as it was when the reopen began (read-only, offline), never nothing (a screen would go to the
+   * chooser). Undefined when no such reopen runs.
+   */
+  libraryBeingReopened(): { libraryId: string; name: string; mode: "read-only"; readOnlyReason: "offline" } | undefined {
+    const run = this.goneReopen;
+    if (this.session || !run) return undefined;
+    const { libraryId, name } = run.state as { libraryId?: unknown; name?: unknown };
+    if (typeof libraryId !== "string" || typeof name !== "string") return undefined;
+    return { libraryId, name, mode: "read-only", readOnlyReason: "offline" };
+  }
+
+  /**
+   * R796 (T5's second look): the move's "not moved" path on a session whose folder is gone: what the move paused and
+   * stopped is NOT started on it (it would only fail on the offline handle); it waits for the library opened again at
+   * this place (`activate` resumes it there). Returns whether it was kept so.
+   */
+  keepForReopenIfGone(s: Session, paused: Array<{ projectId: string; batchId: string }>): boolean {
+    if (!this.libraryFolderWatches.get(s.lib)?.gone) return false;
+    const root = s.lib.root;
+    const kept = this.pendingResume?.root === root ? this.pendingResume.batches : [];
+    this.pendingResume = { root, batches: [...kept, ...paused] };
+    return true;
+  }
+
+  /**
+   * R796 (ruling 16): the adoption's hand-over, before the library is said open: each carried key unlocks its project in
+   * the new repository through the engine's unlock by key (checked against the project on disk now); one that does not
+   * fit, or that a lock overtook, leaves the project locked, with nothing said. Each copy is zeroed once used.
+   */
+  private async unlockCarried(run: GoneReopen, repo: Repo): Promise<void> {
+    run.repo = repo;
+    for (const [id, c] of run.carried) {
+      try {
+        if (run.superseded || this.shuttingDown || run.lockAsked.has(id)) continue;
+        await repo.unlockProjectWithKey(id, c.keyId, c.key);
+        run.unlocked.add(id);
+      } catch {
+        // does not fit the project on disk, or a lock overtook it: the project stays locked; nothing is logged
+      } finally {
+        c.key.fill(0);
+        run.carried.delete(id);
+      }
+    }
+    // The hand-over has happened (the session is set next, with no wait between): the time limit no longer applies.
+    this.dropCarried(run);
+  }
+
+  /**
+   * What an unlock starts once the key is in the ring (the unlock route's steps, R142, R99 I7, R566 (4), R600 I1): the
+   * project's pending viewing proxies, OCR and worker jobs, its transcription list, Find, its daily backup, and the
+   * look-up-again pass after the holds are carried.
+   */
+  async afterUnlock(s: Session, id: string): Promise<void> {
+    this.resumeProject(s, id, { workerJobs: true });
+    // Its transcription list carries on by itself (whole channels, R669: nothing leaves the Mac); downloads do not.
+    this.transcriptionList.kick(s, id);
+    this.resumeFind(s, id); // Find and acquire (Task F5): its queue goes on (the runner waits for the index itself)
+    this.startWork("backup", async () => {
+      await this.runScheduledBackups(id);
+    });
+    // Decision 31 (c), R566 (4): a locked project's left-out lookups waited for its unlock; the automatic pass runs now,
+    // after the holds its entries keep are carried to the lookup client (R600 I1).
+    await this.carryLookUpHolds(s, [id]);
+    this.startLookUpAgain([id]);
   }
 
   /** Whether a reopen begun by the folder back in its place is under way (diagnostics, tests). */

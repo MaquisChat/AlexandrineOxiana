@@ -29,7 +29,7 @@ import { AuditStore } from "./audit-store.js";
 import { appendLibraryRefusal } from "./library-audit.js";
 import { appendChanges } from "./changelog-store.js";
 import { GovernanceViolationError, InvalidInputError, KeyFileChangedError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
-import { decryptBytes, foldName, namesIn, readMaybe, sealLine } from "./io.js";
+import { decryptBytes, foldName, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { CHANGE_LOG_MODE, runMutation, type Tx } from "./mutate.js";
 import { SimulatedCrash, failLookIn, maybeCrash, seams } from "./seams.js";
 import { lockPurges, pendingReason, type Manifest, type ProjectJson, type ProjectState, type RepoCore } from "./state.js";
@@ -224,7 +224,11 @@ async function readKeyFile(core: RepoCore, st: ProjectState): Promise<ProjectKey
  * unlock's request arrived, before it waited its turn: every lock asked after that overtakes this unlock.
  */
 export function unlockProject(core: RepoCore, projectId: string, secret: string, lockAsksAtRequest?: number): Promise<void> {
-  const run = unlockNow(core, projectId, secret, lockAsksAtRequest);
+  return asPendingUnlock(core, projectId, unlockNow(core, projectId, secret, lockAsksAtRequest));
+}
+
+/** `run` is the project's pending unlock while it runs (a lock asked meanwhile waits for it: `lockProject`). */
+function asPendingUnlock(core: RepoCore, projectId: string, run: Promise<void>): Promise<void> {
   const mark = run.then(
     () => undefined,
     () => undefined,
@@ -257,33 +261,55 @@ async function unlockNow(core: RepoCore, projectId: string, secret: string, lock
     }
     key = await unwrapWithRecovery(file.recovery, secret);
   }
-  let added = false;
-  /** When the key entered the ring: told in the `key.unlock` entry of an unlock a lock overtakes after it (R445). */
-  let addedAt = "";
-  // Checked in the same step as the add: a lock asked before it means the key never enters the ring (R435 a).
-  const add = () => {
-    if (overtaken()) return;
-    core.keyRing.add(file.keyId, key);
-    addedAt = core.clock().toISOString();
-    added = true;
-  };
+  let addedAt: string | undefined;
   try {
-    // A lock asked before this unlock is done first: then the key is added again (R386 b).
-    if (!overtaken()) for (let p = core.pendingLocks.get(projectId); p; p = core.pendingLocks.get(projectId)) await p.catch(() => {});
-    // An unlocked project's key is replaced only between turns of the write queue (R379); the same key again
-    // changes nothing (KeyRing.add keeps the buffer a change may be sealing with).
-    if (core.keyRing.has(file.keyId) && !core.queueIdle()) await core.serialNext(async () => add());
-    else add();
+    addedAt = await addUnlockedKey(core, projectId, file.keyId, key, overtaken);
   } finally {
     key.fill(0);
   }
-  if (!added) throw new ProjectLockedError(projectId);
+  await finishUnlock(core, st, projectId, addedAt, overtaken);
+}
+
+/**
+ * The unlock's add of the key to the ring (a copy: the ring keeps its own buffer), unless a lock overtook the unlock
+ * (R435 a). Returns when the key entered the ring, or undefined when it did not. Never zeroes `key`.
+ */
+async function addUnlockedKey(core: RepoCore, projectId: string, keyId: string, key: Uint8Array, overtaken: () => boolean): Promise<string | undefined> {
+  /** When the key entered the ring: told in the `key.unlock` entry of an unlock a lock overtakes after it (R445). */
+  let addedAt: string | undefined;
+  // Checked in the same step as the add: a lock asked before it means the key never enters the ring (R435 a).
+  const add = () => {
+    if (overtaken()) return;
+    core.keyRing.add(keyId, key);
+    addedAt = core.clock().toISOString();
+  };
+  // A lock asked before this unlock is done first: then the key is added again (R386 b).
+  if (!overtaken()) for (let p = core.pendingLocks.get(projectId); p; p = core.pendingLocks.get(projectId)) await p.catch(() => {});
+  // An unlocked project's key is replaced only between turns of the write queue (R379); the same key again
+  // changes nothing (KeyRing.add keeps the buffer a change may be sealing with).
+  if (core.keyRing.has(keyId) && !core.queueIdle()) await core.serialNext(async () => add());
+  else add();
+  return addedAt;
+}
+
+/** What an unlock does once its key is in the ring (or was refused by a lock): the audit entry, then the index's reload. */
+async function finishUnlock(
+  core: RepoCore,
+  st: ProjectState,
+  projectId: string,
+  addedAt: string | undefined,
+  overtaken: () => boolean,
+  how: Record<string, unknown> = {},
+): Promise<void> {
+  if (addedAt === undefined) throw new ProjectLockedError(projectId);
   // The unlock took effect (the key was in the ring), so it is audited even when a lock overtakes it now.
   if (core.library.mode === "read-write") {
     await core.serial(async () => {
       // Timed when written, as every entry (R445); one a lock overtook says so, and when its key entered the ring.
       const at = core.clock().toISOString();
-      const late = overtaken() ? { details: { overtakenByLock: true, keyAddedAt: addedAt } } : {};
+      // R801: an unlock by a key carried over a reopen says so (`how`): no passphrase was entered.
+      const details = { ...how, ...(overtaken() ? { overtakenByLock: true, keyAddedAt: addedAt } : {}) };
+      const late = Object.keys(details).length ? { details } : {};
       await core.auditNow(st, { ...core.auditBase(st, at), action: "key.unlock", entity: { type: "project", id: projectId }, ...late });
     });
   }
@@ -295,6 +321,68 @@ async function unlockNow(core: RepoCore, projectId: string, secret: string, lock
     core.indexErrors.push({ op: "project.unlock", error });
   }
   if (overtaken()) throw new ProjectLockedError(projectId);
+}
+
+/** R796 (ruling 16): a key carried over the reopen does not fit the project as it is on disk now. Carries no key material. */
+export class CarriedKeyDoesNotFitError extends Error {
+  override name = "CarriedKeyDoesNotFitError";
+  constructor() {
+    super("the key carried over does not fit this project as it is on disk");
+  }
+}
+
+/**
+ * R796 (ruling 16): unlocks with a key the caller already holds (the service carries it over the reopen of a library
+ * whose folder was gone). It is `unlockProject` from the point where the passphrase has given the key — the lock
+ * counting (R435 a, R443 a), the `recoveryPending` refusal, the add, the `key.unlock` audit entry (its details say
+ * `keyCarriedOverReopen`: no passphrase was entered, R801) and the index's reload — with the passphrase's check
+ * replaced by a check of the key against the project as it is on disk NOW: the key file is read as an unlock reads it,
+ * it and `project.json` must name `keyId`, and the key must open (AES-GCM's tag) the project's first sealed change line. Otherwise `CarriedKeyDoesNotFitError`, and the project stays locked. The caller's
+ * buffer is neither zeroed nor kept: the ring stores its own copy, and the caller zeroes its own.
+ */
+export function unlockProjectWithKey(core: RepoCore, projectId: string, keyId: string, key: Uint8Array, lockAsksAtRequest?: number): Promise<void> {
+  return asPendingUnlock(core, projectId, unlockWithKeyNow(core, projectId, keyId, key, lockAsksAtRequest));
+}
+
+async function unlockWithKeyNow(core: RepoCore, projectId: string, keyId: string, key: Uint8Array, lockAsksAtRequest?: number): Promise<void> {
+  const st = core.state(projectId);
+  if (!core.encrypted(st)) return;
+  const asked = lockAsksAtRequest ?? core.lockAsks.get(projectId) ?? 0;
+  const overtaken = () => (core.lockAsks.get(projectId) ?? 0) !== asked;
+  if (st.recoveryPending && core.library.mode === "read-write") throw new RecoveryPendingError(projectId, pendingReason(st));
+  const file = await readKeyFile(core, st);
+  if (file.keyId !== keyId || st.project.encryption.keyId !== keyId) throw new CarriedKeyDoesNotFitError();
+  if (!(await keyOpensProject(core, st, keyId, key))) throw new CarriedKeyDoesNotFitError();
+  const addedAt = await addUnlockedKey(core, projectId, keyId, key, overtaken);
+  await finishUnlock(core, st, projectId, addedAt, overtaken, { keyCarriedOverReopen: true });
+}
+
+/** Whether `key` opens the project's first sealed change line on disk (one is written when an encrypted project is made). */
+async function keyOpensProject(core: RepoCore, st: ProjectState, keyId: string, key: Uint8Array): Promise<boolean> {
+  try {
+    const dir = core.abs(`${st.rel}/changes`);
+    const months = (await fsp.readdir(dir)).filter((n) => n.endsWith(".jsonl")).sort();
+    for (const m of months) {
+      const fh = await fsp.open(join(dir, m), "r");
+      let head: string;
+      try {
+        const buf = Buffer.alloc(1024 * 1024);
+        const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+        head = buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        await fh.close();
+      }
+      const line = head.split("\n").find((l) => l.trim() !== "");
+      if (line === undefined) continue;
+      const o = JSON.parse(line) as { keyId?: unknown };
+      if (o.keyId !== keyId) return false;
+      openLine(key, st.project.id, line); // throws unless the key opens it (and for a wiped key)
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /** The staged key file of a new recovery code (R141), beside the active one until it is activated. */
