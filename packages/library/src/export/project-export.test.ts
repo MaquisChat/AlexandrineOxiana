@@ -334,10 +334,9 @@ captureMethods: [manual_upload]
     }
     const LOCATED_ONE = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
     const LOCATED_TWO = "2 files with a location were left out: this project hides locations and no viewing copy without the location exists yet.";
-    const UNREAD_ONE =
-      "1 file whose details could not be read was left out: the app treats it as if it had a location, this project hides locations and no viewing copy without the location exists yet.";
-    const UNREAD_TWO =
-      "2 files whose details could not be read were left out: the app treats them as if they had a location, this project hides locations and no viewing copy without the location exists yet.";
+    // R799 4: no promise of a viewing copy (the app may never read such a file), in the house's words.
+    const UNREAD_ONE = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
+    const UNREAD_TWO = "2 files whose details could not be read were left out: the app treats them as if they contained location data, and this project hides locations.";
     const locationNotes = (notes: string[]) => notes.filter((n) => /left out/u.test(n) && /location/u.test(n));
 
     it.each([

@@ -702,7 +702,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     }
     if (omittedUnread) {
       notes.push(
-        `${plural(omittedUnread, "file whose details could not be read was", "files whose details could not be read were")} left out: the app treats ${omittedUnread === 1 ? "it" : "them"} as if ${omittedUnread === 1 ? "it" : "they"} had a location, this project hides locations and no viewing copy without the location exists yet.`,
+        `${plural(omittedUnread, "file whose details could not be read was", "files whose details could not be read were")} left out: the app treats ${omittedUnread === 1 ? "it" : "them"} as if ${omittedUnread === 1 ? "it" : "they"} contained location data, and this project hides locations.`,
       );
     }
     for (const basis of DESTROYED_BASES) if (omitted[basis]) notes.push(DESTROYED_NOTE[basis](omitted[basis], lossDates));
