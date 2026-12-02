@@ -6,8 +6,9 @@
  * the library shows a "Back to library" link. Without a service connection only the appearance
  * settings can be shown.
  */
-import { useMemo, type ReactElement } from "react";
+import { useMemo, useState, type ReactElement } from "react";
 import { createClient, type ApiClient } from "./api/client";
+import { mayBeEncrypted, withProjectKinds } from "./api/projectKinds";
 import { SourceWaitNotice } from "./components/SourceWaitNotice";
 import { BackToLibrary, normalisePath, PATHS, projectInQuery, useDropGuard, useLocation, type AppLocation } from "./navigation";
 import { GovernanceRoutes, isGovernancePath } from "./routes/governance";
@@ -18,6 +19,7 @@ import { isTranscriptPath, TranscriptRoute } from "./routes/transcript";
 import { About } from "./screens/About";
 import { AppearanceSettingsScreen } from "./screens/AppearanceSettings";
 import { CaptureRoute } from "./screens/Capture";
+import { LibraryLink, READER_STATES, ReaderStateView } from "./screens/Reader";
 import { ExtensionPairingRoute } from "./screens/ExtensionPairing";
 import { FindAcquire } from "./screens/FindAcquire";
 import { ToolsSetupRoute } from "./screens/ToolsSetup";
@@ -76,15 +78,38 @@ function NotFound() {
   );
 }
 
+/**
+ * FR-795 (third fix round, R802): the screens that cannot follow `projectsLocked` themselves (they cannot ask whether
+ * their project is encrypted while the folder is gone). The others follow it on their own.
+ */
+const GATED: readonly string[] = [PATHS.transcript, PATHS.reviewQueue, PATHS.importWizard, PATHS.audit, PATHS.capture];
+
 export function routeFor(loc: AppLocation, client: ApiClient, port?: number): ReactElement {
   const route = ROUTES.find((r) => r.matches(normalisePath(loc.pathname)));
   const screen = route?.render(loc, client, port) ?? <NotFound />;
+  return <Shell client={client} loc={loc} back={route?.back !== false} screen={screen} />;
+}
+
+function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocation; back: boolean; screen: ReactElement }) {
+  const [projectsLocked, setProjectsLocked] = useState(false);
+  const projectId = projectInQuery(loc.search);
+  // While the notice says `projectsLocked`, one of the five screens of a project that is encrypted, or whose kind the
+  // page never learned, is replaced (unmounted) by the Reader's "locked" view; it is mounted afresh when that ends.
+  const shut = projectsLocked && GATED.includes(normalisePath(loc.pathname)) && mayBeEncrypted(client, projectId);
   return (
     <>
       {/* FR-783 (R735): saving waits on a file that has not answered: said at the top of every screen, above "Back to library". */}
-      <SourceWaitNotice client={client} loc={loc} />
-      {route?.back !== false && <BackToLibrary projectId={projectInQuery(loc.search)} />}
-      {screen}
+      <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} />
+      {back && <BackToLibrary projectId={projectId} />}
+      {shut ? (
+        <main className="ao-page" aria-label={READER_STATES.locked.heading}>
+          <ReaderStateView heading={READER_STATES.locked.heading} sentence={READER_STATES.locked.sentence} focus>
+            <LibraryLink {...(projectId ? { projectId } : {})} />
+          </ReaderStateView>
+        </main>
+      ) : (
+        screen
+      )}
     </>
   );
 }
@@ -96,7 +121,7 @@ const servicePort = (s?: ServiceConnection): number | undefined => {
 };
 
 export function App({ service }: { service?: ServiceConnection }) {
-  const client: ApiClient | undefined = useMemo(() => (service ? createClient(service.baseUrl, service.token) : undefined), [service]);
+  const client: ApiClient | undefined = useMemo(() => (service ? withProjectKinds(createClient(service.baseUrl, service.token)) : undefined), [service]);
   const loc = useLocation();
   useDropGuard();
   return (

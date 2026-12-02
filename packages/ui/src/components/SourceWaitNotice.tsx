@@ -44,6 +44,7 @@ import {
   type ServiceEvent,
 } from "../api/client";
 import { errorText } from "../api/library";
+import { noteLibraryState } from "../api/projectKinds";
 import { libraryFolderOf, sourceWaitApi, sourceWaitOf, type LibraryFolderView, type SourceWaitView } from "../api/sourceWait";
 import { projectInQuery, type AppLocation } from "../navigation";
 import { UserText } from "./UserText";
@@ -149,6 +150,7 @@ export function SourceWaitNotice({
   streamQuietMs = STREAM_QUIET_TIMEOUT_MS,
   listenAgainMs = STREAM_LISTEN_AGAIN_MS,
   now = monotonic,
+  onProjectsLocked,
 }: {
   client: ApiClient;
   loc: AppLocation;
@@ -157,6 +159,8 @@ export function SourceWaitNotice({
   listenAgainMs?: number;
   /** The clock "last heard" is kept on (monotonic; a test's own). */
   now?: () => number;
+  /** FR-795 (third fix round): told whether S3b (`projectsLocked`) is said, for the shell's gate (App.tsx). */
+  onProjectsLocked?: (locked: boolean) => void;
 }) {
   const api = useMemo(() => sourceWaitApi(client), [client]);
   const [wait, setWait] = useState<SourceWaitView | undefined>();
@@ -224,7 +228,8 @@ export function SourceWaitNotice({
       setSilent(false);
       if (!e.data || typeof e.data !== "object") return;
       if (e.type === "library.state") {
-        const d = e.data as { open?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
+        const d = e.data as { open?: unknown; libraryId?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
+        noteLibraryState(client, d);
         setFolder(libraryFolderOf(d.libraryFolder));
         setClosed(d.open === false);
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
@@ -316,6 +321,8 @@ export function SourceWaitNotice({
   // S only while a library is open (R776 point 4); L1 stays through `open: false`, as before.
   const shownFolder = folder?.gone && closed ? null : folder;
   const filled = silent || !!shownFolder || !!wait || stoppedOn === here;
+  const projectsLocked = shownFolder?.projectsLocked === true;
+  useEffect(() => onProjectsLocked?.(projectsLocked), [onProjectsLocked, projectsLocked]);
   return (
     <div ref={regionRef} role="status" className={filled ? "ao-banner ao-banner--warn ao-source-wait" : undefined}>
       {silent ? (
