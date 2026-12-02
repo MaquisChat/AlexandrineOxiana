@@ -55,15 +55,20 @@ const holderA = (heartbeatAt: number, over: Partial<LockInfo> = {}): LockInfo =>
   heartbeatAt: new Date(heartbeatAt).toISOString(),
   ...over,
 });
-/** Writes `l` as the lock; `ageMs` sets its modification time that far in the past (a holder that died). */
-async function plantLock(l: LockInfo, ageMs?: number): Promise<string> {
+/**
+ * Writes `l` as the lock, its modification time `ageMs` in the past: by default one second (a live holder's heartbeat;
+ * not the very instant of the probe, which R819 2 counts as "cannot be measured", and which a file system here gives two
+ * files written one after the other); an old one is a holder that died.
+ */
+async function plantLock(l: LockInfo, ageMs = 1_000): Promise<string> {
   const raw = JSON.stringify(l);
   await writeFile(lockFile(), raw);
-  if (ageMs !== undefined) {
-    const t = new Date(Date.now() - ageMs);
-    await utimes(lockFile(), t, t);
-  }
+  await setAge(ageMs);
   return raw;
+}
+async function setAge(ageMs: number): Promise<void> {
+  const t = new Date(Date.now() - ageMs);
+  await utimes(lockFile(), t, t);
 }
 /** The files opened in the library's folder other than the lock's own temporary file: the probes. */
 const probesMade = () => opened.filter((p) => !isTempNameOf(basename(p), ".lock"));
@@ -209,6 +214,7 @@ describe("FR-815 (R817): a lock of another device is stale by time only when the
   it("openLibrary of a library whose live holder's clock is 10 minutes behind: read-only, locked by that device", async () => {
     const a = await createLibrary(root.replace(/Lib$/u, "Lib2"), "Two", mkDeps({ deviceId: "dev-A", hostname: "host-A", pid: 100 }));
     root = a.root;
+    await setAge(1_000); // A's last heartbeat, a second ago
     // A's clock is 10 minutes behind B's: its fresh heartbeat reads as 10 minutes old here.
     now += 10 * MIN;
     const b = await openLibrary(root, mkDeps());
@@ -218,6 +224,89 @@ describe("FR-815 (R817): a lock of another device is stale by time only when the
     expect(JSON.parse(await readFile(lockFile(), "utf8")).deviceId).toBe("dev-A");
     await b.close();
     await a.close();
+  });
+});
+
+describe("R819: the times that are not one clock's, and the holder named", () => {
+  /** The probe's and the lock file's modification times as the file system reports them. */
+  const stampTimes = (probe: number, lock: number) =>
+    vi.mocked(fsp.stat).mockImplementation((async (p: Parameters<typeof real.stat>[0]) => {
+      const s = await real.stat(p);
+      return Object.assign(s, { mtimeMs: String(p) === lockFile() ? lock : probe });
+    }) as typeof fsp.stat);
+  const T = Date.parse("2026-12-02T10:00:00.000Z");
+
+  it("I-1: a lock file stamped 2 h AFTER the probe (heartbeat 3 h old): not one clock, so the clock alone decides: taken over, as at the base", async () => {
+    await plantLock(holderA(now - 3 * 60 * MIN));
+    const t = new Date(Date.now() + 2 * 60 * MIN);
+    await utimes(lockFile(), t, t);
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("I-1: the 2 s line: a lock file stamped up to 2 s after the probe is written just now (refused); 2001 ms after is not one clock (taken over)", async () => {
+    const raw = await plantLock(holderA(now - 10 * MIN));
+    stampTimes(T, T + 2_000);
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: false, holder: holderA(now - 10 * MIN) });
+    expect(await readFile(lockFile(), "utf8")).toBe(raw);
+    stampTimes(T, T + 2_001);
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("Minor 1: equal times (a file system giving every file one time) cannot measure: taken over; a difference of 1 ms is written just now: refused", async () => {
+    for (const same of [0, T]) {
+      await plantLock(holderA(now - 10 * MIN));
+      stampTimes(same, same);
+      expect(await acquireLock(root, mkDeps()), String(same)).toEqual({ acquired: true });
+    }
+    for (const [probe, lock] of [[T + 1, T], [T, T + 1]] as const) {
+      await plantLock(holderA(now - 10 * MIN));
+      stampTimes(probe, lock);
+      expect(await acquireLock(root, mkDeps()), `${probe - lock}`).toEqual({ acquired: false, holder: holderA(now - 10 * MIN) });
+    }
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  /** Runs `act` just before the probe is made (after acquireLock's first read of the lock). */
+  const beforeProbe = (act: () => Promise<void>) =>
+    vi.mocked(fsp.open).mockImplementation((async (p: Parameters<typeof real.open>[0], ...rest: unknown[]) => {
+      if (String(p).startsWith(`${root}/`) && !isTempNameOf(basename(String(p)), ".lock")) {
+        opened.push(String(p));
+        await act();
+      }
+      return (real.open as (...a: unknown[]) => ReturnType<typeof real.open>)(p, ...rest);
+    }) as typeof real.open);
+
+  it("Minor 2: the lock replaced by a third program's between the first read and the probe: the refusal names the third program's holder", async () => {
+    await plantLock(holderA(now - 10 * MIN));
+    const c = holderA(now - 10 * MIN, { deviceId: "dev-C", hostname: "host-C", pid: 300 });
+    beforeProbe(async () => {
+      await real.writeFile(lockFile(), JSON.stringify(c));
+      await setAge(1_000);
+    });
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: false, holder: c });
+    expect(JSON.parse(await readFile(lockFile(), "utf8"))).toEqual(c);
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("Minor 2: refused by the file system's time, then the lock is gone or corrupt: round the loop again, as for a lock that vanished", async () => {
+    for (const after of ["gone", "corrupt"] as const) {
+      await plantLock(holderA(now - 10 * MIN));
+      let once = true;
+      vi.mocked(fsp.stat).mockImplementation((async (p: Parameters<typeof real.stat>[0]) => {
+        const s = await real.stat(p);
+        if (String(p) === lockFile() && once) {
+          once = false;
+          if (after === "gone") await real.unlink(lockFile());
+          else await real.writeFile(lockFile(), "garbage{");
+        }
+        return s;
+      }) as typeof fsp.stat);
+      expect(await acquireLock(root, mkDeps()), after).toEqual({ acquired: true });
+      expect(JSON.parse(await readFile(lockFile(), "utf8")).deviceId, after).toBe("dev-B");
+    }
+    expect(await probeLeftovers()).toEqual([]);
   });
 });
 
