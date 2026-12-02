@@ -25,8 +25,15 @@
  *   own), with the lock sentence while a lock waits on it. No button: every way out writes to that folder. While it
  *   shows, round 20's notice is kept underneath, not shown. A frame without one key leaves that key's state as it was;
  *   `library.state` sets both (an absent `libraryFolder` is null), and its `open: false` clears the source wait only.
+ *
+ * FR-795 (R759): S, the library's folder is gone (`libraryFolder.gone`): S1 and S2, then S3, S4, S5 by the keys
+ * `projectsKept` or `projectsLocked` (S3a or S3b, R796; never both), `downloadsStopped`, `otherLibrary`, in that order. No button ("Switch library" is on the Library
+ * screen), and no folder or disk is named. Order: L2 over S over L1 over round 20's notices; round 20's wait is kept
+ * underneath, as under L1. A refusal while it is gone (503 LIBRARY_OFFLINE) is said in the service's words, S6. S is not
+ * said after a `library.state` with `open: false` (a closed library has no folder to miss, R776); L1 still is.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import {
   ApiClientError,
   SERVICE_NO_ANSWER,
@@ -37,6 +44,7 @@ import {
   type ServiceEvent,
 } from "../api/client";
 import { errorText } from "../api/library";
+import { noteLibraryState } from "../api/projectKinds";
 import { libraryFolderOf, sourceWaitApi, sourceWaitOf, type LibraryFolderView, type SourceWaitView } from "../api/sourceWait";
 import { projectInQuery, type AppLocation } from "../navigation";
 import { UserText } from "./UserText";
@@ -69,6 +77,32 @@ export const L1_LOCK_TEXT = "A project you locked is shown as locked, but its ke
 /** FR-786 (R758 ruling 5), L2: the service itself has not answered (two no-answers in a row, ruling 4). */
 export const L2_TEXT =
   "The app's library service has not answered for more than a minute. This can happen when the folder your library is kept in stops answering, for example on a network drive or an external disk that is no longer connected. Check that it is connected and can be reached; the app goes on by itself when it answers. If it does not, quit the app: quitting can then take up to a minute and a half, and a change that could not be finished is undone the next time the library is opened.";
+/** FR-795 (R759 ruling 6), S1: the library's folder is gone (always). */
+export const S1_TEXT =
+  "The folder your library is kept in cannot be found. If it is on an external disk, check that the disk is plugged in and switched on; if it is on a network drive, check that you are connected to it. Until the folder is back, nothing can be saved, and screens cannot load anything from the library. The app opens the library again by itself when the folder is back in its place.";
+/** FR-795, S2: always, after S1. */
+export const S2_TEXT =
+  "If you renamed or moved the folder, or the disk now has a different name, use “Switch library” on the Library screen and open the library from where it is now.";
+/**
+ * R796 ruling 19, S3a (`projectsKept`): the projects that were unlocked stay unlocked for a time after the folder went.
+ * The number comes from the constant the service counts with (`GONE_KEYS_KEPT_MINUTES`), never typed into the sentence.
+ * The fix round: its last sentence names "Lock project", which locks such a project while the folder is gone. The
+ * second fix round: `projectsLocked` is a lock on every screen (nothing of such a project stays), so S3a says that text
+ * being typed is lost at the lock.
+ */
+export const s3aText = (minutes: number): string =>
+  `The projects you had unlocked stay unlocked for ${minutes} minutes. If the folder is not back by then, they are locked and you will need their passphrases again. Text you are typing in them cannot be saved until the folder is back, and it is lost when they are locked: copy it somewhere else if the folder may be away for longer. To lock them sooner, use “Lock project” on the Library screen or quit the app.`;
+/** R796 ruling 19, S3b (`projectsLocked`): that time ran out with the folder still gone, and they were locked (second fix round: nothing to copy is left). */
+export const s3bText = (minutes: number): string => `The projects you had unlocked were locked, because the folder was gone for more than ${minutes} minutes; you will need their passphrases again.`;
+export const S3A_TEXT = s3aText(GONE_KEYS_KEPT_MINUTES);
+export const S3B_TEXT = s3bText(GONE_KEYS_KEPT_MINUTES);
+/** FR-795, S4: when a download run was cut as the folder went (`downloadsStopped`); it names the run's button (R776). */
+export const S4_TEXT = "Downloads that were running stopped when the folder went; once the library is open, press “Resume downloads” to start them again.";
+/** FR-795, S5: when a different library is at the place (`otherLibrary`). */
+export const S5_TEXT = "A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder.";
+/** FR-795, S6: the service's refusal while the folder is gone (503 LIBRARY_OFFLINE), said in its own words by `errorText`. */
+export const S6_TEXT = LIBRARY_FOLDER_GONE_TEXT;
+
 /** FR-786: how long nothing must have been heard from the service before L2 is said. */
 export const L2_AFTER_MS = STREAM_QUIET_TIMEOUT_MS;
 
@@ -116,6 +150,7 @@ export function SourceWaitNotice({
   streamQuietMs = STREAM_QUIET_TIMEOUT_MS,
   listenAgainMs = STREAM_LISTEN_AGAIN_MS,
   now = monotonic,
+  onProjectsLocked,
 }: {
   client: ApiClient;
   loc: AppLocation;
@@ -124,6 +159,8 @@ export function SourceWaitNotice({
   listenAgainMs?: number;
   /** The clock "last heard" is kept on (monotonic; a test's own). */
   now?: () => number;
+  /** FR-795 (third fix round): told whether S3b (`projectsLocked`) is said, for the shell's gate (App.tsx). */
+  onProjectsLocked?: (locked: boolean) => void;
 }) {
   const api = useMemo(() => sourceWaitApi(client), [client]);
   const [wait, setWait] = useState<SourceWaitView | undefined>();
@@ -133,6 +170,8 @@ export function SourceWaitNotice({
   const askedRef = useRef<string | undefined>(undefined);
   /** FR-786, L1: the library's own folder has not answered (null: it has, or nothing was said). */
   const [folder, setFolder] = useState<LibraryFolderView | null>(null);
+  /** FR-795 (R776 point 4): the last `library.state` said `open: false`; a closed library has no folder to miss, so S is not said. */
+  const [closed, setClosed] = useState(false);
   /** FR-786, L2: the service itself has not answered (R758 ruling 4). */
   const [silent, setSilent] = useState(false);
   /** N3, on the screen it was said on. */
@@ -189,8 +228,10 @@ export function SourceWaitNotice({
       setSilent(false);
       if (!e.data || typeof e.data !== "object") return;
       if (e.type === "library.state") {
-        const d = e.data as { open?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
+        const d = e.data as { open?: unknown; libraryId?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
+        noteLibraryState(client, d);
         setFolder(libraryFolderOf(d.libraryFolder));
+        setClosed(d.open === false);
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
         return;
       }
@@ -277,15 +318,42 @@ export function SourceWaitNotice({
   };
 
   const own = !!wait && projectInQuery(loc.search) === wait.projectId && wait.folder !== undefined;
-  const filled = silent || !!folder || !!wait || stoppedOn === here;
+  // S only while a library is open (R776 point 4); L1 stays through `open: false`, as before.
+  const shownFolder = folder?.gone && closed ? null : folder;
+  const filled = silent || !!shownFolder || !!wait || stoppedOn === here;
+  const projectsLocked = shownFolder?.projectsLocked === true;
+  useEffect(() => onProjectsLocked?.(projectsLocked), [onProjectsLocked, projectsLocked]);
   return (
     <div ref={regionRef} role="status" className={filled ? "ao-banner ao-banner--warn ao-source-wait" : undefined}>
       {silent ? (
         <span>{L2_TEXT}</span>
-      ) : folder ? (
+      ) : shownFolder?.gone ? (
+        <>
+          <span>{S1_TEXT}</span> <span>{S2_TEXT}</span>
+          {/* Never both (R796 ruling 19): locked is the later state. */}
+          {(shownFolder.projectsLocked || shownFolder.projectsKept) && (
+            <>
+              {" "}
+              <span>{shownFolder.projectsLocked ? S3B_TEXT : S3A_TEXT}</span>
+            </>
+          )}
+          {shownFolder.downloadsStopped && (
+            <>
+              {" "}
+              <span>{S4_TEXT}</span>
+            </>
+          )}
+          {shownFolder.otherLibrary && (
+            <>
+              {" "}
+              <span>{S5_TEXT}</span>
+            </>
+          )}
+        </>
+      ) : shownFolder ? (
         <>
           <span>{L1_TEXT}</span>
-          {folder.lockWaiting && (
+          {shownFolder.lockWaiting && (
             <>
               {" "}
               <span>{L1_LOCK_TEXT}</span>

@@ -12,7 +12,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useLayoutEffect, useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readerApi, type AnnotationRecord } from "../api/reader";
 import { PdfOpenError, toPdfOpenError, type PdfHandle } from "../reader/pdfjs";
 import { onRangeFailure } from "../reader/rangeTransport";
@@ -24,6 +24,8 @@ const openPdf = vi.hoisted(() => vi.fn());
 vi.mock("../reader/pdfjs", async (importOriginal) => ({ ...(await importOriginal<typeof import("../reader/pdfjs")>()), openPdf }));
 
 useMockService();
+
+const SOURCE_TITLE = SOURCE_FILE.source.title.variants[0]!.value;
 
 const SENTENCES = {
   locked: "This project is locked. Unlock it in the library to read its files.",
@@ -669,8 +671,16 @@ function eventStream() {
   const queued: string[] = [];
   const send = (type: string, data: unknown) => {
     const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-    if (ctrl) ctrl.enqueue(enc.encode(frame));
-    else queued.push(frame);
+    if (!ctrl) {
+      queued.push(frame);
+      return;
+    }
+    try {
+      ctrl.enqueue(enc.encode(frame));
+    } catch {
+      // The reader has ended and cancelled the stream: a frame sent afterwards has no listener. Whether the cancel has
+      // already closed the controller is a matter of timing, and a test must not rest on it (third look, F4-I1).
+    }
   };
   const response = () =>
     new HttpResponse(
@@ -791,6 +801,37 @@ describe("ReaderRoute: the reader ends at once when its project is locked or its
       expect(svc.projectReads.length).toBe(reads);
       expect(f.destroy).toHaveBeenCalled();
       expectNothingLeft(container);
+      unmount();
+    }
+  });
+
+  // Fourth fix round, point 1: what was loaded of the source goes at a "locked" end, its title included (it is given only
+  // with the key); at a "closed" end too unless the project is known plain (a close locks every encrypted project).
+  it("a lock found by the route's own question leaves no title of the source: the heading is Reader", async () => {
+    let unlocked = true;
+    const svc = serveRoute({ unlocked: () => unlocked });
+    const f = textHandle();
+    await openRoute(f);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(SOURCE_TITLE);
+    unlocked = false;
+    svc.events.send("library.state", STATE);
+    await screen.findByRole("heading", { level: 2, name: "Project locked" });
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Reader");
+    expect(document.body.textContent).not.toContain(SOURCE_TITLE);
+  });
+
+  it("the library closed: the title goes for a project not known plain, and stays for a plain one", async () => {
+    for (const encrypted of [true, false]) {
+      const svc = serveRoute({ unlocked: () => true, projects: () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted, unlocked: true }] }) as unknown as Response });
+      const { unmount } = await openRoute(textHandle());
+      // The route learns the project's kind from its own question at a state.
+      const reads = svc.projectReads.length;
+      svc.events.send("library.state", STATE);
+      await waitFor(() => expect(svc.projectReads.length).toBe(reads + 1));
+      await flush();
+      svc.events.send("library.state", { open: false });
+      await screen.findByRole("heading", { level: 2, name: "Library closed" });
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(encrypted ? "Reader" : SOURCE_TITLE);
       unmount();
     }
   });
@@ -1691,6 +1732,744 @@ describe("ReaderScreen: highlights drawn in place (Task R8)", () => {
       await waitFor(() => expect(drawnOn(1)).toEqual(["a", "b"]));
       expect(entryOf("b").getAttribute("aria-current")).toBeNull();
       expect(document.querySelector('[data-annotation="b"]')!.classList.contains("ao-hl--selected")).toBe(false);
+    });
+  });
+});
+
+/**
+ * FR-795 (R796 ruling 21): the library's folder gone while the reader is shown. The service answers every request 503
+ * LIBRARY_OFFLINE (S6) and says the folder gone in `library.state`'s `libraryFolder`; once the same library is open
+ * again, its state comes with the same id, read-write, and no `libraryFolder`.
+ */
+describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 ruling 21)", () => {
+  const LIB = { libraryId: "lib-1", name: "Thesis library", mode: "read-write" };
+  const OPEN_STATE = { open: true, ...LIB, integrityWarnings: [], projectWarnings: {} };
+  const GONE_STATE = { ...OPEN_STATE, mode: "read-only", readOnlyReason: "offline", libraryFolder: { lockWaiting: false, gone: true } };
+  const S6 = "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.";
+  const offline = () => serviceError(503, "LIBRARY_OFFLINE", S6) as unknown as Response;
+  /** The part of the file only fetched later (the pages from `LATE_PAGE` on need it). */
+  const LATE = 2048;
+  const LATE_PAGE = 6;
+  const note: AnnotationRecord = {
+    id: "n1",
+    sourceId: "s1",
+    kind: "highlight",
+    pdfAnchors: [{ id: "n1-a", assetId: "a1", page: 1, rects: [{ x: 50, y: 698, w: 100, h: 10 }], sortIndex: "00000|000000|00000", sortIndexDerived: false }],
+    otherAnchorKinds: [],
+    quote: "Words of page 1",
+    colorName: "blue",
+    imported: false,
+    author: "me",
+    createdAt: "2026-11-13T10:00:00Z",
+  };
+
+  /**
+   * The service: the document's first part always; its later part as `late()` says (a 206, or a refusal). GET /projects
+   * as `projects()` says. Every request for the later part and every note saved are counted.
+   */
+  function serveGone(o: { late: (start: number) => "ok" | Response; projects: () => Response }) {
+    const events = eventStream();
+    const lateAsked: number[] = [];
+    const saved: unknown[] = [];
+    server.use(
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: LIB })),
+      http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(SOURCE_FILE)),
+      http.get(url("/projects"), () => o.projects()),
+      http.get(url("/events"), () => events.response()),
+      http.get(url(DOC), ({ request }) => {
+        const m = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "")!;
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), 4095);
+        if (start >= LATE) {
+          lateAsked.push(start);
+          const answer = o.late(start);
+          if (answer !== "ok") return answer;
+        }
+        return new HttpResponse(new Uint8Array(end - start + 1), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-${end}/4096` } });
+      }),
+      http.patch(url("/projects/:id/sources/:sid/annotations/:aid"), async ({ request }) => {
+        const body = (await request.json()) as { body: string | null };
+        saved.push(body);
+        return HttpResponse.json({ ...note, body: body.body });
+      }),
+    );
+    serveAnnotations([note]);
+    return { events, lateAsked, saved };
+  }
+
+  const plainProject = () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted: false, unlocked: true }] }) as unknown as Response;
+
+  /**
+   * A stand-in document of 10 pages whose pages from LATE_PAGE on need the later part of the file, as pdf.js would: the
+   * first time such a page is asked for, the transport is asked for that part, and the page waits until it is handed.
+   */
+  function openGoneRoute() {
+    const f = fakeHandle(10, {
+      text: (n) => [{ str: `Words of page ${n}`, dir: "ltr", transform: [10, 0, 0, 10, 50, 700], width: 100, height: 10, fontName: "f1", hasEOL: false }],
+    });
+    const handed: number[] = [];
+    let transport: { requestDataRange(b: number, e: number): void } | undefined;
+    let lateIn: () => void = () => {};
+    const lateHanded = new Promise<void>((r) => (lateIn = r));
+    let lateWanted = false;
+    const doc = f.handle.doc as unknown as { getPage(n: number): Promise<unknown> };
+    const getPage = doc.getPage.bind(doc);
+    doc.getPage = async (n: number) => {
+      if (n >= LATE_PAGE) {
+        if (!lateWanted) {
+          lateWanted = true;
+          transport!.requestDataRange(LATE, 4096);
+        }
+        await lateHanded;
+      }
+      return getPage(n);
+    };
+    openPdf.mockImplementationOnce(async (o: { transport: { requestDataRange(b: number, e: number): void; onDataRange(b: number, c: Uint8Array): void } }) => {
+      // As openPdf does: the transport's first failed range fails the handle.
+      onRangeFailure(o.transport as never, (e) => f.fail(toPdfOpenError(e)));
+      transport = o.transport;
+      o.transport.onDataRange = (begin: number) => {
+        handed.push(begin);
+        if (begin === LATE) lateIn();
+      };
+      return f.handle;
+    });
+    window.history.replaceState(null, "", "/reader?project=p1&source=s1");
+    const r = render(<ReaderRoute client={testClient()} loc={{ pathname: "/reader", search: "?project=p1&source=s1" }} />);
+    return { f, r, handed, askLate: () => transport!.requestDataRange(LATE, 4096), askRange: (b: number, e: number) => transport!.requestDataRange(b, e) };
+  }
+
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("a range refused LIBRARY_OFFLINE while the folder is said gone keeps the reader and the note being typed, with its focus; once the library is open again the range is read and the note can be saved", async () => {
+    let gone = false;
+    const svc = serveGone({ late: () => (gone ? offline() : "ok"), projects: () => (gone ? offline() : plainProject()) });
+    const { f, r, handed, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    svc.events.send("library.state", OPEN_STATE);
+    // The note is being typed.
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+    const area = screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement;
+    await user.type(area, "Half a thought about page 1");
+    expect(document.activeElement).toBe(area);
+
+    // The folder goes: the state says so, and a later part of the file is refused with S6.
+    gone = true;
+    svc.events.send("library.state", GONE_STATE);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+    await flush();
+    // Nothing ended: the reader, its drawn page, the note and its focus are all there.
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(screen.getByRole("region", { name: "Page 1 of 10" })).toBeTruthy();
+    expect(r.container.querySelector('[data-page-number="1"] canvas')).not.toBeNull();
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Note" }));
+    expect(screen.queryByText(S6)).toBeNull();
+    expect(handed).not.toContain(LATE);
+    // Typing goes on while it is gone; nothing is asked again of the file meanwhile.
+    await user.type(screen.getByRole("textbox", { name: "Note" }), ", and more");
+    expect(svc.lateAsked).toHaveLength(1);
+
+    // The same library open again (T6's adoption: same id, read-write, no libraryFolder).
+    gone = false;
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(LATE));
+    expect(svc.lateAsked).toHaveLength(2);
+    await waitFor(() => expect(screen.queryByText(SENTENCES.readOnly)).toBeNull());
+    expect(f.destroy).not.toHaveBeenCalled();
+    const kept = screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement;
+    expect(kept.value).toBe("Half a thought about page 1, and more");
+    expect(document.activeElement).toBe(kept);
+    // And it can be saved.
+    await user.click(screen.getByRole("button", { name: "Save note" }));
+    await waitFor(() => expect(svc.saved).toEqual([{ body: "Half a thought about page 1, and more" }]));
+  });
+
+  it("a page that cannot be drawn while the folder is gone stays an empty page box, with nothing new said; once the library is open again it is drawn, at the page where the person was", async () => {
+    let gone = false;
+    const svc = serveGone({ late: () => (gone ? offline() : "ok"), projects: () => (gone ? offline() : plainProject()) });
+    const { f, r } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    gone = true;
+    // Here the folder is said gone by a `source.wait` frame of its own (as T5 sends it), after the read-only state.
+    const { libraryFolder: _folder, ...readOnlyState } = GONE_STATE;
+    svc.events.send("library.state", readOnlyState);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    svc.events.send("source.wait", { libraryFolder: GONE_STATE.libraryFolder });
+    await flush();
+    const text = () => r.container.querySelector(".ao-reader-area")!.textContent;
+    // The person goes to a page whose part of the file has not been read.
+    const field = screen.getByRole("spinbutton", { name: "Page" }) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: String(LATE_PAGE) } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+    await flush();
+    const box = r.container.querySelector<HTMLElement>(`[data-page-number="${LATE_PAGE}"]`)!;
+    expect(box.getAttribute("role")).toBe("group");
+    expect(box.querySelector("canvas")).toBeNull();
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(f.destroy).not.toHaveBeenCalled();
+    // Nothing new is said: the area holds only the words of the pages drawn (the far ones let go as ever).
+    expect(text()).toMatch(/^(Words of page \d+)*$/);
+    expect(screen.queryByText(S6)).toBeNull();
+
+    gone = false;
+    svc.events.send("library.state", OPEN_STATE);
+    await screen.findByRole("region", { name: `Page ${LATE_PAGE} of 10` });
+    expect((screen.getByRole("spinbutton", { name: "Page" }) as HTMLInputElement).value).toBe(String(LATE_PAGE));
+    expect(f.destroy).not.toHaveBeenCalled();
+  });
+
+  it("LIBRARY_OFFLINE while the folder is NOT said gone ends the document as before", async () => {
+    const svc = serveGone({ late: () => offline(), projects: plainProject });
+    const { f, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    svc.events.send("library.state", OPEN_STATE);
+    // Read-only for another reason: no `libraryFolder`.
+    svc.events.send("library.state", { ...OPEN_STATE, mode: "read-only", readOnlyReason: "offline" });
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await expectState("PDF not shown", "This PDF could not be opened.");
+    expect(f.destroy).toHaveBeenCalled();
+  });
+
+  it("any other failure while the folder is said gone ends the document as before", async () => {
+    let gone = false;
+    const svc = serveGone({ late: () => (gone ? (HttpResponse.error() as unknown as Response) : "ok"), projects: () => (gone ? offline() : plainProject()) });
+    const { f, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    gone = true;
+    svc.events.send("library.state", GONE_STATE);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await expectState("Library service not reachable", SENTENCES.unreachable);
+    expect(f.destroy).toHaveBeenCalled();
+  });
+
+  /** The note typed, then the folder gone and the later part of the file refused while the folder is said gone: it waits. */
+  async function noteWaitingWhileGone(svc: ReturnType<typeof serveGone>, askLate: () => void, flag: { gone: boolean }) {
+    svc.events.send("library.state", OPEN_STATE);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+    await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+    flag.gone = true;
+    svc.events.send("library.state", GONE_STATE);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+    await flush();
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    return user;
+  }
+  const noteText = () => (screen.queryByRole("textbox", { name: "Note" }) as HTMLTextAreaElement | null)?.value;
+
+  // Fix round (I1): the folder's own frame `{ libraryFolder: null }` (sent inside the adoption, before the carried keys
+  // are handed over) releases nothing; only the adoption's `library.state` does.
+  it("the folder's null frame alone asks for nothing; the adoption's library.state asks for the waiting part once", async () => {
+    const flag = { gone: false };
+    const svc = serveGone({ late: () => (flag.gone ? offline() : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+    const { f, handed, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    await noteWaitingWhileGone(svc, askLate, flag);
+
+    flag.gone = false;
+    svc.events.send("source.wait", { libraryFolder: null });
+    await flush();
+    await flush();
+    expect(svc.lateAsked).toHaveLength(1);
+    expect(handed).not.toContain(LATE);
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(noteText()).toBe("Half a thought about page 1");
+
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(LATE));
+    await flush();
+    expect(svc.lateAsked).toHaveLength(2);
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(noteText()).toBe("Half a thought about page 1");
+  });
+
+  it("a library.state that says the library closed drops the waiting parts without asking for them, and no failure view comes first", async () => {
+    const flag = { gone: false };
+    const svc = serveGone({ late: () => (flag.gone ? offline() : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+    const { handed, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    await noteWaitingWhileGone(svc, askLate, flag);
+    // Every heading the reader shows from here on.
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => {
+      for (const h of document.querySelectorAll("h2")) if (h.textContent && !seen.includes(h.textContent)) seen.push(h.textContent);
+    });
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+    onTestFinished(() => watch.disconnect());
+
+    // A reopen that failed: the folder's null frame, then the library closed.
+    svc.events.send("source.wait", { libraryFolder: null });
+    await flush();
+    await flush();
+    svc.events.send("library.state", { open: false });
+    expect(await screen.findByRole("heading", { level: 2, name: "Library closed" })).toBeTruthy();
+    await flush();
+    expect(svc.lateAsked).toHaveLength(1);
+    expect(handed).not.toContain(LATE);
+    expect(seen).toEqual(["Library closed"]);
+  });
+
+  // Fix round (I2 i): a part that waited once and is refused LIBRARY_OFFLINE again (a folder that comes and goes) waits
+  // again, whatever the folder is said to be at that moment, until the next adoption's state; nothing is asked meanwhile.
+  it("of two parts that waited, one answered and one refused again: the reader and the note stay, and the next adoption's state asks for that one again", async () => {
+    const flag = { gone: false };
+    const SECOND = 3072;
+    let refuseAgain = true;
+    const svc = serveGone({
+      late: (start) => {
+        if (flag.gone) return offline();
+        if (start === SECOND && refuseAgain) {
+          refuseAgain = false;
+          return offline();
+        }
+        return "ok";
+      },
+      projects: () => (flag.gone ? offline() : plainProject()),
+    });
+    const { f, handed, askRange } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    await noteWaitingWhileGone(svc, () => askRange(LATE, SECOND), flag);
+    askRange(SECOND, 4096);
+    await waitFor(() => expect(svc.lateAsked).toEqual([LATE, SECOND]));
+    await flush();
+
+    // The adoption: the first part is answered, the second refused again (the folder went again at once).
+    flag.gone = false;
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(LATE));
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(4));
+    await flush();
+    await flush();
+    expect(handed).not.toContain(SECOND);
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(noteText()).toBe("Half a thought about page 1");
+    // No spin: nothing is asked again until the next adoption's state.
+    expect(svc.lateAsked).toHaveLength(4);
+
+    // Second fix round (point 3): only the change from gone to back is an adoption, so the folder is said gone first.
+    svc.events.send("library.state", GONE_STATE);
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(SECOND));
+    await flush();
+    expect(svc.lateAsked.filter((x) => x === SECOND)).toHaveLength(3);
+    expect(svc.lateAsked).toHaveLength(5);
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(noteText()).toBe("Half a thought about page 1");
+  });
+
+  // Second fix round (point 3): a refusal that arrives late does not end the document. Each part asked for remembers
+  // whether the folder was said gone when it was SENT, and which adoption was the last one then.
+  describe("a refusal that arrives late", () => {
+    /** The later part's answers, each held until the test lets it go with the answer it chooses. */
+    function serveHeld() {
+      const held: Array<(answer: "ok" | Response) => void> = [];
+      const svc = serveGone({ late: () => "ok", projects: () => offline() });
+      // The later part's route again, holding each answer.
+      server.use(
+        http.get(url(DOC), async ({ request }) => {
+          const m = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "")!;
+          const start = Number(m[1]);
+          const end = Math.min(Number(m[2]), 4095);
+          const ok = () => new HttpResponse(new Uint8Array(end - start + 1), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-${end}/4096` } }) as unknown as Response;
+          if (start < LATE) return ok();
+          svc.lateAsked.push(start);
+          const answer = await new Promise<"ok" | Response>((r) => {
+            held.push(r);
+            onTestFinished(() => r("ok"));
+          });
+          return answer === "ok" ? ok() : answer;
+        }),
+      );
+      return { svc, held };
+    }
+
+    it("the folder gone, then its null frame, then the refusal of a part asked for while it was gone: the reader and the note stay, and the part is asked for again at the adoption", async () => {
+      const { svc, held } = serveHeld();
+      const { f, handed, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+      await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      // The folder's null frame (inside the adoption) is handled before the refusal sent while it was gone.
+      svc.events.send("source.wait", { libraryFolder: null });
+      await flush();
+      held[0]!(offline());
+      await flush();
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+      expect(noteText()).toBe("Half a thought about page 1");
+      expect(svc.lateAsked).toHaveLength(1);
+
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(held).toHaveLength(2));
+      held[1]!("ok");
+      await waitFor(() => expect(handed).toContain(LATE));
+      expect(svc.lateAsked).toHaveLength(2);
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(noteText()).toBe("Half a thought about page 1");
+    });
+
+    // Fourth fix round, Minor 2: only `library.state` clears the route's knowledge that the folder is gone. A part SENT
+    // after the folder's null frame and before the adoption's state is still sent while it is gone.
+    it("a part sent between the folder's null frame and the adoption's state, and refused: the reader and the note stay", async () => {
+      const { svc, held } = serveHeld();
+      const { f, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+      await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      svc.events.send("source.wait", { libraryFolder: null });
+      await flush();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      held[0]!(offline());
+      await flush();
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+      expect(noteText()).toBe("Half a thought about page 1");
+    });
+
+    it("a refusal handled just after the adoption's state, of a part asked for before it: asked for again at once, once, then handed over", async () => {
+      const { svc, held } = serveHeld();
+      const { f, handed, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      // The adoption's state is handled first, then the refusal of the part sent while the folder was gone.
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(screen.queryByText(SENTENCES.readOnly)).toBeNull());
+      held[0]!(offline());
+      await waitFor(() => expect(held).toHaveLength(2));
+      held[1]!("ok");
+      await waitFor(() => expect(handed).toContain(LATE));
+      await flush();
+      expect(svc.lateAsked).toHaveLength(2);
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+    });
+
+    it("no spin: the part asked for again at once and refused again waits for the next adoption; a library.state of a healthy library asks for nothing", async () => {
+      const { svc, held } = serveHeld();
+      const { f, handed, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(screen.queryByText(SENTENCES.readOnly)).toBeNull());
+      held[0]!(offline());
+      await waitFor(() => expect(held).toHaveLength(2));
+      held[1]!(offline());
+      await flush();
+      await flush();
+      expect(svc.lateAsked).toHaveLength(2);
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      // States of a healthy library (no gone said before them) are not an adoption: nothing is asked.
+      svc.events.send("library.state", OPEN_STATE);
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      await flush();
+      expect(svc.lateAsked).toHaveLength(2);
+      // The folder goes and comes back: that adoption asks for it again.
+      svc.events.send("library.state", GONE_STATE);
+      svc.events.send("library.state", OPEN_STATE);
+      await waitFor(() => expect(held).toHaveLength(3));
+      held[2]!("ok");
+      await waitFor(() => expect(handed).toContain(LATE));
+      expect(svc.lateAsked).toHaveLength(3);
+      expect(f.destroy).not.toHaveBeenCalled();
+    });
+  });
+
+  // Fix round (I2 ii): the document ending in its failure view while a note is being written does not throw the text away.
+  describe("the unsaved note shown in the failure view", () => {
+    const UNSAVED = "The note you were writing was not saved. Copy it from here if you want to keep it.";
+    const FILE_CHANGED = "The file changed while it was being read. Open it again to read it as it is now.";
+    /** An older copy of the library: the file has another length now. */
+    const olderCopy = (start: number) => new HttpResponse(new Uint8Array(4096 - start), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-4095/8192` } }) as unknown as Response;
+    /** Every place the typed words could be: the page's text and every field's value. */
+    const anywhere = () => [document.body.textContent ?? "", ...[...document.querySelectorAll("textarea, input")].map((e) => (e as HTMLInputElement).value)].join("\n");
+
+    it("a file that changed (an older copy of the library) ends the document with its own sentence, and the note's text is shown read-only under the fixed sentence, to copy", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { f, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("PDF not shown", FILE_CHANGED);
+      expect(f.destroy).toHaveBeenCalled();
+      const kept = screen.getByRole("textbox", { name: UNSAVED }) as HTMLTextAreaElement;
+      expect(kept.value).toBe("Half a thought about page 1");
+      expect(kept.readOnly).toBe(true);
+      expect(kept.disabled).toBe(false);
+      // Not a note field: nothing counts it as a note being written.
+      expect(kept.getAttribute("data-act")).toBeNull();
+      expect(screen.getByText(UNSAVED).tagName).toBe("P");
+      // Second fix round (point 4): the fixed sentence and the text come BEFORE "Open again", in reading and tab order.
+      const open = screen.getByRole("button", { name: "Open again" });
+      expect(open.compareDocumentPosition(kept) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+      expect(open.compareDocumentPosition(screen.getByText(UNSAVED)) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+      const tabbable = [...document.querySelectorAll<HTMLElement>("button, textarea, input, a[href]")];
+      expect(tabbable.indexOf(kept)).toBeLessThan(tabbable.indexOf(open));
+      expect(screen.queryByRole("textbox", { name: "Note" })).toBeNull();
+    });
+
+    it("the text is kept until a document has actually opened again: an Open again that fails shows it again; one that opens lets it go", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("PDF not shown", FILE_CHANGED);
+      expect((screen.getByRole("textbox", { name: UNSAVED }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+
+      // "Open again", and the opening fails: the text is shown again.
+      openPdf.mockRejectedValueOnce(new PdfOpenError("other", "This PDF could not be opened."));
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Open again" }));
+      await expectState("PDF not shown", "This PDF could not be opened.");
+      expect((screen.getByRole("textbox", { name: UNSAVED }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+
+      // "Open again", and the document opens: the text is let go; a later failure shows nothing of it.
+      const next = fakeHandle(3);
+      openPdf.mockResolvedValueOnce(next.handle);
+      await user.click(screen.getByRole("button", { name: "Open again" }));
+      await screen.findByRole("region", { name: "Page 1 of 3" });
+      expect(anywhere()).not.toContain("Half a thought");
+      act(() => next.fail(new PdfOpenError("other", "This PDF could not be opened.")));
+      await expectState("PDF not shown", "This PDF could not be opened.");
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(anywhere()).not.toContain("Half a thought");
+    });
+
+    it("nothing is shown when no note was being written, or the note open was not changed", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      // A note editor opened, nothing typed.
+      await userEvent.setup().click(await screen.findByRole("button", { name: /^Add note to/ }));
+      expect(screen.getByRole("textbox", { name: "Note" })).toBeTruthy();
+      flag.gone = true;
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+      await flush();
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("PDF not shown", FILE_CHANGED);
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(document.querySelector("textarea")).toBeNull();
+    });
+
+    it("a project locked meanwhile: the failure view says locked and nothing of the note is kept on screen", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({
+        late: () => (flag.gone ? offline() : adopted ? (serviceError(423, "PROJECT_LOCKED", "This project is locked.") as unknown as Response) : "ok"),
+        projects: () => (flag.gone ? offline() : plainProject()),
+      });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("Project locked", SENTENCES.locked);
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(anywhere()).not.toContain("Half a thought");
+    });
+
+    it("the library closed after the failure view showed the note: the reader ends as closed and the text goes with it", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      expect(await screen.findByRole("textbox", { name: UNSAVED })).toBeTruthy();
+      svc.events.send("library.state", { open: false });
+      expect(await screen.findByRole("heading", { level: 2, name: "Library closed" })).toBeTruthy();
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(anywhere()).not.toContain("Half a thought");
+    });
+  });
+
+  // Fix round (point 4): the annotation list refused while the folder was gone asks again by itself at the adoption.
+  describe("the annotation list refused while the folder was gone", () => {
+    function serveList(answer: () => Response) {
+      const asked = { n: 0 };
+      server.use(
+        http.get(url("/projects/:id/sources/:sid/annotations"), () => {
+          asked.n++;
+          return answer();
+        }),
+      );
+      return asked;
+    }
+
+    it("is asked for again by itself when the adoption's library.state arrives, and shows the annotations", async () => {
+      const flag = { gone: true };
+      const svc = serveGone({ late: () => "ok", projects: () => (flag.gone ? offline() : plainProject()) });
+      const list = serveList(() => (flag.gone ? offline() : (HttpResponse.json({ annotations: [note], count: 1, textChars: 0 }) as unknown as Response)));
+      openGoneRoute();
+      svc.events.send("library.state", GONE_STATE);
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain(S6);
+      expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+      expect(list.n).toBe(1);
+
+      flag.gone = false;
+      svc.events.send("library.state", OPEN_STATE);
+      expect(await screen.findByRole("button", { name: /^Add note to/ })).toBeTruthy();
+      await flush();
+      expect(list.n).toBe(2);
+      expect(screen.queryByText(S6)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    });
+
+    it("a list that failed for any other reason keeps its “Try again” and is not asked for again by the library's state", async () => {
+      const svc = serveGone({ late: () => "ok", projects: plainProject });
+      const list = serveList(() => serviceError(500, "INTERNAL", "The service could not read the annotations.") as unknown as Response);
+      openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      expect((await screen.findByRole("alert")).textContent).toContain("The service could not read the annotations.");
+      svc.events.send("library.state", OPEN_STATE);
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      await flush();
+      expect(list.n).toBe(1);
+      expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    });
+  });
+
+  // Second fix round (point 1): `projectsLocked` is a lock. The service has wiped the keys of the projects it kept
+  // unlocked; nothing an encrypted project decrypted stays on the screen, the unsaved note's text included.
+  // Fourth fix round, ruling on the open point: the SCREEN meeting a 423 while reading ends the reader as locked as the
+  // route's own question does: nothing of the source's title is left as the heading.
+  it("a part of the file answered 423 while reading: Project locked, the heading reads Reader, and the title is nowhere", async () => {
+    serveGone({ late: () => serviceError(423, "PROJECT_LOCKED", "This project is locked.") as unknown as Response, projects: plainProject });
+    const { askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(SOURCE_TITLE);
+    askLate();
+    await screen.findByRole("heading", { level: 2, name: "Project locked" });
+    expect(screen.getByText(SENTENCES.locked)).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Reader");
+    const anywhere = [document.body.textContent ?? "", ...[...document.querySelectorAll("textarea, input")].map((e) => (e as HTMLInputElement).value)].join("\n");
+    expect(anywhere).not.toContain(SOURCE_TITLE);
+  });
+
+  describe("projectsLocked while the folder is gone", () => {
+    const encryptedProject = () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted: true, unlocked: true }] }) as unknown as Response;
+    const KEPT = { ...GONE_STATE, libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };
+    const LOCKED_FOLDER = { lockWaiting: false, gone: true, projectsLocked: true };
+    const anywhere = () => [document.body.textContent ?? "", ...[...document.querySelectorAll("textarea, input")].map((e) => (e as HTMLInputElement).value)].join("\n");
+
+    /** The reader open with a note being typed, the folder gone with the keys kept, and a part of the file waiting. */
+    async function keptWhileGone(projects: () => Response) {
+      const flag = { gone: false };
+      const svc = serveGone({ late: () => (flag.gone ? offline() : "ok"), projects: () => (flag.gone ? offline() : projects()) });
+      const { f, r, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+      await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+      flag.gone = true;
+      svc.events.send("library.state", KEPT);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(r.container.querySelector('[data-page-number="1"] canvas')).not.toBeNull();
+      return { svc, f, r };
+    }
+
+    it.each([
+      ["the library's state", "library.state", { ...GONE_STATE, libraryFolder: LOCKED_FOLDER }],
+      ["the folder's own frame", "source.wait", { libraryFolder: LOCKED_FOLDER }],
+    ])("an encrypted project: projectsLocked in %s ends the reader as locked, and nothing it decrypted stays, the note's text included", async (_what, type, data) => {
+      const { svc, f, r } = await keptWhileGone(encryptedProject);
+      svc.events.send(type, data);
+      await expectState("Project locked", SENTENCES.locked);
+      expect(f.destroy).toHaveBeenCalled();
+      expect(r.container.querySelector("canvas")).toBeNull();
+      expect(anywhere()).not.toContain("Words of page");
+      expect(anywhere()).not.toContain("Half a thought");
+      // Fourth fix round, point 1: the source's title (given only with the key) is not left as the heading either.
+      expect(anywhere()).not.toContain(SOURCE_TITLE);
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Reader");
+      expect(screen.queryByText("The note you were writing was not saved. Copy it from here if you want to keep it.")).toBeNull();
+      // Nothing is asked of the file afterwards, at the adoption either.
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      expect(svc.lateAsked).toHaveLength(1);
+    });
+
+    it("a project that is not encrypted: projectsLocked changes nothing in the reader", async () => {
+      const { svc, f, r } = await keptWhileGone(plainProject);
+      svc.events.send("library.state", { ...GONE_STATE, libraryFolder: LOCKED_FOLDER });
+      svc.events.send("source.wait", { libraryFolder: LOCKED_FOLDER });
+      await flush();
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+      expect(r.container.querySelector('[data-page-number="1"] canvas')).not.toBeNull();
+      expect((screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+    });
+
+    it("a project whose kind the reader never learned (its question never answered) counts as encrypted: projectsLocked ends the reader as locked", async () => {
+      const svc = serveGone({ late: () => "ok", projects: offline });
+      const { f } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", KEPT);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      svc.events.send("source.wait", { libraryFolder: LOCKED_FOLDER });
+      await expectState("Project locked", SENTENCES.locked);
+      expect(f.destroy).toHaveBeenCalled();
     });
   });
 });

@@ -230,7 +230,33 @@ export interface SourceWaitView {
  * or its library's close has returned), and `library.state`'s `libraryFolder` (open and closed forms), present only
  * while not null. `lockWaiting`: an encrypted project of that library was locked and its key waits on the folder. It
  * carries no name and no path.
+ *
+ * FR-795 (R759): the optional keys, each present only when true. `gone`: two probe answers in a row found the folder
+ * gone (the library is read-only, reason "offline", until it is opened again). `otherLibrary`: a different library is
+ * at the place, and it was not opened. `downloadsStopped`: download runs were cut when it went.
+ *
+ * R796 (rulings 13 to 22 of the plan's section 7, replacing R759's ruling 4): `projectsKept`: encrypted projects that
+ * were unlocked when the folder went are still unlocked in the service's memory, for `GONE_KEYS_KEPT_MINUTES` from the
+ * going. `projectsLocked`: that time ran out with the folder still gone, and they were locked. Never both.
  */
 export interface LibraryFolderView {
   lockWaiting: boolean;
+  gone?: true;
+  otherLibrary?: true;
+  projectsKept?: true;
+  projectsLocked?: true;
+  downloadsStopped?: true;
 }
+
+/**
+ * R796 (ruling 13): how long the keys of the projects that were unlocked are kept in memory after the library's folder
+ * went, in minutes. The service counts it and the notice names it. 0 locks at once (R759's ruling 4, as first built);
+ * Infinity never locks for a lost folder.
+ */
+export const GONE_KEYS_KEPT_MINUTES = 10;
+
+/**
+ * FR-795 (R759 ruling 6, S6, word for word): the message of the 503 LIBRARY_OFFLINE that answers every request needing
+ * the library while its folder is gone. The interface says it in these words alone.
+ */
+export const LIBRARY_FOLDER_GONE_TEXT = "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.";

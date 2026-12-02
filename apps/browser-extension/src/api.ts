@@ -180,18 +180,20 @@ export function createApi({ fetch: doFetch, storage }: ApiDeps) {
      * (GET /projects, the token in the header) and, only if the app accepts the token there, saves
      * it as the pairing's port. The token is kept whatever happens: a refusal on the new port may
      * come from another program, so it is no reason to forget the pairing. `projects` is the list the
-     * check returned, or null when the app has no library open (the token was accepted all the same).
+     * check returned, or null when the app has no library open (the token was accepted all the same);
+     * `offline` is then the app's own sentence (FR-795: also its library's folder gone, not only none open).
      * A limit, accepted: any local program that answers this check as the app would (for example 200
      * with an empty project list) passes it, since being sure it is the app would need a proof tied to
      * the token; the researcher types this one port from the app's own page, and nothing is scanned.
      */
-    async changePort(portInput: string | number, opts: { signal?: AbortSignal } = {}): Promise<{ pairing: Pairing; projects: ProjectChoice[] | null }> {
+    async changePort(portInput: string | number, opts: { signal?: AbortSignal } = {}): Promise<{ pairing: Pairing; projects: ProjectChoice[] | null; offline?: string }> {
       const port = parsePort(portInput);
       if (port === undefined) throw new ApiError("BAD_PORT", "The port is a number between 1 and 65535, as shown in the desktop app.");
       const before = await getPairing();
       if (!before) throw new ApiError("NOT_PAIRED", "Pair the extension with the desktop app first.");
       const kept = `This browser keeps port ${before.port}.`;
       let projects: ProjectChoice[] | null;
+      let offline: string | undefined;
       try {
         const r = await call<unknown>(port, "/projects", { method: "GET", token: before.token, only200: true, ...(opts.signal ? { signal: opts.signal } : {}) });
         const list = projectsOf(r);
@@ -202,7 +204,10 @@ export function createApi({ fetch: doFetch, storage }: ApiDeps) {
         if (code === "ABORTED" || opts.signal?.aborted) throw new ApiError("ABORTED", "Stopped. Nothing was saved.");
         // "No library open" passes only as the app's own answer to this authorised request: 503 with
         // the service's error shape and that code (fix round 1, I2). Any other status fails.
-        if (code === "LIBRARY_OFFLINE" && e instanceof ApiError && e.status === 503 && e.serviceShaped) projects = null;
+        if (code === "LIBRARY_OFFLINE" && e instanceof ApiError && e.status === 503 && e.serviceShaped) {
+          projects = null;
+          offline = e.message;
+        }
         // Any other 503 in the service's own shape is the app speaking (e.g. its list of paired
         // browsers cannot be read right now): its own words, and the port kept (Task 68, Rm5).
         else if (e instanceof ApiError && e.status === 503 && e.serviceShaped) throw new ApiError(e.code, `${e.message} ${kept}`, 503);
@@ -218,7 +223,7 @@ export function createApi({ fetch: doFetch, storage }: ApiDeps) {
       if (opts.signal?.aborted) throw new ApiError("ABORTED", "Stopped. Nothing was saved.");
       const pairing: Pairing = { ...now, port };
       await storage.set({ [KEY]: pairing });
-      return { pairing, projects };
+      return { pairing, projects, ...(offline !== undefined ? { offline } : {}) };
     },
 
     captureBrowser(body: BrowserCaptureBody): Promise<BrowserCaptureResult> {

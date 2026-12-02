@@ -31,6 +31,7 @@ import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type A
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { useLeaveSignal } from "../components/leaveSignals";
 import { isProjectLocked, libraryApi, type Collection, type LibraryState, type ProjectSummary } from "../api/library";
+import { libraryFolderOf } from "../api/sourceWait";
 import { formatSize } from "../api/tools";
 import { watchedFoldersApi, watchStatusOf } from "../api/watchedFolders";
 import { DialogShell } from "../components/ReasonDialog";
@@ -176,6 +177,8 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
   const [loadUnreachable, setLoadUnreachable] = useState(false);
   const [locked, setLocked] = useState(false);
   const [project, setProject] = useState<ProjectSummary | undefined>();
+  const projectRef = useRef(project);
+  projectRef.current = project;
   const [readOnly, setReadOnly] = useState(false);
   const [collections, setCollections] = useState<Collection[]>([]);
   const [busy, setBusy] = useState<Record<string, Act>>({});
@@ -308,7 +311,11 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
     setLists(() => ({}));
     foldersRef.current = [];
     setFolders(undefined);
+    // FR-795 (fourth fix round, Minor 7): the collections are read with the project's key: forgotten too.
+    setCollections([]);
   }, [setDialog, setLists]);
+  const markLockedRef = useRef(markLocked);
+  markLockedRef.current = markLocked;
 
   /**
    * The library closed or another one opened (N3): what was shown, the numbers remembered and every answer still out
@@ -429,6 +436,9 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
         };
         for await (const ev of client.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           if (!alive.current) return;
+          // FR-795 (second fix round, point 1): `projectsLocked` (the keys kept while the library's folder was gone are
+          // wiped) is a lock, by the same path as a 423, unless the project is known not to be encrypted.
+          if ((ev.type === "library.state" || ev.type === "source.wait") && libraryFolderOf((ev.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked && projectRef.current?.encrypted !== false) markLockedRef.current();
           if (ev.type === "library.state" && ev.data && typeof ev.data === "object") {
             const d = ev.data as LibraryState;
             if (d.open === false) {

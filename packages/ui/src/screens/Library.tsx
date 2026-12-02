@@ -25,11 +25,12 @@ import { useEventFeed, WorkLines } from "../components/WorkLines";
 import { SearchBox } from "../components/SearchBox";
 import { SourceTable } from "../components/SourceTable";
 import { PendingWritesDialog } from "../components/PendingWritesDialog";
-import { StatusBanner, bannersFor, useNoticeDismiss, volumeOf } from "../components/StatusBanner";
+import { StatusBanner, bannersFor, useNoticeDismiss } from "../components/StatusBanner";
 import { TagList } from "../components/TagList";
 import { UserText } from "../components/UserText";
 import { ATTACH_CLOSED_TEXT } from "@ao/shared";
 import { findHref } from "../api/find";
+import { libraryFolderOf } from "../api/sourceWait";
 import { zoteroSyncEventOf } from "../api/zoteroSync";
 import { watchedFoldersHref } from "../api/watchedFolders";
 import "../components/library.css";
@@ -55,8 +56,6 @@ export const reviewQueueHref = (projectId: string, sourceId?: string) =>
 export interface LibraryProps {
   api: LibraryApi;
   current: CurrentLibrary;
-  /** The library's folder as last known, for "reconnecting when <volume> returns". */
-  libraryPath?: string;
   onSwitchLibrary?: () => void;
   /** In-app navigation for links (falls back to ordinary links). */
   navigate?: (path: string) => void;
@@ -134,7 +133,7 @@ const OUTCOME_TEXT: Record<AttachOutcome["outcome"], string> = {
 
 const JOB_LABELS: Record<string, string> = { recheck: "Rechecking sources", ocr: "Recognising text", proxy: "Making viewing copies", import: "Importing", transcription: "Transcribing recordings" };
 
-export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
+export function Library({ api, current, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
   const [state, setState] = useState<LibraryState>({
     mode: current.mode,
     ...(current.readOnlyReason ? { readOnlyReason: current.readOnlyReason } : {}),
@@ -354,6 +353,21 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     },
     [forgetDecrypted],
   );
+  /**
+   * FR-795 (fix round): a frame says the projects kept unlocked while the library's folder was gone are now locked
+   * (`projectsLocked`): every encrypted project is marked locked, so "Lock project" is no longer offered for one, and what
+   * was read from the one selected is forgotten (R114).
+   */
+  const markGoneLocked = useCallback(() => {
+    const selected = projectsRef.current?.find((p) => p.id === projectIdRef.current);
+    setUnlockedHere(new Set());
+    setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked ? { ...p, unlocked: false } : p)));
+    if (selected?.encrypted) forgetDecrypted();
+  }, [forgetDecrypted]);
+  const markGoneLockedRef = useRef(markGoneLocked);
+  markGoneLockedRef.current = markGoneLocked;
+  /** "Lock project" is on its way: a second press sends nothing. */
+  const locking = useRef(false);
   /** A failure: PROJECT_LOCKED returns to UnlockProject; anything else is shown in plain words. */
   const fail = useCallback(
     (err: unknown, fallback: string, show: (m: string) => void = setError) => {
@@ -404,6 +418,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
       try {
         for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           feed.event(e);
+          if ((e.type === "library.state" || e.type === "source.wait") && libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) markGoneLockedRef.current();
           // A stream after a drop is open once its first event (the fresh state) arrives: what was missed is asked for.
           if (first) {
             first = false;
@@ -844,8 +859,10 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
 
   const projectNames = useMemo(() => Object.fromEntries((projects ?? []).map((p) => [p.id, p.name])), [projects]);
   libraryNameRef.current = state.name ?? current.name;
-  const banners = bannersFor(state, { projectNames, index, ...(libraryPath ? { volume: volumeOf(libraryPath) } : {}), ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
-  const readOnlyReason = state.readOnlyReason === "offline" ? "The library is offline; attaching waits until it is back." : "This library is read-only.";
+  const banners = bannersFor(state, { projectNames, index, ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
+  // FR-795 (R776): while the library's folder is gone nothing waits to be attached, and a renamed folder is never "back"
+  // by itself; the notice on every screen says the rest.
+  const readOnlyReason = state.readOnlyReason === "offline" ? "Nothing can be attached until the library's folder is back." : "This library is read-only.";
 
   return (
     <PageReads value={page}>
@@ -858,12 +875,18 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
             <button
               type="button"
               disabled={!project}
-              onClick={() =>
+              onClick={() => {
+                if (locking.current) return;
+                locking.current = true;
                 edit("Locking the project", async () => {
-                  await api.projects.lock(project.id);
-                  markLocked(project.id);
-                })
-              }
+                  try {
+                    await api.projects.lock(project.id);
+                    markLocked(project.id);
+                  } finally {
+                    locking.current = false;
+                  }
+                });
+              }}
             >
               Lock project
             </button>

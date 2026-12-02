@@ -9,6 +9,7 @@ import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } fr
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { governanceApi, type GovernanceApi, type ProjectSummary } from "../api/governance";
 import { errorText, type LibraryState } from "../api/library";
+import { libraryFolderOf } from "../api/sourceWait";
 import { PageReads, usePageHost } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
 import { isolated } from "../components/UserText";
@@ -89,6 +90,12 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         let first = !opened;
         try {
           for await (const e of client.events({ signal: ac.signal, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
+            // FR-795 (second fix round, point 1): `projectsLocked` is a lock (the keys kept while the library's folder was
+            // gone are wiped). The projects cannot be read while it is gone, so the frame itself marks every encrypted
+            // project locked; the screens then follow it as for any lock (Fieldwork forgets what identifies, R773 I3).
+            if ((e.type === "library.state" || e.type === "source.wait") && libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) {
+              setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked !== false ? { ...p, unlocked: false } : p)));
+            }
             if (e.type !== "library.state") continue;
             opened = true;
             const mode = e.data && typeof e.data === "object" ? (e.data as LibraryState).mode : undefined;

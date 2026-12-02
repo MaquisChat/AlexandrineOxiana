@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, createApi, type LocalStorageArea } from "./api.js";
+import { LIBRARY_FOLDER_GONE_TEXT } from "../../../packages/shared/src/index.js";
 
 const TOKEN = "tok_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789-_";
 
@@ -218,6 +219,20 @@ describe("the app's port changed (R171, defect D13)", () => {
     const r = await createApi({ fetch: fn, storage }).changePort(String(NEW));
     expect(r.projects).toBeNull();
     expect(storage.data.pairing).toMatchObject({ port: NEW, token: TOKEN });
+  });
+
+  // FR-795 (R776 point 8): 503 LIBRARY_OFFLINE is also the answer while the library's folder is gone (S6), not only "No
+  // library is open.": the service's own sentence is handed on, so the popup can say it.
+  it("a 503 LIBRARY_OFFLINE in the service's own words is handed on with the port saved; “No library is open.” too", async () => {
+    for (const message of [LIBRARY_FOLDER_GONE_TEXT, "No library is open."]) {
+      const storage = memoryStorage();
+      paired(storage);
+      const { fn } = fakeFetch(() => ({ status: 503, body: { error: { code: "LIBRARY_OFFLINE", message, reason: "offline" } } }));
+      const r = await createApi({ fetch: fn, storage }).changePort(String(NEW));
+      expect(r.projects).toBeNull();
+      expect(r.offline).toBe(message);
+      expect(storage.data.pairing).toMatchObject({ port: NEW, token: TOKEN });
+    }
   });
 
   it("“no library open” passes only as the app's own answer: status 503 with the service's error shape (fix round 1, I2)", async () => {

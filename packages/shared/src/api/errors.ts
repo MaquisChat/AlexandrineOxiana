@@ -33,6 +33,7 @@ export const SERVICE_ERROR_CODES = [
   "UNAVAILABLE",
   "DISK_FULL",
   "MOVE_IN_PROGRESS",
+  "OPEN_SUPERSEDED",
   "TOOL_NOT_INSTALLED",
   "TOOL_FAILED",
   "INTERNAL",
@@ -51,6 +52,12 @@ export interface ServiceErrorBody {
  * 503 LIBRARY_OFFLINE "No library is open.".
  */
 export const LIBRARY_CLOSED_TEXT = "That library has been closed, so nothing was changed.";
+
+/**
+ * FR-798 (R801 ruling 31, word for word): an open, create or reconnect of a library that a later one superseded while it
+ * was in hand (409 OPEN_SUPERSEDED); what it opened was closed again.
+ */
+export const OPEN_SUPERSEDED_TEXT = "Another library was opened in the meantime, so this one was not opened.";
 
 /**
  * R551 M5 (word for word): a backup in flight when its library was closed, another library opened or the library

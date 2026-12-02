@@ -55,7 +55,7 @@
  */
 import { sortAnnotations } from "@ao/core/annotations/sortIndex";
 import { HIGHLIGHT_COLOUR_NAMES } from "@ao/shared";
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
+import { createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
 import type { AnnotationKind, AnnotationRecord, HighlightColourName } from "../api/reader";
 import { DialogShell } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
@@ -393,6 +393,7 @@ const EntryView = memo(function EntryView({ e, active, selected, editing, menuOp
         <NoteEditor
           saved={a.body ?? ""}
           pending={pending}
+          readOnlyReasonId={why}
           onSave={(t) => act.saveNote(id, t)}
           onAbandon={(t) => act.abandonNote(id, t)}
           onBusy={() => act.busy()}
@@ -443,11 +444,19 @@ const EntryView = memo(function EntryView({ e, active, selected, editing, menuOp
 });
 
 /**
+ * FR-795 (fix round, I2 ii): told the text of the note being written whenever it differs from what is saved, and
+ * `undefined` when it does not or the field goes. The reader keeps it, in memory only, to show if the document fails.
+ * Second fix round (point 4): each editor reports under its own key (`editor`), so that one editor never wipes the
+ * changed draft of another (only one is open at a time, R240 d, but the keeper does not rest on it).
+ */
+export const NoteDraftKeeper = createContext<((editor: string, text: string | undefined) => void) | undefined>(undefined);
+
+/**
  * The note's text area: "Save note" or Ctrl/Cmd+Enter save it as typed; "Cancel" or Escape abandon
  * it (the list asks first when it was changed). While a save is on its way the text can still be
  * typed in; "Save note" and "Cancel" wait for the answer.
  */
-export function NoteEditor({ saved, pending, onSave, onAbandon, onBusy, onDraft }: { saved: string; pending: boolean; onSave(text: string): void; onAbandon(text: string): void; onBusy(): void; onDraft(text: string, dirty: boolean): void }) {
+export function NoteEditor({ saved, pending, readOnlyReasonId, onSave, onAbandon, onBusy, onDraft }: { saved: string; pending: boolean; readOnlyReasonId?: string | undefined; onSave(text: string): void; onAbandon(text: string): void; onBusy(): void; onDraft(text: string, dirty: boolean): void }) {
   const id = useId();
   const [text, setText] = useState(saved);
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -456,9 +465,15 @@ export function NoteEditor({ saved, pending, onSave, onAbandon, onBusy, onDraft 
   }, []);
   const draft = useRef(onDraft);
   draft.current = onDraft;
+  const keeper = useRef(useContext(NoteDraftKeeper));
   useEffect(() => {
     draft.current(text, text !== saved);
-  }, [text, saved]);
+    keeper.current?.(id, text !== saved ? text : undefined);
+  }, [id, text, saved]);
+  useEffect(() => {
+    const keep = keeper.current;
+    return () => keep?.(id, undefined);
+  }, [id]);
   const onKey = (ev: KeyboardEvent<HTMLTextAreaElement>) => {
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
       ev.preventDefault();
@@ -475,7 +490,8 @@ export function NoteEditor({ saved, pending, onSave, onAbandon, onBusy, onDraft 
       <label htmlFor={`${id}-note`}>Note</label>
       <textarea id={`${id}-note`} ref={ref} data-act="note-area" dir="auto" rows={4} value={text} onChange={(ev) => setText(ev.target.value)} onKeyDown={onKey} />
       <div className="ao-ann-actions">
-        <button type="button" aria-disabled={pending || undefined} onClick={() => !pending && onSave(text)}>
+        {/* FR-795 (fix round): read-only (the library reopened so), "Save note" is aria-disabled and says why; a press does nothing. */}
+        <button type="button" aria-disabled={pending || readOnlyReasonId !== undefined || undefined} aria-describedby={readOnlyReasonId} onClick={() => !pending && onSave(text)}>
           Save note
         </button>
         <button type="button" aria-disabled={pending || undefined} onClick={() => (pending ? onBusy() : onAbandon(text))}>

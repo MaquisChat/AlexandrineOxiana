@@ -30,9 +30,21 @@ export function sourceWaitOf(data: unknown): SourceWaitView | undefined {
   return { id: d.id, projectId: d.projectId, project: d.project, ...(typeof d.folder === "string" && d.folder !== "" ? { folder: d.folder } : {}), stopping: d.stopping };
 }
 
-/** FR-786: the library folder's state as the service sends it (`{ lockWaiting: boolean }`); anything else is null. */
+/**
+ * FR-786: the library folder's state as the service sends it (`{ lockWaiting: boolean }`); anything else is null.
+ * FR-795: with its optional keys `gone`, `otherLibrary`, `projectsKept` (R796), `projectsLocked`, `downloadsStopped`,
+ * each kept only when it is exactly true.
+ */
 export function libraryFolderOf(data: unknown): LibraryFolderView | null {
   if (!data || typeof data !== "object") return null;
   const d = data as Record<string, unknown>;
-  return typeof d.lockWaiting === "boolean" ? { lockWaiting: d.lockWaiting } : null;
+  if (typeof d.lockWaiting !== "boolean") return null;
+  return {
+    lockWaiting: d.lockWaiting,
+    ...(d.gone === true ? { gone: true as const } : {}),
+    ...(d.otherLibrary === true ? { otherLibrary: true as const } : {}),
+    ...(d.projectsKept === true ? { projectsKept: true as const } : {}),
+    ...(d.projectsLocked === true ? { projectsLocked: true as const } : {}),
+    ...(d.downloadsStopped === true ? { downloadsStopped: true as const } : {}),
+  };
 }

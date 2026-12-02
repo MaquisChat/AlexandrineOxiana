@@ -434,8 +434,19 @@ describe("bannersFor", () => {
     expect(b.map((v) => v.kind)).toEqual(["read-only-locked", "index-rebuilding", "warning", "warning"]);
   });
 
-  it("offline libraries name the volume", () => {
-    expect(bannersFor({ mode: "read-only", readOnlyReason: "offline" }, { volume: "Fieldwork SSD" })).toEqual([{ kind: "offline", volume: "Fieldwork SSD" }]);
+  // FR-795 (R759 ruling 6): the notice on every screen says it (S1); the banner's words are not true for a renamed folder
+  // or a cut change. The read-only state itself stays.
+  it("bannersFor: offline gives no banner; the other reasons are unchanged", () => {
+    expect(bannersFor({ mode: "read-only", readOnlyReason: "offline" }, { volume: "Fieldwork SSD" })).toEqual([]);
+    expect(bannersFor({ mode: "read-only", readOnlyReason: "offline" })).toEqual([]);
+    expect(bannersFor({ mode: "read-only", readOnlyReason: "offline", index: { state: "rebuilding", done: 1, total: 4 } }).map((v) => v.kind)).toEqual(["index-rebuilding"]);
+    expect(bannersFor({ mode: "read-only", readOnlyReason: "locked-by-other-device" }, { hostname: "Office iMac", volume: "Fieldwork SSD" })).toEqual([
+      { kind: "read-only-locked", hostname: "Office iMac" },
+    ]);
+    expect(bannersFor({ mode: "read-only", readOnlyReason: "newer-format" })).toEqual([{ kind: "read-only-newer-format" }]);
+    expect(bannersFor({ mode: "read-only", readOnlyReason: "not-writable" })).toEqual([{ kind: "read-only", reason: "not-writable" }]);
+    expect(bannersFor({ mode: "read-only" })).toEqual([{ kind: "read-only" }]);
+    expect(bannersFor({ mode: "read-write" })).toEqual([]);
   });
 });
 

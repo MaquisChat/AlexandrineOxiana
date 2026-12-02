@@ -20,6 +20,8 @@ import {
   LIST_BROUGHT_UP_TO_DATE,
   missingNoteSentence,
   missingPageSentence,
+  NoteDraftKeeper,
+  NoteEditor,
   offsetsOf,
   PLACE_UNKNOWN,
   WINDOW_FROM,
@@ -487,6 +489,56 @@ describe("AnnotationList (Task R9)", () => {
     expect(enabled.map((b) => b.textContent)).toEqual(["Go to", "Go to"]);
     // The others are there, disabled, not hidden.
     expect(screen.getAllByRole("button", { name: /^(Edit note|Add note|Colour|Delete)/ })).toHaveLength(6);
+  });
+
+  // FR-795 (fix round, the review's Minor 2): a note open when the library became read-only (reopened read-only after its
+  // folder was gone): "Save note" is aria-disabled and described by the panel's read-only sentence; a press does nothing.
+  it("a note open when the library becomes read-only: Save note is aria-disabled, described by the read-only sentence, and a press sends nothing", async () => {
+    const onSaveNote = vi.fn(noop);
+    const user = userEvent.setup();
+    const items = [rec({ id: "a", body: "n" })];
+    const props = { annotations: items, assetId: "a1", pageCount: 20, onJump: () => {}, onSaveNote, onRecolour: noop, onDelete: noop };
+    const r = render(<AnnotationList {...props} readOnly={false} />);
+    const save = () => screen.getByRole("button", { name: "Save note" });
+    await user.click(screen.getByRole("button", { name: /^Edit note/ }));
+    await user.type(screen.getByRole("textbox", { name: "Note" }), " and more");
+    expect(save().getAttribute("aria-disabled")).toBeNull();
+    expect(save().getAttribute("aria-describedby")).toBeNull();
+    r.rerender(<AnnotationList {...props} readOnly />);
+    const sentence = screen.getByText(ANNOTATIONS_READ_ONLY);
+    expect(save().getAttribute("aria-disabled")).toBe("true");
+    expect(save().getAttribute("aria-describedby")).toBe(sentence.id);
+    // Not disabled: the focus stays where it is, and the text can still be read and copied.
+    expect((save() as HTMLButtonElement).disabled).toBe(false);
+    await user.click(save());
+    expect(onSaveNote).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement).value).toBe("n and more");
+    expect(screen.getAllByText(ANNOTATIONS_READ_ONLY)).toHaveLength(1);
+  });
+
+  // FR-795, second fix round (point 4): two note editors cannot be open at once in the reader (R240 d), but the keeper
+  // does not rest on it: each editor reports under its own key, so one that is unchanged, re-rendered or closed never
+  // wipes the changed draft of another.
+  it("each note editor tells the draft keeper its own changed text under its own key; another editor never wipes it", async () => {
+    const kept = new Map<string, string>();
+    const keep = (editor: string, text: string | undefined) => (text === undefined ? kept.delete(editor) : kept.set(editor, text));
+    const editors = (second: boolean) => (
+      <NoteDraftKeeper.Provider value={keep}>
+        <NoteEditor saved="" pending={false} onSave={noop} onAbandon={noop} onBusy={noop} onDraft={noop} />
+        {second && <NoteEditor saved="kept as saved" pending={false} onSave={noop} onAbandon={noop} onBusy={noop} onDraft={noop} />}
+      </NoteDraftKeeper.Provider>
+    );
+    const user = userEvent.setup();
+    const r = render(editors(true));
+    const [first] = screen.getAllByRole("textbox", { name: "Note" });
+    await user.type(first!, "Half a thought");
+    expect([...kept.values()]).toEqual(["Half a thought"]);
+    // The unchanged editor re-rendered, then closed: the changed draft stays.
+    r.rerender(editors(true));
+    r.rerender(editors(false));
+    expect([...kept.values()]).toEqual(["Half a thought"]);
+    r.unmount();
+    expect(kept.size).toBe(0);
   });
 
   it("a list that could not be had says so in an alert and offers Try again", async () => {

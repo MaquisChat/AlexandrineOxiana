@@ -19,6 +19,10 @@
  * the failure's sentence and "Open again", which opens the file from its first byte. Leaving the
  * screen destroys the document too; an answer that arrives after the screen moved on (another
  * opening, unmounted) is dropped (a document opened late is destroyed at once).
+ * FR-795 (R796 ruling 21): the one exception is a range refused 503 LIBRARY_OFFLINE while the route says the library's
+ * folder is gone (`folderGone`): it is not a failure; it waits until the library is open again (`openAgain` moves on:
+ * the adoption's `library.state`, never the folder's own frame) and is then asked for again, so the document, what is
+ * drawn, the annotation list and a note being typed stay as they are.
  *
  * Read-only library: a notice says so; no control that makes or changes anything is enabled (the
  * making controls come with Tasks R9 to R11 and read `readOnly`).
@@ -65,7 +69,7 @@ import type { AnnotationRecord, HighlightColourName, ReaderApi } from "../api/re
 import { AvailabilityMark } from "../components/AvailabilityMark";
 import { UserText } from "../components/UserText";
 import { inAppLink, libraryHref } from "../navigation";
-import { AnnotationList, annotationsInReadingOrder, AnswerDropped, ListBroughtUpToDate } from "../reader/AnnotationList";
+import { AnnotationList, annotationsInReadingOrder, AnswerDropped, ListBroughtUpToDate, NoteDraftKeeper } from "../reader/AnnotationList";
 import { HighlightLayer } from "../reader/HighlightLayer";
 import { MAX_RENDERED_PAGES, PdfPages, type TextContent, type ViewRotation } from "../reader/PdfPages";
 import { openPdf, toPdfOpenError, type PdfHandle, type PdfOpenError } from "../reader/pdfjs";
@@ -112,6 +116,9 @@ export function LibraryLink({ projectId }: { projectId?: string }) {
     </p>
   );
 }
+
+/** FR-795 (fix round, I2 ii): said in the failure view above the text of a note that was being written and not saved. */
+export const UNSAVED_NOTE = "The note you were writing was not saved. Copy it from here if you want to keep it.";
 
 export const READ_ONLY_NOTICE = "This library is open read-only: you can read and see annotations, but not change them.";
 
@@ -191,10 +198,26 @@ export interface ReaderScreenProps {
    */
   onProjectInDoubt?(): void;
   /**
+   * FR-795 (fourth fix round): called when the screen itself meets a lock (a 423): the route then ends the reader as
+   * locked, as for its own question, so that nothing of the source (its title) stays on the page.
+   */
+  onLocked?(): void;
+  /**
    * FR-756: while the PDF opens, how long each part of the file asked for may wait for its answer to BEGIN before the
    * opening is given up ("did not answer in time"); an answer that has begun is never cut, however slowly it arrives.
    */
   firstReadMs?: number;
+  /**
+   * FR-795 (R796 ruling 21): the service says the library's folder is gone (`libraryFolder.gone`). While it does, a part
+   * of the open document refused 503 LIBRARY_OFFLINE does not end the document: it waits, and is asked for again once
+   * this turns false (the same library open again); what is drawn, the annotation list and a note being typed stay.
+   */
+  folderGone?: boolean;
+  /**
+   * FR-795 (fix round, I1): moves on with each `library.state` that says this library open with no `libraryFolder` (the
+   * adoption's state after a gone folder). Only this releases the parts of the file waiting for the folder.
+   */
+  openAgain?: number;
 }
 
 type Phase =
@@ -204,6 +227,8 @@ type Phase =
   | { kind: "failed"; state: ReaderStateKind; sentence: string; attempt: number };
 
 const isAbort = (e: unknown) => e instanceof Error && e.name === "AbortError";
+/** FR-795: the service's refusal while the library's folder is gone (S6). */
+const isLibraryOffline = (e: unknown) => e instanceof ApiClientError && e.code === "LIBRARY_OFFLINE";
 /**
  * A range that never got an answer: the client's own "could not be reached" (status 0, UNAVAILABLE).
  * A range whose answer began and then broke off (status 0, INTERNAL: the same test as the move's
@@ -241,7 +266,7 @@ export const FIND_NOT_CARRIED = "Your search was not carried over, so all annota
 /** Said when the annotation the address names is not in the source (Task R12). */
 export const ANNOTATION_GONE = "That highlight or note is no longer there.";
 
-export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, firstReadMs = FIRST_READ_TIMEOUT_MS }: ReaderScreenProps) {
+export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, onLocked, firstReadMs = FIRST_READ_TIMEOUT_MS, folderGone = false, openAgain = 0 }: ReaderScreenProps) {
   // R470 b: a look makes nothing — every making path sees a read-only reader with no file of the source.
   const assetId = look ? undefined : storedAssetId;
   const readOnly = libraryReadOnly || look !== undefined;
@@ -278,6 +303,47 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
     b === prevButton.current ? nextButton.current : b === nextButton.current ? prevButton.current : b === zoomOutButton.current ? zoomInButton.current : b === zoomInButton.current ? zoomOutButton.current : null;
   const apiRef = useRef(api);
   apiRef.current = api;
+  /** FR-795: whether the folder is said gone now, and the parts of the file waiting for the library to be open again. */
+  const goneRef = useRef(folderGone);
+  goneRef.current = folderGone;
+  const waitingForFolder = useRef(new Set<() => void>());
+  const openAgainSeen = useRef(openAgain);
+  /** The adoption heard last (second fix round, point 3): a part remembers it when it is sent. */
+  const openAgainNow = useRef(openAgain);
+  openAgainNow.current = openAgain;
+  /** FR-795 (fix round, point 4): the annotation list shown now was refused LIBRARY_OFFLINE (the folder gone). */
+  const listRefusedOffline = useRef(false);
+  useEffect(() => {
+    if (openAgainSeen.current === openAgain) return;
+    openAgainSeen.current = openAgain;
+    const waiting = [...waitingForFolder.current];
+    waitingForFolder.current.clear();
+    for (const w of waiting) w();
+    // The list refused while the folder was gone is asked for again by itself; its "Try again" stays for any other failure.
+    if (listRefusedOffline.current) {
+      listRefusedOffline.current = false;
+      setAnnotationsError(undefined);
+      setListAttempt((n) => n + 1);
+    }
+  }, [openAgain]);
+  /** Settles at the next `openAgain` (the library open again); rejects (AbortError) if `signal` aborts first (the document ended). */
+  const folderBack = useCallback(
+    (signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) return reject(new DOMException("The document ended.", "AbortError"));
+        const back = () => {
+          signal?.removeEventListener("abort", stop);
+          resolve();
+        };
+        const stop = () => {
+          waitingForFolder.current.delete(back);
+          reject(new DOMException("The document ended.", "AbortError"));
+        };
+        waitingForFolder.current.add(back);
+        signal?.addEventListener("abort", stop, { once: true });
+      }),
+    [],
+  );
   /** The source's annotations, as listed for the document open now (R8); none before the answer. */
   const [annotations, setAnnotations] = useState<AnnotationRecord[] | undefined>(undefined);
   const [annotationsError, setAnnotationsError] = useState<string | undefined>(undefined);
@@ -296,6 +362,8 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   const [listAttempt, setListAttempt] = useState(0);
   const inDoubt = useRef(onProjectInDoubt);
   inDoubt.current = onProjectInDoubt;
+  const lockedSaid = useRef(onLocked);
+  lockedSaid.current = onLocked;
 
   // Task R12: a search's words and an annotation to open at, held only until the list is in (the words
   // are dropped as soon as they have been matched, and with the document), and what they led to.
@@ -320,11 +388,33 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
     }
   }, []);
 
+  /**
+   * FR-795 (fix round, I2 ii): the text of the note being written while it differs from what is saved (NoteDraftKeeper),
+   * and that text once the document failed with it open: shown, read-only, in the failure view. Never for a locked
+   * project; dropped once a document has opened again and with the screen (the reader ended as locked or closed, or
+   * left). Second fix round (point 4): one changed draft per note editor (by its key), each kept and shown; the text
+   * shown is kept until a document has actually opened again, so an "Open again" that fails shows it again.
+   */
+  const draftKept = useRef(new Map<string, string>());
+  const keepDraft = useCallback((editor: string, text: string | undefined) => {
+    if (text === undefined) draftKept.current.delete(editor);
+    else draftKept.current.set(editor, text);
+  }, []);
+  const [unsavedNote, setUnsavedNote] = useState<readonly string[] | undefined>(undefined);
+  useEffect(() => {
+    const kept = draftKept.current;
+    return () => kept.clear();
+  }, []);
+
   const fail = useCallback((s: { state: ReaderStateKind; sentence: string }) => {
+    const drafts = [...draftKept.current.values()];
+    setUnsavedNote((shown) => (s.state === "locked" ? undefined : drafts.length > 0 ? drafts : shown));
+    draftKept.current.clear();
     attempts.current++;
     setPhase({ kind: "failed", ...s, attempt: attempts.current });
     // R487 a: a look whose file is no longer there is ended by whoever holds it (its own sentence, not the source's).
     if (s.state === "missing") lookRef.current?.onGone();
+    if (s.state === "locked") lockedSaid.current?.();
   }, []);
 
   /** A 423 while open (A11): locked, by the same path as a refused range (A7, A9): destroyed at once, never reused. */
@@ -356,7 +446,36 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       // FR-756: while the document opens ("Opening the PDF…"), each part asked for is given up if its answer has not
       // BEGUN within the limit; one whose answer has begun is never cut (a large file may arrive slowly). Once open, no limit.
       let opening = true;
-      const range = (start: number, end: number, signal?: AbortSignal) => (opening ? answerWithin((s, answered) => ask(start, end, s, answered), firstReadMs, signal) : ask(start, end, signal));
+      // FR-795 (R796 ruling 21): once open, a part refused LIBRARY_OFFLINE while the folder is said gone waits until the
+      // library is open again (the adoption's state), then is asked for again; pdf.js meanwhile only waits (a page that
+      // needs it stays an empty box). Any other failure, or that refusal with the folder not said gone, fails the range.
+      // A part that has waited once and is refused so again (a folder that comes and goes) waits again, whatever the
+      // folder is said to be at that moment (fix round, I2 i); nothing is asked meanwhile.
+      // Second fix round (point 3): a refusal may arrive late, after the frames that say the folder is back. Each request
+      // remembers whether the folder was said gone when it was SENT, and the adoption heard last then. Its refusal is not
+      // a failure if it was sent while gone or before the latest adoption: with an adoption heard since it was sent, it is
+      // asked for again at once, ONCE; otherwise (or refused again) it waits for the next adoption. No spin.
+      const askOpen = async (start: number, end: number, signal?: AbortSignal) => {
+        let waited = false;
+        let askedAgain = false;
+        for (;;) {
+          const sentGone = goneRef.current;
+          const sentAt = openAgainNow.current;
+          try {
+            return await ask(start, end, signal);
+          } catch (e) {
+            const adoptedSince = openAgainNow.current !== sentAt;
+            if (!isLibraryOffline(e) || !(waited || askedAgain || sentGone || adoptedSince || goneRef.current) || signal?.aborted) throw e;
+            if (adoptedSince && !askedAgain) {
+              askedAgain = true;
+              continue;
+            }
+            waited = true;
+            await folderBack(signal);
+          }
+        }
+      };
+      const range = (start: number, end: number, signal?: AbortSignal) => (opening ? answerWithin((s, answered) => ask(start, end, s, answered), firstReadMs, signal) : askOpen(start, end, signal));
       const g = ++gen.current;
       abort.current?.abort();
       close();
@@ -385,6 +504,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
         setPage(1);
         setDraft("1");
         focusTo.current = "area";
+        setUnsavedNote(undefined);
         setPhase({ kind: "open", handle });
         // A7: the document failing ends it here: destroyed at once, never reused, its sentence shown.
         void handle.failed.then((e) => {
@@ -398,7 +518,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
         fail(stateOf(err, lastRangeError));
       }
     },
-    [assetId, projectId, sourceId, close, fail, firstReadMs],
+    [assetId, projectId, sourceId, close, fail, firstReadMs, folderBack],
   );
 
   // Letting go of the document (the screen goes, the file changes) happens in a LAYOUT effect's
@@ -455,6 +575,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   // aborted, and a late answer dropped, when the document ends or the list is asked for again.
   useEffect(() => {
     // R470 b: a look asks nothing of the source's annotations.
+    listRefusedOffline.current = false;
     if (!handle || lookRef.current) return;
     let on = true;
     const ac = new AbortController();
@@ -479,6 +600,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
           return;
         }
         if (e instanceof ApiClientError && e.status === 404) inDoubt.current?.();
+        listRefusedOffline.current = isLibraryOffline(e);
         setAnnotationsError(e instanceof Error && e.message ? e.message : "The library service did not answer.");
       });
     return () => {
@@ -892,6 +1014,15 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       <div className="ao-reader-page-screen">
         <ReaderStateView key={phase.attempt} heading={heading} sentence={phase.sentence} focus>
           {phase.state === "missing" && availability && <AvailabilityMark availability={availability} />}
+          {/* Second fix round (point 4): the unsaved text comes before the way on, in reading and tab order. */}
+          {unsavedNote !== undefined && (
+            <>
+              <p id={`${id}-unsaved`}>{UNSAVED_NOTE}</p>
+              {unsavedNote.map((text, i) => (
+                <textarea key={i} readOnly aria-labelledby={`${id}-unsaved`} dir="auto" rows={4} value={text} />
+              ))}
+            </>
+          )}
           {asksPassword ? (
             <form onSubmit={submitPassword}>
               <label htmlFor={`${id}-password`}>
@@ -925,6 +1056,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   const label = handle.pageLabels?.[page - 1];
   const pct = `${Math.round(scale * 100)}%`;
   return (
+    <NoteDraftKeeper.Provider value={keepDraft}>
     <div className="ao-reader-page-screen">
       {libraryReadOnly && !look && (
         <p role="note" className="ao-reader-notice">
@@ -1063,5 +1195,6 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
         )}
       </div>
     </div>
+    </NoteDraftKeeper.Provider>
   );
 }

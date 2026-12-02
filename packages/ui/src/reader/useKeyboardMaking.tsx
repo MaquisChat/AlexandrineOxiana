@@ -765,7 +765,7 @@ export function useKeyboardMaking(o: KeyboardMakingOptions) {
     panel = (
       <section ref={noteRoot} className="ao-reader-note" aria-label={`Note on page ${note.page}`}>
         <p className="ao-reader-note__where">{where}</p>
-        <NoteEditor key={note.seq} saved="" pending={notePending} onSave={(text) => void saveNote(text)} onAbandon={abandonNote} onBusy={() => say(NOTE_BUSY)} onDraft={(_text, dirty) => setNoteDirty(dirty)} />
+        <NoteEditor key={note.seq} saved="" pending={notePending} readOnlyReasonId={readOnly ? `${id}-ro` : undefined} onSave={(text) => void saveNote(text)} onAbandon={abandonNote} onBusy={() => say(NOTE_BUSY)} onDraft={(_text, dirty) => setNoteDirty(dirty)} />
         <button type="button" aria-pressed={placing} aria-disabled={notePending || undefined} onClick={togglePlacing}>
           Place by clicking
         </button>

@@ -65,6 +65,7 @@ import {
   readFullData,
   recoveryCodeUnshown,
   unlockProject,
+  unlockProjectWithKey,
   type CreateProjectInput,
 } from "./projects.js";
 import {
@@ -242,6 +243,15 @@ export class Repo {
   async unlockProject(projectId: string, passphraseOrRecovery: string, lockAsksAtRequest?: number): Promise<void> {
     await unlockProject(this.core, projectId, passphraseOrRecovery, lockAsksAtRequest);
     // Work that waited for the key (e.g. sealed backups the backups manifest could not read, R94).
+    for (const h of unlockHooks) await h(this, projectId).catch(() => {});
+  }
+  /**
+   * R796 (ruling 16): unlocks with a key carried over the reopen of a library whose folder was gone, checked against
+   * the project as it is on disk now (`CarriedKeyDoesNotFitError` otherwise); everything an unlock starts follows, as
+   * after `unlockProject`. The caller's buffer is neither zeroed nor kept.
+   */
+  async unlockProjectWithKey(projectId: string, keyId: string, key: Uint8Array, lockAsksAtRequest?: number): Promise<void> {
+    await unlockProjectWithKey(this.core, projectId, keyId, key, lockAsksAtRequest);
     for (const h of unlockHooks) await h(this, projectId).catch(() => {});
   }
   /**

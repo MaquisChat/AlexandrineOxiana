@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { LOOKUP_WAITING_TEXT, attachClosedSentence } from "@ao/shared";
 import { CURRENT_RW, libraryHandlers, PROJECTS, server, SOURCES, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
@@ -342,6 +342,48 @@ describe("Library screen", () => {
     expect((screen.getByRole("button", { name: "New collection" }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "New tag" }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "Rename tag to read" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  // FR-795 (R776 point 2): while the library's folder is gone (read-only, reason "offline") the drop zone says why in
+  // words that are true for a renamed folder too; nothing waits to be attached.
+  it("while the library's folder is gone (offline) the drop zone says nothing can be attached until the folder is back", async () => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "offline" };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByText("Ethnography at Work");
+    const zone = screen.getByRole("region", { name: /attach files/i });
+    await waitFor(() => expect(zone.textContent).toContain("Nothing can be attached until the library's folder is back."));
+    expect(zone.getAttribute("aria-disabled")).toBe("true");
+    expect(zone.textContent).not.toContain("offline");
+    expect(document.body.textContent).not.toContain("attaching waits");
+  });
+
+  // FR-795 (R759 ruling 6, R776 point 5): while the library's folder is gone the notice on every screen says it; this
+  // screen shows no "Offline —" banner, and its edits are off as for any read-only library.
+  it("while the library's folder is gone (offline): no Offline banner; edits disabled as for any read-only library", async () => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "offline" };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByText("Ethnography at Work");
+    await waitFor(() => expect(screen.getByRole("region", { name: /attach files/i }).getAttribute("aria-disabled")).toBe("true"));
+    expect((screen.getByRole("button", { name: "Attach files…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New collection" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New tag" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Rename tag to read" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New project" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("Offline —");
+    expect(document.body.textContent).not.toContain("reconnecting when");
+    for (const status of screen.queryAllByRole("status")) expect(status.textContent).not.toMatch(/offline|Read-only/i);
+  });
+
+  it.each(["not-writable", "locked-by-other-device"])("the other read-only reasons keep their drop zone sentence (%s)", async (reason) => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: reason };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByText("Ethnography at Work");
+    const zone = screen.getByRole("region", { name: /attach files/i });
+    await waitFor(() => expect(zone.textContent).toContain("This library is read-only."));
+    expect(zone.textContent).not.toContain("folder is back");
   });
 
   it("the library state event's warnings appear in plain language", async () => {
@@ -927,5 +969,135 @@ describe("FR-762: under strict mode (mounted, cleaned up, mounted again) the scr
     const dialog = await screen.findByRole("dialog", { name: "New project" });
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(await within(nav).findByRole("button", { name: /Field diary/ })).toBeTruthy();
+  });
+});
+
+/**
+ * FR-795 (fix round, the review's Minor 6): "Lock project" while the library's folder is gone. The service accepts a lock
+ * of a project whose key it keeps, and refuses every read 503 LIBRARY_OFFLINE (S6) until the library is open again.
+ */
+describe("FR-795: Lock project while the library's folder is gone", () => {
+  const S6 = "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.";
+  const GONE = { open: true, ...CURRENT_RW, mode: "read-only", readOnlyReason: "offline", integrityWarnings: [], projectWarnings: {}, libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };
+
+  /** The screen's /events: frames sent by the test, as the service sends them. */
+  function stream() {
+    const enc = new TextEncoder();
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const queued: string[] = [];
+    const send = (type: string, data: unknown) => {
+      const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+      if (ctrl) ctrl.enqueue(enc.encode(frame));
+      else queued.push(frame);
+    };
+    send("library.state", { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: {} });
+    const handler = http.get(url("/events"), () =>
+      new HttpResponse(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            ctrl = c;
+            for (const f of queued.splice(0)) c.enqueue(enc.encode(f));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    );
+    return { send, handler };
+  }
+
+  /** The service: reads refused S6 while `gone`, each refused read counted; the lock answered after `holdLock` is released. */
+  function serve(o: { holdLock?: Promise<void> } = {}) {
+    const events = stream();
+    const seen = { gone: false, refused: [] as string[], locks: 0 };
+    const refuse = ({ request }: { request: Request }) => {
+      if (!seen.gone) return undefined;
+      seen.refused.push(new URL(request.url).pathname);
+      return serviceError(503, "LIBRARY_OFFLINE", S6);
+    };
+    server.use(
+      events.handler,
+      http.get(url("/projects"), refuse),
+      http.get(url("/projects/:id/*"), refuse),
+      http.post(url("/projects/:id/unlock"), () => HttpResponse.json({ unlocked: true })),
+      http.post(url("/projects/:id/lock"), async () => {
+        seen.locks++;
+        await o.holdLock;
+        return HttpResponse.json({ unlocked: false });
+      }),
+      ...libraryHandlers(),
+    );
+    return { events, seen };
+  }
+
+  async function unlockClinic(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    await user.type(await screen.findByLabelText("Passphrase or recovery code"), "pw");
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+  }
+  const flush = () => act(async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  });
+
+  it("a lock accepted while the folder is said gone shows the project locked, reads nothing again and shows no error", async () => {
+    const svc = serve();
+    const user = userEvent.setup();
+    renderLibrary();
+    await unlockClinic(user);
+    svc.seen.gone = true;
+    svc.events.send("library.state", GONE);
+    expect(await screen.findByText("Nothing can be attached until the library's folder is back.")).toBeTruthy();
+    await flush();
+    const before = svc.seen.refused.length;
+    await user.click(screen.getByRole("button", { name: "Lock project" }));
+    expect(await screen.findByLabelText("Passphrase or recovery code")).toBeTruthy();
+    await flush();
+    await flush();
+    expect(svc.seen.locks).toBe(1);
+    expect(svc.seen.refused.slice(before)).toEqual([]);
+    expect(screen.queryByText(S6)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    const clinic = within(screen.getByRole("navigation", { name: "Projects" })).getByRole("button", { name: /Clinic interviews/ });
+    expect(clinic.textContent).toMatch(/Locked/);
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+  });
+
+  it("a double click on Lock project sends one request", async () => {
+    let release = () => {};
+    const holdLock = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    const svc = serve({ holdLock });
+    const user = userEvent.setup();
+    renderLibrary();
+    await unlockClinic(user);
+    await user.dblClick(screen.getByRole("button", { name: "Lock project" }));
+    await flush();
+    release();
+    expect(await screen.findByLabelText("Passphrase or recovery code")).toBeTruthy();
+    expect(svc.seen.locks).toBe(1);
+  });
+
+  it.each([
+    ["the library's state", "library.state", GONE],
+    ["the folder's own frame", "source.wait", { libraryFolder: GONE.libraryFolder }],
+  ])("projectsLocked in %s marks the unlocked encrypted projects locked: Lock project is no longer offered", async (_what, type, data) => {
+    const svc = serve();
+    const user = userEvent.setup();
+    renderLibrary();
+    await unlockClinic(user);
+    svc.seen.gone = true;
+    svc.events.send(type, data);
+    await flush();
+    expect(screen.getByRole("button", { name: "Lock project" })).toBeTruthy();
+    const locked = { ...GONE.libraryFolder, projectsKept: undefined, projectsLocked: true };
+    svc.events.send(type, type === "source.wait" ? { libraryFolder: locked } : { ...GONE, libraryFolder: locked });
+    expect(await screen.findByLabelText("Passphrase or recovery code")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+    expect(screen.queryByText("Ethnography at Work")).toBeNull();
+    const nav = screen.getByRole("navigation", { name: "Projects" });
+    expect(within(nav).getByRole("button", { name: /Clinic interviews/ }).textContent).toMatch(/Locked/);
+    // A plain project is not touched.
+    expect(within(nav).getByRole("button", { name: /Dissertation/ }).textContent).not.toMatch(/Locked/);
+    expect(svc.seen.locks).toBe(0);
   });
 });

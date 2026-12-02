@@ -70,9 +70,10 @@ const CODE_TEXT: Record<string, string> = {
  */
 export function errorText(err: unknown): string {
   if (err instanceof ApiClientError) {
-    const lead = unavailableInOwnWords(err) ? undefined : CODE_TEXT[err.code];
-    const reason = reasonForPeople(err);
     const message = messageOf(err);
+    // FR-795 (R776): a LIBRARY_OFFLINE with a message (the folder gone, S6; "No library is open.") is said in it alone.
+    const lead = unavailableInOwnWords(err) || (err.code === "LIBRARY_OFFLINE" && message) ? undefined : CODE_TEXT[err.code];
+    const reason = reasonForPeople(err);
     const parts = [lead, message === lead ? undefined : message, reason ? `(${reason})` : undefined];
     return parts.filter(Boolean).join(" ");
   }
