@@ -78,6 +78,10 @@ export type ShownState = BatchState | "interrupted";
  * Task Z6: `zotero-conflict` an item whose only change was to put fields in conflict (changed in Zotero AND here):
  * Zotero's value recorded as evidence beside the researcher's, the field marked, the review queue told; nothing of
  * the researcher's replaced. (An item that also took in other changes is `updated`, with `conflictsQueued`.)
+ * FR-800 (R781): `container-read` supersedes the `failed` line of a container (`isUnderContainer`) that a resumed run
+ * read when it tried it again: not a failure, and not an item (its files or records are the items, each with its own
+ * line). A build before it reads such a line as an item of no known outcome (counted in `items` only, as its `failed`
+ * line was, and no longer as failed); it never tries it again (only `failed` lines are).
  */
 export type ItemOutcome =
   | "created"
@@ -92,7 +96,8 @@ export type ItemOutcome =
   | "zotero-gone"
   | "zotero-gone-unmarked"
   | "zotero-back"
-  | "zotero-conflict";
+  | "zotero-conflict"
+  | "container-read";
 
 export interface JournalEntry {
   key: string;
@@ -380,6 +385,19 @@ export function readColKeys(raw: unknown, cols: string[][] | undefined): string[
   return out;
 }
 
+/**
+ * FR-800 (R781): whether `key` is an item of the container `container`, a key whose `failed` line can stand for a whole
+ * container: an archive (`a.zip`, its files `a.zip!/…`); a whole export file or library folder read as one
+ * (`<identity>#`, its records `<identity>#…`: BibTeX, RIS, CSL-JSON, Zotero RDF, Calibre); the local Zotero library
+ * (`zotero:`, its items `zotero:…`); the Zotero Web scan (`zotero-web:`, its items `zotero:…`).
+ */
+export function isUnderContainer(container: string, key: string): boolean {
+  if (key === container) return false;
+  if (container === "zotero-web:") return key.startsWith("zotero:") && key.length > "zotero:".length;
+  if (container === "zotero:" || container.endsWith("#")) return key.startsWith(container);
+  return key.startsWith(`${container}!/`);
+}
+
 /** The newest journal line per key (a later review decision supersedes the run's outcome). */
 export function latestByKey(entries: JournalEntry[]): Map<string, JournalEntry> {
   const m = new Map<string, JournalEntry>();
@@ -438,6 +456,8 @@ export function countOutcomes(latest: Iterable<JournalEntry>): {
       c.goneNotMarked++;
       continue;
     }
+    // FR-800: a container read on its retry is neither a failure nor an item (its items have lines of their own).
+    if (e.outcome === "container-read") continue;
     c.items++;
     if (e.outcome === "zotero-back") {
       c.backInZotero++;

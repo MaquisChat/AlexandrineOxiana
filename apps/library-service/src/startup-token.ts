@@ -34,6 +34,8 @@
  *    always required, and the characters a bearer token may carry: auth.ts bearerOf).
  */
 import type { Readable } from "node:stream";
+import { DeviceIdUnreadableError } from "@ao/library";
+import { errorLogFields } from "./errors.js";
 
 /** How long the service waits for its token on standard input before it refuses to start. */
 export const TOKEN_STDIN_TIMEOUT_MS = 10_000;
@@ -265,4 +267,50 @@ export function onInputLines(input: Readable, onLine: (line: string) => void, on
 export function startupErrorMessage(err: unknown, token: string | undefined): string {
   const message = err instanceof Error ? err.message : String(err);
   return token ? message.split(token).join("[token]") : message;
+}
+
+/** How each line the service writes on its error stream when it cannot start begins (the shell reads it: service.rs). */
+export const START_FAILED = "The library service could not start:";
+
+/**
+ * FR-802: the start-up refusals the service throws as plain errors, each its own fixed sentence naming only a setting
+ * (main.ts; the test-only switches, honoured only in test mode, R289 a: secrets.ts, zotero-web.ts, downloads.ts,
+ * end-process.ts). Matched whole: a message that differs in any way is not the service's own.
+ */
+const OWN_START_SENTENCES: ReadonlySet<string> = new Set([
+  "AO_SERVICE_PORT must be a port number",
+  "AO_SECRETS may only be set to \u201cmemory\u201d (test mode), so the library service was not started.",
+  "AO_ZOTERO_API_ORIGIN must be exactly http://127.0.0.1:<port> with a port from 1 to 65535 (test mode), so the library service was not started.",
+  "AO_TEST_FREE_BYTES must be a whole number of bytes.",
+  "AO_TEST_FORCE_EXIT_MS must be a whole number of milliseconds, from 1 to 999999.",
+]);
+
+/** The service's own sentence for a failed start, where it has one: never a message from Node or a library. */
+function ownStartSentence(err: unknown): string | undefined {
+  if (!(err instanceof Error)) return undefined;
+  // Their sentences are written in the service and the library themselves, with nothing of the machine in them.
+  if (err instanceof StartupTokenError || err instanceof DeviceIdUnreadableError) return err.message;
+  return Object.getPrototypeOf(err) === Error.prototype && OWN_START_SENTENCES.has(err.message) ? err.message : undefined;
+}
+
+/**
+ * R798 (FR-802): the fixed sentence for a failed start that has no sentence of the service's own, with the error's kind
+ * and its code as `errorLogFields` gives them (e.g. "Error ENOTDIR", or "NotALibraryError" with no code): nothing else
+ * of the error.
+ */
+export const startHelpCode = (kind: string, code?: string): string => `The library service could not start: ${kind}${code ? ` ${code}` : ""}. If you ask for help, give this code.`;
+
+/**
+ * FR-802 (R775, R786, R798): what the service writes on its error stream when it cannot start — only what a log line
+ * may carry, the error's kind and its code (`errorLogFields`). Where the failure has the service's own fixed sentence:
+ * a line with the kind (and code), then that sentence (the token replaced all the same), each beginning with
+ * START_FAILED (the shell shows the last). Otherwise the one fixed sentence `startHelpCode`. A raw message from Node or
+ * a library (which can name a folder, a file or an address) is never written.
+ */
+export function startupFailureText(err: unknown, token: string | undefined): string {
+  const f = errorLogFields(err);
+  const code = f.errCode ?? f.errno;
+  const own = ownStartSentence(err);
+  if (own === undefined) return `${startHelpCode(f.err, code)}\n`;
+  return `${START_FAILED} ${f.err}${code ? ` (${code})` : ""}.\n${START_FAILED} ${startupErrorMessage(own, token)}\n`;
 }

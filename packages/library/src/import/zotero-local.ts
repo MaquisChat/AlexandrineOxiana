@@ -627,6 +627,7 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
     }
     const left = ZOTERO_NOTES.notImported(counts);
     if (left) ctx.note?.(left);
+    ctx.containerRead?.("zotero:"); // FR-800: the library read to its end
   } finally {
     bbtDb?.close();
     db?.close();

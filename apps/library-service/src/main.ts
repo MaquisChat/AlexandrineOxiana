@@ -60,7 +60,7 @@ import { endService, forceExitMsFromEnv } from "./end-process.js";
 import { FolderGrants } from "./folder-grants.js";
 import { inputLineHandler } from "./file-grants.js";
 import { libraryFileHandler } from "./routes/your-library.js";
-import { onInputLines, readStartupToken, startupErrorMessage } from "./startup-token.js";
+import { onInputLines, readStartupToken, startupFailureText } from "./startup-token.js";
 
 /** Exceeds the worst-case graceful close (R99): SUSPEND_TIMEOUT_MS for imports plus closing the rest. */
 export const FORCE_EXIT_MS = 90_000;
@@ -125,6 +125,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  process.stderr.write(`The library service could not start: ${startupErrorMessage(err, knownToken)}\n`);
+  // FR-802: the error's kind and code, and the service's own sentence where it has one; never a raw message.
+  process.stderr.write(startupFailureText(err, knownToken));
   process.exit(1);
 });

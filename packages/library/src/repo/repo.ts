@@ -1059,6 +1059,25 @@ export function authorizeProcessing(repo: Repo, projectId: string, req: MutateRe
 }
 
 /**
+ * Package-internal (Find and acquire, FR-796): whether the project's rules refuse `reqs` now, by the very decision a
+ * governed change makes (`decide`: the rules evaluated at the researcher's time and zone, then the conditions the project
+ * cannot honour — an `encrypt` or `pseudonymize-names` condition on a project that is not encrypted), WITHOUT an audit
+ * entry: nothing is written. A governance file that cannot be read refuses (fail closed).
+ */
+export async function wouldRefuse(repo: Repo, projectId: string, reqs: MutateRequest[]): Promise<boolean> {
+  const core = cores.get(repo)!;
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  try {
+    await decide(core, st, reqs, core.clock().toISOString(), "check", undefined, undefined, true);
+    return false;
+  } catch (err) {
+    if (err instanceof PolicyDeniedError) return true;
+    throw err;
+  }
+}
+
+/**
  * Package-internal (worker client): the project's data key when its files are encrypted at rest,
  * else null. Throws ProjectLockedError for a locked encrypted project.
  */

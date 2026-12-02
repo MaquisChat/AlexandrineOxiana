@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ExifTool } from "exiftool-vendored";
 import { LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, primary, type AuditEvent, type Project, type SourceDraft } from "@ao/core";
 import { FIXTURE_DOI, buildCameraTiff, buildImportFolder, buildPdf, buildZip, type ImportFolderFixture } from "../../../../../tests/fixtures/generate.mjs";
@@ -33,6 +33,8 @@ import { ZOTERO_WEB_FILE_NOTES, resumeZoteroWebImport, startZoteroWebImport, zot
 import { FakeZotero, guardNetwork } from "../../../tests/zotero/fake-zotero.js";
 import { referenceMetadata } from "../refman.js";
 import { ZOTERO_NOTES } from "../zotero-local.js";
+import { calibreAdapter } from "../calibre.js";
+import { buildCalibreLibrary } from "../../../tests/fixtures/refman/calibre.mjs";
 
 const FAST = 2 ** 10;
 const LOOKUP_FIX = join(dirname(fileURLToPath(import.meta.url)), "../../../tests/fixtures/lookup");
@@ -1371,6 +1373,211 @@ describe("review round 1: concurrency and resume (R61)", () => {
       expect((await lines(p)).filter((e) => e.key === "B").map((e) => e.reason)).toEqual(["First reason.", "Second reason."]);
       expect(repo.listSourceIds(p.id)).toHaveLength(2);
     });
+
+    // FR-800 (R781): a failed CONTAINER line (an archive; a whole export, library folder or Zotero Web scan) whose retry
+    // succeeds is superseded by a `container-read` line: no longer a failure, and not an item (its files are the items).
+    describe("FR-800: a container that came in on its retry is no longer counted as failed", () => {
+      const pdfs = async () => ({ x: await buildPdf({ extra: "fr800 archive entry x" }), y: await buildPdf({ extra: "fr800 archive entry y" }), b: await buildPdf({ extra: "fr800 loose file b" }) });
+
+      it("an archive: its retry succeeds — the counts, the report and the record say no failure; a resume after it changes nothing; the undo takes its files' sources away", async () => {
+        const p = await project();
+        const f = await pdfs();
+        const src = await folderWith("fr800-archive", { "a.zip": Buffer.from("not an archive at all"), "b.pdf": f.b });
+        const first = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+        expect(first.counts.failed).toBe(1);
+        expect((await bulk.batchReport(p.id, first.batchId)).failures.map((x) => x.item)).toEqual(["a.zip"]);
+        await writeFile(join(src, "a.zip"), buildZip([{ name: "x.pdf", data: f.x }, { name: "y.pdf", data: f.y }]));
+        await interrupt(p);
+        const again = await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect(again.state).toBe("finished");
+        expect(again.counts).toMatchObject({ failed: 0, items: 3 });
+        expect(again.counts.created + again.counts.needsReview).toBe(3);
+        const report = await bulk.batchReport(p.id, first.batchId);
+        expect(report.failures).toEqual([]);
+        expect(report.counts).toMatchObject({ failed: 0, items: 3 });
+        const rec = JSON.parse(await readFile(join(lib.root, p.folder, "imports", "batch-0001", "batch.json"), "utf8")) as { counts: { failed: number; created: number; needsReview: number } };
+        expect(rec.counts.failed).toBe(0);
+        expect(rec.counts.created + rec.counts.needsReview).toBe(3);
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+        expect(repo.listSourceIds(p.id)).toHaveLength(3);
+        // A resume after the retry: nothing is tried again, nothing is written for the archive.
+        const before = (await lines(p)).length;
+        await interrupt(p);
+        const third = await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect(third.counts).toMatchObject({ failed: 0, items: 3 });
+        expect((await lines(p)).length).toBe(before);
+        expect(repo.listSourceIds(p.id)).toHaveLength(3);
+        // The undo: every source the batch brought in goes, the archive's files' too.
+        await bulk.undoBatch(p.id, first.batchId);
+        expect(repo.listSourceIds(p.id)).toEqual([]);
+      });
+
+      it("an archive whose retry fails again stays failed, with its new line", async () => {
+        const p = await project();
+        const f = await pdfs();
+        const src = await folderWith("fr800-archive-again", { "a.zip": Buffer.from("not an archive at all"), "b.pdf": f.b });
+        const first = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+        await interrupt(p);
+        const again = await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect(again.counts).toMatchObject({ failed: 1, items: 2 });
+        expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([{ item: "a.zip", reason: "The archive could not be read, so it was not imported." }]);
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed", "failed"]);
+      });
+
+      // Minor 3: a container READ on its retry is no failure, even when nothing came out of it.
+      it("an empty archive: read on its retry, its failure is superseded though nothing came out of it", async () => {
+        const p = await project();
+        const f = await pdfs();
+        const src = await folderWith("fr800-empty", { "a.zip": Buffer.from("not an archive at all"), "b.pdf": f.b });
+        const first = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+        expect(first.counts.failed).toBe(1);
+        await writeFile(join(src, "a.zip"), buildZip([]));
+        await interrupt(p);
+        const again = await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect(again.state).toBe("finished");
+        expect(again.counts).toMatchObject({ failed: 0, items: 1 });
+        expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([]);
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+        // Read, it is not tried again at the next resume.
+        const before = (await lines(p)).length;
+        await interrupt(p);
+        await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect((await lines(p)).length).toBe(before);
+        expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      });
+
+      it("an archive inside an archive: the outer one read on its retry is no failure; the inner one is passed by, as archives inside archives are", async () => {
+        const p = await project();
+        const f = await pdfs();
+        const src = await folderWith("fr800-nested", { "a.zip": Buffer.from("not an archive at all"), "b.pdf": f.b });
+        const first = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+        expect(first.counts.failed).toBe(1);
+        await writeFile(join(src, "a.zip"), buildZip([{ name: "inner.zip", data: buildZip([{ name: "x.pdf", data: f.x }]) }]));
+        await interrupt(p);
+        const again = await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect(again.counts).toMatchObject({ failed: 0, items: 1 });
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+        expect((await lines(p)).filter((e) => e.key.startsWith("a.zip!/"))).toEqual([]);
+        expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      });
+
+      it("a stop before the superseding line is written: the next resume tries the archive again, passes its files by and writes the line; nothing comes in twice", async () => {
+        const p = await project();
+        const f = await pdfs();
+        const src = await folderWith("fr800-kill", { "a.zip": Buffer.from("not an archive at all"), "b.pdf": f.b });
+        const first = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+        expect(first.counts.failed).toBe(1);
+        await writeFile(join(src, "a.zip"), buildZip([{ name: "x.pdf", data: f.x }, { name: "y.pdf", data: f.y }]));
+        await interrupt(p);
+        // The process ends once the scan is over: no save of the batch's record (and of its lines) gets through.
+        let scanned = false;
+        const inner = folderAdapter(src);
+        const watched: ImportSourceAdapter = {
+          ...inner,
+          async *scan(signal, ctx) {
+            yield* inner.scan(signal, ctx);
+            scanned = true;
+          },
+        };
+        const mutate = repo.mutate.bind(repo);
+        const spy = vi.spyOn(repo, "mutate").mockImplementation(((pid: string, req: unknown, fn: unknown, opts?: { op?: string }) => {
+          if (scanned && opts?.op === "import.batch.save") return Promise.reject(new Error("the process ended here"));
+          return (mutate as (...a: unknown[]) => Promise<unknown>)(pid, req, fn, opts);
+        }) as typeof repo.mutate);
+        await (await bulk.resumeBatch(p.id, first.batchId, watched)).done.catch(() => undefined);
+        spy.mockRestore();
+        expect(scanned).toBe(true);
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed"]);
+        const made = repo.listSourceIds(p.id).length;
+        expect(made).toBe(3);
+        await interrupt(p);
+        const third = await (await bulk.resumeBatch(p.id, first.batchId, folderAdapter(src))).done;
+        expect(third.state).toBe("finished");
+        expect(third.counts).toMatchObject({ failed: 0, items: 3 });
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+        expect(repo.listSourceIds(p.id)).toHaveLength(made);
+        expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([]);
+      });
+
+      it("an archive that came in partly: the archive is not counted failed, its file that failed is", async () => {
+        const p = await project();
+        let runs = 0;
+        const adapter: ImportSourceAdapter = {
+          kind: "csl-json",
+          location: "synthetic-fr800-partly",
+          async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+            const n = runs++;
+            const items: ScanItem[] =
+              n === 0
+                ? [{ key: "a.zip", files: [], unreadable: "The archive could not be read, so its files were not imported." }, book("C", "Gamma only")]
+                : [book("a.zip!/x", "Ex only"), { key: "a.zip!/y", files: [], unreadable: "This file in the archive was refused." }, book("C", "Gamma only")];
+            for (const it of items) if (!ctx?.skip?.(it.key)) yield it;
+          },
+        };
+        const first = await (await bulk.startBatch(p.id, adapter)).done;
+        await interrupt(p);
+        const again = await (await bulk.resumeBatch(p.id, first.batchId, adapter)).done;
+        expect(again.counts).toMatchObject({ failed: 1, items: 3 });
+        expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([{ item: "a.zip!/y", reason: "This file in the archive was refused." }]);
+        expect((await lines(p)).filter((e) => e.key === "a.zip").map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+      });
+
+      it("a library folder that could not be read (Calibre): read on the retry, it is no longer a failure", async () => {
+        const CGOV = GOV.replace("captureMethods: [manual_upload, refman_import, downloader]", "captureMethods: [manual_upload, refman_import, calibre_import]");
+        const p = await project(CGOV);
+        const dir = join(tmp, "fr800 Calibre Library");
+        await mkdir(dir, { recursive: true });
+        const first = await (await bulk.startBatch(p.id, calibreAdapter(dir))).done;
+        expect(first.counts).toMatchObject({ failed: 1, items: 1 });
+        const failedKey = (await lines(p)).find((e) => e.outcome === "failed")!.key;
+        expect(failedKey.endsWith("#")).toBe(true);
+        buildCalibreLibrary(dir, { pdf: await buildPdf({ extra: "fr800 calibre one" }), epub: await buildPdf({ extra: "fr800 calibre two" }) });
+        await interrupt(p);
+        const again = await (await bulk.resumeBatch(p.id, first.batchId, calibreAdapter(dir))).done;
+        expect(again.counts.failed).toBe(0);
+        expect(again.counts.items).toBeGreaterThan(0);
+        expect(again.counts.items).toBe(again.counts.created + again.counts.needsReview);
+        expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([]);
+        expect((await lines(p)).filter((e) => e.key === failedKey).map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+      });
+
+      it("a journal written before (a failed container, then lines under it, and no superseding line) reads as it did", async () => {
+        const { countOutcomes, latestByKey } = await import("./batch.js");
+        const old = [
+          { key: "a.zip", outcome: "failed", reason: "The archive could not be read, so its files were not imported." },
+          { key: "a.zip!/x.pdf", outcome: "created", sourceId: "s1" },
+          { key: "zotero-web:", outcome: "failed", reason: "x" },
+          { key: "zotero:ABCD1234", outcome: "created", sourceId: "s2" },
+        ];
+        expect(countOutcomes(latestByKey(old).values())).toMatchObject({ failed: 2, created: 2, items: 4 });
+        // The superseding line: the container is neither a failure nor an item.
+        expect(countOutcomes(latestByKey([...old, { key: "a.zip", outcome: "container-read" }]).values())).toMatchObject({ failed: 1, created: 2, items: 3 });
+      });
+
+      it("which keys are under a container", async () => {
+        const { isUnderContainer } = await import("./batch.js");
+        const yes: Array<[string, string]> = [
+          ["a.zip", "a.zip!/x.pdf"],
+          ["sub/a.zip", "sub/a.zip!/d/y.pdf"],
+          ["abc123#", "abc123#quill1999"],
+          ["abc123#", "abc123#book-7"],
+          ["zotero:", "zotero:ABCD1234"],
+          ["zotero-web:", "zotero:ABCD1234"],
+        ];
+        const no: Array<[string, string]> = [
+          ["a.zip", "a.zip"],
+          ["a.zip", "a.zip2!/x.pdf"],
+          ["a.zip", "b.zip!/x.pdf"],
+          ["B", "C"],
+          ["abc123#", "abc124#x"],
+          ["zotero-web:", "zotero:"],
+          ["zotero-web:", "zotero-web:"],
+          ["zotero:", "zotero-web:"],
+        ];
+        for (const [c, k] of yes) expect(isUnderContainer(c, k), `${c} ${k}`).toBe(true);
+        for (const [c, k] of no) expect(isUnderContainer(c, k), `${c} ${k}`).toBe(false);
+      });
+    });
   });
 
   it("a file dropped into the project during a paused batch is a duplicate when the batch goes on", async () => {
@@ -1980,6 +2187,25 @@ processing:
     for (let i = 1; i < seen.length; i++) expect(seen[i]![0]).toBeGreaterThanOrEqual(seen[i - 1]![0]);
     expect(seen.at(-1)![0]).toBe(n);
   };
+
+  it("FR-800 (R781): the Web scan as a whole failed (a refused key), then read on the resume: no longer a failure, its items in", async () => {
+    const p = await project(ZGOV);
+    for (const t of ["One", "Two"]) await addWithFile(t);
+    await setSecret("zotero-api-key", "a-key-zotero-refuses-0123456789");
+    const first = await (await startZoteroWebImport(deps(), p.id, web())).done;
+    expect(first.counts).toMatchObject({ failed: 1, items: 1 });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    await setSecret("zotero-api-key", z.key);
+    const recPath = batchJson(p, 1);
+    await writeFile(recPath, JSON.stringify({ ...(JSON.parse(await readFile(recPath, "utf8")) as object), state: "running" }));
+    const again = await (await resumeZoteroWebImport(deps(), p.id, first.batchId)).done;
+    expect(again.state).toBe("finished");
+    expect(again.counts).toMatchObject({ failed: 0, items: 2 });
+    expect((await bulk.batchReport(p.id, first.batchId)).failures).toEqual([]);
+    const journal = (await readFile(join(lib.root, p.folder, "imports", "batch-0001", "journal.jsonl"), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as { key: string; outcome: string });
+    expect(journal.filter((e) => e.key === "zotero-web:").map((e) => e.outcome)).toEqual(["failed", "container-read"]);
+    expect(repo.listSourceIds(p.id)).toHaveLength(2);
+  });
 
   it("R426 a: a resumed full Web batch counts the whole batch: total 6 throughout, done never goes down and ends at 6", async () => {
     const p = await project(ZGOV);

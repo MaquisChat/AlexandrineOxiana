@@ -242,16 +242,16 @@ const project = async (encrypted = false): Promise<Project> =>
 type Seams = Partial<Omit<WatchDeps, "repo" | "http" | "lib" | "onEvent" | "onStatus">>;
 function start(
   p: Project,
-  opts: Seams & { dir?: string; recursive?: boolean; watchId?: string; collectionId?: string } = {},
+  opts: Seams & { dir?: string; recursive?: boolean; watchId?: string; collectionId?: string; onStatusAt?: (s: WatchStatus) => void } = {},
 ): { w: FolderWatch; events: WatchEvent[]; statuses: Array<WatchStatus & { at: number }> } {
   const events: WatchEvent[] = [];
   const statuses: Array<WatchStatus & { at: number }> = [];
-  const { dir, recursive, watchId, collectionId, ...seams } = opts;
+  const { dir, recursive, watchId, collectionId, onStatusAt, ...seams } = opts;
   // (A folder holding the library, or inside it, is refused; the library itself changes, so it is not checked.)
   const d = dir ?? inbox;
   if (!lib.root.startsWith(d) && !d.startsWith(lib.root)) watchedDirs.add(d);
   const w = watchFolder(
-    { repo, http, lib, onEvent: (e) => events.push(e), onStatus: (s) => statuses.push({ ...structuredClone(s), at: Date.now() }), fetchContent: countingFetch, ...seams },
+    { repo, http, lib, onEvent: (e) => events.push(e), onStatus: onStatusAt ?? ((s) => statuses.push({ ...structuredClone(s), at: Date.now() })), fetchContent: countingFetch, ...seams },
     p.id,
     dir ?? inbox,
     { ...(recursive ? { recursive: true } : {}), ...(collectionId ? { collectionId } : {}) },
@@ -294,6 +294,31 @@ const quickAttach = (): Attach & { paths: string[] } => {
     attachFiles: async (_p, ps) => ps.map((path) => (paths.push(path), { path, outcome: "created" as const, sourceId: `s${paths.length}` })),
   };
 };
+
+/** FR-801: the status pushes' clock and timers, moved by the test alone (`statusClock`). */
+class PushClock {
+  static readonly START = 1_750_000_000_000;
+  private t = PushClock.START;
+  private seq = 0;
+  readonly pending = new Map<number, { fn: () => void; at: number }>();
+  now = (): number => this.t;
+  setTimeout = (fn: () => void, ms: number): unknown => {
+    const id = ++this.seq;
+    this.pending.set(id, { fn, at: this.t + Math.max(0, ms) });
+    return id;
+  };
+  clearTimeout = (h: unknown): void => {
+    this.pending.delete(h as number);
+  };
+  advance(ms: number): void {
+    this.t += ms;
+    for (const [id, x] of [...this.pending].sort((a, b) => a[1].at - b[1].at)) {
+      if (x.at > this.t || !this.pending.has(id)) continue;
+      this.pending.delete(id);
+      x.fn();
+    }
+  }
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 15_000): Promise<void> {
@@ -839,15 +864,27 @@ describe("cloud-drive folders: the engine reads nothing it may not (Task W2)", (
   });
 
   it("status is coalesced to one per second during a burst of 2,000 files", async () => {
+    // FR-801: the pushes' clock and timers are the test's (`statusClock`), so what is asserted does not rest on how
+    // fast a loaded machine runs: the clock moves 100 ms at each look of the wait, and only then; the last change is
+    // pushed when the clock has moved one interval past the last push, and that push is awaited, never slept for.
+    const clock = new PushClock();
     const p = await project();
-    const { w, statuses } = start(p, { stabilityMs: 200, pollMs: 100, attach: quickAttach() });
+    const statuses: Array<WatchStatus & { at: number }> = [];
+    const { w } = start(p, { stabilityMs: 200, pollMs: 100, attach: quickAttach(), statusClock: clock, onStatusAt: (s) => statuses.push({ ...structuredClone(s), at: clock.now() }) });
     await w.ready;
+    // FR-801: the start's listing of the (empty) folder is over before the burst. A listing still under way while the
+    // burst's files come in ends by forgetting those it did not list (they came in after it): seen here as the wait
+    // for 2,000 that never ended. That is the engine's own matter (reported with FR-801), not this test's.
+    await until(() => !w.status().scanning);
     await Promise.all(Array.from({ length: 2000 }, (_, i) => writeFile(join(inbox, `f${String(i).padStart(4, "0")}.txt`), `file ${i}`)));
-    await until(() => w.status().counts.cameIn === 2000, 60_000);
-    await sleep(WATCH_STATUS_INTERVAL_MS + 300);
-    expect(statuses.at(-1)!.counts.cameIn).toBe(2000); // the last change is pushed too
+    await until(() => (clock.advance(100), w.status().counts.cameIn === 2000), 60_000);
+    // The engine at rest (every file decided): one interval later, the last change is pushed too.
+    await until(() => w.status().counts.waiting === 0);
+    clock.advance(WATCH_STATUS_INTERVAL_MS);
+    expect(statuses.at(-1)!.counts.cameIn).toBe(2000);
+    expect(clock.pending.size).toBe(0);
     for (let i = 1; i < statuses.length; i++) {
-      if (statuses[i]!.state === statuses[i - 1]!.state) expect(statuses[i]!.at - statuses[i - 1]!.at).toBeGreaterThanOrEqual(WATCH_STATUS_INTERVAL_MS - 5);
+      if (statuses[i]!.state === statuses[i - 1]!.state) expect(statuses[i]!.at - statuses[i - 1]!.at).toBeGreaterThanOrEqual(WATCH_STATUS_INTERVAL_MS);
     }
   }, 90_000);
 
@@ -2283,6 +2320,134 @@ describe("the register: where a source came from, and what happened to its file 
     expect(opened(join(inbox, "new.pdf"))).toEqual([]);
     expect(JSON.stringify(w.status())).not.toContain(tmp);
   }, 30_000);
+
+  // FR-805: a file that comes in while a listing is under way (after its folder was listed, before the listing ends) is
+  // counted as found by that listing: its record stays, it is not noted "gone", and it cannot count towards "most files
+  // disappeared". The listing is made slow as a big tree or a cloud drive makes it: its subfolders answer slowly.
+  describe("FR-805: a file that comes in during a listing is found by that listing", () => {
+    const SUBFOLDERS = 300;
+    /** `n` empty subfolders: the listing's work after the folder itself. */
+    async function tree(n = SUBFOLDERS): Promise<void> {
+      for (let i = 0; i < n; i++) await mkdir(join(inbox, `sub-${String(i).padStart(3, "0")}`));
+    }
+    /**
+     * The folder's listing, made slow: each subfolder answers 100 ms late while `slow()` holds (a slow disk), at once
+     * after. `first` runs at the first subfolder's listing — the folder itself has been listed by then.
+     */
+    function slowListing(real: string, slow: () => boolean, first: () => Promise<void>) {
+      let firstDone: Promise<void> | undefined;
+      return async (d: string) => {
+        if (d !== real) {
+          await (firstDone ??= first());
+          if (slow()) await sleep(100);
+        }
+        return fsp.readdir(d, { withFileTypes: true });
+      };
+    }
+    const imported = (events: WatchEvent[]) => events.filter((e) => e.kind === "imported").length;
+
+    it("one file comes in during a slow listing: in the library and counted when the listing ends", async () => {
+      const p = await project();
+      const wid = newId();
+      await tree();
+      const real = await realpath(inbox);
+      let arrived!: () => void;
+      const written = new Promise<void>((r) => (arrived = r));
+      let events: WatchEvent[] = [];
+      const readdirS = slowListing(real, () => imported(events) < 1, async () => {
+        await writeFile(join(inbox, "x.pdf"), await buildPdf({ title: "Saved during the listing", extra: "fr805-x" }));
+        arrived();
+      });
+      const s = start(p, { ...W3, watchId: wid, recursive: true, fs: { readdir: readdirS } });
+      events = s.events;
+      await s.w.ready;
+      await written;
+      await until(() => imported(events) === 1, 30_000);
+      await until(() => !s.w.status().scanning, 60_000);
+      expect(s.w.status().counts).toMatchObject({ cameIn: 1, gone: 0 });
+      expect(s.w.status().reason).toBeUndefined();
+      await s.w.stop();
+      expect((await regOf(p, wid)).get("x.pdf")?.state).toBe("in-library");
+    }, 120_000);
+
+    it("a burst of 30 files during the listing of a folder that had 10: no stop, all of them in", async () => {
+      const p = await project();
+      const wid = newId();
+      await tree();
+      const pdfs = await Promise.all(Array.from({ length: 30 }, (_, i) => buildPdf({ title: `Burst ${i}`, extra: `fr805-burst-${i}` })));
+      for (let i = 0; i < 10; i++) await writeFile(join(inbox, `before-${i}.pdf`), await buildPdf({ title: `Before ${i}`, extra: `fr805-before-${i}` }));
+      const real = await realpath(inbox);
+      let events: WatchEvent[] = [];
+      const readdirS = slowListing(real, () => imported(events) < 40, async () => {
+        for (let i = 0; i < 30; i++) await writeFile(join(inbox, `burst-${String(i).padStart(2, "0")}.pdf`), pdfs[i]!);
+      });
+      const s = start(p, { ...W3, watchId: wid, recursive: true, fs: { readdir: readdirS } });
+      events = s.events;
+      await s.w.ready;
+      await until(() => imported(events) === 40, 60_000);
+      await until(() => !s.w.status().scanning, 60_000);
+      expect(s.w.status().reason).toBeUndefined();
+      expect(s.w.status().counts).toMatchObject({ cameIn: 40, gone: 0 });
+      await s.w.stop();
+      const reg = [...(await regOf(p, wid)).values()];
+      expect(reg).toHaveLength(40);
+      expect(reg.every((e) => e.state === "in-library")).toBe(true);
+    }, 120_000);
+
+    it("a file that came in and was deleted again during the listing is noted gone at the NEXT listing (the accepted cost)", async () => {
+      const p = await project();
+      const wid = newId();
+      await tree();
+      const real = await realpath(inbox);
+      let deleted = false;
+      let events: WatchEvent[] = [];
+      const readdirS = slowListing(real, () => !deleted, async () => {
+        await writeFile(join(inbox, "brief.pdf"), await buildPdf({ title: "Here a moment", extra: "fr805-brief" }));
+      });
+      const s = start(p, { ...W3, watchId: wid, recursive: true, rescanMs: 1_000, fs: { readdir: readdirS } });
+      events = s.events;
+      await s.w.ready;
+      await until(() => imported(events) === 1, 30_000);
+      await unlink(join(inbox, "brief.pdf"));
+      deleted = true;
+      // The listing under way counted it as found; a later listing finds it gone and notes it so.
+      await untilAsync(async () => (await stateOf(p, wid, "brief.pdf")) === "gone", 60_000);
+      expect(s.w.status().counts).toMatchObject({ cameIn: 0, gone: 1 });
+      expect(s.w.status().reason).toBeUndefined();
+      expect(repo.listSourceIds(p.id)).toHaveLength(1); // the note is a register line only: its source stays
+    }, 120_000);
+
+    it("a file removed before a listing is still noted gone by it", async () => {
+      const p = await project();
+      const wid = newId();
+      for (const n of ["a.pdf", "b.pdf", "c.pdf"]) await writeFile(join(inbox, n), await buildPdf({ title: `File ${n}`, extra: `fr805-${n}` }));
+      const { w, events } = start(p, { ...W3, watchId: wid, rescanMs: 500, watchEvents: false });
+      await w.ready;
+      await until(() => imported(events) === 3 && !w.status().scanning, 30_000);
+      await untilAsync(async () => (await stateOf(p, wid, "c.pdf")) === "in-library");
+      await unlink(join(inbox, "b.pdf"));
+      await untilAsync(async () => (await stateOf(p, wid, "b.pdf")) === "gone", 30_000);
+      expect(w.status().counts).toMatchObject({ cameIn: 2, gone: 1 });
+      expect(w.status().reason).toBeUndefined();
+      expect((await regOf(p, wid)).get("a.pdf")?.state).toBe("in-library");
+    }, 60_000);
+
+    it('"most files disappeared" still stops the watch when the files truly went', async () => {
+      const p = await project();
+      const wid = newId();
+      const names = Array.from({ length: 25 }, (_, i) => `paper-${String(i).padStart(2, "0")}.pdf`);
+      for (const n of names) await writeFile(join(inbox, n), await buildPdf({ title: `Paper ${n}`, extra: `fr805-${n}` }));
+      const { w, events } = start(p, { ...W3, watchId: wid, rescanMs: 500, watchEvents: false });
+      await w.ready;
+      await until(() => imported(events) === 25 && !w.status().scanning, 30_000);
+      await untilAsync(async () => [...(await regOf(p, wid)).values()].filter((e) => e.state === "in-library").length === 25);
+      for (const n of names.slice(0, 20)) await unlink(join(inbox, n));
+      await until(() => w.status().reason === withProvider(WATCH_REASONS.massGone, null), 30_000);
+      expect(w.status().counts.gone).toBe(0);
+      await w.stop();
+      expect([...(await regOf(p, wid)).values()].every((e) => e.state === "in-library")).toBe(true);
+    }, 60_000);
+  });
 });
 
 /** An attach that stores nothing and reads nothing, and answers with well-formed source ids (so the register's lines are written). */

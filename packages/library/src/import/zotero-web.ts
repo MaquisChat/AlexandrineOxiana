@@ -1312,6 +1312,7 @@ async function* scanWeb(
   if (deletedHere) ctx.note?.(ZOTERO_WEB_NOTES.deleted(deletedHere));
   if (notConfirmed) ctx.note?.(ZOTERO_WEB_NOTES.notConfirmed);
   result.completed = !api.lossy;
+  ctx.containerRead?.("zotero-web:"); // FR-800: the scan ran to its end without its own failure, whatever it yielded
 }
 
 /** Tries of the key list before a full run gives up on gone-by-absence (A6). */

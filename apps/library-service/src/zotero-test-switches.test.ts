@@ -94,7 +94,8 @@ describe("the test-only switches at the service's start (Task Z11, R289 a)", () 
       const r = run(env({ NODE_ENV: "test", [name]: value }));
       expect(await r.exit, `${name}=${value}`).toBe(1);
       expect(r.out()).not.toMatch(/AO_SERVICE_READY/u);
-      expect(r.err()).toMatch(new RegExp(`^The library service could not start: ${name} `, "u"));
+      // FR-802: the error's kind first, then the service's own sentence (the line the shell shows: the last one).
+      expect(r.err()).toMatch(new RegExp(`^The library service could not start: Error\\.\nThe library service could not start: ${name} `, "u"));
       expect(r.err()).toMatch(/so the library service was not started\.\n$/u);
       if (name === "AO_ZOTERO_API_ORIGIN") expect(r.err()).not.toMatch(/localhost|10\.20\.30\.40|4567/u);
       expect(r.err()).not.toContain(TOKEN);

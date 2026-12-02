@@ -1029,6 +1029,237 @@ describe("the rules decide, and fail closed; settings only narrow", () => {
   });
 });
 
+// FR-796 (R767, R282 f): a save of the project's rules (the service then resumes the project's queue) wakes the record
+// part's entries that rest as refused by the rules — as a save of Search sources wakes those resting "switched off".
+describe("FR-796: a save of the rules wakes the entries the rules had refused", () => {
+  const queueFile = (p: Project) => readFile(join(lib.root, p.folder, "find", "queue.jsonl"));
+  /** The rules saved as the service saves them, then the queue resumed as the service resumes it (R282 f). */
+  async function saveRules(r: FindRunner, p: Project, yaml: string): Promise<void> {
+    const { sha256 } = await repo.getGovernance(p.id);
+    await repo.setGovernance(p.id, yaml, { baseSha256: sha256, reason: "the rules mended" });
+    await r.resume(p.id);
+  }
+  /** An entry refused by `gov`; `asking`: the refusal comes only after the services answered (the store refused). */
+  async function refused(gov: string, asking = false): Promise<{ p: Project; r: FindRunner; id: string }> {
+    know(LINE, cr(ZORBLATT));
+    const p = await project({ gov });
+    const r = runner();
+    const id = (await r.add(p.id, [LINE])).added[0]!.id;
+    await settled(p, id);
+    // Its change is told a moment after its line is written: both are waited for.
+    await until(() => changes.some((c) => c.entryId === id && c.state === "failed"), "the refusal to be told");
+    expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { by: "rules" } });
+    expect((await entryOf(p, id))!.sourceId).toBeUndefined();
+    if (asking) {
+      expect(asked.length).toBeGreaterThan(0);
+      asked.length = 0;
+      gated.sent.length = 0;
+    }
+    expect(asked).toEqual([]);
+    expect(gated.sent).toEqual([]);
+    return { p, r, id };
+  }
+
+  for (const [what, gov] of [
+    ["reference_lookup not allowed", () => GOV("acquireMethods: [free_copy]")],
+    ["no lookup service allowed", () => GOV().replace("[crossref, openalex]", "[]")],
+    ["identifiable data and no legal basis (the store refused)", () => GDPR(false)],
+  ] as const) {
+    it(`refused by the rules (${what}), the rules mended: woken, looked up, its record made`, async () => {
+      const asking = what.startsWith("identifiable");
+      const { p, r, id } = await refused(gov(), asking);
+      await saveRules(r, p, GOV());
+      await settled(p, id);
+      expect((await entryOf(p, id))!).toMatchObject({ state: "record-complete" });
+      expect((await entryOf(p, id))!.reason).toBeUndefined();
+      // Where the services had answered before the store was refused, their answers are kept by the client (its cache).
+      if (!asking) expect(asked.length).toBeGreaterThan(0);
+      expect((await sourcesOf(p)).length).toBe(1);
+    });
+
+    it(`refused by the rules (${what}), a save of rules that still refuse: the entry as it is, no request, no new line`, async () => {
+      const { p, r, id } = await refused(gov(), what.startsWith("identifiable"));
+      const sent = gated.sent.length;
+      const before = await queueFile(p);
+      const events = changes.length;
+      // Rules that still refuse, saved (another part of them changed, so that the save is a real one).
+      await saveRules(r, p, `${gov()}\n# saved again\n`);
+      expect(await queueFile(p)).toEqual(before);
+      expect(changes.length).toBe(events);
+      expect(gated.sent.length).toBe(sent);
+      expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { by: "rules" } });
+    });
+  }
+
+  it("refused by both the settings and the rules (FR-709), the rules mended while the settings still forbid it: it rests as \"switched off\", nothing asked; switching a source on then wakes it", async () => {
+    settings = { ...settings, record: DEFAULT_SEARCH_SETTINGS.record.map((s) => ({ ...s, on: false })) };
+    const { p, r, id } = await refused(GOV().replace("[crossref, openalex]", "[]"));
+    await saveRules(r, p, GOV());
+    await until(async () => (await entryOf(p, id))?.reason?.by === "settings", "the settings' refusal");
+    expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { code: "switched-off", by: "settings" } });
+    expect(asked).toEqual([]);
+    expect(gated.sent).toEqual([]);
+    settings = { ...settings, record: DEFAULT_SEARCH_SETTINGS.record };
+    await r.wakeSettings(p.id);
+    await until(async () => (await entryOf(p, id))?.state === "record-complete", "the record");
+    expect(asked.length).toBeGreaterThan(0);
+  });
+
+  it("a save of one project's rules leaves another project's refused entries as they are", async () => {
+    const { p, r, id } = await refused(GOV().replace("[crossref, openalex]", "[]"));
+    const other = await project({ gov: GOV().replace("[crossref, openalex]", "[]") });
+    know(LINE_2, cr({ ...ZORBLATT, doi: `${ZORBLATT.doi}.2` }));
+    const oid = (await r.add(other.id, [LINE_2])).added[0]!.id;
+    await settled(other, oid);
+    const before = await queueFile(other);
+    await saveRules(r, p, GOV());
+    await settled(p, id);
+    expect((await entryOf(p, id))!.state).toBe("record-complete");
+    expect(await queueFile(other)).toEqual(before);
+    expect(asked.map((a) => a.text)).not.toContain(parseReference(LINE_2)!.text);
+  });
+
+  // FR-796 fix round (the review's I1): a row woken by a save of the rules starts its fresh attempt without what "Try
+  // again" drops. The table is written from the base's `retry` (e793996, runner.ts :2578-2587), row by row: the reason,
+  // the next try, `duplicateOf`, `elsewhere` and `match` always go; the candidates stay only for a work added from a
+  // person's list, resting "failed", whose candidates hold its work; `chosen`, `people` and `morePeople` stay only when
+  // `chosen` is one of the entry's people; everything else (the work added, its parent, a person's works) stays.
+  const W = (id: string) => ({ id, title: "Zorblatt Grammar of Habitus", creators: [], type: "article-journal" as const, identifiers: {}, providers: ["openalex"] });
+  const PEOPLE = [{ id: "A5001", name: "Ottoline Brackwater", worksCount: 3, subjects: [] }];
+  const FIELDS = ["candidates", "people", "morePeople", "works", "moreWorks", "chosen", "match", "duplicateOf", "elsewhere", "nextTryAt", "reason", "work", "parentId"] as const;
+  const FRESH: Array<{ what: string; fields: () => Partial<FindEntry>; keeps: ReadonlyArray<(typeof FIELDS)[number]> }> = [
+    {
+      what: "a line whose work was chosen and matched, its duplicate question and next try",
+      fields: () => ({ candidates: [W("c-1"), W("c-2")], chosen: "c-1", match: { method: "find-chosen", confidence: 1 }, duplicateOf: newId(), elsewhere: true, nextTryAt: new Date(NOW + 60_000).toISOString() }),
+      keeps: [],
+    },
+    { what: "a work added from a person's list, its line for choosing being its work", fields: () => ({ parentId: newId(), work: "W1000", candidates: [W("W1000")], match: { method: "find-match", confidence: 0.9 } }), keeps: ["candidates", "work", "parentId"] },
+    { what: "a work added whose line for choosing is not its work", fields: () => ({ parentId: newId(), work: "W1000", candidates: [W("W2000")] }), keeps: ["work", "parentId"] },
+    { what: "a work added known by its chosen id alone", fields: () => ({ parentId: newId(), chosen: "W1000", candidates: [W("W1000")] }), keeps: ["candidates", "parentId"] },
+    // (`morePeople` goes all the same: the store's fitting of a line with a person chosen drops it, R271 M6.)
+    { what: "a person chosen among the entry's people, with their works", fields: () => ({ chosen: "A5001", people: PEOPLE, morePeople: true, works: [W("W1000")], moreWorks: true }), keeps: ["chosen", "people", "works", "moreWorks"] },
+    { what: "a person's id chosen that is not among the entry's people", fields: () => ({ chosen: "A5009", people: PEOPLE, morePeople: true }), keeps: [] },
+  ];
+  /** The first line of the entry going back to "looking-up", as the queue file holds it (before any lookup of it). */
+  async function firstLookingUp(p: Project, id: string): Promise<FindEntry | undefined> {
+    const lines = (await queueFile(p)).toString("utf8").split("\n").filter(Boolean);
+    for (const l of lines) {
+      let x: unknown;
+      try {
+        x = JSON.parse(l);
+      } catch {
+        continue;
+      }
+      const e = x as FindEntry;
+      if (e?.id === id && e.state === "looking-up") return e;
+    }
+    return undefined;
+  }
+  for (const path of ["Try again", "a save of the rules", "a save of Search sources"] as const) {
+    for (const c of FRESH) {
+      it(`a fresh attempt by ${path} (FR-796 I1): ${c.what} — as the base's "Try again" leaves it`, async () => {
+        const p = await project();
+        const r = runner();
+        const at = new Date(NOW).toISOString();
+        const reason: FindEntry["reason"] = path === "a save of Search sources" ? { code: "switched-off", by: "settings" } : { code: "not-allowed", by: "rules" };
+        const e: FindEntry = { id: newId(), projectId: p.id, typed: "Quillfeather, Zorblatt Grammar of Habitus", state: "failed", reason, createdAt: at, updatedAt: at, attempts: 2, ...c.fields() };
+        await appendFindEntries(coreOf(), p.id, [e], "add");
+        if (path === "Try again") await r.retry(p.id, e.id);
+        else if (path === "a save of the rules") await saveRules(r, p, `${GOV()}\n# saved again\n`);
+        else {
+          await r.resume(p.id); // the project's queue running, as at an opening (it leaves an entry resting "switched off")
+          await r.wakeSettings(p.id);
+        }
+        await until(async () => (await firstLookingUp(p, e.id)) !== undefined, "the fresh attempt's line");
+        const fresh = (await firstLookingUp(p, e.id))!;
+        expect(fresh).toMatchObject({ state: "looking-up", attempts: 0, typed: e.typed });
+        for (const f of FIELDS) expect(fresh[f], f).toEqual(c.keeps.includes(f) ? e[f] : undefined);
+        // Its lookup is let end before the test does (nothing of it left writing).
+        await until(async () => (await entryOf(p, e.id))?.state !== "looking-up" && !r.atWork(p.id, e.id), "its lookup to end");
+      });
+    }
+  }
+
+  it("FR-796 (I1): a choice the store refused, the rules mended: the line is looked up afresh, with no earlier choice or match above it", async () => {
+    const other: Work = { doi: "10.5555/ao.f4.zorblatt.2", title: "Zorblatt Grammar of Habitus Revisited", family: "Quillfeather", year: 2001 };
+    const line = "Quillfeather, Zorblatt Grammar";
+    know(line, cr(ZORBLATT, other));
+    const p = await project({ gov: GDPR(false) });
+    const r = runner();
+    const id = (await r.add(p.id, [line])).added[0]!.id;
+    await settled(p, id);
+    const choose = (await entryOf(p, id))!;
+    expect(choose.state).toBe("choose");
+    const pick = choose.candidates!.find((x) => x.identifiers.doi === other.doi)!;
+    await r.choose(p.id, id, pick.id).catch(() => undefined);
+    await until(async () => (await entryOf(p, id))?.state === "failed", "the store's refusal");
+    expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { by: "rules" }, chosen: pick.id, match: { method: "find-chosen" } });
+    await saveRules(r, p, GDPR(true));
+    await until(async () => (await entryOf(p, id))?.state === "choose", "the line to be looked up afresh");
+    const again = (await entryOf(p, id))!;
+    expect(again.chosen).toBeUndefined();
+    expect(again.match).toBeUndefined();
+    expect(again.reason).toBeUndefined();
+    expect(again.candidates!.length).toBeGreaterThanOrEqual(2);
+    expect(await sourcesOf(p)).toEqual([]);
+  });
+
+  it("FR-796 (Minor 1): the wake holds up nothing — with the settings not answering, the opening queues what it queued before (the resting rows judged, the copy part, the looking-up entries)", async () => {
+    const p = await project();
+    const at = new Date(NOW).toISOString();
+    const recordOf = async (title: string) =>
+      (
+        await repo.createSource(p.id, draftOf(ZORBLATT, title), [], {
+          provenance: { captureMethod: "reference_lookup", capturedAt: at, tool: { name: FIND_TOOL, version: "0" }, fileHashes: {}, legal: { status: "unknown" }, identifiable: false },
+        })
+      ).source.id;
+    // A resting row whose record now has a file (judged "in your library" by the opening's pass, R503 g).
+    const withFile = await recordOf("Zorblatt Grammar of Habitus, with its file");
+    const pdf = join(tmp, "fr796-minor1.pdf");
+    await writeFile(pdf, await buildPdf({ title: "Zorblatt", lines: ["Zorblatt"] }));
+    await addCapturedOriginal(repo, p.id, withFile, { fromPath: pdf, kind: "pdf", ext: "pdf", mime: "application/pdf", label: "mine" }, "manual_upload");
+    const resting: FindEntry = { id: newId(), projectId: p.id, typed: "Zorblatt resting", state: "no-open-copy", createdAt: at, updatedAt: at, attempts: 0, sourceId: withFile };
+    // The copy part: a record without a file. The record part: a line looking up, and a row the rules had refused.
+    const copy: FindEntry = { id: newId(), projectId: p.id, typed: "Zorblatt copy", state: "record-complete", createdAt: at, updatedAt: at, attempts: 0, sourceId: await recordOf("Zorblatt Grammar of Habitus, no file") };
+    const looking: FindEntry = { id: newId(), projectId: p.id, typed: LINE, state: "looking-up", createdAt: at, updatedAt: at, attempts: 0 };
+    const ruled: FindEntry = { id: newId(), projectId: p.id, typed: LINE_2, state: "failed", reason: { code: "not-allowed", by: "rules" }, createdAt: at, updatedAt: at, attempts: 0 };
+    await appendFindEntries(coreOf(), p.id, [resting, copy, looking, ruled], "add");
+    // The settings do not answer (held until the test ends).
+    let answer!: (s: SearchSettings) => void;
+    const held = new Promise<SearchSettings>((res) => (answer = res));
+    onTestFinished(() => answer(settings));
+    let calls = 0;
+    settingsFn = () => (calls++, held);
+    const r = runner();
+    const opening = r.resume(p.id);
+    await until(() => r.atWork(p.id, copy.id) && r.atWork(p.id, looking.id), "the copy part and the looking-up entry to be at work");
+    await until(async () => (await entryOf(p, resting.id))?.state === "in-library", "the resting row to be judged");
+    // The wake asked too, and waits; its row is as it was.
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect((await entryOf(p, ruled.id))!).toMatchObject({ state: "failed", reason: { by: "rules" } });
+    // Its 5 seconds pass: the wake gives up (the row as it was) and the opening's pass ends.
+    timers.advance(FIND_SETTINGS_TIMEOUT_MS);
+    await opening;
+    expect((await entryOf(p, ruled.id))!).toMatchObject({ state: "failed", reason: { code: "not-allowed", by: "rules" }, updatedAt: at });
+  });
+
+  it("FR-796 (Minor 2): rules whose evaluation allows the store but whose condition the project cannot honour (encryption required, a project not encrypted; a governance.yaml edited by hand) do not wake it — no request, no line, no audit entry at an opening", async () => {
+    const { p, r, id } = await refused(GOV().replace("[crossref, openalex]", "[]"));
+    const before = await queueFile(p);
+    const audit = await auditText(p);
+    const events = changes.length;
+    // Edited by hand (the app refuses such rules for a project that is not encrypted): lookups allowed, encryption required.
+    await writeFile(join(lib.root, p.folder, "governance.yaml"), GOV().replace("atRest: optional", "atRest: required"));
+    await r.resume(p.id);
+    expect(await queueFile(p)).toEqual(before);
+    expect(changes.length).toBe(events);
+    expect(asked).toEqual([]);
+    expect(gated.sent).toEqual([]);
+    expect(await auditText(p)).toBe(audit);
+    expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { by: "rules" } });
+  });
+});
+
 describe("failures are told truthfully and retried politely", () => {
   it("retries follow the delays with a fake clock and then fail as unreachable; Try again starts again", async () => {
     know(LINE, "fail", "fail");
@@ -2542,7 +2773,7 @@ describe("F8: an author alone — the person, then their works", () => {
   // rules forbidding OpenAlex are named before the missing key (the researcher is not sent to save a key first).
   for (const kind of ["person", "added"] as const) {
     for (const rules of ["forbid", "allow"] as const) {
-      it(`FR-709 (R767): ${kind === "person" ? "a person chosen" : "a work added"}, Elicit the only source on, no key, the rules ${rules === "forbid" ? "forbidding OpenAlex: the rules are named" : "allowing OpenAlex: the key is named, as before"}`, async () => {
+      it(`FR-709 (R767): ${kind === "person" ? "a person chosen" : "a work added"}, Elicit the only source on, no key, the rules ${rules === "forbid" ? "forbidding OpenAlex: the rules are named" : "allowing OpenAlex: OpenAlex's switch is named, not the key (R782, FR-796)"}`, async () => {
         if (kind === "person") twoPeople();
         else {
           onePerson(5);
@@ -2557,11 +2788,53 @@ describe("F8: an author alone — the person, then their works", () => {
         settings = { record: DEFAULT_SEARCH_SETTINGS.record.map((s) => ({ ...s, on: s.id === "elicit" })) };
         const id = kind === "person" ? (await r.choosePerson(p.id, added[0]!.id, "A5003"), added[0]!.id) : (await r.chooseWorks(p.id, added[0]!.id, ["W1000"])).added[0]!.id;
         await stateIs(p, id, "failed");
-        expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: rules === "forbid" ? { code: "not-allowed", by: "rules" } : { code: "needs-key", by: "settings" } });
+        expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: rules === "forbid" ? { code: "not-allowed", by: "rules" } : { code: "switched-off", by: "settings" } });
         if (kind === "person") expect(askedWorks).toEqual([]);
         expect(askedSingle).toEqual([]);
       });
     }
+  }
+
+  // R782 (FR-796): with OpenAlex switched off and no Elicit key, a person chosen or a work added names the switch; a key
+  // saved then changes nothing (Try again comes back to the same reason, nothing asked); OpenAlex switched on wakes it.
+  for (const kind of ["person", "added"] as const) {
+    it(`R782 (FR-796): ${kind === "person" ? "a person chosen" : "a work added"}, OpenAlex switched off and no key: "switched off"; a key saved changes nothing; OpenAlex switched on wakes it and it is asked`, async () => {
+      if (kind === "person") twoPeople();
+      else {
+        onePerson(5);
+        singlesFor("A5001");
+      }
+      const p = await project({ gov: GOV("vendors:\n  - id: elicit\n").replace("[crossref, openalex]", "[crossref, openalex, elicit]") });
+      let key: string | undefined;
+      const r = runner({ elicitKey: async () => key });
+      const { added } = await r.add(p.id, [NAME]);
+      await stateIs(p, added[0]!.id, kind === "person" ? "choose-person" : "choose-works");
+      settings = { ...settings, record: DEFAULT_SEARCH_SETTINGS.record.map((s) => ({ ...s, on: s.id === "elicit" })) };
+      const id = kind === "person" ? (await r.choosePerson(p.id, added[0]!.id, "A5003"), added[0]!.id) : (await r.chooseWorks(p.id, added[0]!.id, ["W1000"])).added[0]!.id;
+      await stateIs(p, id, "failed");
+      expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { code: "switched-off", by: "settings" } });
+      expect(FIND_REASON_TEXT["switched-off"]).toBe("Switched off in Search sources.");
+      // What was asked before the choice (a work added: the person's list of works) is the measure.
+      const [works, singles] = [askedWorks.length, askedSingle.length];
+      if (kind === "person") expect(works).toBe(0);
+      expect(singles).toBe(0);
+      // The key is saved, and Try again: the same reason, nothing asked.
+      key = "elk-RECOGNISABLE-7f20c1";
+      const seen = changes.filter((c) => c.entryId === id).length;
+      await r.retry(p.id, id);
+      await until(() => changes.filter((c) => c.entryId === id).length >= seen + 2, "Try again to come back");
+      await stateIs(p, id, "failed");
+      expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { code: "switched-off", by: "settings" } });
+      expect(askedWorks.length).toBe(works);
+      expect(askedSingle.length).toBe(singles);
+      // OpenAlex switched on (the key still saved, or not: OpenAlex needs none): the save of Search sources wakes it.
+      key = undefined;
+      settings = { ...settings, record: DEFAULT_SEARCH_SETTINGS.record.map((s) => ({ ...s, on: s.id === "elicit" || s.id === "openalex" })) };
+      await r.wakeSettings(p.id);
+      if (kind === "person") await until(() => askedWorks.length > works, "the person's works to be asked");
+      else await until(() => askedSingle.length > 0, "the work to be asked");
+      expect((await entryOf(p, id))!.reason?.code).not.toBe("needs-key");
+    });
   }
 
   it("OpenAlex refused by the rules or switched off: no people request, the works search decides as before", async () => {
