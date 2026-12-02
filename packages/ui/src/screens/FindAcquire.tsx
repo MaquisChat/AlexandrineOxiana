@@ -110,6 +110,7 @@ import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRe
 import { PageReads, usePageHost } from "../components/PageReads";
 import { isValidId } from "../api/import";
 import { isProjectLocked, libraryApi, type Collection, type LibraryApi, type LibraryState, type ProjectSummary } from "../api/library";
+import { libraryFolderOf } from "../api/sourceWait";
 import { ChoosePersonDialog } from "../components/ChoosePersonDialog";
 import { ChooseWorkDialog } from "../components/ChooseWorkDialog";
 import { ChooseWorksDialog } from "../components/ChooseWorksDialog";
@@ -329,7 +330,7 @@ const isElsewhere = (e: FindEntryView) => !!e.elsewhere && (e.state === "already
 // The screen: project, collection, the switch; the queue of the chosen project below
 
 /** What the screen passes on to the queue from the one event stream it listens to. */
-type QueueSignal = { kind: "event"; ev: ServiceEvent } | { kind: "refresh" } | { kind: "say"; words: Words } | { kind: "retry" };
+type QueueSignal = { kind: "event"; ev: ServiceEvent } | { kind: "refresh" } | { kind: "say"; words: Words } | { kind: "retry" } | { kind: "lockedWhileGone" };
 interface QueueBus {
   subscribe(fn: (s: QueueSignal) => void): () => void;
 }
@@ -619,6 +620,9 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
         };
         for await (const ev of client.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           if (!alive.current) return;
+          // FR-795 (second fix round, point 1): `projectsLocked` (the keys kept while the library's folder was gone are
+          // wiped) is a lock; the queue takes it as a 423 if its project is encrypted.
+          if ((ev.type === "library.state" || ev.type === "source.wait") && libraryFolderOf((ev.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) emit({ kind: "lockedWhileGone" });
           if (ev.type === "library.state" && ev.data && typeof ev.data === "object") {
             const d = ev.data as LibraryState;
             if (d.open === false) {
@@ -1165,6 +1169,9 @@ function ProjectQueue(props: {
   /** The desktop shell's bridge (F16); undefined outside the desktop app. */
   const shell = useMemo(() => desktopShell(), []);
   const projectId = project.id;
+  /** FR-795: whether the project is encrypted, as the project list last said (`projectsLocked` locks only such a one). */
+  const encryptedRef = useRef(project.encrypted);
+  encryptedRef.current = project.encrypted;
   const ids = useId();
 
   const [entries, setEntries] = useState<FindEntryView[] | undefined>();
@@ -1618,11 +1625,13 @@ function ProjectQueue(props: {
       bus.subscribe((sig) => {
         if (!alive.current) return;
         if (sig.kind === "say") sayAct(sig.words);
-        else if (sig.kind === "retry") {
+        else if (sig.kind === "lockedWhileGone") {
+          if (encryptedRef.current !== false) markLocked();
+        } else if (sig.kind === "retry") {
           if (loadUnreachableRef.current) readNow();
         } else if (sig.kind === "refresh" || findProgressOf(sig.ev, projectId)) readSoon();
       }),
-    [bus, projectId, readSoon, readNow, sayAct],
+    [bus, projectId, readSoon, readNow, sayAct, markLocked],
   );
   useEffect(() => {
     if (openSource) sourceRef.current?.focus();

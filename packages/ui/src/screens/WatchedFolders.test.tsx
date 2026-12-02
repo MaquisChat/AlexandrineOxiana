@@ -1234,6 +1234,37 @@ describe("WatchedFolders", () => {
     expect(screen.queryByRole("button", { name: "Add a folder…" })).toBeNull();
   });
 
+  // FR-795, second fix round (point 1): `projectsLocked` (the keys kept while the library's folder was gone are wiped) is
+  // a lock for an encrypted project, by the same path as a 423; a plain project is untouched.
+  it.each([
+    ["the library's state", "library.state", { open: true, libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "offline", libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } }],
+    ["the folder's own frame", "source.wait", { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } }],
+  ])("FR-795: projectsLocked in %s shows an encrypted project as locked; a plain one is untouched", async (_what, type, data) => {
+    for (const encrypted of [false, true]) {
+      useService([folder()]);
+      server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: [{ ...PROJECTS.projects[0]!, encrypted }] })));
+      const r = show();
+      expect(await screen.findByRole("region", { name: "Fieldwork scans" })).toBeTruthy();
+      await waitFor(() => expect(events.open()).toBe(true));
+      await act(async () => {
+        events.push("library.state", { open: true, libraryId: "lib-1", name: "Thesis library", mode: "read-write" });
+        await new Promise((res) => setTimeout(res, 20));
+      });
+      await act(async () => {
+        events.push(type, data);
+        await new Promise((res) => setTimeout(res, 20));
+      });
+      if (encrypted) {
+        expect(await screen.findByRole("heading", { name: "Dissertation is locked" })).toBeTruthy();
+        expect(screen.queryByRole("region", { name: "Fieldwork scans" })).toBeNull();
+      } else {
+        expect(screen.getByRole("region", { name: "Fieldwork scans" })).toBeTruthy();
+        expect(screen.queryByRole("heading", { name: "Dissertation is locked" })).toBeNull();
+      }
+      r.unmount();
+    }
+  });
+
   it("a 423 answering an act shows the project as locked", async () => {
     useService([folder()]);
     const user = userEvent.setup();
