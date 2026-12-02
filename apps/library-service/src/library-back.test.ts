@@ -929,7 +929,7 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
     expect(logs.slice(logsBefore)).not.toContain("CarriedKey");
   }, 90_000);
 
-  it("a reopen that began in time and ended after it: the keys are handed over", async () => {
+  it("R801 (ruling 30, changing ruling 17): a reopen whose open is held past the time: every carried copy is zeroed while it is held, and the frame says projectsLocked; let go, the reopen goes on and the project comes back locked", async () => {
     await svc!.close();
     let held: (() => Promise<void>) | undefined;
     svc = await start({
@@ -947,12 +947,34 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
     held = g.wait;
     await comeBack(away, path, old);
     await within(g.reached, 20_000, "the reopen's open");
-    wall += KEPT_MS * 2;
-    await answers("real", 2);
+    const carried = carriedKeys[0]!;
+    expect(carried).toHaveLength(1);
+    expect(zeroed(carried[0]!)).toBe(false);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } }]);
+    // One millisecond short: nothing.
+    wall += KEPT_MS - 1;
+    await answers("real", 1);
+    expect(zeroed(carried[0]!)).toBe(false);
+    // The time counted from the going runs out while the open is still held: the copy is zeroed, the frame says so.
+    wall += 1;
+    await answers("real", 1);
+    expect(carried.every(zeroed)).toBe(true);
+    expect(folderFrames()).toEqual([
+      { libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } },
+      { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } },
+    ]);
     g.open();
     await backSettled();
-    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(true);
-    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    await svc.state.idle();
+    // The reopen went on and handed nothing over.
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    expect(svc.state.session!.lib).not.toBe(old);
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc.state.session!.ring.size).toBe(0);
+    expect(await unlockedOf(a.id)).toBe(false);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    // No keys timer is left (only the new library's probe).
+    expect(probe.intervals.size).toBe(1);
   }, 90_000);
 
   it("a lock asked during the reopen for a carried key: wiped, answered as a lock, not handed over", async () => {
@@ -1017,23 +1039,29 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
       const carried = carriedKeys[0]!;
       expect(carried).toHaveLength(1);
       expect(zeroed(a.key)).toBe(true); // the quiet close cleared the old ring
+      // R801 (ruling 30): a reopen that is superseded zeroes its carried copies AT ONCE, while its open is still held.
+      const zeroedWhileHeld = () => within(until(() => carried.every(zeroed), 20_000, "the carried copies zeroed while the open is held"), 30_000, "the check");
       if (how === "fails") {
         fail = true;
         g.open();
       } else if (how === "close") {
         expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+        await zeroedWhileHeld();
         g.open();
       } else if (how === "another library created") {
         const opening = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Third shelf"), name: "Third" } });
+        await zeroedWhileHeld();
         g.open();
         expect((await within(opening, 30_000, "the other library")).status).toBe(200);
       } else if (how === "another library opened") {
         held = undefined;
         const opening = call({ method: "POST", url: "/libraries/open", body: { path: other } });
+        await zeroedWhileHeld();
         g.open();
         expect((await within(opening, 30_000, "the other library")).status).toBe(200);
       } else {
         const quitting = svc.close();
+        await zeroedWhileHeld();
         g.open();
         await within(quitting, 30_000, "the quit");
       }

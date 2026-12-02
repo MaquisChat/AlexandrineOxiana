@@ -423,6 +423,8 @@ interface LibraryFolderEntry {
   kept?: Set<string>;
   /** R796 (ruling 13): cancels the one timer that wipes the kept keys when the time runs out. */
   keysTimer?: () => void;
+  /** R801 (ruling 30): whether the ONE time limit counted from the going has run out (it outlives a reopen's start). */
+  keysUp?: () => boolean;
 }
 
 /** FR-795 (T6): the reopen of a library whose folder is back, while it runs (`ServiceState.goneReopen`). */
@@ -446,6 +448,8 @@ interface GoneReopen {
   unlocked: Set<string>;
   /** The projects a lock was asked for during the reopen: their keys are not handed over. */
   lockAsked: Set<string>;
+  /** R801 (ruling 30): cancels the going's time limit, which covers the carried copies until the hand-over. */
+  keysTimer?: () => void;
 }
 
 export class ServiceState {
@@ -1679,6 +1683,8 @@ export class ServiceState {
     const reopen = opts.quiet ? undefined : this.goneReopen;
     if (reopen) {
       reopen.superseded = true;
+      // R801 (ruling 30): its carried copies are zeroed AT ONCE, not when its open (which may hang) returns.
+      this.dropCarried(reopen);
       this.goneReopen = undefined;
       await reopen.closing?.catch(() => {});
     }
@@ -2491,10 +2497,13 @@ export class ServiceState {
     // `this.session !== s` (and `onFolderBack` reads one at a time); `goneReopen` is a second guard of the same rule.
     if (this.goneReopen || this.session !== s || !entry?.gone || this.shuttingDown) return;
     const { root, id: libraryId, name } = s.lib;
+    // R801 (ruling 30, changing ruling 17): the time counted from the going is NOT cancelled by the reopen; it covers the
+    // carried copies until the hand-over. Already up (between two ticks): the kept keys are locked now, none carried.
+    if (entry.keysUp?.()) this.keysTimeUp(s);
+    const keysUp = entry.keysUp;
     const { otherLibrary: _other, ...gone } = entry.gone;
-    // R796 (rulings 16, 17): the time's timer ends when a reopen begins (a reopen begun in time hands the keys over even
-    // if it ends after the time). The kept keys are copied out of the old session's ring before its quiet close (which
-    // zeroes the ring); a key being locked is hidden by the ring and not carried.
+    // R796 (ruling 16): the kept keys are copied out of the old session's ring before its quiet close (which zeroes the
+    // ring); a key being locked is hidden by the ring and not carried. The old session's timer gives way to the reopen's.
     this.stopKeysTimer(entry);
     const carried = new Map<string, { keyId: string; key: Buffer }>();
     for (const id of entry.kept ?? []) {
@@ -2509,6 +2518,7 @@ export class ServiceState {
     entry.kept = undefined;
     const run: GoneReopen = { superseded: false, gone, state: this.libraryState(), carried, unlocked: new Set(), lockAsked: new Set() };
     this.goneReopen = run;
+    if (keysUp && carried.size) run.keysTimer = this.everyKeysTick(keysUp, () => this.carriedTimeUp(run));
     this.folderGoneSeams().onKeysCarried?.([...carried.values()].map((c) => c.key));
     const dropped = () => run.superseded || this.shuttingDown;
     run.done = (async () => {
@@ -2541,8 +2551,7 @@ export class ServiceState {
         this.publishState();
       } finally {
         // R796 (ruling 17): no carried copy outlives the reopen, whatever its end.
-        for (const c of carried.values()) c.key.fill(0);
-        carried.clear();
+        this.dropCarried(run);
         if (this.goneReopen === run) this.goneReopen = undefined;
       }
     })();
@@ -2564,25 +2573,58 @@ export class ServiceState {
    */
   private startKeysTimer(s: Session, entry: LibraryFolderEntry, minutes: number): void {
     this.stopKeysTimer(entry);
-    const clock =
-      this.folderGoneSeams().keysClock ??
-      ({
+    const deadline = this.opts.now().getTime() + minutes * 60_000;
+    entry.keysUp = () => this.opts.now().getTime() >= deadline;
+    entry.keysTimer = this.everyKeysTick(entry.keysUp, () => this.keysTimeUp(s));
+  }
+
+  /** The keys' clock (a test's manual one, else an unref'd timer). */
+  private keysClock(): Pick<FolderWatchClock, "setInterval" | "clearInterval"> {
+    return (
+      this.folderGoneSeams().keysClock ?? {
         setInterval: (fn: () => void, ms: number) => {
           const t = setInterval(fn, ms);
           t.unref();
           return t;
         },
         clearInterval: (h: unknown) => clearInterval(h as NodeJS.Timeout),
-      } satisfies Pick<FolderWatchClock, "setInterval" | "clearInterval">);
-    const deadline = this.opts.now().getTime() + minutes * 60_000;
+      }
+    );
+  }
+
+  /** Every LIBRARY_PROBE_EVERY_MS: `then` once `up` says the time is up. Returns the cancel. */
+  private everyKeysTick(up: () => boolean, then: () => void): () => void {
+    const clock = this.keysClock();
     const handle = clock.setInterval(() => {
       try {
-        if (this.opts.now().getTime() >= deadline) this.keysTimeUp(s);
+        if (up()) then();
       } catch {
         // nothing is logged; the next tick tries again
       }
     }, LIBRARY_PROBE_EVERY_MS);
-    entry.keysTimer = () => clock.clearInterval(handle);
+    return () => clock.clearInterval(handle);
+  }
+
+  /** R801 (ruling 30): the reopen's carried copies are zeroed and forgotten, and its share of the time limit ends. */
+  private dropCarried(run: GoneReopen): void {
+    run.keysTimer?.();
+    run.keysTimer = undefined;
+    for (const c of run.carried.values()) c.key.fill(0);
+    run.carried.clear();
+  }
+
+  /**
+   * R801 (ruling 30): the time ran out during the reopen, before the hand-over: every carried copy is zeroed at once,
+   * a project whose unlock by key is under way in the new repository is locked there (the lock overtakes it, R435 a), and
+   * the frame says `projectsLocked`. The reopen goes on and hands nothing over.
+   */
+  private carriedTimeUp(run: GoneReopen): void {
+    for (const id of [...run.carried.keys(), ...run.unlocked]) run.lockAsked.add(id);
+    this.dropCarried(run);
+    if (run.repo) for (const id of run.lockAsked) void run.repo.lockProject(id).catch(() => {});
+    delete run.gone.projectsKept;
+    run.gone.projectsLocked = true;
+    this.publishLibraryFolder();
   }
 
   private stopKeysTimer(entry: LibraryFolderEntry): void {
@@ -2722,6 +2764,8 @@ export class ServiceState {
         run.carried.delete(id);
       }
     }
+    // The hand-over has happened (the session is set next, with no wait between): the time limit no longer applies.
+    this.dropCarried(run);
   }
 
   /**
