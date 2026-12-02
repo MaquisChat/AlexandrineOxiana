@@ -844,14 +844,17 @@ class Run {
   /**
    * FR-800 (R781): at the end of a whole scan, each container whose `failed` line was to be tried again in this run
    * (`isUnderContainer`: an archive, a whole export or library, the Zotero Web scan) and that did not fail again — the
-   * scan did not yield it, and yielded or passed by items under it — gets a `container-read` line (written with the run's
-   * next change), which supersedes its failure for the counts, the report, the record and the screen alike. One that
-   * failed again has its new `failed` line instead; one the scan gave nothing under (gone, or emptied) keeps its failure.
+   * scan did not yield it, and the source said it read it whole (`ScanContext.containerRead`: so even when nothing came
+   * out of it — an empty archive, an incremental Zotero Web scan with nothing changed), or yielded or passed by items
+   * under it — gets a `container-read` line (written with the run's next change), which supersedes its failure for the
+   * counts, the report, the record and the screen alike (and a sync's `scanFailure`). One that failed again has its new
+   * `failed` line instead; one the source could not read (gone) and gave nothing under keeps its failure.
    */
-  private containersRead(seen: ReadonlySet<string>, passed: ReadonlySet<string>): void {
+  private containersRead(seen: ReadonlySet<string>, passed: ReadonlySet<string>, read: ReadonlySet<string>): void {
     for (const key of [...this.retry]) {
       const under = (k: string) => isUnderContainer(key, k);
-      if (![...seen].some(under) && ![...passed].some(under)) continue;
+      // Minor 3: read whole by the source (`ScanContext.containerRead`) is read, even when nothing came out of it.
+      if (!read.has(key) && ![...seen].some(under) && ![...passed].some(under)) continue;
       this.retry.delete(key);
       this.latest.set(key, this.queue({ key, outcome: "container-read" }));
     }
@@ -1129,6 +1132,8 @@ class Run {
       const seenKeys = new Set<string>();
       /** R426 a: keys of this batch's journal the adapter passed by through `skip`, counted as done once each. */
       const passedBy = new Set<string>();
+      /** FR-800: containers the source read whole in this scan (`ScanContext.containerRead`). */
+      const readWhole = new Set<string>();
       const progress = (current?: string): BatchProgress => {
         if (total !== undefined && total < done) total = done;
         if (total !== undefined) this.rec.total = total;
@@ -1167,6 +1172,9 @@ class Run {
           this.feed.emit({ done: 0, listing: n });
         },
         ...(this.adapter.incremental ? { knownIds: () => (knownIds ??= new Set(this.known.keys())), fileKnown: (id, att, v) => this.fileKnown(id, att, v) } : {}),
+        containerRead: (key) => {
+          readWhole.add(key);
+        },
       });
       // FR-780 (R715): the changes of the scan loop and of every flush carry the run's own stops (a cancel, a suspend):
       // once one is asked, a copy whose source gives nothing for SOURCE_STALL_MS is given up (`Tx.sourceStop`). R724 I3:
@@ -1231,7 +1239,7 @@ class Run {
         }
         if (state !== "paused") {
           // FR-800: the whole scan was read (no cancel, no pause): containers read on their retry are failures no more.
-          if (!this.cancelled) this.containersRead(seenKeys, passedBy);
+          if (!this.cancelled) this.containersRead(seenKeys, passedBy, readWhole);
           await this.flush();
           await this.clearRestored();
           if (this.cancelled) state = "cancelled";

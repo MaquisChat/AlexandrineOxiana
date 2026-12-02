@@ -377,6 +377,30 @@ describe("the plan's tests", () => {
     expect(z.requests.length).toBe(n);
   });
 
+  it("FR-800 (Minor 3): a sync whose scan failed, resumed with nothing changed since, reads the scan whole: the scan's failure is not given again", async () => {
+    const p = await project();
+    await articles(2);
+    await sync(await linked(linkOf(p)));
+    // A change in Zotero that brings nothing in here (a standalone note), so that a run begins; the key refused for a
+    // moment once its batch has begun: the incremental run's scan fails as a whole.
+    z.addItem(U, { itemType: "note", note: "<p>standalone, not an item here</p>" });
+    const orig = z.serve.bind(z);
+    z.serve = (req, host) => (req.path.startsWith("/users/42/items?") && req.path.includes("since=") ? { status: 403, headers: {}, body: "Forbidden" } : orig(req, host));
+    const failed = await sync(await stored());
+    z.serve = orig;
+    expect(failed).toMatchObject({ outcome: "failed", reason: "key-refused", batchId: expect.any(String) });
+    // Its batch left as a crash leaves it (interrupted, the link's own; the link's hint unknown, as after a crash), the
+    // link no longer paused; nothing changed in Zotero since.
+    const rec = (await findBatch(repo, p.id, failed.batchId!))!;
+    const recPath = join(lib.root, p.folder, rec.dir, "batch.json");
+    await writeFile(recPath, JSON.stringify({ ...(JSON.parse(await readFile(recPath, "utf8")) as object), state: "running" }));
+    await updateZoteroSyncSettings(config, lib.id, (c) => ({ ...c, links: c.links.map(({ paused: _p, ...l }) => l) }));
+    await setZoteroSyncUnfinished(config, lib.id, U, p.id, "unknown");
+    const again = await sync(await stored());
+    expect(again).toMatchObject({ outcome: "finished", batchId: failed.batchId });
+    expect(sourceCount(p)).toBe(2);
+  });
+
   it("a group the key lost is reported and the personal library still syncs", async () => {
     const p = await project();
     const p2 = await project();

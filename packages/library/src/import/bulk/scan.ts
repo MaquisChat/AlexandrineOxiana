@@ -203,6 +203,12 @@ export interface ScanContext {
    * annotations are anchored by `assetSha256`. Incremental adapters only; one that ignores it downloads.
    */
   fileKnown?(versionId: string, attKey: string, attVersion: number): { sha256: string } | undefined;
+  /**
+   * FR-800 (R781): the source read the container `key` whole, without its own failure — an archive opened and listed,
+   * an export file or a library read, the Zotero library or the Zotero Web scan read to its end — whether or not anything
+   * came out of it. The engine then supersedes a `failed` line of that container that this run was trying again.
+   */
+  containerRead?(key: string): void;
 }
 
 export interface ImportSourceAdapter {
@@ -352,6 +358,7 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
       if (!f) continue;
       yield { key: `${key}!/${e.name}`, files: [f], folderPath: [...folderPath, stem, ...segs.slice(0, -1)] };
     }
+    ctx.containerRead?.(key); // FR-800: opened and listed, whatever it held
   } finally {
     // The unpacked copies are needed only while their items are processed.
     await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});

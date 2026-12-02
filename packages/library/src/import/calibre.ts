@@ -243,6 +243,7 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
     }
   }
   if (skipped) ctx.note?.(skippedNote(skipped));
+  ctx.containerRead?.(`${prefix}#`); // FR-800: the library folder read, whatever it held
 }
 
 /** A Calibre library folder (the one holding `metadata.db`). */

@@ -486,6 +486,7 @@ export function exportAdapter<R>(
         }
       }
       if (skipped) ctx?.note?.(skippedNote(skipped));
+      ctx?.containerRead?.(`${prefix}#`); // FR-800: the whole file read, whatever it held
     },
   };
 }
