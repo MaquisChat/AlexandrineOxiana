@@ -83,6 +83,14 @@ function NotFound() {
  * their project is encrypted while the folder is gone). The others follow it on their own.
  */
 const GATED: readonly string[] = [PATHS.transcript, PATHS.reviewQueue, PATHS.importWizard, PATHS.audit, PATHS.capture];
+/** Each one's own main heading, without anything of the project: the locked view's h1, as "Reader" is the Reader's (Minor 5). */
+const GATED_HEADING: Record<string, string> = {
+  [PATHS.transcript]: "Transcript",
+  [PATHS.reviewQueue]: "Review queue",
+  [PATHS.importWizard]: "Bulk import",
+  [PATHS.audit]: "Audit log",
+  [PATHS.capture]: "Capture",
+};
 
 export function routeFor(loc: AppLocation, client: ApiClient, port?: number): ReactElement {
   const route = ROUTES.find((r) => r.matches(normalisePath(loc.pathname)));
@@ -107,7 +115,8 @@ function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocat
       <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} />
       {back && <BackToLibrary projectId={projectId} />}
       {shut ? (
-        <main className="ao-page" aria-label={READER_STATES.locked.heading}>
+        <main className="ao-page" aria-labelledby="ao-gate-title">
+          <h1 id="ao-gate-title">{GATED_HEADING[path]}</h1>
           <ReaderStateView heading={READER_STATES.locked.heading} sentence={READER_STATES.locked.sentence} focus>
             <LibraryLink {...(projectId ? { projectId } : {})} />
           </ReaderStateView>

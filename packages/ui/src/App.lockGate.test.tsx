@@ -88,6 +88,8 @@ function eventStreams(o: { firstState?: boolean } = {}) {
 type User = ReturnType<typeof userEvent.setup>;
 interface Case {
   name: string;
+  /** The screen's own main heading, without anything of the project (the locked view's h1, Minor 5). */
+  h1: string;
   href: (projectId: string) => string;
   handlers: () => Parameters<typeof server.use>;
   /** Waits for the screen's content and returns the text that shows it. */
@@ -104,6 +106,7 @@ const valueOf = (el: HTMLElement | null): string | boolean | undefined =>
 const CASES: Case[] = [
   {
     name: "the Transcript viewer",
+    h1: "Transcript",
     href: (p) => `/transcript?project=${p}&source=s1`,
     handlers: () => transcriptService().handlers,
     ready: async () => (await screen.findByText("Hello and welcome.")).textContent ?? "",
@@ -115,6 +118,7 @@ const CASES: Case[] = [
   },
   {
     name: "the Review queue",
+    h1: "Review queue",
     inPlacePicker: true,
     href: (p) => `/import/review?project=${p}`,
     handlers: () => [
@@ -139,6 +143,7 @@ const CASES: Case[] = [
   },
   {
     name: "the Import wizard",
+    h1: "Bulk import",
     inPlacePicker: true,
     href: (p) => `/import?project=${p}`,
     handlers: () => [
@@ -155,6 +160,7 @@ const CASES: Case[] = [
   },
   {
     name: "the Audit log",
+    h1: "Audit log",
     href: (p) => `/audit?project=${p}`,
     handlers: () => [
       http.get(url("/projects/:id/attention"), () => HttpResponse.json({ marks: [] })),
@@ -168,6 +174,7 @@ const CASES: Case[] = [
   },
   {
     name: "Capture",
+    h1: "Capture",
     href: (p) => `/capture?project=${p}`,
     // Fourth fix round, Minor 4: one capture in the queue, with a recognisable address, stands for the project's content.
     handlers: () => {
@@ -255,7 +262,10 @@ describe.each(CASES)("FR-795: projectsLocked on $name", (c) => {
     const { events, user, content } = await openOn(c, SEALED);
     const { value } = await c.type(user);
     act(() => events.emit(frames[kind].type, frames[kind].data));
-    const heading = await screen.findByRole("heading", { name: READER_STATES.locked.heading });
+    const heading = await screen.findByRole("heading", { level: 2, name: READER_STATES.locked.heading });
+    // Fourth fix round, Minor 5: an h1 above it, as in the Reader's ended view (heading levels do not skip).
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(c.h1);
+    expect(screen.getByRole("main", { name: c.h1 })).toBeTruthy();
     expect(screen.getByText(READER_STATES.locked.sentence)).toBeTruthy();
     expect(screen.getByRole("link", { name: "Go to the library" }).getAttribute("href")).toBe(`/?project=${SEALED}`);
     await waitFor(() => expect(document.activeElement).toBe(heading));
