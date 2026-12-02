@@ -7,38 +7,72 @@
  */
 import type { ApiClient } from "./client";
 
-const records = new WeakMap<ApiClient, { libraryId?: string; kinds: Map<string, boolean | null> }>();
+/**
+ * Per client: the library the record belongs to (the last one whose state was heard), a generation moved on at every
+ * change of library, and the kinds (absent: none learned in this library).
+ */
+interface KindsRecord {
+  libraryId?: string;
+  generation: number;
+  kinds?: Map<string, boolean | null>;
+}
+const records = new WeakMap<ApiClient, KindsRecord>();
 const LIBRARY_CHANGES = new Set(["/libraries", "/libraries/open", "/libraries/reconnect", "/libraries/close"]);
+
+const recordOf = (client: ApiClient): KindsRecord => {
+  let r = records.get(client);
+  if (!r) records.set(client, (r = { generation: 0 }));
+  return r;
+};
+/** Another library (or none): what was learned goes, and answers to requests sent before now are dropped. */
+const changed = (r: KindsRecord, libraryId?: string): void => {
+  r.generation++;
+  delete r.kinds;
+  if (libraryId === undefined) delete r.libraryId;
+  else r.libraryId = libraryId;
+};
 
 /** The app's client, with every project list it is answered noted in its record. */
 export function withProjectKinds(client: ApiClient): ApiClient {
   const noted: ApiClient = {
     ...client,
     // Not async: a bad path still throws before anything is sent, as the client's own request does.
-    request: <T>(...args: Parameters<ApiClient["request"]>): Promise<T> =>
-      client.request<T>(...args).then((answer) => {
+    request: <T>(...args: Parameters<ApiClient["request"]>): Promise<T> => {
+      const sentIn = recordOf(noted).generation;
+      return client.request<T>(...args).then((answer) => {
         const [method, path] = args;
-        if (method === "POST" && LIBRARY_CHANGES.has(path)) records.delete(noted);
+        const r = recordOf(noted);
+        if (method === "POST" && LIBRARY_CHANGES.has(path)) changed(r);
         const list = method === "GET" && path === "/projects" ? (answer as { projects?: unknown } | null)?.projects : undefined;
-        if (Array.isArray(list)) {
+        // A list asked for before the library last changed may be of the old one: dropped.
+        if (Array.isArray(list) && sentIn === r.generation) {
           // A project whose flag is not said is listed as not known (null).
           const kinds = new Map<string, boolean | null>();
           for (const p of list as Array<{ id?: unknown; encrypted?: unknown } | null>) if (typeof p?.id === "string") kinds.set(p.id, typeof p.encrypted === "boolean" ? p.encrypted : null);
-          records.set(noted, { ...records.get(noted), kinds });
+          r.kinds = kinds;
         }
         return answer;
-      }),
+      });
+    },
   };
   return noted;
 }
 
-/** A `library.state` frame: `open: false`, or another library than the one the record was filled in, empties it. */
+/**
+ * A `library.state` frame: `open: false` empties the record; a library other than the one it belongs to (a record that
+ * belongs to none, too: kinds learned before any state are not known to be of this library) starts it afresh.
+ */
 export function noteLibraryState(client: ApiClient, state: { open?: unknown; libraryId?: unknown }): void {
-  if (state.open === false) return void records.delete(client);
-  if (typeof state.libraryId !== "string") return;
-  const r = records.get(client);
-  const same = r !== undefined && (r.libraryId ?? state.libraryId) === state.libraryId;
-  records.set(client, { libraryId: state.libraryId, kinds: same ? r.kinds : new Map() });
+  const r = recordOf(client);
+  if (state.open === false) changed(r);
+  else if (typeof state.libraryId !== "string" || r.libraryId === state.libraryId) return;
+  else if (r.libraryId !== undefined) changed(r, state.libraryId);
+  else {
+    // The first library heard of since none was: what was learned before goes. A list still out was asked for in this
+    // page's library as it is now (no change of library was heard since): it is kept when it comes.
+    delete r.kinds;
+    r.libraryId = state.libraryId;
+  }
 }
 
 /**

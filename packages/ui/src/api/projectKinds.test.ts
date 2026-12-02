@@ -3,7 +3,7 @@
  * is answered, and emptied when the library closes or another library is opened.
  */
 import { http, HttpResponse, type JsonBodyType } from "msw";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { createClient } from "./client";
 import { mayBeEncrypted, noteLibraryState, withProjectKinds } from "./projectKinds";
 import { BASE, server, TOKEN, url, useMockService } from "../test/service";
@@ -61,6 +61,38 @@ describe("FR-795: the record of the projects' kinds", () => {
   ])("is emptied by %s", async (_name, change) => {
     const client = await filled();
     await change(client);
+    expect(mayBeEncrypted(client, "p1")).toBe(true);
+  });
+
+  // Fourth fix round, Minor 1: the record belongs to ONE library.
+  it("a list answered before any state, then another library's state: nothing of the first list is kept", async () => {
+    server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: [LIST.projects[0]] })));
+    const client = withProjectKinds(createClient(BASE, TOKEN));
+    await client.request("GET", "/projects");
+    noteLibraryState(client, { open: true, libraryId: "lib-B" });
+    expect(mayBeEncrypted(client, "x-of-B")).toBe(true);
+    expect(mayBeEncrypted(client, undefined)).toBe(true);
+  });
+
+  it("a list sent before another library was opened and answered after it: dropped", async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    onTestFinished(() => answer());
+    server.use(
+      http.get(url("/projects"), async () => {
+        await answered;
+        return HttpResponse.json({ projects: [LIST.projects[0]] });
+      }),
+      http.post(url("/libraries/open"), () => HttpResponse.json({ libraryId: "lib-B", name: "B", mode: "read-write" })),
+    );
+    const client = withProjectKinds(createClient(BASE, TOKEN));
+    noteLibraryState(client, { open: true, libraryId: "lib-A" });
+    const listOfA = client.request("GET", "/projects");
+    await client.request("POST", "/libraries/open", { body: { path: "/b" } });
+    noteLibraryState(client, { open: true, libraryId: "lib-B" });
+    answer();
+    await listOfA;
+    expect(mayBeEncrypted(client, undefined)).toBe(true);
     expect(mayBeEncrypted(client, "p1")).toBe(true);
   });
 

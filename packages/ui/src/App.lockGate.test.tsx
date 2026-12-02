@@ -41,7 +41,7 @@ const enc = new TextEncoder();
 const frame = (type: string, data: unknown) => enc.encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 
 /** GET /events: every stream opens with the library's state and stays open; `emit` pushes a frame on each. */
-function eventStreams() {
+function eventStreams(o: { firstState?: boolean } = {}) {
   const open = new Set<ReadableStreamDefaultController<Uint8Array>>();
   // Kept: Node's Request passes the caller's abort on through a weak reference.
   const held: Request[] = [];
@@ -63,7 +63,7 @@ function eventStreams() {
         start(c) {
           ctl = c;
           open.add(c);
-          c.enqueue(frame("library.state", OPEN_STATE));
+          if (o.firstState !== false) c.enqueue(frame("library.state", OPEN_STATE));
         },
         cancel() {
           open.delete(ctl);
@@ -201,8 +201,8 @@ function requestLog() {
  * The app opened on the Library screen (which reads the project list, as it does for a person), then the screen of
  * `c` for `projectId`. Requests the screens send that no handler here answers are refused (404).
  */
-async function openOn(c: Case, projectId: string, list: JsonBodyType = LIST) {
-  const events = eventStreams();
+async function openOn(c: Case, projectId: string, list: JsonBodyType = LIST, firstState = true) {
+  const events = eventStreams({ firstState });
   server.use(
     events.handler,
     http.get(url("/projects"), () => HttpResponse.json(list)),
@@ -326,6 +326,16 @@ describe("FR-795: the gate's own reach", () => {
     act(() => events.emit(frames["library.state"].type, frames["library.state"].data));
     await screen.findAllByText(/were locked, because the folder was gone/);
     expect(lockedView()).toBeNull();
+  });
+
+  // Fourth fix round, Minor 1: the kinds learned in one library are not taken for another's.
+  it("kinds learned before any state let no gated screen of the library then said through", async () => {
+    const transcript = CASES.find((c) => c.name === "the Transcript viewer")!;
+    // No state on the streams yet: the Library screen's list is answered first, then another library's state comes.
+    const { events, content } = await openOn(transcript, PLAIN, ALL_PLAIN, false);
+    act(() => events.emit("library.state", { ...frames["library.state"].data, libraryId: "lib-2", name: "Grant 2025" }));
+    expect(await screen.findByRole("heading", { name: READER_STATES.locked.heading })).toBeTruthy();
+    nothingLeft(content, "");
   });
 
   it("the gate and its record send no request: a plain project's screen at the frame, and an encrypted one's in its place", async () => {
