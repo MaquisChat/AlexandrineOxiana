@@ -18,6 +18,7 @@
  * the screen's reason on a locked project or a read-only library. On a locked project the section is not shown and nothing
  * is read for it (R686: a box drawn without its value could show a wrong one); unlocked, it appears and reads as usual.
  */
+import { dateRuleZone, dayIn } from "@ao/core/dates";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import {
@@ -129,15 +130,17 @@ export interface GovernanceSettingsProps {
 export const EXCEPTION_READABLE_NOTE =
   "In an encrypted project this reason and the approver's name are kept in the project's rules file, which can be read without the passphrase. Do not put a participant's name in them.";
 
-/** Today in this computer's time zone, YYYY-MM-DD (protocol dates are read in it when no project time zone is set). */
-const localToday = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-};
+/**
+ * Today, YYYY-MM-DD, in the zone the policy engine reads the protocol's dates in (FR-808, R160 as amended,
+ * `dateRuleZone`): the project's time zone when one is set (`projectZone`), else this computer's.
+ */
+const protocolToday = (projectZone: string | null) => dayIn(new Date(), dateRuleZone({ timeZone: projectZone ?? undefined }, "protocol", undefined));
 
 export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<{ yaml: string; sha256: string } | null>(null);
   const [text, setTextNow] = useState("");
+  /** FR-808: the project's time zone as the retention card last read it; the capture card reads "today" in it. */
+  const [projectZone, setProjectZone] = useState<string | null>(null);
   // What the cards show is parsed from `parseText`: at once for form edits, 300 ms after the last
   // keystroke in the raw editor (R117 I7: no full parse per keystroke of a large file).
   const [parseText, setParseText] = useState("");
@@ -424,6 +427,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
             disabled={off}
             {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
             cancelled={cancelled}
+            projectZone={projectZone}
             onChange={change}
             onClearDefault={(path) => {
               setStatus(null);
@@ -461,7 +465,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
             />
             <Required cfg={cfg} control="retention.rawDataDestroyAfter" />
           </div>
-          <Retention api={api} projectId={projectId} locked={projectLocked} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+          <Retention api={api} projectId={projectId} locked={projectLocked} onZone={setProjectZone} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Audit log" controls={["audit"]}>
@@ -814,9 +818,12 @@ function CaptureMethods({
   cancelled,
   onChange,
   onClearDefault,
+  projectZone,
 }: {
   cfg: Config | null;
   disabled: boolean;
+  /** The project's time zone as last read (null: none set, or not read yet): "today" is read in it (FR-808). */
+  projectZone: string | null;
   /** The element saying why the rules cannot be changed now. */
   whyId?: string;
   /** Changes when a reason dialog is cancelled: the default legal basis field is reset from the rules. */
@@ -826,7 +833,7 @@ function CaptureMethods({
 }) {
   const id = useId();
   const on = new Set(cfg?.captureMethods ?? []);
-  const needs = cfg ? captureNeeds(cfg, localToday()) : [];
+  const needs = cfg ? captureNeeds(cfg, protocolToday(projectZone)) : [];
   const basisPath = `consent.defaultLegalBasis.${WEB_LEGAL_CATEGORY}`;
   const basis = cfg?.consent.defaultLegalBasis?.[WEB_LEGAL_CATEGORY] ?? "";
   const toggle = (m: CaptureMethod, checked: boolean) => {
@@ -1262,7 +1269,7 @@ function ProtocolDocuments({ api, projectId, whyId }: { api: GovernanceApi; proj
  * `whyId`: as for ProtocolDocuments; the time zone and destruction are then shown but off. `locked`: the project is
  * locked; its destruction certificates are then neither read nor shown, and nothing of them is kept (FR-770, R705).
  */
-function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean }) {
+function Retention({ api, projectId, whyId, locked = false, onZone }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; onZone?: (zone: string | null) => void }) {
   const [due, setDue] = useState<RetentionDue | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -1283,6 +1290,9 @@ function Retention({ api, projectId, whyId, locked = false }: { api: GovernanceA
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
+  // FR-808: the capture card reads "today" in the saved zone too.
+  const savedZone = zone?.saved ?? null;
+  useEffect(() => onZone?.(savedZone), [onZone, savedZone]);
   const [tzBusy, setTzBusy] = useState(false);
   const [tzSaved, setTzSaved] = useState(false);
   const [tzError, setTzError] = useState<string | null>(null);

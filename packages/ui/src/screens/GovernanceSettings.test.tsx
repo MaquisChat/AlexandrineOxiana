@@ -1655,26 +1655,35 @@ describe("Automatic transcription, on the Governance screen (whole channels, Tas
   });
 });
 
-describe("FR-710: the protocol's dates on the capture card", () => {
-  // FR-710 (a product fault, for a ruling; not mended): the capture card's list of what a capture also needs reads
-  // "today" in this computer's zone (GovernanceSettings.tsx `localToday`), while the policy engine reads the protocol's
-  // dates in the project's time zone when one is set (R160, `dateRuleZone`). A project set to Pacific/Auckland, opened
-  // in Chicago at 20:00 on 3 December (15:00 on 4 December in Auckland), with a protocol that expired on 3 December:
-  // every capture is refused, and the card says "Nothing else under these rules."
-  it.fails("reads today in the project's time zone when one is set (Chicago computer, Auckland project)", async () => {
-    const zone = process.env.TZ;
-    process.env.TZ = "America/Chicago";
-    vi.setSystemTime(new Date("2026-12-04T02:00:00.000Z"));
-    onTestFinished(() => {
-      vi.useRealTimers();
-      if (zone === undefined) delete process.env.TZ;
-      else process.env.TZ = zone;
+describe("FR-710, FR-808: the protocol's dates on the capture card", () => {
+  // The capture card's list of what a capture also needs reads "today" in the zone the policy engine reads the
+  // protocol's dates in (R160, `dateRuleZone`): the project's time zone when one is set, else the computer's. A project
+  // set to Pacific/Auckland, opened in Chicago at 20:00 on 3 December (15:00 on 4 December in Auckland), with a protocol
+  // that expired on 3 December: every capture is refused, and the card says so.
+  const EXPIRED = (d: string) => `A renewed protocol approval: it expired on ${d}, and captures are refused until it is renewed.`;
+  for (const c of [
+    { what: "a Chicago computer at 20:00 on 3 December: not yet expired", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, expires: "2026-12-03", expired: false },
+    { what: "an Auckland computer at 08:00 on 4 December: expired", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, expires: "2026-12-03", expired: true },
+    { what: "reads today in the project's time zone when one is set (Chicago computer, Auckland project)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", expires: "2026-12-03", expired: true },
+    { what: "a Chicago computer at the spring change (01:59:57 on 14 March): expired the day before", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, expires: "2027-03-13", expired: true },
+  ]) {
+    it(c.what, async () => {
+      const zone = process.env.TZ;
+      process.env.TZ = c.tz;
+      vi.setSystemTime(new Date(c.at));
+      onTestFinished(() => {
+        vi.useRealTimers();
+        if (zone === undefined) delete process.env.TZ;
+        else process.env.TZ = zone;
+      });
+      serve({ yaml: `protocol:\n  number: IRB-2026-114\n  expires: "${c.expires}"\n` });
+      server.use(http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, timeZone: c.zone, due: [] })));
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      if (c.zone) await screen.findByDisplayValue(c.zone);
+      else await screen.findByText("Nothing is due for destruction.");
+      if (c.expired) await waitFor(() => expect(card("Capture methods").textContent).toContain(EXPIRED(c.expires)));
+      else expect(card("Capture methods").textContent).not.toContain("it expired on");
     });
-    serve({ yaml: `protocol:\n  number: IRB-2026-114\n  expires: "2026-12-03"\n` });
-    server.use(http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, timeZone: "Pacific/Auckland", due: [] })));
-    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
-    await loaded();
-    await screen.findByDisplayValue("Pacific/Auckland");
-    expect(card("Capture methods").textContent).toContain("A renewed protocol approval: it expired on 2026-12-03, and captures are refused until it is renewed.");
-  });
+  }
 });

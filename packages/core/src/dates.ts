@@ -2,9 +2,9 @@
  * An instant as a person reads it: its day and time in a zone (FR-807). Platform-neutral: no node: imports.
  * The instants themselves stay the ISO UTC text they are stored as; only what is written for a person to read moves.
  */
-import { eventZone } from "./model/project.js";
+import { dateRuleZone, eventZone } from "./model/project.js";
 
-export { eventZone };
+export { dateRuleZone, eventZone };
 
 /** `YYYY-MM-DD HHmm` in `tz` (the researcher's), as dated file names write it. */
 export function formatModified(date: Date, tz?: string): string {
