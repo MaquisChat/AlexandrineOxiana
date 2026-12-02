@@ -371,3 +371,74 @@ A fresh implementer, on the coordinator's four rulings on the second look. Branc
 - `dialogs.r145.test`: 42
 - `@ao/ui` typecheck: clean.
 - The scratch copy `u2-Reader.test.tsx.orig` was made in my own scratchpad and removed by exact name. No command was refused.
+
+## Third fix round
+
+A fresh implementer, on the coordinator's ruling (R802): one gate at the app's shell. Branch `r22-u-gone-screens`, from 3c3e97b to head **d455950** (one commit). Not pushed. Only `packages/ui/` changed. No CSS. Product lines: 91 added, 6 removed (App.tsx, SourceWaitNotice.tsx, the new api/projectKinds.ts, comments included). `git status --short` is empty.
+
+### What was built
+- **The record** (`src/api/projectKinds.ts`, new):
+  - `:10` a `WeakMap` keyed by the app's client: the library id it was filled in and a Map of project id → `encrypted` (`null` when an answer did not say). Nothing else, page memory only.
+  - `:14-33` `withProjectKinds(client)`: the app's client with `request` wrapped. Every answer of `GET /projects` that passes through it fills the record; this covers every existing caller (the Library screen, `governanceApi`, `captureApi`, `importApi`, the Reader route), with no new read. A successful `POST /libraries`, `/libraries/open`, `/libraries/reconnect` or `/libraries/close` empties it. Not `async`: a bad path still throws before anything is sent.
+  - `:36-41` `noteLibraryState`: a `library.state` with `open: false`, or with another `libraryId` than the record's, empties it; the same library (the folder back, adopted again) keeps it.
+  - `:48-52` `mayBeEncrypted(client, projectId)`: the project's own kind when known; otherwise true unless the record is non-empty and every project in it is known plain.
+- **The store's signal** (`components/SourceWaitNotice.tsx`): `:153, :163` an optional `onProjectsLocked(locked)` prop; `:324-325` it is told `shownFolder?.projectsLocked === true` (the same condition under which S3b is said, so it ends at `open: false`, at a state without it, and when a refused or ended stream clears everything, as the notice already does); `:232` each `library.state` goes to `noteLibraryState`.
+- **The gate** (`App.tsx`):
+  - `:85` the five paths: `/transcript`, `/import/review`, `/import`, `/audit`, `/capture`.
+  - `:87-91` `routeFor` (same signature) now returns `<Shell>`.
+  - `:93-115` `Shell` keeps the notice's `projectsLocked`. While it holds, and the path is one of the five, and `mayBeEncrypted(client, projectInQuery(search))`, the screen is replaced (unmounted) by the Reader's locked view, reused: `ReaderStateView` with `READER_STATES.locked` ("Project locked" / "This project is locked. Unlock it in the library to read its files."), `focus` (the heading takes the focus as in the Reader), and `LibraryLink` ("Go to the library", to the project's library address, or `/` with none). "Back to library" stays above it, as before. When the signal ends, the screen is mounted afresh.
+  - `:124` `App` wraps its client with `withProjectKinds`.
+- **No new sentence.** No sentence changed.
+
+### How each screen's project is known
+| Screen | How its project is chosen | What the gate uses |
+|---|---|---|
+| Transcript viewer | `?project=&source=`, both required (`routes/transcript.tsx:18-28`). | The address's project. |
+| Review queue | `?project=` (with or without `&batch=`/`&source=`). Without a project, `ReviewRoute`'s own picker chooses one IN PLACE, and the address is not changed (`routes/import.tsx:176-182`). | The address's project; none named counts as not known. |
+| Import wizard | `?project=` is only its first choice. Without one, it takes the first unlocked project (`ImportWizard.tsx:152`). Its picker changes the project IN PLACE (`:134-137, :361-362`). The run and report put it in the address (`:293`). | The address's project; none named counts as not known. |
+| Audit log | `?project=`; the picker navigates (`routes/governance.tsx:209`). | The address's project; none named counts as not known. |
+| Capture | `?project=`; the picker navigates (`Capture.tsx:1479`). | The address's project; none named counts as not known. |
+
+The record is filled when the person passes through the Library screen (which lists the projects), and by the Audit log's, Capture's and the Import wizard's own lists. The Transcript viewer and a Review queue reached directly with no list read before find the record empty, so the gate closes them (the safe side).
+
+### Tests (all seen failing first except where said)
+`src/App.lockGate.test.tsx` (new, 29 tests). It renders the real `App`: the Library screen first (it reads the list, as for a person), then the screen. One `/events` handler pushes frames to every open stream.
+- For each of the five, `describe.each`:
+  - `it.each` ×2 "an encrypted project: a projectsLocked frame in library.state / source.wait replaces the screen by the locked view, and nothing of it is left". It checks the heading, the sentence and the link's `href`, that `document.activeElement` is the heading, the screen's text absent from the page, the typed value in no field, and no `audio`/`video` element. **Failed first.**
+  - "a plain project: projectsLocked changes nothing, and what was typed stays": the segment's text, a ticked row, the folder path, the links field (the Audit log has no field until a dialog opens, so its event's text stands in). A guard: it **passed before and after**.
+  - "a project whose kind was never learned: the gate closes it": the list does not say that project's `encrypted`. **Failed first.**
+  - "the gate lifts when the library's state no longer says projectsLocked: the screen is shown again, freshly mounted": the locked view goes, the content is back, and the typed value is not. **Failed first.**
+- "the gate's own reach":
+  - "a screen whose address names no project: closed while a project may be encrypted, its way back to the library naming none". **Failed first.**
+  - "every project known plain and no project in the address: the screen is not touched". Guard, passed before.
+  - "a screen that is not one of the five is not touched". Guard, passed before.
+  - "the gate and its record send no request: a plain project's screen at the frame, and an encrypted one's in its place". It logs every request (MSW `request:start`). The log is unchanged at the frame and at the navigation to the encrypted project, whose screen is never mounted. **Failed first** (no locked view).
+
+`src/api/projectKinds.test.ts` (new, 9 tests). It was written after the module, and each test was then seen failing on a mutation of a scratch copy (kept in my scratchpad, restored, and removed by name):
+- With no filling: "is filled from the project list's answer…", "every project known plain…", and "is kept through a state of the same library" all fail. So does the `async` wrapper's "a bad path still throws before anything is sent…".
+- With no emptying: "is emptied by" ×4 fail (a closed state, another library's state, the app's own close, the app's own open).
+- "knows nothing before a list was answered" is a guard of the default and passes under both.
+
+No existing test was changed.
+
+### NEEDS A RULING
+1. **A picker that changes the project in place** (Import wizard, and the Review queue's picker when no project is named): the gate sees the address's project, not the one picked. A person at `/import?project=<plain>` who picks an encrypted project in the wizard's own list keeps that screen, with its recent imports, through `projectsLocked`. The same holds on `/import/review?project=<plain>&batch=…` after picking another project there.
+   - Options: (a) treat these two paths' project as never known, so they close whenever any project may be encrypted (this breaks "a plain project is not touched" for them); (b) the pickers write the project into the address with `replace`. This is a change in the two screens, and the wizard is keyed on the address (`routes/import.tsx:43`), so it would remount at a pick unless the key is changed too; (c) accept and list.
+   - Recommendation: (b), in a later round, one commit per screen.
+2. **A refused or ended notice stream lifts the gate.** That is the notice's own rule: everything is cleared and said again by the next stream. The screens then mount and are refused 503 while the folder is gone, and the next stream's `library.state` closes them again. Accept, or keep the gate shut until a `library.state` says otherwise.
+
+### Not as the brief expected
+- The record is filled in a wrapper of the app's client (`withProjectKinds`), not in each of the five API functions that read `GET /projects`. Every list answer passes through it, so one place covers all of them, the Reader route's own read included.
+- `routeFor` with a client that was not wrapped (some tests) has an empty record. It is only consulted while `projectsLocked` is said.
+
+### Runs (each file alone, `nice -n 10`)
+- `App.lockGate.test`: 29 passed. `api/projectKinds.test`: 9. `App.test`: 19. `SourceWaitNotice.test`: 78. `reachability.test`: 3.
+- `routes/reader.find`: 22. `routes/reader.test`: 13. `routes/tools`: 10. `routes/transcript`: 4. `routes/import`: 19. `routes/governance`: 29. `governance.firstReads`: 37.
+- `About`: 18. `NewProject.outcome`: 26. `SearchSources`: 42. `YourLibrary`: 60. `ZoteroSync`: 62. `WatchedFolders`: 68.
+- `FindAcquire`: 244. On its first run, one test failed: "FR-795: projectsLocked in the library's state …", a test that renders `FindAcquire` directly, not through the shell. It passed alone and on a whole-file rerun (244 passed), so it was the load.
+- `TranscriptViewer`: 80. `TranscriptViewer.firstReads`: 12. `AuditLog`: 20.
+- `ReviewQueue`: 130. `ReviewQueue.firstReads`: 19. `ReviewQueue.look`: 18. `ReviewQueue.lookUp`: 31. `ProjectReviewQueue`: 26.
+- `ImportWizard`: 64. `ImportWizard.firstReads`: 20. `StepReport`: 25. `StepScan`: 3. `StepSource.shell`: 7.
+- `Capture`: 114. `Capture.firstReads`: 15.
+- `@ao/ui` typecheck: clean.
+- No command was refused.

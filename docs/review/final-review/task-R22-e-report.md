@@ -97,3 +97,111 @@ None.
 - ui: `StatusBanner` 83/83; `Library` 53/53.
 - Typecheck: `@ao/library`, `@ao/library-service`, `@ao/ui` clean.
 - Not run: `repo/lock-mid-read.test.ts`, which imports backup.ts. It takes about 2,000 s under load (R778), so I left it for the coordinator's full run.
+
+## Fix round
+
+Implementer of the fix round (a fresh one), worktree `.claude/worktrees/kg-3b`, branch `r22-e-engine`, from ccbadc1. Eight commits, one per ruling, not pushed:
+- `6c47cae` point 1
+- `91d0922` point 2
+- `b411fca` point 3
+- `49ab19a` point 4
+- `9567fa7` point 5
+- `d726f9b` point 6
+- `38671fd` point 7
+- `c390032` point 8 (head)
+
+### 1. The check and the rebuild skip only the folders the opening said (I1, Minor 6)
+- How they know: the opening of a repository is recorded against its library handle (`noteOpening`, `packages/library/src/repo/state.ts:187`, called at the end of `openRepoInternal`, `repo/repo.ts:853`). `projectsAsOpened(lib)` (`state.ts:192`) answers two questions:
+  - `leftOut(rel)`: whether the folder is named by one of the opening's `project-record-damaged` or `project-record-unreadable` warnings (`LEFT_OUT_AT_OPENING`, `state.ts:182`);
+  - `held(rel)`: the record, as loaded, of the project the repository holds at that folder.
+
+  This follows `backup.ts`'s `backupsInFlight` (a WeakMap on the Library). So every caller of the check or the rebuild with that library follows the rule without a change: the service, the CLI's `rebuild-index`, `reconnectLibrary`. A library on which no repository was opened gets the behaviour of the base.
+- "Check library" (`reconnect.ts:427`) skips only `leftOut` folders. Any other entry without a record gives the base's row: `{ path: "Projects/<name>/project.json", message }`.
+- The rebuild (`index/rebuild.ts:244-249`) skips only `leftOut` folders. Any other entry without a record gives the base's row: `{ folder: "Projects/<name>", message }`. A project the repository still holds is then indexed from its record as loaded, so its rows stay and search still finds it.
+- A folder the opening said and that is repaired while open stays left out by both until the library is opened again (Minor 6).
+- Messages, row by row against the base (`git show e793996:packages/library/src/index/changes.ts`):
+  - the base's messages are kept: `project.json: <the parser's words>`, and for a read error the error's own message (`readProjectRecord` now carries `message`, `state.ts:133`);
+  - `ProjectEntry.damaged` (no longer read) was removed.
+- Tests (`repo/damaged-project.test.ts`), both seen failing first:
+  - "a record damaged AFTER the opening…": it failed at the check, `errors: []`. It now checks the check's row, the rebuild's row, and that search finds the project (by text and by project);
+  - "a folder the opening said and that is repaired…": it failed with `indexed: 2`. It now checks that the rebuild and the check leave the project out, and that the next opening lists and indexes it.
+
+### 2. The sentence (`packages/ui/src/components/StatusBanner.tsx:224`, the one place it lives)
+"A project's folder in this library could not be read, because its record file (project.json) is damaged: {the folder's name}. The other projects are not affected. Nothing in that folder has been changed. To get the project back, restore it from a backup, or put back a good copy of the file and open the library again. A restored project comes back in a new folder; this message stays until the damaged folder is moved out of the library's Projects folder."
+- Test changed: `StatusBanner.test.tsx` "FR-803 (R796, R798 2)…". It pins the new sentence and failed first against the old one.
+
+### 3. A record that cannot be opened (Minor 4)
+- `readProjectRecord` (`state.ts:133`):
+  - `EISDIR` is `damaged` ("a folder");
+  - `EACCES`, `EPERM`, `EIO`, `ENXIO`, `ENODEV`, `ESTALE`, `ELOOP` and `ETIMEDOUT` (`RECORD_CANNOT_BE_OPENED`, `state.ts:113`) give `unreadable`;
+  - any other code (EMFILE and the like) is thrown, as before.
+- The loader pushes a new kind, `project-record-unreadable` (`audit-store.ts:83`, `state.ts:699`). Its detail is "a project folder's record file (project.json) could not be opened (<code>); that project was not opened and nothing in its folder was changed".
+- A folder that cannot be opened is treated as a damaged one everywhere: in `damagedProjectFolders` (markers left), in `leftOut`, in the service's `place` (`apps/library-service/src/state.ts:2277`), in the UI sentence (`StatusBanner.tsx:226`) and in the CLI (point 7).
+- New sentence, word for word: "A project's folder in this library could not be read, because its record file (project.json) could not be opened: {the folder's name}. The other projects are not affected. Nothing in that folder has been changed. Check that the file can be read (its permissions, the disk it is on), then open the library again."
+- Tests:
+  - EISDIR, through a real folder: "a folder" added to the five-shape `it.each`. It failed first with `EISDIR: illegal operation on a directory`.
+  - The other codes: the loader has no file-system seam, so EACCES is tested by a test that runs only as a non-root user (`it.skipIf(asRoot)`, found by `pnpm test:nonroot`'s pattern). It is in `damaged-project.test.ts` and in `apps/library-service/src/damaged-project.test.ts`. I ran both as `nobody` through `setpriv`, as the script does: they failed first (EACCES at the opening; no `place`) and now pass. EPERM and EIO are not tested: there is no seam.
+  - `StatusBanner.test.tsx` "R798 3…": it failed first.
+
+### 4. `appendResolve` refuses on a damaged record (Minor 3)
+- `repo/pending-writes.ts:318` passes `onDamaged` and throws: "the project's record file (project.json) is damaged (…); the choice is recorded, and nothing was written in its audit log". For a record that cannot be opened, the message says "could not be opened (<code>)" instead. This is an internal message, which the service answers as it answers any unknown error; it is not a new sentence on screen.
+- Test: `pending-writes.test.ts` "R798 4…". It uses a record of the wrong shape with its id kept, because a torn record already makes the marker invalid. It failed first: the promise resolved and `txn.resolve` was appended. It now checks that the resolve is refused, that the audit log is unchanged and that the marker is kept.
+
+### 5. An interrupted change in a damaged folder is not offered (Minor 5)
+- One rule, `leave` (`repo/repo.ts:682`): a readable marker whose folder is left out. An unreadable marker is still reported, as before.
+  - At the writable opening the rule is unchanged.
+  - At the read-only opening such markers are subtracted from the count (`repo.ts:726`).
+  - `pendingWrites` leaves them out (`pending-writes.ts:184`, `leftWithItsFolder` at 197, by the opening's warnings).
+- Test: `damaged-project.test.ts` "R798 5…". It failed first: the list held the marker.
+  - While the folder is damaged, the list is empty and a read-only opening beside it counts nothing.
+  - Once repaired, a read-only opening counts "1 interrupted change(s)…" and lists it.
+  - The next writable opening rolls it back (`rolled-back-incomplete-write`, `half-made.txt` gone). This is the review's P1, kept as a test.
+
+### 6. Two lines no test held (Minors 1, 2)
+- `damaged-project.test.ts` "R798 6…": a choice to roll back is recorded (crash `before-changes`) for a marker in the damaged folder.
+  - Proved by mutation: with `if (leave?.(i)) continue;` removed from `completeRecordedResolves`, it fails (the folder's hashes differ). Restored.
+- `backup-root-gone.test.ts` "R798 6…": `failBackup` with `stateWrite` renames the root away inside the failure's state write.
+  - Proved by mutation: with `writeState` back to `mkdir(dir, { recursive: true })`, it fails (the old place exists). Restored.
+
+### 7. The CLI names the folder (Minor 8)
+- `apps/cli/src/commands/common.ts`:
+  - `IntegrityView.place` (line 23) is set for the two kinds (line 34);
+  - the stderr line is `Warning: Projects/<visible(name)>: <detail>` (line 58), through `visible` (`output.ts`, FR-651), so a newline, ESC or bidi character in the name is an escape and the warning stays one line;
+  - `--json` carries `place` (through `jsonVisible`).
+- Test: `cli.test.ts` "R798 7…". Two damaged projects, one folder renamed by hand to hold `\n\x1b[2J‮`.
+  - It failed first: the two lines were identical ("Warning: library: …").
+  - It now checks two different lines, each naming its folder, and no raw control character.
+
+### 8. What the app itself leaves under `Projects/<name>`: found, and nothing to mend
+- **Delete a project:** the app has no such operation (no engine call, no route).
+- **Retention destruction** (`destroyRaw`): the files go and a certificate goes in `retention/`. The project keeps its `project.json` and loads.
+- **Interrupted creation** (and a restore's staging): the staging is `Projects/.creating-<id>`. It is hidden, so it is skipped, and the writable opening sweeps it.
+- **Split move:**
+  - The moved folder keeps its record and gets `MOVED.json` (`projectMovedAway` skips it before the record is read).
+  - "Delete old copy" removes the verified files and removes `MOVED.json` only when nothing is left in the folder. Then the emptied folders are removed, so the folder goes.
+  - A deletion cut short leaves `MOVED.json`, so the folder is still skipped.
+- **The other shapes:** no app path leaves a folder with only `audit/`, only `retention/` or only `keys/`. Only `audit/` would count as a mark.
+- Test, through the engine's own calls (`createProject`, `destroyRaw`, `executeMove` with `excludeProjectIds`, `deleteOldCopy`), opening after each: no `project-record-*` warning, and the rebuild and the check have no error. The interrupted creation's staging is laid out by hand as a crash leaves it: `createProject` has no crash seam. The test passed at once: it guards, and nothing was changed. `PROJECT_MARKS` is unchanged and the six damaged shapes are still detected.
+
+### Existing tests changed
+- `StatusBanner.test.tsx` "FR-803…": the sentence (point 2).
+- `damaged-project.test.ts`: the `it.each` list gained "a folder" (point 3), and `afterEach` also clears `seams.failUndo`.
+
+### NEEDS A RULING
+1. **"As at the base" for a record that is MISSING in a folder the opening did not say** (deleted while the library is open). The base said nothing of a folder without `project.json`: the check skipped it, and the rebuild skipped it and dropped its rows. I give it an error row, `project.json: missing`, like the other damaged shapes, and the rebuild keeps the held project's rows. This follows the ruling's "the error row", but it differs from the base in that one row. The alternative is no row, with the rows kept. Recommendation: keep the row.
+2. **An encrypted, unlocked project damaged after the opening:** the rebuild keeps its outline rows, but its in-memory rows are not reloaded (`reloadUnlocked` reads the record from disk) until the library is opened again. Recommendation: leave it; it is a narrow case.
+
+### Found that the brief did not expect
+- `planMove` refuses while a `Projects/.creating-<id>` staging folder is present, naming the hidden folder ("…repair or remove them first: Projects/.creating-…"). `move.ts` `readProjects` does not skip hidden folders. The writable opening sweeps such a folder, so in practice it is seen only while a creation or a restore is running. This is a move rule; I did not change it.
+- The CLI's `Warning: <project name>: …` line puts a project's name through `visibleLines`, not `visible`. A project name holding a newline would therefore make two lines. This predates the batch, and I did not change it.
+
+### Runs (single files, `nice -n 10`; last summary line)
+- library:
+  - new and changed files: `repo/damaged-project.test.ts` 16 passed, 1 skipped as root; all 17 pass as `nobody`. `export/backup-root-gone` 4/4; `repo/pending-writes` 23/23.
+  - files that import the changed code: `reconnect` 61/61; `index/index` 60/60; `index/rebuild-interrupted` 13/13; `job-journal` 28/28; `library` 35/35; `repo/repo` 63/63; `repo/pending-writes-close` 14/14; `repo/txn-completion` 9/9; `repo/lock-pending` 3/3; `repo/attention` 34/34; `repo/stray-files` 1/1; `repo/closed-library` 6/6; `repo/recovery-code` 31/31; `repo/rollback-rerun` 30/30; `repo/txn-temp-sweep` 11/11; `move` 170/170; `export/restore-governed` 77/77; `retention` 23/23; `export/backup` 23/23; `import/watch` 144/144; `repo/close-guard` 942/942.
+- library-service: `damaged-project` 1 passed, 1 skipped as root; 2/2 as `nobody`. `log-fields` 13/13; `integrity-progress` 4/4; `server` 169 passed, 1 skipped (the skip is already in the file).
+- ui: `StatusBanner` 84/84; `Library` 53/53.
+- cli: `cli.test.ts` 44/44.
+- Typecheck: `@ao/library`, `@ao/library-service`, `@ao/ui` and `@ao/cli` are clean.
+- Not run: `repo/lock-mid-read.test.ts` (about 1,300 to 2,000 s; left for the coordinator's full run).
+- The non-root runs used `setpriv` as `nobody`, in a private HOME folder that I made and then removed.

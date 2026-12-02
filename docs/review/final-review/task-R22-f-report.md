@@ -329,3 +329,10 @@ I am a fresh implementer. There are six commits on 51dbd0f, one per point, and t
 - Typecheck: `@ao/library` and `@ao/library-service` both exit 0.
 - Refused by a permission check: a `rm` of my own scratch copies whose path used a shell variable. I removed them afterwards by their literal paths.
 - `git status --short` is empty.
+
+## The start-up line, with a colon
+
+- `apps/library-service/src/startup-token.ts:301` (`startHelpCode`): the line is now `The library service could not start: {kind} {code}. If you ask for help, give this code.` (kind and code as before).
+- `main.test.ts` (FR-802 block) and `startup-token.test.ts` (lines ~409-439): expect the new line; `shown(...)` assertions restored in main.test.ts for ENOTDIR, NotALibraryError and EADDRINUSE.
+- main.test.ts: 3 tests failed before the product change (seen). startup-token.test.ts was run only after the change.
+- Runs: main.test.ts 19 passed; startup-token.test.ts 34 passed; log-fields.test.ts 13 passed; typecheck clean.
