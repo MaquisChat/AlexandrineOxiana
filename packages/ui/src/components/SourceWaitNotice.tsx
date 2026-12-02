@@ -85,9 +85,10 @@ export const S2_TEXT =
 /**
  * R796 ruling 19, S3a (`projectsKept`): the projects that were unlocked stay unlocked for a time after the folder went.
  * The number comes from the constant the service counts with (`GONE_KEYS_KEPT_MINUTES`), never typed into the sentence.
+ * The fix round: its last sentence names "Lock project", which locks such a project while the folder is gone.
  */
 export const s3aText = (minutes: number): string =>
-  `The projects you had unlocked stay unlocked for ${minutes} minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, quit the app.`;
+  `The projects you had unlocked stay unlocked for ${minutes} minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, use “Lock project” on the Library screen or quit the app.`;
 /** R796 ruling 19, S3b (`projectsLocked`): that time ran out with the folder still gone, and they were locked. */
 export const s3bText = (minutes: number): string =>
   `The projects you had unlocked were locked, because the folder was gone for more than ${minutes} minutes; you will need their passphrases again. If you were typing in one of them, copy your text somewhere else now: it cannot be saved here.`;

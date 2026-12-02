@@ -884,8 +884,9 @@ describe("the library's folder gone (FR-795, S1 to S5)", () => {
     expect(S2_TEXT).toBe("If you renamed or moved the folder, or the disk now has a different name, use \u201cSwitch library\u201d on the Library screen and open the library from where it is now.");
     // R796 ruling 19: S3 is replaced by S3a (`projectsKept`) and S3b (`projectsLocked`), the number from the constant.
     expect(GONE_KEYS_KEPT_MINUTES).toBe(10);
+    // The fix round: S3a's last sentence names "Lock project" (the button exists and works while the folder is gone).
     expect(S3A_TEXT).toBe(
-      "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, quit the app.",
+      "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, use \u201cLock project\u201d on the Library screen or quit the app.",
     );
     expect(S3B_TEXT).toBe(
       "The projects you had unlocked were locked, because the folder was gone for more than 10 minutes; you will need their passphrases again. If you were typing in one of them, copy your text somewhere else now: it cannot be saved here.",
