@@ -6,6 +6,7 @@
  * nothing is deleted. A participant or session can be deleted only when nothing links to it (asked
  * first); otherwise the service says what still does.
  */
+import { eventDay } from "@ao/core/dates";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { ConsentRecord, GovernanceApi, LikelyPair, Participant, Session } from "../api/governance";
 import { ApiClientError } from "../api/client";
@@ -130,6 +131,8 @@ export function Fieldwork({
   const [pairs, setPairs] = useState<LikelyPair[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [consents, setConsents] = useState<ConsentRecord[]>([]);
+  /** FR-807: the project's time zone as the consents' read gave it (null: none): a withdrawal's day is read in it. */
+  const [projectZone, setProjectZone] = useState<string | null>(null);
   const [complete, setComplete] = useState(true);
   const [error, setError] = useState<string | null>(null);
   /**
@@ -197,6 +200,7 @@ export function Fieldwork({
       setPairs(p.likelyPairs ?? []);
       setSessions(s.sessions);
       setConsents(c.consents);
+      setProjectZone(c.timeZone ?? null);
       setComplete(p.complete && s.complete && c.complete);
       setUnanswered(null);
     } catch (err) {
@@ -496,7 +500,7 @@ export function Fieldwork({
                   ) : null}
                   {c.withdrawn ? (
                     <strong className="ao-deny">
-                      Withdrawn on <UserText>{c.withdrawn.at.slice(0, 10)}</UserText>
+                      Withdrawn on <UserText>{eventDay(c.withdrawn.at, { timeZone: projectZone ?? undefined }, undefined)}</UserText>
                     </strong>
                   ) : (
                     <>

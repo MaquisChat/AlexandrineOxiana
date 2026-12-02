@@ -254,6 +254,14 @@ describe("retention (spec 6.3(5))", () => {
     expect(cleared.json).toEqual({ timeZone: null });
     expect((await call({ url: `/projects/${pid}/retention` })).json.timeZone).toBeNull();
   });
+
+  it("FR-807: the consents' read says the project's time zone (null: none), so the screen dates a withdrawal in it", async () => {
+    expect((await call({ url: `/projects/${pid}/consents` })).json).toEqual({ consents: [], complete: true, timeZone: null });
+    await call({ method: "PUT", url: `/projects/${pid}/time-zone`, body: { timeZone: "Pacific/Auckland" } });
+    expect((await call({ url: `/projects/${pid}/consents` })).json.timeZone).toBe("Pacific/Auckland");
+    // The other two reads are as they were.
+    expect((await call({ url: `/projects/${pid}/sessions` })).json).toEqual({ sessions: [], complete: true });
+  });
 });
 
 describe("researcher name (device setting, R84/R117 carry-over)", () => {
