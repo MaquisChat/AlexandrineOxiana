@@ -177,3 +177,39 @@ attempt decides by the same rules as the first. No path writes a lock where the 
 - `pnpm --filter @ao/library typecheck`: clean.
 - Scratch: two scratch dirs `r23l-*` made by the measurement scripts. Each removed its own files and its folder by exact
   name in the same script. My temporary copy `scratchpad/r23l-lock-fixed.ts` was removed by its exact name.
+
+## Second fix round (review 2, I-2; ruling R821)
+
+### What changed (packages/library/src/lock.ts)
+- `writtenLongAgo`, :99–104: an exact zero (`made === held`) is no longer "cannot be measured" by itself. The time of
+  `<library>/library.json`, a file this opener did not just write, is read. If it is finite and differs from the probe's
+  time, the file system keeps real times and the heartbeat fell in the probe's tick: `false`, written just now, a live
+  holder, refused. If it is the same time, or cannot be had (absent, an error, not a number): `true`, the clock alone
+  decides, as before. The 2 s rule, the 120 s rule and the re-read on refusal are unchanged.
+- The comment on `writtenLongAgo` (:73–80) now says exactly that, in place of "an exact zero in one tick follows the
+  clock alone".
+
+### Tests (lock.test.ts, in "R819: …")
+- `stampTimes(probe, lock, meta = probe)` now also reports `library.json`'s time (by default the probe's: every file one
+  time). `plantMeta()` writes a `library.json`.
+- NEW "R821: a file system with 1 s times, a LIVE holder (clock behind) whose heartbeat fell in the probe's second,
+  library.json older": probe = lock = T, library.json = T − 37 s, so `{acquired:false, holder}` and the lock byte for
+  byte the same. **Failed first** against 037a5b8 ("expected { acquired: true } to deeply equal { acquired: false, … }").
+  The equal times come from the mocked `stat`, as in the other R819 tests, not from `utimes` on a real 1 s file system.
+- NEW "R821: an exact zero with library.json's time not to be had (absent, not a number, a read that fails)": taken over.
+- CHANGED the existing "Minor 1: equal times …" test: it now writes a `library.json` first, so that "every file one
+  time" includes library.json (the case the ruling keeps let through). Before, the fixture had no library.json, so the
+  test would have passed through the "cannot be read" branch and not tested the one-time file system.
+- These last two keep the base's behaviour, so they pass on 037a5b8 as they must. They were seen failing under a
+  mutation (any exact zero treated as live, ignoring library.json): both red. The mutation was reverted from a copy, and
+  the copy was removed by its exact name.
+
+### The rule, re-proved
+The only new outcome is `false` (refuse), and only where the old code returned `true` on an exact zero. Every other
+branch returns what it returned before. The head therefore still writes a lock only where the base would have written
+one: this change turns one "taken over" into "refused", and nothing the other way.
+
+### Runs (foreground, nice -n 10, one at a time)
+- `@ao/library` src/lock.test.ts 21/21; src/library.test.ts 35/35.
+- `@ao/library-service` src/open-library.test.ts 26/26.
+- `pnpm --filter @ao/library typecheck`: clean.
