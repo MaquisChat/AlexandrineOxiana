@@ -1173,6 +1173,8 @@ const sha256File = async (abs: string): Promise<string | null> => {
 export async function recoverTransactions(
   root: string,
   anchorOf: (projectId: string) => Head | undefined,
+  /** FR-803 (R796): a marker left as it is, not acted on and not reported (a project whose record is damaged). */
+  leave?: (i: MarkerInspection) => boolean,
 ): Promise<RecoveryResult[]> {
   const out: RecoveryResult[] = [];
   for (const name of await listMarkers(root)) {
@@ -1182,6 +1184,7 @@ export async function recoverTransactions(
       out.push({ ...where, outcome: "invalid", ...(i.detail ? { detail: i.detail } : {}) });
       continue;
     }
+    if (leave?.(i)) continue;
     const m = i.marker!;
     if (m.resolve) {
       // The researcher's recorded choice is completed, and audited, by openRepo (R131 c); never silently here.

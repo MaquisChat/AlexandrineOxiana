@@ -94,6 +94,71 @@ export function parseProjectJson(v: unknown): ProjectJson {
   };
 }
 
+/**
+ * FR-803 (R796): the marks of a project folder besides its record. A folder of `Projects/` whose `project.json` is
+ * missing but that holds one of these is a project whose record is lost (said, never touched); one that holds none of
+ * them is not a project (a note, an empty folder: skipped silently, as before). The rule of "Move library" (governance.yaml
+ * or Sources) and of a restore's evidence (an audit log), together.
+ */
+const PROJECT_MARKS = ["governance.yaml", "Sources", "audit"] as const;
+
+/** How the record file of a project folder is damaged (FR-803): what the integrity warning's detail says. */
+export type ProjectRecordDamage = "torn or not JSON" | "not a project record" | "empty" | "missing";
+
+/**
+ * FR-803 (R796): the one rule, for the opening, the index rebuild and "Check library" alike, of what the entry `name` of
+ * `Projects/` is: `none` (not a project: an entry that is not a folder, R778 M5, or a folder with neither a record nor
+ * another mark of a project), `project` (its record, read), or `damaged` (a project whose record file is damaged: torn,
+ * not JSON, of the wrong shape, empty, or missing while the folder keeps the other marks of a project). Reads only. An
+ * error reading the record other than its absence (a permission refused, a disk error) is thrown, as before.
+ */
+export async function readProjectRecord(
+  root: string,
+  name: string,
+): Promise<{ kind: "none" } | { kind: "project"; data: ProjectJson } | { kind: "damaged"; damage: ProjectRecordDamage }> {
+  const dir = join(root, "Projects", name);
+  const raw = await readEntryRecord(join(dir, "project.json"));
+  if (!raw) {
+    if (!(await fsp.lstat(dir).then((st) => st.isDirectory(), () => false))) return { kind: "none" };
+    for (const mark of PROJECT_MARKS) if (await fsp.lstat(join(dir, mark)).then(() => true, () => false)) return { kind: "damaged", damage: "missing" };
+    return { kind: "none" };
+  }
+  const text = raw.toString("utf8");
+  if (text.trim() === "") return { kind: "damaged", damage: "empty" };
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return { kind: "damaged", damage: "torn or not JSON" };
+  }
+  try {
+    return { kind: "project", data: parseProjectJson(json) };
+  } catch {
+    return { kind: "damaged", damage: "not a project record" };
+  }
+}
+
+/**
+ * FR-803: the folders of `Projects/` (by name) whose record file is damaged, found before the opening acts on anything,
+ * so that nothing is done in them (no roll-back of an interrupted change there). Hidden folders and projects moved away
+ * are not projects of this library. A folder that cannot be read now is left to the loading, which says it as before.
+ */
+export async function damagedProjectFolders(root: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  let names: string[] = [];
+  try {
+    names = await fsp.readdir(join(root, "Projects"));
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    if (name.startsWith(".") || (await projectMovedAway(root, name))) continue;
+    const r = await readProjectRecord(root, name).catch(() => null);
+    if (r?.kind === "damaged") out.add(name);
+  }
+  return out;
+}
+
 /** `<Project>/manifest.json` (encrypted projects): structure only, nothing identifying. */
 export interface ManifestEntry {
   id: string;
@@ -556,24 +621,42 @@ export async function loadProjects(
     if (name.startsWith(".")) continue;
     // A project moved to another library (split move): its old folder is not part of this one.
     if (await projectMovedAway(core.root, name)) continue;
-    const loaded = await loadProjectFolder(core, name, beforeAudit);
+    const loaded = await loadProjectFolder(core, name, beforeAudit, (rel, damage) => {
+      // FR-803 (R796): the library opens without it; it is said, by its folder (the researcher's own name, never in the
+      // detail), and nothing in its folder is read further or ever written, moved or removed.
+      if (core.integrityWarnings.some((w) => w.kind === "project-record-damaged" && w.file === rel)) return;
+      core.integrityWarnings.push({
+        projectId: "*",
+        kind: "project-record-damaged",
+        file: rel,
+        detail: `a project folder's record file (project.json) is damaged (${damage}); that project was not opened and nothing in its folder was changed`,
+      });
+    });
     if (loaded) out.push(loaded);
   }
   return out;
 }
 
-/** Reads one project folder `Projects/<name>` (null when it holds no project.json). */
+/**
+ * Reads one project folder `Projects/<name>`: null when it holds no project, or a project whose record is damaged
+ * (FR-803: then `onDamaged` is told, and nothing more of the folder is read).
+ */
 export async function loadProjectFolder(
   core: RepoCore,
   name: string,
   beforeAudit?: (project: { id: string; rel: string }) => Promise<void>,
+  onDamaged?: (rel: string, damage: ProjectRecordDamage) => void,
 ): Promise<{ st: ProjectState; events: Array<AuditEvent | null>; verify: Awaited<ReturnType<typeof AuditStore.load>>["verify"] } | null> {
   const projectsDir = join(core.root, "Projects");
   // R778 M5: an entry of Projects/ that is not a folder holds no project: skipped, silently.
-  const raw = await readEntryRecord(join(projectsDir, name, "project.json"));
-  if (!raw) return null;
-  const data = parseProjectJson(JSON.parse(raw.toString("utf8")));
+  const rec = await readProjectRecord(core.root, name);
+  if (rec.kind === "none") return null;
   const rel = `Projects/${name}`;
+  if (rec.kind === "damaged") {
+    onDamaged?.(rel, rec.damage);
+    return null;
+  }
+  const data = rec.data;
   await beforeAudit?.({ id: data.project.id, rel });
   const { store, events, verify } = await AuditStore.load(join(projectsDir, name, "audit"), core.auditSegmentSize);
   const st: ProjectState = {

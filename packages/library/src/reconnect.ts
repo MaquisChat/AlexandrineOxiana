@@ -419,6 +419,9 @@ async function expectedFiles(
     return out;
   }
   for (const e of entries) {
+    // FR-803 (R796): a project whose record is damaged is said by the opening (the answer carries it), not here: checked
+    // as if it were not there.
+    if (e.damaged) continue;
     if (!e.data) {
       errors.push({ path: `${e.rel}/project.json`, message: e.error ?? "unreadable project" });
       continue;

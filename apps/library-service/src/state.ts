@@ -2272,6 +2272,9 @@ export class ServiceState {
         ...(w.rollback ? { state: w.rollback } : {}),
         // FR-729: kept with the library until dismissed (POST /libraries/recovery-warnings/:id/dismiss).
         ...(w.keptId ? { keptId: w.keptId } : {}),
+        // FR-803 (R796): the folder of a project whose record is damaged, by its name, for its sentence on the screen (the
+        // researcher's own text, shown as theirs; never logged).
+        ...(w.kind === "project-record-damaged" && w.file?.startsWith("Projects/") ? { place: w.file.slice("Projects/".length) } : {}),
       })),
       ...(s.sessionWarnings ?? []).map((w) => ({
         projectId: "*",

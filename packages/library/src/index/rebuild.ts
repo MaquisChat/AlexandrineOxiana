@@ -236,6 +236,8 @@ async function populate(
   const reviewRows: ReviewItemRow[] = [];
   const jobRecords: JobRecord[] = [];
   for (const e of await listProjectEntries(root)) {
+    // FR-803 (R796): a project whose record is damaged is said by the opening, not here: indexed as if it were not there.
+    if (e.damaged) continue;
     if (!e.data) {
       result.errors.push({ folder: e.rel, message: e.error ?? "unreadable project" });
       continue;

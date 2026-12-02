@@ -91,7 +91,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, damagedProjectFolders, loadProjects, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -100,7 +100,7 @@ import { isStaleWorkDir } from "../tmp-registry.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
 import { closePendingWrite, completeRecordedResolves, incompleteDetail, pendingWrites, resolvePendingWrite, stateOf, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
-import { inspectMarkers, isOrphanBackup, isOrphanScratchTemp, markerPaths, pendingMarkers, recoverTransactions, type RecoveryOutcome } from "./txn.js";
+import { inspectMarkers, isOrphanBackup, isOrphanScratchTemp, markerPaths, pendingMarkers, recoverTransactions, type MarkerInspection, type RecoveryOutcome } from "./txn.js";
 import {
   adoptRestoredProject as adoptRestoredIn,
   authorizeRestoreIn,
@@ -676,10 +676,17 @@ export async function openRepoInternal(
   const unfinished = new Map<string, string[]>();
   const noteUnfinished = (projectId: string, paths: readonly string[]) => unfinished.set(projectId, [...(unfinished.get(projectId) ?? []), ...paths]);
   if (writable) {
+    // FR-803 (R796): nothing is done in the folder of a project whose record is damaged — no roll-back or completion
+    // of an interrupted change there. Its markers are left as they are (the project is said when it is not loaded).
+    const damaged = new Set([...(await damagedProjectFolders(core.root))].map(foldName));
+    const leave = (i: MarkerInspection) => {
+      const folder = i.projectFolder === undefined ? null : folderKey(i.projectFolder);
+      return folder !== null && damaged.has(folder);
+    };
     // Choices the researcher recorded but a crash or failed audit append left unfinished are
     // completed and audited first (R131 c); recovery never acts on a recorded choice itself.
-    await completeRecordedResolves(core, (pid) => anchors[core.anchorKey(pid)]);
-    const recovered = await recoverTransactions(core.root, (pid) => anchors[core.anchorKey(pid)]);
+    await completeRecordedResolves(core, (pid) => anchors[core.anchorKey(pid)], leave);
+    const recovered = await recoverTransactions(core.root, (pid) => anchors[core.anchorKey(pid)], leave);
     for (const r of recovered) {
       // A committed change whose destroyed files still wait to be overwritten does not block writes.
       if (r.outcome !== "committed" && r.outcome !== "rolled-back" && r.outcome !== "committed-destroy-pending") {

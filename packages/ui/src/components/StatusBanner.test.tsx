@@ -541,6 +541,20 @@ describe("R583 M5: files at the new place that no longer match", () => {
   });
 });
 
+describe("FR-803 (R796): a project whose record file (project.json) is damaged", () => {
+  it("says the fixed sentence with the folder's name as the researcher's own text (isolated), never the detail", () => {
+    const place = "Ledger ‮gpj Ward";
+    const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "project-record-damaged", detail: "the service's detail", place }] });
+    render(<StatusBanner variant={b!} />);
+    const st = screen.getByRole("status");
+    expect(st.textContent).toBe(
+      `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. Restore the project from a backup, or put back a good copy of the file.`,
+    );
+    expect([...st.querySelectorAll("[dir='auto']")].map((e) => e.textContent)).toEqual([place]);
+    cleanup();
+  });
+});
+
 describe("R590 (FR-755): what the app cannot finish", () => {
   it("N3: a mark the move left in the old copy, removed outside the app: the opening of the new place says the app cannot finish the move", () => {
     const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "move-cannot-finish-mark-missing", detail: "x" }] });

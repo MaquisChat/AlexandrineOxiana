@@ -1,0 +1,213 @@
+/**
+ * FR-803 (R796): a project whose record file (`project.json`) is damaged no longer stops the whole library from opening.
+ * Torn (cut short), not JSON, JSON of the wrong shape, empty, or missing while the folder keeps the other marks of a
+ * project: the library opens, the other projects load, list, take changes, are indexed, backed up and checked as if that
+ * folder were not there, and the damaged one is said once through the library's integrity warnings
+ * (`project-record-damaged`, its folder as `file`). Nothing in that folder is ever written, moved or deleted by the app:
+ * not by the opening (no roll-back of an interrupted change there), the index rebuild, "Check library", a backup, a new
+ * project, a restore, or a move (which refuses, as it did). Real files under a temporary root.
+ */
+import { createHash } from "node:crypto";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { KeyRing } from "../crypto/keys.js";
+import { backupIfDue, backupProject, restoreBackup } from "../export/backup.js";
+import { OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "../export/test-kit.js";
+import { IndexHandle } from "../index/db.js";
+import { rebuildIndex } from "../index/rebuild.js";
+import { openLibrary } from "../library.js";
+import { planMove } from "../move.js";
+import { checkIntegrity } from "../reconnect.js";
+import type { Tx } from "./mutate.js";
+import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
+
+let kit: Kit;
+beforeEach(async () => {
+  kit = await makeKit("ao-damaged-project-");
+});
+afterEach(async () => {
+  seams.crashAt = undefined;
+  await kit.close();
+});
+
+const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
+
+/** The library opened again from its folder (by another handle), read-write. */
+async function openAgain() {
+  await kit.lib.close();
+  const lib = await openLibrary(kit.lib.root, {
+    clock: () => new Date(),
+    deviceId: "dev-B",
+    hostname: "host-B",
+    pid: process.pid,
+    isPidAlive: () => true,
+    appConfigDir: join(kit.tmp, "config"),
+    settleMs: 0,
+    setInterval: () => ({}),
+    clearInterval: () => {},
+  });
+  onTestFinished(() => lib.close());
+  const ring = new KeyRing();
+  onTestFinished(() => ring.clear());
+  const repo = await openTestRepo(lib, ring, { tz: "UTC", scryptN: 2 ** 10 });
+  kit.repo = repo;
+  return { lib, repo, ring };
+}
+
+/** Every file and folder under `dir`, by its path there: a file by the sha256 of its bytes, a folder as "dir". */
+async function hashes(dir: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const walk = async (rel: string) => {
+    for (const e of await readdir(join(dir, rel), { withFileTypes: true })) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        out[r] = "dir";
+        await walk(r);
+      } else out[r] = createHash("sha256").update(await readFile(join(dir, r))).digest("hex");
+    }
+  };
+  await walk("");
+  return out;
+}
+
+type Damage = "torn" | "not JSON" | "the wrong shape" | "empty" | "missing";
+const DAMAGES: Damage[] = ["torn", "not JSON", "the wrong shape", "empty", "missing"];
+
+async function damage(folder: string, how: Damage): Promise<void> {
+  const file = join(folder, "project.json");
+  const raw = await readFile(file);
+  if (how === "torn") await writeFile(file, raw.subarray(0, Math.floor(raw.length / 2)));
+  else if (how === "not JSON") await writeFile(file, "this is not a project record\n");
+  else if (how === "the wrong shape") await writeFile(file, JSON.stringify({ formatVersion: 1, project: { id: 7, name: ["not", "a", "name"] } }));
+  else if (how === "empty") await writeFile(file, "");
+  else await rm(file);
+}
+
+const DAMAGED_WARNING = { projectId: "*", kind: "project-record-damaged", file: "Projects/Damaged" };
+
+describe("FR-803: a project whose project.json is damaged", () => {
+  it.each(DAMAGES)("%s: the library opens, the other project loads, takes a change, is indexed and checked; the damaged one is said once and its folder is unchanged", async (how) => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    const before = await addSource(kit, good, { title: "Before the damage" });
+    await addSource(kit, bad, { title: "In the damaged project" });
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    await damage(folder, how);
+    const kept = await hashes(folder);
+
+    const { lib, repo, ring } = await openAgain();
+    expect(lib.mode).toBe("read-write");
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    expect(() => repo.getProject(bad.id)).toThrow();
+    expect((await repo.getSource(good.id, before.source.id)).source.id).toBe(before.source.id);
+    // Said once, by its folder; the detail never names the folder (it is the researcher's own text).
+    const said = repo.integrityWarnings.filter((w) => w.kind === "project-record-damaged");
+    expect(said).toEqual([expect.objectContaining(DAMAGED_WARNING)]);
+    expect(said[0]!.detail).not.toContain("Damaged");
+    expect(repo.integrityWarnings.filter((w) => w.kind !== "project-record-damaged")).toEqual([]);
+    // A governed change in the other project.
+    const file = await scratchFile(kit, "after.pdf", "%PDF-1.4 after the damage");
+    const added = await addSource(kit, repo.getProject(good.id), { title: "After the damage", files: [{ path: file, role: "original", handling: "copy" }] });
+    expect(await readFile(join(lib.root, added.assets[0]!.path), "utf8")).toBe("%PDF-1.4 after the damage");
+    // "Rebuild library from folder" and "Check library": as if the folder were not there (no error row for it).
+    const handle = new IndexHandle(lib.root);
+    onTestFinished(() => handle.close());
+    expect(await rebuildIndex(handle, ring, lib)).toMatchObject({ indexed: 2, errors: [] });
+    expect((await checkIntegrity(lib, "full", { keyRing: ring })).errors).toEqual([]);
+    expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("an encrypted project whose project.json is torn: the same", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    await makeProject(kit, OPEN_GOV, true, "Damaged");
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    await damage(folder, "torn");
+    const kept = await hashes(folder);
+    const { lib, repo, ring } = await openAgain();
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    expect(repo.integrityWarnings).toEqual([expect.objectContaining(DAMAGED_WARNING)]);
+    const handle = new IndexHandle(lib.root);
+    onTestFinished(() => handle.close());
+    expect(await rebuildIndex(handle, ring, lib)).toMatchObject({ errors: [] });
+    expect((await checkIntegrity(lib, "full", { keyRing: ring })).errors).toEqual([]);
+    expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("a folder in Projects/ with no project.json and no other mark of a project (a note, an empty folder) is still not a project and is not said", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    await writeFile(join(kit.lib.root, "Projects", "a note.txt"), "x");
+    await mkdir(join(kit.lib.root, "Projects", "Empty"));
+    await mkdir(join(kit.lib.root, "Projects", "Notes"));
+    await writeFile(join(kit.lib.root, "Projects", "Notes", "todo.txt"), "x");
+    const { repo } = await openAgain();
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    expect(repo.integrityWarnings).toEqual([]);
+  });
+
+  it("an interrupted change in the damaged project is not rolled back at the opening: nothing in its folder changes; the other project takes changes", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    seams.crashAt = "before-audit";
+    await expect(
+      kit.repo.mutate(bad.id, STORE, async (tx: Tx) => {
+        await tx.writeFile("Projects/Damaged/half-made.txt", "a change that did not finish\n");
+      }),
+    ).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    // Of the wrong shape with its id kept: the marker still matches the folder, so recovery would act on it (a torn
+    // record already makes the marker unreadable as one of that project, and nothing is done with it).
+    const record = JSON.parse(await readFile(join(folder, "project.json"), "utf8")) as { project: Record<string, unknown> };
+    record.project.name = 42;
+    await writeFile(join(folder, "project.json"), JSON.stringify(record));
+    const kept = await hashes(folder);
+    expect(Object.keys(kept)).toContain("half-made.txt");
+    const { repo } = await openAgain();
+    expect(await hashes(folder)).toEqual(kept);
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    expect(repo.integrityWarnings).toContainEqual(expect.objectContaining(DAMAGED_WARNING));
+    await addSource(kit, repo.getProject(good.id), { title: "After the damage" });
+    expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("a backup (made by hand and by the daily check), a new project of the same name and a restore of the damaged project's backup leave its folder exactly as it was", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    await addSource(kit, good, { title: "A paper" });
+    await addSource(kit, bad, { title: "Kept by the backup" });
+    const saved = await backupProject(kit.repo, bad.id);
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    await damage(folder, "not JSON");
+    const kept = await hashes(folder);
+    const { repo } = await openAgain();
+
+    await backupProject(repo, good.id);
+    await backupIfDue(repo, good.id, new Date(Date.now() + 2 * 86_400_000));
+    expect(await hashes(folder)).toEqual(kept);
+
+    const fresh = await repo.createProject({ name: "Damaged", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    expect(fresh.project.folder).not.toBe("Projects/Damaged");
+    expect(await hashes(folder)).toEqual(kept);
+
+    // Restore brings the project back as a project of its own, in a folder of its own, beside the damaged one.
+    const restored = await restoreBackup(repo, saved.path);
+    expect(restored.folder).not.toBe("Projects/Damaged");
+    expect(repo.listProjects().map((p) => p.id)).toContain(restored.projectId);
+    const [sid] = repo.listSourceIds(restored.projectId);
+    expect((await repo.getSource(restored.projectId, sid!)).source.title.variants[0]!.value).toBe("Kept by the backup");
+    expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("Move library refuses before it copies anything, as it did, naming the folder; the folder is unchanged", async () => {
+    await makeProject(kit, OPEN_GOV, false, "Good");
+    await makeProject(kit, OPEN_GOV, false, "Damaged");
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    await damage(folder, "empty");
+    const kept = await hashes(folder);
+    const { lib } = await openAgain();
+    const env = { homeDir: join(kit.tmp, "home"), platform: "linux" as const, mounts: [{ path: "/", removable: false, network: false }] };
+    await expect(planMove(lib, join(kit.tmp, "Dest"), env)).rejects.toMatchObject({ code: "unreadable-project" });
+    expect(await hashes(folder)).toEqual(kept);
+  });
+});

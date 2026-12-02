@@ -540,8 +540,14 @@ async function decideClose(core: RepoCore, st: ProjectState, txn: string): Promi
  * first). A choice that cannot be completed stays recorded; recovery then reports it and its
  * project refuses changes.
  */
-export async function completeRecordedResolves(core: RepoCore, anchorOf: (projectId: string) => Head | undefined): Promise<void> {
+export async function completeRecordedResolves(
+  core: RepoCore,
+  anchorOf: (projectId: string) => Head | undefined,
+  /** FR-803 (R796): a marker left as it is (a project whose record is damaged). */
+  leave?: (i: MarkerInspection) => boolean,
+): Promise<void> {
   for (const i of await inspectMarkers(core.root, anchorOf)) {
+    if (leave?.(i)) continue;
     const rec = i.marker?.resolve;
     if (!rec || !allowed(i).includes(rec.choice)) continue;
     const m = i.marker!;
