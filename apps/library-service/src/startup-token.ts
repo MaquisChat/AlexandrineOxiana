@@ -298,7 +298,7 @@ function ownStartSentence(err: unknown): string | undefined {
  * and its code as `errorLogFields` gives them (e.g. "Error ENOTDIR", or "NotALibraryError" with no code): nothing else
  * of the error.
  */
-export const startHelpCode = (kind: string, code?: string): string => `The library service could not start. If you ask for help, give this code: ${kind}${code ? ` ${code}` : ""}.`;
+export const startHelpCode = (kind: string, code?: string): string => `The library service could not start: ${kind}${code ? ` ${code}` : ""}. If you ask for help, give this code.`;
 
 /**
  * FR-802 (R775, R786, R798): what the service writes on its error stream when it cannot start — only what a log line

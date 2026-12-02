@@ -351,7 +351,8 @@ describe("FR-802: a failed start on the error stream", () => {
     expect(r.err()).not.toContain("a file in the way");
     expect(r.err()).not.toMatch(/not a directory|mkdir|open|\[a folder\]/iu);
     // R798 (FR-802): no sentence of the service's own: the fixed sentence with the error's kind and code, word for word.
-    expect(r.err()).toBe("The library service could not start. If you ask for help, give this code: Error ENOTDIR.\n");
+    expect(shown(r.err())).toBe(`${PREFIX} Error ENOTDIR. If you ask for help, give this code.`);
+    expect(r.err()).toBe("The library service could not start: Error ENOTDIR. If you ask for help, give this code.\n");
   }, 60_000);
 
   it("a library folder that is not a library (AO_LIBRARY, a development run): the fixed sentence with its kind alone, no path", async () => {
@@ -359,7 +360,8 @@ describe("FR-802: a failed start on the error stream", () => {
     await writeFile(notLib, "a file, not a library");
     const r = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_LIBRARY: notLib }), stdin: `${TOKEN}\n` });
     expect((await r.exit).code).not.toBe(0);
-    expect(r.err()).toBe("The library service could not start. If you ask for help, give this code: NotALibraryError.\n");
+    expect(shown(r.err())).toBe(`${PREFIX} NotALibraryError. If you ask for help, give this code.`);
+    expect(r.err()).toBe("The library service could not start: NotALibraryError. If you ask for help, give this code.\n");
   }, 60_000);
 
   it("the port asked for is taken: its kind and code, not the address", async () => {
@@ -375,7 +377,8 @@ describe("FR-802: a failed start on the error stream", () => {
       expect(code).not.toBe(0);
       expect(r.err()).not.toContain(String(port));
       expect(r.err()).not.toMatch(/127\.0\.0\.1|address already in use|listen/iu);
-      expect(r.err()).toBe("The library service could not start. If you ask for help, give this code: Error EADDRINUSE.\n");
+      expect(shown(r.err())).toBe(`${PREFIX} Error EADDRINUSE. If you ask for help, give this code.`);
+      expect(r.err()).toBe("The library service could not start: Error EADDRINUSE. If you ask for help, give this code.\n");
     } finally {
       await new Promise<void>((res) => held.close(() => res()));
     }
