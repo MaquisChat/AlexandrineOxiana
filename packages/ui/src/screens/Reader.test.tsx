@@ -671,8 +671,16 @@ function eventStream() {
   const queued: string[] = [];
   const send = (type: string, data: unknown) => {
     const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-    if (ctrl) ctrl.enqueue(enc.encode(frame));
-    else queued.push(frame);
+    if (!ctrl) {
+      queued.push(frame);
+      return;
+    }
+    try {
+      ctrl.enqueue(enc.encode(frame));
+    } catch {
+      // The reader has ended and cancelled the stream: a frame sent afterwards has no listener. Whether the cancel has
+      // already closed the controller is a matter of timing, and a test must not rest on it (third look, F4-I1).
+    }
   };
   const response = () =>
     new HttpResponse(
