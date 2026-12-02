@@ -93,6 +93,8 @@ interface Case {
   ready: () => Promise<string>;
   /** Types into one of the screen's fields (or ticks one) and returns the field's value as typed. */
   type: (user: User) => Promise<{ field: () => HTMLElement | null; value: string | boolean }>;
+  /** Its own picker changes the project without changing the address: the gate never takes the address's project as known. */
+  inPlacePicker?: true;
 }
 
 const valueOf = (el: HTMLElement | null): string | boolean | undefined =>
@@ -112,6 +114,7 @@ const CASES: Case[] = [
   },
   {
     name: "the Review queue",
+    inPlacePicker: true,
     href: (p) => `/import/review?project=${p}`,
     handlers: () => [
       http.get(url("/projects/:id/review"), ({ params }) =>
@@ -135,6 +138,7 @@ const CASES: Case[] = [
   },
   {
     name: "the Import wizard",
+    inPlacePicker: true,
     href: (p) => `/import?project=${p}`,
     handlers: () => [
       http.get(url("/projects/:id/imports"), () =>
@@ -248,8 +252,10 @@ describe.each(CASES)("FR-795: projectsLocked on $name", (c) => {
     nothingLeft(content, value);
   });
 
-  it("a plain project: projectsLocked changes nothing, and what was typed stays", async () => {
-    const { events, user } = await openOn(c, PLAIN);
+  // Third fix round, ruling 1: on the two screens whose picker changes the project in place, this holds only in a library
+  // where every project is known plain (changed from "a plain project": the address's project is never taken as known).
+  it("a plain project in a library whose projects are all plain: projectsLocked changes nothing, and what was typed stays", async () => {
+    const { events, user } = await openOn(c, PLAIN, c.inPlacePicker ? ALL_PLAIN : LIST);
     const { field, value } = await c.type(user);
     act(() => events.emit(frames["library.state"].type, frames["library.state"].data));
     await screen.findAllByText(/were locked, because the folder was gone/);
@@ -257,6 +263,23 @@ describe.each(CASES)("FR-795: projectsLocked on $name", (c) => {
     const el = field();
     expect(el).toBeTruthy();
     if (value !== "") expect(valueOf(el)).toBe(value);
+  });
+
+  it(c.inPlacePicker
+    ? "the address names a plain project and an encrypted one is in the library: closed, since the screen's own picker may have changed the project"
+    : "the address names a plain project and an encrypted one is in the library: the plain project's screen is not touched", async () => {
+    const { events, user, content } = await openOn(c, PLAIN, LIST);
+    const { field, value } = await c.type(user);
+    act(() => events.emit(frames["library.state"].type, frames["library.state"].data));
+    await screen.findAllByText(/were locked, because the folder was gone/);
+    if (c.inPlacePicker) {
+      expect(await screen.findByRole("heading", { name: READER_STATES.locked.heading })).toBeTruthy();
+      nothingLeft(content, value);
+    } else {
+      expect(lockedView()).toBeNull();
+      expect(field()).toBeTruthy();
+      if (value !== "") expect(valueOf(field())).toBe(value);
+    }
   });
 
   it("a project whose kind was never learned: the gate closes it", async () => {

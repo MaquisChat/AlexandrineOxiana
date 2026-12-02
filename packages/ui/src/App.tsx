@@ -93,9 +93,14 @@ export function routeFor(loc: AppLocation, client: ApiClient, port?: number): Re
 function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocation; back: boolean; screen: ReactElement }) {
   const [projectsLocked, setProjectsLocked] = useState(false);
   const projectId = projectInQuery(loc.search);
+  const path = normalisePath(loc.pathname);
   // While the notice says `projectsLocked`, one of the five screens of a project that is encrypted, or whose kind the
-  // page never learned, is replaced (unmounted) by the Reader's "locked" view; it is mounted afresh when that ends.
-  const shut = projectsLocked && GATED.includes(normalisePath(loc.pathname)) && mayBeEncrypted(client, projectId);
+  // page never learned, is replaced (unmounted) by the Reader's "locked" view; it is mounted afresh when that ends. A lost
+  // or refused notice stream ends it too (accepted, R802): the screens then mount afresh and every read is refused while
+  // the folder is gone, so nothing decrypted can come back. The Import wizard's and the Review queue's own pickers change
+  // the project without changing the address, so there the address's project is never taken as known (ruling 1).
+  const inPlacePicker = path === PATHS.importWizard || path === PATHS.reviewQueue;
+  const shut = projectsLocked && GATED.includes(path) && mayBeEncrypted(client, inPlacePicker ? undefined : projectId);
   return (
     <>
       {/* FR-783 (R735): saving waits on a file that has not answered: said at the top of every screen, above "Back to library". */}
