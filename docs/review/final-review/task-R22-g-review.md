@@ -147,3 +147,126 @@ The facts behind T6 Minor 1 hold:
 - Finding 3 (duplicate backup passes) was found by reading only.
 - `key-lock-race`, `lock-mid-read` and the engine's other lock tests were not re-run by me. The report ran them; the engine change is additive apart from the `unlockNow` split, which I read.
 - The screens' side (task U).
+
+## Second look
+
+Range: the fix round dca3a48..8955f3f (nine commits). Same worktree and branch. The other reviewer covers the keys; I looked at them only where they touch the rest. Both probe files were removed and every mutation restored; `git status --short` is empty at 8955f3f.
+
+### Verdict: READY WITH FIXES (one Minor to decide; nothing Important)
+
+My I1 is mended. Minors 2, 3, 4 and 6 are mended, and each of their tests fails when its line is removed. The one open point is the same library opened twice at once (Minor S1 below). It is narrow, and it can be either mended in a few lines or accepted and listed.
+
+### 1. FR-798 rebuilt as "the later request supersedes"
+
+Probe file `zz-probe-r22g2-open.test.ts` (removed after use). Each row was run twice: at 8955f3f, and with `openSuperseding` reduced to `fn` with no-op checks. That reduction is the base a9ebdbf's behaviour.
+
+| Row | 8955f3f | base behaviour |
+|---|---|---|
+| A stuck, a close, then an open of B | close 200; B 200 at once; A, let go: 409 `OPEN_SUPERSEDED` with the fixed sentence; session B; A's `.lock` absent; 1 probe | B 200, then A, let go, 200 and A **becomes the session** (A's lock present) |
+| A stuck, a close, then a create | create 200; A 409; the created library is the session; A's lock absent | A becomes the session |
+| A stuck, a close, then a reconnect of B | reconnect 200; A 409; session B; A's lock absent | A becomes the session |
+| The start-up reopen stuck, then an open of B | 200, session B, A's lock absent | the same |
+| Three opens: A and B stuck, then D | D 200; A 409 and B 409 (B is superseded by D, A by B); session D; A's and B's locks absent; 1 probe | session B; locks of A **and** B present; 2 probes (the original FR-798 leak) |
+| A close while an open is in hand, nothing later | close 200; A, let go: 200 and A **is the session** | the same |
+| A quit with an open in hand | 503 "The library service is shutting down."; A's lock absent | the same |
+| A superseded, then its engine open fails | 409 (not 404); no path in the log | 404 |
+| The same library opened twice at once | 409, then 200; session A; **A's `.lock` absent; `holdsLock(lib)` false** | 200 and 200; lock present; `holdsLock` true |
+
+- **Close against an open in hand:** "a close does not supersede, as at a9ebdbf" holds, row for row.
+  - What a person gets: they asked for an open, then pressed Close while it was in hand. Once the stuck open returns, the library opens after their close and the screen gets `open: true`.
+  - That was true at the base, and FR-798 does not ask to change it. Listed only.
+- **Earlier open superseded after it became the session** (held at its look-up holds, as the fix round's own test does):
+  - The later open's close waits for it.
+  - The remembered "last open library" is B, the later one (probe R1). No stale record.
+- **The 409 sentence** lives once: `packages/shared/src/api/errors.ts:60` (`OPEN_SUPERSEDED_TEXT`). Whether the chooser shows it is the screens' task.
+
+### Minor
+
+**S1. The same library opened twice at once leaves the open library without its lock file until the next heartbeat (≤ 30 s).**
+- Where: `state.ts` `openSuperseding` → `check(lib)` / `adopt`'s `unwanted` → `lib.close()` → `releaseLock` (`packages/library/src/lock.ts:185`). It removes the file because the file is "ours" (same device and pid), and the winner relies on that same file.
+- How I know: probe Q7: 409, then 200; `.lock` absent; `holdsLock(session.lib)` false.
+- The same case is already in the suite. `move-finish.test.ts` "two openings at once finish it once" opens one folder twice; it now ends 200 + 409 and does not look at the lock.
+- What can go wrong in those seconds:
+  - (a) **Another device.** `acquireLock` there finds no lock and takes the library read-write. This device's next heartbeat then reads a lock that is not ours, calls `lose()`, and the library turns read-only (locked by the other device). So there can be up to 30 s of two writers. Today that is accepted only for cloud-sync delay (lock.ts:121-124).
+  - (b) **This device's own checks.** `holdsLock` (`repo/attention.ts:248`) answers false, so an attention mark written in that window goes to the outbox instead of the library.
+  - (c) `takeOldCopyLock` (`move.ts:1352`) would no longer see the library as open here, if a move whose old copy is this library were finished in that window.
+- How likely: it needs two opens of the same library from this device at the same instant (two windows, or a script, or the move-finish case) and, for (a), another device opening it within 30 s. It is rare, and it is new with the rebuild: the base kept the lock.
+- Smallest safe mend, either of these:
+  - (i) When the superseded open's library has the same real root as the session or as the attempt in hand, close it without releasing the lock. This needs a `keepLock` close option in the engine, a few lines.
+  - (ii) After the superseded handle is closed, if `this.session?.lib.root` is the same root, call `acquireLock(root, deps)` at once (it is ours: one write).
+  - (i) covers both orders of arrival; (ii) misses a loser that closes after the winner's engine open and before its adoption. I recommend (i), with an assertion added to the move-finish test that `.lock` names this device after the race.
+  - If not mended, list it under FR-798 with the 30 s window and case (a).
+
+### 2. My earlier Minors
+
+| Minor | Mended | Test fails when its line is removed |
+|---|---|---|
+| 2 (`projectsKept` after the last carried key is locked during the reopen) | yes | the block in `lockWhileGone` disabled → "R801 (general review Minor 2) …" fails (`expected [ {…} ] to deeply equal [ {…}, …(1) ]`) |
+| 3 (the hand-over starts work twice) | yes: one backup pass, one look-up-again pass, one Find and one holds carry | the old `afterUnlock` loop put back → "the hand-over starts nothing twice" fails (`… length of 1 but got 2`) |
+| 4 (the FR-798 test's key check could not fail) | yes: the loser's project is unlocked first | `s.ring.clear()` taken out of `closeLibrary` → "the earlier open already the session with a project UNLOCKED …" fails |
+| 6 (a worker client nothing closes) | yes: `attachWorker` returns on a gone session | guard removed → "R801 (general review Minor 6) …" fails (`[ { closed: 0 } ]`) |
+
+### 3. The keys' changes, where they touch the rest
+
+- **A close for a library whose folder is not gone:** `lockKeptKeys` finds no `kept` set and does nothing (by reading).
+- **A reopen held past the time (probe T1):**
+  - frames during the reopen: `[kept, {gone, projectsLocked}]`; after the adoption `{libraryFolder: null}`;
+  - no frame ever carries both keys;
+  - the state's frame during the reopen says `projectsLocked`, and `GET /libraries` names the library read-only and offline;
+  - the project comes back locked; the carried copies are zeroed; one probe and no keys timer are left.
+- **Imports kept paused:** they resume through `activate`'s `pendingResume`, once. I checked this by reading and by the existing reopen tests, which pass.
+- **Nothing starts twice:** see Minor 3 above.
+
+### 4. Logs and identifying data
+
+`log-fields` passes (13/13). In probe Q8 the log carried no path after a superseded open that failed. The 409 carries only the fixed sentence.
+
+### 5. The existing tests the fix round changed
+
+- **`move-finish` "two openings at once finish it once":** `[200, 200]` became sorted `[200, 409]` plus the code check. This follows ruling 31. `assertWholeAtNewPlace` and "read-write" are kept. It does not check the lock file (see S1).
+- **`library-back` "the same library back in time":**
+  - the per-project `startLookUpAgain([id])` and `resumeFind(s, id)` checks now also accept the adoption's all-project calls. That matches point 7.
+  - The new "starts nothing twice" test then pins exactly one of each. Not weakened.
+- **"a reopen that began in time and ended after it"** became the ruling-30 test. It holds stricter checks: zeroed while held, one ms short does nothing, and the project comes back locked.
+- **The `it.each` "while its open is held":** the zeroing is now checked before the gate opens. That is stronger.
+- **The FR-798 describe:** six tests replace the waiting one. There is no "has not happened yet" check left.
+
+### Runs (each file alone, `nice -n 10`, foreground, at 8955f3f)
+
+All passed:
+
+| File | Passed |
+|---|---|
+| library-gone | 33 |
+| library-back | 32 |
+| log-fields | 13 |
+| move-finish | 49 |
+| open-library | 26 |
+| close-during-attach | 14 |
+| lock-during-change | 3 |
+| annotations-routes | 23 |
+| documents-route | 25 |
+| find-routes | 47 |
+| find-browser-routes | 44 |
+| held-file-document | 10 |
+| look-up-again | 40 |
+| media | 35 |
+| review-queue | 23 |
+| transcription-list-routes | 24 |
+| watched-folders-routes | 59 |
+| your-library-routes | 35 |
+| zotero-sync-scheduler | 43 |
+| library-audit | 11 |
+| project-recheck | 5 |
+| source-availability | 5 |
+| sources-list-pdf | 5 |
+| fieldwork-governance | 26 |
+| lock-clears-import-memory | 15 |
+| source-stops | 18 |
+
+### Not checked
+
+- Another device actually taking the lock in S1's window: there was no second device. Case (a) comes from reading `acquireLock` and the heartbeat.
+- The engine's lock tests and `unlock-with-key`: not re-run by me (the other reviewer covers the keys).
+- The screens' handling of 409 `OPEN_SUPERSEDED`.
+- A real Mac or a real drive.

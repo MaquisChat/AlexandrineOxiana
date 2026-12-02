@@ -175,3 +175,27 @@ Head **8955f3f** (nine commits on dca3a48: ca93438, 7cbceb8, 7e32c85, 72f5025, 5
 - Engine: unlock-with-key 7/7; key-lock-race 11/11; lock-pending 3/3; lock-guards 7/7; txn-completion 9/9; lock-mid-read 44/44 (970 s under a load of 8; the tool moved it to the background at its 10-minute limit and I waited for it before running anything else); recovery-code 31/31; key-read-race 32/32 (before the restart). Typecheck clean.
 - Shared: boundary 19/19 (before the restart).
 - Not run this round: the ~40 other service files that open or close a library (no other test sends two opens at once: searched for `Promise.all` over `/libraries`); `@ao/ui` (not touched; `OPEN_SUPERSEDED` is an added member of the shared code list).
+
+## The keys mend after the second look (I3, the clock's tolerance)
+
+Worktree kg-1b, branch `r22-g-keys-fix`, from 8955f3f. Commits: `9f723a5` (I3), `c283d4e` (M5). Not pushed.
+
+**I3 — a reopen superseded during the hand-over.**
+- `apps/library-service/src/state.ts:2666` `lockCarried(run)`: the lock part of `carriedTimeUp`, now one helper — every project carried or already handed over is added to `lockAsked`, `dropCarried` zeroes the carried copies and ends the timer, and when `run.repo` exists each is locked through `run.repo.lockProject` (hidden at once, wiped at once or when the app's own write holding it returns: R379, R386 b; an unlock in flight is overtaken: R435 a).
+- `state.ts:2677` `carriedTimeUp` calls it (then the frame, as before).
+- `state.ts:1715` `closeLibrary`'s supersede branch calls `lockCarried(reopen)` in place of `dropCarried(reopen)`.
+- Test `library-back.test.ts:1143` (`it.each` "close", "another library opened"), the reviewer's probe D: three sealed projects; the SECOND `Repo.prototype.unlockProjectWithKey` held at a gate (its lock count noted at request, as one waiting on a disk); the new ring seen through `KeyRing.prototype.add`. After the close (200) / the open of another library (200), WHILE THE UNLOCK IS HELD: the first project's buffer in the new ring is zeroed, the ring is empty, `isUnlocked` false for all three, the carried copies zeroed. After release: ring empty, every project locked, every old buffer zeroed; closed (no session) or the other library's session with an empty ring. Gate released in `finally` and `onTestFinished`. **Failed first** (both cases: "the handed-over key wiped while the unlock is held did not happen within 5000 ms"), pass after.
+
+**M5 — the clock's tolerance.**
+- `state.ts:327` `KEYS_WALL_CLOCK_BACK_TOLERANCE_MS = 5_000` (with why); `state.ts:2618` the condition is now `wall < wallAt - KEYS_WALL_CLOCK_BACK_TOLERANCE_MS`. Deadline and monotonic conditions unchanged.
+- Test `library-gone.test.ts:950`: 1 ms back, then 5 s in all → keys kept, frames still `[projectsKept]`, `libraryFolder` says `projectsKept`, still unlocked. **Failed first** (a `projectsLocked` frame after 1 ms), passes after.
+- Test `library-gone.test.ts:969`: 5 s and 1 ms back → wiped at the next tick, `projectsLocked`. A guard: it passed before the mend too (it is the boundary the mend must keep).
+- The existing "set back one hour", "slept" and monotonic tests pass unchanged.
+
+**Table row brought up to date:**
+
+| Copy | Zeroed by | Left behind when |
+|---|---|---|
+| New, not-yet-adopted ring's copy (handed over) | `lockCarried` → `run.repo.lockProject`: at the time's end (`carriedTimeUp`, probe D time case) and AT ONCE on a supersede during the hand-over — close, switch, other library opened (`closeLibrary`, I3 test), with an unlock in flight overtaken; `adopt`'s unwanted `ring.clear()` for anything left | — |
+
+**Runs** (each alone, `nice -n 10`): library-back 34/34, library-gone 35/35, library-folder 15/15, log-fields 13/13, close-during-attach 14/14, open-library 26/26 — each "Test Files 1 passed (1)"; `typecheck` exit 0. `git status --short` empty in kg-1b.

@@ -93,3 +93,69 @@ Module-level memory: `lostCreates` holds names typed for creation; `FindAcquire.
 - The Governance form's content after the frame, beyond reading.
 - WebKit and a screen reader for the gate's view and the failure view's textareas.
 - I ran no unmutated full-file runs other than those listed. I did not rerun the typecheck.
+
+## Look at the fourth fix round (ece2730..01e1422)
+
+Every probe was removed and every mutated file restored. `git status --short` is empty at 01e1422. No command was refused. One loop of test runs was moved to the background by the tool's own time limit; I waited for it to finish and started nothing meanwhile.
+
+### Verdict: READY WITH FIXES (one test to make certain; the product code holds)
+
+### Important
+**F4-I1. The main `projectsLocked` test of the Reader is uncertain.**
+- The test: `screens/Reader.test.tsx`, "an encrypted project: projectsLocked in the folder's own frame ends the reader as locked…", in `describe("projectsLocked while the folder is gone")`.
+- What happens: I ran the file four times, unmutated, at 01e1422. One run failed on this row; the other three passed 84/84. The implementer's report records the same failure, "Controller is already closed".
+- The cause: after the reader has ended, the test sends `library.state` (OPEN_STATE) on the stream that `end()` aborted. `eventStream().send` (`:672-676`) calls `enqueue` on a controller that may already be closed, depending on whether the cancel has arrived yet.
+- This dates from the second fix round (6f807f7). I missed it in my third look.
+- The smallest fix: make `send` in `eventStream` ignore a closed controller (try/catch). The test's check "nothing is asked at the adoption" stays meaningful: the reader has stopped listening, and `lateAsked` is still counted.
+
+### Minor
+1. "a project whose kind the reader never learned … counts as encrypted" does not check the title.
+   - Under the mutation "never drop the title", it still passes.
+   - The other five title tests catch that mutation, so this is a gap in one test only.
+
+### Each point, by probe or mutation
+| Point | Check | Result |
+|---|---|---|
+| I1: title at `projectsLocked` (both frames) | my probe line is now in the test; mutation "never drop what was loaded" (`routes/reader.tsx:275`) | both rows fail. So do "own question", "library closed" and "423 while reading" (5 in all) |
+| The screen's own 423 tells the route | mutation: `fail` does not call `onLocked` | "a part of the file answered 423 while reading" fails |
+| 423 on the annotations' list | probe: list answered 423 | "Project locked", h1 "Reader", title nowhere: holds |
+| 423 on a note's save | probe: typed note, PATCH answered 423 | "Project locked", h1 "Reader"; the title and the typed text are in no text and no field value: holds |
+| I2: Find and acquire's collections | mutation: the clearing skipped | both rows fail on "Chapter 1" |
+| Minor 1: the record belongs to one library | mutation: no generation check, and kinds kept at the first state | both of my cases (now in `projectKinds.test.ts`) fail |
+| Minor 2 | the route-level rule is now pinned (the implementer's mutation, as reported) | not re-run by me |
+| Minor 3 | the plain guard now waits on a handled event and holds the reads; no timer left | read |
+| Minor 4 | Capture's case serves a capture with the address "https://video.example.org/harbour-master-letters" | read |
+| Minor 5 | an `h1` with the screen's fixed name; `main` labelled by it | read: the gated screens' own h1s carry the title (e.g. "Transcript: …"); the gate's carries only the fixed word |
+| Minor 7: Watched folders | mutation: `setCollections([])` removed | "projectsLocked forgets the project's collections as well" fails |
+
+### The "closed" end
+- The title and the files go unless the route's own question last said the project is plain (`routes/reader.tsx:274-275`). This is right: a close wipes every key.
+- A plain project's title was never encrypted.
+- A project whose kind was never learned counts as not plain, the safe side.
+- Left at "closed": `availability` (a status), `readOnly`, `libraryId`. Nothing decrypted.
+- At "gone" (the project deleted) the title stays. A deleted project's key is no longer used, and the ruling named locks only.
+- No screen sets `document.title`.
+
+### The table of screens again (encrypted project, after `projectsLocked`, at 01e1422)
+| Screen | What is left |
+|---|---|
+| Library screen and source detail | nothing decrypted (unchanged) |
+| Reader | h1 "Reader"; no title, page, text, note or draft. `loaded` keeps no title and no files |
+| Fieldwork | what a locked project's read gives anyway (unchanged) |
+| Governance form | locked form (unchanged; read only) |
+| Watched folders | locked view; collections emptied |
+| Find and acquire | queue locked; collections and the chosen collection forgotten |
+| Five gated screens | unmounted; the gate's view with a fixed h1 |
+| Others | nothing from a project's key |
+
+Nothing a locked project decrypted is left that I could find.
+
+### Runs at 01e1422 (single files, `nice -n 10`, foreground, unmutated)
+- `screens/Reader.test`: 84 passed in 3 of 4 runs; 1 failed once (F4-I1).
+- `routes/reader.test`: 13. `routes/reader.find`: 22. `routes/reader.firstReads`: 7.
+- `Reader.find`: 25. `Reader.firstReads`: 4. `Reader.highlights`: 31. `Reader.keyboard`: 43. `ReaderHandover`: 3. `AnnotationList`: 40.
+- `FindAcquire`: 244. `App.lockGate`: 35. `api/projectKinds`: 11. `App.test`: 19. `WatchedFolders`: 69. `Capture`: 114.
+- `@ao/ui` typecheck: clean.
+
+### Not checked
+The real service's timing; WebKit; a screen reader.

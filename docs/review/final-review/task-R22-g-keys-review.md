@@ -155,3 +155,48 @@ I1 and I2 of the first look are mended, and so are M1, M2 and M3. One copy is st
 
 ### Not checked
 `lock-mid-read` (not run); a real Mac (pulled disk, lost share, sleep, clock step). `git status --short` is empty; all probes are removed.
+
+## Look at the mend of I3 (r22-g-keys-fix at c283d4e: 9f723a5, c283d4e)
+
+### Verdict: READY
+
+I3 is mended and M5 is handled. Every copy of a key is now reached by a timer, a lock or a close.
+
+### What I checked, each by a probe that reads the buffers' bytes
+
+**1. Probe D again, with the second project's unlock held.** The held unlock notes its lock count before the gate, as a real unlock waiting on a disk does.
+- **Close and another library opened:** these are the builder's new test, and it passes. With the `lockCarried(reopen)` line turned back into `dropCarried(reopen)`, both cases fail.
+- **Quit** (probe E), while the unlock is held:
+  - the first project's buffer in the new ring is zeroed and the ring holds no key;
+  - none of the three projects reads as unlocked, the carried copies are zeroed, and no frame says unlocked;
+  - after release: the buffer is still zeroed and the ring empty.
+- **R379** (probe E): a write of the app's own was held at `sourceTest.before` in the new repository for the first project, then the library was closed.
+  - While the write is held, the key is hidden at once (`has` false, nothing unlocked) and its bytes are intact.
+  - Once the write returns, and with the unlock still held, the key is zeroed and the ring is empty.
+  - After release, no session, and every old buffer is zeroed.
+
+**2. Sharing the helper changed nothing at the time's end** (probe E, the time running out with the unlock held):
+- the buffer is zeroed and the ring empty while the unlock is held, and the frame says `projectsLocked`;
+- after release, the adopted session has all three projects locked and an empty ring.
+
+**3. The tolerance:**
+- The wall clock set back 1 ms, or exactly 5 s: the keys are kept and no frame is sent.
+- Set back 5 s and 1 ms: the keys are wiped at the next tick, with `projectsLocked`.
+- Set back one hour, and the slept machine: as before, both pass.
+- Set back 4 s for good: the monotonic clock still ends the time; the key is wiped and the frame says `projectsLocked`. The exact one-millisecond boundary of the monotonic limit is the builder's own test, which passes.
+
+**4. The table of key copies.** The row "new, not-yet-adopted ring's copy" is now zeroed by `lockCarried` → `run.repo.lockProject` in all three places:
+- at the time's end;
+- at once on a supersede (close, switch, another library opened, quit);
+- through `adopt`'s `ring.clear()` for anything left.
+
+Under a stuck write it follows R379. Every other row is unchanged from the second look.
+
+### Runs (each file alone, `nice -n 10`)
+- library-back 34/34
+- library-gone 35/35
+- log-fields 13/13
+- unlock-with-key 7/7
+
+### Clean-up
+All probes are removed, both files are restored, and `git status --short` is empty.
