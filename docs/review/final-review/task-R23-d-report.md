@@ -138,3 +138,86 @@ No CSS was touched. No log call was touched. Scratch files are in my session's o
 
 ## Researcher-visible sentences
 No sentence's words are new or changed: only the dates inside them move. The tested sentences are "Withdrawn on <day>", "Consent from participant … was withdrawn on <day>.", the "A renewed protocol approval: it expired on <day>, …" card line, and the file-name labels.
+
+## Fix round
+
+Implementer: fresh (did not build the batch). Branch `r23-d-dates`, from f8319a6, head **cb4e90a**. Not pushed. `git status --short` is empty. Product diff of the round (f8319a6..cb4e90a, tests left out): 58 insertions, 35 deletions (about 93 changed lines; point 5 alone about 38). No schema, no migration, no stored instant's text, no sentence's words, no policy engine, no retention, no `.github/`, no Vitest configuration touched.
+
+| commit | point |
+|---|---|
+| 399660d | 1: the capture card's zone comes with the rules (review I1) |
+| 6f87836 | 2: three more labels through `eventStamp` |
+| f06733a | 3: the repository's clock in link capture, browser capture and `itemProvenance` |
+| e1edf1b | 4: a year below 1000 keeps four digits (review M2) |
+| cb4e90a | 5: the field-evidence popover's day |
+
+### 1. The capture card's zone comes with the rules (review I1)
+- `apps/library-service/src/routes/governance.ts:169`: `GET /projects/:id/governance` also returns `timeZone` (the project's; `null` when none is set), as the retention and consents answers do. **Additive shape change.** The PUT answer is unchanged.
+- `packages/ui/src/screens/GovernanceSettings.tsx:189`: the screen sets `projectZone` from the same answer its rules (`saved`, then `cfg`) come from; an answer without the field (an older service, a stand-in) counts as none set.
+- `GovernanceSettings.tsx:1331`: the Retention part tells the parent only when IT SAVES a zone (`onZone?.(r.timeZone)`), so a zone changed on this screen is followed at once. Its read no longer feeds the card: the effect that passed every Retention read up is removed, so a Retention read that never answers or fails changes nothing on the card.
+- Types: `packages/ui/src/api/governance.ts` `GovernanceFile.timeZone?: string | null`; the comment of `packages/shared/src/api/governance.ts:7` names the field (`GovernanceReadability` itself is shared with the PUT answer and is unchanged).
+- Other readers of the answer, checked: the command line does not read this route (it works on the library directly); `api/capture.ts:610`, `api/import.ts:364`, `api/library.ts:416` read only `yaml` (+ readability); the MSW stand-ins (`test/service.ts:266`, `captureService.ts:164`, `importService.ts:178`, the GovernanceSettings test's `serve`) leave the field out, which reads as none set; e2e has no stand-in of this route (it reads the real service, `yaml` only). No shared type had to change.
+- Tests, each seen failing first:
+  - `apps/library-service/src/fieldwork-governance.test.ts` "FR-808: the rules' read says the project's time zone…": null, then Pacific/Auckland; the rest of the answer is unchanged, key for key. Failed first (`timeZone` undefined).
+  - `packages/ui/src/screens/GovernanceSettings.test.tsx`, describe "FR-710, FR-808": the reviewer's two probes as tests, "I1: the card reads the zone that came with the rules when the Retention part's read never answers" and "… answers 500" (Chicago computer at 2026-12-04T02:00Z, project Pacific/Auckland in the rules' answer, `expires: "2026-12-03"`): the card says "A renewed protocol approval: it expired on 2026-12-03, …" and never "Nothing else under these rules.". Both failed first. The held-back answer is released by `onTestFinished`.
+  - "I1: a zone saved in the Retention part changes the card at once": rules' answer with no zone, Chicago at 02:00Z: not expired; Pacific/Auckland typed and saved in the Retention part: the card says expired. It passed before the mend (the old code followed every Retention read); it is the guard that the save still reaches the card.
+  - **Existing tests changed:** the four table tests of that describe now carry the zone in the rules' answer (`serveZoned`; left out when none, as a stand-in does), and the Retention stand-in still says the same zone. Nothing loosened; titles kept.
+- **What the card shows while the rules are not yet read:** it is not drawn. Until the rules' read answers, `saved` is null and the screen shows only "Loading the project's rules…" (`GovernanceSettings.tsx:343-351`); the route keys the screen by project, so no earlier project's rules are shown. **But** once rules are read and cannot be parsed (`cfg` null: a YAML error in the file, or while the raw editor holds unparseable text), `needs` is `[]` (`:836`) and the card says "Nothing else under these rules." (`:867`) with no rules to judge by. That is older than this batch: under NEEDS A RULING (F1), not mended.
+
+### 2. Three more labels through `eventStamp`
+- `packages/library/src/capture/profile-capture.ts:1178`: an edited post's "platform-metadata YYYY-MM-DD HHMM" is `eventStamp(at, repo.getProject(projectId), repoTz(repo))`. The stored `metadata.capturedAt` is the same `at`, unchanged in text.
+- `packages/library/src/import/bulk/run.ts:2698`: "<kind> added …" for files a bulk import's merge adds is `eventStamp(ops.tx.at, ops.tx.state.project, repoTz(this.repo))`.
+- `packages/library/src/import/bulk/review.ts:192`: the same for originals a review merge moves: `eventStamp(tx.at, tx.state.project, repoTz(repo))`.
+- Format unchanged. Tests (four cases each, as the batch's: Chicago 02:00Z → 3 December; Auckland 19:00Z → 4 December; Chicago computer with the project in Pacific/Auckland → the project's day; Chicago spring change 07:59:57Z → `0159`):
+  - `capture/profile-capture.test.ts` "FR-807: … labels an edited post's snapshot …" (4): all 4 failed first (received "… platform-metadata 2026-12-04 0200.json").
+  - `import/bulk/bulk.test.ts` describe "FR-807: the label of an original added by a merge": "a bulk import's merge, …" (4) and "a review merge, …" (4): all 8 failed first (received "… pdf added 2026-12-04 0200.pdf"). The repository is opened with an injected clock and zone.
+- Mutation of `eventZone` alone (`project.ts:118`, then restored): `return "UTC"` turns red profile-capture 4, bulk 8; "always the computer's zone" turns red the project-zone case of each (profile-capture 1, bulk 2).
+
+### 3. The clock
+- `capture/link-capture.ts:399` (a refresh) and `:552` (a capture): `repoClock(repo)()` in place of `new Date()`. In a refresh, `metadata.capturedAt` and the label's stamp come from that one reading; in a capture, the provenance's `capturedAt`, the evidence's `at` and the snapshot's `metadata.capturedAt` do.
+- `capture/browser-capture.ts:157`: `repoClock(repo)().toISOString()`: one reading for the evidence, the provenance's `capturedAt` and the "page screenshot/snapshot <day>" labels.
+- `import/common.ts:172-180` `itemProvenance(r, o, now: Date)`: the capture instant (and with it a new source's folder date, `sources.ts` `folderDate`) comes from the caller's reading. Two callers only, so the signature changed: `import/attach.ts:391` passes `repoClock(repo)()`, `import/bulk/run.ts:1984` passes `repoClock(this.repo)()`.
+- Tests, each failed first (received the real clock's 2026-12-02…):
+  - `import/attach.test.ts` "FR-807: a new source's capture instant and its folder's date come from the repository's clock (one reading), not the real one".
+  - `import/bulk/bulk.test.ts` "a source a bulk import makes takes its capture instant from the repository's clock, not the real one".
+  - `capture/link-capture.test.ts` "FR-807: a capture and a refreshed snapshot take their instant and their label from the repository's clock, one reading each" (refresh at 03:15Z: `capturedAt` 03:15Z and the label "2026-12-03 2115", Chicago).
+  - `capture/browser-capture-legal.test.ts` "the page's label day and the stored instants come from the repository's clock, not the real one".
+- **Left, and why:** the label of an original and the change's own instant (`tx.at`, which becomes `modifiedAt` and the audit time) are still two readings in `attach.ts` (`addedLabel`, `:211`), `link-capture.ts` `refresh` and `browser-capture.ts`, as in the base: the label is a string handed to `addOriginalAsset`/`addCapturedOriginal` before the change begins, and taking it from `tx.at` would mean changing `OriginalAssetInput` (a label computed inside the change), which many callers use. The asset's own `metadata.capturedAt` and its label do share one reading. Also left: `profile-capture.ts:1172` still reads the real clock (`new Date()`), not named in point 3; it is a one-line follow-up (`repoClock(repo)()`), and its label and stored instant already share that one reading.
+
+### 4. A year below 1000 (review M2)
+- `packages/core/src/dates.ts:21`: the year is `padStart(4, "0")`. `core/src/dates.test.ts` "review M2: a year below 1000 is written with four digits…": `formatModified(0999-01-01T00:00Z, "UTC")` is "0999-01-01 0000", `eventDay` "0999-01-01", year 42 "0042-06-30 1234". Failed first ("999-01-01 0000").
+
+### 5. The field-evidence popover's day — mended
+The project's zone reaches it by one added field on an answer its screens already read (the source record), with no new request: about 38 product lines with the passing down.
+- `apps/library-service/src/routes/sources.ts:227`: the route's `record(sf, projectId)` adds `timeZone` (the project's; null when none) to `GET /projects/:id/sources/:sid`, `PATCH …/sources/:sid`, `PATCH …/fields` and `POST …/recheck` (the screens read the last three in its place after a change). **Additive shape change**; the exported `sourceRecord` is unchanged.
+- `packages/shared/src/api/sources.ts:76`: `SourceRecordExtras.timeZone?: string | null`.
+- `packages/ui/src/components/FieldEvidencePopover.tsx:90-91`: `whenText(at, timeZone)` is `eventDay(at, { timeZone }, undefined)` (the screens pass `undefined` for the computer's zone, as the batch's Fieldwork does); prop `timeZone` at `:126`, used at `:224`. `VerificationBadge.tsx` `FieldCheck` passes it through (`:87`, `:126`). `SourceDetail.tsx:522` passes `file?.timeZone`; `import/ReviewQueue.tsx:1491` passes the source answer's `timeZone`.
+- Tests, each failed first unless said:
+  - `apps/library-service/src/records.test.ts` "FR-807: the source record says the project's time zone (null: none)…": null, then Pacific/Auckland on GET, both PATCHes and recheck. Failed first (undefined). (The file's `call` helper now also allows "PUT".)
+  - `packages/ui/src/screens/SourceDetail.test.tsx` describe "FR-807: the day a field's evidence was recorded" (5): the four cases plus "a Chicago computer at 06:00 on 3 December, the project set to Pacific/Auckland" (2026-12-03T12:00Z: the project's day, 4 December, differs from UTC's and the computer's, so it proves the zone travels from the record). Chicago, Auckland and the 12:00Z case failed first; the Auckland-project-at-02:00Z and spring cases are guards (the UTC day happens to be right), as in the batch.
+  - `packages/ui/src/screens/import/ProjectReviewQueue.test.tsx` "FR-807: … a Chicago computer at 06:00 on 3 December, the project set to Pacific/Auckland": the queue's popover says "recorded 2026-12-04". Failed first.
+- Mutation of `eventZone` alone: "UTC" turns red SourceDetail 3 and ProjectReviewQueue 1; "always the computer's" turns red SourceDetail 2 and ProjectReviewQueue 1.
+
+### Correction to the search table (review M1)
+The row `ui/screens/governanceModel.ts:288` should read: "the protocol's own date text, sliced | d | left: matches the engine only for a plain date (`YYYY-MM-DD`). For a date written as an instant with an offset (`2026-12-03T22:00:00-06:00`) the card slices the text while the engine takes the UTC day of the instant (`core/governance/engine.ts:188-193`), so they can disagree: the same card-against-engine class as FR-808, pre-existing, not mended (NEEDS A RULING F2)." (Appended here rather than edited in place, as this round only appends to the report.)
+
+Rows that change with this round: `capture/profile-capture.ts:1178`, `import/bulk/run.ts:2698`, `import/bulk/review.ts:192` (b) and `components/FieldEvidencePopover.tsx:91` (a) are now **mended**; NEEDS A RULING 1 and 3 of the batch are closed.
+
+### NEEDS A RULING
+- **F1. The capture card with rules that cannot be parsed** says "Nothing else under these rules." (`GovernanceSettings.tsx:836`, `:867`; `cfg` null), though the engine refuses everything under unreadable rules. Older than this batch. Options: (a) when `cfg` is null, show no conclusion (e.g. no list and no "Nothing else" line, the readability notice above already says the rules cannot be read); (b) leave it. Recommendation: (a), a few lines with a test.
+- **F2. Protocol dates written as instants** (review M1, above): the card and the engine can read a different day. Options: read the card's date with the engine's own `datePart`; or leave it. Recommendation: use the engine's function, as a small item of its own.
+- **F3. Two clock readings per change** (point 3, "Left"): the label of an added original and the change's `tx.at` are separate readings in attach, link refresh and browser capture. Mending it needs the label made inside the change (a change to `OriginalAssetInput` and its callers). Recommendation: leave it; the minute or day can differ only if the two readings straddle a boundary.
+- **F4. API shapes:** `GET /projects/:id/governance` gains `timeZone`; the source record (GET, PATCH, fields PATCH, recheck) gains `timeZone`. Both additive. Please confirm.
+- The batch's NEEDS A RULING 2, 4, 5, 6 and 7 are untouched by this round (point 6).
+
+### Runs (foreground, one file at a time, `nice -n 10`)
+Real clock:
+- the batch's 17 files: core dates 7, model 27, naming 119; library fieldwork 36, review-held 71, review-held.linked 6, date-zone 6, attach 82, link-capture 72, browser-capture-legal 7, browser-capture-fallback 1, service-support 31; service fieldwork-governance 30; ui Fieldwork 41, GovernanceSettings 102, GovernanceSettings.certificates 21, GovernanceSettings.backup 6. All passed, 0 failed.
+- further files touched or whose product file was touched: library profile-capture 70, bulk/bulk 136, attach-asked-to-wait 12, look-again 37, refman 148; service records 10, review-queue 23, server 169 (+1 skipped, as before); ui SourceDetail 52, ProjectReviewQueue 27, VerificationBadge 39, ReviewQueue 130, dialogs.r145 42, governance.firstReads 37. All passed, 0 failed.
+- `AO_CLOCK_AT=2026-12-04T02:00:00Z TZ=America/Chicago` (scripts/clock-shift.mjs), the 11 test files touched: core dates 7; service fieldwork-governance 30, records 10; library attach 82, link-capture 72, browser-capture-legal 7, profile-capture 70, bulk 136; ui GovernanceSettings 102, SourceDetail 52, ProjectReviewQueue 27. All passed.
+- `AO_CLOCK_AT=2026-12-03T19:00:00Z TZ=Pacific/Auckland`, the same 11 files: the same counts, all passed.
+- Typecheck: `@ao/core`, `@ao/shared`, `@ao/library`, `@ao/library-service`, `@ao/ui`, `@ao/cli`: 0 errors each. `pnpm --filter @ao/ui build`: built.
+- No failure under load was seen. No CSS and no log call touched. My scratch script is in my session's own scratchpad, not a shared folder; nothing was removed.
+
+### Researcher-visible sentences
+None new or changed: only the dates inside existing labels and "recorded <day>" move.
