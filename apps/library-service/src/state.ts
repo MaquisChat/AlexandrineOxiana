@@ -319,6 +319,12 @@ export interface FolderGoneSeams {
 
 /** FR-795 (R796 ruling 20, T6 Minor 2): how long the read of `library.json` may take when the folder answers again. */
 export const FOLDER_BACK_READ_MS = 10_000;
+/**
+ * R801 (ruling 30, keys review M5): the kept keys' time is up when the wall clock reads MORE than this earlier than at
+ * the going. Time synchronisation corrects a clock backward by milliseconds; with no tolerance such a step would lock
+ * every kept key and lose what a person was typing. A clock set back further still locks at the next tick.
+ */
+export const KEYS_WALL_CLOCK_BACK_TOLERANCE_MS = 5_000;
 
 /** An entry's key for the look-ups under way. */
 const lookUpKey = (projectId: string, entryId: string) => JSON.stringify([projectId, entryId]);
@@ -2601,14 +2607,15 @@ export class ServiceState {
   private startKeysTimer(s: Session, entry: LibraryFolderEntry, minutes: number): void {
     this.stopKeysTimer(entry);
     // R801 (ruling 30): up when the wall clock has reached the deadline (a machine that slept locks on waking), OR reads
-    // earlier than at the going (set back), OR the monotonic clock says the minutes have passed — whichever comes first.
+    // earlier than at the going (set back; by more than KEYS_WALL_CLOCK_BACK_TOLERANCE_MS, keys review M5), OR the
+    // monotonic clock says the minutes have passed — whichever comes first.
     const ms = minutes * 60_000;
     const clock = this.keysClock();
     const wallAt = this.opts.now().getTime();
     const monoAt = clock.now();
     entry.keysUp = () => {
       const wall = this.opts.now().getTime();
-      return wall >= wallAt + ms || wall < wallAt || clock.now() - monoAt >= ms;
+      return wall >= wallAt + ms || wall < wallAt - KEYS_WALL_CLOCK_BACK_TOLERANCE_MS || clock.now() - monoAt >= ms;
     };
     entry.keysTimer = this.everyKeysTick(entry.keysUp, () => this.keysTimeUp(s));
   }

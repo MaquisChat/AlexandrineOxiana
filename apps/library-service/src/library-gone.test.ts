@@ -947,6 +947,37 @@ describe("R796 (rulings 13 to 15, 18): the keys of the projects unlocked when th
     await until(() => zeroed(a.key), 20_000, "the key to be wiped");
   }, 60_000);
 
+  it("R801 (keys review M5): a wall clock corrected backward by 1 ms, then by 5 s in all (as time synchronisation does): the keys are kept and the frame still says projectsKept", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    const s = svc!.state.session!;
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    wall -= 1;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame]);
+    expect(zeroed(a.key)).toBe(false);
+    wall -= 5_000 - 1;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame]);
+    expect(stateOf()).toMatchObject({ libraryFolder: keptFrame.libraryFolder });
+    expect(zeroed(a.key)).toBe(false);
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+  }, 60_000);
+
+  it("R801 (keys review M5): a wall clock set back 5 s and 1 ms after the going: the kept keys are wiped at the next tick", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    wall -= 5_000 + 1;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped");
+  }, 60_000);
+
   it("R801 (ruling 30): the wall clock standing still while the monotonic clock says the minutes have passed: wiped at the next tick", async () => {
     await newLibrary();
     const a = await sealedProject();
