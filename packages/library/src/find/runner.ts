@@ -738,7 +738,8 @@ export interface FindRunner {
    * copy's part — "record-complete" (its source without a file), "looking-for-copy", and "fetching" (which resumes as
    * "looking-for-copy": a download is never resumed).
    * R534 c: the promise settles (it never rejects) once the opening's pass that judges the resting entries (R483 a,
-   * R503 g) has ended — or at once when there is none (closed, read-only, locked, the rules unreadable). A lock or a
+   * R503 g) and wakes the entries the rules had refused (FR-796: beside the rest of the opening, which does not wait
+   * for it) has ended — or at once when there is none (closed, read-only, locked, the rules unreadable). A lock or a
    * close ends the pass, and so settles it. It does not wait for the work the opening queues.
    */
   resume(projectId: string): Promise<void>;
@@ -2893,10 +2894,20 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
         if (back && inCopyPart(back)) enqueue(projectId, back.id);
       }
       // FR-796 (R282 f): the entries the rules had refused that the rules now allow go back to work (a save of the
-      // rules resumes the project's queue); those still refused are left as they are, nothing asked or written.
-      const woken = await wakeRuled(projectId, gen, q);
-      if (!alive(projectId, gen)) return;
-      for (const id of woken) enqueue(projectId, id);
+      // rules resumes the project's queue); those still refused are left as they are, nothing asked or written. Beside
+      // the rest of the opening, never before it (Minor 1): settings that do not answer for their FIND_SETTINGS_TIMEOUT_MS
+      // hold up nothing else. Its failures are a project's as the opening's are (a lock, a recovery, …).
+      const waking = wakeRuled(projectId, gen, q).then(
+        (woken) => {
+          if (alive(projectId, gen)) for (const id of woken) enqueue(projectId, id);
+        },
+        async (err: unknown) => {
+          if (err instanceof Abandoned || (await projectLevel(projectId, err))) return;
+          debug(`find: the entries the rules had refused could not be woken (${errName(err)})`);
+        },
+      );
+      inflight.add(waking);
+      const woke = waking.finally(() => inflight.delete(waking));
       const waiting = [...q.values()].filter((e) => e.state === "looking-up");
       // R247 (e): a record can be made for an entry in other states too (a choose, a duplicate answer, "add it here as
       // well"); a lock or a crash between its creation and the entry's line leaves the entry as it was, without a
@@ -2909,7 +2920,8 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
         if (!(err instanceof Abandoned)) debug(`find: the resting entries could not be judged (${errName(err)})`);
       });
       inflight.add(judging);
-      judged = judging.finally(() => inflight.delete(judging));
+      // R534 c: the opening's pass is the resting entries judged and (FR-796) the refused ones woken, or left.
+      judged = Promise.all([judging.finally(() => inflight.delete(judging)), woke]).then(() => undefined);
       void judged.finally(opened);
       // F11: the free copy's part goes on (a "fetching" entry resumes as "looking-for-copy": a download is never resumed).
       // An entry resting for want of its linked file, with no pick, is judged by `judgeResting` alone (R483 a).

@@ -1203,6 +1203,46 @@ describe("FR-796: a save of the rules wakes the entries the rules had refused", 
     expect(again.candidates!.length).toBeGreaterThanOrEqual(2);
     expect(await sourcesOf(p)).toEqual([]);
   });
+
+  it("FR-796 (Minor 1): the wake holds up nothing — with the settings not answering, the opening queues what it queued before (the resting rows judged, the copy part, the looking-up entries)", async () => {
+    const p = await project();
+    const at = new Date(NOW).toISOString();
+    const recordOf = async (title: string) =>
+      (
+        await repo.createSource(p.id, draftOf(ZORBLATT, title), [], {
+          provenance: { captureMethod: "reference_lookup", capturedAt: at, tool: { name: FIND_TOOL, version: "0" }, fileHashes: {}, legal: { status: "unknown" }, identifiable: false },
+        })
+      ).source.id;
+    // A resting row whose record now has a file (judged "in your library" by the opening's pass, R503 g).
+    const withFile = await recordOf("Zorblatt Grammar of Habitus, with its file");
+    const pdf = join(tmp, "fr796-minor1.pdf");
+    await writeFile(pdf, await buildPdf({ title: "Zorblatt", lines: ["Zorblatt"] }));
+    await addCapturedOriginal(repo, p.id, withFile, { fromPath: pdf, kind: "pdf", ext: "pdf", mime: "application/pdf", label: "mine" }, "manual_upload");
+    const resting: FindEntry = { id: newId(), projectId: p.id, typed: "Zorblatt resting", state: "no-open-copy", createdAt: at, updatedAt: at, attempts: 0, sourceId: withFile };
+    // The copy part: a record without a file. The record part: a line looking up, and a row the rules had refused.
+    const copy: FindEntry = { id: newId(), projectId: p.id, typed: "Zorblatt copy", state: "record-complete", createdAt: at, updatedAt: at, attempts: 0, sourceId: await recordOf("Zorblatt Grammar of Habitus, no file") };
+    const looking: FindEntry = { id: newId(), projectId: p.id, typed: LINE, state: "looking-up", createdAt: at, updatedAt: at, attempts: 0 };
+    const ruled: FindEntry = { id: newId(), projectId: p.id, typed: LINE_2, state: "failed", reason: { code: "not-allowed", by: "rules" }, createdAt: at, updatedAt: at, attempts: 0 };
+    await appendFindEntries(coreOf(), p.id, [resting, copy, looking, ruled], "add");
+    // The settings do not answer (held until the test ends).
+    let answer!: (s: SearchSettings) => void;
+    const held = new Promise<SearchSettings>((res) => (answer = res));
+    onTestFinished(() => answer(settings));
+    let calls = 0;
+    settingsFn = () => (calls++, held);
+    const r = runner();
+    const opening = r.resume(p.id);
+    await until(() => r.atWork(p.id, copy.id) && r.atWork(p.id, looking.id), "the copy part and the looking-up entry to be at work");
+    await until(async () => (await entryOf(p, resting.id))?.state === "in-library", "the resting row to be judged");
+    // The wake asked too, and waits; its row is as it was.
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect((await entryOf(p, ruled.id))!).toMatchObject({ state: "failed", reason: { by: "rules" } });
+    // Its 5 seconds pass: the wake gives up (the row as it was) and the opening's pass ends.
+    timers.advance(FIND_SETTINGS_TIMEOUT_MS);
+    await opening;
+    expect((await entryOf(p, ruled.id))!).toMatchObject({ state: "failed", reason: { code: "not-allowed", by: "rules" }, updatedAt: at });
+  });
+
 });
 
 describe("failures are told truthfully and retried politely", () => {
