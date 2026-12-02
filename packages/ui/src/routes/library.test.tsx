@@ -318,6 +318,17 @@ describe("library routes", () => {
       );
       return seen;
     }
+    /**
+     * A later event (the review's Minor 4): one more round trip through the service, answered after everything asked
+     * before it, then the timers that were due; a slow loop (one look per answer) would have asked again by then.
+     */
+    async function afterALaterEvent() {
+      server.use(http.get(url("/later"), () => HttpResponse.json({})));
+      await act(async () => {
+        await testClient().request("GET", "/later");
+        for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+      });
+    }
 
     it("a failed automatic reopen (the service names the library not found) shows “Library not found” with “Wait for the drive”, not the chooser; the look is made once", async () => {
       const seen = closedUnder({ ...LIBRARIES, notFound: { libraryId: "lib-1", name: "Thesis library" } });
@@ -326,8 +337,11 @@ describe("library routes", () => {
       expect(screen.getByRole("button", { name: /Wait for the drive/ })).toBeTruthy();
       expect(screen.queryByRole("heading", { name: "Choose a library" })).toBeNull();
       expect(screen.queryByRole("navigation", { name: "Projects" })).toBeNull();
-      // The first look, and the one look after the close.
+      // The first look, and the one look after the close; still so after a later event (Minor 4).
       expect(seen.asked).toBe(2);
+      await afterALaterEvent();
+      expect(seen.asked).toBe(2);
+      expect(screen.getByRole("heading", { level: 1, name: "Library not found: Thesis library" })).toBeTruthy();
     });
 
     it("a deliberate close (nothing not found) gives the chooser; the look is made once, with no loop", async () => {
@@ -338,6 +352,12 @@ describe("library routes", () => {
       // chooser's own read. Nothing else asks again.
       expect(await screen.findByRole("button", { name: "Open Thesis library" })).toBeTruthy();
       expect(seen.asked).toBe(3);
+      // Fix round (the review's Minor 4): checked again after a later event, so that a slow loop (one look per answer)
+      // cannot pass: one more round trip through the service, answered after everything asked before it, then the
+      // timers that were due.
+      await afterALaterEvent();
+      expect(seen.asked).toBe(3);
+      expect(screen.getByRole("button", { name: "Open Thesis library" })).toBeTruthy();
       expect(screen.queryByRole("heading", { name: /Library not found/ })).toBeNull();
       expect(screen.queryByRole("navigation", { name: "Projects" })).toBeNull();
     });
