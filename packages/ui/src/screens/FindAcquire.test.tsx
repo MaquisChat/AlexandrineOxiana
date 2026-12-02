@@ -1429,7 +1429,13 @@ describe("FindAcquire: round 4 (R262)", () => {
     const offline = () => refusal(503, "LIBRARY_OFFLINE", "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.");
     for (const encrypted of [false, true]) {
       let gone = false;
-      useService({ queues: { [PID]: () => (gone ? offline() : HttpResponse.json(queue([entry({ typed: "kept words", state: "not-found" })]))) } });
+      let reads = 0;
+      // While the folder is gone a read of the queue is held unanswered (released at the test's end): it can neither
+      // undo nor add to what the frame did (Minor 3).
+      let release!: () => void;
+      const held = new Promise<void>((res) => (release = res));
+      onTestFinished(() => release());
+      useService({ queues: { [PID]: async () => (reads++, gone ? (await held, offline()) : HttpResponse.json(queue([entry({ typed: "kept words", state: "not-found" })]))) } });
       server.use(http.get(url("/projects"), () => (gone ? offline() : HttpResponse.json({ projects: PROJECTS.projects.map((p) => (p.id === PID ? { ...p, encrypted } : p)) }))));
       const r = show();
       await waitFor(() => expect(rows()).toHaveLength(1));
@@ -1444,9 +1450,11 @@ describe("FindAcquire: round 4 (R262)", () => {
         // Fourth fix round, point 2: the project's collections go too (they are read with its key).
         expect(screen.queryByRole("option", { name: "Chapter 1" })).toBeNull();
       } else {
-        await act(async () => {
-          await new Promise((res) => setTimeout(res, 50));
-        });
+        // Minor 3: anchored on an event handled after the frame on the same stream (the read it asks for is sent), not on
+        // a timer.
+        const before = reads;
+        events.push({ type: "find.progress", data: { projectId: PID, entryId: "e-x", state: "found" } });
+        await waitFor(() => expect(reads).toBeGreaterThan(before));
         expect(screen.queryByRole("heading", { name: /Market study is locked/ })).toBeNull();
         expect(screen.getByText("kept words")).toBeTruthy();
         expect(within(screen.getByRole("combobox", { name: "Collection" })).getByRole("option", { name: "Chapter 1" })).toBeTruthy();
