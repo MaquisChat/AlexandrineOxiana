@@ -2721,6 +2721,13 @@ export class ServiceState {
         run.carried.delete(id);
       }
       if (run.repo) void run.repo.lockProject(id).catch(() => {});
+      // R801 (general review Minor 2): the last carried key locked: `projectsKept` goes at once (one frame).
+      if (!run.carried.size && ![...run.unlocked].some((u) => !run.lockAsked.has(u)) && run.gone.projectsKept) {
+        run.keysTimer?.();
+        run.keysTimer = undefined;
+        delete run.gone.projectsKept;
+        this.publishLibraryFolder();
+      }
       return true;
     }
     const entry = this.libraryFolderWatches.get(s.lib);

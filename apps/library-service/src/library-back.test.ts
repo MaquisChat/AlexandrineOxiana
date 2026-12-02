@@ -1005,6 +1005,41 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
     expect(svc.state.session!.ring.size).toBe(0);
   }, 90_000);
 
+  it("R801 (general review Minor 2): during the reopen, a lock of the last carried key takes projectsKept out of the frame at once (one frame)", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const b = await sealedProject("Second sealed study", "Another locked set");
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    const kept = { libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };
+    expect(folderFrames()).toEqual([kept]);
+    expect((await call({ method: "POST", url: `/projects/${a.id}/lock` })).status).toBe(200);
+    // One carried key is left: still said kept.
+    expect(folderFrames()).toEqual([kept]);
+    expect((await call({ method: "POST", url: `/projects/${b.id}/lock` })).status).toBe(200);
+    expect(folderFrames()).toEqual([kept, { libraryFolder: { lockWaiting: false, gone: true } }]);
+    expect(svc.state.libraryFolderView()).toEqual({ lockWaiting: false, gone: true });
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    g.open();
+    await backSettled();
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc.state.session!.repo.isUnlocked(b.id)).toBe(false);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+  }, 90_000);
+
   it.each(["fails", "close", "another library created", "another library opened", "quit"] as const)(
     "the reopen %s while its open is held: no key is left anywhere (the old ring's and the carried buffers zeroed, nothing adopted)",
     async (how) => {
