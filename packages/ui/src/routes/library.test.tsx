@@ -182,8 +182,9 @@ describe("library routes", () => {
       expect(document.activeElement).toBe(screen.getByText("Connecting to the library…"));
       await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 });
       expect(asked).toBe(2);
-      // ...and the button is where focus went back to.
-      expect(document.activeElement).toBe(tryAgain());
+      // ...and the button is where focus went back to. Awaited: the route moves the focus in an effect, which a busy
+      // machine can run a moment after the button is in the page (one failure on the join's check, R809).
+      await waitFor(() => expect(document.activeElement).toBe(tryAgain()));
       answer = true;
       await user.click(tryAgain()!);
       expect(await screen.findByRole("navigation", { name: "Projects" })).toBeTruthy();
