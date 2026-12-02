@@ -172,10 +172,12 @@ export function reviewFor(
 export function itemProvenance(
   r: Resolution,
   o: { captureMethod: Provenance["captureMethod"]; tool: { name: string; version: string }; identifiable: boolean; legalBasis?: string; importBatchId?: string; externalKeys?: Record<string, string> },
+  /** The repository's clock, read once here (FR-807): the capture instant and the folder's date come from it. */
+  now: Date,
 ): Provenance {
   return {
     captureMethod: o.captureMethod,
-    capturedAt: new Date().toISOString(),
+    capturedAt: now.toISOString(),
     tool: o.tool,
     fileHashes: {},
     identification: { method: r.evidence.method, confidence: r.confidence },

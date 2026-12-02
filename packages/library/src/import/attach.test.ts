@@ -437,6 +437,19 @@ describe("attachFiles: drop onto a source", () => {
     });
   }
 
+  it("FR-807: a new source's capture instant and its folder's date come from the repository's clock (one reading), not the real one", async () => {
+    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago; the real clock is elsewhere
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => new Date(at), tz: "America/Chicago" });
+    const a = createAttach({ repo: r, http });
+    const { project: p } = await r.createProject({ name: "Clock", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
+    const [made] = await a.attachFiles(p.id, [await put("slides.pdf", await slidesPdf())]);
+    const sf = await r.getSource(p.id, made!.sourceId!);
+    expect(sf.source.provenance.capturedAt).toBe(at);
+    const parts = sf.assets[0]!.path.split("/");
+    const folder = parts[parts.indexOf("Sources") + 1]!;
+    expect(folder).toMatch(/^2026-12-03 /u);
+  });
+
   it("FR-807: on the night the clocks go back, the repeated hour gives the same label; the second file's name takes \" (2)\"", async () => {
     let now = new Date("2026-11-01T06:30:00.000Z"); // 01:30 CDT in Chicago
     const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => now, tz: "America/Chicago" });

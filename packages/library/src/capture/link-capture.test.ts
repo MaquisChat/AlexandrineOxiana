@@ -264,6 +264,20 @@ describe("captureUrl", () => {
     });
   }
 
+  it("FR-807: a capture and a refreshed snapshot take their instant and their label from the repository's clock, one reading each", async () => {
+    let now = new Date("2026-12-04T02:00:00.000Z"); // the real clock is elsewhere
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: "America/Chicago", clock: () => now, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    const cap = createLinkCapture({ repo: r, worker: new WorkerClient({ repo: r, worker, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    const { project: p } = await r.createProject({ name: "Clock", governanceYaml: GOV, encryption: { enabled: false } });
+    const first = await cap.captureUrl(p.id, YT, { transcribe: false });
+    expect((await r.getSource(p.id, first.sourceId!)).source.provenance.capturedAt).toBe("2026-12-04T02:00:00.000Z");
+    now = new Date("2026-12-04T03:15:00.000Z");
+    expect(await cap.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed" });
+    const snaps = fileOf(await r.getSource(p.id, first.sourceId!), "platform-metadata");
+    expect(snaps[1]!.metadata?.capturedAt).toBe("2026-12-04T03:15:00.000Z");
+    expect(base(snaps[1]!.path)).toMatch(/ - platform-metadata 2026-12-03 2115\.json$/u);
+  });
+
   it("finds duplicates without an index by reading the project's sources", async () => {
     const p = await project();
     const first = await capture.captureUrl(p.id, YT, { transcribe: false });

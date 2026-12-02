@@ -2877,6 +2877,15 @@ describe("FR-807: the label of an original added by a merge", () => {
   }
   const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
+  it("a source a bulk import makes takes its capture instant from the repository's clock, not the real one", async () => {
+    const c = CASES[0]!;
+    const { r, b, p } = await zoned(c, GOV);
+    await (await b.startBatch(p.id, folderAdapter(await folderWith("zc", { "a.pdf": await workPdf("c") })))).done;
+    const ids = r.listSourceIds(p.id);
+    expect(ids).toHaveLength(1);
+    expect((await r.getSource(p.id, ids[0]!)).source.provenance.capturedAt).toBe(c.at);
+  });
+
   for (const c of CASES) {
     it(`a bulk import's merge, ${c.what}: "pdf added ${c.stamp}"`, async () => {
       const { r, b, p } = await zoned(c, CROSSREF_GOV);

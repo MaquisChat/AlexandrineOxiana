@@ -23,7 +23,7 @@ import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { InvalidInputError } from "../repo/errors.js";
-import { addCapturedOriginal, projectPolicy, repoLibrary, repoTz, updateSourceRechecked, type Repo } from "../repo/repo.js";
+import { addCapturedOriginal, projectPolicy, repoClock, repoLibrary, repoTz, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import { classifyUrl } from "./platforms.js";
@@ -154,7 +154,7 @@ export async function captureBrowserPage(
       await fsp.writeFile(p, html, { mode: 0o600 });
       files.push({ path: p, kind: "html-snapshot", ext: "html", mime: "text/html", label: "page snapshot" });
     }
-    const at = new Date().toISOString();
+    const at = repoClock(repo)().toISOString(); // the repository's clock, one reading for what is stored and labelled (FR-807)
     const evidence = pageEvidence(ex, at);
 
     let download: CaptureOutcome | undefined;

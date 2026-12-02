@@ -59,3 +59,21 @@ describe("FR-807: a page joined to a downloaded source is labelled with the day 
     });
   }
 });
+
+describe("FR-807: a browser capture reads the repository's clock, once, for what it stores and what it labels", () => {
+  it("the page's label day and the stored instants come from the repository's clock, not the real one", async () => {
+    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago; the real clock is elsewhere
+    kit.clock.now = new Date(at);
+    await kit.reopen({ tz: "America/Chicago" });
+    const p = await makeProject(kit, GOV);
+    const sf = await addSource(kit, kit.repo.getProject(p.id), { title: "A post" });
+    const linkCapture = { captureUrl: async () => ({ status: "created", sourceId: sf.source.id }) } as unknown as LinkCapture;
+    const r = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org/post", screenshotPng: tinyPng().toString("base64") }, { linkCapture });
+    expect(r.status).toBe("merged");
+    const shot = (await kit.repo.getSource(p.id, sf.source.id)).assets.find((a) => a.kind === "screenshot")!;
+    expect(shot.path.slice(shot.path.lastIndexOf("/") + 1)).toMatch(/ - page screenshot 2026-12-03\.png$/u);
+    // A page captured on its own: its source's capture instant is the same clock's.
+    const own = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org/other", screenshotPng: tinyPng().toString("base64") });
+    expect((await kit.repo.getSource(p.id, own.sourceId!)).source.provenance.capturedAt).toBe(at);
+  });
+});

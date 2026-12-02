@@ -388,7 +388,7 @@ export function createAttach(deps: AttachDeps): Attach {
       identifiable,
       ...(legalBasis ? { legalBasis } : {}),
       ...(opts.origin ? { externalKeys: { [WATCHED_FOLDER_TOOL]: opts.origin.watchId } } : {}),
-    });
+    }, repoClock(repo)());
     // createSource evaluates capture and store again, right before writing (R42). Under a location
     // condition (coarsen/strip) the viewing proxy is queued in the same change (R83).
     const plan = locatedPlan(r.hasLocation, mime, r.locationUnread);

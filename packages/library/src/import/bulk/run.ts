@@ -1981,7 +1981,7 @@ class Run {
       importBatchId: this.rec.id,
       ...(legalBasis ? { legalBasis } : {}),
       externalKeys: { ...(item.externalKeys ?? {}), [ITEM_KEY]: itemKeyHash(this.rec.secret!, item.key) },
-    });
+    }, repoClock(this.repo)());
   }
 
   private async create(
