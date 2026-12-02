@@ -3,7 +3,7 @@ import type { Command } from "commander";
 import { COOKIES_ACKNOWLEDGEMENT, type BrowserName, type CaptureOutcome } from "@ao/library";
 import type { Project, SourceFile } from "@ao/core";
 import { EXIT, ExitError, scrubPaths } from "../errors.js";
-import { createOut, itemView, type ItemView, type Out } from "../output.js";
+import { createOut, itemView, visible, type ItemView, type Out } from "../output.js";
 import { confirm, isInteractive } from "../prompt.js";
 import { openProject, openSession, type Session } from "../session.js";
 
@@ -20,6 +20,8 @@ export interface IntegrityView {
   project: string;
   kind: string;
   detail: string;
+  /** R798 7: the folder (`Projects/<place>`) of a project left out at the opening (its record damaged or not opened). */
+  place?: string;
 }
 
 /** The library's integrity warnings (repo.integrityWarnings), in plain words without paths. */
@@ -29,6 +31,7 @@ export function integrityViews(s: Session): IntegrityView[] {
     project: w.projectId === "*" ? "library" : (names.get(w.projectId) ?? "a project"),
     kind: w.kind,
     detail: scrubPaths(w.detail),
+    ...((w.kind === "project-record-damaged" || w.kind === "project-record-unreadable") && w.file?.startsWith("Projects/") ? { place: w.file.slice("Projects/".length) } : {}),
   }));
 }
 
@@ -52,7 +55,8 @@ export async function withSession<T>(
   try {
     const warnings = integrityViews(s);
     lastWarnings = warnings;
-    for (const w of warnings) plain.progress(`Warning: ${w.project}: ${w.detail}`);
+    // R798 7: a project left out at the opening is named by its folder (outside text: made visible, one line).
+    for (const w of warnings) plain.progress(`Warning: ${w.place !== undefined ? `Projects/${visible(w.place)}` : w.project}: ${w.detail}`);
     const out: Out = warnings.length
       ? { ...plain, data: (v) => plain.data(v && typeof v === "object" && !Array.isArray(v) ? { ...(v as object), integrityWarnings: warnings } : v) }
       : plain;

@@ -32,7 +32,7 @@ import { appendLibraryAudit } from "./library-audit.js";
 import { keepWarning } from "./kept-warnings.js";
 import { scanIncompleteLines } from "./incomplete-lines.js";
 import { SimulatedCrash, maybeCrash } from "./seams.js";
-import { loadProjectFolder, type ProjectState, type RepoCore, type RollbackAttempt } from "./state.js";
+import { LEFT_OUT_AT_OPENING, loadProjectFolder, type ProjectState, type RepoCore, type RollbackAttempt } from "./state.js";
 import {
   copyKeptOf,
   finishCommittedSteps,
@@ -180,12 +180,25 @@ export function pendingWrites(core: RepoCore): Promise<PendingWrite[]> {
   const writable = core.library.mode === "read-write";
   return core.serial(async () => {
     const out: PendingWrite[] = [];
-    for (const i of await inspectMarkers(core.root, await anchorsOf(core))) out.push(await view(core, i, writable));
+    for (const i of await inspectMarkers(core.root, await anchorsOf(core))) {
+      if (leftWithItsFolder(core, i)) continue;
+      out.push(await view(core, i, writable));
+    }
     return out;
   });
 }
 
 const folderOf = (rel: string) => posix.normalize(rel.replaceAll("\\", "/")).toLowerCase();
+
+/**
+ * R798 5: a readable marker of a folder the opening left out (its project's record damaged or not opened): not offered,
+ * since nothing can be done there; it is listed as any other once the record is repaired and the library opened again.
+ */
+function leftWithItsFolder(core: RepoCore, i: MarkerInspection): boolean {
+  if (i.status === "invalid" || i.projectFolder === undefined) return false;
+  const folder = folderOf(i.projectFolder);
+  return core.integrityWarnings.some((w) => LEFT_OUT_AT_OPENING.has(w.kind) && w.file !== undefined && folderOf(w.file) === folder);
+}
 
 /** Whether any marker still names this project (by id or by folder). */
 function namesProject(i: MarkerInspection, st: ProjectState): boolean {
@@ -302,7 +315,15 @@ async function appendResolve(
   details: Record<string, unknown>,
   decision?: { result: "allow" },
 ): Promise<ReturnType<typeof checkAnchor> | undefined> {
-  const fresh = await loadProjectFolder(core, st.rel.slice("Projects/".length));
+  // R798 4: a record damaged (or that cannot be opened) since the opening refuses, as it did before FR-803: nothing is
+  // appended into such a folder.
+  const fresh = await loadProjectFolder(core, st.rel.slice("Projects/".length), undefined, (_rel, rec) => {
+    throw new Error(
+      rec.kind === "damaged"
+        ? `the project's record file (project.json) is damaged (${rec.damage}); the choice is recorded, and nothing was written in its audit log`
+        : `the project's record file (project.json) could not be opened (${rec.code}); the choice is recorded, and nothing was written in its audit log`,
+    );
+  });
   if (fresh) Object.assign(st, { project: fresh.st.project, data: fresh.st.data, audit: fresh.st.audit, sources: fresh.st.sources, manifest: fresh.st.manifest });
   const events = fresh?.events ?? (await AuditStore.read(st.audit.dir));
   const problem = checkAnchor(events, verifyChain(events as AuditEvent[]), anchorOf(st.project.id), core.device);
@@ -540,8 +561,14 @@ async function decideClose(core: RepoCore, st: ProjectState, txn: string): Promi
  * first). A choice that cannot be completed stays recorded; recovery then reports it and its
  * project refuses changes.
  */
-export async function completeRecordedResolves(core: RepoCore, anchorOf: (projectId: string) => Head | undefined): Promise<void> {
+export async function completeRecordedResolves(
+  core: RepoCore,
+  anchorOf: (projectId: string) => Head | undefined,
+  /** FR-803 (R796): a marker left as it is (a project whose record is damaged). */
+  leave?: (i: MarkerInspection) => boolean,
+): Promise<void> {
   for (const i of await inspectMarkers(core.root, anchorOf)) {
+    if (leave?.(i)) continue;
     const rec = i.marker?.resolve;
     if (!rec || !allowed(i).includes(rec.choice)) continue;
     const m = i.marker!;

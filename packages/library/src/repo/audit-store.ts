@@ -70,9 +70,22 @@ export interface IntegrityWarning {
     /** A staged recovery-code key file that is not the committed one was removed, not activated (R148). */
     | "recovery-staging-discarded"
     /** A staged recovery-code key file was left in place, not activated: the audit log does not verify (R148). */
-    | "recovery-staging-unverifiable";
+    | "recovery-staging-unverifiable"
+    /**
+     * FR-803 (R796): a folder of `Projects/` holds a project whose record file (project.json) is damaged: not opened, and
+     * nothing in it is changed. Library-wide ("*": its id cannot be read); `file` is its folder.
+     */
+    | "project-record-damaged"
+    /**
+     * R798 3: a folder of `Projects/` holds a project whose record file (project.json) exists and cannot be opened (a
+     * permission refused, a disk error): as `project-record-damaged`, said in words of its own.
+     */
+    | "project-record-unreadable";
   detail: string;
-  /** Library-relative file (the two incomplete-line kinds, the annotation kinds) or source folder (source-change-unfinished). */
+  /**
+   * Library-relative file (the two incomplete-line kinds, the annotation kinds), source folder (source-change-unfinished)
+   * or project folder (project-record-damaged, project-record-unreadable: the researcher's own name, never logged).
+   */
   file?: string;
   /** Size of the incomplete line in bytes, for the two incomplete-line kinds. */
   bytes?: number;

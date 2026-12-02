@@ -928,6 +928,38 @@ describe("import, export, secrets and maintenance", () => {
   }, 60_000);
 });
 
+describe("R798 7: projects whose record file (project.json) is damaged, as the command line says them", () => {
+  it("two damaged projects give two different warning lines, each naming its folder, outside text made visible", async () => {
+    const RAW = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
+    const p = await newLibrary("DamagedTwo");
+    const env = { AO_LIBRARY: p };
+    for (const name of ["Ledger Ward 7", "Odd"]) {
+      const made = await ao(["project", "create", name, "--not-identifiable"], env);
+      expect(made.code, made.stderr).toBe(0);
+    }
+    // A folder renamed by hand to hold a newline, ESC and a right-to-left override (the app never names one so).
+    await rename(join(p, "Projects", "Odd"), join(p, "Projects", "Odd\n\x1b[2J\u202Eforged line"));
+    const folders = await readdir(join(p, "Projects"));
+    expect(folders).toHaveLength(2);
+    for (const f of folders) await writeFile(join(p, "Projects", f, "project.json"), "this is not a project record\n");
+
+    const r = await ao(["rebuild-index"], env);
+    expect(r.code, r.stderr).toBe(0);
+    const warnings = r.stderr.split("\n").filter((l) => l.startsWith("Warning: "));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).not.toBe(warnings[1]);
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("Projects/Ledger Ward 7"),
+        expect.stringContaining("Projects/Odd\\n\\x1B[2J\\u202Eforged line"),
+      ]),
+    );
+    expect(r.stderr).not.toMatch(RAW);
+    const asJson = json(await ao(["--json", "rebuild-index"], env));
+    expect(asJson.integrityWarnings.map((w: { place?: string }) => w.place).sort()).toEqual(folders.slice().sort());
+  }, 120_000);
+});
+
 /** A folder with yt-dlp / gallery-dl wrappers (for modes and extra environment the worker would not pass on). */
 async function wrapper(mode: string, env: Record<string, string> = {}): Promise<string> {
   // (the worker passes only some of its environment on to the tools, so values are written into the scripts)

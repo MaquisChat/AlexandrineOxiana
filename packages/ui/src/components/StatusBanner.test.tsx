@@ -541,6 +541,32 @@ describe("R583 M5: files at the new place that no longer match", () => {
   });
 });
 
+describe("FR-803 (R796, R798 2): a project whose record file (project.json) is damaged", () => {
+  it("says the fixed sentence with the folder's name as the researcher's own text (isolated), never the detail", () => {
+    const place = "Ledger ‮gpj Ward";
+    const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "project-record-damaged", detail: "the service's detail", place }] });
+    render(<StatusBanner variant={b!} />);
+    const st = screen.getByRole("status");
+    expect(st.textContent).toBe(
+      `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. To get the project back, restore it from a backup, or put back a good copy of the file and open the library again. A restored project comes back in a new folder; this message stays until the damaged folder is moved out of the library's Projects folder.`,
+    );
+    expect([...st.querySelectorAll("[dir='auto']")].map((e) => e.textContent)).toEqual([place]);
+    cleanup();
+  });
+
+  it("R798 3: a record that cannot be opened says its own fixed sentence, the folder's name isolated", () => {
+    const place = "Ledger ‮gpj Ward";
+    const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "project-record-unreadable", detail: "the service's detail", place }] });
+    render(<StatusBanner variant={b!} />);
+    const st = screen.getByRole("status");
+    expect(st.textContent).toBe(
+      `A project's folder in this library could not be read, because its record file (project.json) could not be opened: ${place}. The other projects are not affected. Nothing in that folder has been changed. Check that the file can be read (its permissions, the disk it is on), then open the library again.`,
+    );
+    expect([...st.querySelectorAll("[dir='auto']")].map((e) => e.textContent)).toEqual([place]);
+    cleanup();
+  });
+});
+
 describe("R590 (FR-755): what the app cannot finish", () => {
   it("N3: a mark the move left in the old copy, removed outside the app: the opening of the new place says the app cannot finish the move", () => {
     const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "move-cannot-finish-mark-missing", detail: "x" }] });

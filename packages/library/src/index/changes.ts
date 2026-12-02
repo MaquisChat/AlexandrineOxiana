@@ -3,7 +3,7 @@ import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { projectMovedAway } from "../library.js";
 import { openLine } from "../repo/io.js";
-import { parseProjectJson, type ProjectJson } from "../repo/state.js";
+import { readProjectRecord, type ProjectJson } from "../repo/state.js";
 import type { KeyRing } from "../crypto/keys.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 
@@ -31,21 +31,19 @@ export async function listProjectEntries(root: string): Promise<ProjectEntry[]> 
     if (name.startsWith(".")) continue;
     const rel = `Projects/${name}`;
     if (await projectMovedAway(root, name)) continue; // moved to another library
-    let raw: string;
+    // FR-803 (R796): the repo's rule of what is a project (R778 M5: an entry that is not a folder is not one).
+    let rec: Awaited<ReturnType<typeof readProjectRecord>>;
     try {
-      raw = await fsp.readFile(join(root, rel, "project.json"), "utf8");
+      rec = await readProjectRecord(root, name);
     } catch (err) {
-      // Not a project folder; R778 M5: nor is an entry that is not a folder (the Finder's `Icon\r`, a note dropped there).
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
       out.push({ rel, error: (err as Error).message });
       continue;
     }
-    try {
-      out.push({ rel, data: parseProjectJson(JSON.parse(raw)) });
-    } catch (err) {
-      out.push({ rel, error: `project.json: ${(err as Error).message}` });
-    }
+    if (rec.kind === "none") continue;
+    // FR-803: a project whose record is damaged is an entry in error (the index rebuild and "Check library" leave out the
+    // folders the opening said, R798 1); it still counts as a folder whose project cannot be identified.
+    if (rec.kind === "damaged" || rec.kind === "unreadable") out.push({ rel, error: rec.message });
+    else out.push({ rel, data: rec.data });
   }
   return out;
 }
