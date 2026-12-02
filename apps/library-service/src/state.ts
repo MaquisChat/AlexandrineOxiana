@@ -308,8 +308,11 @@ export interface FolderGoneSeams {
   readTimer?: (fire: () => void, ms: number) => () => void;
   /** R796 ruling 13: GONE_KEYS_KEPT_MINUTES overridden (0: locked at once, as R759's ruling 4; Infinity: never). */
   keysKeptMinutes?: number;
-  /** R796 ruling 13: the interval the time the keys are kept is checked on (default: an unref'd timer, every 5 s). */
-  keysClock?: Pick<FolderWatchClock, "setInterval" | "clearInterval">;
+  /**
+   * R796 ruling 13: the interval the time the keys are kept is checked on (default: an unref'd timer, every 5 s), and
+   * R801 ruling 30: its monotonic clock (`now`, ms; default `performance.now()`).
+   */
+  keysClock?: Pick<FolderWatchClock, "setInterval" | "clearInterval" | "now">;
   /** R796 ruling 17: told the reopen's carried key buffers when it takes them, so that a test can see them zeroed. */
   onKeysCarried?: (keys: readonly Uint8Array[]) => void;
 }
@@ -2573,15 +2576,24 @@ export class ServiceState {
    */
   private startKeysTimer(s: Session, entry: LibraryFolderEntry, minutes: number): void {
     this.stopKeysTimer(entry);
-    const deadline = this.opts.now().getTime() + minutes * 60_000;
-    entry.keysUp = () => this.opts.now().getTime() >= deadline;
+    // R801 (ruling 30): up when the wall clock has reached the deadline (a machine that slept locks on waking), OR reads
+    // earlier than at the going (set back), OR the monotonic clock says the minutes have passed — whichever comes first.
+    const ms = minutes * 60_000;
+    const clock = this.keysClock();
+    const wallAt = this.opts.now().getTime();
+    const monoAt = clock.now();
+    entry.keysUp = () => {
+      const wall = this.opts.now().getTime();
+      return wall >= wallAt + ms || wall < wallAt || clock.now() - monoAt >= ms;
+    };
     entry.keysTimer = this.everyKeysTick(entry.keysUp, () => this.keysTimeUp(s));
   }
 
   /** The keys' clock (a test's manual one, else an unref'd timer). */
-  private keysClock(): Pick<FolderWatchClock, "setInterval" | "clearInterval"> {
+  private keysClock(): Pick<FolderWatchClock, "setInterval" | "clearInterval" | "now"> {
     return (
       this.folderGoneSeams().keysClock ?? {
+        now: () => performance.now(),
         setInterval: (fn: () => void, ms: number) => {
           const t = setInterval(fn, ms);
           t.unref();

@@ -898,6 +898,34 @@ describe("R796 (rulings 13 to 15, 18): the keys of the projects unlocked when th
     await until(() => zeroed(a.key), 20_000, "the key to be wiped");
   }, 60_000);
 
+  it("R801 (ruling 30): a wall clock set back one hour after the going: the kept keys are wiped at the next tick", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    expect(folderFrames()).toEqual([keptFrame]);
+    wall -= 60 * 60_000;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped");
+  }, 60_000);
+
+  it("R801 (ruling 30): the wall clock standing still while the monotonic clock says the minutes have passed: wiped at the next tick", async () => {
+    await newLibrary();
+    const a = await sealedProject();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    // One millisecond short on the monotonic clock (the tick itself adds its 5 s): nothing.
+    probe.now += KEPT_MS - 5_000 - 1;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame]);
+    expect(zeroed(a.key)).toBe(false);
+    probe.now += 1 - 5_000;
+    await tick();
+    expect(folderFrames()).toEqual([keptFrame, lockedFrame]);
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped");
+  }, 60_000);
+
   it("a lock asked while it is gone for a kept key: wiped at once, nothing written, answered as a lock; the last one takes projectsKept away (one frame); a lock of a locked project answers as today; a lock of a plain project, and an unlock, answer S6", async () => {
     const path = await newLibrary();
     const plain = await newProject();
