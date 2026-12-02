@@ -51,7 +51,7 @@ import { decryptStream } from "../crypto/format.js";
 import { extractMetadata } from "../extract/index.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
-import { LOCATED_MEDIA, mayHaveLocation } from "../import/resolve.js";
+import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { stricterLocation, type LocationMode } from "../repo/assets.js";
 import { LibraryClosedError, PolicyDeniedError, isLockedRefusal } from "../repo/errors.js";
 import { isClosed } from "../library.js";
@@ -577,6 +577,8 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   const getKey = (id: string) => (key && id === key.keyId ? key.key : undefined);
   const notes: string[] = [];
   let omittedLocated = 0;
+  // FR-797: left out only because the details could not be read (treated as located, R57): counted apart.
+  let omittedUnread = 0;
   let filesWritten = 0;
   const work = `worker-export-${randomUUID()}`;
   const workDir = join(lib.root, ".tmp", work);
@@ -637,14 +639,18 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
         const check = join(workDir, `check-${randomUUID()}.${ext}`);
         const src = a.linked ? a.linked.absolutePath : join(lib.root, ...a.path.split("/"));
         let located = true;
+        let unread = false;
         try {
           await copyFileAtomic(src, check, { mode: 0o600, ...(a.encrypted ? { decode: (r) => r.pipe(decryptStream(getKey)) } : {}) });
-          located = mayHaveLocation(a.mime, await extractMetadata(check, a.mime));
+          const extracted = await extractMetadata(check, a.mime);
+          located = mayHaveLocation(a.mime, extracted);
+          unread = locationUnread(a.mime, extracted);
         } finally {
           await shredPath(check).catch(() => {});
         }
-        if (located) omittedLocated++;
-        else await copyOut(a);
+        if (!located) await copyOut(a);
+        else if (unread) omittedUnread++;
+        else omittedLocated++;
       }
       // Derived text (transcripts, OCR, translations): same decision, decrypted the same way (R91-3).
       for (const a of sf.assets) {
@@ -694,6 +700,11 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
         `${plural(omittedLocated, "file with a location was", "files with a location were")} left out: this project hides locations and no viewing copy without the location exists yet.`,
       );
     }
+    if (omittedUnread) {
+      notes.push(
+        `${plural(omittedUnread, "file whose details could not be read was", "files whose details could not be read were")} left out: the app treats ${omittedUnread === 1 ? "it" : "them"} as if ${omittedUnread === 1 ? "it" : "they"} had a location, this project hides locations and no viewing copy without the location exists yet.`,
+      );
+    }
     for (const basis of DESTROYED_BASES) if (omitted[basis]) notes.push(DESTROYED_NOTE[basis](omitted[basis], lossDates));
     if (notes.length) await writeFileAtomic(join(root, "notes.txt"), `${notes.join("\n")}\n`, { mode: 0o600 });
     await renameWithRetry(root, finalRoot);
@@ -711,11 +722,11 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     exported: allowed.length,
     withheld,
     files: filesWritten,
-    omittedFiles: omittedLocated + omittedDestroyed,
+    omittedFiles: omittedLocated + omittedUnread + omittedDestroyed,
   }).catch(async (err: unknown) => {
     // R551 M6: the library closed before the export could be recorded: no unrecorded export is left behind.
     if (err instanceof LibraryClosedError) await shredPath(finalRoot).catch(() => {});
     throw err;
   });
-  return { path: finalRoot, exported: allowed.length, withheld, omittedFiles: omittedLocated + omittedDestroyed, notes };
+  return { path: finalRoot, exported: allowed.length, withheld, omittedFiles: omittedLocated + omittedUnread + omittedDestroyed, notes };
 }
