@@ -169,6 +169,14 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof ParticipantCodeMissingError && err.reason === "no-names") {
     return new ApiError(409, "CONFLICT", "A participant in these sources has no name recorded in this project yet, so the app cannot tell which names to replace, and they cannot be cited.");
   }
+  // FR-804: a project that is not encrypted keeps no list of names at all (as the reference export says it).
+  if (err instanceof ParticipantCodeMissingError && err.reason === "no-list") {
+    return new ApiError(
+      409,
+      "CONFLICT",
+      "These sources involve a participant, and this project keeps no list of participants' names, so the app cannot tell which names to replace, and they cannot be cited.",
+    );
+  }
   if (err instanceof ParticipantCodeMissingError) return new ApiError(409, "CONFLICT", "A participant in these sources has no participant code yet, so they cannot be cited.");
   if (err instanceof ExportDestinationError) return new ApiError(400, "VALIDATION", err.message);
   if (err instanceof ExportCancelledError) return new ApiError(409, "LIBRARY_CLOSED", err.message); // R551 M6

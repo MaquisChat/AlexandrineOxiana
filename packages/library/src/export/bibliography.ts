@@ -28,6 +28,7 @@
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import {
+  ParticipantCodeMissingError,
   datedFileName,
   locatorFromAnchor,
   toCslItem,
@@ -111,7 +112,22 @@ interface Prepared {
   allowed: SourceFile[];
   withheld: number;
   cslOptions: (sf: SourceFile) => ToCslOptions;
+  /** FR-804: whether the project keeps a list of participants' names at all (participantRules). */
+  keepsNameList: boolean;
   lang: string;
+}
+
+/**
+ * FR-804: one source as a CSL item, refused as the reference export decides (refman-export.ts): a source with a
+ * participant in a project that keeps no list of names (an unencrypted one) is refused for that reason, `no-list`.
+ */
+function cslItemOf(prep: Prepared, sf: SourceFile): CslItem {
+  try {
+    return toCslItem(sf, prep.cslOptions(sf));
+  } catch (err) {
+    if (err instanceof ParticipantCodeMissingError && !prep.keepsNameList && sf.source.participantIds.length > 0) throw new ParticipantCodeMissingError("no-list");
+    throw err;
+  }
 }
 
 /** Evaluates the export of each source; deidentified-only leaves identifiable ones out. */
@@ -151,6 +167,7 @@ async function prepare(repo: Repo, projectId: string, sourceIds: string[], op: s
       pseudonyms: rules.pseudonyms,
       requireParticipantCodes: rules.requireCodes && sf.source.provenance.identifiable,
     }),
+    keepsNameList: rules.keepsNameList,
   };
 }
 
@@ -174,7 +191,7 @@ export async function citeSources(
     const sf = byId.get(r.sourceId);
     if (!sf) continue;
     const loc = r.anchor ? locatorFromAnchor(r.anchor) : undefined;
-    items.push({ item: toCslItem(sf, prep.cslOptions(sf)), ...(loc ? { locator: loc.locator, label: loc.label } : {}) });
+    items.push({ item: cslItemOf(prep, sf), ...(loc ? { locator: loc.locator, label: loc.label } : {}) });
   }
   const text = items.length ? await renderCitationIn(repoLibrary(repo), items, styleId, format, prep.lang) : "";
   // `refs` may name one source twice (two locators); withheld counts sources.
@@ -247,7 +264,7 @@ export async function exportBibliography(
   const project = repo.getProject(projectId);
   const ids = await selected(repo, projectId, selection);
   const prep = await prepare(repo, projectId, ids, "export.bibliography", opts.lang);
-  const items: CslItem[] = prep.allowed.map((sf) => toCslItem(sf, prep.cslOptions(sf)));
+  const items: CslItem[] = prep.allowed.map((sf) => cslItemOf(prep, sf));
   const body = items.length ? await renderBibliographyIn(repoLibrary(repo), items, styleId, format, prep.lang) : "";
   const notes = prep.withheld ? [WITHHELD_NOTE(prep.withheld)] : [];
   const content = document(body, format, notes);

@@ -429,6 +429,25 @@ describe("FR-689: an encrypted project whose list of names is empty says the tru
     expect(await reasonOf(() => citeSources(kit.repo, q.id, [{ sourceId: mixed }], "apa", "text"))).toBe("no-code");
   });
 
+  it("FR-804: in a project that is not encrypted, the bibliography and 'copy as citation' refuse with the reason 'no-list', as the reference export decides", async () => {
+    const reasonOf = async (f: () => Promise<unknown>): Promise<string | undefined> =>
+      f().then(
+        () => undefined,
+        (e: unknown) => (e instanceof ParticipantCodeMissingError ? e.reason : String(e)),
+      );
+    const p = await makeProject(kit, OPEN_GOV);
+    const part = await kit.repo.createParticipant(p.id, {});
+    const interview = (await addSource(kit, p, { type: "interview", title: "Interview 1", creators: [{ family: "Doe", given: "Ira", role: "interviewer" }] })).source.id;
+    await kit.repo.linkSourceToFieldwork(p.id, interview, { participantIds: [part.id] });
+    // The reference export's decision for the same source.
+    expect((await exportRefman(kit.repo, p.id, [interview], "ris")).excluded).toEqual([{ sourceId: interview, reason: PARTICIPANT_NO_LIST_NOTE }]);
+    expect(await reasonOf(() => exportBibliography(kit.repo, p.id, { sourceIds: [interview] }, "apa", "text"))).toBe("no-list");
+    expect(await reasonOf(() => citeSources(kit.repo, p.id, [{ sourceId: interview }], "apa", "text"))).toBe("no-list");
+    // A source without a participant is still cited there.
+    const lit = (await addSource(kit, p, { type: "book", title: "A book", creators: [{ family: "Adams", given: "Ann", role: "author" }] })).source.id;
+    expect(await citeSources(kit.repo, p.id, [{ sourceId: lit }], "apa", "text")).toContain("Adams");
+  });
+
   it("the other condition: once the list holds a name, a creator truly without a code keeps the old sentence", async () => {
     const p = await makeProject(kit, PSEUDO_GOV, true);
     const coded = await addSource(kit, p, { type: "interview", title: "Interview", creators: [{ family: "Cocina", given: "Maria", role: "interviewee" }], identifiable: true });

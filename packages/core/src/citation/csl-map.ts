@@ -91,9 +91,11 @@ export interface ToCslOptions {
 
 /**
  * Why a source cannot be cited (R773, FR-689): `no-names` — it has participants and no participant's name is
- * recorded to replace (the list of names is empty); `no-code` — a creator other than the interviewer truly has no code.
+ * recorded to replace (the list of names is empty); `no-code` — a creator other than the interviewer truly has no code;
+ * `no-list` (FR-804) — it has participants and the project keeps no list of participants' names at all (it is not
+ * encrypted). toCslItem itself never knows that: the caller that does says it (the bibliography, as the reference export).
  */
-export type ParticipantCodeMissingReason = "no-names" | "no-code";
+export type ParticipantCodeMissingReason = "no-names" | "no-code" | "no-list";
 
 export class ParticipantCodeMissingError extends Error {
   constructor(readonly reason: ParticipantCodeMissingReason = "no-code") {
