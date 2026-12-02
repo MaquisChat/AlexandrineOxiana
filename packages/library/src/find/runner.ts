@@ -78,7 +78,7 @@ import { idsOf, libraryAddressFor, whereToGetIt, WHERE_URL_MAX, type LibraryAcce
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { AcquiredFrom, Asset, SourceFile } from "@ao/core";
-import { heldWaitingCountIn, holdMismatchedFileIn, removeFindEntryIn, resolveHeldFileIn } from "../repo/repo.js";
+import { heldWaitingCountIn, holdMismatchedFileIn, removeFindEntryIn, resolveHeldFileIn, wouldRefuse } from "../repo/repo.js";
 import { originalsReach } from "../repo/linked-file.js";
 import { FIND_HELD_MAX, HeldFileEntryGoneError, HeldFileLimitError, HeldFileSourceHasFileError, sourceHasFile, type HeldFileFacts } from "../repo/review.js";
 import type { WorkCandidate } from "./candidates.js";
@@ -1502,19 +1502,17 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
   }
   /** The record sources Find and acquire asks that the settings switch on, in the settings' order (F12). */
   const recordOn = (s: SearchSettings): SearchSource[] => s.record.filter((x) => x.on && (x.id === "crossref" || x.id === "openalex" || x.id === "elicit")).map((x) => x.id as SearchSource);
-  /** FR-796: whether the rules refuse the store of the record Find and acquire would make (as `refusalOf` judges it). */
-  async function storeRuled(ctx: LookupContext, pid: string): Promise<boolean> {
-    if (!ctx.policy) return true;
+  /**
+   * FR-796 (Minor 2): whether the rules refuse the record Find and acquire would make — the very decision its create makes
+   * (capture `reference_lookup` and store, evaluated, then the conditions the project cannot honour: `wouldRefuse`),
+   * with no audit entry: judged at an opening, it writes nothing.
+   */
+  async function storeRuled(pid: string): Promise<boolean> {
     const { identifiable, legalBasis } = await storeInputs(repo, pid, FIND_LEGAL_CATEGORY);
-    const d = evaluate(ctx.policy, {
-      action: "store",
-      projectId: pid,
-      actor: ctx.actor,
-      now: (ctx.clock?.() ?? new Date()).toISOString(),
-      ...(ctx.tz ? { tz: ctx.tz } : {}),
-      store: { identifiable, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) },
-    });
-    return d.result === "deny";
+    return wouldRefuse(repo, pid, [
+      { action: "capture", capture: { method: "reference_lookup" } },
+      { action: "store", store: { identifiable, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) } },
+    ]);
   }
 
   // ------------------------------------------------------------------------------------------------------------
@@ -2825,7 +2823,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     try {
       const s = await guard(r, deps.settings(), FIND_SETTINGS_TIMEOUT_MS);
       const ctx = await guard(r, lookupContextFor(repo, pid, http));
-      if (!live() || !ctx.policy || (await guard(r, storeRuled(ctx, pid)))) return [];
+      if (!live() || !ctx.policy || (await guard(r, storeRuled(pid)))) return [];
       const on = recordOn(s);
       wake = ruled.filter((e) => !recordRuled(ctx, on, e));
     } catch (err) {

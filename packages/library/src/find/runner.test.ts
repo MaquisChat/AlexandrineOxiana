@@ -1243,6 +1243,21 @@ describe("FR-796: a save of the rules wakes the entries the rules had refused", 
     expect((await entryOf(p, ruled.id))!).toMatchObject({ state: "failed", reason: { code: "not-allowed", by: "rules" }, updatedAt: at });
   });
 
+  it("FR-796 (Minor 2): rules whose evaluation allows the store but whose condition the project cannot honour (encryption required, a project not encrypted; a governance.yaml edited by hand) do not wake it — no request, no line, no audit entry at an opening", async () => {
+    const { p, r, id } = await refused(GOV().replace("[crossref, openalex]", "[]"));
+    const before = await queueFile(p);
+    const audit = await auditText(p);
+    const events = changes.length;
+    // Edited by hand (the app refuses such rules for a project that is not encrypted): lookups allowed, encryption required.
+    await writeFile(join(lib.root, p.folder, "governance.yaml"), GOV().replace("atRest: optional", "atRest: required"));
+    await r.resume(p.id);
+    expect(await queueFile(p)).toEqual(before);
+    expect(changes.length).toBe(events);
+    expect(asked).toEqual([]);
+    expect(gated.sent).toEqual([]);
+    expect(await auditText(p)).toBe(audit);
+    expect((await entryOf(p, id))!).toMatchObject({ state: "failed", reason: { by: "rules" } });
+  });
 });
 
 describe("failures are told truthfully and retried politely", () => {
