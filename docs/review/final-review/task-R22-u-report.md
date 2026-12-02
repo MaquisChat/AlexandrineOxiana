@@ -442,3 +442,65 @@ No existing test was changed.
 - `Capture`: 114. `Capture.firstReads`: 15.
 - `@ao/ui` typecheck: clean.
 - No command was refused.
+- **Rulings on the open points (commit after d455950, see `git log -1`):** ruling 1, option (a). `App.tsx` Shell: for `/import` and `/import/review`, the gate passes no project to `mayBeEncrypted`, so these two screens close at `projectsLocked` unless every project in the record is known plain. Ruling 2 (a lost or refused notice stream lifts the gate) is accepted, and one comment at the gate says why.
+- **Tests:** CHANGED (named): "a plain project: projectsLocked changes nothing, and what was typed stays" is now "a plain project in a library whose projects are all plain: …". For the two picker screens it runs with a list where every project is plain. NEW, per screen: "the address names a plain project and an encrypted one is in the library: …". For the two picker screens it expects the screen closed; it failed first on both. For the other three it expects the screen untouched; it passed before and after.
+- **Runs (each file alone):** `App.lockGate`: 34 passed. `App.test`: 19. `routes/import`: 19. `ReviewQueue`: 130. `ReviewQueue.firstReads`: 19. `ReviewQueue.look`: 18. `ReviewQueue.lookUp`: 31. `ProjectReviewQueue`: 26. `ImportWizard`: 64. `ImportWizard.firstReads`: 20. Typecheck clean.
+
+## Fourth fix round
+
+On the coordinator's rulings on the third look (`task-R22-u-review3.md`). Branch `r22-u-gone-screens`, from ece2730 to head **66ae83b**: eight commits, one per point. Not pushed. Only `packages/ui/` changed. No CSS. No researcher-visible sentence was added or changed. `git status --short` is empty. Every new or strengthened test was seen failing, either first or under the named mutation.
+
+### 1. The Reader's "locked" end keeps no title (0c2d068)
+- **The fix:** `routes/reader.tsx:266-275`. `end()` now drops what was loaded of the source (`title: ""`, `files: []`) at a "locked" end. This covers `projectsLocked` and the route's own question, the same view. The h1 is then "Reader".
+- **The "closed" end:** it does the same, unless the project is known plain (the last answer to the A9 question said `encrypted: false`), because a close locks every encrypted project. For a plain project it keeps the title, as today. "gone" is unchanged.
+- **Tests** (`screens/Reader.test.tsx`), all failing first:
+  - The two `projectsLocked` rows now also check that the source's title is nowhere and that the h1 is "Reader".
+  - New: "a lock found by the route's own question leaves no title of the source: the heading is Reader".
+  - New: "the library closed: the title goes for a project not known plain, and stays for a plain one".
+- **Found, not built:** a 423 refused by the screen while reading (A11: `endLocked`, the screen's own failure view) leaves the route's h1 with the title. The route is not told. The ruling named the route's ends; this one needs its own.
+
+### 2. Find and acquire forgets the collections (0c0f4a8)
+- **The fix:** `screens/FindAcquire.tsx:597, :625-634, :708`. On the frame, when the project shown is not known plain (`shownPlain`, from the list's `encrypted === false`), `setCollections(undefined)` and `setCollectionId("")`, as the screen's own reset does.
+- **Test:** the existing "FR-795: projectsLocked in %s …" now waits for the option "Chapter 1" before the frame. It checks that the option is gone for the encrypted project and kept for the plain one. Both rows failed first.
+- A mutation that drops the plain check fails the plain half.
+
+### 3. (Minor 3) The plain guard anchors on a handled event (57ded75)
+- In the same test, the plain branch's 50 ms timer is gone. While the folder is gone, the queue's reads are held unanswered (released at the test's end). A `find.progress` event is pushed after the frame on the same stream, and the test waits until the read it asks for is sent.
+- Under the mutation "every project is locked at the frame", both rows fail. A first version, whose read answered, did not fail, because the answer undid the lock. That is why the reads are held.
+
+### 4. (Minor 1) The record belongs to one library (d83838b)
+`api/projectKinds.ts`:
+- **The record:** a generation per client (`:10-34`). `changed()` moves it on and forgets the kinds. Each request takes the generation when SENT (`:41`). A list answered after a later change is dropped.
+- **Kinds learned before any state:** dropped at the first state (`:65-76`), so a record with no library is never "the same library". A list still out at that first state is kept when it comes: no change of library was heard.
+- **Another library's state:** starts the record afresh. So do `open: false` and the app's own open, create, reconnect or close.
+- **Tests:**
+  - `api/projectKinds.test.ts`: "a list answered before any state, then another library's state: nothing of the first list is kept"; "a list sent before another library was opened and answered after it: dropped". Both failed first.
+  - `App.lockGate.test.tsx`: "kinds learned before any state let no gated screen of the library then said through". The streams open with no state, the Library screen's plain list is answered, then a `projectsLocked` state of another library comes, and the Transcript viewer closes. It failed first.
+
+### 5. (Minor 2) Only `library.state` clears `folderGone` (292c057)
+- **Test:** "a part sent between the folder's null frame and the adoption's state, and refused: the reader and the note stay" (`screens/Reader.test.tsx`, "a refusal that arrives late").
+- It passes on the code. With the old clearing put back on a `source.wait` frame that says nothing is gone, it fails ("Open again" view shown). Then restored.
+
+### 6. (Minor 4) The gate's Capture case has content (6525e93)
+- **The case:** it serves one finished capture (`GET …/captures`, `…/captures/q1`) whose address is "https://video.example.org/harbour-master-letters". The case's content is that address.
+- **Mutation:** the screen kept mounted under the locked view. Both encrypted Capture rows fail on that address.
+
+### 7. (Minor 5) The gate's locked view has an h1 (74c9c8f)
+- **The view:** `App.tsx:86-93, :118-119`. The h1 is the screen's own heading, without anything of the project: "Transcript", "Review queue", "Bulk import", "Audit log", "Capture". These are existing words. `main` is labelled by it, and "Project locked" stays the h2, which takes the focus as before.
+- **Test:** the encrypted rows now check the h1 and the main's name. All ten failed first.
+
+### 8. (Minor 7) Watched folders forgets its collections (66ae83b)
+- **The fix:** `screens/WatchedFolders.tsx:315`. `markLocked` also does `setCollections([])`.
+- **Test:** "FR-795: projectsLocked forgets the project's collections as well". The add dialog offers "Interviews". After the frame the project is locked. After an unlock whose read of the collections is held, the add dialog offers no "Interviews". It failed first.
+
+Minor 6 was not built, as ruled.
+
+### Runs (each file alone, `nice -n 10`, foreground)
+- `screens/Reader.test`: 83. `routes/reader.test`: 13.
+- `screens/FindAcquire.test`: 244. `screens/WatchedFolders.test`: 69. `screens/Capture.test`: 114.
+- `App.lockGate.test`: 35. `api/projectKinds.test`: 11. `App.test`: 19. `SourceWaitNotice.test`: 78.
+- `@ao/ui` typecheck: clean.
+- One run of `Reader.test` during point 1 failed a `projectsLocked` row with "Controller is already closed". That is the test's own stream helper, sending on a stream the ended reader had cancelled. The test passed alone, and the full file passed twice after.
+- Scratch copy `u4-FindAcquire.test.tsx.full`: made in my scratchpad and removed by name. No command was refused.
+- **Ruling on the open point (the screen's own 423), commit after 66ae83b, see `git log -1`:** built as "the screen tells the route". `screens/Reader.tsx` has a new `onLocked` prop, called from `fail()` whenever the state is "locked". `routes/reader.tsx` passes `lockNow`, set beside `askNow` in the watching effect, which calls `end("locked")`. So the route's own locked view replaces the screen, with the same heading, sentence, link and focus, and the title and files are dropped.
+- **Test:** "a part of the file answered 423 while reading: Project locked, the heading reads Reader, and the title is nowhere". It failed first: the h1 was still the title. Runs: `screens/Reader.test`: 84. `routes/reader.test`: 13. `routes/reader.find`: 22. `routes/reader.firstReads`: 7. Typecheck clean.
