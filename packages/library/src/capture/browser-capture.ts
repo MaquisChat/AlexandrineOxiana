@@ -21,9 +21,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
-import { cleanAddress, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { InvalidInputError } from "../repo/errors.js";
-import { addCapturedOriginal, projectPolicy, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
+import { addCapturedOriginal, projectPolicy, repoLibrary, repoTz, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import { classifyUrl } from "./platforms.js";
@@ -163,7 +163,7 @@ export async function captureBrowserPage(
       if (download.sourceId && download.status !== "failed") {
         const sourceId = download.sourceId;
         for (const f of files) {
-          await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${at.slice(0, 10)}` }, "browser_capture", {
+          await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at, repo.getProject(projectId), repoTz(repo))}` }, "browser_capture", {
             platform: classifyUrl(url.href).platform,
           });
         }
