@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { deviceDeps, openLibrary, watchLibraryFolder, type Deps, type FolderWatchClock, type Library } from "@ao/library";
+import { KeyRing, Repo, deviceDeps, openLibrary, watchLibraryFolder, type Deps, type FolderWatchClock, type Library } from "@ao/library";
 import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { sourceTest, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
@@ -1135,6 +1135,78 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
       if (s) {
         expect(s.lib.root).not.toBe(path);
         expect(s.ring.size).toBe(0);
+      }
+    },
+    90_000,
+  );
+
+  it.each(["close", "another library opened"] as const)(
+    "R801 (keys review I3): a reopen superseded (%s) DURING the hand-over, the second carried unlock held: the key already handed over to the new, not-yet-adopted ring is wiped at once, while the unlock is held; let go, every project is locked and no key is anywhere",
+    async (how) => {
+      const other = join(tmp, "Second shelf");
+      if (how === "another library opened") {
+        await newLibrary("Second shelf", "Second");
+        expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      }
+      const path = await newLibrary();
+      const sealed = [await sealedProject(), await sealedProject("Second sealed study", "Another locked set"), await sealedProject("Third sealed study", "A third locked set")];
+      const old = svc!.state.session!.lib;
+      await svc!.state.idle();
+      const away = await goAway(path);
+      // The new ring (the adoption's) is seen through its own `add`; the new repository through its unlock by key, whose
+      // SECOND call is held in flight: its request is noted before the gate (as one waiting on a disk), let go after it.
+      const added = vi.spyOn(KeyRing.prototype, "add");
+      const unlockWithKey = Repo.prototype.unlockProjectWithKey;
+      const g = gateOf();
+      const handedOver: string[] = [];
+      let repo: Repo | undefined;
+      vi.spyOn(Repo.prototype, "unlockProjectWithKey").mockImplementation(async function (this: Repo, id: string, keyId: string, key: Uint8Array, asked?: number) {
+        repo = this;
+        handedOver.push(id);
+        if (handedOver.length !== 2) return unlockWithKey.call(this, id, keyId, key, asked);
+        const at = asked ?? this.lockAsksOf(id);
+        await g.wait();
+        return unlockWithKey.call(this, id, keyId, key, at);
+      });
+      try {
+        await comeBack(away, path, old);
+        await within(g.reached, 20_000, "the second carried unlock");
+        const first = sealed.find((p) => p.id === handedOver[0])!;
+        const ring = added.mock.contexts.find((r) => (r as KeyRing).has(first.keyId)) as KeyRing;
+        const buf = ring.get(first.keyId)!;
+        expect(zeroed(buf)).toBe(false);
+        expect(repo!.isUnlocked(first.id)).toBe(true);
+        if (how === "close") {
+          expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+        } else {
+          expect((await within(call({ method: "POST", url: "/libraries/open", body: { path: other } }), 30_000, "the other library")).status).toBe(200);
+        }
+        // WHILE THE UNLOCK IS STILL HELD: the handed-over buffer is zeroed, the new ring holds no key, nothing is unlocked.
+        await until(() => zeroed(buf) && ring.size === 0, 5_000, "the handed-over key wiped while the unlock is held");
+        for (const p of sealed) {
+          expect(ring.has(p.keyId)).toBe(false);
+          expect(repo!.isUnlocked(p.id)).toBe(false);
+        }
+        expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+        expect(handedOver).toHaveLength(2);
+        g.open();
+        await backSettled();
+        await svc!.state.idle();
+        expect(ring.size).toBe(0);
+        for (const p of sealed) {
+          expect(repo!.isUnlocked(p.id)).toBe(false);
+          expect(zeroed(p.key)).toBe(true);
+        }
+        expect(carriedKeys).toHaveLength(1);
+        expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+        const s = svc!.state.session;
+        if (how === "close") expect(s).toBeUndefined();
+        else {
+          expect(s!.lib.root).not.toBe(path);
+          expect(s!.ring.size).toBe(0);
+        }
+      } finally {
+        g.open();
       }
     },
     90_000,

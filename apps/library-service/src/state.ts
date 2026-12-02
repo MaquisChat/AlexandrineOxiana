@@ -1703,8 +1703,10 @@ export class ServiceState {
     const reopen = opts.quiet ? undefined : this.goneReopen;
     if (reopen) {
       reopen.superseded = true;
-      // R801 (ruling 30): its carried copies are zeroed AT ONCE, not when its open (which may hang) returns.
-      this.dropCarried(reopen);
+      // R801 (ruling 30): its carried copies are zeroed AT ONCE, not when its open (which may hang) returns; and (keys
+      // review I3) a key already handed over into the new, not-yet-adopted ring is locked there now, not when the unlock
+      // in flight (which may wait on a disk gone again) returns.
+      this.lockCarried(reopen);
       this.goneReopen = undefined;
       await reopen.closing?.catch(() => {});
     }
@@ -2648,14 +2650,25 @@ export class ServiceState {
   }
 
   /**
+   * R801 (ruling 30, keys review I3): every project carried or already handed over is asked to lock (not handed over
+   * after this), every carried copy is zeroed, and, once the new repository exists, each is locked through the
+   * repository's own lock: one handed over into the new, not-yet-adopted ring is hidden at once and wiped at once, or as
+   * soon as a write of the app's own that holds it returns (R379, R386 b); an unlock in flight is overtaken (R435 a).
+   * Run when the time runs out during the reopen and when the reopen is superseded.
+   */
+  private lockCarried(run: GoneReopen): void {
+    for (const id of [...run.carried.keys(), ...run.unlocked]) run.lockAsked.add(id);
+    this.dropCarried(run);
+    if (run.repo) for (const id of run.lockAsked) void run.repo.lockProject(id).catch(() => {});
+  }
+
+  /**
    * R801 (ruling 30): the time ran out during the reopen, before the hand-over: every carried copy is zeroed at once,
    * a project whose unlock by key is under way in the new repository is locked there (the lock overtakes it, R435 a), and
    * the frame says `projectsLocked`. The reopen goes on and hands nothing over.
    */
   private carriedTimeUp(run: GoneReopen): void {
-    for (const id of [...run.carried.keys(), ...run.unlocked]) run.lockAsked.add(id);
-    this.dropCarried(run);
-    if (run.repo) for (const id of run.lockAsked) void run.repo.lockProject(id).catch(() => {});
+    this.lockCarried(run);
     delete run.gone.projectsKept;
     run.gone.projectsLocked = true;
     this.publishLibraryFolder();
