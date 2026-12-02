@@ -1977,4 +1977,51 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
     expect(handed).not.toContain(LATE);
     expect(seen).toEqual(["Library closed"]);
   });
+
+  // Fix round (I2 i): a part that waited once and is refused LIBRARY_OFFLINE again (a folder that comes and goes) waits
+  // again, whatever the folder is said to be at that moment, until the next adoption's state; nothing is asked meanwhile.
+  it("of two parts that waited, one answered and one refused again: the reader and the note stay, and the next adoption's state asks for that one again", async () => {
+    const flag = { gone: false };
+    const SECOND = 3072;
+    let refuseAgain = true;
+    const svc = serveGone({
+      late: (start) => {
+        if (flag.gone) return offline();
+        if (start === SECOND && refuseAgain) {
+          refuseAgain = false;
+          return offline();
+        }
+        return "ok";
+      },
+      projects: () => (flag.gone ? offline() : plainProject()),
+    });
+    const { f, handed, askRange } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    await noteWaitingWhileGone(svc, () => askRange(LATE, SECOND), flag);
+    askRange(SECOND, 4096);
+    await waitFor(() => expect(svc.lateAsked).toEqual([LATE, SECOND]));
+    await flush();
+
+    // The adoption: the first part is answered, the second refused again (the folder went again at once).
+    flag.gone = false;
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(LATE));
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(4));
+    await flush();
+    await flush();
+    expect(handed).not.toContain(SECOND);
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(noteText()).toBe("Half a thought about page 1");
+    // No spin: nothing is asked again until the next adoption's state.
+    expect(svc.lateAsked).toHaveLength(4);
+
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(SECOND));
+    await flush();
+    expect(svc.lateAsked.filter((x) => x === SECOND)).toHaveLength(3);
+    expect(svc.lateAsked).toHaveLength(5);
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(noteText()).toBe("Half a thought about page 1");
+  });
 });

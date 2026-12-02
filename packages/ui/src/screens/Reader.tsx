@@ -406,12 +406,16 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       // FR-795 (R796 ruling 21): once open, a part refused LIBRARY_OFFLINE while the folder is said gone waits until the
       // library is open again (the adoption's state), then is asked for again; pdf.js meanwhile only waits (a page that
       // needs it stays an empty box). Any other failure, or that refusal with the folder not said gone, fails the range.
+      // A part that has waited once and is refused so again (a folder that comes and goes) waits again, whatever the
+      // folder is said to be at that moment (fix round, I2 i); nothing is asked meanwhile.
       const askOpen = async (start: number, end: number, signal?: AbortSignal) => {
+        let waited = false;
         for (;;) {
           try {
             return await ask(start, end, signal);
           } catch (e) {
-            if (!isLibraryOffline(e) || !goneRef.current || signal?.aborted) throw e;
+            if (!isLibraryOffline(e) || !(waited || goneRef.current) || signal?.aborted) throw e;
+            waited = true;
             await folderBack(signal);
           }
         }
