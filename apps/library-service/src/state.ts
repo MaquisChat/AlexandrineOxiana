@@ -1234,6 +1234,21 @@ export class ServiceState {
     return this.startup;
   }
 
+  /** FR-798: the open, create or reconnect of a library running now; the next one waits for it to end. */
+  private openTurn: Promise<unknown> = Promise.resolve();
+
+  /**
+   * FR-798 (R796 ruling 24): one opening of a library at a time. Two requests that open (or create, or reconnect) a
+   * library at the same instant no longer both pass the close with no session and both become the session: the second
+   * waits for the first to end, then its own close closes the first library in full (its lock file, its keys, its folder
+   * probe), as any switch does. A failure of the first does not stop the second.
+   */
+  oneOpenAtATime<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.openTurn.then(fn, fn);
+    this.openTurn = run.catch(() => {});
+    return run;
+  }
+
   /** The researcher chose (opened, created or closed a library): the reopen at start no longer applies (I1). */
   supersedeReopen(): void {
     if (!this.reopenAttempt) return;

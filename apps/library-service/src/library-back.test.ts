@@ -1053,3 +1053,54 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
     90_000,
   );
 });
+
+describe("FR-798 (R796 ruling 24): two opens of a library at the same instant", () => {
+  it("one open at a time: the second waits for the first to end; the library that loses is closed in full (its lock file, its keys, its folder probe)", async () => {
+    const a = await newLibrary("Shelf A", "Library A");
+    expect((await call({ method: "POST", url: "/projects", body: { name: "Sealed", governanceYaml: GOV, encryption: { enabled: true, passphrase: "correct horse battery" } } })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const b = await newLibrary("Shelf B", "Library B");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    await svc!.close();
+    const gates = new Map<string, ReturnType<typeof gateOf>>([
+      [a, gateOf()],
+      [b, gateOf()],
+    ]);
+    const reached = new Set<string>();
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        reached.add(root);
+        await gates.get(root)?.wait();
+        return lib;
+      },
+    });
+    const rings: Array<{ root: string; size: () => number }> = [];
+    const off = svc.state.events.subscribe(() => {
+      const s = svc!.state.session;
+      if (s && !rings.some((r) => r.root === s.lib.root)) rings.push({ root: s.lib.root, size: () => s.ring.size });
+    });
+    onTestFinished(() => off());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the first open");
+    const second = call({ method: "POST", url: "/libraries/open", body: { path: b } });
+    // A request asked after the second has been served: the second has not begun its open while the first runs.
+    expect((await call({ url: "/libraries" })).status).toBe(200);
+    await turns(10);
+    const secondBeganMeanwhile = reached.has(b);
+    // Both let go at the same instant (as two opens racing would be).
+    gates.get(a)!.open();
+    gates.get(b)!.open();
+    const [r1, r2] = await within(Promise.all([first, second]), 60_000, "the two opens");
+    expect(secondBeganMeanwhile).toBe(false);
+    expect(r1.status, r1.body).toBe(200);
+    expect(r2.status, r2.body).toBe(200);
+    await svc.state.idle();
+    expect(svc.state.session!.lib.root).toBe(b);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    // The library that lost: closed in full — no lock file of ours, one probe (the open library's), no key.
+    await expect(fsStat(join(a, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(probe.intervals.size).toBe(1);
+    for (const r of rings.filter((x) => x.root === a)) expect(r.size()).toBe(0);
+  }, 90_000);
+});
