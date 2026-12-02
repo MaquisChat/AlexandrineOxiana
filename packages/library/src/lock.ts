@@ -73,8 +73,9 @@ const deadHere = (l: LockInfo, deps: Deps) => l.hostname === deps.hostname && !d
  * R819: under one clock the probe is stamped after the lock, so a lock stamped more than ONE_CLOCK_MS after the probe
  * (a FAT disk moved between time zones, a client stamping its own times) or at exactly the probe's time (a file system
  * giving every file one time) is not measured: the clock decides. Up to ONE_CLOCK_MS after is written just now (a
- * heartbeat between the probe and the stat, or a coarse time rounded up). On a file system with 1 s or 2 s times a live
- * holder can give an exact zero: that one attempt then follows the clock alone, as before FR-815 (accepted).
+ * heartbeat between the probe and the stat, or a coarse time rounded up). A live holder gives an exact zero only when
+ * its heartbeat and the probe fall into one tick of the stamping clock (a few milliseconds on most systems; 1 s or 2 s
+ * on a file system with coarse times): that one attempt then follows the clock alone, as before FR-815 (accepted).
  */
 /** R819: how much later than the probe a lock file of one clock may be stamped (see `writtenLongAgo`). */
 const ONE_CLOCK_MS = 2_000;
