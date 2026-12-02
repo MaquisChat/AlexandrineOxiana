@@ -90,3 +90,76 @@ Probe file removed; `git status --short` is empty.
 - A real Mac rename of the library folder: the APFS and Finder behaviour of item 2.
 - The UI's "Check library" screen (MissingFiles) ignores `integrityWarnings`; it always did, and the brief keeps the interface out of scope.
 - I did not re-run the existing backup, restore, move, rebuild and check suites; I rely on the report's runs.
+
+## Second look (fix round, ccbadc1..c390032)
+
+### Verdict: READY WITH FIXES
+
+There is one Important finding, a case that point 8 missed. Every other point is mended, and each mend is held by a test that fails when its line is removed.
+
+### Important
+**S1. The old copy left by "Delete the old copy" of a whole move calls its project damaged.** This breaks the point-8 rule that no folder the app makes on purpose is ever called damaged.
+- Where: `packages/library/src/repo/state.ts` `readProjectRecord` (`PROJECT_MARKS`).
+- What happens:
+  - A whole (not split) move is made.
+  - A note is dropped in the old copy's `Projects/Field/Sources` afterwards. That note was not part of the move.
+  - "Delete the old copy" then deletes the verified files, including `project.json`. It keeps the note, and keeps the top `MOVED.json` "until you remove them".
+  - Opened, the old copy is `read-only` / `moved`, and it says `project-record-damaged` for `Projects/Field`. That folder holds only `Sources/my-note.txt`.
+  - So the researcher reads "…damaged… To get the project back, restore it from a backup, or put back a good copy of the file…", about a project that has simply moved.
+  - A deletion cut short would leave the same kind of folder. The fix round's point-8 test covers only a SPLIT move, where `Projects/<n>/MOVED.json` keeps the folder skipped.
+- How I know: probe P12, using `executeMove` (whole), `deleteOldCopy` and opening the old root. The result was `leftovers: ["Projects/Field/Sources/my-note.txt"]`, mode `read-only moved`, and warnings `[["project-record-damaged","Projects/Field"]]`.
+- Smallest fix: in a library that is an old copy marked by its top `MOVED.json` (`readOnlyReason` "moved"), a folder with no `project.json` is not a project, as it was before FR-803. The five shapes of a readable-but-bad record stay detected. Add the whole-move case to the R798 8 test.
+
+### Minor
+1. **Open point (a): a record DELETED while the library is open.**
+   - What the person sees: "Check library" shows one row, `Projects/<name>/project.json — project.json: missing`. "Rebuild" shows the same row and keeps the project's rows, so search still finds it (P13).
+   - At the base there was no row, and the rebuild dropped the rows silently.
+   - The row is true: the project will be left out at the next opening. Keep it; nothing to mend.
+2. **Open point (b): an unlocked ENCRYPTED project whose record is damaged while the library is open.**
+   - What the person sees: after a rebuild, search no longer finds that project's contents (only its outline rows remain) until the library is opened again. The check and the rebuild do show the error row for its `project.json`, so there is a pointer.
+   - Narrow. Not needed now. If it is mended, `reloadUnlocked` could fall back to `opened.held(rel)` as `populate` does.
+3. **EACCES is held only by `it.skipIf(asRoot)` tests.**
+   - `pnpm test:nonroot`'s `rootSkippedFiles` finds both new files (`packages/library/src/repo/damaged-project.test.ts`, `apps/library-service/src/damaged-project.test.ts`).
+   - I ran the library file as `nobody` through `setpriv`: 17/17.
+   - EPERM, EIO and the other listed codes are not tested (there is no seam). That EMFILE and the other process-local codes still stop the opening is seen by reading only (`state.ts` rethrows any code not in `RECORD_CANNOT_BE_OPENED`).
+   - The EACCES test hashes the folder through the opening, the rebuild, the check and a new project, but not a backup. For EISDIR, probe P11 hashed it through the opening, the rebuild, the check, a backup by hand, `backupIfDue` and a new project: identical. The pending writes are empty.
+4. **The command line names the folder but does not give the fixed sentence.**
+   - With `visible`, a newline, ESC or U+202E becomes an escape, and each warning stays on one line (test R798 7).
+   - The line carries the engine's detail, not the fixed sentence with how to get the project back. The fix brief asked only that the folder be named.
+
+### Point by point
+1. **I1.**
+   - P10 again, damaged after the opening:
+     - check: `[{path:"Projects/Loaded/project.json", message:"project.json: Expected property name…"}]`. This is the base's row shape and message (`reconnect.ts` at e793996: `${rel}/project.json`, parser message prefixed `project.json: `).
+     - rebuild: `errors:[{folder:"Projects/Loaded", message:"project.json: …"}]`, also the base row. In addition `indexed: 1`, the project is still listed, and search finds it (the base dropped it).
+   - Repaired while open: the rebuild and the check leave the project out until the library is opened again (fix-round test).
+   - Mutations that fail tests:
+     - the `leftOut` skip removed from `reconnect.ts:427`: the 6 shape tests fail;
+     - the same skip removed from `rebuild.ts:244`: the 6 shape tests fail;
+     - `held` removed at `rebuild.ts:248`: the after-opening test fails.
+2. **The new kind.** See Minor 3 and P11.
+3. **The sentences.** Both match the fix brief word for word (checked mechanically against `StatusBanner.tsx`). Each lives once, in `StatusBanner.tsx`; the only other file holding it is `StatusBanner.test.tsx`. The service carries `kind` and `place` for both kinds. On the command line, see Minor 4.
+4. **The Minors from the first review.** Each line removed makes its test fail:
+   - Minor 1: `pending-writes.ts:571` `leave` → R798 6 fails.
+   - Minor 2: `backup.ts:601` made recursive → R798 6 in `backup-root-gone` fails.
+   - Minor 3: the `onDamaged` throw at `pending-writes.ts:320` made a no-op → `pending-writes.test.ts` R798 4 fails.
+   - Minor 5: `leftWithItsFolder` at `pending-writes.ts:184` removed → R798 5 fails; the read-only subtraction at `repo.ts:726` removed → R798 5 fails.
+5. **Point 8.**
+   - Stood up through the engine's own calls: retention destruction (`destroyRaw`), the split move, and the deletion of its old copy.
+   - Laid out by hand: the interrupted creation. It is a hidden `.creating-*` folder, so it is trivially skipped.
+   - The claim that there is no "delete a project" operation is true by grep.
+   - Missed: the whole move's old copy (S1). I also checked a restore's failed go-live: it never removes a live folder (`restore.ts:898`), so nothing is left there.
+6. See Minors 1 and 2.
+7. **Nothing broken.**
+   - library: `damaged-project` 16 passed, 1 skipped as root; `pending-writes` 23/23; `backup-root-gone` 4/4; `reconnect` 61/61; `index/index` 60/60; `repo/repo` 63/63; `export/backup` 23/23; `pending-writes-close` 14/14; `txn-completion` 9/9; `move` 170/170; `rebuild-interrupted` 13/13.
+   - library-service: `damaged-project` 1 passed, 1 skipped as root; `log-fields` 13/13.
+   - ui: `StatusBanner` 84/84.
+   - cli: the R798 7 test 1/1.
+
+Probes and mutations are removed and every file is restored; `git status --short` is empty. My temporary folder for the `nobody` run (`/tmp/ao-r22e-review-nr-sdwB`) is removed.
+
+### Could not check
+- `lock-mid-read.test.ts` at the new head. It passed 44/44 at ccbadc1. At about 1,300 s it exceeds the 600 s limit of a foreground command, and background runs were ruled out after the restart.
+- The whole `cli.test.ts`: only the R798 7 test was run.
+- EPERM, EIO and EMFILE by test.
+- A real Mac.
