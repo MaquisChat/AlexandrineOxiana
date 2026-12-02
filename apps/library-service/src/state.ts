@@ -310,6 +310,8 @@ export interface FolderGoneSeams {
   keysKeptMinutes?: number;
   /** R796 ruling 13: the interval the time the keys are kept is checked on (default: an unref'd timer, every 5 s). */
   keysClock?: Pick<FolderWatchClock, "setInterval" | "clearInterval">;
+  /** R796 ruling 17: told the reopen's carried key buffers when it takes them, so that a test can see them zeroed. */
+  onKeysCarried?: (keys: readonly Uint8Array[]) => void;
 }
 
 /** FR-795 (R796 ruling 20, T6 Minor 2): how long the read of `library.json` may take when the folder answers again. */
@@ -433,6 +435,17 @@ interface GoneReopen {
   /** The reopen's quiet close, once begun: a close that supersedes the reopen waits for it. */
   closing?: Promise<void>;
   done?: Promise<void>;
+  /**
+   * R796 (rulings 16, 17): the keys kept while the folder was gone, copied from the old session's ring when the reopen
+   * began, by project; memory only. Each is zeroed once used, and all of them in the reopen's `finally`.
+   */
+  carried: Map<string, { keyId: string; key: Buffer }>;
+  /** The new repository, once the adoption hands the keys over (a lock asked meanwhile locks there). */
+  repo?: Repo;
+  /** The projects unlocked by their carried key in the new repository. */
+  unlocked: Set<string>;
+  /** The projects a lock was asked for during the reopen: their keys are not handed over. */
+  lockAsked: Set<string>;
 }
 
 export class ServiceState {
@@ -973,7 +986,7 @@ export class ServiceState {
    * (D5). A read-write library's index is checked: missing or unreadable, it is rebuilt from the
    * files in the background, as is a stale one (D8); `newLibrary` skips that (nothing to index).
    */
-  async adopt(lib: Library, opts: { newLibrary?: boolean; stillWanted?: () => boolean } = {}): Promise<Session> {
+  async adopt(lib: Library, opts: { newLibrary?: boolean; stillWanted?: () => boolean; unlockCarried?: (repo: Repo) => Promise<void> } = {}): Promise<Session> {
     const unwanted = async (): Promise<never> => {
       // The reopen at start was superseded (I1): released at once, never replacing the open library.
       await lib.close().catch(() => {});
@@ -1047,8 +1060,12 @@ export class ServiceState {
     if (!index) s.indexStatus = { state: "unavailable", reason: lib.readOnlyReason ?? "read-only" };
     // Never shown as an empty library while the index is rebuilt (D8).
     else if (needsRebuild) s.indexStatus = { state: "rebuilding", done: 0, total: 0, ...(partial ? { partial: true as const } : {}) };
+    // R796 (ruling 26): the keys carried over the reopen of a library whose folder was gone are handed over BEFORE the
+    // library is said open, so that the first state, and every answer from then on, find those projects unlocked.
+    if (opts.unlockCarried) await opts.unlockCarried(repo);
     if (opts.stillWanted && !opts.stillWanted()) {
       index?.close();
+      ring.clear(); // a key handed over to a library no longer wanted goes with it
       return unwanted();
     }
     const note = this.openingNotes.get(lib);
@@ -2460,8 +2477,24 @@ export class ServiceState {
     if (this.goneReopen || this.session !== s || !entry?.gone || this.shuttingDown) return;
     const { root, id: libraryId, name } = s.lib;
     const { otherLibrary: _other, ...gone } = entry.gone;
-    const run: GoneReopen = { superseded: false, gone, state: this.libraryState() };
+    // R796 (rulings 16, 17): the time's timer ends when a reopen begins (a reopen begun in time hands the keys over even
+    // if it ends after the time). The kept keys are copied out of the old session's ring before its quiet close (which
+    // zeroes the ring); a key being locked is hidden by the ring and not carried.
+    this.stopKeysTimer(entry);
+    const carried = new Map<string, { keyId: string; key: Buffer }>();
+    for (const id of entry.kept ?? []) {
+      try {
+        const keyId = s.repo.getProject(id).encryption.keyId;
+        const key = keyId ? s.ring.get(keyId) : undefined;
+        if (keyId && key) carried.set(id, { keyId, key: Buffer.from(key) });
+      } catch {
+        // a project that cannot be found any more has no key to carry
+      }
+    }
+    entry.kept = undefined;
+    const run: GoneReopen = { superseded: false, gone, state: this.libraryState(), carried, unlocked: new Set(), lockAsked: new Set() };
     this.goneReopen = run;
+    this.folderGoneSeams().onKeysCarried?.([...carried.values()].map((c) => c.key));
     const dropped = () => run.superseded || this.shuttingDown;
     run.done = (async () => {
       try {
@@ -2478,7 +2511,12 @@ export class ServiceState {
           throw new Error("another library is at the library's place");
         }
         this.roots.add(lib.root);
-        await this.adopt(lib, { stillWanted: () => !dropped() });
+        const adopted = await this.adopt(lib, { stillWanted: () => !dropped(), unlockCarried: (repo) => this.unlockCarried(run, repo) });
+        // What an unlock starts, for each project its carried key unlocked (the unlock route's own steps).
+        if (run.unlocked.size && this.session === adopted) {
+          for (const id of run.unlocked) if (adopted.repo.isUnlocked(id)) await this.afterUnlock(adopted, id);
+          this.publishState();
+        }
       } catch (err) {
         if (dropped()) return; // superseded meanwhile: nothing to report
         this.goneReopen = undefined;
@@ -2487,6 +2525,9 @@ export class ServiceState {
         this.publishLibraryFolder();
         this.publishState();
       } finally {
+        // R796 (ruling 17): no carried copy outlives the reopen, whatever its end.
+        for (const c of carried.values()) c.key.fill(0);
+        carried.clear();
         if (this.goneReopen === run) this.goneReopen = undefined;
       }
     })();
@@ -2567,7 +2608,20 @@ export class ServiceState {
    */
   lockWhileGone(id: string): boolean {
     const s = this.session;
-    if (!s) return false;
+    if (!s) {
+      // During the reopen (from its quiet close to the adoption): a carried key is wiped and not handed over; one already
+      // handed over is locked in the new repository (a lock overtakes an unlock in flight, R435 a).
+      const run = this.goneReopen;
+      if (!run || !(run.carried.has(id) || run.unlocked.has(id))) return false;
+      run.lockAsked.add(id);
+      const c = run.carried.get(id);
+      if (c) {
+        c.key.fill(0);
+        run.carried.delete(id);
+      }
+      if (run.repo) void run.repo.lockProject(id).catch(() => {});
+      return true;
+    }
     const entry = this.libraryFolderWatches.get(s.lib);
     if (!entry?.gone) return false;
     let encrypted: boolean;
@@ -2617,6 +2671,46 @@ export class ServiceState {
     const kept = this.pendingResume?.root === root ? this.pendingResume.batches : [];
     this.pendingResume = { root, batches: [...kept, ...paused] };
     return true;
+  }
+
+  /**
+   * R796 (ruling 16): the adoption's hand-over, before the library is said open: each carried key unlocks its project in
+   * the new repository through the engine's unlock by key (checked against the project on disk now); one that does not
+   * fit, or that a lock overtook, leaves the project locked, with nothing said. Each copy is zeroed once used.
+   */
+  private async unlockCarried(run: GoneReopen, repo: Repo): Promise<void> {
+    run.repo = repo;
+    for (const [id, c] of run.carried) {
+      try {
+        if (run.superseded || this.shuttingDown || run.lockAsked.has(id)) continue;
+        await repo.unlockProjectWithKey(id, c.keyId, c.key);
+        run.unlocked.add(id);
+      } catch {
+        // does not fit the project on disk, or a lock overtook it: the project stays locked; nothing is logged
+      } finally {
+        c.key.fill(0);
+        run.carried.delete(id);
+      }
+    }
+  }
+
+  /**
+   * What an unlock starts once the key is in the ring (the unlock route's steps, R142, R99 I7, R566 (4), R600 I1): the
+   * project's pending viewing proxies, OCR and worker jobs, its transcription list, Find, its daily backup, and the
+   * look-up-again pass after the holds are carried.
+   */
+  async afterUnlock(s: Session, id: string): Promise<void> {
+    this.resumeProject(s, id, { workerJobs: true });
+    // Its transcription list carries on by itself (whole channels, R669: nothing leaves the Mac); downloads do not.
+    this.transcriptionList.kick(s, id);
+    this.resumeFind(s, id); // Find and acquire (Task F5): its queue goes on (the runner waits for the index itself)
+    this.startWork("backup", async () => {
+      await this.runScheduledBackups(id);
+    });
+    // Decision 31 (c), R566 (4): a locked project's left-out lookups waited for its unlock; the automatic pass runs now,
+    // after the holds its entries keep are carried to the lookup client (R600 I1).
+    await this.carryLookUpHolds(s, [id]);
+    this.startLookUpAgain([id]);
   }
 
   /** Whether a reopen begun by the folder back in its place is under way (diagnostics, tests). */

@@ -169,18 +169,9 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     const secret = str(bodyOf(req), "secret", 1024);
     // An unlock a lock overtakes rejects as locked (R435 a): 423, and nothing below is resumed.
     await limit.guard(id, () => s.repo.unlockProject(id, secret, lockAsks));
-    // Work that waited for the key: viewing proxies, OCR and worker jobs of this project (R142), and its daily backup (R99 I7).
-    state.resumeProject(s, id, { workerJobs: true });
-    // Its transcription list carries on by itself (whole channels, R669: nothing leaves the Mac); downloads do not.
-    state.transcriptionList.kick(s, id);
-    state.resumeFind(s, id); // Find and acquire (Task F5): its queue goes on (the runner waits for the index itself)
-    state.startWork("backup", async () => {
-      await state.runScheduledBackups(id);
-    });
-    // Decision 31 (c), R566 (4): a locked project's left-out lookups waited for its unlock; the automatic pass runs now,
-    // after the holds its entries keep are carried to the lookup client (R600 I1).
-    await state.carryLookUpHolds(s, [id]);
-    state.startLookUpAgain([id]);
+    // Work that waited for the key (R142, R99 I7, R566 (4), R600 I1): one method, which the reopen's hand-over of a key
+    // carried over a gone folder calls too (R796).
+    await state.afterUnlock(s, id);
     state.publishState();
     return { unlocked: true };
   });

@@ -19,7 +19,7 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { deviceDeps, openLibrary, watchLibraryFolder, type Deps, type FolderWatchClock, type Library } from "@ao/library";
-import { LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { sourceTest, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
@@ -127,6 +127,13 @@ function seam(): Pick<ServiceOptions, "watchLibraryFolder"> {
   return { watchLibraryFolder: (root, onChange, opts = {}) => watchLibraryFolder(root, onChange, { ...opts, stat: answeringStat, clock: probeClock }) };
 }
 
+/** The service's wall clock (`now`), moved by a test: the time the keys are kept is counted on it (R796 ruling 13). */
+let wall = Date.now();
+const KEPT_MS = GONE_KEYS_KEPT_MINUTES * 60_000;
+const zeroed = (b: Uint8Array) => b.length > 0 && b.every((x) => x === 0);
+/** The key buffers the reopen carried (R796 ruling 17: seen zeroed by the test). */
+let carriedKeys: Uint8Array[][] = [];
+
 async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryService> {
   const s = await createService({
     token: TOKEN,
@@ -135,7 +142,10 @@ async function start(extra: Partial<ServiceOptions> = {}): Promise<LibraryServic
     logLevel: "trace",
     logStream: new Writable({ write: (c, _e, cb) => ((logs += c.toString()), cb()) }),
     ...seam(),
+    now: () => new Date(wall),
     ...extra,
+    // R796: the time the keys are kept ticks on the probe's manual clock (no real timer in a test).
+    folderGone: { keysClock: probeClock, onKeysCarried: (keys) => void carriedKeys.push([...keys]), ...extra.folderGone },
   });
   s.state.events.subscribe((e) => events.push(e));
   return s;
@@ -151,6 +161,8 @@ beforeEach(async () => {
   logs = "";
   events = [];
   probe.reset();
+  wall = Date.now();
+  carriedKeys = [];
   holds.clear();
   sourceTest.before = async (step, path) => {
     const h = holds.get(`${step}\0${path}`);
@@ -794,4 +806,250 @@ describe("what T6's review found, mended (R796 ruling 20)", () => {
     expect(stateOf()).toMatchObject({ open: true, libraryId: id, mode: "read-write" });
     expect((stateOf().integrityWarnings ?? []).map((w) => w.kind)).toContain("truncated");
   }, 90_000);
+});
+
+describe("the keys kept while the folder was gone are carried over the reopen (R796 rulings 16, 17, 26)", () => {
+  const PASS = "correct horse battery";
+  const SEALED = "Sealed study";
+  /** An unlocked sealed project with one source: its ids, and its key's buffer in the ring (by reference). */
+  async function sealedProject(name = SEALED, title = "Interviews kept under lock") {
+    const r = await call({ method: "POST", url: "/projects", body: { name, governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } } });
+    expect(r.status, r.body).toBe(200);
+    const id = r.json.project.id as string;
+    const att = await call({ method: "POST", url: `/projects/${id}/attach`, body: { paths: [await pdf(`${id}.pdf`, title)] } });
+    expect(att.status, att.body).toBe(200);
+    const sid = att.json.items[0].sourceId as string;
+    const s = svc!.state.session!;
+    const keyId = s.repo.getProject(id).encryption.keyId!;
+    return { id, sid, keyId, key: s.ring.get(keyId)!, title };
+  }
+  const unlockedOf = async (id: string) => ((await call({ url: "/projects" })).json.projects as Array<{ id: string; unlocked: boolean }>).find((p) => p.id === id)?.unlocked;
+
+  it("the same library back in time: unlocked after the reopen without a passphrase, before anything of the adoption is seen or answered (ruling 26); its sources read; what an unlock starts has started; every other copy zeroed", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc!.state.session!.lib;
+    await svc!.state.idle();
+    const away = await goAway(path);
+    expect(folderFrames()).toEqual([{ libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } }]);
+    const looked = vi.spyOn(svc!.state, "startLookUpAgain");
+    const kicked = vi.spyOn(svc!.state.transcriptionList, "kick");
+    const found = vi.spyOn(svc!.state, "resumeFind");
+    // Ruling 26 (widened): at the FIRST frame of any kind the new session publishes (adopt's `source.wait
+    // { libraryFolder: null }`, then its `library.state`), the project is already unlocked, and the first requests the new
+    // session answers say so; the adoption's library.state too.
+    const atFirstState: Array<{ type: string; unlocked: boolean; answers: Promise<[unknown, unknown]> }> = [];
+    const atFirstOpenState: boolean[] = [];
+    const off = svc!.state.events.subscribe((e) => {
+      const now = svc!.state.session;
+      if (!now || now.lib === old) return;
+      if (!atFirstState.length) {
+        atFirstState.push({
+          type: e.type,
+          unlocked: now.repo.isUnlocked(a.id),
+          answers: Promise.all([unlockedOf(a.id), call({ url: `/projects/${a.id}/sources/${a.sid}` })]),
+        });
+      }
+      if (e.type === "library.state" && !atFirstOpenState.length) atFirstOpenState.push(now.repo.isUnlocked(a.id));
+    });
+    onTestFinished(() => off());
+    await comeBack(away, path, old);
+    await backSettled();
+    await svc!.state.idle();
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(atFirstState).toHaveLength(1);
+    expect(atFirstState[0]!.type).toBe("source.wait");
+    expect(atFirstState[0]!.unlocked).toBe(true);
+    expect(atFirstOpenState).toEqual([true]);
+    const [unlocked, read] = (await atFirstState[0]!.answers) as [boolean, { status: number; body: string }];
+    expect(unlocked).toBe(true);
+    expect(read.status, read.body).toBe(200);
+    expect(read.body).toContain(a.title);
+    // Unlocked in the new session, with a buffer of its own; the old ring's and the carried copy are zeroed.
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    const now = s.ring.get(a.keyId)!;
+    expect(now).not.toBe(a.key);
+    expect(zeroed(now)).toBe(false);
+    expect(zeroed(a.key)).toBe(true);
+    expect(carriedKeys).toHaveLength(1);
+    expect(carriedKeys[0]).toHaveLength(1);
+    expect(zeroed(carriedKeys[0]![0]!)).toBe(true);
+    // What an unlock starts has started (the route's own steps).
+    expect(looked.mock.calls).toContainEqual([[a.id]]);
+    expect(kicked.mock.calls.some((c) => c[1] === a.id)).toBe(true);
+    expect(found.mock.calls.some((c) => c[1] === a.id)).toBe(true);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    // The time's end, later, does nothing: its timer went when the reopen began.
+    wall += KEPT_MS;
+    await answers("real", 2);
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    expect(probe.intervals.size).toBe(1);
+  }, 90_000);
+
+  it("back after the time: the project is locked, and nothing was carried", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc!.state.session!.lib;
+    const away = await goAway(path);
+    wall += KEPT_MS;
+    await answers("real", 1);
+    await until(() => zeroed(a.key), 20_000, "the key to be wiped at the time's end");
+    await comeBack(away, path, old);
+    await backSettled();
+    expect(svc!.state.session!.lib).not.toBe(old);
+    expect(svc!.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc!.state.session!.ring.size).toBe(0);
+    expect(carriedKeys.flat()).toEqual([]);
+    expect(await unlockedOf(a.id)).toBe(false);
+  }, 90_000);
+
+  it("a key that no longer fits the project on disk: that project stays locked, the others are unlocked, nothing is thrown or said", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const b = await sealedProject("Second sealed study", "Another locked set");
+    const old = svc!.state.session!.lib;
+    const folderB = svc!.state.session!.repo.getProject(b.id).folder;
+    const folderA = svc!.state.session!.repo.getProject(a.id).folder;
+    const away = await goAway(path);
+    // While it is away, b's key file is replaced (as by another copy of the library): its key no longer fits.
+    await writeFile(join(away, folderB, "keys", "project-key.json"), await readFile(join(away, folderA, "keys", "project-key.json")));
+    const logsBefore = logs.length;
+    await comeBack(away, path, old);
+    await backSettled();
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    expect(s.repo.isUnlocked(b.id)).toBe(false);
+    expect(s.ring.has(b.keyId)).toBe(false);
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    expect(zeroed(a.key) && zeroed(b.key)).toBe(true);
+    expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
+    expect(logs.slice(logsBefore)).not.toContain("CarriedKey");
+  }, 90_000);
+
+  it("a reopen that began in time and ended after it: the keys are handed over", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    wall += KEPT_MS * 2;
+    await answers("real", 2);
+    g.open();
+    await backSettled();
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(true);
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+  }, 90_000);
+
+  it("a lock asked during the reopen for a carried key: wiped, answered as a lock, not handed over", async () => {
+    await svc!.close();
+    let held: (() => Promise<void>) | undefined;
+    svc = await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await openLibrary(root, d, o);
+        await held?.();
+        return lib;
+      },
+    });
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc.state.session!.lib;
+    const away = await goAway(path);
+    const g = gateOf();
+    held = g.wait;
+    await comeBack(away, path, old);
+    await within(g.reached, 20_000, "the reopen's open");
+    const r = await call({ method: "POST", url: `/projects/${a.id}/lock` });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json).toEqual({ unlocked: false });
+    expect(carriedKeys[0]!.every(zeroed)).toBe(true);
+    g.open();
+    await backSettled();
+    expect(svc.state.session!.repo.isUnlocked(a.id)).toBe(false);
+    expect(svc.state.session!.ring.size).toBe(0);
+  }, 90_000);
+
+  it.each(["fails", "close", "another library created", "another library opened", "quit"] as const)(
+    "the reopen %s while its open is held: no key is left anywhere (the old ring's and the carried buffers zeroed, nothing adopted)",
+    async (how) => {
+      await svc!.close();
+      let held: (() => Promise<void>) | undefined;
+      let fail = false;
+      svc = await start({
+        openLibrary: async (root, d, o) => {
+          const lib = await openLibrary(root, d, o);
+          await held?.();
+          if (fail) {
+            await lib.close();
+            throw new Error("the folder could not be opened");
+          }
+          return lib;
+        },
+      });
+      const other = join(tmp, "Second shelf");
+      if (how === "another library opened") {
+        await newLibrary("Second shelf", "Second");
+        expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      }
+      const path = await newLibrary();
+      const a = await sealedProject();
+      const old = svc.state.session!.lib;
+      const away = await goAway(path);
+      const g = gateOf();
+      held = g.wait;
+      await comeBack(away, path, old);
+      await within(g.reached, 20_000, "the reopen's open");
+      expect(carriedKeys).toHaveLength(1);
+      const carried = carriedKeys[0]!;
+      expect(carried).toHaveLength(1);
+      expect(zeroed(a.key)).toBe(true); // the quiet close cleared the old ring
+      if (how === "fails") {
+        fail = true;
+        g.open();
+      } else if (how === "close") {
+        expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+        g.open();
+      } else if (how === "another library created") {
+        const opening = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Third shelf"), name: "Third" } });
+        g.open();
+        expect((await within(opening, 30_000, "the other library")).status).toBe(200);
+      } else if (how === "another library opened") {
+        held = undefined;
+        const opening = call({ method: "POST", url: "/libraries/open", body: { path: other } });
+        g.open();
+        expect((await within(opening, 30_000, "the other library")).status).toBe(200);
+      } else {
+        const quitting = svc.close();
+        g.open();
+        await within(quitting, 30_000, "the quit");
+      }
+      await backSettled();
+      expect(carried.every(zeroed)).toBe(true);
+      if (how === "quit") {
+        svc = undefined;
+        return;
+      }
+      await svc.state.idle();
+      const s = svc.state.session;
+      if (s) {
+        expect(s.lib.root).not.toBe(path);
+        expect(s.ring.size).toBe(0);
+      }
+    },
+    90_000,
+  );
 });
