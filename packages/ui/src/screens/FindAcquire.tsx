@@ -593,6 +593,8 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   // ---- the one event stream: the library's state here, the queue's events passed on ----
   const noLibraryRef = useRef(false);
   noLibraryRef.current = noLibrary;
+  /** The project shown is known plain (the list said `encrypted: false`): `projectsLocked` does not touch it. */
+  const shownPlain = useRef(false);
   useEffect(() => {
     const ac = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
@@ -622,7 +624,14 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           if (!alive.current) return;
           // FR-795 (second fix round, point 1): `projectsLocked` (the keys kept while the library's folder was gone are
           // wiped) is a lock; the queue takes it as a 423 if its project is encrypted.
-          if ((ev.type === "library.state" || ev.type === "source.wait") && libraryFolderOf((ev.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) emit({ kind: "lockedWhileGone" });
+          if ((ev.type === "library.state" || ev.type === "source.wait") && libraryFolderOf((ev.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) {
+            emit({ kind: "lockedWhileGone" });
+            // Fourth fix round, point 2: the project's collections (read with its key) go too, as the screen's own reset does.
+            if (!shownPlain.current) {
+              setCollections(undefined);
+              setCollectionId("");
+            }
+          }
           if (ev.type === "library.state" && ev.data && typeof ev.data === "object") {
             const d = ev.data as LibraryState;
             if (d.open === false) {
@@ -696,6 +705,7 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   const projectId =
     projects && remembered ? (holds(chosen) ? chosen : holds(asked) ? asked : holds(remembered.projectId) ? remembered.projectId : (list.find((p) => p.unlocked)?.id ?? list[0]?.id)) : undefined;
   const project = list.find((p) => p.id === projectId);
+  shownPlain.current = project?.encrypted === false;
   // The project shown never changes without the researcher's act (R262 N3): once shown, it is pinned.
   useEffect(() => {
     if (projectId && chosen === undefined) setChosen(projectId);

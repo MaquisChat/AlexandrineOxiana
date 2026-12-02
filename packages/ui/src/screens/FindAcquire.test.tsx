@@ -1433,6 +1433,7 @@ describe("FindAcquire: round 4 (R262)", () => {
       server.use(http.get(url("/projects"), () => (gone ? offline() : HttpResponse.json({ projects: PROJECTS.projects.map((p) => (p.id === PID ? { ...p, encrypted } : p)) }))));
       const r = show();
       await waitFor(() => expect(rows()).toHaveLength(1));
+      await within(screen.getByRole("combobox", { name: "Collection" })).findByRole("option", { name: "Chapter 1" });
       await waitFor(() => expect(events.open()).toBe(true));
       events.push(libState("lib-1"));
       gone = true;
@@ -1440,12 +1441,15 @@ describe("FindAcquire: round 4 (R262)", () => {
       if (encrypted) {
         expect(await screen.findByRole("heading", { name: /Market study is locked/ })).toBeTruthy();
         expect(screen.queryByText("kept words")).toBeNull();
+        // Fourth fix round, point 2: the project's collections go too (they are read with its key).
+        expect(screen.queryByRole("option", { name: "Chapter 1" })).toBeNull();
       } else {
         await act(async () => {
           await new Promise((res) => setTimeout(res, 50));
         });
         expect(screen.queryByRole("heading", { name: /Market study is locked/ })).toBeNull();
         expect(screen.getByText("kept words")).toBeTruthy();
+        expect(within(screen.getByRole("combobox", { name: "Collection" })).getByRole("option", { name: "Chapter 1" })).toBeTruthy();
       }
       r.unmount();
     }
