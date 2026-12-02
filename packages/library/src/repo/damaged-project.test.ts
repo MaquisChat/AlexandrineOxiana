@@ -29,6 +29,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   seams.crashAt = undefined;
+  seams.failUndo = undefined;
   await kit.close();
 });
 
@@ -206,6 +207,42 @@ describe("FR-803: a project whose project.json is damaged", () => {
     expect(repo.integrityWarnings).toContainEqual(expect.objectContaining(DAMAGED_WARNING));
     await addSource(kit, repo.getProject(good.id), { title: "After the damage" });
     expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("R798 6: a choice recorded for an interrupted change in the damaged project (not yet carried out) is not completed at the opening: nothing in its folder changes", async () => {
+    await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    seams.crashAt = "before-audit";
+    await expect(
+      kit.repo.mutate(bad.id, STORE, async (tx: Tx) => {
+        await tx.writeFile("Projects/Damaged/half-made.txt", "a change that did not finish\n");
+      }),
+    ).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    // Its roll-back at the opening fails part-way: the change waits for the researcher's choice.
+    seams.failUndo = "created";
+    onTestFinished(() => {
+      seams.failUndo = undefined;
+    });
+    const first = await openAgain();
+    seams.failUndo = undefined;
+    const [pw] = await first.repo.pendingWrites();
+    expect(pw).toMatchObject({ projectId: bad.id, canRollBack: true });
+    // "Roll it back" is chosen and recorded, and the app stops before carrying it out.
+    seams.crashAt = "before-changes";
+    await expect(first.repo.resolvePendingWrite(pw!.txn, "roll-back")).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    const record = JSON.parse(await readFile(join(folder, "project.json"), "utf8")) as { project: Record<string, unknown> };
+    record.project.name = 42; // of the wrong shape with its id kept: the marker still matches the folder
+    await writeFile(join(folder, "project.json"), JSON.stringify(record));
+    const kept = await hashes(folder);
+    const markers = await readdir(join(kit.lib.root, ".tmp"));
+    await first.lib.close();
+    const { repo } = await openAgain();
+    expect(await hashes(folder)).toEqual(kept);
+    expect(await readdir(join(kit.lib.root, ".tmp"))).toEqual(expect.arrayContaining(markers.filter((n) => n.startsWith("txn-"))));
+    expect(repo.integrityWarnings).toContainEqual(expect.objectContaining(DAMAGED_WARNING));
   });
 
   it("R798 5: an interrupted change in a damaged folder is not offered (the list of interrupted changes) nor counted by a read-only opening; once the record is repaired, it is, and the next opening rolls it back", async () => {

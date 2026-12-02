@@ -7,8 +7,8 @@
  */
 import { access, readdir, rename, rmdir } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { backupFailure, backupIfDue, backupProject, listBackups, pruneBackups, unresolvedBackupsOf } from "./backup.js";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { backupFailure, backupSeams, backupIfDue, backupProject, listBackups, pruneBackups, unresolvedBackupsOf } from "./backup.js";
 import { OPEN_GOV, addSource, makeKit, makeProject, type Kit } from "./test-kit.js";
 
 let kit: Kit;
@@ -55,6 +55,23 @@ describe("backups: a library folder that is gone is never re-created", () => {
     const p = await makeProject(kit, OPEN_GOV, false, "Field Study");
     await renameRootAway();
     await expect(backupProject(kit.repo, p.id)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await there(kit.lib.root)).toBe(false);
+  });
+
+  it("R798 6: a failure's record written once the folder is gone (after the backup made Backups) creates nothing at the old place", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Field Study");
+    backupSeams.failBackup = true;
+    let renamed = 0;
+    // Inside the write of the state file (the failure's record), before it makes Backups: the folder goes then.
+    backupSeams.stateWrite = async () => {
+      if (renamed++ === 0) await renameRootAway();
+    };
+    onTestFinished(() => {
+      backupSeams.failBackup = undefined;
+      backupSeams.stateWrite = undefined;
+    });
+    await expect(backupProject(kit.repo, p.id)).rejects.toThrow(/simulated backup failure/);
+    expect(renamed).toBeGreaterThan(0);
     expect(await there(kit.lib.root)).toBe(false);
   });
 
