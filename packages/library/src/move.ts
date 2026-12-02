@@ -247,6 +247,8 @@ export const moveSeams: {
    * old copy's record as complete, or the removal of the journal (FR-755).
    */
   fail?: { at: "journal"; after: SwitchStep } | { at: "mark-complete" } | { at: "unlink" } | { at: "split-mark"; afterFolders: number } | { at: "mark-old"; code: string };
+  /** deleteOldCopy of a split (FR-799): the process dies (once) before removing a moved backup, when `afterBackups` are removed. */
+  crashInDelete?: { afterBackups: number };
 } = {};
 /** Throws the seam's simulated "no space left" once, when it names `at` (and `after`: the step, or how many moved folders a split has marked). */
 function failSeam(at: "journal" | "mark-complete" | "unlink" | "split-mark", after?: SwitchStep | number): void {
@@ -1711,9 +1713,16 @@ export async function deleteOldCopy(
     const hashes = await readVerifiedHashes(rec);
     // With a split, only the moved projects' folders may be touched (allow-list), and their backups the move verified
     // (FR-682: a backup's name in Backups/, listed in the move's own record of what it verified).
-    const { isBackupFileName } = await import("./export/backup.js");
+    const { isBackupFileName, recordMovedAwayBackups } = await import("./export/backup.js");
     const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length)) && rel in hashes.files;
     const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`)) || movedBackup(rel);
+    // FR-799: before any moved backup is removed, the library that stayed is left a record of their names, for its next
+    // writable opening to forget them through its own writers. Without the record, none of them is removed (kept).
+    let backupsRecorded = false;
+    if (rec.split) {
+      const toRemove = Object.keys(hashes.files).filter(movedBackup).map((rel) => rel.slice("Backups/".length));
+      backupsRecorded = toRemove.length === 0 || (await recordMovedAwayBackups(root, toRemove).then(() => true, () => false));
+    }
     // Content that was never part of the verified move (added since, or never copied): never deleted,
     // and while any is left the old copy keeps its identity (library.json, MOVED.json) and stays read-only.
     const ignorable = new Set([".lock", MOVED_MARKER, `${INDEX_FILE}-wal`, `${INDEX_FILE}-shm`, ...rec.movedFolders.map((f) => `${f}/${MOVED_MARKER}`)]);
@@ -1750,6 +1759,17 @@ export async function deleteOldCopy(
         kept.push(rel);
         return;
       }
+      if (rec.split && movedBackup(rel)) {
+        if (!backupsRecorded) {
+          kept.push(rel);
+          return;
+        }
+        const crash = moveSeams.crashInDelete;
+        if (crash && crash.afterBackups === removedBackups.length) {
+          moveSeams.crashInDelete = undefined;
+          throw new SimulatedMoveCrash("simulated crash before a moved backup is removed");
+        }
+      }
       await fsp.unlink(p);
       filesDeleted++;
       if (rec.split && movedBackup(rel)) removedBackups.push(rel.slice("Backups/".length));
@@ -1785,7 +1805,10 @@ export async function deleteOldCopy(
       const at = await backupOwnersAt(root);
       let unmatched = 0;
       for (const n of at.names) {
-        if (at.ownerOf(n) !== undefined) continue;
+        const owner = at.ownerOf(n);
+        // FR-799 (R779): one the move could not match then, and that is a moved project's only by the list this library
+        // has rebuilt since, was not moved either (it is not in the move's record of what it verified): counted too.
+        if (owner !== undefined && !(rec.movedProjectIds.includes(owner) && !(`Backups/${n}` in hashes.files))) continue;
         if ((await fsp.lstat(join(at.dir, n)).catch(() => null))?.isFile()) unmatched++;
       }
       if (unmatched === 1) warnings.push("1 backup in the old library's Backups folder could not be matched to a project and was left where it is.");
@@ -1801,8 +1824,10 @@ export async function deleteOldCopy(
   // replaces the entry. Bookkeeping only: a failure leaves it as it was.
   const remaining = opts.remainingRepo;
   if (rec.split && remaining && resolve(repoLibrary(remaining).root) === root && repoLibrary(remaining).id !== rec.libraryId && removedBackups.length > 0) {
-    const { forgetMovedAwayBackups } = await import("./export/backup.js");
+    const { forgetMovedAwayBackups, forgetRecordedMovedAwayBackups } = await import("./export/backup.js");
     await forgetMovedAwayBackups(remaining, removedBackups, rec.movedProjectIds).catch(() => {});
+    // FR-799: and the record left for its next opening, acted on now.
+    await forgetRecordedMovedAwayBackups(remaining).catch(() => {});
   }
   // The record is not dropped while anything of the library stays at the old place (R409 a): it is
   // marked deleted (with `remains` when a file was kept or left, or the place still holds data of

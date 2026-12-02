@@ -112,6 +112,7 @@ import {
   authorizeProcessing,
   authorizeRestore,
   keyFromRing,
+  onLibraryOpened,
   onProjectOpened,
   onProjectUnlocked,
   lookupPolicyInfo,
@@ -157,7 +158,9 @@ export type BackupCrashPoint =
   | "before-manifest"
   | "before-prune-audit"
   /** Destruction under retention: a holding backup has been removed and the removal is not yet recorded. */
-  | "before-removal-record";
+  | "before-removal-record"
+  /** FR-799: at a writable opening, the moved-away backups are forgotten and their record is not yet removed. */
+  | "moved-away-before-record-removed";
 
 /** Test seams. */
 export const backupSeams: {
@@ -1606,6 +1609,11 @@ export async function forgetMissingBackups(repo: Repo, files: string[]): Promise
 export async function forgetMovedAwayBackups(repo: Repo, files: string[], projectIds: string[]): Promise<void> {
   if (repoLibrary(repo).mode !== "read-write") return;
   await forgetMissingBackups(repo, files);
+  await forgetNotesOfProjectsAway(repo, projectIds);
+}
+
+/** The state's notes of `projectIds` (failures, destruction notes and problems, retries, old copies' notes), only of projects this library does not hold. */
+async function forgetNotesOfProjectsAway(repo: Repo, projectIds: string[]): Promise<void> {
   const here = new Set(repo.listProjects().map((p) => p.id));
   const gone = projectIds.filter((id) => !here.has(id));
   const isGone = (k: string) => gone.includes(k);
@@ -1616,6 +1624,86 @@ export async function forgetMovedAwayBackups(repo: Repo, files: string[], projec
   await withState(repo, (s) => {
     for (const x of [s.failures, s.undestroyed, s.destructionProblems, s.oldCopiesUndestroyed]) for (const k of Object.keys(x)) if (isGone(k)) delete x[k];
     for (const k of Object.keys(s.retries)) if (isGoneRetry(k)) delete s.retries[k];
+  });
+}
+
+/**
+ * FR-799: the record a split move's "Delete the old copy" leaves in the Backups folder of the library that stayed, of the
+ * moved backups it removes there: their file names only (already in the manifest; never a path). Written before any of
+ * them is removed; the library's next writable opening forgets those of them that are gone, through its own writers,
+ * then removes the record (forgetRecordedMovedAwayBackups).
+ */
+export const MOVED_AWAY_RECORD = "backups-moved-away.json";
+
+type MovedAwayRecord = { state: "absent" } | { state: "unreadable" } | { state: "invalid" } | { state: "valid"; names: string[]; raw: string };
+
+/** The record in `dir`: valid (format 1, every name a backup's file name), invalid (torn or foreign), absent, or unreadable (cannot tell). */
+async function readMovedAwayRecord(dir: string): Promise<MovedAwayRecord> {
+  let raw: Buffer | null;
+  try {
+    raw = await readMaybe(join(dir, MOVED_AWAY_RECORD));
+  } catch {
+    return { state: "unreadable" };
+  }
+  if (!raw) return { state: "absent" };
+  const text = raw.toString("utf8");
+  try {
+    const r = JSON.parse(text) as { formatVersion?: unknown; forget?: unknown };
+    if (!isObject(r) || r.formatVersion !== 1 || !Array.isArray(r.forget) || !r.forget.every((f) => typeof f === "string" && isBackupFileName(f))) return { state: "invalid" };
+    return { state: "valid", names: r.forget as string[], raw: text };
+  } catch {
+    return { state: "invalid" };
+  }
+}
+
+/**
+ * Package-internal (move, FR-799): records, in the Backups folder of the library at `root` (the one that stayed after a
+ * split), the names of the moved backups about to be removed there, beside those of a record not yet acted on.
+ * Atomic (written whole or not at all); throws when it cannot be written.
+ */
+export async function recordMovedAwayBackups(root: string, files: string[]): Promise<void> {
+  const dir = join(root, "Backups");
+  const earlier = await readMovedAwayRecord(dir);
+  const names = [...new Set([...(earlier.state === "valid" ? earlier.names : []), ...files.filter(isBackupFileName)])].sort();
+  if (!names.length) return;
+  await writeFileAtomic(join(dir, MOVED_AWAY_RECORD), `${JSON.stringify({ formatVersion: 1, forget: names }, null, 2)}\n`, { mode: 0o600 });
+}
+
+/**
+ * Package-internal (FR-799): in a library this computer holds for writing, acts on the record of moved-away backups:
+ * of the backups it names, those that are gone are forgotten (their manifest entries, and the notes of the projects they
+ * belonged to, where this library does not hold that project); those still there are kept. Then the record is removed.
+ * A torn or foreign record is removed and nothing is forgotten. Killed at any point, the next opening does it again.
+ */
+export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> {
+  if (repoLibrary(repo).mode !== "read-write") return;
+  const dir = backupsDir(repo);
+  const rec = await readMovedAwayRecord(dir);
+  if (rec.state === "absent" || rec.state === "unreadable") return;
+  if (rec.state === "valid") {
+    const gone: string[] = [];
+    for (const n of rec.names) if (!(await isThere(join(dir, n)))) gone.push(n);
+    if (gone.length) {
+      // Whose they were, from this library's own books, before anything of them is forgotten.
+      const m = await withManifest(repo, async (x) => x);
+      const { owners } = await readState(dir);
+      const ids = new Set<string>();
+      for (const n of gone) {
+        const owner = m.backups.find((b) => b.file === n)?.projectId ?? (Object.hasOwn(owners, n) ? owners[n] : undefined);
+        if (typeof owner === "string") ids.add(owner);
+      }
+      await forgetNotesOfProjectsAway(repo, [...ids]);
+      await forgetMissingBackups(repo, gone);
+    }
+  }
+  crashPoint("moved-away-before-record-removed");
+  // Removed only while it is the record acted on (a later one is left for the next opening).
+  await whileOpenOrWaited(repoLibrary(repo), async () => {
+    const now = await readMovedAwayRecord(dir);
+    if (now.state === "absent" || now.state === "unreadable") return;
+    if (rec.state === "valid" && (now.state !== "valid" || now.raw !== rec.raw)) return;
+    if (rec.state === "invalid" && now.state !== "invalid") return;
+    await fsp.rm(join(dir, MOVED_AWAY_RECORD), { force: true });
   });
 }
 
@@ -2221,6 +2309,11 @@ async function restoreOpened(
 // Unresolved sealed backups are tried again as soon as a project is unlocked (R94).
 onProjectUnlocked(async (repo) => {
   await withManifest(repo, async () => {});
+});
+
+// FR-799: the backups a split move removed from this library's Backups/ are forgotten at its next writable opening.
+onLibraryOpened(async (repo) => {
+  await forgetRecordedMovedAwayBackups(repo);
 });
 
 // Backups and prunes interrupted by a crash are settled when the library opens (R125).
