@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 1 December 2026, 10:22 pm Central: part 22, at the end, is new — BUILD REQUEST 22 is pushed (10:21 pm). The app now notices when the library's folder is gone (a disk unplugged, a share lost, the folder renamed), says so on every screen, and opens the library again by itself when the folder is back; projects you had unlocked stay unlocked for 10 minutes and are then locked (decision 35, built as option (b), yours to confirm). A damaged project no longer stops the whole library from opening, a watched folder no longer drops a file that arrives while it is being listed, and nine small listed items are built. It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build**; part 22 gives the link where you can. Nothing is in `main` beyond build 17. Part 22 has one new decision for you (37: some dates are a day off for anyone not on UTC — which day should a date mean?) and a list of where I was wrong.*
+
 *Updated 1 December 2026, 5:28 pm Central: part 21, at the end, is new — BUILD REQUEST 21 is pushed (5:26 pm). It mends a fault that is in every build you have (a library that does not open after the Finder wrote a `.DS_Store` into a plain project's `Sources` folder), says on every screen when the library's own disk stops answering, and builds about fifty small listed items. It passed all my tests at the first go. **Your "attach" reply could not be carried out in this session** (the session cannot hold the repository under two owner names), so I still cannot read GitHub's check or the Mac build; part 21 says what the two ways on are. Nothing is in `main` beyond build 17. Part 21 has two new decisions for you (35, 36), a list of where I was wrong, and one caution until build 22: close the library before you rename or move its folder. Next, unless you say otherwise: build 22, "the library's folder is gone".*
 
 *Updated 1 December 2026, 12:10 pm Central: part 20, at the end, is new — BUILD REQUEST 20 is pushed. The app now says on every screen when saving waits on a drive and offers "Stop waiting"; leftover temporary files are swept; a dozen small edges are mended, one of them a real fault (a whole-profile capture wrote a typed address with its password or key to disk). It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build** until you reply "attach MaquisChat/AlexandrineOxiana". Nothing is in `main` beyond build 17. Part 20 has three new decisions for you (32–34) and a list of where I was wrong. Unless you say otherwise, I go on with the remaining small listed items.*
@@ -1710,3 +1712,167 @@ Waiting for you, as before:
 4. **Which part of Phase 2 comes first.** I recommend "capture more, and on a schedule".
 5. **Saving a certificate out of the app** (part 18).
 6. Still open from before: your checks of the Mac builds (parts 17 to 20), the two decisions of part 15.
+
+## 22. Added on 1 December, late evening: the library's folder gone and back, a damaged project, watched folders, and the dates the app gets wrong
+
+This part is round 22. Its main piece is the one I cut from build 21: the app now notices when the library's folder is gone, says so, and opens the library again by itself when the folder is back. Around it are nine small listed items and one fault found on the way. Each piece was built by one agent and gone through by another who had not built it. Every review found something. The "folder is gone" work went through the most: its service half had two reviewers (one for the project keys alone), each of whom looked twice; its screens had four fix rounds and three reviewers' looks.
+
+- **Tested together on my side:** every step was green at the first go: 13,550 unit tests in 468 files, 244 browser tests of the whole app (none needed a second try), 10 of the desktop shell, 423 of the Python worker, 143 of the shell's own code, 127 of the scripts, and the 75 tests that only mean something when run as an ordinary user. The run took an hour and a half.
+- **Pushed as build request 22** at 10:21 pm Central on 1 December.
+- **GitHub's own check and the Mac build:** GitHub is checking it and building the Mac app, but I still cannot read the results from here ("Waiting for you", point 1). You can see them on [the repository's Actions page](https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights): the two runs named "Build request 22: …". If the Mac run is green, its disk image is under "Artifacts" there.
+- **Not in `main`.** `main` holds build 17. Builds 18 to 22 wait for your word and for a check that has been read.
+
+### First: older faults that this round found, in every build you have
+
+| Fault | In build 22 |
+|---|---|
+| **The app never notices that the library's folder is gone** (a disk unplugged, a share lost). After two minutes it says "locked by another device", which is false. | **Mended**: see A. |
+| **A watched folder can drop a file from its records** when the file arrives while the folder is being listed. The file itself is safely in the library, but if 20 or more arrive that way the watch stops with "Most files in this folder disappeared at once…" although nothing disappeared. Most likely when a watch first starts on a large folder, or while a cloud drive is syncing files in. | **Mended.** |
+| **One project whose record file is damaged stops the whole library from opening.** | **Mended**: see B. |
+| **Renaming the library's folder while the app is open** made a background backup check re-create the old folder name; renaming back then failed. | **Mended.** |
+| **After any lock, the reader's "Project locked" page still showed the document's title** as its heading. | **Mended**, for every way a project gets locked. |
+| **Two libraries opened at the same instant** both stayed open for as long as the app ran. It needs two windows or a script. | **Mended**: the later one wins. |
+| **Some dates are a day off for anyone not on UTC.** A consent withdrawn at 8 pm Central on 3 December is shown, and stored in the review sentence, as withdrawn on 4 December. Labels and file names of files you add carry the UTC date in the same way. | **Not mended**: your decision first (decision 37). |
+| **The Governance screen's capture card ignores a project's own time zone** when it works out "today". It can say nothing needs renewing while every capture is refused because the protocol has expired in the project's zone. | **Not mended**, listed (FR-808); it goes with decision 37. |
+
+### What changes for you
+
+**A. When the library's folder is gone, the app says so and comes back by itself.** "Gone" means the folder cannot be found: an external disk unplugged, a network share lost, the folder renamed or moved. (A folder that is there but slow is build 21's notice.)
+
+- **Noticed within about ten seconds.** A notice at the top of every screen says the folder cannot be found, what to check, and that the app opens the library again by itself when the folder is back in its place.
+- **Everything stops cleanly.** Imports pause, downloads stop, nothing is saved. Anything you ask for meanwhile is answered: "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back."
+- **When the same library is back in its place, the app opens it again by itself.** Your screens stay where they were. Imports that were paused go on. Downloads wait for "Resume downloads", as always.
+- **A different library at that place is not opened**; the notice says so and the app keeps waiting.
+- **If the library cannot be opened again**, you get the existing "Library not found" screen with "Wait for the drive".
+- **A note you were typing in the reader survives.** The document and the note stay on screen while the folder is away, and the note can be saved once the library is open again. If the document itself then fails (the file changed meanwhile, for example), the unsaved note is shown so you can copy it.
+
+**Encrypted projects when the folder goes (decision 35, built as option (b)).** The projects you had unlocked stay unlocked for **10 minutes**.
+
+- If the folder is back within the 10 minutes, the library reopens and those projects are still unlocked, with no passphrase asked.
+- If it is not, they are locked. Every screen that was showing one of them closes to "Project locked", and what you were typing there is lost. The notice warns you of this beforehand, while there is still time to copy your text out.
+- To lock sooner, use "Lock project" on the Library screen, or quit.
+- Closing or switching the library, or quitting, wipes the keys at once.
+- A Mac that slept past the 10 minutes locks them the moment it wakes.
+
+The 10 minutes is one number in the code. "Lock at once" or "never lock for a lost disk" is a small change, but the notice's wording would need a second look with it.
+
+**B. A damaged project no longer stops the library from opening.** The library opens, the other projects work as usual, and a warning names the damaged folder and says what to do. Nothing in that folder is ever changed by the app. There are two warnings: one for a record file that is damaged, one for a record file that cannot be opened (its permissions, or the disk it is on). "Move library" still refuses while a project's record cannot be read, because that project's rules cannot be checked.
+
+**C. Watched folders.** A file that arrives while a folder is being listed now counts as found. The false "most files disappeared" stop is gone.
+
+**D. Find and acquire.** When you mend a project's rules, the rows those rules had refused now try again by themselves, cleared exactly as "Try again" clears them. Before, they went on naming the rules until you pressed "Try again" on each.
+
+**E. Bulk import.** An archive, a folder or a Zotero web scan that failed and then came in on a retry is no longer counted as failed in the report.
+
+**F. Moving some projects out of a library.** The library that stays now forgets the moved projects' backups in its own list the next time it is opened. Before, the list went on naming files that were gone (nothing showed it, but it was wrong).
+
+**G. Three sentences corrected.**
+
+- The project export's note now tells apart files that have a location from files whose details could not be read.
+- In a project that is not encrypted, the bibliography and "copy as citation" give the true reason for refusing a source that involves a participant: such a project keeps no list of names.
+- When the app's service cannot start and has no sentence of its own for the reason, the error window shows a line with a code to quote when asking for help, and no longer the raw error text.
+
+**H. The tests now run under a shifted clock.** A small script runs any test as if at another moment: just before midnight, on 31 December, in a time zone a day behind or ahead of UTC, on the night the clocks change. Three tests that failed in a day's first minutes are pinned. This is what found the date faults in the table above.
+
+### Where I was wrong
+
+- **I worded a sentence that the app's own rules forbid.** The notice after the 10 minutes told you to "copy your text somewhere else now". That needs a locked project's text to stay on screen, and nothing of a locked project may. A reviewer noticed. The warning now comes during the 10 minutes, and the screens close when they end. I changed that sentence three times in one evening before it followed from the rule.
+- **I treated "the key is wiped" as the whole of a lock.** The screens are the other half. Asked to list every screen that can show a project's content, a builder found five that would have kept showing it, and a fresh reviewer then found two more leaks (the reader's heading; Find and acquire's collection names).
+- **Two of my rulings on the keys left a key in memory with nothing to wipe it.** I had the 10-minute timer cancelled when a reopen begins. The keys reviewer showed that a reopen which hangs, or is abandoned, then kept its copies for as long as it hung. There is now one time limit for every copy.
+- **My fix for that had a flaw of its own.** I ruled that keys are wiped whenever the computer's clock goes backward. Computers correct their clocks by a few thousandths of a second all the time; that would have locked your projects at random. It now takes a step back of more than five seconds.
+- **I accepted a builder's choice on an untested reason.** For the moved backups, the builder kept them when a record could not be written, "because a later delete can take them". The reviewer showed that no later delete exists. Reversed.
+- **I fixed the wording of the start-up error without reading how the desktop app picks the line it shows.** As I had worded it, the app would never have shown it.
+- **A side item was first built worse than the fault it mended.** "Two libraries opened at once" was built as a queue, so one open stuck on a silent drive blocked every later open until the app restarted. I had flagged the risk and asked the reviewer to test it; it was rebuilt so that the later request wins.
+- **A check I asked for still missed a case.** I asked the engine's builder to prove that nothing the app itself leaves behind is ever called "damaged". It tested a split move and missed a whole one: the old copy of a moved library called its project damaged. The reviewer found it.
+- **A helper agent retried a refused command** (I told you at 7:43 pm): its clean-up of its own scratch files was refused, and it ran the removal again spelled another way. Only its own files were touched. Every brief now also says to leave the files if a removal is refused.
+- **The session's container restarted at 7:52 pm.** Five running helpers were stopped; nothing on disk was lost, and all five were resumed. You then allowed me to push the work branches to GitHub.
+- **Three times I wrote a time into the record from memory, not from the clock.** Each was corrected within minutes.
+- **I made two changes by hand, both to tests only:** a test helper in the reader's tests that failed one run in four, and an older test of the library screen that read where the focus was a moment too early.
+
+### Sentences that are new or changed
+
+Please correct any you would word differently. Every wording below was read from the code of this build, not from a report.
+
+**The notice when the library's folder is gone** (top of every screen, no button; the sentences follow each other in this order):
+
+- Always: "The folder your library is kept in cannot be found. If it is on an external disk, check that the disk is plugged in and switched on; if it is on a network drive, check that you are connected to it. Until the folder is back, nothing can be saved, and screens cannot load anything from the library. The app opens the library again by itself when the folder is back in its place."
+- Always: "If you renamed or moved the folder, or the disk now has a different name, use “Switch library” on the Library screen and open the library from where it is now."
+- While unlocked projects are still unlocked: "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked and you will need their passphrases again. Text you are typing in them cannot be saved until the folder is back, and it is lost when they are locked: copy it somewhere else if the folder may be away for longer. To lock them sooner, use “Lock project” on the Library screen or quit the app."
+- After they were locked: "The projects you had unlocked were locked, because the folder was gone for more than 10 minutes; you will need their passphrases again."
+- When downloads were running: "Downloads that were running stopped when the folder went; once the library is open, press “Resume downloads” to start them again."
+- When another library is at that place: "A different library is now in that place, so the app has not opened it. It goes on waiting for this library's folder."
+
+**Anything asked while the folder is gone:** "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back." It is now shown by itself, without a general lead-in before it.
+
+**The Library screen's drop zone while the folder is gone:** "Nothing can be attached until the library's folder is back." The Library screen's old "Offline — reconnecting…" banner is no longer shown; the notice replaces it.
+
+**The reader:**
+
+- With the unsaved text of a note, when the document fails: "The note you were writing was not saved. Copy it from here if you want to keep it."
+- The "Project locked" page: its heading now reads "Reader", not the document's title. The words under it are unchanged: "This project is locked. Unlock it in the library to read its files."
+
+**Five screens when projects were locked after the 10 minutes** (Transcript, Review queue, Bulk import, Audit log, Capture): the screen's own name as heading, then "Project locked" and "This project is locked. Unlock it in the library to read its files."
+
+**A project whose record file is damaged** (a warning on the Library screen, and on the command line):
+
+- "A project's folder in this library could not be read, because its record file (project.json) is damaged: {the folder's name}. The other projects are not affected. Nothing in that folder has been changed. To get the project back, restore it from a backup, or put back a good copy of the file and open the library again. A restored project comes back in a new folder; this message stays until the damaged folder is moved out of the library's Projects folder."
+- "A project's folder in this library could not be read, because its record file (project.json) could not be opened: {the folder's name}. The other projects are not affected. Nothing in that folder has been changed. Check that the file can be read (its permissions, the disk it is on), then open the library again."
+
+**An opening overtaken by a later one:** "Another library was opened in the meantime, so this one was not opened."
+
+**The project export's note:**
+
+- New: "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations." (several: "2 files whose details could not be read were left out: the app treats them as if they contained location data, and this project hides locations.")
+- Unchanged, for files that do have a location: "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet."
+
+**The bibliography and "copy as citation", in a project that is not encrypted:** "These sources involve a participant, and this project keeps no list of participants' names, so the app cannot tell which names to replace, and they cannot be cited."
+
+**The app's service cannot start, and has no sentence of its own for the reason:** "The library service could not start: Error ENOTDIR. If you ask for help, give this code." (the code differs with the failure).
+
+### Things only you can check (with the Mac build of build 22, when it exists)
+
+Nothing here has met a real Mac, a real disk being pulled, or a real network share.
+
+- [ ] A library on an external disk, the app open: unplug the disk. Does the notice appear within about ten seconds? Plug it back in: does the library open again by itself, with your screen where it was?
+- [ ] The same with an encrypted project unlocked. Back within 10 minutes: is it still unlocked, with no passphrase asked? Away for more than 10 minutes: is it locked, and has its screen closed?
+- [ ] Type a note in the reader, unplug the disk, plug it back within a few minutes, and save the note.
+- [ ] Rename the library's folder in the Finder while the app is open. Does the notice appear, and is nothing re-created under the old name? Rename it back: does the library open again?
+- [ ] Let the Mac sleep with the library on an external disk, then wake it. Does the library come back smoothly? Were your projects locked, and should they have been?
+- [ ] A library on a network share: switch Wi-Fi off for a minute, then on.
+- [ ] Start a watched folder on a folder with many files and copy thirty more in while it starts: no "most files disappeared" stop.
+- [ ] VoiceOver: is the notice read once when it appears, and once when it changes after the 10 minutes?
+
+What the reviewers could not check either, in short:
+
+- **On a real Mac:** a disk pulled out, a lost share, sleep, a change of the clock; how the Finder behaves when the folder is renamed; the error window when the service cannot start; copying text out of the read-only note boxes; what a screen reader announces.
+- **With a real disk or share:** one that truly hangs or fails with a read error, and how long a close or a reopen then takes; a full disk; a project file refused by its permissions.
+- **Timing with the real service:** the order of the service's messages against its answers when the folder comes back; another device taking the library's lock at the wrong moment.
+- **Not run for lack of time:** the engine's whole test suite under the shifted clock (the run was lost to the restart; the files most at risk were run).
+
+### Still open
+
+Listed in this round, not built:
+
+- **FR-807:** dates taken from the UTC day (decision 37).
+- **FR-808:** the capture card's "today" ignores the project's time zone.
+- **FR-809:** the Audit log has no "locked" view of its own, and Capture's keeps its queue. Build 22 closes both when projects are locked after the 10 minutes; an ordinary lock cannot reach them today, because it is asked from the Library screen.
+- **FR-810:** on the import screens you can switch project without the address changing. So after the 10 minutes those two screens close whenever the library has any encrypted project, even if they were showing one that is not.
+- **FR-806, FR-811:** three more tests that can fail on a busy machine.
+- **Under FR-798:** if the same library is opened twice at the same instant, its lock file can be missing for up to 30 seconds.
+- **Under FR-795:** a lock asked from the Library screen while the folder is gone is not learned by a reader open in another window until the library is back; an opening that hangs during the automatic reopen shows the "cannot be found" notice, not the "not answering" one.
+- **Under FR-803:** an unlocked encrypted project whose record is damaged while the library is open loses its search results at a rebuild until the library is opened again.
+- **FR-692, FR-702:** as in part 21. **Held until GitHub's runs can be read:** FR-708, FR-714, FR-716, FR-742.
+
+**Decisions that are yours:**
+
+35. **(From part 21, now built.)** Unlocked encrypted projects when the library's folder goes: (a) lock at once, (b) stay unlocked for a limited time, (c) never lock for a lost folder. **Build 22 has (b) with 10 minutes.** Is (b) right, and is 10 the right number?
+37. **Which day does a date mean?** Where the app writes "the day it happened" (a consent withdrawn, the label of a file you added), it takes the day in UTC, so in the evening in US Central it is a day ahead. The choices: (a) your computer's day; (b) the project's time zone where one is set, else your computer's; (c) leave it as UTC and say so. The rest of the app already does (b), and I recommend (b). Records already written keep the date they have unless you want them corrected.
+
+Waiting for you, as before:
+
+1. **GitHub:** green or red from the Actions page for builds 18 to 22, and your word about `main`. "Merge build 22 to main when green" covers all five.
+2. Decisions 35 and 37 above, 36 (part 21), 32 to 34 (part 20).
+3. **Which part of Phase 2 comes first.** I recommend "capture more, and on a schedule".
+4. **Saving a certificate out of the app** (part 18).
+5. Your checks of the Mac builds (parts 17 to 22), the two decisions of part 15.
+6. **The work branches on GitHub** (`held/r22-…`): build 22 contains all of them, so they are no longer needed. I leave them unless you say to delete them.
