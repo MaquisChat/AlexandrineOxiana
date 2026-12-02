@@ -46,6 +46,14 @@ describe("unlockProjectWithKey (R796 ruling 16)", () => {
     expect(await unlocksOf(p.id)).toBe(unlocks + 1);
   });
 
+  it("R801 (ruling 30, keys review M2): the key.unlock entry of an unlock by a carried key says that no passphrase was entered", async () => {
+    const { p, keyId, carried } = await sealed();
+    await kit.repo.lockProject(p.id);
+    await kit.repo.unlockProjectWithKey(p.id, keyId, carried);
+    const unlocks = (await auditEvents(kit, kit.repo.getProject(p.id))).filter((e) => e.action === "key.unlock");
+    expect(unlocks.at(-1)!.details).toEqual({ keyCarriedOverReopen: true });
+  });
+
   it("after the library's repository is opened again (the reopen), the carried key unlocks it there", async () => {
     const { p, keyId, carried } = await sealed();
     kit.ring.clear();
