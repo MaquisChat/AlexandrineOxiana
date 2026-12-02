@@ -4,8 +4,8 @@
  * unreadable, and then every capture, import, change and export in the project is refused
  * (governance fails closed). The rules' answers say so, so the screens can say it too.
  *
- * - `GET /projects/:id/governance` → `{ yaml, sha256, violations, ...GovernanceReadability }` for
- *   the file as it is.
+ * - `GET /projects/:id/governance` → `{ yaml, sha256, violations, timeZone, ...GovernanceReadability }` for
+ *   the file as it is (`timeZone`: the project's, null when none is set; FR-808).
  * - `PUT /projects/:id/governance` → `{ violations, loosened, sha256, ...GovernanceReadability }` for
  *   the text just saved (a saved text is always readable; its warnings may not be empty).
  */

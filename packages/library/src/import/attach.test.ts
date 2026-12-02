@@ -21,7 +21,7 @@ import { HttpClient, lookupContextFor } from "../lookup/index.js";
 import { parseReviewFile, REVIEW_FILE, type ReviewEntry } from "../repo/review.js";
 import { kindFor, mimeFor, openLine } from "../repo/io.js";
 import type { Repo } from "../repo/repo.js";
-import { projectDataKey } from "../repo/repo.js";
+import { projectDataKey, setProjectTimeZone } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
@@ -416,6 +416,57 @@ describe("attachFiles: drop on the library", () => {
 });
 
 describe("attachFiles: drop onto a source", () => {
+  // FR-807: the label in an added original's file name ("<kind> added YYYY-MM-DD HHMM") is when it was added as the
+  // researcher reads it (`eventStamp`): the repository's clock, in the project's time zone when set, else the computer's.
+  for (const c of [
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-03 2000" },
+    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, stamp: "2026-12-04 0800" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", stamp: "2026-12-04 1500" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, stamp: "2027-03-14 0159" },
+  ]) {
+    it(`FR-807: ${c.what} labels the added original "image added ${c.stamp}"`, async () => {
+      const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => new Date(c.at), tz: c.tz });
+      const a = createAttach({ repo: r, http });
+      const { project: p } = await r.createProject({ name: "Zone", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
+      if (c.zone) await setProjectTimeZone(r, p.id, c.zone);
+      const [made] = await a.attachFiles(p.id, [await put("slides.pdf", await slidesPdf())]);
+      const out = await a.attachFiles(p.id, [await put("figure 1.png", tinyPng())], { toSourceId: made!.sourceId! });
+      expect(out[0]).toMatchObject({ outcome: "attached" });
+      const added = (await r.getSource(p.id, made!.sourceId!)).assets.find((x) => x.mime === "image/png")!;
+      expect(added.path.slice(added.path.lastIndexOf("/") + 1)).toMatch(new RegExp(` - image added ${c.stamp}\\.png$`, "u"));
+    });
+  }
+
+  it("FR-807: a new source's capture instant and its folder's date come from the repository's clock (one reading), not the real one", async () => {
+    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago; the real clock is elsewhere
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => new Date(at), tz: "America/Chicago" });
+    const a = createAttach({ repo: r, http });
+    const { project: p } = await r.createProject({ name: "Clock", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
+    const [made] = await a.attachFiles(p.id, [await put("slides.pdf", await slidesPdf())]);
+    const sf = await r.getSource(p.id, made!.sourceId!);
+    expect(sf.source.provenance.capturedAt).toBe(at);
+    const parts = sf.assets[0]!.path.split("/");
+    const folder = parts[parts.indexOf("Sources") + 1]!;
+    expect(folder).toMatch(/^2026-12-03 /u);
+  });
+
+  it("FR-807: on the night the clocks go back, the repeated hour gives the same label; the second file's name takes \" (2)\"", async () => {
+    let now = new Date("2026-11-01T06:30:00.000Z"); // 01:30 CDT in Chicago
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => now, tz: "America/Chicago" });
+    const a = createAttach({ repo: r, http });
+    const { project: p } = await r.createProject({ name: "Fall back", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
+    const [made] = await a.attachFiles(p.id, [await put("slides.pdf", await slidesPdf())]);
+    const one = await put("one.pdf", await buildPdf({ title: "One", lines: ["One"] }));
+    const two = await put("two.pdf", await buildPdf({ title: "Two", lines: ["Two"] }));
+    expect((await a.attachFiles(p.id, [one], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
+    now = new Date("2026-11-01T07:30:00.000Z"); // 01:30 CST, an hour later
+    expect((await a.attachFiles(p.id, [two], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
+    const names = (await r.getSource(p.id, made!.sourceId!)).assets.map((x) => x.path.slice(x.path.lastIndexOf("/") + 1)).filter((n) => n.includes(" added "));
+    expect(names).toHaveLength(2);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0130.pdf"))).toHaveLength(1);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0130 (2).pdf"))).toHaveLength(1);
+  });
+
   it("adds the file as an original of that source (metadata unchanged); the same file again is a duplicate", async () => {
     const p = await project();
     crossref().intercept({ path: `/works/${FIXTURE_DOI}`, method: "GET" }).reply(200, fixture("crossref-work.json"), JSON_HEADERS).times(1);

@@ -24,7 +24,7 @@ import { createLibrary, openLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import { decryptBytes } from "../../repo/io.js";
 import type { Repo } from "../../repo/repo.js";
-import { importChange, projectCollectionsAndTags, projectDataKey } from "../../repo/repo.js";
+import { importChange, projectCollectionsAndTags, projectDataKey, setProjectTimeZone } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { BatchRefusedError, DISK_FULL_NOTE, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
@@ -2853,6 +2853,60 @@ describe("FR-A21 (R392): the progress tells the truth about the total", () => {
       const seen = await events(await bulk.startBatch(p.id, synthetic(3, { at: 0, total: bad })));
       expect(seen.at(-1)!.done).toBe(3);
       for (const e of seen) expect(e.total).toBeUndefined();
+    });
+  }
+});
+
+// FR-807: an original a bulk import adds to an existing source (a merge), or a review merge moves to its target, is
+// labelled "<kind> added YYYY-MM-DD HHMM" when it was added as the researcher reads it (`eventStamp`): in the project's
+// time zone when one is set, else the computer's; never the UTC text of the change's instant.
+describe("FR-807: the label of an original added by a merge", () => {
+  const CASES = [
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-03 2000" },
+    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, stamp: "2026-12-04 0800" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", stamp: "2026-12-04 1500" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, stamp: "2027-03-14 0159" },
+  ];
+  /** A repository on this computer's zone and clock, its bulk import, and a project (set to `zone` when given). */
+  async function zoned(c: (typeof CASES)[number], gov: string) {
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: c.tz, clock: () => new Date(c.at), index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    const b = createBulkImport({ repo: r, http, index: handle });
+    const { project: p } = await r.createProject({ name: "Zone", governanceYaml: gov, encryption: { enabled: false } });
+    if (c.zone) await setProjectTimeZone(r, p.id, c.zone);
+    return { r, b, p };
+  }
+  const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+
+  it("a source a bulk import makes takes its capture instant from the repository's clock, not the real one", async () => {
+    const c = CASES[0]!;
+    const { r, b, p } = await zoned(c, GOV);
+    await (await b.startBatch(p.id, folderAdapter(await folderWith("zc", { "a.pdf": await workPdf("c") })))).done;
+    const ids = r.listSourceIds(p.id);
+    expect(ids).toHaveLength(1);
+    expect((await r.getSource(p.id, ids[0]!)).source.provenance.capturedAt).toBe(c.at);
+  });
+
+  for (const c of CASES) {
+    it(`a bulk import's merge, ${c.what}: "pdf added ${c.stamp}"`, async () => {
+      const { r, b, p } = await zoned(c, CROSSREF_GOV);
+      crossrefPersist();
+      const existing = await r.createSource(p.id, plainDraft(WORK_TITLE, { type: "other", identifiers: { doi: FIXTURE_DOI } }), [], { provenance: plainProvenance() });
+      const h = await b.startBatch(p.id, folderAdapter(await folderWith("zm", { "a.pdf": await workPdf("a") })));
+      expect((await h.done).counts.merged).toBe(1);
+      const [a] = (await r.getSource(p.id, existing.source.id)).assets;
+      expect(fileName(a!.path)).toMatch(new RegExp(` - pdf added ${c.stamp}\\.pdf$`, "u"));
+    });
+
+    it(`a review merge, ${c.what}: "pdf added ${c.stamp}"`, async () => {
+      const { r, b, p } = await zoned(c, GOV);
+      const h = await b.startBatch(p.id, folderAdapter(folder));
+      await h.done;
+      const [x, y] = await b.listReview(p.id, h.batchId);
+      const before = new Set((await r.getSource(p.id, x!.sourceId!)).assets.map((a) => a.id));
+      await b.decideReview(p.id, y!.id, { action: "merge", sourceId: x!.sourceId! });
+      const moved = (await r.getSource(p.id, x!.sourceId!)).assets.filter((a) => !before.has(a.id));
+      expect(moved).toHaveLength(1);
+      expect(fileName(moved[0]!.path)).toMatch(new RegExp(` - ${moved[0]!.kind} added ${c.stamp}\\.[a-z0-9]+$`, "u"));
     });
   }
 });

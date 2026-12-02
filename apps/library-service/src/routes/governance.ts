@@ -163,8 +163,10 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
         : file === "unopenable"
           ? { readable: false, issues: [GOVERNANCE_UNOPENABLE_ISSUE], warnings: [], notes: [] }
           : governanceReadability(yaml, state.roots);
-    const unmet = readability.readable ? unmetRules(yaml, s.repo.getProject(projectId).encryption.enabled) : [];
-    return { yaml, sha256, violations, ...readability, unmet };
+    const project = s.repo.getProject(projectId);
+    const unmet = readability.readable ? unmetRules(yaml, project.encryption.enabled) : [];
+    // FR-808: the project's time zone (null: none) comes with the rules, so the capture card reads them in it.
+    return { yaml, sha256, violations, ...readability, unmet, timeZone: project.timeZone ?? null };
   });
 
   app.put("/projects/:id/governance", async (req) => {

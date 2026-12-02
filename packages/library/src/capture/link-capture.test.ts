@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "n
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { HELD_SECRET_NOTE, REQUIRED_FIELDS, type AuditEvent, type SourceFile } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { IndexHandle } from "../index/db.js";
@@ -13,6 +13,7 @@ import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords } from "../job-journal.js";
 import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
+import { setProjectTimeZone } from "../repo/repo.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient, WorkerUnavailableError, devWorkerPython, startWorker } from "../worker-client.js";
@@ -236,6 +237,45 @@ describe("captureUrl", () => {
     expect(base(snaps[1]!.path)).toMatch(/platform-metadata \d{4}-\d{2}-\d{2} \d{4}\.json$/);
     expect(fileOf(sf, "video")).toHaveLength(1);
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
+  });
+
+  // FR-807: a refreshed snapshot's label ("platform-metadata YYYY-MM-DD HHMM") is when it was taken as the researcher
+  // reads it (`eventStamp`): in the project's time zone when one is set, else the computer's; never the UTC text.
+  for (const c of [
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-03 2000" },
+    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, stamp: "2026-12-04 0800" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", stamp: "2026-12-04 1500" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, stamp: "2027-03-14 0159" },
+  ]) {
+    it(`FR-807: ${c.what} labels a refreshed snapshot "platform-metadata ${c.stamp}"`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(c.at) });
+      onTestFinished(() => void vi.useRealTimers());
+      const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: c.tz, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+      const cap = createLinkCapture({ repo: r, worker: new WorkerClient({ repo: r, worker, index: { db: handle.db }, pollMs: 5 }), index: handle });
+      const { project: p } = await r.createProject({ name: "Zone", governanceYaml: GOV, encryption: { enabled: false } });
+      if (c.zone) await setProjectTimeZone(r, p.id, c.zone);
+      const first = await cap.captureUrl(p.id, YT, { transcribe: false });
+      expect(await cap.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed" });
+      const snaps = fileOf(await r.getSource(p.id, first.sourceId!), "platform-metadata");
+      expect(snaps).toHaveLength(2);
+      // The stored instant stays the UTC text it is.
+      expect(snaps[1]!.metadata?.capturedAt).toBe(c.at);
+      expect(base(snaps[1]!.path)).toMatch(new RegExp(` - platform-metadata ${c.stamp}\\.json$`, "u"));
+    });
+  }
+
+  it("FR-807: a capture and a refreshed snapshot take their instant and their label from the repository's clock, one reading each", async () => {
+    let now = new Date("2026-12-04T02:00:00.000Z"); // the real clock is elsewhere
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: "America/Chicago", clock: () => now, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    const cap = createLinkCapture({ repo: r, worker: new WorkerClient({ repo: r, worker, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    const { project: p } = await r.createProject({ name: "Clock", governanceYaml: GOV, encryption: { enabled: false } });
+    const first = await cap.captureUrl(p.id, YT, { transcribe: false });
+    expect((await r.getSource(p.id, first.sourceId!)).source.provenance.capturedAt).toBe("2026-12-04T02:00:00.000Z");
+    now = new Date("2026-12-04T03:15:00.000Z");
+    expect(await cap.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed" });
+    const snaps = fileOf(await r.getSource(p.id, first.sourceId!), "platform-metadata");
+    expect(snaps[1]!.metadata?.capturedAt).toBe("2026-12-04T03:15:00.000Z");
+    expect(base(snaps[1]!.path)).toMatch(/ - platform-metadata 2026-12-03 2115\.json$/u);
   });
 
   it("finds duplicates without an index by reading the project's sources", async () => {

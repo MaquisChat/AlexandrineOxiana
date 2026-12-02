@@ -8,7 +8,7 @@ import { decryptBytes, readMaybe } from "./io.js";
 import { loadPseudonyms, nextParticipantCode } from "./pseudonyms.js";
 import { flagIfWithdrawn, linkedParticipants } from "./withdrawn.js";
 import * as fsp from "node:fs/promises";
-import { encName } from "@ao/core";
+import { encName, eventDay } from "@ao/core";
 import type { ProjectJson } from "./state.js";
 import { editSource, readSourceFile, storeRequest } from "./sources.js";
 import type { ProjectState, RepoCore } from "./state.js";
@@ -453,7 +453,7 @@ export async function withdrawConsent(
           cause: { kind: "consent-withdrawal", consentIds: [c.id] },
           fields: {},
           reasons: [
-            `Consent from participant ${p?.code ?? "(unknown)"} (scope: ${c.scope}) was withdrawn on ${tx.at.slice(0, 10)}${why}. ` +
+            `Consent from participant ${p?.code ?? "(unknown)"} (scope: ${c.scope}) was withdrawn on ${eventDay(tx.at, tx.state.project, core.tz)}${why}. ` +
               "Decide whether this source may still be kept or used; nothing has been deleted.",
           ],
         });

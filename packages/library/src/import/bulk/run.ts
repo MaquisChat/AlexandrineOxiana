@@ -77,6 +77,7 @@ import {
   type PendingProxy,
   type SourceDraft,
   type SourceFile,
+  eventStamp,
 } from "@ao/core";
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractMetadata } from "../../extract/index.js";
@@ -101,6 +102,7 @@ import {
   type Repo,
   projectDateZone,
   repoClock,
+  repoTz,
   recoveryPendingProjects,
 } from "../../repo/repo.js";
 import { activeTemp } from "../../tmp-registry.js";
@@ -1979,7 +1981,7 @@ class Run {
       importBatchId: this.rec.id,
       ...(legalBasis ? { legalBasis } : {}),
       externalKeys: { ...(item.externalKeys ?? {}), [ITEM_KEY]: itemKeyHash(this.rec.secret!, item.key) },
-    });
+    }, repoClock(this.repo)());
   }
 
   private async create(
@@ -2693,7 +2695,7 @@ class Run {
   private async addFiles(ops: Parameters<Parameters<typeof importChange>[3]>[0], cur: SourceFile, inputs: SourceInputFile[]): Promise<Asset[]> {
     const have = new Set(cur.assets.map((a) => a.sha256));
     const added: Asset[] = [];
-    const label = `${ops.tx.at.slice(0, 16).replace("T", " ").replace(":", "")}`;
+    const label = eventStamp(ops.tx.at, ops.tx.state.project, repoTz(this.repo)); // as the researcher reads it (FR-807)
     for (const f of inputs) {
       // FR-780 (R715): inside the change: given up only once a stop was asked and the file gave nothing for SOURCE_STALL_MS.
       const stop = ops.tx.sourceStop();

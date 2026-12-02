@@ -519,7 +519,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     const review = reviews.get(pointer);
     if (!review || !src) return null;
     placed.add(pointer);
-    return <FieldCheck key={`check-${pointer}`} review={review} label={label} value={valueAt(src, pointer)} readOnly={readOnly} onConfirm={confirm} />;
+    return <FieldCheck key={`check-${pointer}`} review={review} label={label} value={valueAt(src, pointer)} readOnly={readOnly} onConfirm={confirm} timeZone={file?.timeZone} />;
   };
 
   return (

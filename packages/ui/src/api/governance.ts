@@ -54,6 +54,8 @@ export interface GovernanceFile extends GovernanceReadability {
   yaml: string;
   sha256: string;
   violations: Violation[];
+  /** FR-808: the project's time zone (null: none set), in which the protocol's dates are read; absent from an older service. */
+  timeZone?: string | null;
 }
 
 /** The answer to a save; its readability is that of the text just saved (R379 FR-A18). */
@@ -305,7 +307,8 @@ export function governanceApi(client: ApiClient) {
 
     participants: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ participants: Participant[]; complete: boolean; likelyPairs?: LikelyPair[] }>("GET", `${p(projectId)}/participants`, o),
     sessions: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ sessions: Session[]; complete: boolean }>("GET", `${p(projectId)}/sessions`, o),
-    consents: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ consents: ConsentRecord[]; complete: boolean }>("GET", `${p(projectId)}/consents`, o),
+    /** `timeZone`: the project's time zone, if one is set (a withdrawal's day is read in it, FR-807). */
+    consents: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ consents: ConsentRecord[]; complete: boolean; timeZone?: string | null }>("GET", `${p(projectId)}/consents`, o),
     /** Without a code the service gives the next `P-NNN`. */
     createParticipant: (projectId: string, body: { code?: string; details?: Record<string, string>; legalBasis?: string }) =>
       r<Participant>("POST", `${p(projectId)}/participants`, { body }),

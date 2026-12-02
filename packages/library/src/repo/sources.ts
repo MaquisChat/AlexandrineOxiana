@@ -11,6 +11,7 @@ import {
   SourceDraft,
   SourceFile,
   encName,
+  eventDay,
   newId,
   originalFileName,
   primary,
@@ -23,6 +24,7 @@ import {
   type Availability,
   type FieldEvidence,
   type FieldVerification,
+  type Project,
   type PendingProxy,
 } from "@ao/core";
 import { GovernanceViolationError, ImmutableProvenanceError, NotFoundError } from "./errors.js";
@@ -390,8 +392,9 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   }
 }
 
-function folderDate(d: SourceDraft, p: Provenance): string {
-  if (!d.issued) return p.capturedAt.slice(0, 10);
+/** The folder's date: the issued date, else the day of the capture as the researcher reads it (FR-807, `eventDay`). */
+function folderDate(d: SourceDraft, p: Provenance, project: Project, computerZone: string): string {
+  if (!d.issued) return eventDay(p.capturedAt, project, computerZone);
   return FULL_DATE_TYPES.has(d.type) ? d.issued : d.issued.slice(0, 4);
 }
 
@@ -576,7 +579,7 @@ async function writeNewSource(
     // R773 I2: a lone given or family name of the source's own participants takes their code first.
     title = pseudonymize(title, text, codes.filter((c): c is string => c !== undefined));
   }
-  const folderBase = sourceFolderName({ dateOrYear: folderDate(draft, provenance), primaryCreator: creator, shortTitle: title, shortId: short });
+  const folderBase = sourceFolderName({ dateOrYear: folderDate(draft, provenance, st.project, core.tz), primaryCreator: creator, shortTitle: title, shortId: short });
   const sourcesDir = `${st.rel}/Sources`;
   // A cached listing is fine only if the folder did not change since (mtime); the name chosen
   // is checked on disk once more.

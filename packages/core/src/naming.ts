@@ -2,7 +2,10 @@
  * Human-readable, cross-platform file naming (spec 4.2, 4.4).
  * Platform-neutral: no node: imports.
  */
+import { formatModified } from "./dates.js";
 import { scrubNames } from "./participant-names.js";
+
+export { formatModified };
 
 export interface NamingTemplates {
   /** Placeholders: {date} {creator} {title} {id}. */
@@ -103,21 +106,6 @@ export function originalFileName(
   const budget = MAX_BASE_NAME_BYTES - byteLength(`.${safeExt}`);
   const source = sanitizeSegment(stem, Math.max(budget, 16));
   return `${render(templates.originalFile, { source })}.${safeExt}`;
-}
-
-/** `YYYY-MM-DD HHmm` in `tz` (the researcher's), as dated file names write it. */
-export function formatModified(date: Date, tz?: string): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    ...(tz ? { timeZone: tz } : {}),
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}${get("minute")}`;
 }
 
 export function derivedFileName(

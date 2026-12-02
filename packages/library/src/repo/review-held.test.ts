@@ -32,7 +32,7 @@ import {
   type HeldFileFacts,
 } from "./review.js";
 import { SimulatedCrash, seams, type CrashPoint } from "./testing.js";
-import { addCapturedOriginal } from "./repo.js";
+import { addCapturedOriginal, setProjectTimeZone } from "./repo.js";
 import { runMutation } from "./mutate.js";
 import { REVIEW_FILE } from "./review.js";
 import { FIND_REASON_TEXT, HELD_FILE_LOOKS_RIGHT_TEXT, HELD_FILE_REVIEW_TEXT } from "@ao/shared";
@@ -712,4 +712,24 @@ describe("R347 c: the label of a used file (in its file's name, `<source> - <lab
     expect(await labelAfterUse(facts().acquired)).toMatch(/ - free copy \d{4}-\d{2}-\d{2}\.pdf$/u);
     expect(await labelAfterUse({ method: "library_access", ...window_, address: "https://ezproxy.lib.example.edu/x.pdf" })).toMatch(/ - library copy \d{4}-\d{2}-\d{2}\.pdf$/u);
   });
+
+  // FR-807: the date in the label is the day the file was used as the researcher reads it (`eventDay`): in the
+  // project's time zone when one is set, else the computer's; never the UTC day of the change's instant.
+  for (const c of [
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
+    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+  ]) {
+    it(`FR-807: ${c.what} names the free copy by ${c.day}`, async () => {
+      kit.clock.now = new Date(c.at);
+      await kit.reopen({ tz: c.tz });
+      const w = await world();
+      if (c.zone) await setProjectTimeZone(kit.repo, w.p.id, c.zone);
+      const r = await holdMismatchedFile(coreOf(), w.p.id, { entry: needsCheck(w, "looks-right"), sourceId: w.sourceId, fromPath: w.pdf, facts: facts(LOOKS_RIGHT) });
+      await resolveHeldFile(coreOf(), w.p.id, r.reviewId, "attach");
+      const a = (await kit.repo.getSource(w.p.id, w.sourceId)).assets.find((x) => x.role === "original")!;
+      expect(a.path.slice(a.path.lastIndexOf("/") + 1)).toMatch(new RegExp(` - free copy ${c.day}\\.pdf$`, "u"));
+    });
+  }
 });

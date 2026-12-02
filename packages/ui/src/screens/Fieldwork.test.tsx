@@ -245,23 +245,31 @@ describe("Fieldwork", () => {
     expect(within(c).queryByRole("button", { name: "Withdraw consent of P-001" })).toBeNull();
   });
 
-  // FR-710 (a product fault, for a ruling; not mended): the screen shows a withdrawal's date as its UTC day
-  // (Fieldwork.tsx, `c.withdrawn.at.slice(0, 10)`). A consent withdrawn at 20:00 on 3 December in Chicago reads
-  // "Withdrawn on 2026-12-04" on that researcher's screen.
-  it.fails("FR-710: a withdrawal is dated by the computer's day, not UTC's (Chicago, 20:00 local)", async () => {
-    const zone = process.env.TZ;
-    process.env.TZ = "America/Chicago";
-    onTestFinished(() => {
-      if (zone === undefined) delete process.env.TZ;
-      else process.env.TZ = zone;
+  // FR-710, FR-807: the screen dates a withdrawal by the day it means (`eventDay`): in the project's time zone when one
+  // is set (the consents' read says it), else the computer's; never the UTC day of the stored instant.
+  for (const c of [
+    { what: "a withdrawal is dated by the computer's day, not UTC's (Chicago, 20:00 local)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
+    { what: "the computer's day (Auckland, 08:00 local)", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
+    { what: "the project's day (Chicago computer, Auckland project)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+    { what: "the computer's day at the spring change (Chicago, 01:59:57 local)", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+    { what: "a project zone that names no zone counts as unset (Chicago)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Mars/Olympus", day: "2026-12-03" },
+  ]) {
+    it(`FR-710: ${c.what}`, async () => {
+      const zone = process.env.TZ;
+      process.env.TZ = c.tz;
+      onTestFinished(() => {
+        if (zone === undefined) delete process.env.TZ;
+        else process.env.TZ = zone;
+      });
+      const p = id();
+      db.participants.push({ id: p, code: "P-001", consentIds: [] });
+      db.consents.push({ id: id(), participantId: p, scope: "audio", date: "2026-03-14", withdrawn: { at: c.at } });
+      server.use(http.get(P("/consents"), () => HttpResponse.json({ consents: db.consents, complete: true, timeZone: c.zone })));
+      render(<Fieldwork api={makeApi()} projectId={PID} />);
+      const strong = await screen.findByText((_, el) => el?.tagName === "STRONG" && /^Withdrawn on /.test(el.textContent ?? ""));
+      expect(strong.textContent).toBe(`Withdrawn on ${c.day}`);
     });
-    const p = id();
-    db.participants.push({ id: p, code: "P-001", consentIds: [] });
-    db.consents.push({ id: id(), participantId: p, scope: "audio", date: "2026-03-14", withdrawn: { at: "2026-12-04T02:00:00.000Z" } });
-    render(<Fieldwork api={makeApi()} projectId={PID} />);
-    const strong = await screen.findByText((_, el) => el?.tagName === "STRONG" && /^Withdrawn on /.test(el.textContent ?? ""));
-    expect(strong.textContent).toBe("Withdrawn on 2026-12-03");
-  });
+  }
 
   it("a form that was detached before is offered for re-attaching, only after a confirmation (R119 carry-over)", async () => {
     const pid0 = id();

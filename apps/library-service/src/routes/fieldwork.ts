@@ -31,6 +31,8 @@ export function registerFieldwork(app: FastifyInstance, ctx: Ctx): void {
       const s = state.requireSession();
       const projectId = projectParam(ctx, req);
       const fw = await s.repo.getFieldwork(projectId);
+      // FR-807: the consents' read says the project's time zone (null: none), in which the screen dates a withdrawal.
+      if (kind === "consents") return { consents: fw.consents, complete: fw.complete, timeZone: s.repo.getProject(projectId).timeZone ?? null };
       if (kind !== "participants") return { [kind]: fw[kind], complete: fw.complete };
       // FR-677: the likely pairs (names that fold alike), said only while the identifying fields can be read; computed
       // here on each read, kept and logged nowhere.

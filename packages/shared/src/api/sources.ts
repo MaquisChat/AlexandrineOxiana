@@ -72,6 +72,8 @@ export interface LinkedFileView {
 export interface SourceRecordExtras {
   /** Every field that has a verification or evidence, sorted by field. */
   fields: FieldReview[];
+  /** FR-807: the project's time zone (null: none set), in which a field's evidence is dated; absent from an older service. */
+  timeZone?: string | null;
 }
 
 // ---- verification and background work of a source (Task 47) ----

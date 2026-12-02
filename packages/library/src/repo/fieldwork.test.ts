@@ -20,7 +20,7 @@ import { openRepo } from "./repo.js";
 import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../protocol-docs.js";
 import { seams } from "./seams.js";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, type Repo } from "./index.js";
-import { projectReviewEntries } from "./repo.js";
+import { projectReviewEntries, setProjectTimeZone } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
 const FAST = 2 ** 10;
@@ -194,28 +194,37 @@ describe("consent withdrawal (R97)", () => {
     await expect(repo.withdrawConsent(pid, c.id)).rejects.toBeInstanceOf(InvalidInputError);
   });
 
-  // FR-710 (a product fault, for a ruling; not mended): the review's sentence dates the withdrawal by its UTC day
-  // (fieldwork.ts, `tx.at.slice(0, 10)`), where every other date of a project is read in the project's zone, else the
-  // computer's (R17, `dateRuleZone`). At 20:00 on 3 December in Chicago it says "withdrawn on 2026-12-04".
-  it.fails("FR-710: the review's sentence dates a withdrawal by the computer's day, not UTC's (Chicago, 20:00 local)", async () => {
-    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago
-    const t2 = await mkdtemp(join(tmpdir(), "ao-fieldwork-zone-"));
-    const lib2 = await createLibrary(join(t2, "Lib"), "Lib", { ...mkDeps(), clock: () => new Date(at), appConfigDir: join(t2, "config") });
-    onTestFinished(async () => {
-      await lib2.close();
-      await rm(t2, { recursive: true, force: true });
+  // FR-710, FR-807: the review's sentence dates the withdrawal by the day it means (`eventDay`): in the project's time
+  // zone when one is set, else the computer's (R160 as amended), never the UTC day of the stored instant.
+  for (const c of [
+    { what: "the computer's day, not UTC's (Chicago, 20:00 local)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
+    { what: "the computer's day (Auckland, 08:00 local)", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
+    { what: "the project's day (Chicago computer, Auckland project)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+    { what: "the computer's day at the spring change (Chicago, 01:59:57 local)", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+  ]) {
+    it(`FR-710: the review's sentence dates a withdrawal by ${c.what}`, async () => {
+      const at = c.at;
+      const t2 = await mkdtemp(join(tmpdir(), "ao-fieldwork-zone-"));
+      const lib2 = await createLibrary(join(t2, "Lib"), "Lib", { ...mkDeps(), clock: () => new Date(at), appConfigDir: join(t2, "config") });
+      onTestFinished(async () => {
+        await lib2.close();
+        await rm(t2, { recursive: true, force: true });
+      });
+      const r2 = await openTestRepo(lib2, ring, { clock: () => new Date(at), tz: c.tz, actor: "tester", scryptN: FAST });
+      const p2 = (await r2.createProject({ name: "Field", governanceYaml: IDENT_PLAIN_GOV, encryption: { enabled: false } })).project.id;
+      if (c.zone) await setProjectTimeZone(r2, p2, c.zone);
+      const p = await r2.createParticipant(p2, {});
+      const cr = await r2.createConsent(p2, { participantId: p.id, scope: "audio", date: "2026-03-14" });
+      const s = await r2.createSource(p2, draft(), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+      await r2.linkSourceToFieldwork(p2, s.source.id, { participantIds: [p.id] });
+      const withdrawn = await r2.withdrawConsent(p2, cr.id);
+      // The stored instant stays the UTC text it is.
+      expect(withdrawn.consent.withdrawn?.at).toBe(at);
+      const review = (await projectReviewEntries(r2, p2)).filter((e) => e.status === "pending");
+      expect(review).toHaveLength(1);
+      expect(review[0]!.reasons.join(" ")).toContain(`was withdrawn on ${c.day}.`);
     });
-    const r2 = await openTestRepo(lib2, ring, { clock: () => new Date(at), tz: "America/Chicago", actor: "tester", scryptN: FAST });
-    const p2 = (await r2.createProject({ name: "Field", governanceYaml: IDENT_PLAIN_GOV, encryption: { enabled: false } })).project.id;
-    const p = await r2.createParticipant(p2, {});
-    const c = await r2.createConsent(p2, { participantId: p.id, scope: "audio", date: "2026-03-14" });
-    const s = await r2.createSource(p2, draft(), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
-    await r2.linkSourceToFieldwork(p2, s.source.id, { participantIds: [p.id] });
-    await r2.withdrawConsent(p2, c.id);
-    const review = (await projectReviewEntries(r2, p2)).filter((e) => e.status === "pending");
-    expect(review).toHaveLength(1);
-    expect(review[0]!.reasons.join(" ")).toContain("was withdrawn on 2026-12-03.");
-  });
+  }
 });
 
 describe("fieldwork deletion only when nothing links to it", () => {

@@ -6,7 +6,7 @@
  * is a cache of this file; for encrypted projects it holds only field names and statuses.
  */
 import { auditedReasonIn } from "./audit-reasons.js";
-import { REQUIRED_FIELDS, newId, type AcquiredFrom, type Asset } from "@ao/core";
+import { REQUIRED_FIELDS, eventDay, newId, type AcquiredFrom, type Asset } from "@ao/core";
 import { FIND_HELD_MAX as SHARED_FIND_HELD_MAX, FIND_REASON_TEXT, HELD_FILE_REVIEW_TEXT, heldFileReviewText } from "@ao/shared";
 import { appendFindLinesInTx, findStateCounts, mendFindQueueTail, readFindQueue } from "../find/queue-store.js";
 import { FIND_QUEUE_OPS, type FindEntry } from "../find/types.js";
@@ -788,7 +788,7 @@ export async function resolveHeldFile(core: RepoCore, projectId: string, reviewI
           ext: kind,
           mime: mimeFor(kind),
           // R347 c: a free copy fetched in the app's own window is a "fetched copy" (no service gave it).
-          label: `${method === "library_access" ? "library copy" : e.heldFile.acquired.via === "sign-in-window" ? "fetched copy" : "free copy"} ${tx.at.slice(0, 10)}`,
+          label: `${method === "library_access" ? "library copy" : e.heldFile.acquired.via === "sign-in-window" ? "fetched copy" : "free copy"} ${eventDay(tx.at, tx.state.project, core.tz)}`,
           acquired: { ...e.heldFile.acquired, check: checkOf(e.heldFile) },
         });
         await tx.trash(rel);

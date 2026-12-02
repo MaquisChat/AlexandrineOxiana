@@ -15,6 +15,7 @@ import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { decryptBytes } from "../repo/io.js";
+import { setProjectTimeZone } from "../repo/repo.js";
 import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient, WorkerToolError } from "../worker-client.js";
 import { AcknowledgementRequiredError, plainReason, toolMissingReason } from "./errors.js";
@@ -362,6 +363,35 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     // unchanged on the next run
     expect((await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false })).edited).toBe(0);
   });
+
+  // FR-807: an edited post's new snapshot is labelled "platform-metadata YYYY-MM-DD HHMM" when it was taken as the
+  // researcher reads it (`eventStamp`): in the project's time zone when one is set, else the computer's; never UTC.
+  for (const c of [
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-03 2000" },
+    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, stamp: "2026-12-04 0800" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", stamp: "2026-12-04 1500" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, stamp: "2027-03-14 0159" },
+  ]) {
+    it(`FR-807: ${c.what} labels an edited post's snapshot "platform-metadata ${c.stamp}"`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(c.at) });
+      onTestFinished(() => void vi.useRealTimers());
+      const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: c.tz, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+      const cap = createLinkCapture({ repo: r, worker: new WorkerClient({ repo: r, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {} });
+      const { project: p } = await r.createProject({ name: "Zone", governanceYaml: GOV, encryption: { enabled: false } });
+      if (c.zone) await setProjectTimeZone(r, p.id, c.zone);
+      await cap.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+      const target = ttId(6);
+      const prof = synthetic();
+      await setProfile({ ...prof, items: prof.items.map((it) => (it.id === target ? { ...it, caption: "Evening dance at the old market (edited)\n#dance" } : it)) });
+      expect(await cap.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ edited: 1 });
+      const sf = (await Promise.all(r.listSourceIds(p.id).map((id) => r.getSource(p.id, id)))).find((x) => x.source.identifiers.platformPostId === target)!;
+      const metas = sf.assets.filter((a) => a.kind === "platform-metadata");
+      expect(metas).toHaveLength(2);
+      // The stored instant stays the UTC text it is.
+      expect(metas[1]!.metadata?.capturedAt).toBe(c.at);
+      expect(metas[1]!.path.slice(metas[1]!.path.lastIndexOf("/") + 1)).toMatch(new RegExp(` - platform-metadata ${c.stamp}\\.json$`, "u"));
+    });
+  }
 
   it("FR-106: a caption that looks edited but whose post cannot be fetched is counted as not checked, in the report and the audit", async () => {
     const p = await project();

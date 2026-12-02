@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { server, serviceError, SOURCE_FILE, STYLES, testApi, TOKEN, url, useMockService } from "../test/service";
 import {
   FIELD_CREATORS_UNVERIFIED,
@@ -800,4 +800,34 @@ describe("SourceDetail: how a file was got (F18b; R340 e)", () => {
     const parts = file("userinfo").querySelectorAll(".ao-source__acquired [dir=auto]");
     expect([...parts].map((p) => p.textContent)).toEqual(["ezproxy.example.edu:8443", `Nov ${new Date(AT).getDate()}, 2026`]);
   });
+});
+
+// FR-807: the evidence popover's "recorded <day>" is the day as the researcher reads it (`eventDay`): in the project's
+// time zone when one is set (the source record says it), else the computer's; never the UTC day of the instant.
+describe("FR-807: the day a field's evidence was recorded", () => {
+  for (const c of [
+    { what: "a Chicago computer, evidence at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
+    { what: "an Auckland computer, evidence at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+    // The project's day differs from both the UTC day and the computer's: the zone comes from the source record.
+    { what: "a Chicago computer at 06:00 on 3 December, the project set to Pacific/Auckland", at: "2026-12-03T12:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+  ]) {
+    it(`${c.what}: "recorded ${c.day}"`, async () => {
+      const zone = process.env.TZ;
+      process.env.TZ = c.tz;
+      onTestFinished(() => {
+        if (zone === undefined) delete process.env.TZ;
+        else process.env.TZ = zone;
+      });
+      const title = { ...FIELD_TITLE_VERIFIED, evidence: [{ ...FIELD_TITLE_VERIFIED.evidence[0]!, at: c.at }] };
+      // An answer without the field (a stand-in) counts as none set.
+      server.use(...sourceHandlers(withFields([title], c.zone ? { timeZone: c.zone } : {})));
+      const user = userEvent.setup();
+      render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
+      await user.click(await screen.findByRole("button", { name: "Title: Verified" }));
+      const list = await screen.findByRole("list", { name: "Evidence for Title" });
+      expect(list.textContent).toContain(`, recorded ${c.day}:`);
+    });
+  }
 });
