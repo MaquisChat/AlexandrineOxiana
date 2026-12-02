@@ -205,3 +205,29 @@ Implementer of the fix round (a fresh one), worktree `.claude/worktrees/kg-3b`, 
 - Typecheck: `@ao/library`, `@ao/library-service`, `@ao/ui` and `@ao/cli` are clean.
 - Not run: `repo/lock-mid-read.test.ts` (about 1,300 to 2,000 s; left for the coordinator's full run).
 - The non-root runs used `setpriv` as `nobody`, in a private HOME folder that I made and then removed.
+
+## The old copy of a move (second look S1)
+
+Commit 61401d4 (on c390032, branch `r22-e-engine`, not pushed).
+
+**What changed.** `packages/library/src/repo/state.ts:151` (`readProjectRecord`): when `project.json` is missing and the library's top `MOVED.json` is a file (the mark by which `openLibraryInternal`, `library.ts:292`, opens it read-only as "moved"), the folder is `none` — not a project, not said — as at e793996. The import of `MOVED_MARKER` is at `state.ts:20`. A `project.json` that exists and is torn, not JSON, of the wrong shape, empty or a folder is still read and said, also in an old copy. Outside an old copy the missing-record rule is unchanged. The one rule is shared, so the opening, the index rebuild, "Check library" and `damagedProjectFolders` all follow it.
+
+**Tests** (`packages/library/src/repo/damaged-project.test.ts`, describe at :453):
+- :478. A whole move (`executeMove`), a note added to the old `Projects/Field/Sources`, `deleteOldCopy`, then the old root opened. The test checks that it is read-only/"moved", that there is no `project-record-damaged`/`-unreadable` warning, and that the note is untouched. It failed first, with `project-record-damaged` for `Projects/Field`.
+- :497. A deletion cut short, built by hand, because the deletion has no crash seam (`moveSeams.unreadableDir` only fails the scan, before anything is deleted). The state is the top `MOVED.json` plus `Projects/Field/Sources/` with no `project.json`, governance or audit. The test checks the same things and that the folder is unchanged. It failed first, the same way.
+- :514. Guard: a torn `project.json` in an old copy is still said. It passed before and after, as a guard should.
+- Guard: the existing ordinary-library "missing" case (the `it.each(DAMAGES)` test) still passes, unchanged.
+
+**Other things the app leaves behind.**
+- A split's `deleteOldCopy` keeps a moved project's own `MOVED.json` while anything of that folder is left (`move.ts`, `removeMarker` only when nothing is left). So `projectMovedAway` keeps skipping such a folder; this is seen by reading the code only.
+- Not checked: the destination of a move interrupted while copying (read-only "move-incomplete"). It could hold a project folder with `Sources/` whose `project.json` is not yet copied. That folder would still be called damaged there.
+
+**Runs** (each in the foreground, nice 10):
+- library `damaged-project`: 19 passed, 1 skipped (as root)
+- `move`: 170/170
+- `repo/repo`: 63/63
+- `reconnect`: 61/61
+- typecheck: clean
+- library-service `damaged-project`: 1 passed, 1 skipped
+
+`git status --short` is empty.

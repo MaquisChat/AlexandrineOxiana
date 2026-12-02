@@ -125,3 +125,98 @@ One Important (FR-796). FR-800, FR-801 and FR-802 hold under probe and mutation.
 - A permission-denied start: this machine runs as root.
 - A kill between a retry's success and the `container-read` flush: read, not run.
 - The 20 runs of the FR-801 test beside another file.
+
+## Second look (51dbd0f..f5ceae0, seven commits)
+
+### Verdict: READY
+
+Nothing Critical or Important. Three Minors, none blocking. Every probe and mutation was removed or restored; `git status --short` is empty.
+
+### Point by point
+
+**1. I1 (FR-796): fixed.**
+- My probe, run again: the researcher chose a work, the store refused it, and the rules were mended. The row now comes back `{"state":"choose"}` with 2 candidates, no `chosen`, no `match`, no reason and no source. Before the fix it held the earlier choice and match.
+- The same probe opened the project while the rules still refused: the audit grew by 0 bytes and the row stayed `failed`.
+- `freshAttemptDrops` (runner.ts:235) is the base `retry` drop list, moved word for word (e793996 :2583-2586, removed by the diff). I checked the 18-row table against that code row by row and every row agrees.
+  - One row needs a word of explanation. "A person chosen… drops `morePeople`" is not retry's doing: retry keeps `morePeople` when the person chosen is among the entry's people. The store's own fitting removes it. The test's comment says so, and the "Try again" rows pass on the base logic, so the row is honest.
+  - The row "a work added, known by its chosen id alone" (`chosen` dropped, so it is no longer an added work) is also the base's own behaviour.
+- `wakeSettings` on the helper. A probe made rows rest "switched off" by the real paths the base can produce:
+  - a typed line: only `typed`;
+  - a person chosen (`chosen` A5003 among `people`): kept whole by `keepChosen`;
+  - a work added (`work` W1000, `candidates` [W1000], `parentId`): kept by `keepCandidates`.
+  - In each, the helper removes nothing that the base's short list kept, so nothing changes for those rows. `choosePerson` and `asAuthor` both drop `candidates`, `match`, `duplicateOf` and `elsewhere` on their own, so a person's row cannot carry them either.
+  - The 5 table rows that differ are written into the queue by hand, not produced by a flow.
+
+**2. Minor 1: fixed.**
+- The wake runs beside the opening (:2898). The test with held settings shows the copy part, the lookup and the judging of resting rows all at work while the wake waits.
+- What changes for the person with the new debug note: nothing that matters.
+  - At the base there was no wake at all. In the first version of this batch, an error in the wake stopped the whole opening.
+  - Now the refused row simply stays as it was, and "Try again" still works on it.
+  - Errors at the level of the project (a lock, a recovery, read-only) still go through `projectLevel`.
+- The note carries only `err.name` (`errName`), like its neighbour at :2918. The log-fields guard covers the service; `log-fields.test.ts` passed 13 of 13.
+
+**3. Minor 2: fixed.**
+- `wouldRefuse` (repo.ts:1045) calls `decide` with `unauditedDeny = true` and no refuse hook. It writes nothing; an allowed decision is never audited in `decide`.
+- A governance file that cannot be read gives `cfgError`, which leads to a deny with no audit, so the row is not woken. Before that point, `lookupContextFor` already returns no policy and the wake returns early.
+- The test with a hand-edited `atRest: required` passes: the audit, the queue, the events and the requests are all unchanged.
+
+**4. Minor 3 (FR-800): fixed.**
+- `containerRead` is called only at the end of each reader that runs through, after the zip listing (scan.ts:361), refman, Calibre, local Zotero and the Web scan.
+- Every failure path in those five readers yields its failure and then `return`s before that call. I checked each `yield fail(...)` and `unreadable` yield in zotero-web.ts, zotero-local.ts, calibre.ts, refman.ts and scan.ts. A retry that fails again therefore keeps its new `failed` line.
+- Mutations:
+  - the zip call removed: the empty-archive test and the archive-inside-archive test both fail;
+  - the Web call removed: the new zotero-sync test fails ("a sync whose scan failed, resumed with nothing changed since… the scan's failure is not given again").
+- The kill-before-flush test passed before the fix. It is a guard for what I could only read in the first review, and that is honest.
+
+**5. FR-805: fixed, and the mend is better than mine.**
+- Probes with 40 subfolders, each listed 150 ms late. Before the fix means watch.ts at 51dbd0f.
+
+  | Case | Before the fix | With the fix |
+  |---|---|---|
+  | One file during the listing | `cameIn 0`, `gone 1`, register `gone` | `cameIn 1`, `in-library` |
+  | A rename during the listing (r.pdf → s.pdf) | `s.pdf:gone` | `s.pdf:in-library` |
+  | A file replaced by another of the same name | `r.pdf:changed`, as it should be | the same |
+  | A file in a subfolder not yet listed | `in-library` | the same |
+
+- The rename probe also failed the file's afterEach check, which counts mutations of the watched folder. That was my probe's own untracked `fsp.rename`, not the engine.
+- The fix round's 5 tests:
+  - with `walk?.found.add(rel)` commented out, "one file" and "30 files into 10" fail;
+  - the "deleted again" test and the two guards pass with or without the fix, as the report says;
+  - the mass-gone guard runs with events switched off, so it guards only the plain case. With events on, a truly removed file never gets a reading, so it is still counted missing. Checked by reading `readOne`: a failed `lstat` leads to `removeRec`, not `setRec`.
+- `watch.test.ts`, whole file, three runs:
+  - run 1: 148 of 149, after the container restart under load (cold transform 25 s). The failure was "a file written in 3 chunks…", which hit its own 30 s limit.
+  - runs 2 and 3: 149 of 149.
+  - That test alone: passed.
+
+**6. The start-up line: holds.**
+- The text, word for word: `The library service could not start: {kind}[ {code}]. If you ask for help, give this code.` (startup-token.ts:301).
+- `plain_reason` (service.rs:167) takes it, because it begins with "…could not start:".
+- `scrub_paths` leaves it whole: it has no quotes, and no word begins with `/`, `~/`, `X:\` or `\\`.
+- A failure with a sentence of the service's own is unchanged: a kind line, then the sentence.
+- Launch check D, by reading: its stand-in writes "will not start: …" and it does not run `main.ts`, so it is unaffected.
+
+**7. Nothing broken.** Each file was run alone at `nice -n 10`:
+
+| Test file | Result |
+|---|---|
+| runner | 350 / 350 |
+| bulk | 127 / 127 |
+| zotero-sync | 83 / 83 |
+| zotero-web | 99 / 99 |
+| zotero-local | 85 / 85 |
+| refman | 148 / 148 |
+| watch | 149 / 149 ×2 (and 148 / 149 once, above) |
+| main | 19 / 19 |
+| startup-token | 34 / 34 |
+| log-fields | 13 / 13 |
+| zotero-test-switches | 3 / 3 |
+
+### Minors
+1. **An untimed real-timer test.** `watch.test.ts` "a file written in 3 chunks is imported once…" (:340) runs on real timers with a 30 s limit. It failed once on a cold, loaded run. This batch did not change it, and it passes alone and in the two other runs. It is uncertain by construction, as FR-801's test was; list it with the other real-timer tests.
+2. **Three superseding calls are untested.** The `containerRead` calls in refman (refman.ts:489), Calibre (calibre.ts:246) and local Zotero (zotero-local.ts:630) have no test of an EMPTY container. Their tests have items under the container, which supersede the line anyway, so removing these calls would fail no test. A one-line read each; low risk.
+3. **The FR-805 "deleted again" test is not tied to the fix.** It passes with or without the fix, so it does not prove the gone note is DEFERRED to the next listing. Acceptable as stated in the report.
+
+### Not checked
+- A real Mac or a run of the Tauri shell (`plain_reason` and `scrub_paths` were read, not run).
+- Launch check D was not run.
+- Typechecks were not run by me.
