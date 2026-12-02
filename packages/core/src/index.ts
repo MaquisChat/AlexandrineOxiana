@@ -31,6 +31,7 @@ export {
   withCollisionSuffix,
 } from "./naming.js";
 export type { NamingTemplates } from "./naming.js";
+export { dayIn, eventDay, eventStamp } from "./dates.js";
 export { creatorNameTexts, identityKey, likelyPairs, mapKeys, nameForms } from "./participant-names.js";
 export type { CreatorName, NameForm } from "./participant-names.js";
 
