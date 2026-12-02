@@ -294,14 +294,23 @@ function ownStartSentence(err: unknown): string | undefined {
 }
 
 /**
- * FR-802 (R775, R786): what the service writes on its error stream when it cannot start — what a log line may carry,
- * the error's kind and its code (`errorLogFields`), then, where it has one, the service's own fixed sentence (the token
- * replaced all the same). A raw message from Node or a library (which can name a folder, a file or an address) is never
- * written. Each line begins with START_FAILED; the shell shows the last one.
+ * R798 (FR-802): the fixed sentence for a failed start that has no sentence of the service's own, with the error's kind
+ * and its code as `errorLogFields` gives them (e.g. "Error ENOTDIR", or "NotALibraryError" with no code): nothing else
+ * of the error.
+ */
+export const startHelpCode = (kind: string, code?: string): string => `The library service could not start. If you ask for help, give this code: ${kind}${code ? ` ${code}` : ""}.`;
+
+/**
+ * FR-802 (R775, R786, R798): what the service writes on its error stream when it cannot start — only what a log line
+ * may carry, the error's kind and its code (`errorLogFields`). Where the failure has the service's own fixed sentence:
+ * a line with the kind (and code), then that sentence (the token replaced all the same), each beginning with
+ * START_FAILED (the shell shows the last). Otherwise the one fixed sentence `startHelpCode`. A raw message from Node or
+ * a library (which can name a folder, a file or an address) is never written.
  */
 export function startupFailureText(err: unknown, token: string | undefined): string {
   const f = errorLogFields(err);
   const code = f.errCode ?? f.errno;
   const own = ownStartSentence(err);
-  return `${START_FAILED} ${f.err}${code ? ` (${code})` : ""}.\n${own === undefined ? "" : `${START_FAILED} ${startupErrorMessage(own, token)}\n`}`;
+  if (own === undefined) return `${startHelpCode(f.err, code)}\n`;
+  return `${START_FAILED} ${f.err}${code ? ` (${code})` : ""}.\n${START_FAILED} ${startupErrorMessage(own, token)}\n`;
 }

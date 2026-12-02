@@ -332,9 +332,9 @@ describe("this computer's identity cannot be read (Task 68, ruling 2)", () => {
   }, 60_000);
 });
 
-// FR-802 (R775, R786): what the service writes on its error stream when it cannot start is what a log line may carry
-// (the error's kind and code) and, where it has one, the service's own fixed sentence — never a raw message from Node or
-// a library. The desktop shell shows the LAST line that begins "The library service could not start:" (service.rs,
+// FR-802 (R775, R786, R798): what the service writes on its error stream when it cannot start is what a log line may
+// carry (the error's kind and code) and, where it has one, the service's own fixed sentence — never a raw message from
+// Node or a library. With no sentence of its own, one fixed sentence gives the kind and code (R798). The desktop shell shows the LAST line that begins "The library service could not start:" (service.rs,
 // `plain_reason`), so that line is read here as the shell reads it.
 describe("FR-802: a failed start on the error stream", () => {
   const PREFIX = "The library service could not start:";
@@ -350,8 +350,16 @@ describe("FR-802: a failed start on the error stream", () => {
     expect(r.err()).not.toContain(tmp);
     expect(r.err()).not.toContain("a file in the way");
     expect(r.err()).not.toMatch(/not a directory|mkdir|open|\[a folder\]/iu);
-    expect(shown(r.err())).toBe(`${PREFIX} Error (ENOTDIR).`);
-    expect(r.err()).toBe(`${PREFIX} Error (ENOTDIR).\n`);
+    // R798 (FR-802): no sentence of the service's own: the fixed sentence with the error's kind and code, word for word.
+    expect(r.err()).toBe("The library service could not start. If you ask for help, give this code: Error ENOTDIR.\n");
+  }, 60_000);
+
+  it("a library folder that is not a library (AO_LIBRARY, a development run): the fixed sentence with its kind alone, no path", async () => {
+    const notLib = join(tmp, "not a library here");
+    await writeFile(notLib, "a file, not a library");
+    const r = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_LIBRARY: notLib }), stdin: `${TOKEN}\n` });
+    expect((await r.exit).code).not.toBe(0);
+    expect(r.err()).toBe("The library service could not start. If you ask for help, give this code: NotALibraryError.\n");
   }, 60_000);
 
   it("the port asked for is taken: its kind and code, not the address", async () => {
@@ -367,7 +375,7 @@ describe("FR-802: a failed start on the error stream", () => {
       expect(code).not.toBe(0);
       expect(r.err()).not.toContain(String(port));
       expect(r.err()).not.toMatch(/127\.0\.0\.1|address already in use|listen/iu);
-      expect(shown(r.err())).toBe(`${PREFIX} Error (EADDRINUSE).`);
+      expect(r.err()).toBe("The library service could not start. If you ask for help, give this code: Error EADDRINUSE.\n");
     } finally {
       await new Promise<void>((res) => held.close(() => res()));
     }

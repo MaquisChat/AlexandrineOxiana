@@ -404,18 +404,18 @@ describe("startupFailureText (FR-802)", () => {
     }
     throw new Error("nothing was thrown");
   };
-  it("a system error: its kind and code only — no path, no system text", () => {
+  it("a system error: the fixed sentence with its kind and code only (R798) — no path, no system text", () => {
     const err = Object.assign(new Error("ENOTDIR: not a directory, mkdir '/Users/maria santos/Library/Application Support/x'"), { code: "ENOTDIR" });
-    expect(startupFailureText(err, undefined)).toBe(`${START_FAILED} Error (ENOTDIR).\n`);
+    expect(startupFailureText(err, undefined)).toBe("The library service could not start. If you ask for help, give this code: Error ENOTDIR.\n");
   });
   it("an error of a library with its own code: its kind and code; a message of another kind is never written", () => {
     class LibraryLockedSomewhere extends Error {
       override name = "LibraryLockedSomewhere";
       code = "LOCKED";
     }
-    expect(startupFailureText(new LibraryLockedSomewhere("The library /Volumes/Field Notes/Lib is open on maria-macbook"), undefined)).toBe(`${START_FAILED} LibraryLockedSomewhere (LOCKED).\n`);
-    expect(startupFailureText(new TypeError("Cannot read properties of undefined (reading '/home/r/secret')"), undefined)).toBe(`${START_FAILED} TypeError.\n`);
-    expect(startupFailureText("a string thrown, /home/r/x", undefined)).toBe(`${START_FAILED} Error.\n`);
+    expect(startupFailureText(new LibraryLockedSomewhere("The library /Volumes/Field Notes/Lib is open on maria-macbook"), undefined)).toBe("The library service could not start. If you ask for help, give this code: LibraryLockedSomewhere LOCKED.\n");
+    expect(startupFailureText(new TypeError("Cannot read properties of undefined (reading '/home/r/secret')"), undefined)).toBe("The library service could not start. If you ask for help, give this code: TypeError.\n");
+    expect(startupFailureText("a string thrown, /home/r/x", undefined)).toBe("The library service could not start. If you ask for help, give this code: Error.\n");
   });
   it("the service's own refusals: the kind, then the sentence (the shell shows the last line); the token replaced all the same", () => {
     expect(startupFailureText(new StartupTokenError(`not ${TOKEN}`), TOKEN)).toBe(`${START_FAILED} StartupTokenError.\n${START_FAILED} not [token]\n`);
@@ -435,8 +435,8 @@ describe("startupFailureText (FR-802)", () => {
     }
   });
   it("an own sentence's words in an error of another kind, or with anything added, are not the service's own", () => {
-    expect(startupFailureText(new TypeError("AO_SERVICE_PORT must be a port number"), undefined)).toBe(`${START_FAILED} TypeError.\n`);
-    expect(startupFailureText(new Error("AO_SERVICE_PORT must be a port number /home/r"), undefined)).toBe(`${START_FAILED} Error.\n`);
+    expect(startupFailureText(new TypeError("AO_SERVICE_PORT must be a port number"), undefined)).toBe("The library service could not start. If you ask for help, give this code: TypeError.\n");
+    expect(startupFailureText(new Error("AO_SERVICE_PORT must be a port number /home/r"), undefined)).toBe("The library service could not start. If you ask for help, give this code: Error.\n");
     expect(startupFailureText(Object.assign(new Error("AO_SERVICE_PORT must be a port number"), { code: "EACCES" }), undefined)).toBe(`${START_FAILED} Error (EACCES).\n${START_FAILED} AO_SERVICE_PORT must be a port number\n`);
   });
 });
