@@ -7,7 +7,7 @@ import type { WatchedFolderFilesResponse, WatchedFolderSummary } from "@ao/share
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse, type JsonBodyType } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { watchedFoldersApi, watchedFoldersHref } from "../api/watchedFolders";
 import { fakeShell, type FakeShell } from "../test/desktopShell";
 import { CURRENT_RW, hang, libraryHandlers, PROJECTS, server, serviceError, SOURCE_FILE, sseAttempts, STYLES, testApi, testClient, url, useMockService } from "../test/service";
@@ -1263,6 +1263,42 @@ describe("WatchedFolders", () => {
       }
       r.unmount();
     }
+  });
+
+  // Fourth fix round, Minor 7: the lock forgets the project's collections (read with its key) too. Seen after an unlock whose
+  // own read of them has not answered yet: the add dialog offers none of the old ones.
+  it("FR-795: projectsLocked forgets the project's collections as well", async () => {
+    useService([folder()]);
+    server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: [{ ...PROJECTS.projects[0]!, encrypted: true }] })));
+    const user = userEvent.setup();
+    fake.shell!.pickWatchFolder.mockResolvedValue({ grantId: G1, name: "Scans" });
+    show();
+    expect(await screen.findByRole("region", { name: "Fieldwork scans" })).toBeTruthy();
+    await waitFor(() => expect(events.open()).toBe(true));
+    // The collections were read at load ("Interviews").
+    await user.click(screen.getByRole("button", { name: "Add a folder…" }));
+    expect(within(await screen.findByRole("dialog", { name: "Add a watched folder" })).getByRole("option", { name: "Interviews" })).toBeTruthy();
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await act(async () => {
+      events.push("source.wait", { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } });
+    });
+    expect(await screen.findByRole("heading", { name: "Dissertation is locked" })).toBeTruthy();
+    // Unlocked again; the collections' read after it is held unanswered.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    server.use(
+      http.post(url("/projects/p1/unlock"), () => HttpResponse.json({ unlocked: true })),
+      http.get(url("/projects/p1/collections"), async () => {
+        await held;
+        return HttpResponse.json({ collections: [] });
+      }),
+    );
+    await user.type(screen.getByLabelText("Passphrase or recovery code"), "secret words");
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    await user.click(await screen.findByRole("button", { name: "Add a folder…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add a watched folder" });
+    expect(within(dialog).queryByRole("option", { name: "Interviews" })).toBeNull();
   });
 
   it("a 423 answering an act shows the project as locked", async () => {

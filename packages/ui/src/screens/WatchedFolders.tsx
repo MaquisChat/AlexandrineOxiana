@@ -311,6 +311,8 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
     setLists(() => ({}));
     foldersRef.current = [];
     setFolders(undefined);
+    // FR-795 (fourth fix round, Minor 7): the collections are read with the project's key: forgotten too.
+    setCollections([]);
   }, [setDialog, setLists]);
   const markLockedRef = useRef(markLocked);
   markLockedRef.current = markLocked;
