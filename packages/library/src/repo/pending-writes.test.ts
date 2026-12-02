@@ -161,6 +161,22 @@ describe("pending writes (R27)", () => {
     await add(repo, pid, "After");
   });
 
+  it("R798 4: a resolve in a project whose record file is damaged while the library is open is refused, as it was: nothing is appended into its folder", async () => {
+    const { repo, pid } = await uncommittedOnReopen();
+    const [pw] = await repo.pendingWrites();
+    const before = (await audit(repo, pid)).length;
+    const record = join(lib.root, repo.getProject(pid).folder, "project.json");
+    // Of the wrong shape with its id kept (a torn one makes the marker unreadable as this project's: refused before).
+    const rec = JSON.parse(await readFile(record, "utf8")) as { project: Record<string, unknown> };
+    rec.project.name = 42;
+    await writeFile(record, JSON.stringify(rec));
+    await expect(repo.resolvePendingWrite(pw!.txn, "roll-back")).rejects.toThrow(/project\.json/);
+    const after = await audit(repo, pid);
+    expect(after.filter((e) => e.action === "txn.resolve")).toEqual([]);
+    expect(after.length).toBe(before);
+    expect(await markers()).toHaveLength(1);
+  });
+
   it("a rollback step that fails keeps the marker and records nothing", async () => {
     const { repo, pid } = await uncommittedOnReopen();
     const [pw] = await repo.pendingWrites();
