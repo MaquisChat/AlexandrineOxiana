@@ -228,12 +228,17 @@ describe("FR-815 (R817): a lock of another device is stale by time only when the
 });
 
 describe("R819: the times that are not one clock's, and the holder named", () => {
-  /** The probe's and the lock file's modification times as the file system reports them. */
-  const stampTimes = (probe: number, lock: number) =>
+  /**
+   * The probe's, the lock file's and `library.json`'s modification times as the file system reports them (`library.json`
+   * by default as the probe's: a file system giving every file one time). A file that is not there stays not there.
+   */
+  const stampTimes = (probe: number, lock: number, meta: number = probe) =>
     vi.mocked(fsp.stat).mockImplementation((async (p: Parameters<typeof real.stat>[0]) => {
       const s = await real.stat(p);
-      return Object.assign(s, { mtimeMs: String(p) === lockFile() ? lock : probe });
+      const at = String(p) === lockFile() ? lock : String(p) === join(root, "library.json") ? meta : probe;
+      return Object.assign(s, { mtimeMs: at });
     }) as typeof fsp.stat);
+  const plantMeta = () => writeFile(join(root, "library.json"), "{}");
   const T = Date.parse("2026-12-02T10:00:00.000Z");
 
   it("I-1: a lock file stamped 2 h AFTER the probe (heartbeat 3 h old): not one clock, so the clock alone decides: taken over, as at the base", async () => {
@@ -255,6 +260,7 @@ describe("R819: the times that are not one clock's, and the holder named", () =>
   });
 
   it("Minor 1: equal times (a file system giving every file one time) cannot measure: taken over; a difference of 1 ms is written just now: refused", async () => {
+    await plantMeta(); // R821: library.json is there and, as every file, carries the one time
     for (const same of [0, T]) {
       await plantLock(holderA(now - 10 * MIN));
       stampTimes(same, same);
@@ -266,6 +272,32 @@ describe("R819: the times that are not one clock's, and the holder named", () =>
       expect(await acquireLock(root, mkDeps()), `${probe - lock}`).toEqual({ acquired: false, holder: holderA(now - 10 * MIN) });
     }
     expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("R821: a file system with 1 s times, a LIVE holder (clock behind) whose heartbeat fell in the probe's second, library.json older: refused, the lock as it was", async () => {
+    await plantMeta();
+    const raw = await plantLock(holderA(now - 10 * MIN));
+    stampTimes(T, T, T - 37_000);
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: false, holder: holderA(now - 10 * MIN) });
+    expect(await readFile(lockFile(), "utf8")).toBe(raw);
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("R821: an exact zero with library.json's time not to be had (absent, not a number, a read that fails): cannot be measured, taken over", async () => {
+    for (const how of ["absent", "NaN", "error"] as const) {
+      await rm(join(root, "library.json"), { force: true });
+      if (how !== "absent") await plantMeta();
+      await plantLock(holderA(now - 10 * MIN));
+      stampTimes(T, T, Number.NaN);
+      if (how === "error") {
+        vi.mocked(fsp.stat).mockImplementation((async (p: Parameters<typeof real.stat>[0]) => {
+          if (String(p) === join(root, "library.json")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          return Object.assign(await real.stat(p), { mtimeMs: T });
+        }) as typeof fsp.stat);
+      }
+      expect(await acquireLock(root, mkDeps()), how).toEqual({ acquired: true });
+      expect(await probeLeftovers(), how).toEqual([]);
+    }
   });
 
   /** Runs `act` just before the probe is made (after acquireLock's first read of the lock). */

@@ -73,9 +73,12 @@ const deadHere = (l: LockInfo, deps: Deps) => l.hostname === deps.hostname && !d
  * R819: under one clock the probe is stamped after the lock, so a lock stamped more than ONE_CLOCK_MS after the probe
  * (a FAT disk moved between time zones, a client stamping its own times) or at exactly the probe's time (a file system
  * giving every file one time) is not measured: the clock decides. Up to ONE_CLOCK_MS after is written just now (a
- * heartbeat between the probe and the stat, or a coarse time rounded up). A live holder gives an exact zero only when
- * its heartbeat and the probe fall into one tick of the stamping clock (a few milliseconds on most systems; 1 s or 2 s
- * on a file system with coarse times): that one attempt then follows the clock alone, as before FR-815 (accepted).
+ * heartbeat between the probe and the stat, or a coarse time rounded up). R821: an exact zero is told apart by the time
+ * of `library.json`, a file this opener did not just write. If it differs, the file system keeps real times and the
+ * holder's heartbeat fell into the probe's own tick (a few milliseconds on most systems; 1 s or 2 s on a file system with
+ * coarse times): a live holder, written just now. If it is the same time too (a file system giving every file one time,
+ * or library.json written in that same tick), or cannot be read (absent, an error, not a number), the time is not
+ * measured and that attempt follows the clock alone, as before FR-815.
  */
 /** R819: how much later than the probe a lock file of one clock may be stamped (see `writtenLongAgo`). */
 const ONE_CLOCK_MS = 2_000;
@@ -93,7 +96,13 @@ async function writtenLongAgo(root: string): Promise<boolean> {
     await fh.close();
     const made = (await stat(probe)).mtimeMs;
     const held = (await stat(lockPath(root))).mtimeMs;
-    if (!Number.isFinite(made) || !Number.isFinite(held) || made === held || held - made > ONE_CLOCK_MS) return true;
+    if (!Number.isFinite(made) || !Number.isFinite(held) || held - made > ONE_CLOCK_MS) return true;
+    if (made === held) {
+      // R821: a file the opener did not just write tells a ticking file system (a heartbeat in the probe's tick: live)
+      // from one giving every file one time (or no answer): then the clock decides.
+      const meta = await stat(join(root, "library.json")).then((s) => s.mtimeMs, () => Number.NaN);
+      return !Number.isFinite(meta) || meta === made;
+    }
     return made - held > STALE_MS;
   } catch {
     return true;
