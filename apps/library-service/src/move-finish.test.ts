@@ -270,7 +270,9 @@ describe("FR-755 (R578 (1)): opening the new place of an unfinished move finishe
   it("two openings at once finish it once", async () => {
     const { path, pid, dest } = await stoppedAfter("close-source");
     const [a, b] = await Promise.all([call({ method: "POST", url: "/libraries/open", body: { path: dest } }), call({ method: "POST", url: "/libraries/open", body: { path: dest } })]);
-    expect([a.status, b.status]).toEqual([200, 200]);
+    // FR-798 (R801 ruling 31): the later open supersedes the earlier, which is answered 409 OPEN_SUPERSEDED.
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect([a, b].find((r) => r.status === 409)!.json.error.code).toBe("OPEN_SUPERSEDED");
     expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
     await assertWholeAtNewPlace(path, pid, dest);
   });
