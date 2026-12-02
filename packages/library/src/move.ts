@@ -246,12 +246,12 @@ export const moveSeams: {
    * One write of the switch fails as on a full disk (once): the journal's write after step `after`, the marking of the
    * old copy's record as complete, or the removal of the journal (FR-755).
    */
-  fail?: { at: "journal"; after: SwitchStep } | { at: "mark-complete" } | { at: "unlink" } | { at: "split-mark"; afterFolders: number } | { at: "mark-old"; code: string };
+  fail?: { at: "journal"; after: SwitchStep } | { at: "mark-complete" } | { at: "unlink" } | { at: "split-mark"; afterFolders: number } | { at: "mark-old"; code: string } | { at: "moved-away-record" };
   /** deleteOldCopy of a split (FR-799): the process dies (once) before removing a moved backup, when `afterBackups` are removed. */
   crashInDelete?: { afterBackups: number };
 } = {};
 /** Throws the seam's simulated "no space left" once, when it names `at` (and `after`: the step, or how many moved folders a split has marked). */
-function failSeam(at: "journal" | "mark-complete" | "unlink" | "split-mark", after?: SwitchStep | number): void {
+function failSeam(at: "journal" | "mark-complete" | "unlink" | "split-mark" | "moved-away-record", after?: SwitchStep | number): void {
   const f = moveSeams.fail;
   if (!f || f.at !== at || (f.at === "journal" && f.after !== after) || (f.at === "split-mark" && f.afterFolders !== after)) return;
   moveSeams.fail = undefined;
@@ -1717,11 +1717,17 @@ export async function deleteOldCopy(
     const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length)) && rel in hashes.files;
     const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`)) || movedBackup(rel);
     // FR-799: before any moved backup is removed, the library that stayed is left a record of their names, for its next
-    // writable opening to forget them through its own writers. Without the record, none of them is removed (kept).
-    let backupsRecorded = false;
+    // writable opening to forget them through its own writers. Without the record (R799 1: it cannot be written), they are
+    // removed all the same, as before the record existed: the person asked for the old copy to be deleted, and that
+    // library's list then keeps their names, which nothing shows and a later backup of the same name replaces.
     if (rec.split) {
       const toRemove = Object.keys(hashes.files).filter(movedBackup).map((rel) => rel.slice("Backups/".length));
-      backupsRecorded = toRemove.length === 0 || (await recordMovedAwayBackups(root, toRemove).then(() => true, () => false));
+      if (toRemove.length > 0) {
+        await (async () => {
+          failSeam("moved-away-record");
+          await recordMovedAwayBackups(root, toRemove);
+        })().catch(() => {});
+      }
     }
     // Content that was never part of the verified move (added since, or never copied): never deleted,
     // and while any is left the old copy keeps its identity (library.json, MOVED.json) and stays read-only.
@@ -1760,10 +1766,6 @@ export async function deleteOldCopy(
         return;
       }
       if (rec.split && movedBackup(rel)) {
-        if (!backupsRecorded) {
-          kept.push(rel);
-          return;
-        }
         const crash = moveSeams.crashInDelete;
         if (crash && crash.afterBackups === removedBackups.length) {
           moveSeams.crashInDelete = undefined;

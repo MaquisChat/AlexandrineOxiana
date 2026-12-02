@@ -2588,6 +2588,34 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     }
   });
 
+  it("FR-799 (R799 1): when the record cannot be written (its name taken by a folder; a write that fails), the moved backups are deleted all the same, as before the record, with the same result; the remaining library's list keeps their names", async () => {
+    const results: Record<string, unknown> = {};
+    for (const how of ["written", "folder", "fails"] as const) {
+      const f = await fixture();
+      const made = await withBackups(f);
+      const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      if (how === "folder") await mkdir(recordAt(f.lib.root));
+      if (how === "fails") moveSeams.fail = { at: "moved-away-record" };
+      const manifestBefore = await manifestOf(f.lib.root);
+      const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+      results[how] = { filesDeleted: out.filesDeleted, kept: out.kept, warnings: out.warnings };
+      expect(out.kept, how).toEqual([]);
+      expect(await backupsOf(f.lib.root), how).toEqual(made.b);
+      if (how === "fails") expect(moveSeams.fail, how).toBeUndefined();
+      if (how !== "written") {
+        // No record: the books keep the moved backups' names, as before this record existed.
+        expect(await stat(recordAt(f.lib.root)).then((s) => s.isDirectory()).catch(() => null), how).toBe(how === "folder" ? true : null);
+        expect(await manifestOf(f.lib.root), how).toEqual(manifestBefore);
+      }
+      for (const l of open.splice(0)) await l.close();
+      await rm(join(tmp, "Src"), { recursive: true, force: true });
+      await rm(join(tmp, "Dest"), { recursive: true, force: true });
+      await rm(join(tmp, "config"), { recursive: true, force: true });
+    }
+    expect(results.folder).toEqual(results.written);
+    expect(results.fails).toEqual(results.written);
+  });
+
   it("FR-799: killed in the opening's pass after forgetting and before the record is removed: the next writable opening finishes it", async () => {
     const f = await fixture();
     const made = await withBackups(f);
