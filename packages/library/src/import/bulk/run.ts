@@ -125,6 +125,7 @@ import {
   unsavedStops,
   batchDirs,
   countOutcomes,
+  isUnderContainer,
   fileCounts,
   fileName,
   findBatch,
@@ -840,6 +841,21 @@ class Run {
    * by but tried again, once in this run (each leaves the set when it is taken up); one that fails again keeps its new line.
    */
   private readonly retry = new Set<string>();
+  /**
+   * FR-800 (R781): at the end of a whole scan, each container whose `failed` line was to be tried again in this run
+   * (`isUnderContainer`: an archive, a whole export or library, the Zotero Web scan) and that did not fail again — the
+   * scan did not yield it, and yielded or passed by items under it — gets a `container-read` line (written with the run's
+   * next change), which supersedes its failure for the counts, the report, the record and the screen alike. One that
+   * failed again has its new `failed` line instead; one the scan gave nothing under (gone, or emptied) keeps its failure.
+   */
+  private containersRead(seen: ReadonlySet<string>, passed: ReadonlySet<string>): void {
+    for (const key of [...this.retry]) {
+      const under = (k: string) => isUnderContainer(key, k);
+      if (![...seen].some(under) && ![...passed].some(under)) continue;
+      this.retry.delete(key);
+      this.latest.set(key, this.queue({ key, outcome: "container-read" }));
+    }
+  }
   /** Whether this run passes the item by: its line is in the journal and it is not a failed item to be tried again. */
   private passes(key: string): boolean {
     return this.latest.has(key) && !this.retry.has(key);
@@ -1214,6 +1230,8 @@ class Run {
           await sleepTurn();
         }
         if (state !== "paused") {
+          // FR-800: the whole scan was read (no cancel, no pause): containers read on their retry are failures no more.
+          if (!this.cancelled) this.containersRead(seenKeys, passedBy);
           await this.flush();
           await this.clearRestored();
           if (this.cancelled) state = "cancelled";
