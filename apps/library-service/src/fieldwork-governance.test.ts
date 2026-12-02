@@ -262,6 +262,19 @@ describe("retention (spec 6.3(5))", () => {
     // The other two reads are as they were.
     expect((await call({ url: `/projects/${pid}/sessions` })).json).toEqual({ sessions: [], complete: true });
   });
+
+  it("FR-808: the rules' read says the project's time zone (null: none), so the capture card reads today in it", async () => {
+    const before = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(before.timeZone).toBeNull();
+    await call({ method: "PUT", url: `/projects/${pid}/time-zone`, body: { timeZone: "Pacific/Auckland" } });
+    const after = (await call({ url: `/projects/${pid}/governance` })).json;
+    expect(after.timeZone).toBe("Pacific/Auckland");
+    // The rest of the answer is as it was.
+    const { timeZone: _a, ...restBefore } = before;
+    const { timeZone: _b, ...restAfter } = after;
+    expect(restAfter).toEqual(restBefore);
+    expect(Object.keys(restAfter).sort()).toEqual(["issues", "notes", "readable", "sha256", "unmet", "violations", "warnings", "yaml"]);
+  });
 });
 
 describe("researcher name (device setting, R84/R117 carry-over)", () => {

@@ -139,7 +139,10 @@ const protocolToday = (projectZone: string | null) => dayIn(new Date(), dateRule
 export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<{ yaml: string; sha256: string } | null>(null);
   const [text, setTextNow] = useState("");
-  /** FR-808: the project's time zone as the retention card last read it; the capture card reads "today" in it. */
+  /**
+   * FR-808: the project's time zone, as the rules' own read gave it (review I1: the card never has rules without the zone
+   * they are read in), or as the Retention part last saved it; the capture card reads "today" in it.
+   */
   const [projectZone, setProjectZone] = useState<string | null>(null);
   // What the cards show is parsed from `parseText`: at once for form edits, 300 ms after the last
   // keystroke in the raw editor (R117 I7: no full parse per keystroke of a large file).
@@ -183,6 +186,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       const g = await readWithin((signal) => api.getGovernance(projectId, { signal }), firstReadMs, outer);
       if (!reads.settled(outer)) return;
       setSaved({ yaml: g.yaml, sha256: g.sha256 });
+      setProjectZone(g.timeZone ?? null); // an answer without the field (an older service) counts as none set
       setText(g.yaml);
       setViolations(g.violations);
       setReadability(readabilityOf(g));
@@ -1290,9 +1294,6 @@ function Retention({ api, projectId, whyId, locked = false, onZone }: { api: Gov
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
-  // FR-808: the capture card reads "today" in the saved zone too.
-  const savedZone = zone?.saved ?? null;
-  useEffect(() => onZone?.(savedZone), [onZone, savedZone]);
   const [tzBusy, setTzBusy] = useState(false);
   const [tzSaved, setTzSaved] = useState(false);
   const [tzError, setTzError] = useState<string | null>(null);
@@ -1327,6 +1328,7 @@ function Retention({ api, projectId, whyId, locked = false, onZone }: { api: Gov
       const r = await api.setTimeZone(pid, wanted);
       if (!current.current.live || current.current.projectId !== pid) return; // a stale answer
       setZone({ saved: r.timeZone, input: r.timeZone ?? "" });
+      onZone?.(r.timeZone); // FR-808: the capture card follows a zone saved here at once (its read is not the card's source)
       setTzSaved(true);
       load();
     } catch (err) {

@@ -54,6 +54,8 @@ export interface GovernanceFile extends GovernanceReadability {
   yaml: string;
   sha256: string;
   violations: Violation[];
+  /** FR-808: the project's time zone (null: none set), in which the protocol's dates are read; absent from an older service. */
+  timeZone?: string | null;
 }
 
 /** The answer to a save; its readability is that of the text just saved (R379 FR-A18). */

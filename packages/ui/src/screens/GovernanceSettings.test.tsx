@@ -1676,7 +1676,8 @@ describe("FR-710, FR-808: the protocol's dates on the capture card", () => {
         if (zone === undefined) delete process.env.TZ;
         else process.env.TZ = zone;
       });
-      serve({ yaml: `protocol:\n  number: IRB-2026-114\n  expires: "${c.expires}"\n` });
+      // Review I1: the zone comes with the rules (an answer without the field, a stand-in, counts as none set).
+      serveZoned(c.expires, c.zone);
       server.use(http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, timeZone: c.zone, due: [] })));
       render(<GovernanceSettings api={makeApi()} projectId={PID} />);
       await loaded();
@@ -1686,4 +1687,69 @@ describe("FR-710, FR-808: the protocol's dates on the capture card", () => {
       else expect(card("Capture methods").textContent).not.toContain("it expired on");
     });
   }
+
+  /** The rules, with the project's zone in the same answer (`zone` null: the field is left out, as a stand-in does). */
+  function serveZoned(expires: string, zone: string | null) {
+    serve({ yaml: `protocol:\n  number: IRB-2026-114\n  expires: "${expires}"\n` });
+    server.use(http.get(url(`/projects/${PID}/governance`), () => HttpResponse.json({ yaml: `protocol:\n  number: IRB-2026-114\n  expires: "${expires}"\n`, sha256: SHA, violations: [], ...(zone ? { timeZone: zone } : {}) })));
+  }
+  function chicagoAt(at: string) {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/Chicago";
+    vi.setSystemTime(new Date(at));
+    onTestFinished(() => {
+      vi.useRealTimers();
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    });
+  }
+
+  // Review I1: the Retention part's read is not the card's source. A Chicago computer at 20:00 on 3 December, the project
+  // set to Pacific/Auckland (4 December there), a protocol that expired on 3 December: the engine refuses every capture.
+  for (const c of [
+    {
+      what: "never answers",
+      handler: () =>
+        new Promise<Response>((resolve) => {
+          // Held back for the whole test, released when it ends.
+          onTestFinished(() => resolve(HttpResponse.json({ destroyAfter: null, timeZone: "Pacific/Auckland", due: [] })));
+        }),
+    },
+    { what: "answers 500", handler: () => HttpResponse.json({ error: { code: "INTERNAL", message: "Something went wrong." } }, { status: 500 }) },
+  ]) {
+    it(`I1: the card reads the zone that came with the rules when the Retention part's read ${c.what}`, async () => {
+      chicagoAt("2026-12-04T02:00:00.000Z");
+      serveZoned("2026-12-03", "Pacific/Auckland");
+      server.use(http.get(url(`/projects/${PID}/retention`), c.handler));
+      const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      onTestFinished(() => view.unmount());
+      await loaded();
+      const text = card("Capture methods").textContent;
+      expect(text).toContain(EXPIRED("2026-12-03"));
+      expect(text).not.toContain("Nothing else under these rules.");
+    });
+  }
+
+  it("I1: a zone saved in the Retention part changes the card at once", async () => {
+    chicagoAt("2026-12-04T02:00:00.000Z");
+    serveZoned("2026-12-03", null);
+    let stored: string | null = null;
+    server.use(
+      http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, timeZone: stored, due: [] })),
+      http.put(url(`/projects/${PID}/time-zone`), async ({ request }) => {
+        stored = ((await request.json()) as { timeZone: string | null }).timeZone;
+        return HttpResponse.json({ timeZone: stored });
+      }),
+    );
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    await screen.findByText("Nothing is due for destruction.");
+    expect(card("Capture methods").textContent).not.toContain("it expired on");
+    const ret = card("Retention and destruction");
+    const field = within(ret).getByRole("textbox", { name: "The project's time zone (protocol and retention dates)" });
+    const user = userEvent.setup();
+    await user.type(field, "Pacific/Auckland");
+    await user.click(within(ret).getByRole("button", { name: "Save time zone" }));
+    await waitFor(() => expect(card("Capture methods").textContent).toContain(EXPIRED("2026-12-03")));
+  });
 });
