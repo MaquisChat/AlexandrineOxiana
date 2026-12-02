@@ -1654,3 +1654,27 @@ describe("Automatic transcription, on the Governance screen (whole channels, Tas
     expect(box.checked).toBe(true);
   });
 });
+
+describe("FR-710: the protocol's dates on the capture card", () => {
+  // FR-710 (a product fault, for a ruling; not mended): the capture card's list of what a capture also needs reads
+  // "today" in this computer's zone (GovernanceSettings.tsx `localToday`), while the policy engine reads the protocol's
+  // dates in the project's time zone when one is set (R160, `dateRuleZone`). A project set to Pacific/Auckland, opened
+  // in Chicago at 20:00 on 3 December (15:00 on 4 December in Auckland), with a protocol that expired on 3 December:
+  // every capture is refused, and the card says "Nothing else under these rules."
+  it.fails("reads today in the project's time zone when one is set (Chicago computer, Auckland project)", async () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/Chicago";
+    vi.setSystemTime(new Date("2026-12-04T02:00:00.000Z"));
+    onTestFinished(() => {
+      vi.useRealTimers();
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    });
+    serve({ yaml: `protocol:\n  number: IRB-2026-114\n  expires: "2026-12-03"\n` });
+    server.use(http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, timeZone: "Pacific/Auckland", due: [] })));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    await screen.findByDisplayValue("Pacific/Auckland");
+    expect(card("Capture methods").textContent).toContain("A renewed protocol approval: it expired on 2026-12-03, and captures are refused until it is renewed.");
+  });
+});
