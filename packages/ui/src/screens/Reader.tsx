@@ -69,7 +69,7 @@ import type { AnnotationRecord, HighlightColourName, ReaderApi } from "../api/re
 import { AvailabilityMark } from "../components/AvailabilityMark";
 import { UserText } from "../components/UserText";
 import { inAppLink, libraryHref } from "../navigation";
-import { AnnotationList, annotationsInReadingOrder, AnswerDropped, ListBroughtUpToDate } from "../reader/AnnotationList";
+import { AnnotationList, annotationsInReadingOrder, AnswerDropped, ListBroughtUpToDate, NoteDraftKeeper } from "../reader/AnnotationList";
 import { HighlightLayer } from "../reader/HighlightLayer";
 import { MAX_RENDERED_PAGES, PdfPages, type TextContent, type ViewRotation } from "../reader/PdfPages";
 import { openPdf, toPdfOpenError, type PdfHandle, type PdfOpenError } from "../reader/pdfjs";
@@ -116,6 +116,9 @@ export function LibraryLink({ projectId }: { projectId?: string }) {
     </p>
   );
 }
+
+/** FR-795 (fix round, I2 ii): said in the failure view above the text of a note that was being written and not saved. */
+export const UNSAVED_NOTE = "The note you were writing was not saved. Copy it from here if you want to keep it.";
 
 export const READ_ONLY_NOTICE = "This library is open read-only: you can read and see annotations, but not change them.";
 
@@ -367,7 +370,26 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
     }
   }, []);
 
+  /**
+   * FR-795 (fix round, I2 ii): the text of the note being written while it differs from what is saved (NoteDraftKeeper),
+   * and that text once the document failed with it open: shown, read-only, in the failure view. Never for a locked
+   * project; dropped at the next opening and with the screen (the reader ended as locked or closed, or left).
+   */
+  const draftKept = useRef<string | undefined>(undefined);
+  const keepDraft = useCallback((text: string | undefined) => {
+    draftKept.current = text;
+  }, []);
+  const [unsavedNote, setUnsavedNote] = useState<string | undefined>(undefined);
+  useEffect(
+    () => () => {
+      draftKept.current = undefined;
+    },
+    [],
+  );
+
   const fail = useCallback((s: { state: ReaderStateKind; sentence: string }) => {
+    setUnsavedNote(s.state === "locked" ? undefined : draftKept.current);
+    draftKept.current = undefined;
     attempts.current++;
     setPhase({ kind: "failed", ...s, attempt: attempts.current });
     // R487 a: a look whose file is no longer there is ended by whoever holds it (its own sentence, not the source's).
@@ -427,6 +449,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       const ac = new AbortController();
       abort.current = ac;
       setPhase({ kind: "opening" });
+      setUnsavedNote(undefined);
       const stale = () => g !== gen.current;
       let lastRangeError: unknown;
       try {
@@ -973,6 +996,12 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
               Open again
             </button>
           ) : null}
+          {unsavedNote !== undefined && (
+            <>
+              <p id={`${id}-unsaved`}>{UNSAVED_NOTE}</p>
+              <textarea readOnly aria-labelledby={`${id}-unsaved`} dir="auto" rows={4} value={unsavedNote} />
+            </>
+          )}
         </ReaderStateView>
       </div>
     );
@@ -989,6 +1018,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   const label = handle.pageLabels?.[page - 1];
   const pct = `${Math.round(scale * 100)}%`;
   return (
+    <NoteDraftKeeper.Provider value={keepDraft}>
     <div className="ao-reader-page-screen">
       {libraryReadOnly && !look && (
         <p role="note" className="ao-reader-notice">
@@ -1127,5 +1157,6 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
         )}
       </div>
     </div>
+    </NoteDraftKeeper.Provider>
   );
 }

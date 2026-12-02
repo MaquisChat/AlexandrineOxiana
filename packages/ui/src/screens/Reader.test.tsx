@@ -2024,4 +2024,98 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
     expect(f.destroy).not.toHaveBeenCalled();
     expect(noteText()).toBe("Half a thought about page 1");
   });
+
+  // Fix round (I2 ii): the document ending in its failure view while a note is being written does not throw the text away.
+  describe("the unsaved note shown in the failure view", () => {
+    const UNSAVED = "The note you were writing was not saved. Copy it from here if you want to keep it.";
+    const FILE_CHANGED = "The file changed while it was being read. Open it again to read it as it is now.";
+    /** An older copy of the library: the file has another length now. */
+    const olderCopy = (start: number) => new HttpResponse(new Uint8Array(4096 - start), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-4095/8192` } }) as unknown as Response;
+    /** Every place the typed words could be: the page's text and every field's value. */
+    const anywhere = () => [document.body.textContent ?? "", ...[...document.querySelectorAll("textarea, input")].map((e) => (e as HTMLInputElement).value)].join("\n");
+
+    it("a file that changed (an older copy of the library) ends the document with its own sentence, and the note's text is shown read-only under the fixed sentence, to copy", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { f, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("PDF not shown", FILE_CHANGED);
+      expect(f.destroy).toHaveBeenCalled();
+      const kept = screen.getByRole("textbox", { name: UNSAVED }) as HTMLTextAreaElement;
+      expect(kept.value).toBe("Half a thought about page 1");
+      expect(kept.readOnly).toBe(true);
+      expect(kept.disabled).toBe(false);
+      // Not a note field: nothing counts it as a note being written.
+      expect(kept.getAttribute("data-act")).toBeNull();
+      expect(screen.getByText(UNSAVED).tagName).toBe("P");
+      // Below what the failure view says today: its sentence, then "Open again", then the text.
+      const open = screen.getByRole("button", { name: "Open again" });
+      expect(open.compareDocumentPosition(kept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByRole("textbox", { name: "Note" })).toBeNull();
+    });
+
+    it("nothing is shown when no note was being written, or the note open was not changed", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      // A note editor opened, nothing typed.
+      await userEvent.setup().click(await screen.findByRole("button", { name: /^Add note to/ }));
+      expect(screen.getByRole("textbox", { name: "Note" })).toBeTruthy();
+      flag.gone = true;
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+      await flush();
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("PDF not shown", FILE_CHANGED);
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(document.querySelector("textarea")).toBeNull();
+    });
+
+    it("a project locked meanwhile: the failure view says locked and nothing of the note is kept on screen", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({
+        late: () => (flag.gone ? offline() : adopted ? (serviceError(423, "PROJECT_LOCKED", "This project is locked.") as unknown as Response) : "ok"),
+        projects: () => (flag.gone ? offline() : plainProject()),
+      });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("Project locked", SENTENCES.locked);
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(anywhere()).not.toContain("Half a thought");
+    });
+
+    it("the library closed after the failure view showed the note: the reader ends as closed and the text goes with it", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      expect(await screen.findByRole("textbox", { name: UNSAVED })).toBeTruthy();
+      svc.events.send("library.state", { open: false });
+      expect(await screen.findByRole("heading", { level: 2, name: "Library closed" })).toBeTruthy();
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(anywhere()).not.toContain("Half a thought");
+    });
+  });
 });

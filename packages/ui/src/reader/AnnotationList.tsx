@@ -55,7 +55,7 @@
  */
 import { sortAnnotations } from "@ao/core/annotations/sortIndex";
 import { HIGHLIGHT_COLOUR_NAMES } from "@ao/shared";
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
+import { createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
 import type { AnnotationKind, AnnotationRecord, HighlightColourName } from "../api/reader";
 import { DialogShell } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
@@ -443,6 +443,12 @@ const EntryView = memo(function EntryView({ e, active, selected, editing, menuOp
 });
 
 /**
+ * FR-795 (fix round, I2 ii): told the text of the note being written whenever it differs from what is saved, and
+ * `undefined` when it does not or the field goes. The reader keeps it, in memory only, to show if the document fails.
+ */
+export const NoteDraftKeeper = createContext<((text: string | undefined) => void) | undefined>(undefined);
+
+/**
  * The note's text area: "Save note" or Ctrl/Cmd+Enter save it as typed; "Cancel" or Escape abandon
  * it (the list asks first when it was changed). While a save is on its way the text can still be
  * typed in; "Save note" and "Cancel" wait for the answer.
@@ -456,9 +462,15 @@ export function NoteEditor({ saved, pending, onSave, onAbandon, onBusy, onDraft 
   }, []);
   const draft = useRef(onDraft);
   draft.current = onDraft;
+  const keeper = useRef(useContext(NoteDraftKeeper));
   useEffect(() => {
     draft.current(text, text !== saved);
+    keeper.current?.(text !== saved ? text : undefined);
   }, [text, saved]);
+  useEffect(() => {
+    const keep = keeper.current;
+    return () => keep?.(undefined);
+  }, []);
   const onKey = (ev: KeyboardEvent<HTMLTextAreaElement>) => {
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
       ev.preventDefault();
