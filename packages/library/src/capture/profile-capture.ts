@@ -56,6 +56,7 @@ import {
   applyVerification,
   datedFileName,
   encName,
+  eventStamp,
   nonBlank,
   newId,
   recheckSourceFile,
@@ -1174,7 +1175,7 @@ export function createProfileCapture(core: CaptureCore) {
     try {
       const key = projectDataKey(repo, projectId);
       const path = await core.writeJson(work, "edit.platform-metadata.json", now, projectId, !!key);
-      const stamp = at.slice(0, 16).replace("T", " ").replace(":", "");
+      const stamp = eventStamp(at, repo.getProject(projectId), repoTz(repo)); // as the researcher reads it (FR-807)
       await repo.addOriginalAsset(projectId, sourceId, {
         fromPath: path,
         kind: "platform-metadata",

@@ -12,11 +12,11 @@
  *   keep-both         keep the source as it is
  */
 import { join } from "node:path";
-import { BIBLIO_FIELDS, biblioOf, newId, primary, recheckSourceFile, type FieldEvidence, type LookupEvidence, type SourceDraft, type SourceFile, type SourceType } from "@ao/core";
+import { BIBLIO_FIELDS, biblioOf, eventStamp, newId, primary, recheckSourceFile, type FieldEvidence, type LookupEvidence, type SourceDraft, type SourceFile, type SourceType } from "@ao/core";
 import { NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import type { ReviewEntry } from "../../repo/review.js";
 import { storeRequest } from "../../repo/sources.js";
-import { importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
+import { importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, repoTz, type Repo } from "../../repo/repo.js";
 import type { LookupResult } from "../../lookup/index.js";
 import { PRIVATE_MODE, appendJournal, fileName, findBatch, readJournal, runListeners, type JournalEntry } from "./batch.js";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
@@ -189,7 +189,7 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
         }
         const have = new Set(tgt.assets.map((a) => a.sha256));
         const added = [];
-        const label = tx.at.slice(0, 16).replace("T", " ").replace(":", "");
+        const label = eventStamp(tx.at, tx.state.project, repoTz(repo)); // as the researcher reads it (FR-807)
         for (const a of cur.assets.filter((x) => x.role === "original")) {
           if (have.has(a.sha256)) continue;
           have.add(a.sha256);
