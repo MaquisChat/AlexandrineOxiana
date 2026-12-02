@@ -85,13 +85,14 @@ export const S2_TEXT =
 /**
  * R796 ruling 19, S3a (`projectsKept`): the projects that were unlocked stay unlocked for a time after the folder went.
  * The number comes from the constant the service counts with (`GONE_KEYS_KEPT_MINUTES`), never typed into the sentence.
- * The fix round: its last sentence names "Lock project", which locks such a project while the folder is gone.
+ * The fix round: its last sentence names "Lock project", which locks such a project while the folder is gone. The
+ * second fix round: `projectsLocked` is a lock on every screen (nothing of such a project stays), so S3a says that text
+ * being typed is lost at the lock.
  */
 export const s3aText = (minutes: number): string =>
-  `The projects you had unlocked stay unlocked for ${minutes} minutes. If the folder is not back by then, they are locked, and you will need their passphrases again. To lock them sooner, use “Lock project” on the Library screen or quit the app.`;
-/** R796 ruling 19, S3b (`projectsLocked`): that time ran out with the folder still gone, and they were locked. */
-export const s3bText = (minutes: number): string =>
-  `The projects you had unlocked were locked, because the folder was gone for more than ${minutes} minutes; you will need their passphrases again. If you were typing in one of them, copy your text somewhere else now: it cannot be saved here.`;
+  `The projects you had unlocked stay unlocked for ${minutes} minutes. If the folder is not back by then, they are locked and you will need their passphrases again. Text you are typing in them cannot be saved until the folder is back, and it is lost when they are locked: copy it somewhere else if the folder may be away for longer. To lock them sooner, use “Lock project” on the Library screen or quit the app.`;
+/** R796 ruling 19, S3b (`projectsLocked`): that time ran out with the folder still gone, and they were locked (second fix round: nothing to copy is left). */
+export const s3bText = (minutes: number): string => `The projects you had unlocked were locked, because the folder was gone for more than ${minutes} minutes; you will need their passphrases again.`;
 export const S3A_TEXT = s3aText(GONE_KEYS_KEPT_MINUTES);
 export const S3B_TEXT = s3bText(GONE_KEYS_KEPT_MINUTES);
 /** FR-795, S4: when a download run was cut as the folder went (`downloadsStopped`); it names the run's button (R776). */
