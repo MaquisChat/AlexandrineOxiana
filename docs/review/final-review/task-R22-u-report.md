@@ -268,3 +268,106 @@ A fresh implementer, on the coordinator's eight rulings on the review. Branch `r
 - `lint:css` and `lint:colours` were not run: no CSS was touched.
 - The scratch copies `library.tsx.orig` and `Reader.tsx.orig` were made in my own scratchpad folder and removed by exact name.
 - No command was refused.
+
+## Second fix round
+
+A fresh implementer, on the coordinator's four rulings on the second look. Branch `r22-u-gone-screens`, from 6b7b782 to head **3c3e97b**: five commits (point 1 has two: the Reader, then the other screens). Not pushed. Only `packages/ui/` changed. No CSS. `git status --short` is empty. Every new test was seen failing first.
+
+### 1. `projectsLocked` is a lock, on every screen (6f807f7, 3c3e97b)
+**The Reader** (`routes/reader.tsx`):
+- `:153-158, :299`: the route keeps `encrypted` from its own A9 question's last answer (with the project id).
+- `:333, :349, :358`: a `source.wait` or `library.state` frame whose `libraryFolder` says `projectsLocked` ends the reader with `end("locked")`, unless the project is known to be plain. It is the same view and clearing as any lock: the screen is unmounted, the handle destroyed, the drafts' Map cleared on unmount, and the unsaved note's text is not kept.
+- **Never answered:** a project whose kind the route never learned counts as encrypted. This is the safest thing the route can know, since the frame names no project. The window is narrow: the question is asked at the stream's first state, and `projectsLocked` comes 10 minutes after the going.
+- **Tests** (`screens/Reader.test.tsx`, describe "projectsLocked while the folder is gone"), all failing first, except the plain guard:
+  - `it.each` ×2 (library.state / source.wait), "an encrypted project: projectsLocked … ends the reader as locked, and nothing it decrypted stays, the note's text included". It checks: "Project locked"; `destroy`; no canvas; no "Words of page" and no note text anywhere, in the page text or in any field's value; no request at the later adoption.
+  - "a project that is not encrypted: projectsLocked changes nothing in the reader". Passed before and after.
+  - "a project whose kind the reader never learned … counts as encrypted".
+
+**The other screens.** Each row says what the screen shows of an encrypted project and what happens at `projectsLocked`.
+
+| Screen | What it shows | At `projectsLocked` |
+|---|---|---|
+| Library screen: source list and search results, collections, tags, work lines | the project's decrypted content | Already cleared. `markGoneLocked` (`screens/Library.tsx:355-368`, called at `:421`) marks the project locked; `forgetDecrypted` (`:332-343`); everything is under `project && !locked` (`:1143`, `:1221`). |
+| SourceDetail and its edit form, with the media player | the source's details | Already unmounted: `screens/Library.tsx:1330-1334`, inside `:1221`. |
+| Reader | pages, text, annotations, note | **Mended** (above). |
+| Fieldwork | participants' details, places, notes, likely pairs | **Mended** in its route: `routes/governance.tsx:93-98` marks the encrypted projects locked. `projectLocked` then follows, and Fieldwork's own lock (`screens/Fieldwork.tsx:218-228`, R773 I3) clears pairs and details. |
+| Governance form | the automatic-transcription section and retention | **Mended** by the same route change: `projectLocked` hides them (`GovernanceSettings.tsx:359, :464, :527`). |
+| Watched folders | folders and collection names | **Mended**: `screens/WatchedFolders.tsx:437-439` takes the frame as a 423 (`markLocked`, `:303-311`), unless the project is known plain. |
+| Find and acquire | the project's queue (references, records) | **Mended**: `screens/FindAcquire.tsx:623-625` passes `lockedWhileGone` to the queue; `:1172-1174` and the subscriber call `markLocked` (`:1506-1517`) unless the project is plain. |
+| Transcript viewer | transcript, recording, title | **NOT mended** (NEEDS A RULING 1). Its stream (`TranscriptViewer.tsx:576-583`) reads only `job.progress`; its lock (`:245-250`, view `:702-728`) comes only from a 423. It knows nothing of encryption. |
+| Review queue (`/import/review`) | the import's records | **NOT mended** (ruling 1). It has no event stream; `forget()` (`screens/import/ReviewQueue.tsx:552-575`) comes only from a 423. |
+| Import wizard (report, recent imports) | file names, titles | **NOT mended** (ruling 1). It has no lock handling (`ImportWizard.tsx:152, :217`); only StepRun has a stream. |
+| Audit log | events, including sealed reasons read decrypted (`api/governance.ts:134`) | **NOT mended** (ruling 1). It has no lock way at all, even for an ordinary lock, and the route listens only on the Governance and Fieldwork paths (`routes/governance.tsx:71`). |
+| Capture | the capture queue and work lines | **NOT mended** (ruling 1). Its own lock (`Capture.tsx:1037`, `:1097`, `:1396`) hides only the work lines and keeps the queue; `CaptureProject` has no `encrypted` (`api/capture.ts:113-118`). |
+| Zotero, Search sources, Your library, Tools, Appearance, About, Extension, Move library, Missing files | app settings, Zotero's own data | Nothing from a project is decrypted. Nothing to do. |
+
+**Tests for the mended screens** (each failed first on its encrypted case):
+- `routes/governance.test.tsx`: `it.each` ×2 "FR-795: projectsLocked in %s while Fieldwork is open: the encrypted project counts as locked, its likely pairs go at once". The projects and records are refused 503 meanwhile.
+- `screens/WatchedFolders.test.tsx`: `it.each` ×2 "FR-795: projectsLocked in %s shows an encrypted project as locked; a plain one is untouched".
+- `screens/FindAcquire.test.tsx`: `it.each` ×2 "FR-795: projectsLocked in %s shows an encrypted project as locked and its queue goes; a plain one is untouched".
+
+### 2. The sentences (b0ff507)
+`components/SourceWaitNotice.tsx:90-96`. The number still comes from `GONE_KEYS_KEPT_MINUTES`. The curly quotes are U+201C/U+201D, as before.
+- **S3a:** "The projects you had unlocked stay unlocked for 10 minutes. If the folder is not back by then, they are locked and you will need their passphrases again. Text you are typing in them cannot be saved until the folder is back, and it is lost when they are locked: copy it somewhere else if the folder may be away for longer. To lock them sooner, use “Lock project” on the Library screen or quit the app."
+- **S3b:** "The projects you had unlocked were locked, because the folder was gone for more than 10 minutes; you will need their passphrases again."
+- **Existing test changed (named):** `SourceWaitNotice.test.tsx` "the sentences, word for word (R759 ruling 6)", the S3a and S3b pins. It failed first. No other test pins them.
+
+### 3. A refusal that arrives late does not end the document (dcfe0ff)
+- `routes/reader.tsx:345-349`: a `source.wait` frame sets `folderGone` only when it says gone; it never clears it. Only `library.state` clears it (`:354-356`).
+- `routes/reader.tsx:159-160, :355, :359-362`: `openAgain` moves only at the change from gone to back (`goneSaid`). The flag is kept through a lost stream, and a state of a healthy library asks for nothing (the second look's Minor 4).
+- `screens/Reader.tsx:305-308` (`openAgainNow`) and `:444-469` (`askOpen`): each request remembers whether the folder was said gone when it was SENT and the adoption heard then.
+  - A `LIBRARY_OFFLINE` refusal of a request sent while gone, or before the latest adoption, is not a failure.
+  - With an adoption heard since it was sent, the request is asked again at once, ONCE. Otherwise, or when it is refused again, it waits for the next adoption. Nothing spins.
+  - The old rule, "said gone at the refusal", still holds.
+- **Tests** (describe "a refusal that arrives late"; the later part's answers are held by the test). All three failed first.
+  - "the folder gone, then its null frame, then the refusal of a part asked for while it was gone: the reader and the note stay, and the part is asked for again at the adoption" (probe I).
+  - "a refusal handled just after the adoption's state, of a part asked for before it: asked for again at once, once, then handed over".
+  - "no spin: the part asked for again at once and refused again waits for the next adoption; a library.state of a healthy library asks for nothing".
+- **Existing test changed (named):** "of two parts that waited, one answered and one refused again: … the next adoption's state asks for that one again". The folder is now said gone (`GONE_STATE`) before its second `OPEN_STATE`, since only the change from gone to back is an adoption. Without that line it fails under the new rule (checked, then restored).
+
+### 4. The unsaved note in the failure view (b2cebb1)
+- **Order:** `screens/Reader.tsx:1008-1018`. The fixed sentence and the text now come right after the view's own sentence (and the availability mark), BEFORE the password form, "Go to the library" or "Open again", in reading and tab order.
+- **Kept until a document opens again:** `:401-405` (`fail` keeps what is shown when no new draft came) and `:499` (cleared only when a document is open). "Locked" still clears it.
+- **Two editors.** They cannot both be open at once: one note at a time (R240 d). See `reader/AnnotationList.tsx:89-91`, the list's `edit` refusing at `:946-951`, and `reader/useKeyboardMaking.tsx:465`. Even so, the keeper no longer rests on that: `NoteDraftKeeper` now takes `(editor, text)` (`AnnotationList.tsx:446-454, :466-474`), and the screen keeps a Map (`Reader.tsx:391-399`). Each changed draft is shown in its own read-only textarea under the one sentence.
+- **Tests:**
+  - New: "the text is kept until a document has actually opened again: an Open again that fails shows it again; one that opens lets it go".
+  - New (`reader/AnnotationList.test.tsx`): "each note editor tells the draft keeper its own changed text under its own key; another editor never wipes it".
+  - **Existing test changed (named):** "a file that changed (an older copy of the library) ends the document with its own sentence, and the note's text is shown read-only under the fixed sentence, to copy". Its order check now expects the text and the sentence BEFORE "Open again", in DOM and tab order. It failed first.
+  - All three failed first.
+
+### Sentences new or changed (word for word)
+- S3a and S3b, as above.
+- Nothing else is new. The failure view's "The note you were writing was not saved. Copy it from here if you want to keep it." is unchanged, and so are S1, S2, S4, S5, S6, L1, L2 and the order of the notices.
+- No existing test asserted that the Reader stays after `projectsLocked`.
+
+### NEEDS A RULING
+1. **Five screens are not mended for `projectsLocked`:** Transcript viewer, Review queue, Import wizard, Audit log, and Capture (see the table). None of them can know whether its project is encrypted without a new read, and three have no event stream.
+   - Adding `GET /projects` or a stream to each changes every one of their tests' request lists (MSW refuses unhandled requests).
+   - Locking them all whatever the project would show "This project is locked" for a plain project.
+   - The Audit log has no lock way even for an ordinary lock; Capture's own lock keeps its queue.
+   - **Recommendation:** one small in-memory signal that the app's notice (`SourceWaitNotice`, which hears every frame) raises on `projectsLocked`, carrying nothing. Each of these screens subscribes. A screen that knows its project is plain ignores it; one that does not know takes its own lock path (the Transcript viewer's keeps unsaved edits hidden, as its lock does today). The Audit log and Capture would also need a lock way. One commit per screen, in a later round.
+2. **The Reader counts a project it never learned the kind of as encrypted** (point 1). Accept, or end it as "closed" instead.
+3. **Point 1 is two commits** (the Reader, then the other screens), not one.
+
+### Runs (each file alone, `nice -n 10`; all passed)
+- `screens/Reader.test`: 80
+- `routes/reader.test`: 13
+- `reader/AnnotationList.test`: 40
+- `AnnotationList.find`: 13
+- `Reader.firstReads`: 4
+- `Reader.find`: 25
+- `Reader.highlights`: 31
+- `ReaderHandover`: 3
+- `Reader.keyboard`: 43
+- `routes/reader.firstReads`: 7
+- `routes/reader.find`: 22
+- `App.test`: 19
+- `SourceWaitNotice.test`: 78
+- `routes/governance.test`: 29
+- `governance.firstReads`: 37
+- `WatchedFolders.test`: 68
+- `FindAcquire.test`: 244
+- `SearchSources.test`: 42
+- `dialogs.r145.test`: 42
+- `@ao/ui` typecheck: clean.
+- The scratch copy `u2-Reader.test.tsx.orig` was made in my own scratchpad and removed by exact name. No command was refused.
