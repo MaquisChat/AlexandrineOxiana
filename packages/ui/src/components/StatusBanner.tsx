@@ -219,9 +219,9 @@ const PLACE_WARNINGS: Record<string, (n: number, place: string) => string> = {
   // marked its old copy unrecorded (then it finishes): the app cannot tell which, and promises no finishing.
   "move-not-finished-old-copy-unreachable": (_n, place) =>
     `The app cannot tell whether the move into this folder finished, because ${place} cannot be reached. Connect that drive, then open this folder again.`,
-  // FR-803 (R796): a project whose record file is damaged; `place` is its folder's name (the researcher's own text).
+  // FR-803 (R796, R798 2): a project whose record file is damaged; `place` is its folder's name (the researcher's own text).
   "project-record-damaged": (_n, place) =>
-    `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. Restore the project from a backup, or put back a good copy of the file.`,
+    `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. To get the project back, restore it from a backup, or put back a good copy of the file and open the library again. A restored project comes back in a new folder; this message stays until the damaged folder is moved out of the library's Projects folder.`,
 };
 
 /**

@@ -541,14 +541,14 @@ describe("R583 M5: files at the new place that no longer match", () => {
   });
 });
 
-describe("FR-803 (R796): a project whose record file (project.json) is damaged", () => {
+describe("FR-803 (R796, R798 2): a project whose record file (project.json) is damaged", () => {
   it("says the fixed sentence with the folder's name as the researcher's own text (isolated), never the detail", () => {
     const place = "Ledger ‮gpj Ward";
     const [b] = bannersFor({ integrityWarnings: [{ projectId: "*", project: "library", kind: "project-record-damaged", detail: "the service's detail", place }] });
     render(<StatusBanner variant={b!} />);
     const st = screen.getByRole("status");
     expect(st.textContent).toBe(
-      `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. Restore the project from a backup, or put back a good copy of the file.`,
+      `A project's folder in this library could not be read, because its record file (project.json) is damaged: ${place}. The other projects are not affected. Nothing in that folder has been changed. To get the project back, restore it from a backup, or put back a good copy of the file and open the library again. A restored project comes back in a new folder; this message stays until the damaged folder is moved out of the library's Projects folder.`,
     );
     expect([...st.querySelectorAll("[dir='auto']")].map((e) => e.textContent)).toEqual([place]);
     cleanup();
