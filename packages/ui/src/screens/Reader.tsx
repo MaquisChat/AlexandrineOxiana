@@ -384,23 +384,25 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   /**
    * FR-795 (fix round, I2 ii): the text of the note being written while it differs from what is saved (NoteDraftKeeper),
    * and that text once the document failed with it open: shown, read-only, in the failure view. Never for a locked
-   * project; dropped at the next opening and with the screen (the reader ended as locked or closed, or left).
+   * project; dropped once a document has opened again and with the screen (the reader ended as locked or closed, or
+   * left). Second fix round (point 4): one changed draft per note editor (by its key), each kept and shown; the text
+   * shown is kept until a document has actually opened again, so an "Open again" that fails shows it again.
    */
-  const draftKept = useRef<string | undefined>(undefined);
-  const keepDraft = useCallback((text: string | undefined) => {
-    draftKept.current = text;
+  const draftKept = useRef(new Map<string, string>());
+  const keepDraft = useCallback((editor: string, text: string | undefined) => {
+    if (text === undefined) draftKept.current.delete(editor);
+    else draftKept.current.set(editor, text);
   }, []);
-  const [unsavedNote, setUnsavedNote] = useState<string | undefined>(undefined);
-  useEffect(
-    () => () => {
-      draftKept.current = undefined;
-    },
-    [],
-  );
+  const [unsavedNote, setUnsavedNote] = useState<readonly string[] | undefined>(undefined);
+  useEffect(() => {
+    const kept = draftKept.current;
+    return () => kept.clear();
+  }, []);
 
   const fail = useCallback((s: { state: ReaderStateKind; sentence: string }) => {
-    setUnsavedNote(s.state === "locked" ? undefined : draftKept.current);
-    draftKept.current = undefined;
+    const drafts = [...draftKept.current.values()];
+    setUnsavedNote((shown) => (s.state === "locked" ? undefined : drafts.length > 0 ? drafts : shown));
+    draftKept.current.clear();
     attempts.current++;
     setPhase({ kind: "failed", ...s, attempt: attempts.current });
     // R487 a: a look whose file is no longer there is ended by whoever holds it (its own sentence, not the source's).
@@ -472,7 +474,6 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       const ac = new AbortController();
       abort.current = ac;
       setPhase({ kind: "opening" });
-      setUnsavedNote(undefined);
       const stale = () => g !== gen.current;
       let lastRangeError: unknown;
       try {
@@ -495,6 +496,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
         setPage(1);
         setDraft("1");
         focusTo.current = "area";
+        setUnsavedNote(undefined);
         setPhase({ kind: "open", handle });
         // A7: the document failing ends it here: destroyed at once, never reused, its sentence shown.
         void handle.failed.then((e) => {
@@ -1004,6 +1006,15 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       <div className="ao-reader-page-screen">
         <ReaderStateView key={phase.attempt} heading={heading} sentence={phase.sentence} focus>
           {phase.state === "missing" && availability && <AvailabilityMark availability={availability} />}
+          {/* Second fix round (point 4): the unsaved text comes before the way on, in reading and tab order. */}
+          {unsavedNote !== undefined && (
+            <>
+              <p id={`${id}-unsaved`}>{UNSAVED_NOTE}</p>
+              {unsavedNote.map((text, i) => (
+                <textarea key={i} readOnly aria-labelledby={`${id}-unsaved`} dir="auto" rows={4} value={text} />
+              ))}
+            </>
+          )}
           {asksPassword ? (
             <form onSubmit={submitPassword}>
               <label htmlFor={`${id}-password`}>
@@ -1021,12 +1032,6 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
               Open again
             </button>
           ) : null}
-          {unsavedNote !== undefined && (
-            <>
-              <p id={`${id}-unsaved`}>{UNSAVED_NOTE}</p>
-              <textarea readOnly aria-labelledby={`${id}-unsaved`} dir="auto" rows={4} value={unsavedNote} />
-            </>
-          )}
         </ReaderStateView>
       </div>
     );

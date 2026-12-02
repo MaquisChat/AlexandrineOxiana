@@ -2168,10 +2168,45 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
       // Not a note field: nothing counts it as a note being written.
       expect(kept.getAttribute("data-act")).toBeNull();
       expect(screen.getByText(UNSAVED).tagName).toBe("P");
-      // Below what the failure view says today: its sentence, then "Open again", then the text.
+      // Second fix round (point 4): the fixed sentence and the text come BEFORE "Open again", in reading and tab order.
       const open = screen.getByRole("button", { name: "Open again" });
-      expect(open.compareDocumentPosition(kept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(open.compareDocumentPosition(kept) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+      expect(open.compareDocumentPosition(screen.getByText(UNSAVED)) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+      const tabbable = [...document.querySelectorAll<HTMLElement>("button, textarea, input, a[href]")];
+      expect(tabbable.indexOf(kept)).toBeLessThan(tabbable.indexOf(open));
       expect(screen.queryByRole("textbox", { name: "Note" })).toBeNull();
+    });
+
+    it("the text is kept until a document has actually opened again: an Open again that fails shows it again; one that opens lets it go", async () => {
+      const flag = { gone: false };
+      let adopted = false;
+      const svc = serveGone({ late: (start) => (flag.gone ? offline() : adopted ? olderCopy(start) : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+      const { askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      await noteWaitingWhileGone(svc, askLate, flag);
+      flag.gone = false;
+      adopted = true;
+      svc.events.send("library.state", OPEN_STATE);
+      await expectState("PDF not shown", FILE_CHANGED);
+      expect((screen.getByRole("textbox", { name: UNSAVED }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+
+      // "Open again", and the opening fails: the text is shown again.
+      openPdf.mockRejectedValueOnce(new PdfOpenError("other", "This PDF could not be opened."));
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Open again" }));
+      await expectState("PDF not shown", "This PDF could not be opened.");
+      expect((screen.getByRole("textbox", { name: UNSAVED }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+
+      // "Open again", and the document opens: the text is let go; a later failure shows nothing of it.
+      const next = fakeHandle(3);
+      openPdf.mockResolvedValueOnce(next.handle);
+      await user.click(screen.getByRole("button", { name: "Open again" }));
+      await screen.findByRole("region", { name: "Page 1 of 3" });
+      expect(anywhere()).not.toContain("Half a thought");
+      act(() => next.fail(new PdfOpenError("other", "This PDF could not be opened.")));
+      await expectState("PDF not shown", "This PDF could not be opened.");
+      expect(screen.queryByText(UNSAVED)).toBeNull();
+      expect(anywhere()).not.toContain("Half a thought");
     });
 
     it("nothing is shown when no note was being written, or the note open was not changed", async () => {

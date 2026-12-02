@@ -446,8 +446,10 @@ const EntryView = memo(function EntryView({ e, active, selected, editing, menuOp
 /**
  * FR-795 (fix round, I2 ii): told the text of the note being written whenever it differs from what is saved, and
  * `undefined` when it does not or the field goes. The reader keeps it, in memory only, to show if the document fails.
+ * Second fix round (point 4): each editor reports under its own key (`editor`), so that one editor never wipes the
+ * changed draft of another (only one is open at a time, R240 d, but the keeper does not rest on it).
  */
-export const NoteDraftKeeper = createContext<((text: string | undefined) => void) | undefined>(undefined);
+export const NoteDraftKeeper = createContext<((editor: string, text: string | undefined) => void) | undefined>(undefined);
 
 /**
  * The note's text area: "Save note" or Ctrl/Cmd+Enter save it as typed; "Cancel" or Escape abandon
@@ -466,12 +468,12 @@ export function NoteEditor({ saved, pending, readOnlyReasonId, onSave, onAbandon
   const keeper = useRef(useContext(NoteDraftKeeper));
   useEffect(() => {
     draft.current(text, text !== saved);
-    keeper.current?.(text !== saved ? text : undefined);
-  }, [text, saved]);
+    keeper.current?.(id, text !== saved ? text : undefined);
+  }, [id, text, saved]);
   useEffect(() => {
     const keep = keeper.current;
-    return () => keep?.(undefined);
-  }, []);
+    return () => keep?.(id, undefined);
+  }, [id]);
   const onKey = (ev: KeyboardEvent<HTMLTextAreaElement>) => {
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
       ev.preventDefault();

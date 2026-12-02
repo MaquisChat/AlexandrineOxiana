@@ -20,6 +20,8 @@ import {
   LIST_BROUGHT_UP_TO_DATE,
   missingNoteSentence,
   missingPageSentence,
+  NoteDraftKeeper,
+  NoteEditor,
   offsetsOf,
   PLACE_UNKNOWN,
   WINDOW_FROM,
@@ -512,6 +514,31 @@ describe("AnnotationList (Task R9)", () => {
     expect(onSaveNote).not.toHaveBeenCalled();
     expect((screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement).value).toBe("n and more");
     expect(screen.getAllByText(ANNOTATIONS_READ_ONLY)).toHaveLength(1);
+  });
+
+  // FR-795, second fix round (point 4): two note editors cannot be open at once in the reader (R240 d), but the keeper
+  // does not rest on it: each editor reports under its own key, so one that is unchanged, re-rendered or closed never
+  // wipes the changed draft of another.
+  it("each note editor tells the draft keeper its own changed text under its own key; another editor never wipes it", async () => {
+    const kept = new Map<string, string>();
+    const keep = (editor: string, text: string | undefined) => (text === undefined ? kept.delete(editor) : kept.set(editor, text));
+    const editors = (second: boolean) => (
+      <NoteDraftKeeper.Provider value={keep}>
+        <NoteEditor saved="" pending={false} onSave={noop} onAbandon={noop} onBusy={noop} onDraft={noop} />
+        {second && <NoteEditor saved="kept as saved" pending={false} onSave={noop} onAbandon={noop} onBusy={noop} onDraft={noop} />}
+      </NoteDraftKeeper.Provider>
+    );
+    const user = userEvent.setup();
+    const r = render(editors(true));
+    const [first] = screen.getAllByRole("textbox", { name: "Note" });
+    await user.type(first!, "Half a thought");
+    expect([...kept.values()]).toEqual(["Half a thought"]);
+    // The unchanged editor re-rendered, then closed: the changed draft stays.
+    r.rerender(editors(true));
+    r.rerender(editors(false));
+    expect([...kept.values()]).toEqual(["Half a thought"]);
+    r.unmount();
+    expect(kept.size).toBe(0);
   });
 
   it("a list that could not be had says so in an alert and offers Try again", async () => {
