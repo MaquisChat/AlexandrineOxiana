@@ -208,6 +208,61 @@ describe("FR-803: a project whose project.json is damaged", () => {
     expect(await hashes(folder)).toEqual(kept);
   });
 
+  it("R798 5: an interrupted change in a damaged folder is not offered (the list of interrupted changes) nor counted by a read-only opening; once the record is repaired, it is, and the next opening rolls it back", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    seams.crashAt = "before-audit";
+    await expect(
+      kit.repo.mutate(bad.id, STORE, async (tx: Tx) => {
+        await tx.writeFile("Projects/Damaged/half-made.txt", "a change that did not finish\n");
+      }),
+    ).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    const goodCopy = await readFile(join(folder, "project.json"));
+    const record = JSON.parse(goodCopy.toString("utf8")) as { project: Record<string, unknown> };
+    record.project.name = 42; // of the wrong shape with its id kept: the marker still names this folder's project
+    await writeFile(join(folder, "project.json"), JSON.stringify(record));
+    const { lib, repo } = await openAgain();
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    expect(await repo.pendingWrites()).toEqual([]);
+    /** A read-only opening beside the writable one (another device holds the lock). */
+    const readOnly = async () => {
+      const ro = await openLibrary(lib.root, {
+        clock: () => new Date(),
+        deviceId: "dev-C",
+        hostname: "host-C",
+        pid: 99,
+        isPidAlive: () => true,
+        appConfigDir: join(kit.tmp, "config-C"),
+        settleMs: 0,
+        setInterval: () => ({}),
+        clearInterval: () => {},
+      });
+      onTestFinished(() => ro.close());
+      expect(ro.mode).toBe("read-only");
+      return { ro, repo: await openTestRepo(ro, new KeyRing(), { tz: "UTC", scryptN: 2 ** 10 }) };
+    };
+    const first = await readOnly();
+    expect(first.repo.integrityWarnings.filter((w) => w.kind === "incomplete-write-pending")).toEqual([]);
+    expect(await first.repo.pendingWrites()).toEqual([]);
+    await first.ro.close();
+    // Repaired: counted and listed as any other, and the next writable opening rolls it back.
+    await writeFile(join(folder, "project.json"), goodCopy);
+    const second = await readOnly();
+    expect(second.repo.integrityWarnings.filter((w) => w.kind === "incomplete-write-pending").map((w) => w.detail)).toEqual([
+      "1 interrupted change(s) will be finished or rolled back when the library is opened read-write",
+    ]);
+    expect((await second.repo.pendingWrites()).map((p) => p.projectId)).toEqual([bad.id]);
+    await second.ro.close();
+    await lib.close();
+    const again = await openAgain();
+    expect(again.repo.listProjects().map((p) => p.id).sort()).toEqual([good.id, bad.id].sort());
+    expect(again.repo.integrityWarnings.map((w) => w.kind)).toContain("rolled-back-incomplete-write");
+    expect(Object.keys(await hashes(folder))).not.toContain("half-made.txt");
+    expect(await again.repo.pendingWrites()).toEqual([]);
+  });
+
   it("a backup (made by hand and by the daily check), a new project of the same name and a restore of the damaged project's backup leave its folder exactly as it was", async () => {
     const good = await makeProject(kit, OPEN_GOV, false, "Good");
     const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");

@@ -675,14 +675,15 @@ export async function openRepoInternal(
   /** The paths each project's unresolved (readable) markers name: half changed until resolved (R473 I1). */
   const unfinished = new Map<string, string[]>();
   const noteUnfinished = (projectId: string, paths: readonly string[]) => unfinished.set(projectId, [...(unfinished.get(projectId) ?? []), ...paths]);
+  // FR-803 (R796): nothing is done in the folder of a project whose record is damaged (or cannot be opened, R798 3) — no
+  // roll-back or completion of an interrupted change there. Its markers are left as they are (the project is said when it
+  // is not loaded), and not counted as changes to finish (R798 5). An unreadable marker is reported, as any is.
+  const damaged = new Set([...(await damagedProjectFolders(core.root))].map(foldName));
+  const leave = (i: MarkerInspection) => {
+    const folder = i.projectFolder === undefined ? null : folderKey(i.projectFolder);
+    return i.status !== "invalid" && folder !== null && damaged.has(folder);
+  };
   if (writable) {
-    // FR-803 (R796): nothing is done in the folder of a project whose record is damaged — no roll-back or completion
-    // of an interrupted change there. Its markers are left as they are (the project is said when it is not loaded).
-    const damaged = new Set([...(await damagedProjectFolders(core.root))].map(foldName));
-    const leave = (i: MarkerInspection) => {
-      const folder = i.projectFolder === undefined ? null : folderKey(i.projectFolder);
-      return folder !== null && damaged.has(folder);
-    };
     // Choices the researcher recorded but a crash or failed audit append left unfinished are
     // completed and audited first (R131 c); recovery never acts on a recorded choice itself.
     await completeRecordedResolves(core, (pid) => anchors[core.anchorKey(pid)], leave);
@@ -720,9 +721,11 @@ export async function openRepoInternal(
     // FR-729: what recovery did is said until dismissed, at this opening and every later one.
     await keepRecoveryWarnings(core, true, core.integrityWarnings.slice());
   } else {
-    const markers = await pendingMarkers(core.root);
+    const inspected = await inspectMarkers(core.root, (pid) => anchors[core.anchorKey(pid)]).catch(() => [] as MarkerInspection[]);
+    // R798 5: a change in a folder left out (its project's record damaged) will not be finished or rolled back.
+    const markers = (await pendingMarkers(core.root)) - inspected.filter(leave).length;
     // Not acted on here (no writes): the changes they name stay half done until a writable open (R473 I1).
-    for (const i of await inspectMarkers(core.root, (pid) => anchors[core.anchorKey(pid)]).catch(() => [])) {
+    for (const i of inspected) {
       if (i.marker && (i.status === "uncommitted" || i.status === "unverifiable")) noteUnfinished(i.projectId, markerPaths(i.marker));
     }
     if (markers > 0) {

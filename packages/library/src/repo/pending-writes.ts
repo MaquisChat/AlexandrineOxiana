@@ -32,7 +32,7 @@ import { appendLibraryAudit } from "./library-audit.js";
 import { keepWarning } from "./kept-warnings.js";
 import { scanIncompleteLines } from "./incomplete-lines.js";
 import { SimulatedCrash, maybeCrash } from "./seams.js";
-import { loadProjectFolder, type ProjectState, type RepoCore, type RollbackAttempt } from "./state.js";
+import { LEFT_OUT_AT_OPENING, loadProjectFolder, type ProjectState, type RepoCore, type RollbackAttempt } from "./state.js";
 import {
   copyKeptOf,
   finishCommittedSteps,
@@ -180,12 +180,25 @@ export function pendingWrites(core: RepoCore): Promise<PendingWrite[]> {
   const writable = core.library.mode === "read-write";
   return core.serial(async () => {
     const out: PendingWrite[] = [];
-    for (const i of await inspectMarkers(core.root, await anchorsOf(core))) out.push(await view(core, i, writable));
+    for (const i of await inspectMarkers(core.root, await anchorsOf(core))) {
+      if (leftWithItsFolder(core, i)) continue;
+      out.push(await view(core, i, writable));
+    }
     return out;
   });
 }
 
 const folderOf = (rel: string) => posix.normalize(rel.replaceAll("\\", "/")).toLowerCase();
+
+/**
+ * R798 5: a readable marker of a folder the opening left out (its project's record damaged or not opened): not offered,
+ * since nothing can be done there; it is listed as any other once the record is repaired and the library opened again.
+ */
+function leftWithItsFolder(core: RepoCore, i: MarkerInspection): boolean {
+  if (i.status === "invalid" || i.projectFolder === undefined) return false;
+  const folder = folderOf(i.projectFolder);
+  return core.integrityWarnings.some((w) => LEFT_OUT_AT_OPENING.has(w.kind) && w.file !== undefined && folderOf(w.file) === folder);
+}
 
 /** Whether any marker still names this project (by id or by folder). */
 function namesProject(i: MarkerInspection, st: ProjectState): boolean {
