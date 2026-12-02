@@ -2118,6 +2118,30 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
       expect(noteText()).toBe("Half a thought about page 1");
     });
 
+    // Fourth fix round, Minor 2: only `library.state` clears the route's knowledge that the folder is gone. A part SENT
+    // after the folder's null frame and before the adoption's state is still sent while it is gone.
+    it("a part sent between the folder's null frame and the adoption's state, and refused: the reader and the note stay", async () => {
+      const { svc, held } = serveHeld();
+      const { f, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+      await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+      svc.events.send("library.state", GONE_STATE);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      svc.events.send("source.wait", { libraryFolder: null });
+      await flush();
+      askLate();
+      await waitFor(() => expect(held).toHaveLength(1));
+      held[0]!(offline());
+      await flush();
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+      expect(noteText()).toBe("Half a thought about page 1");
+    });
+
     it("a refusal handled just after the adoption's state, of a part asked for before it: asked for again at once, once, then handed over", async () => {
       const { svc, held } = serveHeld();
       const { f, handed, askLate } = openGoneRoute();
