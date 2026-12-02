@@ -102,3 +102,23 @@ describe("protocol dates in the project's zone (R160 as amended)", () => {
     }
   }, 60_000);
 });
+
+describe("FR-807: a source folder's date, when no issued date is known, is the day it was captured as the researcher reads it", () => {
+  for (const c of [
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
+    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
+    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+  ]) {
+    it(`${c.what}: ${c.day}`, async () => {
+      kit.clock.now = new Date(c.at);
+      await kit.reopen({ tz: c.tz });
+      const p = await makeProject(kit);
+      if (c.zone) await setProjectTimeZone(kit.repo, p.id, c.zone);
+      const sf = await addSource(kit, kit.repo.getProject(p.id), { title: "A capture" });
+      // The stored instant stays the UTC text it is; only the folder's name reads the day.
+      expect(sf.source.provenance.capturedAt).toBe(c.at);
+      expect(sf.source.folder.slice(sf.source.folder.lastIndexOf("/") + 1)).toMatch(new RegExp(`^${c.day} `, "u"));
+    });
+  }
+});
