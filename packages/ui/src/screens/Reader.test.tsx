@@ -2377,6 +2377,21 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
 
   // Second fix round (point 1): `projectsLocked` is a lock. The service has wiped the keys of the projects it kept
   // unlocked; nothing an encrypted project decrypted stays on the screen, the unsaved note's text included.
+  // Fourth fix round, ruling on the open point: the SCREEN meeting a 423 while reading ends the reader as locked as the
+  // route's own question does: nothing of the source's title is left as the heading.
+  it("a part of the file answered 423 while reading: Project locked, the heading reads Reader, and the title is nowhere", async () => {
+    serveGone({ late: () => serviceError(423, "PROJECT_LOCKED", "This project is locked.") as unknown as Response, projects: plainProject });
+    const { askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(SOURCE_TITLE);
+    askLate();
+    await screen.findByRole("heading", { level: 2, name: "Project locked" });
+    expect(screen.getByText(SENTENCES.locked)).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Reader");
+    const anywhere = [document.body.textContent ?? "", ...[...document.querySelectorAll("textarea, input")].map((e) => (e as HTMLInputElement).value)].join("\n");
+    expect(anywhere).not.toContain(SOURCE_TITLE);
+  });
+
   describe("projectsLocked while the folder is gone", () => {
     const encryptedProject = () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted: true, unlocked: true }] }) as unknown as Response;
     const KEPT = { ...GONE_STATE, libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };

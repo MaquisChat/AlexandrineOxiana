@@ -166,6 +166,8 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   const encrypted = useRef<{ projectId: string; encrypted: boolean } | undefined>(undefined);
   /** Asks, while the reader is shown, whether its project is still there and unlocked (R8: the screen's list answered 404). */
   const askNow = useRef<(() => void) | undefined>(undefined);
+  /** Ends the reader as locked, as its own question does (the screen met a 423: fourth fix round). */
+  const lockNow = useRef<(() => void) | undefined>(undefined);
 
   // Nothing of the words or of the list outlives the reader ending or failing, nor the route.
   useEffect(() => {
@@ -387,8 +389,10 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     };
     void listen();
     askNow.current = () => void ask();
+    lockNow.current = () => end("locked");
     return () => {
       askNow.current = undefined;
+      lockNow.current = undefined;
       ac.abort();
     };
   }, [client, library, projectId, watching, streamOpenMs, streamQuietMs]);
@@ -494,6 +498,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           readOnly={readOnly}
           {...(availability ? { availability } : {})}
           onProjectInDoubt={() => askNow.current?.()}
+          onLocked={() => lockNow.current?.()}
           firstReadMs={firstReadMs}
           folderGone={folderGone}
           openAgain={openAgain}

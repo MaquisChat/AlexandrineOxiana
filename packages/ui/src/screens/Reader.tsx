@@ -198,6 +198,11 @@ export interface ReaderScreenProps {
    */
   onProjectInDoubt?(): void;
   /**
+   * FR-795 (fourth fix round): called when the screen itself meets a lock (a 423): the route then ends the reader as
+   * locked, as for its own question, so that nothing of the source (its title) stays on the page.
+   */
+  onLocked?(): void;
+  /**
    * FR-756: while the PDF opens, how long each part of the file asked for may wait for its answer to BEGIN before the
    * opening is given up ("did not answer in time"); an answer that has begun is never cut, however slowly it arrives.
    */
@@ -261,7 +266,7 @@ export const FIND_NOT_CARRIED = "Your search was not carried over, so all annota
 /** Said when the annotation the address names is not in the source (Task R12). */
 export const ANNOTATION_GONE = "That highlight or note is no longer there.";
 
-export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, firstReadMs = FIRST_READ_TIMEOUT_MS, folderGone = false, openAgain = 0 }: ReaderScreenProps) {
+export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, onLocked, firstReadMs = FIRST_READ_TIMEOUT_MS, folderGone = false, openAgain = 0 }: ReaderScreenProps) {
   // R470 b: a look makes nothing — every making path sees a read-only reader with no file of the source.
   const assetId = look ? undefined : storedAssetId;
   const readOnly = libraryReadOnly || look !== undefined;
@@ -357,6 +362,8 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
   const [listAttempt, setListAttempt] = useState(0);
   const inDoubt = useRef(onProjectInDoubt);
   inDoubt.current = onProjectInDoubt;
+  const lockedSaid = useRef(onLocked);
+  lockedSaid.current = onLocked;
 
   // Task R12: a search's words and an annotation to open at, held only until the list is in (the words
   // are dropped as soon as they have been matched, and with the document), and what they led to.
@@ -407,6 +414,7 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
     setPhase({ kind: "failed", ...s, attempt: attempts.current });
     // R487 a: a look whose file is no longer there is ended by whoever holds it (its own sentence, not the source's).
     if (s.state === "missing") lookRef.current?.onGone();
+    if (s.state === "locked") lockedSaid.current?.();
   }, []);
 
   /** A 423 while open (A11): locked, by the same path as a refused range (A7, A9): destroyed at once, never reused. */
