@@ -19,6 +19,7 @@
  * the badge) does not count until it has been released. So a held Enter, or Enter pressed twice on
  * the badge, reads nothing as a choice; Tab, then Space or the arrow keys, then Confirm, decides.
  */
+import { eventDay } from "@ao/core/dates";
 import { CONFIRMABLE_IDENTIFIER_KEYS, type FieldReview } from "@ao/shared";
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { DialogShell } from "./ReasonDialog";
@@ -82,9 +83,12 @@ export function valueText(v: unknown): string {
   return UNSHOWABLE;
 }
 
-/** "2026-11-02" from an ISO time; nothing when it is not one (a lookup's evidence may have none). */
-function whenText(at: string): string | undefined {
-  return /^\d{4}-\d{2}-\d{2}T/.test(at) && !Number.isNaN(Date.parse(at)) ? at.slice(0, 10) : undefined;
+/**
+ * "2026-11-02" from an ISO time, the day as the researcher reads it (FR-807, `eventDay`: the project's time zone when
+ * set, else this computer's); nothing when it is not one (a lookup's evidence may have none).
+ */
+function whenText(at: string, timeZone: string | null | undefined): string | undefined {
+  return /^\d{4}-\d{2}-\d{2}T/.test(at) && !Number.isNaN(Date.parse(at)) ? eventDay(at, { timeZone: timeZone ?? undefined }, undefined) : undefined;
 }
 
 /**
@@ -118,6 +122,8 @@ export interface FieldEvidencePopoverProps {
   onClose: () => void;
   /** Keys (KeyboardEvent.key) that were down when the dialog opened: none of them counts until released. */
   heldAtOpen?: readonly string[];
+  /** The project's time zone as the source record gave it (null or absent: none set): evidence is dated in it (FR-807). */
+  timeZone?: string | null | undefined;
 }
 
 /** Enter submits from any control; Space presses a button or a value (in a text field it types). */
@@ -125,7 +131,7 @@ const acts = (e: KeyboardEvent): boolean => e.key === "Enter" || (e.key === " " 
 
 type Choice = { key: string; text: string; from: string; value: unknown };
 
-export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm, onClose, heldAtOpen = [] }: FieldEvidencePopoverProps) {
+export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm, onClose, heldAtOpen = [], timeZone }: FieldEvidencePopoverProps) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   // Keys down since before the dialog opened, and keys pressed down inside it (R371 a).
@@ -215,7 +221,7 @@ export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm
         ) : (
           <ul className="ao-plain-list" aria-label={`Evidence for ${label}`}>
             {review.evidence.map((ev, i) => {
-              const when = whenText(ev.at);
+              const when = whenText(ev.at, timeZone);
               return (
                 <li key={i} className="ao-evidence__item">
                   <span className="ao-muted">From </span>

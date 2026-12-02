@@ -44,7 +44,7 @@ let tmp: string;
 let deps: Deps;
 let svc: LibraryService;
 
-async function call(r: { method?: "GET" | "POST" | "PATCH"; url: string; body?: unknown }) {
+async function call(r: { method?: "GET" | "POST" | "PATCH" | "PUT"; url: string; body?: unknown }) {
   const res = await svc.app.inject({
     method: r.method ?? "GET",
     url: r.url,
@@ -146,6 +146,19 @@ describe("evidence and verification on source records (Task 34a d)", () => {
     expect(Array.isArray(patched.json.fields)).toBe(true);
     const rechecked = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/recheck` });
     expect(Array.isArray(rechecked.json.fields)).toBe(true);
+  });
+
+  it("FR-807: the source record says the project's time zone (null: none), in which the evidence popover dates a field's evidence", async () => {
+    const pid = await project();
+    const pdf = await file("zone.pdf", await buildPdf({ title: "Coastal Fisheries and Kinship", author: "Ana Souza", lines: ["x"] }));
+    const sid = (await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [pdf] } })).json.items[0].sourceId as string;
+    expect((await call({ url: `/projects/${pid}/sources/${sid}` })).json.timeZone).toBeNull();
+    await call({ method: "PUT", url: `/projects/${pid}/time-zone`, body: { timeZone: "Pacific/Auckland" } });
+    expect((await call({ url: `/projects/${pid}/sources/${sid}` })).json.timeZone).toBe("Pacific/Auckland");
+    // The PATCH and recheck answers, which the screens read in its place, say it too.
+    expect((await call({ method: "PATCH", url: `/projects/${pid}/sources/${sid}/fields`, body: { field: "/issued", value: "2001" } })).json.timeZone).toBe("Pacific/Auckland");
+    expect((await call({ method: "PATCH", url: `/projects/${pid}/sources/${sid}`, body: { publisher: "Delta Press" } })).json.timeZone).toBe("Pacific/Auckland");
+    expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/recheck` })).json.timeZone).toBe("Pacific/Auckland");
   });
 
   it("a linked file's absolute path never leaves the service (R132)", async () => {

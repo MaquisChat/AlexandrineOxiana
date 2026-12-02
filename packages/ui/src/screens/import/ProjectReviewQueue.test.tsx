@@ -4,7 +4,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import type { ReviewItem } from "../../api/import";
 import { http, HttpResponse } from "msw";
 import { LOOKUP_WAITING_TEXT } from "@ao/shared";
@@ -459,5 +459,21 @@ describe("the project's whole review queue (Task 67)", () => {
     await screen.findByLabelText(/passphrase/i);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByText(/Entry \d/)).toBeNull();
+  });
+});
+
+describe("FR-807: a field's evidence in the queue is dated in the project's time zone", () => {
+  it("a Chicago computer at 06:00 on 3 December, the project set to Pacific/Auckland: \"recorded 2026-12-04\"", async () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/Chicago";
+    onTestFinished(() => {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    });
+    const title = { ...titleReview("conflict"), evidence: [{ value: "Entry 3", from: { kind: "page-dom", label: "the web page" }, at: "2026-12-03T12:00:00.000Z" }] };
+    const { user } = setup({ ...BASE, sources: { ...BASE.sources, s3: { ...record(3, "Entry 3", [issuedReview("conflict"), title]), timeZone: "Pacific/Auckland" } } });
+    await user.click(await screen.findByRole("button", { name: "Show Entry 3" }));
+    await user.click(await screen.findByRole("button", { name: "Title: Conflict" }));
+    expect((await screen.findByRole("list", { name: "Evidence for Title" })).textContent).toContain(", recorded 2026-12-04:");
   });
 });
