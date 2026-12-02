@@ -23,6 +23,7 @@ const SEALED = "019a6f00-0000-7000-8000-000000000002";
 /** A project whose kind the app never learned. */
 const STRANGER = "019a6f00-0000-7000-8000-000000000003";
 const BATCH = "019a7000-0000-7000-8000-0000000000b1";
+const HARBOUR_LINK = "https://video.example.org/harbour-master-letters";
 
 const project = (id: string, name: string, encrypted: boolean) => ({ id, name, folder: name, encrypted, unlocked: true, profiles: [] });
 const LIST = { projects: [project(PLAIN, "Thesis", false), project(SEALED, "Clinic interviews", true)] };
@@ -168,10 +169,19 @@ const CASES: Case[] = [
   {
     name: "Capture",
     href: (p) => `/capture?project=${p}`,
-    handlers: () => [],
+    // Fourth fix round, Minor 4: one capture in the queue, with a recognisable address, stands for the project's content.
+    handlers: () => {
+      const summary = { queueId: "q1", kind: "links", startedBy: "desktop", done: 1, total: 1, finished: true, startedAt: "2026-11-12T10:00:00.000Z", finishedAt: "2026-11-12T10:01:00.000Z" };
+      return [
+        http.get(url("/projects/:id/captures"), ({ params }) => HttpResponse.json({ queues: [{ ...summary, projectId: params.id }] })),
+        http.get(url("/projects/:id/captures/:qid"), ({ params }) =>
+          HttpResponse.json({ ...summary, projectId: params.id, urls: [HARBOUR_LINK], items: [{ url: HARBOUR_LINK, status: "created", sourceId: "s1" }] }),
+        ),
+      ];
+    },
     ready: async () => {
       await screen.findByRole("textbox", { name: "Links, one per line" });
-      return "Links, one per line";
+      return (await screen.findByText(HARBOUR_LINK)).textContent ?? "";
     },
     type: async (user) => {
       await user.type(screen.getByRole("textbox", { name: "Links, one per line" }), "https://example.org/harbour");
