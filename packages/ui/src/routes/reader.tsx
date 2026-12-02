@@ -267,6 +267,10 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
       if (ac.signal.aborted) return;
       ac.abort();
       setEnded(why);
+      // Fourth fix round, point 1: what was loaded of the source (its title and files, given only with the key) goes at a
+      // "locked" end, and at a "closed" one unless the project is known plain (a close locks every encrypted project).
+      const plain = encrypted.current?.projectId === projectId && !encrypted.current.encrypted;
+      if (why === "locked" || (why === "closed" && !plain)) setLoaded((l) => (l.kind === "ready" ? { ...l, title: "", files: [] } : l));
     };
     if (!watching) return end("closed");
     /** A question is out or a retry is waiting: states arriving meanwhile only ask for one more question after. */

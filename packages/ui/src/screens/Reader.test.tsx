@@ -25,6 +25,8 @@ vi.mock("../reader/pdfjs", async (importOriginal) => ({ ...(await importOriginal
 
 useMockService();
 
+const SOURCE_TITLE = SOURCE_FILE.source.title.variants[0]!.value;
+
 const SENTENCES = {
   locked: "This project is locked. Unlock it in the library to read its files.",
   missing: "The file of this source is not where it was recorded, so it cannot be shown.",
@@ -791,6 +793,37 @@ describe("ReaderRoute: the reader ends at once when its project is locked or its
       expect(svc.projectReads.length).toBe(reads);
       expect(f.destroy).toHaveBeenCalled();
       expectNothingLeft(container);
+      unmount();
+    }
+  });
+
+  // Fourth fix round, point 1: what was loaded of the source goes at a "locked" end, its title included (it is given only
+  // with the key); at a "closed" end too unless the project is known plain (a close locks every encrypted project).
+  it("a lock found by the route's own question leaves no title of the source: the heading is Reader", async () => {
+    let unlocked = true;
+    const svc = serveRoute({ unlocked: () => unlocked });
+    const f = textHandle();
+    await openRoute(f);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(SOURCE_TITLE);
+    unlocked = false;
+    svc.events.send("library.state", STATE);
+    await screen.findByRole("heading", { level: 2, name: "Project locked" });
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Reader");
+    expect(document.body.textContent).not.toContain(SOURCE_TITLE);
+  });
+
+  it("the library closed: the title goes for a project not known plain, and stays for a plain one", async () => {
+    for (const encrypted of [true, false]) {
+      const svc = serveRoute({ unlocked: () => true, projects: () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted, unlocked: true }] }) as unknown as Response });
+      const { unmount } = await openRoute(textHandle());
+      // The route learns the project's kind from its own question at a state.
+      const reads = svc.projectReads.length;
+      svc.events.send("library.state", STATE);
+      await waitFor(() => expect(svc.projectReads.length).toBe(reads + 1));
+      await flush();
+      svc.events.send("library.state", { open: false });
+      await screen.findByRole("heading", { level: 2, name: "Library closed" });
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(encrypted ? "Reader" : SOURCE_TITLE);
       unmount();
     }
   });
@@ -2359,6 +2392,9 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
       expect(r.container.querySelector("canvas")).toBeNull();
       expect(anywhere()).not.toContain("Words of page");
       expect(anywhere()).not.toContain("Half a thought");
+      // Fourth fix round, point 1: the source's title (given only with the key) is not left as the heading either.
+      expect(anywhere()).not.toContain(SOURCE_TITLE);
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Reader");
       expect(screen.queryByText("The note you were writing was not saved. Copy it from here if you want to keep it.")).toBeNull();
       // Nothing is asked of the file afterwards, at the adoption either.
       svc.events.send("library.state", OPEN_STATE);
