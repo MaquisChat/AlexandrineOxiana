@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -63,6 +63,14 @@ function mkDeps(over: Partial<Deps> = {}): Deps {
   };
 }
 const depsB = () => mkDeps({ deviceId: "dev-B", hostname: "host-B", pid: 200 });
+/**
+ * FR-815 (R817): the lock file as a holder that stopped `ms` ago leaves it, by the file system's clock (its modification
+ * time that far back), to go with the injected clock moved on by as much. Another device's lock is taken over only when both say so.
+ */
+async function lockUntouchedFor(ms: number): Promise<void> {
+  const t = new Date(Date.now() - ms);
+  await utimes(join(root, ".lock"), t, t);
+}
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "lib-"));
@@ -214,6 +222,7 @@ describe("lock", () => {
   it("takes over after 121 s without heartbeat", async () => {
     await createLibrary(root, "Mine", mkDeps());
     now += 121_000;
+    await lockUntouchedFor(121_000);
     const b = await openLibrary(root, depsB());
     expect(b.mode).toBe("read-write");
     expect(JSON.parse(await readFile(join(root, ".lock"), "utf8")).deviceId).toBe("dev-B");
@@ -222,6 +231,7 @@ describe("lock", () => {
   it("still locked at exactly 120 s", async () => {
     await createLibrary(root, "Mine", mkDeps());
     now += 120_000;
+    await lockUntouchedFor(121_000); // the file system's clock says stale: the 120 s of this computer's clock decide
     expect((await openLibrary(root, depsB())).mode).toBe("read-only");
   });
 
@@ -264,6 +274,7 @@ describe("lock", () => {
   it("close does not remove a lock that now belongs to another device", async () => {
     const a = await createLibrary(root, "Mine", mkDeps());
     now += 121_000;
+    await lockUntouchedFor(121_000);
     const b = await openLibrary(root, depsB());
     await a.close();
     expect(JSON.parse(await readFile(join(root, ".lock"), "utf8")).deviceId).toBe("dev-B");
@@ -273,6 +284,7 @@ describe("lock", () => {
   it("after taking over, re-reads after settleMs and yields if someone else won", async () => {
     await createLibrary(root, "Mine", mkDeps());
     now += 121_000;
+    await lockUntouchedFor(121_000);
     const racing = mkDeps({
       deviceId: "dev-B",
       hostname: "host-B",
@@ -361,6 +373,7 @@ describe("fix round 1", () => {
     const lost: unknown[] = [];
     const a = await createLibrary(root, "Mine", mkDeps(), { onLockLost: (h) => lost.push(h) });
     now += 121_000; // A stopped heartbeating (e.g. laptop asleep)
+    await lockUntouchedFor(121_000);
     await openLibrary(root, depsB());
     now += 30_000;
     await tick(0);
@@ -427,6 +440,7 @@ describe("fix round 1", () => {
   it("retries once when the lock vanishes during the settle window", async () => {
     await createLibrary(root, "Mine", mkDeps());
     now += 121_000;
+    await lockUntouchedFor(121_000);
     const p = acquireLock(root, { ...depsB(), settleMs: 100 });
     for (let i = 0; i < 200; i++) {
       const l = JSON.parse(await readFile(join(root, ".lock"), "utf8"));
@@ -489,6 +503,7 @@ describe("lock holder's device name (R118 c)", () => {
   it("a handle demoted by another device taking the lock names that device; holder unknown → none", async () => {
     const a = await createLibrary(root, "Mine", mkDeps());
     now += 121_000;
+    await lockUntouchedFor(121_000);
     await openLibrary(root, depsB());
     now += 30_000;
     await tick(0);
