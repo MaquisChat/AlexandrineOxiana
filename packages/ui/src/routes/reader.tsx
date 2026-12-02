@@ -155,6 +155,12 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
    * the folder's own `source.wait` frame `{ libraryFolder: null }` comes inside the adoption, before it is complete.
    */
   const [openAgain, setOpenAgain] = useState(0);
+  /**
+   * FR-795 (second fix round, point 1): whether the project is encrypted, as the last answer to the A9 question said;
+   * undefined until one came. A frame that says `projectsLocked` (the keys kept while the folder was gone are wiped) ends
+   * the reader as locked unless this is false: a project whose kind was never learned counts as encrypted.
+   */
+  const encrypted = useRef<{ projectId: string; encrypted: boolean } | undefined>(undefined);
   /** Asks, while the reader is shown, whether its project is still there and unlocked (R8: the screen's list answered 404). */
   const askNow = useRef<(() => void) | undefined>(undefined);
 
@@ -287,6 +293,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
         const { projects } = await client.request<{ projects: ProjectSummary[] }>("GET", "/projects", { signal: rq.signal });
         if (ac.signal.aborted) return true;
         const mine = projects.find((p) => p.id === projectId);
+        if (mine) encrypted.current = { projectId, encrypted: mine.encrypted === true };
         if (!mine) end("gone");
         else if (mine.unlocked === false) end("locked");
         return true;
@@ -319,6 +326,8 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
         asking = false;
       }
     };
+    /** `projectsLocked`: the service wiped the kept keys; a project not known to be plain ends as locked (point 1). */
+    const lockedWhileGone = (folder: unknown) => libraryFolderOf(folder)?.projectsLocked === true && !(encrypted.current?.projectId === projectId && !encrypted.current.encrypted);
     const listen = async () => {
       while (!ac.signal.aborted) {
         try {
@@ -329,12 +338,14 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
             if (e.type === "source.wait") {
               const w = e.data as { libraryFolder?: unknown };
               if ("libraryFolder" in w) setFolderGone(libraryFolderOf(w.libraryFolder)?.gone === true);
+              if (lockedWhileGone(w.libraryFolder)) return end("locked");
               continue;
             }
             if (e.type !== "library.state") continue;
             const d = e.data as LibraryState & { libraryFolder?: unknown };
             setFolderGone(d.open !== false && libraryFolderOf(d.libraryFolder)?.gone === true);
             if (d.open === false || (d.libraryId !== undefined && d.libraryId !== watching)) return end("closed");
+            if (lockedWhileGone(d.libraryFolder)) return end("locked");
             if (libraryFolderOf(d.libraryFolder) === null) setOpenAgain((n) => n + 1);
             if (d.mode) {
               const readOnly = d.mode !== "read-write";

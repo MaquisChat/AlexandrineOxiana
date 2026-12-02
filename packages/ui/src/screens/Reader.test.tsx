@@ -2167,4 +2167,76 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
       expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     });
   });
+
+  // Second fix round (point 1): `projectsLocked` is a lock. The service has wiped the keys of the projects it kept
+  // unlocked; nothing an encrypted project decrypted stays on the screen, the unsaved note's text included.
+  describe("projectsLocked while the folder is gone", () => {
+    const encryptedProject = () => HttpResponse.json({ projects: [{ id: "p1", name: "Dissertation", folder: "Dissertation", encrypted: true, unlocked: true }] }) as unknown as Response;
+    const KEPT = { ...GONE_STATE, libraryFolder: { lockWaiting: false, gone: true, projectsKept: true } };
+    const LOCKED_FOLDER = { lockWaiting: false, gone: true, projectsLocked: true };
+    const anywhere = () => [document.body.textContent ?? "", ...[...document.querySelectorAll("textarea, input")].map((e) => (e as HTMLInputElement).value)].join("\n");
+
+    /** The reader open with a note being typed, the folder gone with the keys kept, and a part of the file waiting. */
+    async function keptWhileGone(projects: () => Response) {
+      const flag = { gone: false };
+      const svc = serveGone({ late: () => (flag.gone ? offline() : "ok"), projects: () => (flag.gone ? offline() : projects()) });
+      const { f, r, askLate } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+      await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+      flag.gone = true;
+      svc.events.send("library.state", KEPT);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      askLate();
+      await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(r.container.querySelector('[data-page-number="1"] canvas')).not.toBeNull();
+      return { svc, f, r };
+    }
+
+    it.each([
+      ["the library's state", "library.state", { ...GONE_STATE, libraryFolder: LOCKED_FOLDER }],
+      ["the folder's own frame", "source.wait", { libraryFolder: LOCKED_FOLDER }],
+    ])("an encrypted project: projectsLocked in %s ends the reader as locked, and nothing it decrypted stays, the note's text included", async (_what, type, data) => {
+      const { svc, f, r } = await keptWhileGone(encryptedProject);
+      svc.events.send(type, data);
+      await expectState("Project locked", SENTENCES.locked);
+      expect(f.destroy).toHaveBeenCalled();
+      expect(r.container.querySelector("canvas")).toBeNull();
+      expect(anywhere()).not.toContain("Words of page");
+      expect(anywhere()).not.toContain("Half a thought");
+      expect(screen.queryByText("The note you were writing was not saved. Copy it from here if you want to keep it.")).toBeNull();
+      // Nothing is asked of the file afterwards, at the adoption either.
+      svc.events.send("library.state", OPEN_STATE);
+      await flush();
+      expect(svc.lateAsked).toHaveLength(1);
+    });
+
+    it("a project that is not encrypted: projectsLocked changes nothing in the reader", async () => {
+      const { svc, f, r } = await keptWhileGone(plainProject);
+      svc.events.send("library.state", { ...GONE_STATE, libraryFolder: LOCKED_FOLDER });
+      svc.events.send("source.wait", { libraryFolder: LOCKED_FOLDER });
+      await flush();
+      await flush();
+      expect(document.querySelector(".ao-reader-state")).toBeNull();
+      expect(f.destroy).not.toHaveBeenCalled();
+      expect(r.container.querySelector('[data-page-number="1"] canvas')).not.toBeNull();
+      expect((screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement).value).toBe("Half a thought about page 1");
+    });
+
+    it("a project whose kind the reader never learned (its question never answered) counts as encrypted: projectsLocked ends the reader as locked", async () => {
+      const svc = serveGone({ late: () => "ok", projects: offline });
+      const { f } = openGoneRoute();
+      await screen.findByRole("region", { name: "Page 1 of 10" });
+      svc.events.send("library.state", KEPT);
+      expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+      svc.events.send("source.wait", { libraryFolder: LOCKED_FOLDER });
+      await expectState("Project locked", SENTENCES.locked);
+      expect(f.destroy).toHaveBeenCalled();
+    });
+  });
 });
