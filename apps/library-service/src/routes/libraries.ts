@@ -140,12 +140,14 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const path = absPath(b, "path");
     const name = str(b, "name", 200);
     state.roots.add(path);
-    // FR-798: one opening of a library at a time.
-    return state.oneOpenAtATime(async () => {
+    // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+    return state.openSuperseding(async ({ stillWanted, check }) => {
       await state.closeLibrary();
       if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+      await check();
       const lib = await createLibrary(path, name, state.deps);
-      await state.adopt(lib, { newLibrary: true });
+      await check(lib);
+      await state.adopt(lib, { newLibrary: true, stillWanted });
       return libraryView(ctx);
     });
   });
@@ -168,11 +170,13 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   app.post("/libraries/open", async (req) => {
     const path = absPath(bodyOf(req), "path");
     state.roots.add(path);
-    // FR-798: one opening of a library at a time (the second waits for the first; its close then closes it in full).
-    return state.oneOpenAtATime(async () => {
+    // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+    return state.openSuperseding(async ({ stillWanted, check }) => {
       await state.closeLibrary();
+      await check();
       const lib = await state.openLibrary(path);
-      await state.adopt(lib);
+      await check(lib);
+      await state.adopt(lib, { stillWanted });
       return libraryView(ctx);
     });
   });
@@ -211,15 +215,17 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const path = absPath(b, "path");
     const libraryId = str(b, "libraryId", 64);
     state.roots.add(path);
-    // FR-798: one opening of a library at a time.
-    const r = await state.oneOpenAtATime(async () => {
+    // FR-798 (R801): a later open, create or reconnect supersedes this one while it is in hand.
+    const r = await state.openSuperseding(async ({ stillWanted, check }) => {
       await state.closeLibrary();
       if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+      await check();
       // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
       const note = await state.finishUnfinishedMove(path);
       const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState() });
+      await check(r.library);
       if (note) state.noteOpening(r.library, note);
-      await state.adopt(r.library);
+      await state.adopt(r.library, { stillWanted });
       return r;
     });
     return {

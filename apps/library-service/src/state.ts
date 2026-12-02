@@ -94,7 +94,7 @@ import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked,
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
 import { LIBRARY_PROBE_EVERY_MS, markOffline, type FolderAnswer, type FolderWatchClock } from "@ao/library";
-import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT } from "@ao/shared";
+import { GONE_KEYS_KEPT_MINUTES, LIBRARY_FOLDER_GONE_TEXT, OPEN_SUPERSEDED_TEXT } from "@ao/shared";
 
 import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
 
@@ -1241,19 +1241,36 @@ export class ServiceState {
     return this.startup;
   }
 
-  /** FR-798: the open, create or reconnect of a library running now; the next one waits for it to end. */
-  private openTurn: Promise<unknown> = Promise.resolve();
+  /** FR-798: the open, create or reconnect of a library in hand; a later one supersedes it. */
+  private openAttempt: { superseded: boolean } | undefined;
 
   /**
-   * FR-798 (R796 ruling 24): one opening of a library at a time. Two requests that open (or create, or reconnect) a
-   * library at the same instant no longer both pass the close with no session and both become the session: the second
-   * waits for the first to end, then its own close closes the first library in full (its lock file, its keys, its folder
-   * probe), as any switch does. A failure of the first does not stop the second.
+   * FR-798 (R801 ruling 31): a later open, create or reconnect SUPERSEDES the one in hand, as the reopen at start is
+   * superseded (`reopenLast`); it never waits behind it. The superseded one goes on until its open returns (a read stuck
+   * in the operating system cannot be cancelled); what it opened is then closed in full and never becomes the session
+   * (`check(lib)`, or `adopt`'s `stillWanted`: its lock file, its keys, its folder probe), and it is answered 409
+   * OPEN_SUPERSEDED. A close does not supersede it (as before FR-798, an open in hand goes on).
    */
-  oneOpenAtATime<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.openTurn.then(fn, fn);
-    this.openTurn = run.catch(() => {});
-    return run;
+  async openSuperseding<T>(fn: (o: { stillWanted: () => boolean; check: (lib?: Library) => Promise<void> }) => Promise<T>): Promise<T> {
+    if (this.openAttempt) this.openAttempt.superseded = true;
+    const attempt = { superseded: false };
+    this.openAttempt = attempt;
+    const stillWanted = () => !attempt.superseded;
+    const check = async (lib?: Library) => {
+      if (stillWanted()) return;
+      await lib?.close().catch(() => {});
+      throw new Error("superseded");
+    };
+    try {
+      const r = await fn({ stillWanted, check });
+      await check();
+      return r;
+    } catch (err) {
+      if (!stillWanted()) throw new ApiError(409, "OPEN_SUPERSEDED", OPEN_SUPERSEDED_TEXT);
+      throw err;
+    } finally {
+      if (this.openAttempt === attempt) this.openAttempt = undefined;
+    }
   }
 
   /** The researcher chose (opened, created or closed a library): the reopen at start no longer applies (I1). */

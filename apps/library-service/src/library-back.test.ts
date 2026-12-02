@@ -1082,53 +1082,162 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
   );
 });
 
-describe("FR-798 (R796 ruling 24): two opens of a library at the same instant", () => {
-  it("one open at a time: the second waits for the first to end; the library that loses is closed in full (its lock file, its keys, its folder probe)", async () => {
+describe("FR-798 (R801 ruling 31): a later open, create or reconnect supersedes the one in hand", () => {
+  const SUPERSEDED = { code: "OPEN_SUPERSEDED", message: "Another library was opened in the meantime, so this one was not opened." };
+  /** Two libraries made and closed, then a service whose engine open of each waits at its own gate. */
+  async function twoLibraries(opts: { sealedInA?: boolean } = {}) {
     const a = await newLibrary("Shelf A", "Library A");
-    expect((await call({ method: "POST", url: "/projects", body: { name: "Sealed", governanceYaml: GOV, encryption: { enabled: true, passphrase: "correct horse battery" } } })).status).toBe(200);
+    if (opts.sealedInA) expect((await call({ method: "POST", url: "/projects", body: { name: "Sealed", governanceYaml: GOV, encryption: { enabled: true, passphrase: "correct horse battery" } } })).status).toBe(200);
     expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
     const b = await newLibrary("Shelf B", "Library B");
     expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
     await svc!.close();
-    const gates = new Map<string, ReturnType<typeof gateOf>>([
-      [a, gateOf()],
-      [b, gateOf()],
-    ]);
-    const reached = new Set<string>();
+    const gates = new Map<string, ReturnType<typeof gateOf>>();
     svc = await start({
       openLibrary: async (root, d, o) => {
         const lib = await openLibrary(root, d, o);
-        reached.add(root);
         await gates.get(root)?.wait();
         return lib;
       },
     });
-    const rings: Array<{ root: string; size: () => number }> = [];
-    const off = svc.state.events.subscribe(() => {
+    return { a, b, gates };
+  }
+  /** What the library that lost left: no lock file of ours, and only the open library's probe. */
+  async function closedInFull(root: string): Promise<void> {
+    await expect(fsStat(join(root, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(probe.intervals.size).toBe(svc!.state.session ? 1 : 0);
+  }
+
+  it("P1: an open stuck on a drive that does not answer, then a close, then an open of another library: the later open answers 200 at once; the stuck one, let go, is closed in full and answered 409", async () => {
+    const { a, b, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the first open");
+    // A close during it answers and frees nothing it did not free before FR-798 (the open in hand goes on).
+    expect((await within(call({ method: "POST", url: "/libraries/close" }), 20_000, "the close")).status).toBe(200);
+    const second = await within(call({ method: "POST", url: "/libraries/open", body: { path: b } }), 30_000, "the later open");
+    expect(second.status, second.body).toBe(200);
+    expect(svc!.state.session!.lib.root).toBe(b);
+    // The stuck open returns at last: what it opened is closed in full and never becomes the session.
+    gates.get(a)!.open();
+    const r1 = await within(first, 30_000, "the stuck open's answer");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(b);
+    await closedInFull(a);
+    expect(JSON.parse(await readFile(join(b, ".lock"), "utf8"))).toMatchObject({ deviceId: deps.deviceId });
+  }, 90_000);
+
+  it("P2: a create behind an open stuck on a drive: the create answers 200 at once; the stuck open is answered 409", async () => {
+    const { a, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the first open");
+    const third = join(tmp, "Shelf C");
+    const created = await within(call({ method: "POST", url: "/libraries", body: { path: third, name: "Library C" } }), 30_000, "the create");
+    expect(created.status, created.body).toBe(200);
+    expect(svc!.state.session!.lib.root).toBe(third);
+    gates.get(a)!.open();
+    const r1 = await within(first, 30_000, "the stuck open's answer");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(third);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("two opens at the same instant (the original FR-798): exactly one session, the later one; the earlier is closed in full and answered 409", async () => {
+    const { a, b, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    gates.set(b, gateOf());
+    const adopted: string[] = [];
+    const off = svc!.state.events.subscribe(() => {
       const s = svc!.state.session;
-      if (s && !rings.some((r) => r.root === s.lib.root)) rings.push({ root: s.lib.root, size: () => s.ring.size });
+      if (s && !adopted.includes(s.lib.root)) adopted.push(s.lib.root);
     });
     onTestFinished(() => off());
     const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
     await within(gates.get(a)!.reached, 20_000, "the first open");
     const second = call({ method: "POST", url: "/libraries/open", body: { path: b } });
-    // A request asked after the second has been served: the second has not begun its open while the first runs.
-    expect((await call({ url: "/libraries" })).status).toBe(200);
-    await turns(10);
-    const secondBeganMeanwhile = reached.has(b);
-    // Both let go at the same instant (as two opens racing would be).
+    await within(gates.get(b)!.reached, 20_000, "the second open");
+    // Both let go at the same instant.
     gates.get(a)!.open();
     gates.get(b)!.open();
     const [r1, r2] = await within(Promise.all([first, second]), 60_000, "the two opens");
-    expect(secondBeganMeanwhile).toBe(false);
-    expect(r1.status, r1.body).toBe(200);
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
     expect(r2.status, r2.body).toBe(200);
-    await svc.state.idle();
-    expect(svc.state.session!.lib.root).toBe(b);
+    await svc!.state.idle();
+    expect(adopted).toEqual([b]);
+    expect(svc!.state.session!.lib.root).toBe(b);
     expect(stateOf()).toMatchObject({ open: true, mode: "read-write" });
-    // The library that lost: closed in full — no lock file of ours, one probe (the open library's), no key.
-    await expect(fsStat(join(a, ".lock"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(probe.intervals.size).toBe(1);
-    for (const r of rings.filter((x) => x.root === a)) expect(r.size()).toBe(0);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("the earlier open already the session with a project UNLOCKED, and a later open of another library while it is still in hand: the earlier is closed in full (its key zeroed, its lock file, its probe) and answered 409", async () => {
+    const { a, b } = await twoLibraries({ sealedInA: true });
+    // The earlier open is held after its adoption has made it the session (at the carrying of the look-up holds).
+    const g = gateOf();
+    const real = svc!.state.carryLookUpHolds.bind(svc!.state);
+    vi.spyOn(svc!.state, "carryLookUpHolds").mockImplementationOnce(async (s, ids) => {
+      await g.wait();
+      return real(s, ids);
+    });
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(g.reached, 20_000, "the earlier open's adoption");
+    const sa = svc!.state.session!;
+    expect(sa.lib.root).toBe(a);
+    const pid = sa.repo.listProjects().find((p) => p.encryption.enabled)!.id;
+    const unlocked = await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: "correct horse battery" } });
+    expect(unlocked.status, unlocked.body).toBe(200);
+    const key = sa.ring.get(sa.repo.getProject(pid).encryption.keyId!)!;
+    expect(zeroed(key)).toBe(false);
+    const closes = vi.spyOn(svc!.state, "closeLibrary");
+    const second = call({ method: "POST", url: "/libraries/open", body: { path: b } });
+    await until(() => closes.mock.calls.length > 0, 20_000, "the later open's close");
+    g.open();
+    const [r1, r2] = await within(Promise.all([first, second]), 60_000, "the two opens");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    expect(r2.status, r2.body).toBe(200);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(b);
+    expect(zeroed(key)).toBe(true);
+    expect(sa.ring.size).toBe(0);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("a create racing an open: the later (the create) is the session; the open is closed in full and answered 409", async () => {
+    const { a, gates } = await twoLibraries();
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the open");
+    const third = join(tmp, "Shelf C");
+    const created = call({ method: "POST", url: "/libraries", body: { path: third, name: "Library C" } });
+    gates.get(a)!.open();
+    const [r1, r2] = await within(Promise.all([first, created]), 60_000, "the open and the create");
+    expect(r1.status, r1.body).toBe(409);
+    expect(r1.json.error).toEqual(SUPERSEDED);
+    expect(r2.status, r2.body).toBe(200);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(third);
+    await closedInFull(a);
+  }, 90_000);
+
+  it("a reconnect supersedes an open stuck on a drive: the reconnect answers 200; the stuck open is answered 409", async () => {
+    const { a, b, gates } = await twoLibraries();
+    const libraryId = JSON.parse(await readFile(join(b, "library.json"), "utf8")).libraryId as string;
+    gates.set(a, gateOf());
+    const first = call({ method: "POST", url: "/libraries/open", body: { path: a } });
+    await within(gates.get(a)!.reached, 20_000, "the open");
+    const r2 = await within(call({ method: "POST", url: "/libraries/reconnect", body: { path: b, libraryId } }), 30_000, "the reconnect");
+    expect(r2.status, r2.body).toBe(200);
+    gates.get(a)!.open();
+    const r1 = await within(first, 30_000, "the stuck open's answer");
+    expect(r1.status, r1.body).toBe(409);
+    await svc!.state.idle();
+    expect(svc!.state.session!.lib.root).toBe(b);
+    await closedInFull(a);
   }, 90_000);
 });
