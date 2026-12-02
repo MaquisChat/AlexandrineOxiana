@@ -2557,10 +2557,12 @@ export class ServiceState {
         }
         this.roots.add(lib.root);
         const adopted = await this.adopt(lib, { stillWanted: () => !dropped(), unlockCarried: (repo) => this.unlockCarried(run, repo) });
-        // What an unlock starts, for each project its carried key unlocked (the unlock route's own steps).
-        if (run.unlocked.size && this.session === adopted) {
-          for (const id of run.unlocked) if (adopted.repo.isUnlocked(id)) await this.afterUnlock(adopted, id);
-          this.publishState();
+        // R801 (general review Minor 3): the keys went in before `activate`, which has already started for these projects
+        // what an unlock starts (Find, the scheduled backups with the destruction retry, the look-up holds and the
+        // look-up-again pass, and, with the worker attached, its jobs and the transcription lists). Only what it has not
+        // done runs now: without a worker, the transcription list's loop, as the unlock route starts it.
+        if (this.session === adopted && !adopted.workerClient) {
+          for (const id of run.unlocked) if (adopted.repo.isUnlocked(id)) this.transcriptionList.kick(adopted, id);
         }
       } catch (err) {
         if (dropped()) return; // superseded meanwhile: nothing to report

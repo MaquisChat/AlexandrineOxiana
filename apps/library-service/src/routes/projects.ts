@@ -169,8 +169,8 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     const secret = str(bodyOf(req), "secret", 1024);
     // An unlock a lock overtakes rejects as locked (R435 a): 423, and nothing below is resumed.
     await limit.guard(id, () => s.repo.unlockProject(id, secret, lockAsks));
-    // Work that waited for the key (R142, R99 I7, R566 (4), R600 I1): one method, which the reopen's hand-over of a key
-    // carried over a gone folder calls too (R796).
+    // Work that waited for the key (R142, R99 I7, R566 (4), R600 I1): one method (R796; the reopen's hand-over of a key
+    // carried over a gone folder leaves it to the adoption's `activate`, R801).
     await state.afterUnlock(s, id);
     state.publishState();
     return { unlocked: true };

@@ -875,16 +875,40 @@ describe("the keys kept while the folder was gone are carried over the reopen (R
     expect(carriedKeys).toHaveLength(1);
     expect(carriedKeys[0]).toHaveLength(1);
     expect(zeroed(carriedKeys[0]![0]!)).toBe(true);
-    // What an unlock starts has started (the route's own steps).
-    expect(looked.mock.calls).toContainEqual([[a.id]]);
+    // What an unlock starts has started (R801: by the adoption's `activate`, which covers every unlocked project, and,
+    // with no worker, the transcription list's loop as the unlock route starts it).
+    expect(looked.mock.calls.some((c) => c[0] === undefined || c[0].includes(a.id))).toBe(true);
     expect(kicked.mock.calls.some((c) => c[1] === a.id)).toBe(true);
-    expect(found.mock.calls.some((c) => c[1] === a.id)).toBe(true);
+    expect(found.mock.calls.some((c) => c[0] === s && (c[1] === undefined || c[1] === a.id))).toBe(true);
     expect(folderFrames().at(-1)).toEqual({ libraryFolder: null });
     // The time's end, later, does nothing: its timer went when the reopen began.
     wall += KEPT_MS;
     await answers("real", 2);
     expect(s.repo.isUnlocked(a.id)).toBe(true);
     expect(probe.intervals.size).toBe(1);
+  }, 90_000);
+
+  it("R801 (general review Minor 3, keys review M4): the hand-over starts nothing twice: one backup pass, one look-up-again pass and one Find resumption cover a handed-over project", async () => {
+    const path = await newLibrary();
+    const a = await sealedProject();
+    const old = svc!.state.session!.lib;
+    await svc!.state.idle();
+    const away = await goAway(path);
+    const backups = vi.spyOn(svc!.state, "runScheduledBackups");
+    const looked = vi.spyOn(svc!.state, "startLookUpAgain");
+    const found = vi.spyOn(svc!.state, "resumeFind");
+    const holds = vi.spyOn(svc!.state, "carryLookUpHolds");
+    await comeBack(away, path, old);
+    await backSettled();
+    await svc!.state.idle();
+    const s = svc!.state.session!;
+    expect(s.lib).not.toBe(old);
+    expect(s.repo.isUnlocked(a.id)).toBe(true);
+    const covers = (arg: unknown) => arg === undefined || arg === a.id || (Array.isArray(arg) && arg.includes(a.id));
+    expect(backups.mock.calls.filter((c) => covers(c[0]))).toHaveLength(1);
+    expect(looked.mock.calls.filter((c) => covers(c[0]))).toHaveLength(1);
+    expect(found.mock.calls.filter((c) => c[0] === s && covers(c[1]))).toHaveLength(1);
+    expect(holds.mock.calls.filter((c) => c[0] === s && covers(c[1]))).toHaveLength(1);
   }, 90_000);
 
   it("back after the time: the project is locked, and nothing was carried", async () => {
