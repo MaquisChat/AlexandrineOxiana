@@ -383,6 +383,11 @@ export interface WatchDeps {
   /** Test seam (honoured only when NODE_ENV=test, R47): false starts no file-system watcher, so only scans find files. */
   watchEvents?: boolean;
   /**
+   * Test seam (honoured only when NODE_ENV=test, R47; FR-801): the clock and timers of the status pushes alone (when the
+   * last push was, and the wait for the next one), so that a test of their coalescing does not rest on real time.
+   */
+  statusClock?: { now(): number; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
+  /**
    * How the folder is watched (default: "tree" on macOS and Windows, "per-folder" elsewhere). "tree": ONE watcher for
    * the whole tree (the system's own recursion, so setting it up is one call). "per-folder": one watcher per folder
    * (Linux, whose system watches one folder at a time). Injected so that both forms are tested on every platform.
@@ -1380,22 +1385,26 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
       ...(fetching ? { downloading: { file: fetching.rel, bytes: fetching.bytes } } : {}),
     };
   }
+  const pushClock = (process.env.NODE_ENV === "test" && deps.statusClock) || {
+    now: () => Date.now(),
+    setTimeout: (fn: () => void, ms: number): unknown => setTimeout(fn, ms).unref(),
+    clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
   let lastPushAt = 0;
   let lastPushedState: string | null = null;
-  let pushTimer: ReturnType<typeof setTimeout> | undefined;
+  let pushTimer: unknown;
   function send(fromTimer = false) {
-    if (pushTimer) clearTimeout(pushTimer);
+    if (pushTimer !== undefined) pushClock.clearTimeout(pushTimer);
     pushTimer = undefined;
     // A timer may fire a few ms before the interval by the wall clock (libuv starts it from its cached loop time):
     // the rest is waited for, so two pushes of the same state are never closer than the interval (N6).
-    const early = lastPushAt + WATCH_STATUS_INTERVAL_MS - Date.now();
+    const early = lastPushAt + WATCH_STATUS_INTERVAL_MS - pushClock.now();
     if (fromTimer && early > 0 && stateNow() === lastPushedState && !stopped) {
-      pushTimer = setTimeout(() => send(true), early);
-      pushTimer.unref?.();
+      pushTimer = pushClock.setTimeout(() => send(true), early);
       return;
     }
     const s = status();
-    lastPushAt = Date.now();
+    lastPushAt = pushClock.now();
     lastPushedState = s.state;
     try {
       deps.onStatus?.(s);
@@ -1407,9 +1416,8 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
   function touch() {
     if (!deps.onStatus) return;
     if (stateNow() !== lastPushedState) return send();
-    if (pushTimer || stopped) return;
-    pushTimer = setTimeout(() => send(true), Math.max(0, lastPushAt + WATCH_STATUS_INTERVAL_MS - Date.now()));
-    pushTimer.unref?.();
+    if (pushTimer !== undefined || stopped) return;
+    pushTimer = pushClock.setTimeout(() => send(true), Math.max(0, lastPushAt + WATCH_STATUS_INTERVAL_MS - pushClock.now()));
   }
 
   // ---- the folder ---------------------------------------------------------------------------------------------

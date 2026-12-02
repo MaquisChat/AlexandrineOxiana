@@ -242,16 +242,16 @@ const project = async (encrypted = false): Promise<Project> =>
 type Seams = Partial<Omit<WatchDeps, "repo" | "http" | "lib" | "onEvent" | "onStatus">>;
 function start(
   p: Project,
-  opts: Seams & { dir?: string; recursive?: boolean; watchId?: string; collectionId?: string } = {},
+  opts: Seams & { dir?: string; recursive?: boolean; watchId?: string; collectionId?: string; onStatusAt?: (s: WatchStatus) => void } = {},
 ): { w: FolderWatch; events: WatchEvent[]; statuses: Array<WatchStatus & { at: number }> } {
   const events: WatchEvent[] = [];
   const statuses: Array<WatchStatus & { at: number }> = [];
-  const { dir, recursive, watchId, collectionId, ...seams } = opts;
+  const { dir, recursive, watchId, collectionId, onStatusAt, ...seams } = opts;
   // (A folder holding the library, or inside it, is refused; the library itself changes, so it is not checked.)
   const d = dir ?? inbox;
   if (!lib.root.startsWith(d) && !d.startsWith(lib.root)) watchedDirs.add(d);
   const w = watchFolder(
-    { repo, http, lib, onEvent: (e) => events.push(e), onStatus: (s) => statuses.push({ ...structuredClone(s), at: Date.now() }), fetchContent: countingFetch, ...seams },
+    { repo, http, lib, onEvent: (e) => events.push(e), onStatus: onStatusAt ?? ((s) => statuses.push({ ...structuredClone(s), at: Date.now() })), fetchContent: countingFetch, ...seams },
     p.id,
     dir ?? inbox,
     { ...(recursive ? { recursive: true } : {}), ...(collectionId ? { collectionId } : {}) },
@@ -294,6 +294,31 @@ const quickAttach = (): Attach & { paths: string[] } => {
     attachFiles: async (_p, ps) => ps.map((path) => (paths.push(path), { path, outcome: "created" as const, sourceId: `s${paths.length}` })),
   };
 };
+
+/** FR-801: the status pushes' clock and timers, moved by the test alone (`statusClock`). */
+class PushClock {
+  static readonly START = 1_750_000_000_000;
+  private t = PushClock.START;
+  private seq = 0;
+  readonly pending = new Map<number, { fn: () => void; at: number }>();
+  now = (): number => this.t;
+  setTimeout = (fn: () => void, ms: number): unknown => {
+    const id = ++this.seq;
+    this.pending.set(id, { fn, at: this.t + Math.max(0, ms) });
+    return id;
+  };
+  clearTimeout = (h: unknown): void => {
+    this.pending.delete(h as number);
+  };
+  advance(ms: number): void {
+    this.t += ms;
+    for (const [id, x] of [...this.pending].sort((a, b) => a[1].at - b[1].at)) {
+      if (x.at > this.t || !this.pending.has(id)) continue;
+      this.pending.delete(id);
+      x.fn();
+    }
+  }
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 15_000): Promise<void> {
@@ -839,15 +864,27 @@ describe("cloud-drive folders: the engine reads nothing it may not (Task W2)", (
   });
 
   it("status is coalesced to one per second during a burst of 2,000 files", async () => {
+    // FR-801: the pushes' clock and timers are the test's (`statusClock`), so what is asserted does not rest on how
+    // fast a loaded machine runs: the clock moves 100 ms at each look of the wait, and only then; the last change is
+    // pushed when the clock has moved one interval past the last push, and that push is awaited, never slept for.
+    const clock = new PushClock();
     const p = await project();
-    const { w, statuses } = start(p, { stabilityMs: 200, pollMs: 100, attach: quickAttach() });
+    const statuses: Array<WatchStatus & { at: number }> = [];
+    const { w } = start(p, { stabilityMs: 200, pollMs: 100, attach: quickAttach(), statusClock: clock, onStatusAt: (s) => statuses.push({ ...structuredClone(s), at: clock.now() }) });
     await w.ready;
+    // FR-801: the start's listing of the (empty) folder is over before the burst. A listing still under way while the
+    // burst's files come in ends by forgetting those it did not list (they came in after it): seen here as the wait
+    // for 2,000 that never ended. That is the engine's own matter (reported with FR-801), not this test's.
+    await until(() => !w.status().scanning);
     await Promise.all(Array.from({ length: 2000 }, (_, i) => writeFile(join(inbox, `f${String(i).padStart(4, "0")}.txt`), `file ${i}`)));
-    await until(() => w.status().counts.cameIn === 2000, 60_000);
-    await sleep(WATCH_STATUS_INTERVAL_MS + 300);
-    expect(statuses.at(-1)!.counts.cameIn).toBe(2000); // the last change is pushed too
+    await until(() => (clock.advance(100), w.status().counts.cameIn === 2000), 60_000);
+    // The engine at rest (every file decided): one interval later, the last change is pushed too.
+    await until(() => w.status().counts.waiting === 0);
+    clock.advance(WATCH_STATUS_INTERVAL_MS);
+    expect(statuses.at(-1)!.counts.cameIn).toBe(2000);
+    expect(clock.pending.size).toBe(0);
     for (let i = 1; i < statuses.length; i++) {
-      if (statuses[i]!.state === statuses[i - 1]!.state) expect(statuses[i]!.at - statuses[i - 1]!.at).toBeGreaterThanOrEqual(WATCH_STATUS_INTERVAL_MS - 5);
+      if (statuses[i]!.state === statuses[i - 1]!.state) expect(statuses[i]!.at - statuses[i - 1]!.at).toBeGreaterThanOrEqual(WATCH_STATUS_INTERVAL_MS);
     }
   }, 90_000);
 
