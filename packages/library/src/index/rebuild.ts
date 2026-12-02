@@ -8,7 +8,7 @@ import type { Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder, readMaybe } from "../repo/io.js";
 import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../repo/review.js";
-import type { Manifest } from "../repo/state.js";
+import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
 import {
   INDEX_FILE, IndexHandle, checkpointTruncate, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
@@ -93,7 +93,7 @@ export async function rebuildIndex(
   // project now indexed as a locked project is (manifest-level rows). Retries are bounded; then the refusal stands.
   for (let attempt = 0; ; attempt++) {
     try {
-      return await rebuildOnce(handle, keyRing, onProgress, opts);
+      return await rebuildOnce(handle, keyRing, onProgress, opts, projectsAsOpened(library));
     } catch (err) {
       if (!isLockedRefusal(err) || attempt >= 3) throw err;
     }
@@ -105,6 +105,7 @@ async function rebuildOnce(
   keyRing: KeyRing,
   onProgress: ((done: number, total: number) => void) | undefined,
   opts: RebuildOptions,
+  opened: ProjectsAsOpened | undefined,
 ): Promise<RebuildResult> {
   const root = handle.root;
   // Leftovers of an earlier crashed rebuild (the library lock makes us the only writer).
@@ -124,7 +125,7 @@ async function rebuildOnce(
     // The new index is marked from its first write (R161 a, Task 46a C1); clearing the mark is the
     // last change made to it, so only a completed build can ever be taken for the library's content.
     setMeta(nextDb, NEEDS_REBUILD, "rebuilding");
-    const result = await populate(nextDb, root, keyRing, carried, onProgress, opts.signal);
+    const result = await populate(nextDb, root, keyRing, carried, onProgress, opts.signal, opened);
     if (legacy) {
       result.errors.push(...legacy.errors);
       if (legacy.waiting.length) {
@@ -227,6 +228,8 @@ async function populate(
   carried: Record<string, Array<Record<string, unknown>>>,
   onProgress?: (done: number, total: number) => void,
   signal?: AbortSignal,
+  /** FR-803 (R798 1): what the library's opening said of its project folders. */
+  opened?: ProjectsAsOpened,
 ): Promise<RebuildResult> {
   const result: RebuildResult = { indexed: 0, lockedProjects: [], errors: [] };
   // Stamps first: a change made while we walk then shows up as stale rather than being missed.
@@ -236,13 +239,14 @@ async function populate(
   const reviewRows: ReviewItemRow[] = [];
   const jobRecords: JobRecord[] = [];
   for (const e of await listProjectEntries(root)) {
-    // FR-803 (R796): a project whose record is damaged is said by the opening, not here: indexed as if it were not there.
-    if (e.damaged) continue;
-    if (!e.data) {
-      result.errors.push({ folder: e.rel, message: e.error ?? "unreadable project" });
-      continue;
-    }
-    const data = e.data;
+    // FR-803 (R798 1): a folder the opening left out (its record damaged) is said by the opening, not here: indexed as if
+    // it were not there, even once repaired, until the library is opened again.
+    if (opened?.leftOut(e.rel)) continue;
+    if (!e.data) result.errors.push({ folder: e.rel, message: e.error ?? "unreadable project" });
+    // Any other folder whose record cannot be read is reported, as before; a project the repository still holds there
+    // (its record damaged while the library is open) keeps its rows, indexed from its record as loaded.
+    const data = e.data ?? opened?.held(e.rel);
+    if (!data) continue;
     const project = { ...data.project, folder: e.rel };
     const k = projectKey(data, keyRing);
     indexProject(db, project, k === undefined);

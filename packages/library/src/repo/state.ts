@@ -115,27 +115,64 @@ export type ProjectRecordDamage = "torn or not JSON" | "not a project record" | 
 export async function readProjectRecord(
   root: string,
   name: string,
-): Promise<{ kind: "none" } | { kind: "project"; data: ProjectJson } | { kind: "damaged"; damage: ProjectRecordDamage }> {
+): Promise<{ kind: "none" } | { kind: "project"; data: ProjectJson } | { kind: "damaged"; damage: ProjectRecordDamage; message: string }> {
   const dir = join(root, "Projects", name);
   const raw = await readEntryRecord(join(dir, "project.json"));
+  // `message`: what the index rebuild and "Check library" say of such a folder when the opening did not (as before
+  // FR-803: the parser's own words after "project.json: ").
   if (!raw) {
     if (!(await fsp.lstat(dir).then((st) => st.isDirectory(), () => false))) return { kind: "none" };
-    for (const mark of PROJECT_MARKS) if (await fsp.lstat(join(dir, mark)).then(() => true, () => false)) return { kind: "damaged", damage: "missing" };
+    for (const mark of PROJECT_MARKS) {
+      if (await fsp.lstat(join(dir, mark)).then(() => true, () => false)) return { kind: "damaged", damage: "missing", message: "project.json: missing" };
+    }
     return { kind: "none" };
   }
   const text = raw.toString("utf8");
-  if (text.trim() === "") return { kind: "damaged", damage: "empty" };
   let json: unknown;
   try {
     json = JSON.parse(text);
-  } catch {
-    return { kind: "damaged", damage: "torn or not JSON" };
+  } catch (err) {
+    return { kind: "damaged", damage: text.trim() === "" ? "empty" : "torn or not JSON", message: `project.json: ${(err as Error).message}` };
   }
   try {
     return { kind: "project", data: parseProjectJson(json) };
-  } catch {
-    return { kind: "damaged", damage: "not a project record" };
+  } catch (err) {
+    return { kind: "damaged", damage: "not a project record", message: `project.json: ${(err as Error).message}` };
   }
+}
+
+/**
+ * FR-803 (R798 1): what the opening of a library said of its project folders, for the index rebuild and "Check library"
+ * on the same library (the handle it was opened with). They leave out exactly the folders the opening left out (said by
+ * a `project-record-damaged` warning), even once repaired, until the library is opened again; any other folder whose
+ * record cannot be read is reported by them as before, and a project the repository still holds keeps its rows in the
+ * index (`held`: its record as loaded).
+ */
+export interface ProjectsAsOpened {
+  /** Library-relative folders (`Projects/<name>`) the opening left out. */
+  leftOut(rel: string): boolean;
+  /** The record of the project the repository holds at that folder, as loaded. */
+  held(rel: string): ProjectJson | undefined;
+}
+
+/** Kinds of the opening's warning of a folder it left out (FR-803). */
+export const LEFT_OUT_AT_OPENING: ReadonlySet<IntegrityWarning["kind"]> = new Set(["project-record-damaged"]);
+
+const openings = new WeakMap<object, RepoCore>();
+
+/** Records the repository opened on `library` (its latest opening): see `projectsAsOpened`. */
+export function noteOpening(core: RepoCore): void {
+  openings.set(core.library, core);
+}
+
+/** What the latest opening of a repository on `library` said of its project folders; undefined when none was opened. */
+export function projectsAsOpened(library: object | undefined): ProjectsAsOpened | undefined {
+  const core = library === undefined ? undefined : openings.get(library);
+  if (!core) return undefined;
+  return {
+    leftOut: (rel) => core.integrityWarnings.some((w) => LEFT_OUT_AT_OPENING.has(w.kind) && w.file === rel),
+    held: (rel) => [...core.projects.values()].find((st) => st.rel === rel)?.data,
+  };
 }
 
 /**

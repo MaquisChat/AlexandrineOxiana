@@ -53,7 +53,7 @@ import { SimulatedCrash } from "./repo/seams.js";
 import { absIn, isGone, linkedNotThere, missingAt } from "./repo/linked-file.js";
 import { LinkedContentChangedError } from "./repo/sources.js";
 import { LockNotWritableError } from "./lock.js";
-import type { Manifest } from "./repo/state.js";
+import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "./repo/state.js";
 
 // ---------------------------------------------------------------------------------------------
 // Small helpers
@@ -409,6 +409,8 @@ async function expectedFiles(
   root: string,
   keyRing: KeyRing,
   errors: IntegrityReport["errors"],
+  /** FR-803 (R798 1): what the library's opening said of its project folders. */
+  opened?: ProjectsAsOpened,
 ): Promise<ExpectedFile[]> {
   const out: ExpectedFile[] = [];
   let entries: ProjectEntry[];
@@ -419,9 +421,10 @@ async function expectedFiles(
     return out;
   }
   for (const e of entries) {
-    // FR-803 (R796): a project whose record is damaged is said by the opening (the answer carries it), not here: checked
-    // as if it were not there.
-    if (e.damaged) continue;
+    // FR-803 (R798 1): a folder the opening left out (its record damaged) is said by the opening (the answer carries it),
+    // not here: checked as if it were not there, even once repaired, until the library is opened again. Any other folder
+    // whose record cannot be read is an error row, as before.
+    if (opened?.leftOut(e.rel)) continue;
     if (!e.data) {
       errors.push({ path: `${e.rel}/project.json`, message: e.error ?? "unreadable project" });
       continue;
@@ -522,7 +525,7 @@ async function checkOnce(lib: Pick<Library, "id" | "root">, sample: IntegritySam
   const stat: StatFn = opts.stat ?? ((p) => fsp.lstat(p));
   const openRead = opts.openRead ?? defaultOpenRead;
   const report = emptyReport();
-  const files = await expectedFiles(lib.root, opts.keyRing ?? new KeyRing(), report.errors);
+  const files = await expectedFiles(lib.root, opts.keyRing ?? new KeyRing(), report.errors, projectsAsOpened(lib));
   const chosen = new Set(pickSample(files.flatMap((f) => (f.asset ? [f.asset.id] : [])), lib.id, sample));
   /** What was found missing or mismatched, to be confirmed in the queue's turn (FR-420); `hashed`: the file's status when it was hashed. */
   const flagged = new Map<IntegrityEntry, { f: ExpectedFile; hashed?: Stats }>();

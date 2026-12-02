@@ -91,7 +91,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, damagedProjectFolders, loadProjects, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, damagedProjectFolders, loadProjects, noteOpening, pendingReason, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -846,6 +846,8 @@ export async function openRepoInternal(
     });
   }
   const repo = new Repo(core);
+  // FR-803 (R798 1): the index rebuild and "Check library" on this library leave out what this opening left out.
+  noteOpening(core);
   // Package-internal reconcilers (e.g. consent forms whose link to the consent was interrupted, R117 I5).
   if (writable) {
     for (const st of core.projects.values()) {

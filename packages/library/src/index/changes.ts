@@ -16,12 +16,6 @@ export interface ProjectEntry {
   rel: string;
   data?: ProjectJson;
   error?: string;
-  /**
-   * FR-803 (R796): a project whose record file is damaged (the opening says it, as `project-record-damaged`). The index
-   * rebuild and "Check library" pass it by as if it were not there; it still counts as a folder whose project cannot be
-   * identified (job records of an unknown project wait).
-   */
-  damaged?: true;
 }
 
 /** Lists `Projects/*` folders (skipping staging folders) and parses each project.json. */
@@ -46,7 +40,9 @@ export async function listProjectEntries(root: string): Promise<ProjectEntry[]> 
       continue;
     }
     if (rec.kind === "none") continue;
-    if (rec.kind === "damaged") out.push({ rel, error: `project.json: ${rec.damage}`, damaged: true });
+    // FR-803: a project whose record is damaged is an entry in error (the index rebuild and "Check library" leave out the
+    // folders the opening said, R798 1); it still counts as a folder whose project cannot be identified.
+    if (rec.kind === "damaged") out.push({ rel, error: rec.message });
     else out.push({ rel, data: rec.data });
   }
   return out;

@@ -16,6 +16,7 @@ import { backupIfDue, backupProject, restoreBackup } from "../export/backup.js";
 import { OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "../export/test-kit.js";
 import { IndexHandle } from "../index/db.js";
 import { rebuildIndex } from "../index/rebuild.js";
+import { search } from "../index/search.js";
 import { openLibrary } from "../library.js";
 import { planMove } from "../move.js";
 import { checkIntegrity } from "../reconnect.js";
@@ -197,6 +198,59 @@ describe("FR-803: a project whose project.json is damaged", () => {
     const [sid] = repo.listSourceIds(restored.projectId);
     expect((await repo.getSource(restored.projectId, sid!)).source.title.variants[0]!.value).toBe("Kept by the backup");
     expect(await hashes(folder)).toEqual(kept);
+  });
+
+  it("a record damaged AFTER the opening (a loaded project): \"Check library\" says it and the rebuild reports it, as before, and keeps that project found by search", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const held = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    await addSource(kit, good, { title: "Elsewhere" });
+    await addSource(kit, held, { title: "Ledgers of the harbour" });
+    // Torn while the library is open: the opening saw a healthy record, so it said nothing.
+    await damage(join(kit.lib.root, "Projects", "Damaged"), "torn");
+    expect(kit.repo.listProjects().map((p) => p.id).sort()).toEqual([good.id, held.id].sort());
+    expect(kit.repo.integrityWarnings.filter((w) => w.kind === "project-record-damaged")).toEqual([]);
+
+    const check = await checkIntegrity(kit.lib, "full", { keyRing: kit.ring });
+    expect(check.errors).toEqual([{ path: "Projects/Damaged/project.json", message: expect.stringMatching(/^project\.json: /) }]);
+    const handle = new IndexHandle(kit.lib.root);
+    onTestFinished(() => handle.close());
+    const rebuilt = await rebuildIndex(handle, kit.ring, kit.lib);
+    expect(rebuilt.errors).toEqual([{ folder: "Projects/Damaged", message: expect.stringMatching(/^project\.json: /) }]);
+    // The repository still holds the project: its rows are not dropped from the index.
+    expect(search(handle.db, { text: "harbour" }).items.map((s) => s.id)).toHaveLength(1);
+    expect(search(handle.db, { projectId: held.id }).total).toBe(1);
+    expect(search(handle.db, { projectId: good.id }).total).toBe(1);
+  });
+
+  it("a folder the opening said and that is repaired while the library is open stays left out by the rebuild and the check until the library is opened again", async () => {
+    const good = await makeProject(kit, OPEN_GOV, false, "Good");
+    const bad = await makeProject(kit, OPEN_GOV, false, "Damaged");
+    await addSource(kit, good, { title: "Elsewhere" });
+    await addSource(kit, bad, { title: "Ledgers of the harbour" });
+    const folder = join(kit.lib.root, "Projects", "Damaged");
+    const goodCopy = await readFile(join(folder, "project.json"));
+    await damage(folder, "not JSON");
+    const { lib, repo, ring } = await openAgain();
+    expect(repo.integrityWarnings).toEqual([expect.objectContaining(DAMAGED_WARNING)]);
+    // Repaired while open: the list does not show it, and neither do the index nor the check.
+    await writeFile(join(folder, "project.json"), goodCopy);
+    expect(repo.listProjects().map((p) => p.id)).toEqual([good.id]);
+    const handle = new IndexHandle(lib.root);
+    onTestFinished(() => handle.close());
+    expect(await rebuildIndex(handle, ring, lib)).toMatchObject({ indexed: 1, errors: [] });
+    expect(search(handle.db, { projectId: bad.id }).total).toBe(0);
+    expect(search(handle.db, { text: "harbour" }).total).toBe(0);
+    expect((await checkIntegrity(lib, "full", { keyRing: ring })).errors).toEqual([]);
+    handle.close();
+    // Opened again: it is back, and indexed.
+    await lib.close();
+    const again = await openAgain();
+    expect(again.repo.listProjects().map((p) => p.id).sort()).toEqual([good.id, bad.id].sort());
+    expect(again.repo.integrityWarnings).toEqual([]);
+    const h2 = new IndexHandle(again.lib.root);
+    onTestFinished(() => h2.close());
+    expect(await rebuildIndex(h2, again.ring, again.lib)).toMatchObject({ indexed: 2, errors: [] });
+    expect(search(h2.db, { projectId: bad.id }).total).toBe(1);
   });
 
   it("Move library refuses before it copies anything, as it did, naming the folder; the folder is unchanged", async () => {
