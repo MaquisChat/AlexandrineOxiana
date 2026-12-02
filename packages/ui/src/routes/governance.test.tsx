@@ -234,6 +234,56 @@ describe("governance routes (R113, R118)", () => {
     expect(screen.getByRole("link", { name: "Unlock it in the library" })).toBeTruthy();
   });
 
+  // FR-795, second fix round (point 1): `projectsLocked` (the keys kept while the library's folder was gone are wiped) is a
+  // lock. The projects cannot be read while the folder is gone, so the frame itself marks the encrypted ones locked.
+  it.each([
+    ["the library's state", "library.state", { open: true, libraryId: "l1", name: "Lib", mode: "read-only", readOnlyReason: "offline", libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } }],
+    ["the folder's own frame", "source.wait", { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } }],
+  ])("FR-795: projectsLocked in %s while Fieldwork is open: the encrypted project counts as locked, its likely pairs go at once", async (_what, type, data) => {
+    let gone = false;
+    let push!: (type: string, data: unknown) => void;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        push = (t, d) => c.enqueue(new TextEncoder().encode(`event: ${t}\ndata: ${JSON.stringify(d)}\n\n`));
+        push("library.state", { open: true, libraryId: "l1", name: "Lib", mode: "read-write" });
+      },
+    });
+    let connected = false;
+    const offline = () => HttpResponse.json({ error: { code: "LIBRARY_OFFLINE", message: "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back." } }, { status: 503 });
+    server.use(
+      http.get(url("/events"), () => {
+        connected = true;
+        return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
+      }),
+      http.get(url("/projects"), () => (gone ? offline() : HttpResponse.json({ projects: [{ id: "p1", name: "Clinic", encrypted: true, unlocked: true }] }))),
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: { libraryId: "l1", name: "Lib", mode: "read-write" } })),
+      http.get(url("/projects/p1/participants"), () =>
+        gone
+          ? offline()
+          : HttpResponse.json({
+              participants: [
+                { id: "a", code: "P-001", consentIds: [] },
+                { id: "b", code: "P-002", consentIds: [] },
+              ],
+              complete: true,
+              likelyPairs: [["P-001", "P-002"]],
+            }),
+      ),
+      http.get(url("/projects/p1/sessions"), () => (gone ? offline() : HttpResponse.json({ sessions: [], complete: true }))),
+      http.get(url("/projects/p1/consents"), () => (gone ? offline() : HttpResponse.json({ consents: [], complete: true }))),
+    );
+    window.history.replaceState(null, "", "/fieldwork?project=p1");
+    render(<Host />);
+    const region = await screen.findByRole("region", { name: "Participants" });
+    expect(await within(region).findAllByRole("note")).toHaveLength(1);
+    await waitFor(() => expect(connected).toBe(true));
+    gone = true;
+    push(type, data);
+    expect(await screen.findByText("This project is locked: identifying details, places and notes are hidden until it is unlocked.")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Participants" })).queryAllByRole("note")).toEqual([]);
+    expect(screen.getByRole("link", { name: "Unlock it in the library" })).toBeTruthy();
+  });
+
   // R468 (M1): the form reads the projects and the library's mode once on opening; the stream's
   // opening snapshot reads nothing more; each later library.state reads the projects once and takes
   // the mode from the event itself.

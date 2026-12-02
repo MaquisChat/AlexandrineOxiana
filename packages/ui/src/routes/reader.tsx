@@ -32,6 +32,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
 import { allOrCancel, FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { libraryApi, type Asset, type LibraryState, type ProjectSummary, type SourceAvailability } from "../api/library";
+import { libraryFolderOf } from "../api/sourceWait";
 import { readerApi, type AnnotationRecord } from "../api/reader";
 import { isReadablePdf } from "../components/ReaderLink";
 import { UserText } from "../components/UserText";
@@ -142,8 +143,31 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   const words = find?.key === key ? find.words : undefined;
   /** Moves on with "Open again" on the route's own failure: the source is read again. */
   const [attempt, setAttempt] = useState(0);
+  /**
+   * FR-795 (R796 ruling 21): the service says the library's folder is gone (`libraryFolder.gone`, in `library.state` and
+   * in `source.wait` frames of its own); the screen then keeps the document while a part of it is refused. Kept through a
+   * lost stream: the next stream's first state says it again.
+   */
+  const [folderGone, setFolderGone] = useState(false);
+  /**
+   * FR-795 (fix round, I1; second fix round, point 3): moves on with the adoption's state, the `library.state` that says
+   * this library open with no `libraryFolder` after the folder was said gone (the change from gone to back, counted once;
+   * a state of a healthy library is not one). Only this lets the parts of the file that waited for the folder be asked
+   * again; the folder's own `source.wait` frame `{ libraryFolder: null }` comes inside the adoption, before it is complete.
+   */
+  const [openAgain, setOpenAgain] = useState(0);
+  /** The folder has been said gone since the last adoption (kept through a lost stream). */
+  const goneSaid = useRef(false);
+  /**
+   * FR-795 (second fix round, point 1): whether the project is encrypted, as the last answer to the A9 question said;
+   * undefined until one came. A frame that says `projectsLocked` (the keys kept while the folder was gone are wiped) ends
+   * the reader as locked unless this is false: a project whose kind was never learned counts as encrypted.
+   */
+  const encrypted = useRef<{ projectId: string; encrypted: boolean } | undefined>(undefined);
   /** Asks, while the reader is shown, whether its project is still there and unlocked (R8: the screen's list answered 404). */
   const askNow = useRef<(() => void) | undefined>(undefined);
+  /** Ends the reader as locked, as its own question does (the screen met a 423: fourth fix round). */
+  const lockNow = useRef<(() => void) | undefined>(undefined);
 
   // Nothing of the words or of the list outlives the reader ending or failing, nor the route.
   useEffect(() => {
@@ -245,6 +269,10 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
       if (ac.signal.aborted) return;
       ac.abort();
       setEnded(why);
+      // Fourth fix round, point 1: what was loaded of the source (its title and files, given only with the key) goes at a
+      // "locked" end, and at a "closed" one unless the project is known plain (a close locks every encrypted project).
+      const plain = encrypted.current?.projectId === projectId && !encrypted.current.encrypted;
+      if (why === "locked" || (why === "closed" && !plain)) setLoaded((l) => (l.kind === "ready" ? { ...l, title: "", files: [] } : l));
     };
     if (!watching) return end("closed");
     /** A question is out or a retry is waiting: states arriving meanwhile only ask for one more question after. */
@@ -274,6 +302,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
         const { projects } = await client.request<{ projects: ProjectSummary[] }>("GET", "/projects", { signal: rq.signal });
         if (ac.signal.aborted) return true;
         const mine = projects.find((p) => p.id === projectId);
+        if (mine) encrypted.current = { projectId, encrypted: mine.encrypted === true };
         if (!mine) end("gone");
         else if (mine.unlocked === false) end("locked");
         return true;
@@ -306,15 +335,37 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
         asking = false;
       }
     };
+    /** `projectsLocked`: the service wiped the kept keys; a project not known to be plain ends as locked (point 1). */
+    const lockedWhileGone = (folder: unknown) => libraryFolderOf(folder)?.projectsLocked === true && !(encrypted.current?.projectId === projectId && !encrypted.current.encrypted);
     const listen = async () => {
       while (!ac.signal.aborted) {
         try {
           // FR-756 (R597): a stream not opened within the limit is closed and, after the pause below, opened afresh; the
           // service sends the library's state first on every opening, which asks the project question again.
           for await (const e of library.events({ signal: ac.signal, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
-            if (e.type !== "library.state" || !e.data || typeof e.data !== "object") continue;
-            const d = e.data as LibraryState;
+            if (!e.data || typeof e.data !== "object") continue;
+            if (e.type === "source.wait") {
+              const w = e.data as { libraryFolder?: unknown };
+              // Second fix round (point 3): this frame can say the folder is gone, never that it is back; only the
+              // library's state clears it, so that a refusal handled after the folder's null frame still waits.
+              if (libraryFolderOf(w.libraryFolder)?.gone === true) {
+                goneSaid.current = true;
+                setFolderGone(true);
+              }
+              if (lockedWhileGone(w.libraryFolder)) return end("locked");
+              continue;
+            }
+            if (e.type !== "library.state") continue;
+            const d = e.data as LibraryState & { libraryFolder?: unknown };
+            const gone = d.open !== false && libraryFolderOf(d.libraryFolder)?.gone === true;
+            if (gone) goneSaid.current = true;
+            setFolderGone(gone);
             if (d.open === false || (d.libraryId !== undefined && d.libraryId !== watching)) return end("closed");
+            if (lockedWhileGone(d.libraryFolder)) return end("locked");
+            if (libraryFolderOf(d.libraryFolder) === null && goneSaid.current) {
+              goneSaid.current = false;
+              setOpenAgain((n) => n + 1);
+            }
             if (d.mode) {
               const readOnly = d.mode !== "read-write";
               setLoaded((l) => (l.kind === "ready" && l.readOnly !== readOnly ? { ...l, readOnly } : l));
@@ -338,8 +389,10 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     };
     void listen();
     askNow.current = () => void ask();
+    lockNow.current = () => end("locked");
     return () => {
       askNow.current = undefined;
+      lockNow.current = undefined;
       ac.abort();
     };
   }, [client, library, projectId, watching, streamOpenMs, streamQuietMs]);
@@ -445,7 +498,10 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           readOnly={readOnly}
           {...(availability ? { availability } : {})}
           onProjectInDoubt={() => askNow.current?.()}
+          onLocked={() => lockNow.current?.()}
           firstReadMs={firstReadMs}
+          folderGone={folderGone}
+          openAgain={openAgain}
         />
       ) : (
         <ReaderStateView heading="No PDF" sentence="This source has no PDF that can be shown here." />

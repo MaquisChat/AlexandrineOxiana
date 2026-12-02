@@ -1420,6 +1420,49 @@ describe("FindAcquire: round 4 (R262)", () => {
     expect(project.value).toBe(PID);
   });
 
+  // FR-795, second fix round (point 1): `projectsLocked` (the keys kept while the library's folder was gone are wiped) is
+  // a lock for an encrypted project, by the same path as a 423 (nothing of its queue stays); a plain project is untouched.
+  it.each([
+    ["the library's state", { type: "library.state", data: { open: true, libraryId: "lib-1", name: "L", mode: "read-only", readOnlyReason: "offline", libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } } }],
+    ["the folder's own frame", { type: "source.wait", data: { libraryFolder: { lockWaiting: false, gone: true, projectsLocked: true } } }],
+  ])("FR-795: projectsLocked in %s shows an encrypted project as locked and its queue goes; a plain one is untouched", async (_what, frame) => {
+    const offline = () => refusal(503, "LIBRARY_OFFLINE", "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.");
+    for (const encrypted of [false, true]) {
+      let gone = false;
+      let reads = 0;
+      // While the folder is gone a read of the queue is held unanswered (released at the test's end): it can neither
+      // undo nor add to what the frame did (Minor 3).
+      let release!: () => void;
+      const held = new Promise<void>((res) => (release = res));
+      onTestFinished(() => release());
+      useService({ queues: { [PID]: async () => (reads++, gone ? (await held, offline()) : HttpResponse.json(queue([entry({ typed: "kept words", state: "not-found" })]))) } });
+      server.use(http.get(url("/projects"), () => (gone ? offline() : HttpResponse.json({ projects: PROJECTS.projects.map((p) => (p.id === PID ? { ...p, encrypted } : p)) }))));
+      const r = show();
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      await within(screen.getByRole("combobox", { name: "Collection" })).findByRole("option", { name: "Chapter 1" });
+      await waitFor(() => expect(events.open()).toBe(true));
+      events.push(libState("lib-1"));
+      gone = true;
+      events.push(frame);
+      if (encrypted) {
+        expect(await screen.findByRole("heading", { name: /Market study is locked/ })).toBeTruthy();
+        expect(screen.queryByText("kept words")).toBeNull();
+        // Fourth fix round, point 2: the project's collections go too (they are read with its key).
+        expect(screen.queryByRole("option", { name: "Chapter 1" })).toBeNull();
+      } else {
+        // Minor 3: anchored on an event handled after the frame on the same stream (the read it asks for is sent), not on
+        // a timer.
+        const before = reads;
+        events.push({ type: "find.progress", data: { projectId: PID, entryId: "e-x", state: "found" } });
+        await waitFor(() => expect(reads).toBeGreaterThan(before));
+        expect(screen.queryByRole("heading", { name: /Market study is locked/ })).toBeNull();
+        expect(screen.getByText("kept words")).toBeTruthy();
+        expect(within(screen.getByRole("combobox", { name: "Collection" })).getByRole("option", { name: "Chapter 1" })).toBeTruthy();
+      }
+      r.unmount();
+    }
+  });
+
   it("N4: after a change of library, focus goes to the screen's heading", async () => {
     const e = entry({ typed: "focus here", state: "not-found" });
     useService({ queues: { [PID]: queue([e]) } });

@@ -30,6 +30,7 @@ import { TagList } from "../components/TagList";
 import { UserText } from "../components/UserText";
 import { ATTACH_CLOSED_TEXT } from "@ao/shared";
 import { findHref } from "../api/find";
+import { libraryFolderOf } from "../api/sourceWait";
 import { zoteroSyncEventOf } from "../api/zoteroSync";
 import { watchedFoldersHref } from "../api/watchedFolders";
 import "../components/library.css";
@@ -352,6 +353,21 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     },
     [forgetDecrypted],
   );
+  /**
+   * FR-795 (fix round): a frame says the projects kept unlocked while the library's folder was gone are now locked
+   * (`projectsLocked`): every encrypted project is marked locked, so "Lock project" is no longer offered for one, and what
+   * was read from the one selected is forgotten (R114).
+   */
+  const markGoneLocked = useCallback(() => {
+    const selected = projectsRef.current?.find((p) => p.id === projectIdRef.current);
+    setUnlockedHere(new Set());
+    setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked ? { ...p, unlocked: false } : p)));
+    if (selected?.encrypted) forgetDecrypted();
+  }, [forgetDecrypted]);
+  const markGoneLockedRef = useRef(markGoneLocked);
+  markGoneLockedRef.current = markGoneLocked;
+  /** "Lock project" is on its way: a second press sends nothing. */
+  const locking = useRef(false);
   /** A failure: PROJECT_LOCKED returns to UnlockProject; anything else is shown in plain words. */
   const fail = useCallback(
     (err: unknown, fallback: string, show: (m: string) => void = setError) => {
@@ -402,6 +418,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       try {
         for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           feed.event(e);
+          if ((e.type === "library.state" || e.type === "source.wait") && libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) markGoneLockedRef.current();
           // A stream after a drop is open once its first event (the fresh state) arrives: what was missed is asked for.
           if (first) {
             first = false;
@@ -858,12 +875,18 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             <button
               type="button"
               disabled={!project}
-              onClick={() =>
+              onClick={() => {
+                if (locking.current) return;
+                locking.current = true;
                 edit("Locking the project", async () => {
-                  await api.projects.lock(project.id);
-                  markLocked(project.id);
-                })
-              }
+                  try {
+                    await api.projects.lock(project.id);
+                    markLocked(project.id);
+                  } finally {
+                    locking.current = false;
+                  }
+                });
+              }}
             >
               Lock project
             </button>
