@@ -670,6 +670,43 @@ describe("a library whose folder is gone is noticed, refused and said (FR-795, R
     expect(spy.mock.calls.map((c) => c[1])).toEqual(["gone", "close"]);
   }, 60_000);
 
+  it("R801 (general review Minor 6): a media worker that becomes ready after the going leaves no worker client that nothing closes", async () => {
+    await svc!.close();
+    let ready!: () => void;
+    const started = new Promise<void>((r) => (ready = r));
+    letGoBeforeClose.push(() => ready());
+    onTestFinished(() => ready());
+    const clients: Array<{ closed: number }> = [];
+    const provider: WorkerProvider = {
+      start: async () => {
+        await started;
+        return {
+          clientFor: () => {
+            const c = { closed: 0 };
+            clients.push(c);
+            return { close: async () => void c.closed++, resumePending: async () => {} } as unknown as WorkerClient;
+          },
+          versions: async () => ({}),
+          updateTools: async () => ({}) as never,
+          stop: async () => {},
+        };
+      },
+    };
+    svc = await start({ worker: provider, autoStartWorker: false });
+    await newLibrary();
+    const starting = svc.state.ensureWorker();
+    await answers(ENOENT, 2);
+    await goneSettled();
+    // The worker becomes ready only now, with the library's folder gone.
+    ready();
+    await within(starting, 20_000, "the worker to be ready");
+    await turns();
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    await svc.state.idle();
+    // Every client made for the library was closed (or none was made for the gone session).
+    expect(clients.filter((c) => c.closed === 0)).toEqual([]);
+  }, 60_000);
+
   it("R789 Minor 1: a close after the folder went runs the stop's steps once and answers promptly (work still stuck is not waited for again)", async () => {
     await svc!.close();
     // A grace far longer than the test's limit on the close: waiting on it a second time could not pass.

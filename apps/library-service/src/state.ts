@@ -2148,6 +2148,9 @@ export class ServiceState {
 
   /** Worker ready for this library: queues get it, and interrupted jobs and pending proxies / OCR resume. */
   private attachWorker(s: Session, w: ServiceWorker): void {
+    // R801 (general review Minor 6): nothing is attached to a session whose folder is gone (its stop has run once and
+    // would never close the client); the library opened again at its place attaches the worker in its `activate`.
+    if (this.libraryFolderWatches.get(s.lib)?.gone) return;
     const client = w.clientFor(s.repo, s.index);
     s.workerClient = client;
     proxyQueueFor(s.repo).setWorker(client);
