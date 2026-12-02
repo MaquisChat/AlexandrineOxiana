@@ -149,6 +149,12 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
    * lost stream: the next stream's first state says it again.
    */
   const [folderGone, setFolderGone] = useState(false);
+  /**
+   * FR-795 (fix round, I1): moves on with each `library.state` that says this library open with no `libraryFolder` (after
+   * a gone folder: the adoption's state). Only this lets the parts of the file that waited for the folder be asked again;
+   * the folder's own `source.wait` frame `{ libraryFolder: null }` comes inside the adoption, before it is complete.
+   */
+  const [openAgain, setOpenAgain] = useState(0);
   /** Asks, while the reader is shown, whether its project is still there and unlocked (R8: the screen's list answered 404). */
   const askNow = useRef<(() => void) | undefined>(undefined);
 
@@ -329,6 +335,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
             const d = e.data as LibraryState & { libraryFolder?: unknown };
             setFolderGone(d.open !== false && libraryFolderOf(d.libraryFolder)?.gone === true);
             if (d.open === false || (d.libraryId !== undefined && d.libraryId !== watching)) return end("closed");
+            if (libraryFolderOf(d.libraryFolder) === null) setOpenAgain((n) => n + 1);
             if (d.mode) {
               const readOnly = d.mode !== "read-write";
               setLoaded((l) => (l.kind === "ready" && l.readOnly !== readOnly ? { ...l, readOnly } : l));
@@ -461,6 +468,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           onProjectInDoubt={() => askNow.current?.()}
           firstReadMs={firstReadMs}
           folderGone={folderGone}
+          openAgain={openAgain}
         />
       ) : (
         <ReaderStateView heading="No PDF" sentence="This source has no PDF that can be shown here." />

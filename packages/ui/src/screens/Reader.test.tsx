@@ -12,7 +12,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useLayoutEffect, useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readerApi, type AnnotationRecord } from "../api/reader";
 import { PdfOpenError, toPdfOpenError, type PdfHandle } from "../reader/pdfjs";
 import { onRangeFailure } from "../reader/rangeTransport";
@@ -1726,7 +1726,7 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
    * The service: the document's first part always; its later part as `late()` says (a 206, or a refusal). GET /projects
    * as `projects()` says. Every request for the later part and every note saved are counted.
    */
-  function serveGone(o: { late: () => "ok" | Response; projects: () => Response }) {
+  function serveGone(o: { late: (start: number) => "ok" | Response; projects: () => Response }) {
     const events = eventStream();
     const lateAsked: number[] = [];
     const saved: unknown[] = [];
@@ -1741,7 +1741,7 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
         const end = Math.min(Number(m[2]), 4095);
         if (start >= LATE) {
           lateAsked.push(start);
-          const answer = o.late();
+          const answer = o.late(start);
           if (answer !== "ok") return answer;
         }
         return new HttpResponse(new Uint8Array(end - start + 1), { status: 206, headers: { "content-type": "application/pdf", "content-range": `bytes ${start}-${end}/4096` } });
@@ -1795,7 +1795,7 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
     });
     window.history.replaceState(null, "", "/reader?project=p1&source=s1");
     const r = render(<ReaderRoute client={testClient()} loc={{ pathname: "/reader", search: "?project=p1&source=s1" }} />);
-    return { f, r, handed, askLate: () => transport!.requestDataRange(LATE, 4096) };
+    return { f, r, handed, askLate: () => transport!.requestDataRange(LATE, 4096), askRange: (b: number, e: number) => transport!.requestDataRange(b, e) };
   }
 
   afterEach(() => window.history.replaceState(null, "", "/"));
@@ -1907,5 +1907,74 @@ describe("ReaderRoute: the library's folder gone while reading (FR-795, R796 rul
     askLate();
     await expectState("Library service not reachable", SENTENCES.unreachable);
     expect(f.destroy).toHaveBeenCalled();
+  });
+
+  /** The note typed, then the folder gone and the later part of the file refused while the folder is said gone: it waits. */
+  async function noteWaitingWhileGone(svc: ReturnType<typeof serveGone>, askLate: () => void, flag: { gone: boolean }) {
+    svc.events.send("library.state", OPEN_STATE);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /^Add note to/ }));
+    await user.type(screen.getByRole("textbox", { name: "Note" }), "Half a thought about page 1");
+    flag.gone = true;
+    svc.events.send("library.state", GONE_STATE);
+    expect(await screen.findByText(SENTENCES.readOnly)).toBeTruthy();
+    askLate();
+    await waitFor(() => expect(svc.lateAsked).toHaveLength(1));
+    await flush();
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    return user;
+  }
+  const noteText = () => (screen.queryByRole("textbox", { name: "Note" }) as HTMLTextAreaElement | null)?.value;
+
+  // Fix round (I1): the folder's own frame `{ libraryFolder: null }` (sent inside the adoption, before the carried keys
+  // are handed over) releases nothing; only the adoption's `library.state` does.
+  it("the folder's null frame alone asks for nothing; the adoption's library.state asks for the waiting part once", async () => {
+    const flag = { gone: false };
+    const svc = serveGone({ late: () => (flag.gone ? offline() : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+    const { f, handed, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    await noteWaitingWhileGone(svc, askLate, flag);
+
+    flag.gone = false;
+    svc.events.send("source.wait", { libraryFolder: null });
+    await flush();
+    await flush();
+    expect(svc.lateAsked).toHaveLength(1);
+    expect(handed).not.toContain(LATE);
+    expect(document.querySelector(".ao-reader-state")).toBeNull();
+    expect(noteText()).toBe("Half a thought about page 1");
+
+    svc.events.send("library.state", OPEN_STATE);
+    await waitFor(() => expect(handed).toContain(LATE));
+    await flush();
+    expect(svc.lateAsked).toHaveLength(2);
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(noteText()).toBe("Half a thought about page 1");
+  });
+
+  it("a library.state that says the library closed drops the waiting parts without asking for them, and no failure view comes first", async () => {
+    const flag = { gone: false };
+    const svc = serveGone({ late: () => (flag.gone ? offline() : "ok"), projects: () => (flag.gone ? offline() : plainProject()) });
+    const { handed, askLate } = openGoneRoute();
+    await screen.findByRole("region", { name: "Page 1 of 10" });
+    await noteWaitingWhileGone(svc, askLate, flag);
+    // Every heading the reader shows from here on.
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => {
+      for (const h of document.querySelectorAll("h2")) if (h.textContent && !seen.includes(h.textContent)) seen.push(h.textContent);
+    });
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+    onTestFinished(() => watch.disconnect());
+
+    // A reopen that failed: the folder's null frame, then the library closed.
+    svc.events.send("source.wait", { libraryFolder: null });
+    await flush();
+    await flush();
+    svc.events.send("library.state", { open: false });
+    expect(await screen.findByRole("heading", { level: 2, name: "Library closed" })).toBeTruthy();
+    await flush();
+    expect(svc.lateAsked).toHaveLength(1);
+    expect(handed).not.toContain(LATE);
+    expect(seen).toEqual(["Library closed"]);
   });
 });

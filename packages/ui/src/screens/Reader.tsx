@@ -20,8 +20,9 @@
  * screen destroys the document too; an answer that arrives after the screen moved on (another
  * opening, unmounted) is dropped (a document opened late is destroyed at once).
  * FR-795 (R796 ruling 21): the one exception is a range refused 503 LIBRARY_OFFLINE while the route says the library's
- * folder is gone (`folderGone`): it is not a failure; it waits for the folder to be back and is then asked for again,
- * so the document, what is drawn, the annotation list and a note being typed stay as they are.
+ * folder is gone (`folderGone`): it is not a failure; it waits until the library is open again (`openAgain` moves on:
+ * the adoption's `library.state`, never the folder's own frame) and is then asked for again, so the document, what is
+ * drawn, the annotation list and a note being typed stay as they are.
  *
  * Read-only library: a notice says so; no control that makes or changes anything is enabled (the
  * making controls come with Tasks R9 to R11 and read `readOnly`).
@@ -204,6 +205,11 @@ export interface ReaderScreenProps {
    * this turns false (the same library open again); what is drawn, the annotation list and a note being typed stay.
    */
   folderGone?: boolean;
+  /**
+   * FR-795 (fix round, I1): moves on with each `library.state` that says this library open with no `libraryFolder` (the
+   * adoption's state after a gone folder). Only this releases the parts of the file waiting for the folder.
+   */
+  openAgain?: number;
 }
 
 type Phase =
@@ -252,7 +258,7 @@ export const FIND_NOT_CARRIED = "Your search was not carried over, so all annota
 /** Said when the annotation the address names is not in the source (Task R12). */
 export const ANNOTATION_GONE = "That highlight or note is no longer there.";
 
-export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, firstReadMs = FIRST_READ_TIMEOUT_MS, folderGone = false }: ReaderScreenProps) {
+export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId, annotationId, findWords, onFindDone, preloadedAnnotations, readOnly: libraryReadOnly, look, availability, onProjectInDoubt, firstReadMs = FIRST_READ_TIMEOUT_MS, folderGone = false, openAgain = 0 }: ReaderScreenProps) {
   // R470 b: a look makes nothing — every making path sees a read-only reader with no file of the source.
   const assetId = look ? undefined : storedAssetId;
   const readOnly = libraryReadOnly || look !== undefined;
@@ -289,22 +295,23 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
     b === prevButton.current ? nextButton.current : b === nextButton.current ? prevButton.current : b === zoomOutButton.current ? zoomInButton.current : b === zoomInButton.current ? zoomOutButton.current : null;
   const apiRef = useRef(api);
   apiRef.current = api;
-  /** FR-795: whether the folder is said gone now, and the parts of the file waiting for it to be back. */
+  /** FR-795: whether the folder is said gone now, and the parts of the file waiting for the library to be open again. */
   const goneRef = useRef(folderGone);
   goneRef.current = folderGone;
   const waitingForFolder = useRef(new Set<() => void>());
+  const openAgainSeen = useRef(openAgain);
   useEffect(() => {
-    if (folderGone) return;
+    if (openAgainSeen.current === openAgain) return;
+    openAgainSeen.current = openAgain;
     const waiting = [...waitingForFolder.current];
     waitingForFolder.current.clear();
     for (const w of waiting) w();
-  }, [folderGone]);
-  /** Settles once the folder is no longer said gone; rejects (AbortError) if `signal` aborts first (the document ended). */
+  }, [openAgain]);
+  /** Settles at the next `openAgain` (the library open again); rejects (AbortError) if `signal` aborts first (the document ended). */
   const folderBack = useCallback(
     (signal?: AbortSignal) =>
       new Promise<void>((resolve, reject) => {
         if (signal?.aborted) return reject(new DOMException("The document ended.", "AbortError"));
-        if (!goneRef.current) return resolve();
         const back = () => {
           signal?.removeEventListener("abort", stop);
           resolve();
@@ -396,9 +403,9 @@ export function ReaderScreen({ api, projectId, sourceId, assetId: storedAssetId,
       // FR-756: while the document opens ("Opening the PDF…"), each part asked for is given up if its answer has not
       // BEGUN within the limit; one whose answer has begun is never cut (a large file may arrive slowly). Once open, no limit.
       let opening = true;
-      // FR-795 (R796 ruling 21): once open, a part refused LIBRARY_OFFLINE while the folder is said gone waits for it to be
-      // back, then is asked for again; pdf.js meanwhile only waits (a page that needs it stays an empty box). Any other
-      // failure, or that refusal with the folder not said gone, fails the range as before.
+      // FR-795 (R796 ruling 21): once open, a part refused LIBRARY_OFFLINE while the folder is said gone waits until the
+      // library is open again (the adoption's state), then is asked for again; pdf.js meanwhile only waits (a page that
+      // needs it stays an empty box). Any other failure, or that refusal with the folder not said gone, fails the range.
       const askOpen = async (start: number, end: number, signal?: AbortSignal) => {
         for (;;) {
           try {
