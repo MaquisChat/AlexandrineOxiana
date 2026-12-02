@@ -5,6 +5,7 @@ import { ExifTool } from "exiftool-vendored";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { newId, type Annotation, type Project, type SourceDraft, type SourceFile } from "@ao/core";
 import { buildCameraTiff } from "../../../../tests/fixtures/generate.mjs";
+import { setExifReaderForTests } from "../extract/exif.js";
 import { shutdownExtractors } from "../extract/index.js";
 import type { ScanItem } from "../import/bulk/scan.js";
 import { ProxyQueue } from "../import/proxies.js";
@@ -301,6 +302,60 @@ captureMethods: [manual_upload]
       const pth = join(r.path, n);
       if ((await stat(pth)).isFile() && /\.(jpe?g|tiff?)$/iu.test(n)) expect(await locationTags(et, pth)).toEqual([]);
     }
+  });
+
+  describe("FR-797: the note tells files with a location from files whose details could not be read", () => {
+    afterEach(() => setExifReaderForTests(undefined));
+    // The re-read on export is answered from the file's own marker: a location, a failed read, or nothing.
+    const reader = async (path: string) => {
+      const body = await readFile(path, "utf8").catch(() => "");
+      if (body.includes("UNREAD")) return { Error: "File format error" };
+      if (body.includes("LOCATED")) return { GPSLatitude: 51.5, GPSLongitude: -0.12 };
+      return { ImageWidth: 4 };
+    };
+    async function photo(p: Project, n: number, marker: "LOCATED" | "UNREAD" | "PLAIN"): Promise<void> {
+      const png = await scratchFile(kit, `IMG_${n}.png`, `png ${marker} ${n}`);
+      const draft: SourceDraft = {
+        projectIds: [p.id],
+        type: "field-photo",
+        title: { variants: [{ lang: "en", kind: "original", value: `Photo ${n}` }] },
+        creators: [],
+        identifiers: {},
+        caseAttributes: {},
+        availability: { status: "available" },
+        collectionIds: [],
+        tagIds: [],
+        participantIds: [],
+      };
+      await kit.repo.createSource(p.id, draft, [{ path: png, role: "original", handling: "copy", mime: "image/png" }], {
+        provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false },
+        ...(marker === "PLAIN" ? {} : { hasLocation: true }),
+      });
+    }
+    const LOCATED_ONE = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
+    const LOCATED_TWO = "2 files with a location were left out: this project hides locations and no viewing copy without the location exists yet.";
+    // R799 4: no promise of a viewing copy (the app may never read such a file), in the house's words.
+    const UNREAD_ONE = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
+    const UNREAD_TWO = "2 files whose details could not be read were left out: the app treats them as if they contained location data, and this project hides locations.";
+    const locationNotes = (notes: string[]) => notes.filter((n) => /left out/u.test(n) && /location/u.test(n));
+
+    it.each([
+      { name: "only located", markers: ["LOCATED", "LOCATED", "PLAIN"] as const, want: [LOCATED_TWO] },
+      { name: "only unread", markers: ["UNREAD", "PLAIN"] as const, want: [UNREAD_ONE] },
+      { name: "both", markers: ["LOCATED", "UNREAD", "UNREAD"] as const, want: [LOCATED_ONE, UNREAD_TWO] },
+      { name: "none", markers: ["PLAIN"] as const, want: [] },
+    ])("$name", async ({ markers, want }) => {
+      const p = await makeProject(kit, gov("strip"), true, "Photos");
+      let n = 0;
+      for (const m of markers) await photo(p, ++n, m);
+      setExifReaderForTests(reader);
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      expect(locationNotes(r.notes)).toEqual(want);
+      // The files left out are the same as before: only the plain photos are exported.
+      const pngs = (await walk(r.path)).filter((f) => f.includes("/files/") && f.endsWith(".png"));
+      expect(pngs).toHaveLength(markers.filter((m) => m === "PLAIN").length);
+      expect(r.omittedFiles).toBe(markers.filter((m) => m !== "PLAIN").length);
+    });
   });
 
   it("keep: the original itself is exported (byte-identical)", async () => {

@@ -142,6 +142,15 @@ export function onProjectUnlocked(fn: (repo: Repo, projectId: string) => Promise
   unlockHooks.push(fn);
 }
 
+/**
+ * Package-internal: run once when a repo opens read-write, whatever its projects (best effort), before the projects'
+ * own hooks. E.g. FR-799: the backups a split move removed from this library's Backups/ are forgotten.
+ */
+const libraryOpenHooks: Array<(repo: Repo) => Promise<void>> = [];
+export function onLibraryOpened(fn: (repo: Repo) => Promise<void>): void {
+  libraryOpenHooks.push(fn);
+}
+
 /** Package-internal: run for each readable project when a repo opens read-write, and after an unlock (best effort). */
 const openHooks: Array<(repo: Repo, projectId: string) => Promise<void>> = [];
 export function onProjectOpened(fn: (repo: Repo, projectId: string) => Promise<void>): void {
@@ -841,6 +850,7 @@ export async function openRepoInternal(
   const repo = new Repo(core);
   // Package-internal reconcilers (e.g. consent forms whose link to the consent was interrupted, R117 I5).
   if (writable) {
+    for (const h of libraryOpenHooks) await h(repo).catch(() => {});
     for (const st of core.projects.values()) {
       if (st.recoveryPending || (core.encrypted(st) && !isUnlocked(core, st.project.id))) continue;
       for (const h of openHooks) await h(repo, st.project.id).catch(() => {});

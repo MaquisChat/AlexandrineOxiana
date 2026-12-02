@@ -26,7 +26,7 @@ import {
   planMove,
 } from "./move.js";
 import { acquireLock, releaseLock } from "./lock.js";
-import { backupProject, listBackups } from "./export/backup.js";
+import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, markPendingComplete } from "./old-copies.js";
 import { listLibraries } from "./registry.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
@@ -176,6 +176,8 @@ afterEach(async () => {
   moveSeams.crashAfter = undefined;
   moveSeams.unreadableDir = undefined;
   moveSeams.fail = undefined;
+  moveSeams.crashInDelete = undefined;
+  backupSeams.crashAt = undefined;
   for (const l of open) await l.close();
   ring.clear();
   await rm(tmp, { recursive: true, force: true });
@@ -2496,6 +2498,245 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     expect(out.warnings.filter((w) => w.includes("could not be matched"))).toEqual([unmatchedMany(2)]);
     expect(await backupsOf(f.lib.root)).toEqual([...strays, ...made.b!].sort());
     for (const s of strays) expect(await readFile(join(f.lib.root, "Backups", s), "utf8")).toBe(`whose? ${s}`);
+  });
+
+  // FR-799 (part 1): the remaining library not open here at "Delete the old copy" (the service's usual case).
+  const RECORD = "backups-moved-away.json";
+  const recordAt = (root: string) => join(root, "Backups", RECORD);
+  const openRemaining = async (root: string, deps: Deps = mkDeps()) => {
+    const l = await openLibrary(root, deps);
+    open.push(l);
+    return { lib: l, repo: await openTestRepo(l, ring, { clock: () => now, tz: "UTC", scryptN: FAST }) };
+  };
+  const listedFiles = async (root: string) => (await manifestOf(root)).backups.map((b) => b.file).sort();
+
+  it("FR-799: 'Delete the old copy' leaves a record of the moved backups' names alone; the remaining library's next writable opening forgets them and the moved project's notes, then removes the record", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const manifestBefore = await manifestOf(f.lib.root);
+    const stateBefore = await stateOf(f.lib.root);
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(await backupsOf(f.lib.root)).toEqual(made.b);
+    // The record: the moved backups' names, nothing else (no path); the books are not written from here.
+    const record = await readFile(recordAt(f.lib.root), "utf8");
+    expect(JSON.parse(record)).toEqual({ formatVersion: 1, forget: [...made.a!].sort() });
+    expect(record).not.toContain(tmp);
+    expect(record).not.toContain("/");
+    expect(await manifestOf(f.lib.root)).toEqual(manifestBefore);
+    // The next writable opening forgets them, through the library's own writer.
+    const { repo: r } = await openRemaining(f.lib.root);
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, f.a.id)).toEqual({ failures: undefined, undestroyed: undefined, destructionProblems: undefined, oldCopiesUndestroyed: undefined, retries: {} });
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+    expect(st.owners).toEqual(stateBefore.owners); // owners are kept, as a prune keeps them
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    // A later backup, a prune and a restore work.
+    now = new Date(now.getTime() + 3_600_000);
+    const later = await backupProject(r, f.b.id, { locationEnv: env });
+    const laterName = later.path.slice(later.path.lastIndexOf("/") + 1);
+    expect((await listBackups(r, f.b.id)).map((b) => b.file)).toEqual([laterName, ...made.b!]);
+    expect(await pruneBackups(r, f.b.id, 1)).toEqual(made.b);
+    expect(await listedFiles(f.lib.root)).toEqual([laterName]);
+    const restored = await restoreBackup(r, later.path);
+    expect(r.listProjects().map((p) => p.id)).toContain(restored.projectId);
+  });
+
+  it("FR-799: a read-only opening leaves the record and the books as they are; the next writable opening forgets", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const depsB = { ...mkDeps(), deviceId: "dev-B", hostname: "host-B", pid: process.pid + 1 };
+    expect((await acquireLock(f.lib.root, depsB)).acquired).toBe(true);
+    const ro = await openRemaining(f.lib.root);
+    expect(ro.lib.mode).toBe("read-only");
+    expect((await listBackups(ro.repo, f.b.id)).map((b) => b.file)).toEqual(made.b);
+    expect(await hashes(join(f.lib.root, "Backups"))).toEqual(before);
+    await ro.lib.close();
+    await releaseLock(f.lib.root, depsB);
+    await openRemaining(f.lib.root);
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+  });
+
+  it("FR-799: killed in 'Delete the old copy' after the record and before any removal, or after one: nothing that still exists is forgotten; once the deletion is done again, nothing gone stays listed", async () => {
+    for (const after of [0, 1]) {
+      const f = await fixture();
+      const made = await withBackups(f);
+      const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      moveSeams.crashInDelete = { afterBackups: after };
+      await expect(deleteOldCopy(f.lib.root, res.confirmToken)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      const left = (await backupsOf(f.lib.root)).filter((n) => made.a!.includes(n));
+      expect(left).toHaveLength(made.a!.length - after);
+      const { lib: rest } = await openRemaining(f.lib.root);
+      // What is still there is still listed; what is gone is not.
+      expect(await listedFiles(f.lib.root)).toEqual([...left, ...made.b!].sort());
+      expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+      await rest.close();
+      await deleteOldCopy(f.lib.root, { confirm: true }, { deps: mkDeps() });
+      expect(await backupsOf(f.lib.root)).toEqual(made.b);
+      await openRemaining(f.lib.root);
+      expect(await listedFiles(f.lib.root)).toEqual(made.b);
+      for (const l of open.splice(0)) await l.close();
+      await rm(join(tmp, "Src"), { recursive: true, force: true });
+      await rm(join(tmp, "Dest"), { recursive: true, force: true });
+      await rm(join(tmp, "config"), { recursive: true, force: true });
+    }
+  });
+
+  it("FR-799 (R799 2): killed after one moved backup is removed, the moved project's notes stay while another of its recorded backups is still there, and go once the last is gone", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const stateBefore = await stateOf(f.lib.root);
+    moveSeams.crashInDelete = { afterBackups: 1 };
+    await expect(deleteOldCopy(f.lib.root, res.confirmToken)).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    expect((await backupsOf(f.lib.root)).filter((n) => made.a!.includes(n))).toHaveLength(1);
+    const { lib: rest } = await openRemaining(f.lib.root);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    expect(ofProject(await stateOf(f.lib.root), f.a.id)).toEqual(ofProject(stateBefore, f.a.id));
+    await rest.close();
+    await deleteOldCopy(f.lib.root, { confirm: true }, { deps: mkDeps() });
+    await openRemaining(f.lib.root);
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, f.a.id)).toEqual({ failures: undefined, undestroyed: undefined, destructionProblems: undefined, oldCopiesUndestroyed: undefined, retries: {} });
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+  });
+
+  it("FR-799 (R799 1): when the record cannot be written (its name taken by a folder; a write that fails), the moved backups are deleted all the same, as before the record, with the same result; the remaining library's list keeps their names", async () => {
+    const results: Record<string, unknown> = {};
+    for (const how of ["written", "folder", "fails"] as const) {
+      const f = await fixture();
+      const made = await withBackups(f);
+      const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      if (how === "folder") await mkdir(recordAt(f.lib.root));
+      if (how === "fails") moveSeams.fail = { at: "moved-away-record" };
+      const manifestBefore = await manifestOf(f.lib.root);
+      const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+      results[how] = { filesDeleted: out.filesDeleted, kept: out.kept, warnings: out.warnings };
+      expect(out.kept, how).toEqual([]);
+      expect(await backupsOf(f.lib.root), how).toEqual(made.b);
+      if (how === "fails") expect(moveSeams.fail, how).toBeUndefined();
+      if (how !== "written") {
+        // No record: the books keep the moved backups' names, as before this record existed.
+        expect(await stat(recordAt(f.lib.root)).then((s) => s.isDirectory()).catch(() => null), how).toBe(how === "folder" ? true : null);
+        expect(await manifestOf(f.lib.root), how).toEqual(manifestBefore);
+      }
+      for (const l of open.splice(0)) await l.close();
+      await rm(join(tmp, "Src"), { recursive: true, force: true });
+      await rm(join(tmp, "Dest"), { recursive: true, force: true });
+      await rm(join(tmp, "config"), { recursive: true, force: true });
+    }
+    expect(results.folder).toEqual(results.written);
+    expect(results.fails).toEqual(results.written);
+  });
+
+  it("FR-799: killed in the opening's pass after forgetting and before the record is removed: the next writable opening finishes it", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    backupSeams.crashAt = "moved-away-before-record-removed";
+    const first = await openRemaining(f.lib.root);
+    expect(backupSeams.crashAt).toBeUndefined();
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).not.toBeNull();
+    await first.lib.close();
+    await openRemaining(f.lib.root);
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+  });
+
+  it("FR-799: a torn or foreign record is removed at the next writable opening and nothing is forgotten", async () => {
+    for (const body of ["{ torn", JSON.stringify({ formatVersion: 2, forget: [] }), JSON.stringify({ formatVersion: 1, forget: ["../Projects/x - backup - modified 2026-11-09 1200.zip"] })]) {
+      const f = await fixture();
+      const made = await withBackups(f);
+      const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      await deleteOldCopy(f.lib.root, res.confirmToken);
+      await writeFile(recordAt(f.lib.root), body);
+      const manifestBefore = await manifestOf(f.lib.root);
+      const stateBefore = await stateOf(f.lib.root);
+      await openRemaining(f.lib.root);
+      expect(await stat(recordAt(f.lib.root)).catch(() => null), body).toBeNull();
+      expect(await manifestOf(f.lib.root), body).toEqual(manifestBefore);
+      expect(await stateOf(f.lib.root), body).toEqual(stateBefore);
+      expect((await listedFiles(f.lib.root)).filter((n) => made.a!.includes(n)), body).toEqual([...made.a!].sort());
+      for (const l of open.splice(0)) await l.close();
+      await rm(join(tmp, "Src"), { recursive: true, force: true });
+      await rm(join(tmp, "Dest"), { recursive: true, force: true });
+      await rm(join(tmp, "config"), { recursive: true, force: true });
+    }
+  });
+
+  it("FR-799 (R799 3): a name with a control character in the record is skipped; the valid names beside it are acted on and the record is removed", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const odd = ["x\u0000 - backup - modified 2026-11-09 1200.zip", "y\u0007 - backup - modified 2026-11-09 1200.zip", "z\u007f - backup - modified 2026-11-09 1200.zip"];
+    await writeFile(recordAt(f.lib.root), JSON.stringify({ formatVersion: 1, forget: [odd[0], ...made.a!, odd[1], odd[2]] }));
+    await openRemaining(f.lib.root);
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+  });
+
+  it("FR-799 (R799 3): a record larger than 1 MB is invalid: nothing is forgotten, and it is removed", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    const body = JSON.stringify({ formatVersion: 1, forget: [...made.a!].sort() });
+    await writeFile(recordAt(f.lib.root), `${body}${" ".repeat(1024 * 1024 + 1 - body.length)}`);
+    expect((await stat(recordAt(f.lib.root))).size).toBe(1024 * 1024 + 1);
+    const manifestBefore = await manifestOf(f.lib.root);
+    const stateBefore = await stateOf(f.lib.root);
+    await openRemaining(f.lib.root);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    expect(await manifestOf(f.lib.root)).toEqual(manifestBefore);
+    expect(await stateOf(f.lib.root)).toEqual(stateBefore);
+    expect((await listedFiles(f.lib.root)).filter((n) => made.a!.includes(n))).toEqual([...made.a!].sort());
+  });
+
+  it("FR-799 (R799 3): a folder by the record's name is ignored and left: the opening succeeds and nothing is written", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    await rm(recordAt(f.lib.root));
+    await mkdir(recordAt(f.lib.root));
+    await writeFile(join(recordAt(f.lib.root), "inside.txt"), "not the app's");
+    const before = await hashes(join(f.lib.root, "Backups"));
+    const { repo: r } = await openRemaining(f.lib.root);
+    expect((await listBackups(r, f.b.id)).map((b) => b.file)).toEqual(made.b);
+    expect(await hashes(join(f.lib.root, "Backups"))).toEqual(before);
+    expect((await stat(recordAt(f.lib.root))).isDirectory()).toBe(true);
+    expect(await readFile(join(recordAt(f.lib.root), "inside.txt"), "utf8")).toBe("not the app's");
+  });
+
+  it("FR-799 (R779): a moved project's backups the move could not match (no manifest entry, no owner), listed by the remaining library's rebuilt list before the delete, are counted in the 'could not be matched' sentence", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    // Neither the manifest nor the state's owners tell whose A's backups are.
+    await writeFile(join(f.lib.root, "Backups", "backups-manifest.json"), "{ torn");
+    const statePath = join(f.lib.root, "Backups", "backups-state.json");
+    const st = JSON.parse(await readFile(statePath, "utf8")) as { owners: Record<string, string> };
+    for (const n of made.a!) delete st.owners[n];
+    await writeFile(statePath, JSON.stringify(st));
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect((await backupsOf(dest)).filter((n) => made.a!.includes(n))).toEqual([]);
+    // The remaining library opens and rebuilds its list from the backups themselves: they are A's now.
+    const { lib: rest, repo: r } = await openRemaining(f.lib.root);
+    expect((await listBackups(r, f.a.id)).map((b) => b.file).sort()).toEqual([...made.a!].sort());
+    await rest.close();
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.warnings.filter((w) => w.includes("could not be matched"))).toEqual([unmatchedMany(made.a!.length)]);
+    expect(await backupsOf(f.lib.root)).toEqual([...made.a!, ...made.b!].sort());
   });
 
   it("governance: a project whose rules refuse the new place is refused there with its backups; excluded, its backups stay and only the other's go", async () => {

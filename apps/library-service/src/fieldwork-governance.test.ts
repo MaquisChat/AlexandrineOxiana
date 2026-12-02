@@ -452,6 +452,48 @@ describe("R773 (FR-689): the formatted bibliography and 'copy as citation' say t
       expect([e.status, e.code, e.message]).toEqual([409, "CONFLICT", "A participant in these sources has no participant code yet, so they cannot be cited."]);
     }
   });
+
+  it("FR-804: a project that is not encrypted keeps no list of names: its own sentence, for the bibliography and the copy alike", async () => {
+    const { toApiError } = await import("./errors.js");
+    const { ParticipantCodeMissingError } = await import("@ao/core");
+    const noList = toApiError(new ParticipantCodeMissingError("no-list"));
+    expect([noList.status, noList.code, noList.message]).toEqual([
+      409,
+      "CONFLICT",
+      "These sources involve a participant, and this project keeps no list of participants' names, so the app cannot tell which names to replace, and they cannot be cited.",
+    ]);
+  });
+
+  it("FR-804: through the routes, an unencrypted project's bibliography and copy say there is no list; an encrypted one with no name recorded keeps its sentence", async () => {
+    const NO_LIST = "These sources involve a participant, and this project keeps no list of participants' names, so the app cannot tell which names to replace, and they cannot be cited.";
+    const NO_NAMES = "A participant in these sources has no name recorded in this project yet, so the app cannot tell which names to replace, and they cannot be cited.";
+    const linked = async (projectId: string) => {
+      const part = (await call({ method: "POST", url: `/projects/${projectId}/participants`, body: {} })).json;
+      const repo = svc.state.session!.repo;
+      const sf = await repo.createSource(projectId, { ...draft(), creators: [{ family: "Doe", given: "Ira", role: "interviewer" }] }, [], {
+        provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "0" }, fileHashes: {}, legal: { status: "consented" }, identifiable: false },
+      });
+      await repo.linkSourceToFieldwork(projectId, sf.source.id, { participantIds: [part.id] });
+      return sf.source.id;
+    };
+    const refusals = async (projectId: string, sourceId: string) =>
+      Promise.all([
+        call({ method: "POST", url: "/bibliography", body: { projectId, selection: { sourceIds: [sourceId] }, style: "apa", format: "text" } }),
+        call({ method: "POST", url: "/cite", body: { projectId, refs: [{ sourceId }], style: "apa", format: "text" } }),
+      ]).then((rs) => rs.map((r) => (r.status === 200 ? [r.status, r.body] : [r.status, r.json?.error?.code, r.json?.error?.message])));
+    // The project made in beforeEach is not encrypted: it keeps no list of names.
+    expect(await refusals(pid, await linked(pid))).toEqual([
+      [409, "CONFLICT", NO_LIST],
+      [409, "CONFLICT", NO_LIST],
+    ]);
+    const enc = await call({ method: "POST", url: "/projects", body: { name: "Sealed", governanceYaml: FIELD_GOV, encryption: { enabled: true, passphrase: "correct horse battery" } } });
+    expect(enc.status, enc.body).toBe(200);
+    const eid = enc.json.project.id as string;
+    expect(await refusals(eid, await linked(eid))).toEqual([
+      [409, "CONFLICT", NO_NAMES],
+      [409, "CONFLICT", NO_NAMES],
+    ]);
+  });
 });
 
 describe("FR-677: the participants' list says the likely pairs; nothing is merged", () => {
