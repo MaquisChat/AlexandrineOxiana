@@ -913,8 +913,14 @@ describe("R312 c: the copy part obeys the saved Search sources (through the serv
       const b = await newProject("Second");
       for (const pid of [a, b]) expect(await addAndSettle(pid, LINE)).toMatchObject({ state: "record-complete", reason: { code: "switched-off", by: "settings" } });
       expect(copyAsked().size).toBe(0);
-      return Promise.all([a, b].map(async (pid) => ({ pid, id: await idOf(pid, LINE) })));
+      const entries = await Promise.all([a, b].map(async (pid) => ({ pid, id: await idOf(pid, LINE) })));
+      // FR-811: the entry's resting state is written a moment before the runner lets go of it, and while the runner still
+      // holds it the view offers no start (no "library", no "linkStart": `atWork`). The true resting state is awaited:
+      // each entry let go of by the runner, so that what the view shows of it can change no more by itself.
+      await until(async () => entries.every((x) => !runner().atWork(x.pid, x.id)), "the runner to let go of the entries");
+      return entries;
     }
+    const runner = () => svc!.state.requireSession().find!;
 
     it("a save that switches a copy service on puts the entry of every open project to work", async () => {
       const entries = await twoResting();
@@ -930,8 +936,24 @@ describe("R312 c: the copy part obeys the saved Search sources (through the serv
     it("a save that still switches every copy service off asks nothing and changes nothing", async () => {
       const entries = await twoResting();
       const before = await Promise.all(entries.map((x) => entryOf(x.pid, x.id)));
-      await put({ ...ALL_ON, copies: copies([]), crossrefEmail: CROSSREF_EMAIL });
-      await new Promise((r) => setTimeout(r, 300));
+      // FR-811: the save's wake runs after the answer (R326: the save does not wait for it). Instead of a pause, the wake
+      // itself is awaited (the runner's own, for each open project), then the runner letting go of whatever it woke.
+      const r = runner();
+      const wakes: Array<Promise<void>> = [];
+      const real = r.wakeSettings;
+      r.wakeSettings = (pid: string) => {
+        const w = real(pid);
+        wakes.push(w);
+        return w;
+      };
+      try {
+        await put({ ...ALL_ON, copies: copies([]), crossrefEmail: CROSSREF_EMAIL });
+        expect(wakes).toHaveLength(2);
+        await Promise.all(wakes);
+      } finally {
+        r.wakeSettings = real;
+      }
+      await until(async () => entries.every((x) => !r.atWork(x.pid, x.id)), "the runner to let go of the entries");
       expect(await Promise.all(entries.map((x) => entryOf(x.pid, x.id)))).toEqual(before);
       expect(copyAsked().size).toBe(0);
     });
