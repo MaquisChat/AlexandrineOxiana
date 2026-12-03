@@ -11,13 +11,16 @@
  * as the real worker does, in the clear, into the `out` folder it is given. Every file under the library's folder is
  * read at each seam (as FR-821's sealed-capture test does).
  */
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createWriteStream, existsSync } from "node:fs";
+import { Readable } from "node:stream";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { encryptStream } from "./crypto/format.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { openIndex, type IndexDb } from "./index/db.js";
@@ -27,7 +30,7 @@ import { ProjectLockedError, type Repo } from "./repo/index.js";
 import { encryptBytes } from "./repo/io.js";
 import { projectDataKey } from "./repo/repo.js";
 import { openTestRepo } from "./repo/testing.js";
-import { LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, type JobResult } from "./worker-client.js";
+import { LOCK_CANCEL_BOUND_MS, LOCK_TAIL_POLL_MS, WorkerClient, WorkerJobError, type JobResult } from "./worker-client.js";
 
 /** Test seam: awaited before and after each atomic copy (the input's decryption, each output's sealing). */
 const copySeam: { before?: (src: string, dest: string) => Promise<void>; after?: (src: string) => Promise<void> } = {};
@@ -88,9 +91,10 @@ interface HeldJob {
 /**
  * How the stand-in meets a cancel: "ok" ends the job "cancelled" at once; "never" never answers the cancel, nor any
  * poll after it; "writeAfter" answers the cancel, then goes on writing its outputs into its `out` path (making the
- * folders again) before it reports the job cancelled.
+ * folders again) before it reports the job cancelled; "slow" answers the cancel at once but goes on reporting the job
+ * "running" until the test ends it (`stop`), as the real transcriber does in a stage without a cancel check.
  */
-type CancelMode = "ok" | "never" | "writeAfter";
+type CancelMode = "ok" | "never" | "writeAfter" | "slow";
 
 /** A media worker stand-in that holds each job (status "running") until released; a cancel ends it "cancelled". */
 async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok") {
@@ -138,7 +142,7 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
         }, 3 * POLL_MS);
         return;
       }
-      job.cancelled = true;
+      if (cancelMode !== "slow") job.cancelled = true;
       return send(202, { id: job.id, status: "running" });
     }
     job.polls++;
@@ -165,6 +169,10 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     lateWrites,
     release: () => {
       releasedAll = true;
+    },
+    /** "slow": the job the cancel was asked of stops now (the next poll says "cancelled"). */
+    stop: (job: HeldJob) => {
+      job.cancelled = true;
     },
   };
 }
@@ -380,12 +388,13 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     // FR-825: nothing published (not even sealed) ...
     expect(await walk(join(files, "ocr"))).toEqual([]);
     expect(await plainFiles()).toEqual([]);
-    // ... and the job is not "done": its one line is cancelled-locked (sealed), its job kept.
+    // ... and the job is not "done": its one line is cancelled-locked (sealed); R850 (A): WITHOUT its job (no finish step:
+    // its queue brings it back from its own record, never the journal).
     const after = await snapshot();
     expect(changed(before, after).filter((k) => k.startsWith(`${folder}/`))).toEqual([`${folder}/jobs/journal.jsonl`]);
     expect((db.prepare("SELECT status FROM jobs").all() as Array<{ status: string }>).map((r) => r.status)).toEqual(["cancelled"]);
     await repo.unlockProject(pid, "pw");
-    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
   });
 
   it("3. a worker that never answers the cancel: the lock does not wait for it, the folder is gone, submit ends within the bound; what is left in the folder's place holds nothing", async () => {
@@ -631,7 +640,7 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await workDirs()).toEqual([]);
     expect(worker.jobs[0]!.cancelAsks).toBe(0); // the worker had already ended the job
     await repo.unlockProject(pid, "pw");
-    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
   });
 
   it("10c. a lock that lands while the outputs are being sealed, after the first is written: what was written is removed again; nothing published, cancelled-locked", async () => {
@@ -650,7 +659,7 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await walk(join(files, "ocr"))).toEqual([]);
     expect(await plainFiles()).toEqual([]);
     await repo.unlockProject(pid, "pw");
-    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
   });
 
   it("10b. a lock that lands as the worker reports the job ended, before anything is published: nothing published, nothing plain, cancelled-locked", async () => {
@@ -678,7 +687,7 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await plainFiles()).toEqual([]);
     expect(await workDirs()).toEqual([]);
     await repo.unlockProject(pid, "pw");
-    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
   });
 
   it("11. a crash leftover (ruling 8, not built here): plain until a WRITABLE open sweeps it, even while the project is locked; a read-only open leaves it", async () => {
@@ -719,5 +728,325 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(repo.isUnlocked(pid)).toBe(false);
     expect(await workDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
+  });
+
+  it("10d. (R852 5, probe PF) a lock after the LAST output is sealed, before the job is recorded done: nothing stays published, no done line", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeOcr);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    copySeam.after = async (src) => {
+      if (!src.endsWith(join("out", "ocr.pdf.txt"))) return; // the last output: sealed and in place by now
+      copySeam.after = undefined;
+      expect((await walk(join(files, "ocr"))).sort()).toEqual(["ocr.pdf", "ocr.pdf.txt"]);
+      repo.lockProject(pid);
+    };
+    const err = await client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output: join(files, "ocr", "ocr.pdf"), params: {} }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(await walk(join(files, "ocr"))).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect((db.prepare("SELECT status FROM jobs").all() as Array<{ status: string }>).map((r) => r.status)).toEqual(["cancelled"]);
+    await repo.unlockProject(pid, "pw");
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
+  });
+
+  it("9b. (R850 (A), M-6) a job WITHOUT a finish step cut by a lock during its decryption (the catch's path, not cancelForLock's): cancelled-locked WITHOUT its job", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeOcr);
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    copySeam.before = async (src) => {
+      if (src !== input) return;
+      copySeam.before = undefined;
+      repo.lockProject(pid); // the decryption then fails in the removed folder (or is ended): not through cancelForLock
+    };
+    const err = await client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output: join(files, "ocr", "ocr.pdf"), params: {} }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(worker.jobs).toHaveLength(0);
+    expect(await plainFiles()).toEqual([]);
+    await repo.unlockProject(pid, "pw");
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: false }]);
+    // ... and a transcription (a finish step) cut the same way keeps its job (R142), as test 9 shows by the other path.
+    copySeam.before = async (src) => {
+      if (src !== input) return;
+      copySeam.before = undefined;
+      repo.lockProject(pid);
+    };
+    const err2 = await client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "t", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    expect(err2).toBeInstanceOf(ProjectLockedError);
+    await repo.unlockProject(pid, "pw");
+    expect((await journal(pid, folder)).map((j) => [j.kind, j.error, j.kept])).toEqual([
+      ["pdf.ocr", "PROJECT_LOCKED", false],
+      ["audio.transcribe", "PROJECT_LOCKED", true],
+    ]);
+  });
+});
+
+/** The place of `.tmp/<name>`: an empty regular file (held), a folder, or nothing. */
+async function placeOf(name: string): Promise<"held" | "folder" | "none" | "other"> {
+  const st = await stat(join(lib.root, ".tmp", name)).catch(() => undefined);
+  if (!st) return "none";
+  if (st.isDirectory()) return "folder";
+  return st.isFile() && st.size === 0 ? "held" : "other";
+}
+
+describe("FR-825 review round (R852): the place of a removed work folder is held until the worker says the job stopped", () => {
+  it("12. (R852 1, probe PA) project A's job cut, its worker slow to stop: B locked, unlocked and resumePending(B), then a writable re-open: A's place stays held, its late write fails, nothing plain", async () => {
+    const a = await encryptedInput("A");
+    const b = await encryptedInput("B", "FR825-other-project-Zx4Qw7");
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const run = client.submit(a.pid, { type: "audio.transcribe", input: a.input, inputEncrypted: true, output: join(files, "a", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const [dir] = await workDirs();
+    await repo.lockProject(a.pid);
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(client.heldKeys).toBe(0); // the job has ended: its key copy is gone, though its worker job has not stopped
+    expect(await placeOf(dir!)).toBe("held");
+
+    // The unlock of ANOTHER project sweeps `worker-*` (resumePending): A's place is skipped.
+    await repo.lockProject(b.pid);
+    await repo.unlockProject(b.pid, "pw");
+    expect(await client.resumePending(b.pid)).toEqual([]);
+    expect(await placeOf(dir!)).toBe("held");
+    expect(repo.isUnlocked(a.pid)).toBe(false);
+    // The old worker job writes late (mkdir -p out, then its files): it finds no place.
+    await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
+    expect(await plainFiles()).toEqual([]);
+
+    // A writable open of the library in the same process sweeps `.tmp` too: A's place is skipped.
+    await client.close();
+    db.close();
+    await lib.close();
+    ring.clear();
+    lib = await openLibrary(join(tmp, "Lib"), deps());
+    expect(lib.mode).toBe("read-write");
+    ring = new KeyRing();
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester" });
+    db = openIndex(lib.root);
+    expect(repo.isUnlocked(a.pid)).toBe(false);
+    expect(await placeOf(dir!)).toBe("held");
+    await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("13. (R852 1, 2) lock, unlock, lock of the SAME project: the places stay held (the transcription is not run again into its held place); once the worker says the jobs stopped, the tail frees them and the transcription runs again", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const ocr = client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output: join(files, "ocr", "ocr.pdf"), params: {} }).catch((e: unknown) => e);
+    const tr = client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "t", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    const dirs = await workDirs();
+    expect(dirs).toHaveLength(2);
+    await repo.lockProject(pid);
+    expect(await ocr).toBeInstanceOf(ProjectLockedError);
+    expect(await tr).toBeInstanceOf(ProjectLockedError);
+    expect(worker.jobs.map((j) => j.cancelAsks)).toEqual([1, 1]);
+    expect(client.heldKeys).toBe(0);
+    for (const d of dirs) expect(await placeOf(d)).toBe("held");
+
+    await repo.unlockProject(pid, "pw");
+    let stored = 0;
+    const prepare = () => ({ finish: async () => void stored++ });
+    // The OCR's line has no job (R850 (A)); the transcription's place is held: neither runs, neither is failed.
+    expect(await client.resumePending(pid, { prepare })).toEqual([]);
+    expect(worker.jobs).toHaveLength(2);
+    for (const d of dirs) expect(await placeOf(d)).toBe("held");
+    await repo.lockProject(pid);
+    for (const j of worker.jobs) await expect(writeTranscript(j)).rejects.toThrow();
+    expect(await plainFiles()).toEqual([]);
+
+    // The worker says the jobs stopped: the tail (no key) removes each empty file; no cancel more.
+    worker.stop(worker.jobs[0]!);
+    worker.stop(worker.jobs[1]!);
+    await client.tailsEnded();
+    expect(await workDirs()).toEqual([]);
+    expect(worker.jobs.map((j) => j.cancelAsks)).toEqual([1, 1]);
+
+    // Now the transcription runs again at the unlock, once (R142).
+    worker.release();
+    await repo.unlockProject(pid, "pw");
+    expect((await client.resumePending(pid, { prepare })).map((x) => x.error)).toEqual([undefined]);
+    expect(stored).toBe(1);
+    expect(worker.jobs).toHaveLength(3);
+    expect((await journal(pid, folder)).map((j) => [j.kind, j.status, j.error, j.kept])).toEqual([
+      ["pdf.ocr", "cancelled", "PROJECT_LOCKED", false],
+      ["audio.transcribe", "done", undefined, false],
+    ]);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("14. (R852 2, M-3) a lock while the job is being sent, the worker answering AFTER the bound: submit ends at the bound; the tail lets the send finish and sends the ONE cancel by the id that arrives, then frees the place once the worker says it stopped", async () => {
+    const { pid, input } = await encryptedInput();
+    let t0 = 0;
+    const worker = await heldWorker(async (job) => {
+      await writeTranscript(job);
+      t0 = Date.now();
+      await repo.lockProject(pid); // the lock lands while the worker takes the job ...
+      await pause(LOCK_CANCEL_BOUND_MS + 300); // ... and it answers only after the bound
+    });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const err = await client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 300); // not waited for the late answer
+    expect(client.heldKeys).toBe(0);
+    const [dir] = await workDirs();
+    expect(await placeOf(dir!)).toBe("held");
+    expect(await plainFiles()).toEqual([]);
+    await client.tailsEnded();
+    expect(worker.jobs).toHaveLength(1);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1); // cancelled by the id that arrived late, once
+    expect(worker.jobs[0]!.polls).toBeGreaterThan(0); // asked until it said it stopped
+    expect(await workDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("14b. (R852 2) exactly one cancel when the lock lands while the job is being sent and the worker answers WITHIN the bound", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(async (job) => {
+      await writeTranscript(job);
+      await repo.lockProject(pid);
+      await pause(100);
+    });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const err = await client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    await client.tailsEnded();
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("14c. (R852 2) the tail ends when the client is closed: the place stays held (until the process ends), no cancel more", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const run = client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const [dir] = await workDirs();
+    await repo.lockProject(pid);
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    await client.close(); // resolves once the tail has ended
+    await client.tailsEnded();
+    worker.stop(worker.jobs[0]!);
+    await pause(LOCK_TAIL_POLL_MS + 200);
+    expect(await placeOf(dir!)).toBe("held");
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+  });
+
+  it("8b. (R852 5, M-4) the caller's abort, THEN the lock, with a worker that answers: exactly one cancel; the caller's outcome stands", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const own = new AbortController();
+    const run = client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, signal: own.signal, finish: async () => {} }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    own.abort();
+    await until(() => worker.jobs[0]!.cancelAsks === 1); // the caller's cancel has reached the worker, which goes on
+    await repo.lockProject(pid);
+    worker.stop(worker.jobs[0]!);
+    const err = await run;
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    await client.tailsEnded();
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("15. (R852 3, probe PG) the caller aborts, its cancel hangs (the worker never answers), then the lock: the job has ended and no key copy is left within the bound", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "never");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const own = new AbortController();
+    let settled = false;
+    const run = client
+      .submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, signal: own.signal, finish: async () => {} })
+      .catch((e: unknown) => e)
+      .finally(() => {
+        settled = true;
+      });
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    own.abort();
+    await until(() => worker.jobs[0]!.cancelAsks === 1); // the caller's cancel is in the air, never answered
+    await pause(100);
+    expect(settled).toBe(false);
+    const t0 = Date.now();
+    await repo.lockProject(pid);
+    expect(await plainFiles()).toEqual([]);
+    await Promise.race([run, pause(LOCK_CANCEL_BOUND_MS + 3_000)]);
+    expect(settled).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 3_000);
+    expect(client.heldKeys).toBe(0);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+  });
+
+  it("16. (R852 4, M-2) a lock in the middle of decrypting a large (endless, generated) input: the decryption stops, the job ends within the bound, no key copy is left", async () => {
+    if (process.platform === "win32") return; // a named pipe stands for the large input
+    const { pid } = await encryptedInput();
+    const { key, keyId } = projectDataKey(repo, pid)!;
+    const fifo = join(files, "endless-interview.m4a.enc");
+    execFileSync("mkfifo", [fifo]);
+    let feeding = true;
+    const gen = new Readable({
+      read() {
+        if (!feeding) return void this.push(null);
+        setTimeout(() => this.push(Buffer.alloc(64 * 1024, 0x61)), 1);
+      },
+    });
+    const enc = gen.pipe(encryptStream(Uint8Array.from(key), keyId));
+    const sink = createWriteStream(fifo);
+    sink.on("error", () => {});
+    enc.on("error", () => {});
+    enc.pipe(sink);
+    onTestFinished(() => {
+      feeding = false;
+      gen.destroy();
+      enc.destroy();
+      sink.destroy();
+    });
+    const worker = await heldWorker(writeTranscript);
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    let settled = false;
+    const run = client
+      .submit(pid, { type: "audio.transcribe", input: fifo, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} })
+      .catch((e: unknown) => e)
+      .finally(() => {
+        settled = true;
+      });
+    const decrypted = async () => {
+      let n = 0;
+      for (const d of await workDirs()) for (const f of await walk(join(lib.root, ".tmp", d, "in"))) n += (await stat(join(lib.root, ".tmp", d, "in", f)).catch(() => ({ size: 0 }))).size;
+      return n;
+    };
+    await until(async () => (await decrypted()) > 2 * 1024 * 1024); // well into the decryption
+    expect(client.heldKeys).toBe(1);
+    const t0 = Date.now();
+    await repo.lockProject(pid);
+    await Promise.race([run, pause(LOCK_CANCEL_BOUND_MS + 3_000)]);
+    expect(settled).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 3_000);
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    expect(client.heldKeys).toBe(0);
+    expect(worker.jobs).toHaveLength(0);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("17. (R852 7, the review's R15) a job that ended before any lock leaves no listener: a later lock writes no stray empty file", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const r = await client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} });
+    expect(r.encrypted).toBe(true);
+    expect(await workDirs()).toEqual([]);
+    await repo.lockProject(pid);
+    expect(await workDirs()).toEqual([]);
   });
 });

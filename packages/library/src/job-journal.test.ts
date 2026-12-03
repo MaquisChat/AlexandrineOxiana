@@ -400,7 +400,7 @@ describe("R142: a lock while a job runs", () => {
   const journalOf = async (project: { id: string; folder: string }) =>
     readJobJournal(lib.root, project.folder, project.id, projectDataKey(repo, project.id));
 
-  it("a lock while the job runs (FR-825; it no longer finishes on the key it captured): it ends at once, nothing is published, its key is dropped, it is recorded cancelled-locked and runs once at the unlock", async () => {
+  it("a lock while the job runs (FR-825; it no longer finishes on the key it captured): it ends at once, nothing is published, its key is dropped, it is recorded cancelled-locked; without a finish step its line keeps no job, so the journal does not run it again (R850 (A): its queue does)", async () => {
     const { project, input } = await encryptedJob();
     const w = await stubWorker(
       async (job) => {
@@ -430,16 +430,16 @@ describe("R142: a lock while a job runs", () => {
     // nothing published
     await expect(readFile(output)).rejects.toThrow();
     expect(jobRows().map((x) => [x.status, x.payload_json])).toEqual([["cancelled", '{"error":"PROJECT_LOCKED"}']]);
-    // still locked: nothing runs at a launch; after the unlock it runs once, then never again
+    // still locked: nothing runs at a launch; after the unlock nothing runs either (R850 (A): an image proxy has no
+    // finish step; the proxy queue's own record in the source brings it back)
     const later = client(await okWorker());
     expect(await later.resumePending()).toEqual([]);
     await repo.unlockProject(project.id, "pw");
-    expect((await later.resumePending(project.id)).map((x) => x.error)).toEqual([undefined]);
     expect(await later.resumePending(project.id)).toEqual([]);
     expect(await later.resumePending()).toEqual([]);
     expect(w.jobs.size).toBe(1);
     const j = await journalOf(project);
-    expect([...j.records.values()].map((x) => x.status)).toEqual(["done"]);
+    expect([...j.records.values()].map((x) => [x.status, x.error, x.job !== undefined])).toEqual([["cancelled", "PROJECT_LOCKED", false]]);
   });
 
   it("a lock before the job runs: the worker job is cancelled, recorded cancelled-locked, and resubmitted once at unlock", async () => {
@@ -455,7 +455,9 @@ describe("R142: a lock while a job runs", () => {
       return { status: "done", result: { output: job.body.output, meta: {} } };
     }, { pollsUntilDone: 3 });
     const c = client(w);
-    const err = await c.submit(project.id, { type: "image.proxy", input, inputEncrypted: true, output: join(files, "o.jpg"), params: {} }).catch((e: unknown) => e);
+    // R850 (A): a job WITH a finish step keeps its job in the cancelled-locked line (R142's resubmission); one without
+    // has its queue bring it back instead (the test above).
+    const err = await c.submit(project.id, { type: "image.proxy", input, inputEncrypted: true, output: join(files, "o.jpg"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
     expect((err as Error).name).toBe("ProjectLockedError");
     expect(w.requests).toContain("POST /jobs/j1/cancel");
     expect(c.heldKeys).toBe(0);
@@ -613,13 +615,15 @@ describe("R142 fix round 2: a rerun happens once", () => {
   it("unlock, lock, unlock in quick succession: each job completes once", async () => {
     const { project } = await lockCancelled(2);
     const { w, completed } = await countingWorker([80, 5]);
-    const first = client(w).resumePending(project.id); // the first unlock's resubmission
+    // R850 (A): the reruns carry a finish step (as a transcription's do), so a rerun the lock cuts keeps its job.
+    const prepare = () => ({ finish: async () => {} });
+    const first = client(w).resumePending(project.id, { prepare }); // the first unlock's resubmission
     while (!(await statuses(project)).includes("running")) await new Promise((r) => setTimeout(r, 2)); // its first job is running
-    repo.lockProject(project.id); // a running job may finish (R142)
+    repo.lockProject(project.id); // FR-825: the running job is cut and sent back to wait
     await repo.unlockProject(project.id, "pw");
-    const second = client(w).resumePending(project.id); // the second unlock's
+    const second = client(w).resumePending(project.id, { prepare }); // the second unlock's
     await Promise.all([first, second]);
-    await client(w).resumePending(project.id); // a lock may have sent one back to wait: offered again
+    await client(w).resumePending(project.id, { prepare }); // a lock may have sent one back to wait: offered again
     expect(completed.sort()).toEqual([0, 1]);
     expect(await statuses(project)).toEqual(["done", "done"]);
   });
