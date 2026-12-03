@@ -340,7 +340,7 @@ describe("FR-833: a crash inside the destruction's change (R26)", () => {
     await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: checked.needsRebuild !== undefined });
   }
 
-  it("rolled back (before the commit): the text file is live again; completed (after the commit): its words are gone", async () => {
+  it("(guard) rolled back (before the commit): the text file is live again; completed (after the commit): its words are gone", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p);
     const ocr = await derived(p, sf, "ocr-text", "txt", "the zorblaxian harbour ledger");
