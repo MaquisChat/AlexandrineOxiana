@@ -18,9 +18,10 @@ import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { NoMediaError } from "./capture/link-capture.js";
 import { readJobJournal, type JobRecord } from "./job-journal.js";
 import { NotFoundError } from "./repo/errors.js";
+import { beingDestroyed } from "./destroy-jobs.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
 import { storeTranscript, type StoredTranscript, type TranscriptionParams } from "./transcript-store.js";
-import type { ResumeExtras, WorkerJob } from "./worker-client.js";
+import { DestructionInProgressError, type ResumeExtras, type WorkerJob } from "./worker-client.js";
 
 export type { StoredTranscript, TranscriptionParams } from "./transcript-store.js";
 
@@ -53,6 +54,9 @@ export async function transcriptionJob(
   const sf = await repo.getSource(projectId, sourceId);
   const media = recordingOf(sf);
   if (!media) throw new NoMediaError(sourceId);
+  // FR-834 (ruling 2): a recording a destruction is destroying now is not transcribed (refused before anything is recorded).
+  const root = repoLibrary(repo).root;
+  if (beingDestroyed({ root, projectId, ...(media.linked ? { inputAsset: { sourceId, assetId: media.id } } : { input: join(root, ...media.path.split("/")) }) })) throw new DestructionInProgressError();
   // Refused at the start (fix 1, I1): the same decision the run makes, so a forbidden transcription
   // is never recorded as a job. A deny is audited and thrown (PolicyDeniedError); an allow is not
   // audited here: it is evaluated again when the job runs, and the run audits the allow, once

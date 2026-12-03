@@ -1,0 +1,197 @@
+/**
+ * FR-834: the media worker's running jobs and the destructions of the files they run on, in this process (the one
+ * that holds the library's lock, as `heldTemp`). A worker client registers each job it runs (`enterJob`), by its input:
+ * the asset it names (`inputAsset`), else its input path. A destruction (retention.ts) registers itself before its plan
+ * (`beginDestruction`), covers the files of each attempt's plan (`coverPlan`), then, before its change, ends every
+ * running job on a covered file together (`endJobsOn`): each job is asked to stop (it sends the worker its ONE cancel and
+ * waits at most LOCK_CANCEL_BOUND_MS, as at a lock), sets its work folder aside, and the destruction overwrites and
+ * unlinks every file of it with its own `shredPath`. While a destruction is registered, a job on a covered file is
+ * refused before anything of the file is read (`enterJob` gives null). When it returns (`endDestruction`), each ended job
+ * is told how it went: ended for good after a destruction that went through, pending (offered again) after one that failed.
+ * Leftovers of a crashed process are not in scope: the next start's sweep removes them.
+ */
+import { randomUUID } from "node:crypto";
+import { renameSync, writeFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { shredPath } from "./fs/shred.js";
+import { activeTemp, heldTemp } from "./tmp-registry.js";
+
+/** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
+export interface JobInputRef {
+  root: string;
+  projectId: string;
+  /** The input file's path (absolute); none for an input that is not a file (a capture's URL). */
+  input?: string;
+  inputAsset?: { sourceId: string; assetId: string };
+}
+
+interface RunningJob extends JobInputRef {
+  readonly stop: AbortController;
+  /** Settles once the job's run has ended (its promise settled). */
+  readonly done: Promise<void>;
+  /** The folder the job set aside when the destruction cut it (shredded by the destruction). */
+  aside?: string;
+  /** Told how the destruction that ended it went. */
+  after?: (destroyed: boolean) => Promise<void> | void;
+  ended?: Destruction;
+}
+
+/** A destruction in progress (opaque to its caller). */
+export interface Destruction {
+  readonly root: string;
+  readonly projectId: string;
+  readonly assets: Set<string>;
+  readonly paths: Set<string>;
+  readonly ended: RunningJob[];
+}
+
+/** What a registered job is given. */
+export interface JobHandle {
+  /** Aborted when a destruction of the job's input ends it. */
+  readonly signal: AbortSignal;
+  /** The job, cut by that destruction, moved its work folder to `path`: the destruction overwrites and removes it. */
+  setAside(path: string): void;
+  /** How the destruction that ended the job went (`destroyed`: its change went through). */
+  onAfter(fn: (destroyed: boolean) => Promise<void> | void): void;
+  /** The job's run has ended. */
+  leave(): void;
+}
+
+const running = new Set<RunningJob>();
+const destructions = new Set<Destruction>();
+
+const assetKey = (sourceId: string, assetId: string) => `${sourceId}\u0000${assetId}`;
+
+function covers(d: Destruction, j: JobInputRef): boolean {
+  if (d.root !== resolve(j.root) || d.projectId !== j.projectId) return false;
+  if (j.inputAsset) return d.assets.has(assetKey(j.inputAsset.sourceId, j.inputAsset.assetId));
+  return j.input !== undefined && d.paths.has(resolve(j.input));
+}
+
+/** Whether a destruction in progress covers this input (a job on it does not start). */
+export function beingDestroyed(j: JobInputRef): boolean {
+  for (const d of destructions) if (covers(d, j)) return true;
+  return false;
+}
+
+/**
+ * Registers a job that is about to run, in the same step as the check: null when a destruction in progress covers its
+ * input (the job is refused, nothing of the file read).
+ */
+export function enterJob(j: JobInputRef): JobHandle | null {
+  if (beingDestroyed(j)) return null;
+  let leave!: () => void;
+  const done = new Promise<void>((r) => (leave = r));
+  const entry: RunningJob = { ...j, stop: new AbortController(), done };
+  running.add(entry);
+  return {
+    signal: entry.stop.signal,
+    setAside: (path) => {
+      entry.aside = path;
+    },
+    onAfter: (fn) => {
+      entry.after = fn;
+    },
+    leave: () => {
+      running.delete(entry);
+      leave();
+    },
+  };
+}
+
+/** A destruction begins (before its plan is made). */
+export function beginDestruction(root: string, projectId: string): Destruction {
+  const d: Destruction = { root: resolve(root), projectId, assets: new Set(), paths: new Set(), ended: [] };
+  destructions.add(d);
+  return d;
+}
+
+/** The files of an attempt's plan (library-relative paths): covered from now on, with those of earlier attempts. */
+export function coverPlan(d: Destruction, files: Iterable<{ sourceId: string; assetId: string; path: string }>): void {
+  for (const f of files) {
+    d.assets.add(assetKey(f.sourceId, f.assetId));
+    d.paths.add(resolve(d.root, ...f.path.split("/")));
+  }
+}
+
+/** Resolves when `p` settles or after `ms`, whichever comes first. */
+function within(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    p.then(
+      () => undefined,
+      () => undefined,
+    ),
+    new Promise<void>((r) => (timer = setTimeout(r, ms))),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Before the destruction's change: every running job on a covered file is ended, all together, each waited for at most
+ * `boundMs`; the work folder each set aside is overwritten and removed (`shredPath`).
+ */
+export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> {
+  const hits = [...running].filter((j) => !j.ended && covers(d, j));
+  await Promise.all(
+    hits.map(async (j) => {
+      j.ended = d;
+      d.ended.push(j);
+      j.stop.abort();
+      await within(j.done, boundMs);
+      const aside = j.aside;
+      j.aside = undefined;
+      if (aside === undefined) return;
+      // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
+      const inPlace = heldTemp.has(basename(aside));
+      try {
+        await shredPath(aside);
+      } finally {
+        if (inPlace) placeHolder(aside);
+        else activeTemp.delete(basename(aside));
+      }
+    }),
+  );
+}
+
+/**
+ * The destruction has returned: each job it ended is told how it went (after a change that went through, before new
+ * jobs are let in again; after a failure, once they are), each waited for at most `boundMs`.
+ */
+export async function endDestruction(d: Destruction, destroyed: boolean, boundMs: number): Promise<void> {
+  const tell = () => Promise.all(d.ended.map((j) => within(j.done.then(() => j.after?.(destroyed)), boundMs)));
+  if (destroyed) await tell();
+  destructions.delete(d);
+  if (!destroyed) await tell();
+}
+
+/**
+ * A job cut by a destruction: its work folder is moved aside at once (to a `worker-…` name a sweep would remove after a
+ * crash; in use meanwhile) and an empty file takes its place, its name held (as `holdPlace` does at a lock), so that the
+ * worker's late `mkdir -p` and writes fail. Synchronous. Returns where the folder now is (the path itself when it could
+ * not be moved: it is then destroyed in place and the empty file put there afterwards, by `endJobsOn`); undefined when there was no folder.
+ */
+export function setAsideAndHold(path: string): string | undefined {
+  heldTemp.add(basename(path));
+  const aside = `${path}-${randomUUID()}`;
+  activeTemp.add(basename(aside));
+  try {
+    renameSync(path, aside);
+  } catch (err) {
+    activeTemp.delete(basename(aside));
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      placeHolder(path);
+      return undefined;
+    }
+    return path;
+  }
+  placeHolder(path);
+  return aside;
+}
+
+function placeHolder(path: string): void {
+  try {
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+  } catch {
+    // already taken: nothing more can be done here
+  }
+}
