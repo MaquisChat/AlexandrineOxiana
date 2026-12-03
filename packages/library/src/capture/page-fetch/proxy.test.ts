@@ -1523,6 +1523,17 @@ describe("the options are read once, and nothing through a prototype (R865, M3)"
     );
   });
 
+  it("in a test run too, a test-only time-out left out by the caller is not taken from Object.prototype", async () => {
+    const servers = vi.spyOn(http, "createServer");
+    onTestFinished(() => void vi.restoreAllMocks());
+    await withPrototype("headerMs", 5, async () => {
+      await proxyOf({ allowLoopback: false, ...LIMITS, testOnlyTimeouts: { idleMs: 300 } });
+      const server = servers.mock.results.at(-1)!.value as http.Server;
+      expect(server.timeout).toBe(300);
+      expect(server.headersTimeout).toBe(PROXY_HEADER_TIMEOUT_MS);
+    });
+  });
+
   it("testOnlyConnect on Object.prototype, NODE_ENV=production: the seam is not called", async () => {
     const outward = stallConnectsTo("93.184.216.34");
     const seam = vi.fn(() => new net.Socket());
