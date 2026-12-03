@@ -63,6 +63,7 @@ import {
   type CaptureRequestOptions,
   type CaptureStartedBy,
   type CaptureStartedResponse,
+  type DownloadRunSummary,
   type CaptureToolsUpdateResponse,
   type CaptureToolVersionsResponse,
   type PairedBrowsers,
@@ -75,7 +76,8 @@ import {
 } from "@ao/shared";
 import { SHELL_ORIGINS } from "../auth.js";
 import { ApiError, badRequest, notFound } from "../errors.js";
-import type { Session } from "../state.js";
+import type { RunEnd } from "../downloads.js";
+import type { ServiceState, Session } from "../state.js";
 import { registerTranscription } from "./transcription.js";
 import { bodyAs, bodyOf, optBool, optObj, optStr, paramsOf, projectParam, str, strArray, type BodyOf, type Ctx, type Same } from "./util.js";
 
@@ -191,6 +193,42 @@ export function requireUnlocked(s: Session, projectId: string): void {
   if (!s.repo.isUnlocked(projectId)) throw new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.");
 }
 
+/**
+ * THE door of a profile run (stage 1, T3): the steps of the `capture-profile` route, moved here unchanged, so that the
+ * route and the scheduled checks (profile-checks.ts, the only caller that marks a run as started by a schedule) start a run exactly
+ * the same way: nothing about the project's captures before the lock and the rules; the address must be a profile,
+ * channel or playlist; the project's `capture` decision (403 with the rules' reason, audited); the browser sign-in's
+ * acknowledgement; the media helper; Video tools for a quality that needs them; then, with nothing awaited in between,
+ * the lock again, an ended capture still finishing, the same address already being captured; then the runner's start
+ * (one run per address, the project's turn, one capture per platform's lane).
+ */
+export async function startProfileRun(
+  state: ServiceState,
+  s: Session,
+  projectId: string,
+  url: string,
+  opts: RunOptions,
+  how?: { startedBy?: CaptureStartedBy; onEnd?: (end: RunEnd) => void },
+): Promise<DownloadRunSummary> {
+  requireUnlocked(s, projectId); // nothing about its captures before the lock and the rules (I1)
+  // A link the runs refuse (a single post, another site) is refused here, before any capture queue or run exists (R687 C).
+  const c = classifyUrl(url);
+  if (c.platform === "other" || (c.kind !== "profile" && c.kind !== "playlist")) throw badRequest(plainReason("UNSUPPORTED_URL"));
+  await checkCaptureAllowed(s.repo, projectId, [url]);
+  requireAcknowledged(s, projectId, opts);
+  await state.workerClient();
+  // A quality that needs Video tools is not started without them: a low-quality file is never saved silently.
+  if (opts.quality && QUALITIES_NEEDING_VIDEO_TOOLS.includes(opts.quality) && (await state.downloads.videoToolsInstalled()) === false) {
+    throw new ApiError(409, "TOOL_NOT_INSTALLED", VIDEO_TOOLS_NEEDED_TEXT, "ffmpeg");
+  }
+  // Checked and recorded with nothing awaited in between (as for links).
+  requireUnlocked(s, projectId);
+  const ending = state.captureStopping(projectId);
+  if (ending) throw new ApiError(409, "CONFLICT", stopping(ending), CAPTURE_STOPPING);
+  if (state.captureQueues.runningConflict(projectId, [url])) throw new ApiError(409, "CONFLICT", PROFILE_RUNNING, CAPTURE_RUNNING);
+  return state.downloads.start(s, projectId, url, opts, how);
+}
+
 export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
   const { state, pairing } = ctx;
 
@@ -260,23 +298,8 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
     const b = bodyAs<CaptureProfileRequest>(req);
     const url = urlList({ u: [str(b, "url", MAX_ADDRESS_LENGTH)] }, "u", 1)[0]!;
     const opts = profileRunOptions(s, projectId, (optObj(b, "options") ?? {}) as BodyOf<ProfileCaptureRequestOptions>);
-    requireUnlocked(s, projectId); // nothing about its captures before the lock and the rules (I1)
-    // A link the runs refuse (a single post, another site) is refused here, before any capture queue or run exists (R687 C).
-    const c = classifyUrl(url);
-    if (c.platform === "other" || (c.kind !== "profile" && c.kind !== "playlist")) throw badRequest(plainReason("UNSUPPORTED_URL"));
-    await checkCaptureAllowed(s.repo, projectId, [url]);
-    requireAcknowledged(s, projectId, opts);
-    await state.workerClient();
-    // A quality that needs Video tools is not started without them: a low-quality file is never saved silently.
-    if (opts.quality && QUALITIES_NEEDING_VIDEO_TOOLS.includes(opts.quality) && (await state.downloads.videoToolsInstalled()) === false) {
-      throw new ApiError(409, "TOOL_NOT_INSTALLED", VIDEO_TOOLS_NEEDED_TEXT, "ffmpeg");
-    }
-    // Checked and recorded with nothing awaited in between (as for links).
-    requireUnlocked(s, projectId);
-    const ending = state.captureStopping(projectId);
-    if (ending) throw new ApiError(409, "CONFLICT", stopping(ending), CAPTURE_STOPPING);
-    if (state.captureQueues.runningConflict(projectId, [url])) throw new ApiError(409, "CONFLICT", PROFILE_RUNNING, CAPTURE_RUNNING);
-    const run = await state.downloads.start(s, projectId, url, opts);
+    // The one door (startProfileRun): the route keeps only the writable library and the body's reading.
+    const run = await startProfileRun(state, s, projectId, url, opts);
     return { queueId: run.runId };
   });
 

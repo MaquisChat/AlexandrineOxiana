@@ -1,5 +1,7 @@
 export { Repo, openRepo, projectWarnings, setProjectTimeZone, setProjectAutomation, writeQueueTurn, BACKUP_FAILED_WARNING, BACKUP_AUDIT_PENDING_WARNING, DESTRUCTION_BACKUPS_PENDING_WARNING, DESTRUCTION_OLD_COPIES_PENDING_WARNING } from "./repo.js";
 export { RECOVERY_CODE_UNSHOWN_WARNING } from "./projects.js";
+// The project's rules as a capture reads them (null when they cannot be read): scheduled checks are held then (R829).
+export { projectPolicy } from "./repo.js";
 export { listSchedules, setSchedule, pauseSchedule, resumeSchedule, removeSchedule, recordScheduleAttempt, recordScheduleOutcome } from "./repo.js";
 export { SchedulesNewerError, type ProfileSchedule, type ScheduleInput } from "./schedules.js";
 export { GOVERNANCE_MAX_BYTES, GovernanceConflictError, GovernanceLooseningError, GOVERNANCE_UNOPENABLE_SAVE, type GovernanceFileState, type GovernanceRepair } from "./governance-edit.js";

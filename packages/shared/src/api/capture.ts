@@ -53,8 +53,11 @@ export const CAPTURE_RUNNING = "CAPTURE_RUNNING";
 export const CAPTURE_STOPPING = "CAPTURE_STOPPING";
 
 export type CaptureQueueKind = "links" | "profile";
-/** Who started the queue: the desktop app (or the command line through the service), or the paired extension. */
-export type CaptureStartedBy = "desktop" | "extension";
+/**
+ * Who started the queue: the desktop app (or the command line through the service), the paired extension, or a
+ * scheduled check (stage 1: the service's profile checks, the only place that starts a run with it).
+ */
+export type CaptureStartedBy = "desktop" | "extension" | "schedule";
 
 /** One link's outcome (the library's CaptureOutcome, carried through unchanged). */
 export interface CaptureItemOutcome {
