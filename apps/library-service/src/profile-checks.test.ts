@@ -865,3 +865,44 @@ describe("the holder's own guards (Ruling R837 (6), (7))", () => {
     ]);
   });
 });
+
+describe("a run that went on after a library move (Ruling R837 (3))", () => {
+  /** The library open again after a move (the same library id) or another library (another id). */
+  const reopened = (id: string): Session =>
+    ({
+      get lib() {
+        return { mode, root: `/${id}-moved`, id };
+      },
+      repo,
+      closing: new AbortController(),
+    }) as unknown as Session;
+
+  it("its end is recorded in the same library, open where it was moved; in another library nothing is recorded", async () => {
+    begin();
+    await minutes(2);
+    (state as { session: Session }).session = reopened("lib");
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toEqual([{ kind: "completed", at: expect.any(String), runId: "run-1", created: 0, removed: 0, back: 0, edited: 0, notSaved: 0 }]);
+    expect(holder.memory().going).toBe(0);
+  });
+
+  it("told while another library is open: nothing is recorded, and the guard is freed", async () => {
+    begin();
+    await minutes(2);
+    (state as { session: Session }).session = reopened("other-library");
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(holder.memory().going).toBe(0);
+  });
+
+  it("a continuation that did not begin again reads interrupted: nothing is recorded (it waits for Resume downloads)", async () => {
+    begin();
+    await minutes(2);
+    doorCalls[0]!.end({ state: "interrupted" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(holder.memory().going).toBe(0);
+  });
+});

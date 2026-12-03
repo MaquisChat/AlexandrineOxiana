@@ -491,3 +491,123 @@ describe("the door's order (Ruling R837 (6), M4)", () => {
     expect(svc.state.downloads.memory()).toEqual([]);
   });
 });
+
+describe("a library move during a scheduled check (Ruling R837 (3))", () => {
+  const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
+  /** Moves the library; the download held at the move's stop is let go once the drain has asked the run to stop. */
+  async function moveWhileHeld(release: () => void, afterDrain?: () => Promise<void>): Promise<void> {
+    const drain = svc.state.drainWork.bind(svc.state);
+    let first = true;
+    vi.spyOn(svc.state, "drainWork").mockImplementation(async (ms, which) => {
+      const drained = drain(ms, which);
+      if (!first) return drained;
+      first = false;
+      release();
+      const ok = await drained;
+      await afterDrain?.();
+      return ok;
+    });
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+  }
+  const holderGoing = () => svc.state.profileChecks.memory().going;
+
+  it("the check's outcome is the continuation's real end (completed), told once; never failed CAPTURE_FAILED", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ state: "finished", cut: false });
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(holderGoing()).toBe(0);
+    await afterPasses(2);
+    expect(ends).toHaveLength(1);
+  });
+
+  it("another project's due check does not start while the continuation runs; it starts after it ended", async () => {
+    await start();
+    await openLibrary();
+    const a = await project({ name: "A" });
+    const b = await project({ name: "B" });
+    // A's check is weekly (so it is not due again in the days below); B's daily one is set while A's runs.
+    await setSchedule(repo(), a, { url: urlOf(HANDLES[0]), every: "weekly", options: {} });
+    const held = hold(video(1, 2));
+    shift += 8 * DAY;
+    await held.reached;
+    // B's check is set now: due a day later, so A's is the one going.
+    await schedule(b, HANDLES[1]);
+    const next = hold(video(1, 1));
+    await moveWhileHeld(held.release);
+    await next.reached;
+    // Two days on, B's check is overdue and the first wait after the opening is over: it still waits for A's continuation.
+    shift += 2 * DAY + 2 * MIN;
+    // Three passes, or B's start, whichever comes first: a check of B started here would wait in the platform's lane
+    // behind A's held video, and no pass would follow it.
+    let bStarted!: () => void;
+    const bStart = new Promise<void>((go) => (bStarted = go));
+    beforeStart = (p) => (p === b ? bStarted() : undefined);
+    const at = passes + 3;
+    await Promise.race([bStart, new Promise<void>((go) => (passes >= at ? go() : passWaiters.push({ at, go })))]);
+    expect(starts.map((x) => x.projectId)).toEqual([a]);
+    expect(holderGoing()).toBe(1);
+    next.release();
+    await afterEnds(2);
+    expect(starts.map((x) => x.projectId)).toEqual([a, b]);
+    expect(mostAtOnce).toBe(1);
+    const [schA] = await listSchedules(repo(), a);
+    expect(schA!.lastOutcome).toMatchObject({ kind: "completed" });
+  });
+
+  it("a continuation that does not go on (the run stopped by the person meanwhile) is told with the run's state: stopped; the guard is freed", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    await moveWhileHeld(held.release, async () => {
+      expect(svc.state.downloads.held(runId)).toBe(false);
+      // Halted by the move, not ended: the check is still going.
+      expect(ends).toEqual([]);
+      expect(holderGoing()).toBe(1);
+      await svc.state.downloads.request(svc.state.session!, pid, runId, "stop");
+    });
+    await svc.state.idle();
+    expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(holderGoing()).toBe(0);
+  });
+
+  it("a continuation dropped because its project is locked after the move is told as cut: nothing is recorded; the guard is freed", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const [before] = await listSchedules(repo(), pid);
+    await moveWhileHeld(held.release);
+    await svc.state.idle();
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.cut).toBe(true);
+    expect(holderGoing()).toBe(0);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    const [after] = await listSchedules(repo(), pid);
+    expect(after).toEqual(before);
+  });
+});

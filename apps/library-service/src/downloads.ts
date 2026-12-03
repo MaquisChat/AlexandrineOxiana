@@ -94,8 +94,10 @@ interface Held {
 }
 
 /**
- * How a run started by `start` ended, told once from its registered work's `finally` (stage 1, T3: a scheduled check
- * records its outcome from it). `state` is the run's last state as the library reported it (undefined when it never
+ * How a run started by `start` ended, told once per run from its registered work's `finally` (stage 1, T3: a scheduled
+ * check records its outcome from it): when it truly ends, is left waiting for a person, or is dropped. A run halted by a
+ * library move has not ended: it is told when its continuation ends, or, when the continuation is dropped or does not go
+ * on, with its state as its journal then reads (cut when that cannot be read) (Ruling R837 (3)). `state` is the run's last state as the library reported it (undefined when it never
  * reported one); `report` the capture's report, if one came; `cut` true when a lock or a close cut it (then nothing of
  * it may be recorded); `errorCode` the report's code, or the code of what the run threw (`POLICY_DENIED` for a refusal
  * by the rules: the run's own decision or a store, after the door); `reason` the refusal's own text when the run threw
@@ -116,6 +118,15 @@ function codeOf(err: unknown): string | undefined {
   if (err instanceof PolicyDeniedError) return "POLICY_DENIED";
   const code = (err as { code?: unknown } | undefined)?.code;
   return typeof code === "string" && /^[A-Z][A-Z_]{0,63}$/.test(code) ? code : undefined;
+}
+
+/** Tells a run's end (a throw from the teller is not the run's own failure). */
+function tell(onEnd: (end: RunEnd) => void, end: RunEnd): void {
+  try {
+    onEnd(end);
+  } catch {
+    // nothing more of it
+  }
 }
 
 /** The journal states of a run that is going on (a continuation goes on only from one of them, R687). */
@@ -331,6 +342,8 @@ export class DownloadRunner {
       if (work.stopping) this.haltForMove(h);
       let failure: unknown;
       let ended = false;
+      /** Ended by a move's halt between videos (not cut): it may continue, so it has not ended. */
+      const haltedForMove = (err: unknown) => !ended && h.halted && !h.cancelled && err instanceof CaptureCancelledError;
       /** It failed after its route had answered: nobody else is told of it (R687 I1). */
       let late = false;
       try {
@@ -349,31 +362,30 @@ export class DownloadRunner {
       } finally {
         this.forget(h);
         h.settle();
-        // Told once, whatever ended it (a throw from the teller is not the run's own failure).
-        if (onEnd) {
+        // Told once per run, when it truly ended (a throw from the teller is not the run's own failure). Not a run halted
+        // by a move: it has not ended, and its onEnd goes on to its continuation; nor a continuation that does not go on:
+        // it is told below with its run as the journal reads (Ruling R837 (3)).
+        if (onEnd && !haltedForMove(failure) && !(failure instanceof NotContinued)) {
           const report = h.cancelled ? undefined : h.report;
           const errorCode = report?.errorCode ?? (ended ? undefined : codeOf(failure));
           const reason = !report && !ended && failure instanceof PolicyDeniedError ? failure.reason : undefined;
-          try {
-            onEnd({ runId: h.runId, state: h.state, ...(report ? { report } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}), ...(reason !== undefined ? { reason } : {}) });
-          } catch {
-            // nothing more of it
-          }
+          tell(onEnd, { runId: h.runId, state: h.state, ...(report ? { report } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}), ...(reason !== undefined ? { reason } : {}) });
         }
       }
       // Halted by a move between videos. While the move still stops work, what comes next is decided when the
       // library it belongs to is open again (refused: the same library; moved: the new one). A move already rolled
       // back (its drain ran out of time) leaves the run as it was: it takes its place again at once (R687).
-      if (!ended && h.halted && !h.cancelled && failure instanceof CaptureCancelledError) {
+      if (haltedForMove(failure)) {
         const fromRoot = s.lib.root;
-        if (work.stopping) return (next: Session) => this.afterMove(next, h, fromRoot);
-        this.afterMove(s, h, fromRoot);
+        if (work.stopping) return (next: Session) => this.afterMove(next, h, fromRoot, onEnd);
+        this.afterMove(s, h, fromRoot, onEnd);
         return;
       }
       if (failure instanceof NotContinued) {
         // A continuation whose run the researcher paused, stopped, finished or discarded meanwhile: dropped.
         this.endQueue(h, new CaptureCancelledError());
         await this.publishRun(s, h);
+        if (onEnd) await this.tellAsRead(s, h, onEnd);
         return;
       }
       this.endQueue(h, ended ? undefined : failure);
@@ -431,7 +443,7 @@ export class DownloadRunner {
    * now, or (checked against its journal as it continues) one no longer queued, downloading or waiting.
    * A continuation that does not go on is dropped, and its run is published as it now reads.
    */
-  private afterMove(next: Session, old: Held, fromRoot: string): void {
+  private afterMove(next: Session, old: Held, fromRoot: string, onEnd?: (end: RunEnd) => void): void {
     const pid = old.projectId;
     const refused = next.lib.root === fromRoot;
     let unlocked = false;
@@ -443,7 +455,11 @@ export class DownloadRunner {
     const goesOn = this.state.session === next && unlocked && old.asked === undefined && !this.runs.has(old.runId) && (refused || (old.begun && !this.encrypted(next, pid)));
     if (!goesOn) {
       this.endQueue(old, new CaptureCancelledError());
-      this.state.track(this.publishRun(next, old), "publishing a download run");
+      // Its end is told (Ruling R837 (3)) once the run is published as it now reads (a Stop asked meanwhile written).
+      this.state.track(
+        this.publishRun(next, old).then(() => (onEnd ? this.tellAsRead(next, old, onEnd) : undefined)),
+        "publishing a download run",
+      );
       return;
     }
     const { h } = this.register(pid, old.runId, old.key, old.queue, old.seq);
@@ -474,7 +490,23 @@ export class DownloadRunner {
         return this.library(next, await this.state.workerClient()).resume(pid, old.runId, "continue", ctl);
       },
       () => true,
+      onEnd,
     ).catch(() => {});
+  }
+
+  /**
+   * Tells a run's end from its journal as it reads now (a run halted by a move whose continuation does not go on,
+   * Ruling R837 (3)): its state, nothing else; a journal that cannot be read (the project locked, the run discarded)
+   * is told as cut, so that nothing false is recorded. Never throws.
+   */
+  private async tellAsRead(s: Session, h: Held, onEnd: (end: RunEnd) => void): Promise<void> {
+    let run: DownloadRunSummary | undefined;
+    try {
+      run = await this.reader(s).get(h.projectId, h.runId, this.isHeld);
+    } catch {
+      run = undefined;
+    }
+    tell(onEnd, run ? { runId: h.runId, state: run.state, cut: false } : { runId: h.runId, state: undefined, cut: true });
   }
 
   /**
@@ -505,7 +537,7 @@ export class DownloadRunner {
 
   /**
    * Starts a run of `url`. `how.startedBy` is what the Capture screen's queue says started it (default the desktop app;
-   * "schedule" only from the scheduled checks, profile-checks.ts); `how.onEnd` is told once when the run has ended.
+   * "schedule" only from the scheduled checks, profile-checks.ts); `how.onEnd` is told once when the run has ended (see `RunEnd`).
    */
   async start(s: Session, projectId: string, url: string, opts: RunOptions, how?: { startedBy?: CaptureStartedBy; onEnd?: (end: RunEnd) => void }): Promise<DownloadRunSummary> {
     const key = addressKey(url);

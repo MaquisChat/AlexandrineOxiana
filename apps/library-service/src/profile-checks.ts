@@ -19,7 +19,9 @@
  * - **Failed** (an attempt; outcome `failed` with the code): the media helper, a tool not installed, any other failure.
  * - **Started**: the attempt is recorded right after the door answered (it counts even if the app quits during the run);
  *   the outcome when the runner tells the run's end (`onEnd`, from its registered work's `finally`). A run cut by a lock
- *   or a close records nothing more.
+ *   or a close records nothing more. A run halted by a library move has not ended: the check stays going (no other
+ *   unattended start in any project) until its continuation's end is told, which is recorded in the same library open
+ *   where it was moved; one left interrupted waits for "Resume downloads" and records nothing (Ruling R837 (3)).
  * - Recording can be refused: `PolicyDeniedError` (the rules became unreadable meanwhile) is swallowed with one fixed
  *   note, and the core's own count of the attempt stands; `NotFoundError` (the schedule was removed meanwhile) and a lock
  *   are swallowed silently.
@@ -369,6 +371,8 @@ export class ProfileChecks {
     trigger: "scheduled" | "now",
   ): Promise<{ held: unknown } | { refused: unknown } | { runId: string; ended: Promise<DueRunEnd> }> {
     let forgotten = false;
+    /** The session open when the end was told: a run continued after a library move ends in the moved library's. */
+    let endedIn: Session | undefined;
     let told!: (end: RunEnd | "forgotten") => void;
     const told$ = new Promise<RunEnd | "forgotten">((r) => (told = r));
     const g: Going = {
@@ -387,7 +391,13 @@ export class ProfileChecks {
     const at = () => state.opts.now().toISOString();
     let runId: string;
     try {
-      const run = await this.deps.startProfileRun(state, s, projectId, sch.url, scheduledRunOptions(s, projectId, sch), { startedBy: "schedule", onEnd: (end) => told(end) });
+      const run = await this.deps.startProfileRun(state, s, projectId, sch.url, scheduledRunOptions(s, projectId, sch), {
+        startedBy: "schedule",
+        onEnd: (end) => {
+          endedIn = state.session;
+          told(end);
+        },
+      });
       runId = run.runId;
     } catch (err) {
       done();
@@ -405,9 +415,14 @@ export class ProfileChecks {
         if (end === "forgotten" || forgotten || end.cut) return { attempted: true, endedByLock: true };
         // A schedule removed before its attempt could be recorded: nothing else is written.
         if (kept === "gone") return { attempted: true };
+        // Left interrupted (a continuation after a move that did not begin again): it waits for "Resume downloads", as
+        // after a quit, and nothing is recorded (the project's checks are held run-waiting meanwhile).
+        if (end.state === "interrupted") return { attempted: true };
+        // Continued after a library move (Ruling R837 (3)): recorded in the same library, now open where it was moved.
+        const rs = endedIn !== undefined && endedIn !== s && endedIn.lib.id === s.lib.id ? endedIn : s;
         const o = outcomeOfEnd(end);
         const outcome = (o.kind === "paused" || o.kind === "stopped" || o.kind === "completed" ? { ...o, at: at(), runId } : { ...o, at: at() }) as ScheduledCheckOutcome;
-        await this.record(state, s, projectId, () => this.deps.recordScheduleOutcome(s.repo, projectId, sch.id, outcome));
+        await this.record(state, rs, projectId, () => this.deps.recordScheduleOutcome(rs.repo, projectId, sch.id, outcome));
         return { attempted: true };
       } finally {
         done();
