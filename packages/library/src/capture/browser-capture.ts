@@ -22,7 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
-import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type Creator, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
 import { extractHtmlString } from "../extract/html.js";
 import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
@@ -123,8 +123,9 @@ function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
 
 /** The source of the details a saved page declares itself (stage 2, Task 3): `page-dom` evidence, told apart from the extension's. */
 export const PAGE_DECLARED = { kind: "page-dom", provider: "page-declared" } as const;
-/** A declared value's quote: the meta value as found, at most this many UTF-16 units. */
+/** A declared value's quote (the meta value as found), and a declared title and site (R875): at most this many UTF-16 units. */
 const DECLARED_QUOTE_CHARS = 500;
+const DECLARED_TEXT_CHARS = 500;
 
 /** At most `max` UTF-16 units, never ending in half a surrogate pair. */
 function cutUnits(s: string, max: number): string {
@@ -149,17 +150,29 @@ interface PageDeclared {
 function pageDeclared(strippedHtml: string, at: string): PageDeclared {
   const x = extractHtmlString(strippedHtml, "page.html", { text: false });
   const q = x.declared ?? {};
+  // Ruling R877 (C1): a declared value never makes the capture fail. Each value is kept only if the source model's own
+  // check of its field accepts it, as the import does (`import/resolve.ts`, EdtfLite); one it refuses is dropped with its
+  // evidence. Of the model's checks only the date's can refuse a value the reader gives (`names.ts` `ymd` takes any day
+  // 1 to 31 of any month: 2019-02-30); title and site are free strings (MultiText) and creators free-string Creators,
+  // checked all the same so that a later tightening of the model drops a value instead of refusing the page.
+  const title = x.title ? cutUnits(x.title, DECLARED_TEXT_CHARS) : undefined;
+  const site = x.site ? cutUnits(x.site, DECLARED_TEXT_CHARS) : undefined;
+  const text = (v: string | undefined) => (v && MultiText.safeParse({ variants: [{ lang: "und", kind: "original", value: v }] }).success ? v : undefined);
+  const keptTitle = text(title);
+  const keptSite = text(site);
+  const creators = x.creators?.length && Creator.array().safeParse(x.creators).success ? x.creators : undefined;
+  const issued = x.issued && EdtfLite.safeParse(x.issued).success ? x.issued : undefined;
   const evidence: FieldEvidence[] = [];
   const add = (field: string, value: unknown, quote: string) => evidence.push({ field, value, source: { ...PAGE_DECLARED }, quote: cutUnits(quote, DECLARED_QUOTE_CHARS), at });
-  if (x.title && q.title) add("/title", x.title, q.title);
-  if (x.creators?.length && q.creators) add("/creators", x.creators, q.creators.join("; "));
-  if (x.issued && q.issued) add("/issued", x.issued, q.issued);
-  if (x.site && q.site) add("/container", x.site, q.site);
+  if (keptTitle && q.title) add("/title", keptTitle, q.title);
+  if (creators && q.creators) add("/creators", creators, q.creators.join("; "));
+  if (issued && q.issued) add("/issued", issued, q.issued);
+  if (keptSite && q.site) add("/container", keptSite, q.site);
   return {
-    ...(x.title ? { title: x.title } : {}),
-    ...(x.creators?.length ? { creators: x.creators } : {}),
-    ...(x.issued ? { issued: x.issued } : {}),
-    ...(x.site ? { site: x.site } : {}),
+    ...(keptTitle ? { title: keptTitle } : {}),
+    ...(creators ? { creators } : {}),
+    ...(issued ? { issued } : {}),
+    ...(keptSite ? { site: keptSite } : {}),
     evidence,
   };
 }

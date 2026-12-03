@@ -11,7 +11,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { FieldEvidence, SourceFile } from "@ao/core";
+import { EdtfLite, type FieldEvidence, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { OPEN_GOV, addSource, makeKit, makeProject, walk, type Kit } from "../export/test-kit.js";
@@ -170,13 +170,17 @@ describe("a saved page's details from what it declares", () => {
     const p = await makeProject(kit, GOV);
     const post = await addSource(kit, kit.repo.getProject(p.id), { title: "A title the researcher edited", issued: "2001", container: "Their container" });
     const linkCapture = { captureUrl: async () => ({ status: "created", sourceId: post.source.id }) as CaptureOutcome } as unknown as LinkCapture;
-    const r = await captureBrowserPage(kit.repo, p.id, { url: URL_, screenshotPng: PNG, html: FULL }, { linkCapture });
+    // The extension's caption makes the merge's own evidence branch run (R877, M1): only its evidence joins the source.
+    const r = await captureBrowserPage(kit.repo, p.id, { url: URL_, screenshotPng: PNG, html: FULL, extracted: { caption: "What the extension read" } }, { linkCapture });
     expect(r).toMatchObject({ status: "merged", sourceId: post.source.id });
     await pageTextIdle(kit.repo);
     const sf = await kit.repo.getSource(p.id, post.source.id);
     expect([sf.source.title, sf.source.creators, sf.source.issued, sf.source.container]).toEqual([post.source.title, post.source.creators, post.source.issued, post.source.container]);
     expect(declaredOf(sf)).toEqual([]);
-    expect(sf.fieldEvidence).toEqual(post.fieldEvidence);
+    expect(sf.fieldEvidence.slice(0, post.fieldEvidence.length)).toEqual(post.fieldEvidence);
+    expect(sf.fieldEvidence.slice(post.fieldEvidence.length).map((e) => [e.field, e.value, e.source])).toEqual([
+      ["/title", "What the extension read", { kind: "page-dom", provider: "browser-extension" }],
+    ]);
     expect(sf.assets.map((a) => a.kind)).toEqual(expect.arrayContaining(["screenshot", "html-snapshot"]));
   });
 
@@ -193,17 +197,28 @@ describe("a saved page's details from what it declares", () => {
 });
 
 describe("Ruling R862 (3): a page's declared values are a stranger's text", () => {
-  it("a title of 10,000 characters: the title as an imported HTML file would have it, its quote cut at 500", async () => {
+  it("a title and a site of 10,000 characters: each cut at 500 (R875), the evidence's value the stored value, the quote cut at 500", async () => {
     const long = `${"Wordy title ".repeat(900).slice(0, 9_999)}z`;
-    expect(long).toHaveLength(10_000);
-    const html = page(meta("citation_title", long));
+    const site = `${"Long site name ".repeat(700).slice(0, 9_999)}s`;
+    expect([long.length, site.length]).toEqual([10_000, 10_000]);
+    const html = page(meta("citation_title", long) + meta("og:site_name", site, "property"));
     const { sf } = await capture(html);
+    // The import's reader still gives the whole title (only the capture cuts it).
     const imported = extractHtmlString(await stripHtmlSnapshot(html), "page.html", { text: false }).title!;
-    expect(titleOf(sf)).toBe(imported);
-    expect(titleOf(sf)).toHaveLength(10_000);
-    const [t] = declaredOf(sf);
-    expect(t!.value).toBe(imported);
-    expect(t!.quote).toBe(long.slice(0, 500));
+    expect(imported).toHaveLength(10_000);
+    expect(titleOf(sf)).toBe(imported.slice(0, 500));
+    expect(sf.source.container?.variants[0]?.value).toBe(site.slice(0, 500));
+    const [t, c] = declaredOf(sf);
+    expect([t!.field, t!.value, t!.quote]).toEqual(["/title", titleOf(sf), long.slice(0, 500)]);
+    expect([c!.field, c!.value, c!.quote]).toEqual(["/container", site.slice(0, 500), site.slice(0, 500)]);
+  });
+
+  it("a declared title and site cut at 500 never end in half a surrogate pair", async () => {
+    const head = "Some words ".repeat(50).slice(0, 499);
+    const { sf } = await capture(page(meta("citation_title", `${head}\u{1F600} more`) + meta("og:site_name", `${head}\u{1F600} more`, "property")));
+    expect(titleOf(sf)).toBe(head);
+    expect(sf.source.container?.variants[0]?.value).toBe(head);
+    expect(declaredOf(sf).map((e) => e.value)).toEqual([head, head]);
   });
 
   it("a quote cut at 500 UTF-16 units never ends in half a surrogate pair", async () => {
@@ -253,15 +268,106 @@ describe("Ruling R862 (3): a page's declared values are a stranger's text", () =
   });
 });
 
+describe("Ruling R877 (C1): a declared value never makes the capture fail", () => {
+  it.each(["2019-02-30", "2021-04-31", "2019/02/29"])("a declared date %s that is no calendar day: the page is saved, with no issued and no /issued evidence", async (date) => {
+    const { sf } = await capture(page(meta("citation_title", "A page with a bad date") + meta("citation_publication_date", date)));
+    expect(sf.assets.map((a) => a.kind).sort()).toEqual(expect.arrayContaining(["html-snapshot", "screenshot"]));
+    expect(sf.source.issued).toBeUndefined();
+    expect(sf.fieldEvidence.filter((e) => e.field === "/issued")).toEqual([]);
+    expect(declaredOf(sf).map((e) => e.field)).toEqual(["/title"]);
+  });
+
+  it("with the extension's own day the day stays, and the bad declared date leaves no evidence (M7)", async () => {
+    const { sf } = await capture(page(meta("citation_publication_date", "2019-02-30")), { extracted: { postedAt: "2020-01-02T10:00:00Z" } });
+    expect(sf.source.issued).toBe("2020-01-02");
+    expect(sf.fieldEvidence.filter((e) => e.field === "/issued").map((e) => e.source.provider)).toEqual(["browser-extension"]);
+  });
+
+  it("2020/02/29 (a leap day) is kept", async () => {
+    const { sf } = await capture(page(meta("citation_publication_date", "2020/02/29")));
+    expect(sf.source.issued).toBe("2020-02-29");
+    expect(declaredOf(sf).map((e) => [e.field, e.value, e.quote])).toEqual([["/issued", "2020-02-29", "2020/02/29"]]);
+  });
+
+  /** A small seeded generator (mulberry32): the same 300 pages on every run. */
+  const rng = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const PIECES = ["\u0000", "\u0001", "\u001b", "\u007f", "\uD800", "\uDC00", "\uDBFF\uDFFF", "\u{1F600}", " ", "\t", "\n", "&amp;", "&#0;", "&#xD800;", "&lt;b&gt;", "<", ">", "'", "/", "..", ":", "-", ".", ",", "0", "9", "2019", "02", "30", "13", "00", "D:", "Z", "T", "x", "Word", "é", "名", "\u202E"];
+  const DATES = ["2019-02-30", "2019-13-01", "0000-00-00", "9999/99/99", "2019-00-10", "1999-02-29", "2100-02-29", "D:20190230", "31 Feb 2019", "Feb 30, 2019", "2019-2-31", "2019.04.31", "--", "0", "  ", ""];
+  const attr = (v: string) => v.replace(/&(?![#a-z0-9]+;)/giu, "&amp;").replace(/"/gu, "&quot;");
+  function randomText(r: () => number): string {
+    const kind = r();
+    if (kind < 0.08) return "";
+    if (kind < 0.16) return " ".repeat(1 + Math.floor(r() * 5));
+    if (kind < 0.24) return "Long ".repeat(200 + Math.floor(r() * 3000));
+    let out = "";
+    const n = 1 + Math.floor(r() * 25);
+    for (let i = 0; i < n; i++) out += PIECES[Math.floor(r() * PIECES.length)]!;
+    return out;
+  }
+  const randomDate = (r: () => number) => (r() < 0.5 ? DATES[Math.floor(r() * DATES.length)]! : randomText(r));
+
+  it.each([0, 1, 2, 3, 4, 5])("300 random pages (part %i of 6, 50 each): every one is saved, nothing throws, nothing is logged", async (part) => {
+    const p = await makeProject(kit, GOV);
+    const r = rng(877_000 + part);
+    let kept = 0;
+    let declaredSeen = 0;
+    for (let i = 0; i < 50; i++) {
+      const authors = Array.from({ length: Math.floor(r() * 4) }, () => meta("citation_author", attr(randomText(r)))).join("");
+      const html = page(meta("citation_title", attr(randomText(r))) + authors + meta("citation_publication_date", attr(randomDate(r))) + meta("og:site_name", attr(randomText(r)), "property"));
+      const res = await captureBrowserPage(kit.repo, p.id, { url: `${URL_}/${part}-${i}`, screenshotPng: PNG, html });
+      expect(res.status).toBe("created");
+      const sf = await kit.repo.getSource(p.id, res.sourceId);
+      if (res.htmlNote === undefined) {
+        expect(sf.assets.map((a) => a.kind)).toEqual(expect.arrayContaining(["html-snapshot", "screenshot"]));
+        kept++;
+      } else {
+        // Not this task's: the page cleaner itself cannot take this HTML (parse5 8.0.1 throws on two lone low surrogates in
+        // a row in an attribute, see the report), so only the screenshot is kept, as before this task. The page is saved.
+        expect(sf.assets.map((a) => a.kind)).toEqual(["screenshot"]);
+        await expect(stripHtmlSnapshot(html)).rejects.toThrow();
+      }
+      declaredSeen += declaredOf(sf).length;
+      if (sf.source.issued !== undefined) expect(EdtfLite.safeParse(sf.source.issued).success).toBe(true);
+      expect(titleOf(sf).length).toBeLessThanOrEqual(500);
+      for (const e of declaredOf(sf)) {
+        expect(e.quote!.length).toBeLessThanOrEqual(500);
+        if (e.field === "/title") expect(e.value).toBe(titleOf(sf));
+        if (e.field === "/container") expect(e.value).toBe(sf.source.container?.variants[0]?.value);
+        if (e.field === "/issued") expect(e.value).toBe(sf.source.issued);
+      }
+    }
+    await pageTextIdle(kit.repo);
+    expect(logged).toEqual([]);
+    // The pages did reach the reader: most kept their HTML, and declared values were taken.
+    expect(kept).toBeGreaterThanOrEqual(25);
+    expect(declaredSeen).toBeGreaterThan(0);
+  });
+});
+
 describe("Ruling R862 (5): an encrypted project's declared values are sealed with the source", () => {
   const RARE_T = "Qzxtitlewordvk";
   const RARE_S = "Qzxsitewordvk";
+  const RARE_A = "Qzxsurnamevk"; // the first author's surname: in the folder's and files' names (R32, R877 I1)
+  const RARE_B = "Qzxsecondvk"; // a second author's name: nowhere in the clear
+  const DATE = "1987-06-05"; // the date: in the names, as for an import
   it("after the capture no declared value is in any file under the library in the clear, nor in library.sqlite, -wal or -shm", async () => {
-    const html = page(meta("citation_title", `A page about ${RARE_T}`) + meta("og:site_name", `The ${RARE_S} Site`, "property") + meta("citation_author", "Ana Lima"));
+    const html = page(
+      meta("citation_title", `A page about ${RARE_T}`) +
+        meta("og:site_name", `The ${RARE_S} Site`, "property") +
+        meta("citation_author", `${RARE_A}, Ana`) +
+        meta("citation_author", `Bea ${RARE_B}`) +
+        meta("citation_publication_date", DATE),
+    );
     const { p, sf } = await capture(html, {}, true);
     expect(titleOf(sf)).toBe(`A page about ${RARE_T}`);
     expect(sf.source.container?.variants[0]?.value).toBe(`The ${RARE_S} Site`);
-    expect(declaredOf(sf)).toHaveLength(3);
+    expect(declaredOf(sf)).toHaveLength(4);
+    expect(sf.source.issued).toBe(DATE);
     // The index holds them in memory while the project is open.
     expect(search(handle.db, { text: RARE_T }).items.map((i) => i.id)).toEqual([sf.source.id]);
     handle.db.pragma("wal_checkpoint(TRUNCATE)");
@@ -270,10 +376,12 @@ describe("Ruling R862 (5): an encrypted project's declared values are sealed wit
     // nothing else may hold the declared values.
     const folder = sf.source.folder;
     const stem = folder.slice(folder.lastIndexOf("/") + 1).replace(/\s*\[[^\]]*\](?: \(\d+\))?\s*$/u, "");
-    expect(stem).toContain(RARE_T); // the premise: the title's word is in the folder's name
+    // The premise: the title's word, the first author's surname and the date are in the folder's name.
+    for (const w of [RARE_T, RARE_A, DATE]) expect(stem).toContain(w);
+    expect(stem).not.toContain(RARE_B);
     const holds = (raw: Buffer) => {
       const t = raw.toString("utf8").split(folder).join("<folder>").split(stem).join("<stem>");
-      return t.includes(RARE_T) || t.includes(RARE_S);
+      return [RARE_T, RARE_S, RARE_A, RARE_B, DATE].some((w) => t.includes(w));
     };
     const holders: string[] = [];
     for (const rel of await walk(kit.lib.root)) {
@@ -285,8 +393,17 @@ describe("Ruling R862 (5): an encrypted project's declared values are sealed wit
       const raw = await readFile(join(kit.lib.root, INDEX_FILE + s)).catch(() => Buffer.alloc(0));
       expect(holds(raw), INDEX_FILE + s).toBe(false);
     }
-    // The site's word is in no folder name: it is nowhere at all in the clear.
-    for (const rel of await walk(kit.lib.root)) expect((await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0))).includes(RARE_S), rel).toBe(false);
+    // The site's word and the second author's name (in no name) are nowhere at all in the clear, index files included.
+    for (const rel of await walk(kit.lib.root)) {
+      const raw = await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0));
+      expect(raw.includes(RARE_S) || raw.includes(RARE_B), rel).toBe(false);
+    }
+    // The surname and the date are in the clear only where the names are: the manifest and the index's folder column.
+    for (const w of [RARE_A, DATE]) {
+      for (const rel of await walk(kit.lib.root)) {
+        if ((await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0))).includes(w)) expect(rel, w).toMatch(/(^|\/)manifest\.json$|^library\.sqlite/u);
+      }
+    }
     kit.repo.lockProject(p.id);
     expect(search(handle.db, { text: RARE_T }).total).toBe(0);
     expect(logged.filter((l) => l.includes(RARE_T) || l.includes(RARE_S))).toEqual([]);
