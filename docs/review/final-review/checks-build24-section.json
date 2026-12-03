@@ -1,7 +1,7 @@
 {
  "id": "build24",
  "title": "What build 24 changed: locking, destroying and saved pages",
- "intro": "Build 24 changed what happens when you lock a project, when you destroy a source, and while a saved page is being stored. Please use a test project, not real data. To see the library's hidden temporary folder, open the library's folder in Finder and press Command-Shift-Period. These five cards need the Mac build of build 24.",
+ "intro": "Build 24 changed what happens when you lock a project, when you destroy a source, and while a saved page is being stored. Please use a test project, not real data. To see the library's hidden temporary folder, open the library's folder in Finder and press Command-Shift-Period. These five cards need the Mac build of build 24. Cards 3 and 4 were corrected on 3 December at 4:34 pm Central: they had named an option, “with derived files”, that the app does not have.",
  "checks": [
   {
    "id": "b24-1",
@@ -47,16 +47,16 @@
   },
   {
    "id": "b24-3",
-   "title": "Destroy a source with derived files, then search for its word",
-   "why": "After a destruction, search used to go on finding the source by the words of its destroyed text.",
+   "title": "Destroy raw data: what goes and what stays (corrected on 3 December, 4:34 pm Central)",
+   "why": "My first version of this card told you to destroy a source “with derived files”. The app has no such option, so that check could not be done; I am sorry. This card shows what “Destroy raw data” does today.",
    "steps": [
-    "Make a source with a text that only it contains: a scan that was OCR'd, or a transcribed recording with a rare word.",
-    "If the library existed before build 24, open it once and wait a minute or two for the one-time rebuild.",
+    "Use a TEST project only: this destroys every original file of the project. Put in a short recording, transcribe it, and note a rare word of the transcript.",
     "Search for the rare word and check that the source is found.",
-    "Destroy the source \"with derived files\".",
-    "Search for the same word again."
+    "Open the project's Governance screen. In “Retention and destruction”, set “Destroy raw data after” to yesterday's date.",
+    "Under “Due for destruction” the recording is listed. Press “Destroy raw data”, read the dialog, type the word it asks for, and press “Destroy permanently”.",
+    "Search for the rare word again, and try to play the recording."
    ],
-   "expect": "Before the destruction, the source is found by the word. After it, search no longer finds the source. Wrong would be: the source is still found by the word after the destruction (more than a few minutes after the first opening).",
+   "expect": "The dialog says: “Transcripts and other text made from them are kept.” After the destruction the recording can no longer be played. The transcript is still in the project, and search still finds the source by the rare word: “Destroy raw data” removes original files and their viewing copies, not the texts made from them. Decision 39 (in the decisions section above) asks whether the app should be able to destroy those texts too. Wrong would be: the recording still plays, or the app shows an error.",
    "options": [
     "It worked as described",
     "It worked, but something looked wrong",
@@ -68,15 +68,14 @@
   },
   {
    "id": "b24-4",
-   "title": "Read the certificate of that destruction",
-   "why": "A destruction could miss a derived file stored at the same moment, and the certificate did not name it.",
+   "title": "Read the certificate of that destruction (corrected on 3 December, 4:34 pm Central)",
+   "why": "The certificate is the record of what was destroyed. Build 24 made sure it names every file that went, also one that arrived at the same moment.",
    "steps": [
-    "Use the destruction from the previous card, or make a new one the same way.",
-    "Open the project's Governance screen and find the list \"Destruction certificates\".",
-    "Open the newest certificate and read which files it names as destroyed.",
-    "Look for the source's derived text (the OCR text or the transcript)."
+    "Use the destruction from the previous card.",
+    "On the Governance screen, find the list “Destruction certificates” and open the newest one.",
+    "Read which files it names as destroyed."
    ],
-   "expect": "The certificate names the derived text (OCR or transcript) as destroyed. Wrong would be: a text file of the source that the certificate does not name.",
+   "expect": "The certificate names the recording and, if the app had made a viewing copy of it, that copy. It does not name the transcript, because the transcript was kept. Wrong would be: the recording is missing from the certificate, or a file that is still there is named as destroyed.",
    "options": [
     "It worked as described",
     "It worked, but something looked wrong",

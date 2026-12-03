@@ -1,0 +1,20 @@
+{
+ "id": "dec-39",
+ "title": "39. “Destroy raw data” keeps transcripts, scan text and a saved page's text. Should the app be able to destroy those too?",
+ "why": "Today the Governance screen's “Destroy raw data” destroys every original file whose retention date has passed (recordings, scans, saved pages) with its viewing copies, and its dialog says so: “Transcripts and other text made from them are kept.” Those texts stay in the project and stay searchable, and no screen can destroy them. So if a participant withdraws, you cannot remove their words inside the app. The engine can already destroy such texts safely (two of build 24's mends are about exactly that), but nothing in the app asks it to. I found this on 3 December while correcting two check cards. I recommend b: a tick box covers the end of a study, and a withdrawal needs one person's material gone without waiting for the project's date.",
+ "options": [
+  {
+   "letter": "a",
+   "text": "Add a tick box to the “Destroy raw data” dialog, off by default: also destroy the texts made from these files. One new sentence, for you to read first. A small change."
+  },
+  {
+   "letter": "b",
+   "text": "The tick box of a, and also put on the Phase 2 list: destroying ONE source with its texts before the retention date (for a participant who withdraws), with a short design for you first.",
+   "recommended": true
+  },
+  {
+   "letter": "c",
+   "text": "Leave it as it is: raw data only. Texts are kept on purpose (recordings go, transcripts stay)."
+  }
+ ]
+}

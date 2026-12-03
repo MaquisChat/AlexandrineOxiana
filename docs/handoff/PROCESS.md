@@ -62,6 +62,7 @@
 - **Merging parallel branches silently duplicated code** (two `ndjson()` functions in `client.ts`). Always typecheck after a merge.
 - **Load-sensitive timing tests flake** when several suites run at once. Re-run them alone before acting.
 - **A longer test time-out on the command line hid a test that no longer fits the suite's own.** Agents and the coordinator ran single files with `--testTimeout 120000`; the full run uses each package's own limit (30 seconds in the engine), and a test that had grown to 30 seconds failed only there (build 24, Ruling R885). For an acceptance run, use the package's own time-outs, and have the report name each file's slowest test. A new schema migration also needs a search for tests that pin the newest version.
+- **A hands-on check for the owner was written from the engine, not from the screen.** Two checks of build 24 told the owner to destroy a source "with derived files"; the engine and the service have that option, and no screen sends it. Write an owner's check from what the screen offers and sends: read the dialog's words and the client's request body first, and say so in the brief for a write-up or a check card (R889).
 - **`/fast` needs usage credits** on this account.
 - **The 2026-11-11 handoff was committed but not pushed,** so the next session (a fresh clone) could not see it. A handoff is not done until it is on GitHub.
 - **Reviewer probes once created libraries outside temp directories** (`/nonexistent-root-dir`, `/root/.ssh/x y` in the old container). Tell reviewers to use `os.tmpdir()`.
