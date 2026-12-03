@@ -29,7 +29,7 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 - S16 refused: "{date} — could not run: {reason}"
 - S17 failed: "{date} — failed: {reason}"
 - S18 completed: "{date} — {change line}"
-- S19 failed, sign-in: "{date} — failed: the browser's sign-in could not be read, because the computer asked for permission and nobody answered within 15 minutes."
+- S19 failed, sign-in: "{date} — failed: the browser's sign-in could not be read, because the computer asked for permission and nobody answered within 15 minutes." — NOT built in stage 1 (Ruling R834; FR-822).
 - S20 attempt without outcome, or paused run: "{date} — did not finish. Press “Resume downloads” to go on, or stop that download."
 - S21 stopped: "{date} — stopped by you"
 - S22 checking: "Checking now"

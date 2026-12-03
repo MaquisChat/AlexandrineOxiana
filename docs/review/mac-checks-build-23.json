@@ -119,7 +119,7 @@
             },
             {
               "n": "S19",
-              "role": "failed, sign-in",
+              "role": "failed, sign-in (NOT built in this stage after all: the app cannot yet tell that the computer is asking for permission; see the chat of 3 December)",
               "text": "\"{date} — failed: the browser's sign-in could not be read, because the computer asked for permission and nobody answered within 15 minutes.\""
             },
             {

@@ -31,3 +31,10 @@ The implementer's two new test files, `src/capture-routes.test.ts`, `src/downloa
 
 ## Your review
 Write `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/task-P2S1-t3-review.md`: a verdict (READY / READY WITH FIXES / NOT READY); findings as Critical, Important, Minor, each with file:line, the probe that shows it, and what a researcher would meet; a finding that needs a decision is marked NEEDS A RULING with the options; the mutation table; what you proved per press point; what you could not check. Plain sentences, no file dumps. Final message: at most 150 words — the verdict, the count of findings by weight, the ones that matter, what you did not check.
+
+## The coordinator's rulings on the implementer's three points (Ruling R834): say where you disagree
+1. `nextDueAt(sch, projectId?)`: accepted; in the fix round the project becomes a REQUIRED parameter. Check that no caller can get a due time for a locked project by leaving it out.
+2. The sign-in wait is NOT built (the run's journal cannot tell an unanswered permission prompt from a long listing): accepted for stage 1; S19 is not used; the unused `SIGN_IN_WAIT_MS` goes in the fix round. Press point 8 therefore becomes: is it true that the journal cannot tell them apart (`packages/library/src/capture/download-run.ts`, the listing job)? And what does a check that waits for ever on such a prompt do to everything else: do the other projects' checks wait behind it (one scheduled check at a time), can the person stop it from the downloads list, and does a stop record `stopped` and free the others? Say what a researcher would meet.
+3. The 409 of "Check now" carries the plan's sentences S24, S25, S26 and S42 word for word until Task 4 moves them into the shared texts: accepted. Check they are word for word as in the plan.
+
+The range under review is `2d10735..611e849` (four commits). The machine is shared with a long verification run: your runs may be slow; a test that fails only under load is a finding about that test (say which wait it depends on), not about the product.

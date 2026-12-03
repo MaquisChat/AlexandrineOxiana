@@ -216,7 +216,7 @@ export class ProfileChecks {
   startScheduler(state: ServiceState, s: Session): void; stopScheduler(): Promise<void>;
   forgetProject(projectId: string): void; projectOpened(projectId: string): void;
   holdOf(s: Session, projectId: string): Promise<CheckHold | undefined>;
-  nextDueAt(sch: ProfileSchedule): string | undefined;   // ISO "not before"; undefined when paused or held
+  nextDueAt(sch: ProfileSchedule, projectId: string): string | undefined;   // ISO "not before"; undefined when paused or held. The project is REQUIRED (Ruling R834): a schedule carries no project id, and the wait after an unlock and the lock check need it
   running(projectId: string, scheduleId: string): boolean;
   checkNow(state: ServiceState, s: Session, projectId: string, scheduleId: string): Promise<{ runId: string }>;
 }
@@ -453,7 +453,7 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 3. *The first check after opening or unlocking waits 2 minutes*, as the Zotero scheduler's (one behaviour for both; "a few minutes" in S8), not 5.
 4. *The first check counts from when the schedule was set.* Accepted (a capture by hand is not a check; "Check now" is there). THE OWNER AGREED (answer (a), Ruling R828).
 5. *An outcome, a pause and a removal must be possible in a project where captures are refused* (test added to Task 2). NARROWED by Ruling R829: wherever the rules can be READ; where they cannot, nothing in the project can be changed, these included, and the checks of that project are held (S42).
-6. *The sign-in wait stops only a run that has made no progress* (test added to Task 3).
+6. *The sign-in wait stops only a run that has made no progress* (test added to Task 3). RESULT (Ruling R834): the run's journal cannot tell an unanswered permission prompt from a long listing (a run is `downloading` before its listing, and the listing is one worker job), so NO stop is built in stage 1; `SIGN_IN_WAIT_MS` and sentence S19 are not used; the design's point 7a is not met and is listed as FR-822. A test pins that a run listing or downloading after 15 minutes is not stopped.
 7. *"Check now" while another download of the project runs is refused with S25*, not queued. Accepted.
 8. *Dates in the list* follow the convention of R824 (e): the project's day when it has a zone, else the computer's, never the word "UTC". The list formats them in the UI as Task 4 says; batch D2 does not touch them.
 9. *The run journal says "desktop" for a scheduled run*, so after a restart the downloads list does not say that a run was started by a check (S28 shows only while the app has been running). Left as it is: listed as FR-817, not built (the journal's format is not changed for a line of text).
