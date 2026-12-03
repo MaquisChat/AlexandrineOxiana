@@ -807,10 +807,11 @@ describe("limits, time-outs and the end", () => {
     const held = new Promise<string[]>((r) => (release = r));
     onTestFinished(() => release(["127.0.0.1"]));
     const upstream: net.Socket[] = [];
+    const asked: string[] = [];
     const p = await startFetchProxy({
       allowLoopback: false,
       ...LIMITS,
-      resolve: (h) => (h === "held.example" ? held : Promise.resolve(["127.0.0.1"])),
+      resolve: (h) => (asked.push(h), h === "held.example" ? held : Promise.resolve(["127.0.0.1"])),
       testOnlyPublicLoopbackPorts: [source.port, sink.port],
       testOnlyConnect: (ip, port) => {
         const s = net.connect({ host: ip, port });
@@ -825,7 +826,10 @@ describe("limits, time-outs and the end", () => {
     await new Promise<void>((r) => down.socket.once("data", () => r()));
     await new Promise<void>((r) => (sink.received > 0 ? r() : sink.sockets[0]!.once("data", () => r())));
     const pending = tunnel(p, `held.example:${sink.port}`);
-    await new Promise<void>((r) => setTimeout(r, 50));
+    await new Promise<void>((r) => {
+      const wait = (): void => void (asked.includes("held.example") ? r() : setImmediate(wait));
+      wait();
+    });
 
     p.close();
     expect(upstream).toHaveLength(2);
@@ -841,6 +845,8 @@ describe("limits, time-outs and the end", () => {
     await held;
     await new Promise((r) => setImmediate(r));
     expect(upstream).toHaveLength(2);
+    // The lookup that close() cut short is not recorded as anything.
+    expect(p.stats().refused).toEqual([]);
     expect(p.stats().bytes).toBe(bytes);
     expect(sink.received).toBe(receivedBySink);
     expect(source.connections + sink.connections).toBe(2);
@@ -853,6 +859,37 @@ describe("limits, time-outs and the end", () => {
     expect(refused).toBe(true);
     // A second close is harmless.
     p.close();
+  });
+
+  it("a client that leaves during the lookup: nothing is connected and nothing recorded", async () => {
+    let release: (v: string[]) => void = () => {};
+    const held = new Promise<string[]>((r) => (release = r));
+    onTestFinished(() => release(["93.184.216.34"]));
+    const asked: string[] = [];
+    const connects: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: (h) => (asked.push(h), held),
+      testOnlyConnect: (ip, port) => (connects.push(`${ip} ${port}`), new net.Socket()),
+    });
+    const s = net.connect(portOf(p), "127.0.0.1");
+    s.on("error", () => {});
+    s.write(`CONNECT site.example:443 HTTP/1.1\r\nHost: site.example:443\r\n${auth(p)}\r\n`);
+    await new Promise<void>((r) => {
+      const wait = (): void => void (asked.length > 0 ? r() : setImmediate(wait));
+      wait();
+    });
+    s.resetAndDestroy();
+    await closed(s);
+    // A barrier, not a sleep: by the time the proxy has answered a whole new exchange (accept, read, write),
+    // it has read the reset that came before it.
+    expect(statusOf(await exchange(p, "GET http://x.example/ HTTP/1.1\r\nHost: x.example\r\n\r\n"))).toBe(407);
+    release(["93.184.216.34"]);
+    await held;
+    await new Promise((r) => setImmediate(r));
+    expect(connects).toEqual([]);
+    expect(p.stats()).toEqual({ requests: 1, bytes: expect.any(Number), refused: [] });
   });
 });
 
