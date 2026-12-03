@@ -32,16 +32,19 @@ export interface RebuildResult {
 }
 
 export interface RebuildOptions {
-  /** Test seam: runs after the new index is complete and closed, right before it replaces the old one. */
-  beforeRename?: () => void | Promise<void>;
+  /**
+   * Test seam: runs after the new index is complete and closed, right before it replaces the old one. It is given the
+   * pass's signal, which a destruction that overtakes the pass aborts (R880).
+   */
+  beforeRename?: (signal: AbortSignal) => void | Promise<void>;
   /** Test seam: runs after the live connection is closed, before the rename (throw to simulate a rename failure). */
   afterClose?: () => void | Promise<void>;
   /** Test seam: replaces the per-project in-memory reload. */
   reloadProject?: typeof indexUnlockedProject;
   /** Stops the rebuild between sources (e.g. the library is closing); the old database stays in place. */
   signal?: AbortSignal;
-  /** Test seam (a crash point): runs once the new index is built, just before its mark is cleared. */
-  beforeComplete?: () => void | Promise<void>;
+  /** Test seam (a crash point): runs once the new index is built, just before its mark is cleared; given the pass's signal. */
+  beforeComplete?: (signal: AbortSignal) => void | Promise<void>;
 }
 
 /**
@@ -59,9 +62,30 @@ const CORRUPT_PREFIX = `${INDEX_FILE}.corrupt-`;
 /**
  * The rebuild passes running in this process, by their new file (absolute path): never destroyed as leftovers (R868
  * 3). `overtaken`: a destruction of this library committed while the pass ran, so what it read may hold destroyed text
- * (R871); `swapping`: the pass has passed its check and is putting its file in place (settles when that has ended).
+ * (R871); `swapping`: the pass has passed its check and is putting its file in place (settles when that has ended);
+ * `stop`: ends THIS pass at its next check (R880); `ended`: resolves once the pass has ended, its files discarded.
  */
-const RUNNING_REBUILDS = new Map<string, { root: string; overtaken: boolean; swapping?: Promise<void> }>();
+interface RunningPass {
+  root: string;
+  overtaken: boolean;
+  swapping?: Promise<void>;
+  stop: AbortController;
+  ended: Promise<void>;
+}
+const RUNNING_REBUILDS = new Map<string, RunningPass>();
+
+/** The reason a pass is stopped by a destruction that overtook it (R880): it then ends as `overtaken`, not as a close. */
+class RebuildOvertaken extends Error {
+  constructor() {
+    super("the rebuild pass was overtaken by a destruction");
+  }
+}
+
+/**
+ * How long a destruction waits, at most, for the passes it overtook to have overwritten their files (R880). Past it
+ * the destruction goes on and never fails for it; the pass still discards its files when it ends.
+ */
+export const REBUILD_DISCARD_WAIT_MS = 10_000;
 
 /**
  * Test seams, honoured only when NODE_ENV is "test" (R47): `onOvertaken` is called when a destruction marks the running
@@ -69,17 +93,47 @@ const RUNNING_REBUILDS = new Map<string, { root: string; overtaken: boolean; swa
  * rename throw (after the old index was opened for its overwrite); `onSwapSettled` is called as a swap settles, right
  * before a waiting re-index is released.
  */
-export const rebuildSeams: { onOvertaken?: () => void; onSwapWait?: () => void; renameFails?: () => boolean; onSwapSettled?: () => void } = {};
+export const rebuildSeams: {
+  onOvertaken?: () => void;
+  onSwapWait?: () => void;
+  renameFails?: () => boolean;
+  onSwapSettled?: () => void;
+  /** Holds an overtaken pass's discard (R880: the bound of a destruction's wait). */
+  beforeDiscard?: () => Promise<void>;
+} = {};
 
 /**
  * Called synchronously when a destruction's change has committed, before its re-index (FR-833, R871 1): every rebuild
- * pass of the library at `root` running in this process that has not yet passed its check is marked overtaken; it
- * then destroys its new file instead of putting it in place.
+ * pass of the library at `root` running in this process that has not yet passed its check is marked overtaken, and is
+ * stopped at its next check (R880); it then destroys its new file instead of putting it in place. Returns, for each
+ * such pass, a promise that resolves once it has ended (its files discarded): see `rebuildDiscardsSettled`.
  */
-export function markRebuildsOvertaken(root: string): void {
+export function markRebuildsOvertaken(root: string): Promise<void>[] {
   const r = resolve(root);
-  for (const e of RUNNING_REBUILDS.values()) if (e.root === r && !e.swapping) e.overtaken = true;
+  const ended: Promise<void>[] = [];
+  for (const e of RUNNING_REBUILDS.values()) {
+    if (e.root !== r || e.swapping) continue;
+    e.overtaken = true;
+    if (!e.stop.signal.aborted) e.stop.abort(new RebuildOvertaken());
+    ended.push(e.ended);
+  }
   if (process.env.NODE_ENV === "test") rebuildSeams.onOvertaken?.();
+  return ended;
+}
+
+/**
+ * Resolves once every pass in `passes` (from `markRebuildsOvertaken`) has ended and discarded its files, or after
+ * `REBUILD_DISCARD_WAIT_MS`, whichever comes first (R880). Never rejects. A pass needs nothing a destruction holds
+ * (the write queue, a project's maintenance hold) to reach its discard; the bound covers a pass stalled elsewhere.
+ */
+export async function rebuildDiscardsSettled(passes: Promise<void>[], ms = REBUILD_DISCARD_WAIT_MS): Promise<void> {
+  if (passes.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([Promise.all(passes), new Promise<void>((r) => (timer = setTimeout(r, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -222,7 +276,8 @@ async function rebuildOnce(
   // (R874 1), since one can hold a text destroyed since.
   const leftovers = new Set<string>();
   for (const f of await fsp.readdir(root)) if (f.startsWith(REBUILD_PREFIX)) leftovers.add(f.replace(/-(wal|shm|journal)$/, ""));
-  for (const f of leftovers) await shredIndexFiles(join(root, f));
+  // A pass running in this process owns its files (as in `shredIndexCopies`): not a leftover (R880 2).
+  for (const f of leftovers) if (!RUNNING_REBUILDS.has(join(root, f))) await shredIndexFiles(join(root, f));
 
   const dest = join(root, INDEX_FILE);
   const tmp = join(root, `${REBUILD_PREFIX}${newId()}`);
@@ -236,7 +291,10 @@ async function rebuildOnce(
   };
   /** The index being replaced, open for its overwrite once the rename has put the new file in its place (R874 2). */
   let oldFh: fsp.FileHandle | undefined;
-  const running: { root: string; overtaken: boolean; swapping?: Promise<void> } = { root: resolve(root), overtaken: false };
+  let ended!: () => void;
+  const running: RunningPass = { root: resolve(root), overtaken: false, stop: new AbortController(), ended: new Promise<void>((r) => (ended = r)) };
+  // R880: the pass stops at its next check when the library closes (`opts.signal`) or a destruction overtakes it.
+  const signal = opts.signal ? AbortSignal.any([opts.signal, running.stop.signal]) : running.stop.signal;
   RUNNING_REBUILDS.set(tmp, running); // its own file: a destruction meanwhile leaves it alone (R868 3), or overtakes it (R871)
   try {
     const old = handle.isOpen ? handle.db : undefined;
@@ -247,7 +305,7 @@ async function rebuildOnce(
     // The new index is marked from its first write (R161 a, Task 46a C1); clearing the mark is the
     // last change made to it, so only a completed build can ever be taken for the library's content.
     setMeta(nextDb, NEEDS_REBUILD, "rebuilding");
-    const result = await populate(nextDb, root, keyRing, carried, onProgress, opts.signal, opened);
+    const result = await populate(nextDb, root, keyRing, carried, onProgress, signal, opened);
     if (legacy) {
       result.errors.push(...legacy.errors);
       if (legacy.waiting.length) {
@@ -259,21 +317,22 @@ async function rebuildOnce(
         markLegacyJobs(nextDb);
       }
     }
-    opts.signal?.throwIfAborted();
-    await opts.beforeComplete?.();
-    opts.signal?.throwIfAborted();
+    signal.throwIfAborted();
+    await opts.beforeComplete?.(signal);
+    signal.throwIfAborted();
     deleteMeta(nextDb, NEEDS_REBUILD);
     checkpointTruncate(nextDb);
     nextDb.pragma("journal_mode = DELETE"); // one self-contained file
     nextDb.close();
     nextDb = undefined;
-    await opts.beforeRename?.();
-    opts.signal?.throwIfAborted();
+    await opts.beforeRename?.(signal);
+    signal.throwIfAborted();
     // R871: the check and the claim of the swap are one synchronous step. A destruction that committed before it has
     // marked this pass (at its commit, before its re-index): the file is destroyed, never put in place, and the old
     // index — which that destruction's re-index and checkpoint clear — stays. One that commits after it finds the pass
     // swapping, and its re-index waits for the swap to end (`rebuildSwapsSettled`), then writes into the new file.
     if (running.overtaken) {
+      if (process.env.NODE_ENV === "test") await rebuildSeams.beforeDiscard?.();
       await shredIndexFiles(tmp);
       return { ...result, overtaken: true };
     }
@@ -286,7 +345,7 @@ async function rebuildOnce(
     // R874 2: the index being replaced can hold a destroyed text (a staleness rebuild after a crash, the one-time
     // repair): it is opened BEFORE the rename (which stays atomic: the old index is intact if it fails), and its whole
     // length is overwritten through that handle once the rename has unlinked it, before the swap settles. On Windows
-    // the handle is not held (see openOldIndex).
+    // the handle is not held (see openToOverwrite).
     oldFh = await openToOverwrite(dest);
     if (process.env.NODE_ENV === "test" && rebuildSeams.renameFails?.()) throw new Error("simulated rename failure");
     await renameWithRetry(tmp, dest);
@@ -316,6 +375,10 @@ async function rebuildOnce(
       // already closed
     }
     for (const fh of sides) await overwriteAndClose(fh);
+    // R880: stopped because a destruction overtook it, and the library is not closing: it ends as `overtaken`
+    // (`rebuildIndexIfNeeded` then builds again). A close wins over it: the rebuild rejects as before.
+    const stoppedByDestruction = err instanceof RebuildOvertaken && err === running.stop.signal.reason && !opts.signal?.aborted;
+    if (stoppedByDestruction && process.env.NODE_ENV === "test") await rebuildSeams.beforeDiscard?.();
     // Whether or not the pass was overtaken: no order of an abort and a destruction leaves its bytes (R874 1).
     await shredIndexFiles(tmp);
     // A swap that failed before or at its rename: the old index is still in place, so it is not overwritten.
@@ -333,11 +396,15 @@ async function rebuildOnce(
         if (err !== null && typeof err === "object") (err as { reloadErrors?: unknown }).reloadErrors = reloadErrors;
       }
     }
+    if (stoppedByDestruction) return { indexed: 0, lockedProjects: [], errors: [], overtaken: true };
+    // A close while (or after) a destruction stopped the pass: the close's own reason, as before.
+    if (err instanceof RebuildOvertaken && opts.signal?.aborted) throw opts.signal.reason;
     throw err;
   } finally {
     RUNNING_REBUILDS.delete(tmp);
     // A failed swap: the catch above has reopened whichever index is in place; a waiting re-index may now write.
     settle();
+    ended(); // the pass's files are discarded (or in place): a destruction waiting on it may go on (R880)
   }
 }
 

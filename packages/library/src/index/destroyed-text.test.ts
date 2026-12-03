@@ -570,8 +570,9 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
         },
       },
     });
-    // The first pass ended at its check (no close, no rename); the second put its file in place.
-    expect(seen).toEqual(["complete-1", "rename-1", "complete-2", "rename-2", "closed-2"]);
+    // The first pass ended at its check (no close, no rename): stopped by the destruction at the check after this seam
+    // (R880), it never reached its rename seam either; the second put its file in place.
+    expect(seen).toEqual(["complete-1", "complete-2", "rename-2", "closed-2"]);
     expect(r).not.toHaveProperty("overtaken");
     await clean(words);
     expect(found("harbour")).toEqual([list[0]!.source.id]);
