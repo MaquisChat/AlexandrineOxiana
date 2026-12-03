@@ -1,5 +1,7 @@
 # The final review — what I need from you
 
+*Updated 3 December 2026, 6:29 am Central: part 23, at the end, is new — BUILD REQUEST 23 is pushed (6:28 am). Dates the app writes for a person now say "UTC" (your answer (c) to decision 37); the Governance screen's capture card follows the project's time zone; two computers sharing one library can no longer both write to it when their clocks differ; a test that would have stopped passing on 10 December is mended. All my checks passed except that 2 of 13,637 unit tests failed once on a machine I had made busy and pass when run alone (said plainly in part 23). **Part 23 also tells you of an older fault, in every build: in an encrypted project some content lies unsealed in the library's temporary folder for a short time** (a page being saved, a transcript being edited, and a working copy of a recording while it is transcribed). Build 23 does not change that; the mends come in the build after, and one decision is yours (38). I still cannot read GitHub's check or the Mac build from here: part 23 says where you can see them. Nothing is in `main` beyond build 17. The checks page has the questions you can answer by clicking.*
+
 *Updated 1 December 2026, 10:22 pm Central: part 22, at the end, is new — BUILD REQUEST 22 is pushed (10:21 pm). The app now notices when the library's folder is gone (a disk unplugged, a share lost, the folder renamed), says so on every screen, and opens the library again by itself when the folder is back; projects you had unlocked stay unlocked for 10 minutes and are then locked (decision 35, built as option (b), yours to confirm). A damaged project no longer stops the whole library from opening, a watched folder no longer drops a file that arrives while it is being listed, and nine small listed items are built. It passed all my tests at the first go. **I still cannot read GitHub's check or the Mac build**; part 22 gives the link where you can. Nothing is in `main` beyond build 17. Part 22 has one new decision for you (37: some dates are a day off for anyone not on UTC — which day should a date mean?) and a list of where I was wrong.*
 
 *Updated 1 December 2026, 5:28 pm Central: part 21, at the end, is new — BUILD REQUEST 21 is pushed (5:26 pm). It mends a fault that is in every build you have (a library that does not open after the Finder wrote a `.DS_Store` into a plain project's `Sources` folder), says on every screen when the library's own disk stops answering, and builds about fifty small listed items. It passed all my tests at the first go. **Your "attach" reply could not be carried out in this session** (the session cannot hold the repository under two owner names), so I still cannot read GitHub's check or the Mac build; part 21 says what the two ways on are. Nothing is in `main` beyond build 17. Part 21 has two new decisions for you (35, 36), a list of where I was wrong, and one caution until build 22: close the library before you rename or move its folder. Next, unless you say otherwise: build 22, "the library's folder is gone".*
@@ -1876,3 +1878,109 @@ Waiting for you, as before:
 4. **Saving a certificate out of the app** (part 18).
 5. Your checks of the Mac builds (parts 17 to 22), the two decisions of part 15.
 6. **The work branches on GitHub** (`held/r22-…`): build 22 contains all of them, so they are no longer needed. I leave them unless you say to delete them.
+
+## 23. Added on 2 and 3 December: dates that now say "UTC", the library's lock when two computers' clocks differ, and a test that stops passing on 10 December
+
+This part is round 23. It is small: three pieces, each built by one agent and gone through by another who had not built it. The lock piece was looked at three times.
+
+- **Tested together on my side:** every step passed but one, on the tree of build 23. The run was done in three parts because the machine restarted once. Passed: 127 of 127 script tests, 75 of 75 tests run as an ordinary user, both style checks, the build of the screens, 244 of 244 browser scenarios, 423 tests of the media worker, 143 of the desktop shell, the Linux build, 10 of 10 desktop scenarios and the launch check. **The one to say plainly:** of 13,637 unit tests, 2 failed in the full run (13,626 passed, 9 are skipped by design). The machine was being used by three other agents at that moment, which was my choice, for speed. Each of the two passes when run alone, three times of three, and neither test nor the code under it was touched in this round. I count the step as passed and have listed the two tests (FR-823 under "Still open"). GitHub's own check runs the same tests on its own machine: if it is red on one of these two, that is the answer, and I open FR-823 first.
+- **Pushed as build request 23** at 6:28 am Central.
+- **GitHub's own check and the Mac build:** as before, I cannot read them from here. You can see them on [the repository's Actions page](https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights): the two runs named "Build request 23: …".
+- **Not in `main`.** `main` holds build 17. Builds 18 to 23 wait for your word and for a check that has been read.
+
+### First: older faults, in every build you have
+
+| Fault | In build 23 |
+|---|---|
+| **Some dates were a day off for anyone not on UTC.** A consent withdrawn at 8 pm Central on 3 December read "withdrawn on 4 December"; labels and file names of files you added carried the UTC date and time. | **Mended**, as you chose (option (c) of decision 37): the UTC day stays, and the word "UTC" is added beside it, so nobody mistakes it for the local day. See A. |
+| **The Governance screen's capture card ignored a project's own time zone** when working out "today". It could say nothing needs renewing while every capture was refused. | **Mended**: see B. |
+| **Two computers sharing one library could both write to it.** If the clock of the computer holding the library was more than two minutes behind the other's, the second took the library over while the first was still using it. | **Mended**: see C. |
+| **A test in every build, `main` included, stops passing on 10 December 2026.** The fault is the test's (it compares a fixed November date with today's); the app is not affected. | **Mended in build 23.** `main` needs its own word: "Waiting for you", point 2. |
+| **Three tests could fail on a busy machine** for no fault of the app. | **Mended.** (Two OTHER tests failed once in this round's full run, on a machine I had made busy myself, and pass when run alone: see "Tested together" above and FR-823 under "Still open".) |
+| **In an encrypted project, two things lie unsealed in the library's temporary folder for a short time.** Found on 3 December, after round 23 was closed. (1) A page saved with the browser extension: its text and its screenshot, while the page is being stored (seconds; minutes when the post's video is downloaded in between). (2) A transcript you have edited: its whole text, for the moment the edit is stored. After a crash at that moment they stay there until the temporary folder is next cleaned (when the library is next opened). (3) While the app transcribes a recording, reads a scanned PDF or makes a viewing copy, the program that does the work needs the file unsealed: a decrypted working copy of the recording lies in the temporary folder for the length of the job (an hour for a long interview), and so does the result until it is stored. Anything that can read the library's folder could read these meanwhile; and if the library lies in a folder that a sync service copies (iCloud Drive, Dropbox, a network share), the unsealed copy may be copied away with it. What is stored afterwards is sealed, as it should be. | **NOT mended in build 23** (build 23 changes nothing about it). (1) is mended on a work branch and waits for its review; (2) is mended with it; both come in the build after 23. (3) needs a decision of yours first (decision 38 below) and one thing proved: I have read in the code, but not yet shown by a test, that locking the project may not remove the working copy at once while a job runs. I searched the whole app for places of this kind (19 read, 9 leave something unsealed for a time). FR-821, FR-824, FR-825, FR-826 under "Still open". |
+
+### What changes for you
+
+**A. Dates now say which clock they use.** You chose to keep UTC and say so. The dates stay the UTC day or time, and the word "UTC" now follows them. One piece of code writes the date and the word together, so none of these places can show the date without the word. The places:
+
+- the "Withdrawn on" line of a consent on the Fieldwork screen, and the sentence the review keeps about the withdrawal;
+- the labels and file names of files that are added, captured or merged (a PDF you add, a captured link or post, a page saved from the browser, files added in a bulk import or a review merge, a free copy the app found);
+- the "recorded" day in the evidence pop-up beside a field;
+- the Audit log's "found altered on" line, on its screen and in the command-line check.
+
+Word for word, two examples: "Withdrawn on 2026-12-04 UTC" and "pdf added 2026-12-03 0215 UTC".
+
+One exception: a source folder's date stays a bare day (the UTC day), because the folder name has a fixed form with no room for the word.
+
+The convention, in one sentence: a date that carries "UTC" is UTC; a date without it is the project's own day, in its time zone if you set one, otherwise your computer's.
+
+Nothing already stored is renamed, so older files keep labels without "UTC". New files carry it.
+
+**B. The Governance screen's capture card** now works out "today" in the same time zone the app uses when it decides whether a capture is allowed. The zone arrives together with the rules, so the card cannot show a conclusion from the wrong day while the screen is still loading.
+
+**C. The library's lock.** Before the app takes over a lock that looks abandoned, it now also checks the lock file's own timestamp, which the disk or the file server sets. A lock that a running app refreshed within the last two minutes is left alone, whatever either computer's clock says. You will not notice this in ordinary use: no new message, no added wait. The one new wait: after a library folder is copied without keeping its file dates, a leftover lock can read as "open on another computer" for up to two minutes.
+
+**D. Sentences that changed: only the word UTC was added.** No other word changed. The places:
+
+- "…was withdrawn on 2026-12-04 UTC…" (the sentence the review keeps);
+- "Withdrawn on 2026-12-04 UTC" (Fieldwork screen);
+- "recorded 2026-12-04 UTC" (evidence pop-up);
+- labels: "pdf added 2026-12-03 0215 UTC"; "free copy …", "fetched copy …" and "library copy 2026-12-03 UTC"; "platform-metadata … UTC"; "page screenshot <day> UTC" and "page snapshot <day> UTC"; "<kind> added … UTC" for bulk imports and review merges;
+- "The audit log was found altered on 2026-12-03 UTC (recorded when the library was opened)." (Audit log screen);
+- "the audit log was found altered on 2026-12-03 UTC." (command-line check).
+
+### Where I was wrong
+
+- **I misread a case in the lock, and it would have locked you out.** I wrote in the record that a lock file dated later than the app's own fresh file would merely make the app "more careful". The reviewer showed what it really did: an external disk unplugged without quitting and plugged in again after a change of time zone would have refused its own library for hours, where today it opens after two minutes. Fixed before it reached a build.
+- **I then stated something as fact that I had not measured.** I ruled that a running app's lock would "never" carry exactly the same timestamp as the app's fresh file. The builder measured it: two files written within a few thousandths of a second do get the same time.
+- **I accepted the leftover risk on a weak ground.** I said disks that keep time only to the second are plugged into one computer at a time. The reviewer pointed out that a router or small server can share such a disk to two. Its own fix (compare with a third file) closed it.
+- **The list of known faults still said "not built"** for the ten items build 22 contains. Corrected the same evening.
+- **One time written from memory** in a progress note (a minute off).
+- **I built the dates fix before you had answered.** I built option (b) (dates in the project's time zone) ahead of your answer, and you chose (c). The (b) work was not wasted in its tests and in its search for every place that writes a date, but the change itself was built twice. The (b) build is kept, unused, on the branch `held/r23-d-dates`.
+
+### Things only you can check (with the Mac build of build 23, when it exists)
+
+All the checks for this build, the two date checks among them, are on [the checks page](https://claude.ai/artifact/PFZWn9U748GFvVeRJcTCNT). The date checks are in its section "What the latest builds changed": "Withdraw a consent, and read its date" and "Add a PDF and read the name it is given". Two more that are not on the page:
+
+- [ ] Set a test project's time zone (Governance, under retention) to one where it is already tomorrow, with a protocol that expires today. Does the capture card say the protocol has expired?
+- [ ] If you have two Macs and a shared folder: open a library on one, then try to open it on the other. Does the second say it is open on the first?
+
+Nobody could try these, and they matter for C: a real network share, a disk formatted for Mac and Windows (FAT or exFAT), an older Mac disk format, and a folder kept in sync by a cloud service.
+
+### Still open
+
+Listed in this round, not built:
+
+- **FR-812:** a protocol date written by hand in the rules file as a time with an offset: the capture card and the app's own check can disagree by a day.
+- **FR-813:** when a project's rules file cannot be read as rules at all, the capture card still says "Nothing else under these rules." (the screen's alerts rightly say every capture is refused).
+- **FR-814:** the same clock question as C for the Zotero settings file, only if your home folder is on a network drive.
+- **Under FR-807, left as they are:** a citation's "accessed" day (a fixed form that other programs read), and the "(restored …)" label (it keeps the project's day, as said under item 37).
+- **FR-821, FR-824 (an encrypted project's content unsealed in the temporary folder for a short time):** see the table at the top of this part. Older than this round; found by the agents planning and building Phase 2. Mended on the full process (an independent reviewer tries to break the mend) for the build after 23.
+- **FR-825 (the working copy while the app transcribes, reads a scan or makes a viewing copy):** see the table at the top and decision 38. First a test that locks a project in the middle of each kind of job and then looks through the library's folder; then the rule "at a lock, every job of that project is ended and its working folder is gone before the lock answers".
+- **FR-826 (smaller places of the same kind, listed, not built):** a copy made for a moment so that the location data of a picture can be checked; a publication's PDF that Find has fetched, until it is stored; the working folder of a Bulk Import; an export that crashed half-way leaves its unfinished folder in the place you chose; the temporary folder is cleaned only when a library is opened for writing.
+- **FR-823:** two tests that failed once in a full run on a busy machine and pass alone (one about moving a library, one about where the keyboard focus is after "Dismiss"). The causes are not proved; no test is changed before they are.
+- **From part 22, still listed:** FR-809, FR-810, FR-692, FR-702.
+
+**Decisions that are yours:**
+
+37. **(From part 22, now built as you answered.)** You answered (c) on 3 December; it is built as described in A. My calls inside your answer, for you to check:
+    - A source folder's date stays a bare day (the UTC day), because the folder name has no room for the word.
+    - The Audit log's "found altered on" line gets the word too, on its screen and in the command-line check.
+    - The places that already follow the project's time zone stay as they are: the export's "lost on", the names of exports, backups and certificates, "(restored …)", and the date rules.
+    - Other places that show a raw UTC instant without saying so are listed, not changed: the Audit log's "When" column, the "Happened … recorded late on …" line, an attention mark's "on …", and the backups lines of a destruction certificate on the Governance screen (the command line's machine-readable output also carries a raw instant). The reviewer added three more of the same kind: the names the app gives to files it sets aside when they are damaged, the date of a captured post (the UTC day of the platform's own time, shown on screens and in the folder's name), and a time in an audit log that somebody altered by hand, which can be shown a day off.
+
+38. **Where may the app keep an UNSEALED working copy while it works on a file of an encrypted project?** (New; for the build after 23. See the table at the top, point (3).) The programs that transcribe, read scans and make viewing copies cannot read a sealed file, so for the length of a job a working copy has to exist somewhere.
+    - **(a) Inside the library's own folder, as now.** The copy never leaves the disk the library is on. Good when the library is on an encrypted external disk. Bad when the library lies in a folder that a sync service copies: the unsealed copy can be copied away.
+    - **(b) In a private folder on this computer, outside the library** (the Mac's own per-user temporary place), removed when the job ends, when the project is locked, and at every start of the app. A synced or shared library folder then never holds an unsealed copy. The price: the copy is on the computer's own disk for the length of the job, not on the library's disk. **My recommendation**, because a synced folder is the more likely way for a copy to leave your hands, and a Mac's own disk is encrypted by the machine.
+    - **(c) As (a), and the app warns** when a library that holds an encrypted project lies in a folder a sync service copies.
+    - Whatever you choose: a lock will end the job and remove the copy at once (that is a fault I mend in any case, once the test has shown it).
+
+Waiting for you:
+
+1. **GitHub:** green or red from the Actions page for builds 18 to 23, and your word about `main`. "Merge build 23 to main when green" covers all six.
+2. **The one-line test fix for `main`** (branch `held/main-test-date-fix`): without it, `main`'s own check goes red on 10 December. If build 23 is merged to `main` before then, this is not needed.
+3. **Decision 38** above (where an unsealed working copy may lie). Decision 35 (part 22: 10 minutes, built), 36 (part 21), 32 to 34 (part 20).
+4. **The new sentences of scheduled checks** (Phase 2's first stage, which is being built): five groups, on the checks page, first section. The list and the notice are built only after you have read them.
+5. **Saving a certificate out of the app** (part 18).
+6. Your checks of the Mac builds (parts 17 to 23), the two decisions of part 15.
+7. **The work branches on GitHub** (`held/…`): build 23 contains round 22's and round 23's. I leave them unless you say to delete them.
