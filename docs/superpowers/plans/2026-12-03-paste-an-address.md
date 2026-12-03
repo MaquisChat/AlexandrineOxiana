@@ -532,6 +532,14 @@ it("the Optional tools screen has no trial section and the trial route answers 4
 - Task 1: the workflow step that downloads the real browser must not fail the Mac build when the download host cannot be reached; its result goes into the run's summary.
 - Everything except Task 3 waits for the owner's reading; Task 1 waits for the first group of sentences (P1 to P17).
 
+**Rulings by the coordinator (Ruling R853, 3 December 2026), after Task 3 was built (f70e711):**
+
+- `startFetchProxy`'s options `testOnlyPublicLoopbackPorts`, `testOnlyExtraPorts`, `testOnlyTimeouts` and `testOnlyConnect` are ignored unless `process.env.NODE_ENV === "test"`. No task passes one from product code.
+- `PROXY_RESOLVE_TIMEOUT_MS = 10_000` (a third exported time-out beside the two the plan names).
+- **For Task 4:** `isMainRefused(url)` answers for the exact address for plain http and for the host and port for https (the proxy sees no more of a `CONNECT`). Task 4 asks it for the pasted address and for the address of each main-frame redirect only, and takes "the page itself was refused" from those; whether a refused request was the main frame's comes from the browser's own events.
+- **For Task 4:** `allowLoopback` is true only when `NODE_ENV === "test"` and `AO_TEST_PAGE_LOOPBACK === "1"`; Task 3 reads neither.
+- **For Task 4:** the browser-level test of Task 3's scenario (a redirect, a sub-resource, a frame and a WebSocket to a private address; the private server counts 0 connections) is Task 4's to add, through the real browser.
+
 ## Nobody can test this here
 
 Part 1, the trial build (Optional tools screen, last section):
