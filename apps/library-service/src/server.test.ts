@@ -3668,7 +3668,9 @@ describe("worker jobs rerun at an unlock (Task 51 N-2)", () => {
     const input = join(root, "test-files", "a.png");
     await mkdir(dirname(input), { recursive: true });
     await writeFile(input, "png");
-    const err = await client.submit(pid, { type: "image.proxy", input, output: join(root, ".tmp", "test-files", "out", "a.jpg"), params: {} }).catch((e: unknown) => e);
+    // R850 (A): with a finish step the cancelled-locked line keeps its job, so the journal reruns it (a job without one
+    // is brought back by its own queue instead).
+    const err = await client.submit(pid, { type: "image.proxy", input, output: join(root, ".tmp", "test-files", "out", "a.jpg"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
     expect((err as Error).name).toBe("ProjectLockedError");
     const folder = (await call({ url: "/projects" })).json.projects.find((p: { id: string }) => p.id === pid).folder as string;
     const journalLines = async (libRoot: string) =>
