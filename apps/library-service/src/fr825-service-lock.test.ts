@@ -360,19 +360,21 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
     worker!.release();
     expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
     // Not failed, still pending in its source: each queue finds its job again at the unlock and runs it (once).
-    // The job journal's R142 rerun of the cut job runs too (NEEDS A RULING in the FR-825 report): with no finish step,
-    // its sealed output goes to its first caller's work folder, which nobody stores from (removed at the next open).
-    await until(() => jobsOf("pdf.ocr").length === 3 && jobsOf("image.proxy").length === 3);
+    // R850 (A): the job journal does NOT run the cut job again (its cancelled-locked line keeps no job: no finish step).
+    await until(() => jobsOf("pdf.ocr").length === 2 && jobsOf("image.proxy").length === 2);
     await svc!.state.idle();
     await ocrQueueFor(repo).idle();
     await proxyQueueFor(repo).idle();
+    expect(jobsOf("pdf.ocr")).toHaveLength(2); // the cut one and the queue's: nothing more
+    expect(jobsOf("image.proxy")).toHaveLength(2);
+    expect(await workDirs()).toEqual([]); // no leftover of a journal rerun in `.tmp`
     const sfPdf = await repo.getSource(pid, pdf.sid);
     expect(sfPdf.assets.filter((a) => a.kind === "ocr-text")).toHaveLength(1);
     expect(sfPdf.pendingOcr ?? []).toEqual([]);
     const sfImg = await repo.getSource(pid, img.sid);
     expect((sfImg.pendingProxies ?? []).filter((j) => j.failed?.code === "PROJECT_LOCKED")).toEqual([]);
-    expect(jobsOf("pdf.ocr").map((j) => j.cancelAsks)).toEqual([1, 0, 0]);
-    expect(jobsOf("image.proxy").map((j) => j.cancelAsks)).toEqual([1, 0, 0]);
+    expect(jobsOf("pdf.ocr").map((j) => j.cancelAsks)).toEqual([1, 0]);
+    expect(jobsOf("image.proxy").map((j) => j.cancelAsks)).toEqual([1, 0]);
     expect(await plainFiles()).toEqual([]);
   });
 
