@@ -1,0 +1,512 @@
+{
+  "build": 23,
+  "sections": [
+    {
+      "id": "start",
+      "title": "Getting and starting build 23",
+      "intro": "First see that GitHub built the app, then download it and open it once. Everything after this needs the app running on your Mac.",
+      "checks": [
+        {
+          "id": "start-1",
+          "title": "The two build runs on GitHub are green",
+          "why": "A red run means the Mac app may be missing or broken, and nothing else here can be trusted.",
+          "steps": [
+            "In your browser open https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights",
+            "Find the two runs named \"Build request 23: …\" near the top of the list.",
+            "Look at the mark in front of each name (green tick, red cross or a spinning circle)."
+          ],
+          "expect": "Both runs named \"Build request 23: …\" have a green tick.",
+          "options": ["Both green", "One or both red", "Still running", "I cannot find them"],
+          "from": "part 23",
+          "minutes": 3
+        },
+        {
+          "id": "start-2",
+          "title": "Download the Mac app and the browser extension",
+          "why": "This is the first time you see whether the download is something a person can open without help.",
+          "steps": [
+            "On the page of a green \"Build request 23: …\" run, scroll down to \"Artifacts\".",
+            "Click the Mac app file (its name begins \"alexandrine-oxiana-macos-apple-silicon\") and let it download.",
+            "Click the browser extension file beside it and let it download too.",
+            "In the Finder open each downloaded file. Count how many times you had to unzip each one."
+          ],
+          "expect": "The app file opens to the app after unzipping. Note it if you had to unzip the extension twice.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 4 and part 8, kept for build 23",
+          "minutes": 5
+        },
+        {
+          "id": "start-3",
+          "title": "The app opens for the first time",
+          "why": "If the app does not start, no other check can be done.",
+          "steps": [
+            "Drag the app into your Applications folder, then open it. If the Mac asks whether you are sure, allow it.",
+            "Wait for the first screen.",
+            "If you are asked to \"Choose a library\", choose a folder on your Mac's own disk and go on."
+          ],
+          "expect": "The app opens to the library screen, with your projects listed on the left under \"Projects\", and no error window.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 3
+        }
+      ]
+    },
+    {
+      "id": "basics",
+      "title": "The basics Phase 2 stands on",
+      "intro": "Nothing on record shows that a real capture, a real transcription or a capture from the browser extension has ever been done on your Mac. Phase 2 will be built on these, so please try them for real. Use a test project that is not encrypted.",
+      "checks": [
+        {
+          "id": "basics-1",
+          "title": "Capture one real YouTube video",
+          "why": "Only a real video from the real YouTube shows whether capturing works on your Mac.",
+          "steps": [
+            "In the library select your test project, then click \"Capture from the web\".",
+            "Under \"Capture links\", paste the address of one short YouTube video into \"Links, one per line\".",
+            "Press \"Capture links\".",
+            "Go back to the library and wait until the video appears among the project's sources."
+          ],
+          "expect": "The video appears in the project. Open it: it plays inside the app, and its picture is clear (larger and sharper than in earlier builds).",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17 and the Phase 2 caution",
+          "minutes": 5
+        },
+        {
+          "id": "basics-2",
+          "title": "Transcribe that video",
+          "why": "Transcription is the other half of Phase 2 and has never been seen working on a real Mac.",
+          "steps": [
+            "Capture a second short video as before, or start from \"Capture profile\" in the next check.",
+            "When the capture box shows \"Transcribe each video on this Mac …\", tick it before you press \"Start\". For a single video you can instead open its source and press \"Play the recording and transcribe it\".",
+            "Watch the progress line: first \"measuring…\", then a time left.",
+            "When it is done, open the source and press \"Open the transcript\"."
+          ],
+          "expect": "The progress line says \"measuring…\" and then gives a time left that looks sensible. The transcript opens with the words of the video, and the recording plays beside it.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 5
+        },
+        {
+          "id": "basics-3",
+          "title": "Capture one whole small channel",
+          "why": "Whole channels are the main new thing of the last builds, and only a real one proves it.",
+          "steps": [
+            "Click \"Capture from the web\", and scroll to \"Capture profile\".",
+            "Paste the address of a small real YouTube channel (about 3 to 6 videos) into \"Profile, channel or playlist link\" and press \"Capture profile\".",
+            "Read the estimate. Choose \"Up to 720p\" and tick the transcription box.",
+            "Press \"Start\" and watch the progress line move until the videos are in the library."
+          ],
+          "expect": "An estimate appears first (number of videos, disk space, time). After \"Start\", the progress line moves, and each video ends up in the project.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 9
+        },
+        {
+          "id": "basics-4",
+          "title": "Quit in the middle, open again, \"Resume downloads\"",
+          "why": "It shows that a stopped download is not lost and does not restart by itself.",
+          "steps": [
+            "Start another channel capture, or a longer one, as in the previous check.",
+            "While it is still downloading, quit the app (Command-Q).",
+            "Open the app again and go to the library.",
+            "Read what the library says about the capture, then press \"Resume downloads\"."
+          ],
+          "expect": "The library says the capture \"…was interrupted…\" and nothing is downloading. After \"Resume downloads\" the downloading carries on.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 4
+        },
+        {
+          "id": "basics-5",
+          "title": "Save one page with the browser extension",
+          "why": "A page saved from your own browser has never been tried on a real Mac.",
+          "steps": [
+            "In the app click \"Browser extension\" and press \"Show a pairing code\". Keep the page open.",
+            "Install the extension in your browser (Chrome, Edge or Firefox). Open its popup, type the \"Port\" and the six digits of \"Pairing code\", and press \"Pair\".",
+            "Open an ordinary web page in that browser, open the extension's popup and press \"Capture this page\".",
+            "In the app open your test project and look for the new source."
+          ],
+          "expect": "The extension says it is paired, and the page you saved appears as a new source in the project you chose.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 4",
+          "minutes": 5
+        },
+        {
+          "id": "basics-6",
+          "title": "Capture a profile or channel a second time",
+          "why": "A second run must find only what is new and must not copy what is already there.",
+          "steps": [
+            "Click \"Capture from the web\" and \"Capture profile\".",
+            "Paste the same channel address as before and press \"Capture profile\" again."
+          ],
+          "expect": "The estimate says that the videos already in the project are not downloaded again. If nothing new was added, it reads \"Nothing new to download: every video listed is already in this project.\"",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 3
+        }
+      ]
+    },
+    {
+      "id": "reading",
+      "title": "Reading and finding",
+      "intro": "The PDF reader with highlights, and the screen that finds a PDF for a reference.",
+      "checks": [
+        {
+          "id": "reading-1",
+          "title": "Open a PDF and highlight some text",
+          "why": "Reading and marking text is the daily work of the app.",
+          "steps": [
+            "Use a source that has a PDF (or attach one with \"Choose files…\" on the library screen).",
+            "Press \"Read the PDF\".",
+            "Select a few words with the mouse. A small toolbar \"Highlight the selected text\" should appear under them.",
+            "Press \"Highlight\", or choose a colour such as \"Highlight in Yellow\".",
+            "Zoom in a long way (past 200%) and look at the text."
+          ],
+          "expect": "The selected words get a coloured highlight, the toolbar goes away, and the highlight is still there when you scroll away and back. The text stays sharp when zoomed.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 4",
+          "minutes": 5
+        },
+        {
+          "id": "reading-2",
+          "title": "Find and acquire with a few of your own references",
+          "why": "It decides whether the app really finds the right PDF for your own references.",
+          "steps": [
+            "On the library screen click \"Find and acquire\".",
+            "Add 3 to 5 of your own references, or use \"Check everything I have\".",
+            "For each one look at \"Where to get it\" and press one of its offers, for example \"Open in my browser\", \"Get through my library\" or \"Get through my library in my own browser\".",
+            "Look at the queue and at what the app holds for each reference."
+          ],
+          "expect": "Each reference ends with a PDF added, or with a plain sentence saying why not. At least one PDF is the right file for its reference.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 4",
+          "minutes": 5
+        }
+      ]
+    },
+    {
+      "id": "latest",
+      "title": "What the latest builds changed",
+      "intro": "The library's folder gone and back (an external disk unplugged), dates that now end in UTC, and backups. For the two date checks, the evening in the US Central time zone is when they show something; before that the date looks like your own day.",
+      "checks": [
+        {
+          "id": "latest-1",
+          "title": "Unplug the disk the library is on, then plug it back",
+          "why": "A pulled disk used to leave the app confused; now it should say so and recover on its own.",
+          "steps": [
+            "Put a test library on an external disk (\"Choose a library\" on first start, or \"Switch library\" on the library screen) and open a project.",
+            "With the app open, unplug the disk (eject it first if the Mac insists, or pull it).",
+            "Within ten seconds look at the top of the screen for a notice about the library's folder.",
+            "Plug the disk back in and wait."
+          ],
+          "expect": "A notice says \"The folder your library is kept in cannot be found.\" and nothing is saved meanwhile. After you plug the disk in, the library opens again by itself, on the screen you were on.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 5
+        },
+        {
+          "id": "latest-2",
+          "title": "Withdraw a consent, and read its date",
+          "why": "The date must say plainly that it is in UTC, so that nobody mistakes it for the local day.",
+          "steps": [
+            "Do this in the evening (US Central), in a test project.",
+            "On the library screen click \"Governance and records\", then \"Fieldwork\".",
+            "Under the consents, press \"Withdraw\" on a test consent (add one first if there is none), then press \"Withdraw consent\" in the box that opens.",
+            "Read the words that replace the buttons."
+          ],
+          "expect": "It reads \"Withdrawn on\", then the date, then the word UTC, for example \"Withdrawn on 2026-12-04 UTC\" (a day ahead of your own day in the evening).",
+          "options": ["It ends with UTC", "It shows a date without UTC", "No label appeared", "I could not try this"],
+          "from": "part 23",
+          "minutes": 3
+        },
+        {
+          "id": "latest-3",
+          "title": "Add a PDF and read the name it is given",
+          "why": "The name of an added file carries the day and the time, and must say which clock it uses.",
+          "steps": [
+            "Do this in the evening (US Central).",
+            "On the library screen select your test project and a source that already has a PDF.",
+            "Press \"Choose files…\" (or drop a PDF on the box) and add another PDF.",
+            "Look at the label or file name of the new file."
+          ],
+          "expect": "The label carries the day and time and ends with UTC, for example \"pdf added 2026-12-04 0215 UTC\" for a file added at 8:15 pm US Central on 3 December.",
+          "options": ["It ends with UTC", "It shows a date without UTC", "No label appeared", "I could not try this"],
+          "from": "part 23",
+          "minutes": 3
+        },
+        {
+          "id": "latest-4",
+          "title": "\"Back up now\"",
+          "why": "A backup is the way back if anything goes wrong, so it has to work.",
+          "steps": [
+            "On the library screen click \"Governance and records\", then \"Governance\".",
+            "Find \"Back up now\" and press it.",
+            "Read what the screen says about the backup."
+          ],
+          "expect": "The button shows \"Backing up…\" and then a sentence says that a backup was made. The state of the backups is written in sentences, not codes.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 16",
+          "minutes": 2
+        }
+      ]
+    },
+    {
+      "id": "again",
+      "title": "Quitting and starting again",
+      "intro": "What is kept when the app is closed, and what happens after the Mac has slept.",
+      "checks": [
+        {
+          "id": "again-1",
+          "title": "Quit the app, open it again",
+          "why": "Everything you did today must still be there after a normal quit.",
+          "steps": [
+            "Quit the app with Command-Q.",
+            "Open it again.",
+            "Open your test project and look at its sources, the transcript and the PDF highlight you made."
+          ],
+          "expect": "The app opens without a long wait or an error. The videos, the transcript, the saved page and the highlight are all still there.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 3
+        },
+        {
+          "id": "again-2",
+          "title": "Close the Mac's lid during a capture",
+          "why": "After the Mac sleeps, the screens used to stop following what the app was doing.",
+          "steps": [
+            "Start a channel capture or a transcription (as in the basics) and leave its screen open.",
+            "Close the lid for a few minutes, then open it.",
+            "Wait about a minute and look at the progress."
+          ],
+          "expect": "Within about a minute the screen follows again and the progress carries on from where it was.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 16 and part 17",
+          "minutes": 4
+        }
+      ]
+    },
+    {
+      "id": "more",
+      "title": "If you have more time",
+      "intro": "The less important checks, and those that need two Macs, a network share or a cloud folder. Do as many as you like.",
+      "checks": [
+        {
+          "id": "more-1",
+          "title": "Each video quality once",
+          "why": "Each quality is a different way of downloading, and each has to play in the app.",
+          "steps": [
+            "Capture four short videos into a test project with \"Capture profile\" or \"Capture links\", each with a different quality: \"Up to 720p\", \"Up to 1080p\", \"Best available\", \"Audio only\".",
+            "Open each one in the app and play it."
+          ],
+          "expect": "Each plays inside the app. \"Audio only\" plays sound without a picture.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 8
+        },
+        {
+          "id": "more-2",
+          "title": "Transcribe everything without a transcript",
+          "why": "It catches up the videos that were captured before transcription was ticked.",
+          "steps": [
+            "Use a project that already has videos without a transcript.",
+            "On the library screen press \"Transcribe everything without a transcript\".",
+            "Read the question, then press \"Transcribe them\"."
+          ],
+          "expect": "The app says how many it will transcribe, then puts them on the transcription list and starts.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 3
+        },
+        {
+          "id": "more-3",
+          "title": "A list with one address that does not exist",
+          "why": "One wrong address must not stop the rest.",
+          "steps": [
+            "Under \"Capture links\" paste two real video addresses and one made-up one, one per line, and press \"Capture links\".",
+            "When the run ends, press \"Show them\" on its line."
+          ],
+          "expect": "The two real videos are captured. The made-up address shows its own error, and the run went on.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 4
+        },
+        {
+          "id": "more-4",
+          "title": "Two channels one after the other",
+          "why": "Two big jobs must queue politely instead of fighting.",
+          "steps": [
+            "Start a channel capture with \"Capture profile\" and \"Start\".",
+            "Straight away start a second channel in the same way."
+          ],
+          "expect": "The second one waits its turn and starts when the first has finished.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 17",
+          "minutes": 6
+        },
+        {
+          "id": "more-5",
+          "title": "The list of destruction certificates",
+          "why": "An ethics board may ask to read a certificate, so you must be able to copy it out.",
+          "steps": [
+            "Use a project that has a destruction certificate (if none, skip this).",
+            "Click \"Governance and records\", then \"Governance\", and find \"Retention and destruction\".",
+            "Press \"Copy the reading\" on a certificate, then paste it into a text document."
+          ],
+          "expect": "The pasted text reads as a sentence-by-sentence account of the certificate.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 18",
+          "minutes": 3
+        },
+        {
+          "id": "more-6",
+          "title": "The check for missing files",
+          "why": "On a big library the check takes long, so it must show progress and be stoppable.",
+          "steps": [
+            "On the library screen open the \"Missing files\" check.",
+            "Watch the progress line. Press \"Stop\", then press \"Check again\"."
+          ],
+          "expect": "A progress line moves, \"Stop\" ends it, and \"Check again\" starts it afresh.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 16",
+          "minutes": 3
+        },
+        {
+          "id": "more-7",
+          "title": "Encrypted project unlocked, disk unplugged for different times",
+          "why": "After ten minutes without the disk, an unlocked encrypted project must lock itself.",
+          "steps": [
+            "Put a library with an encrypted project on an external disk and unlock the project.",
+            "Unplug the disk, plug it back within 10 minutes, and look at the project.",
+            "Then unplug it again, wait more than 10 minutes, and plug it back."
+          ],
+          "expect": "Back within 10 minutes: still unlocked, no passphrase asked. After more than 10 minutes: locked, its screens closed, and the notice says the projects were locked.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 14
+        },
+        {
+          "id": "more-8",
+          "title": "Rename the library's folder while the app is open",
+          "why": "A renamed folder must not make the app invent a new empty library under the old name.",
+          "steps": [
+            "With the app open, rename the library's folder in the Finder.",
+            "Look at the top of the app's screen, and at the Finder for a new folder under the old name.",
+            "Rename the folder back."
+          ],
+          "expect": "The notice \"The folder your library is kept in cannot be found.\" appears and nothing is re-created under the old name. After you rename it back, the library opens again.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 4
+        },
+        {
+          "id": "more-9",
+          "title": "Type a note, unplug the disk, plug it back, save",
+          "why": "It shows whether a note you were typing survives a short loss of the disk.",
+          "steps": [
+            "With the library on an external disk, open the PDF reader and start typing a note on a highlight.",
+            "Unplug the disk, plug it back within a few minutes, then save the note."
+          ],
+          "expect": "The note is saved once the library is back, with the words you typed.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 5
+        },
+        {
+          "id": "more-10",
+          "title": "Sleep with the library on an external disk",
+          "why": "Sleep can look to the app like a lost disk.",
+          "steps": [
+            "With the library on an external disk and a project open, let the Mac sleep for a few minutes.",
+            "Wake it and look at the app."
+          ],
+          "expect": "The library comes back smoothly. If an unlocked encrypted project was locked, say so in your answer.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 5
+        },
+        {
+          "id": "more-11",
+          "title": "The capture card with a project's own time zone",
+          "why": "A protocol that ends today must not be shown as still valid in another time zone.",
+          "steps": [
+            "In a test project click \"Governance and records\", then \"Governance\".",
+            "Under \"Retention and destruction\" set \"The project's time zone (protocol and retention dates)\" to a place where it is already tomorrow.",
+            "Give the project a protocol that ends today, then look at \"How sources may come in from the web\" and the sentences under it."
+          ],
+          "expect": "The card says the protocol has expired, and that a capture from the web is refused.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 23",
+          "minutes": 6,
+          "unconfirmed": true
+        },
+        {
+          "id": "more-12",
+          "title": "Two Macs and one shared library",
+          "why": "Two computers must not write into the same library at once.",
+          "steps": [
+            "Put a library in a shared folder both Macs can reach.",
+            "Open it on the first Mac, leave it open, then try to open the same library on the second."
+          ],
+          "expect": "The second Mac says the library is open on the first.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 23",
+          "minutes": 6
+        },
+        {
+          "id": "more-13",
+          "title": "A network share switched off in the middle of an import",
+          "why": "The app must tell you it is waiting, and let you stop waiting.",
+          "steps": [
+            "Put the library on a network share, and start a large import of files.",
+            "Switch the network off (Wi-Fi off) and wait about half a minute.",
+            "Look for the notice at the top, press \"Stop waiting\", then switch the network on and try to save."
+          ],
+          "expect": "A notice about the library's folder appears after about half a minute. \"Stop waiting\" clears it, and saving works again when the share is back.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "parts 19 to 22",
+          "minutes": 8
+        },
+        {
+          "id": "more-14",
+          "title": "Choosing a library in iCloud Drive or Dropbox",
+          "why": "A library in a cloud folder is risky, so the app should say so.",
+          "steps": [
+            "Press \"Switch library\" on the library screen, then \"Choose a library\".",
+            "Choose a folder inside iCloud Drive or Dropbox and read the screen.",
+            "Then choose a folder on your Mac's own disk."
+          ],
+          "expect": "A note appears for the cloud folder and no note for the folder on the disk.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 20",
+          "minutes": 4
+        },
+        {
+          "id": "more-15",
+          "title": "A library whose Sources folder holds a .DS_Store file",
+          "why": "The Finder adds this hidden file by itself, and it once stopped a library from opening.",
+          "steps": [
+            "In the Finder open a project's \"Sources\" folder inside the library and change the view (for example to \"as List\") so that the Mac writes its hidden file.",
+            "Quit the app and open it again, then open the library."
+          ],
+          "expect": "The library opens as usual.",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 21",
+          "minutes": 3
+        },
+        {
+          "id": "more-16",
+          "title": "Add a watched folder while thirty files are copied in",
+          "why": "Many files arriving at once used to stop a watched folder with a false alarm.",
+          "steps": [
+            "Click \"Watched folders\" on the library screen and start watching a folder that already holds many files.",
+            "While it starts, copy thirty more files into that folder."
+          ],
+          "expect": "The files come in, and no message says \"most files disappeared\".",
+          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "from": "part 22",
+          "minutes": 5
+        }
+      ]
+    }
+  ]
+}
