@@ -3235,3 +3235,9 @@ The review is `docs/review/final-review/task-FR821-review.md` (range a7bc58a..f5
 2. Ruled: a close AFTER the tail began, while the send is still pending, no longer aborts the send: the one cancel is sent when the id arrives; and in every order the tail's one cancel is bounded by its own time-out only, never cut by the client's closing.
 3. Ruled: the test "unlock, lock, unlock in quick succession" (`job-journal.test.ts`) fails on the loaded machine because it asserts before R857's re-offer has recorded its rerun; a test-only mend (it waits for the rerun; the assertion keeps its content).
 4. Then the coordinator checks the whole round and merges into `r24-join`.
+
+2026-12-03 18:03 UTC — **Ruling R870 — FR-832's second look is READY (0 Critical, 0 Important, 4 Minor); FR-832 is accepted and merged into `r24-join` (02e3aed, held pushed).**
+1. The second look applied the review's surviving mutations again (all killed or still equivalent), compared the rule with the old planner on 22,428 random trees (the only differences are linked derived files themselves, which the app never destroyed) and found no hole in the product code.
+2. Listed, not built (Minor, no data at risk): (m1) the several-sources test proves "nothing moved" but not "nothing rewritten and put back"; (m2) the audit entry's values are not all pinned beside the certificate's; (m3) nothing tests the older rule that a destruction drops its files' pending viewing proxies; (m4) a FAILED OCR entry of an original destroyed by an EARLIER build stays in the list of OCR failures until Retry is pressed (accepted: a rare leftover in a library that already held such a destruction).
+3. Still owed for stage 2 (R859 point 3, R863 point 6): after FR-833 is in `r24-join` too, merge `r24-join` into `p2s2-join` and add the page-text destruction test.
+4. The free test slot goes to stage 3 Task 3's small second fix round (R865).
