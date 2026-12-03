@@ -18,7 +18,6 @@ import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, plainOf, walk, 
 import { ProjectLockedError } from "../repo/errors.js";
 import { decryptBytes } from "../repo/io.js";
 import { projectDataKey } from "../repo/repo.js";
-import { activeTemp } from "../tmp-registry.js";
 import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
 
@@ -70,10 +69,16 @@ async function clearFiles(): Promise<string[]> {
   return found;
 }
 
-/** The capture's work folders under `.tmp` now. */
+/** The crash test's own copy of a work folder, under a name no process holds (the next open sweeps it). */
+const CRASHED = "capture-crashed-fr821";
+
+/**
+ * Every capture work folder under `.tmp` now, whether a capture still holds it or not (each kit has a library of its own),
+ * so a folder left behind after the capture has ended is seen; only the crash test's own copy is not counted.
+ */
 async function workDirs(): Promise<string[]> {
   try {
-    return (await readdir(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("capture-") && activeTemp.has(n));
+    return (await readdir(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("capture-") && n !== CRASHED);
   } catch {
     return [];
   }
@@ -140,6 +145,42 @@ describe("FR-821: an encrypted project's page is sealed in the temporary folder"
     expect(await workDirs()).toEqual([]);
   });
 
+  // The page's HTML refused by the pre-scan (deeper than its limit of 2,000), so only the screenshot is kept, with a note.
+  const DEEP = `<html><body><p>${MARKER}</p>${"<div>".repeat(2_100)}</body></html>`;
+  it.each([
+    { name: "only a screenshot", given: { url: input.url, screenshotPng: input.screenshotPng }, kinds: ["screenshot"], note: undefined },
+    { name: "only the HTML", given: { url: input.url, html: HTML }, kinds: ["html-snapshot"], note: undefined },
+    {
+      name: "HTML refused (too deeply nested), the screenshot kept",
+      given: { url: input.url, screenshotPng: input.screenshotPng, html: DEEP },
+      kinds: ["screenshot"],
+      note: "The page's HTML was not kept (too deeply nested); its screenshot was.",
+    },
+  ])("$name: nothing in the clear at the store, nor after; what is stored is sealed and decrypts to the PNG and/or the stripped HTML", async ({ given, kinds, note }) => {
+    const p = await encrypted();
+    const seen: string[][] = [];
+    watchCreate(seen);
+    const r = await captureBrowserPage(kit.repo, p.id, given);
+    expect(r.status).toBe("created");
+    expect(r.htmlNote).toBe(note);
+    expect(seen).toEqual([[]]);
+    expect(await clearFiles()).toEqual([]);
+    expect(await workDirs()).toEqual([]);
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    const originals = sf.assets.filter((a) => a.role === "original");
+    expect(originals.map((a) => a.kind).sort()).toEqual(kinds);
+    for (const a of originals) {
+      expect(a.encrypted).toBe(true);
+      // The stored file itself is sealed: its plain bytes are nowhere in it.
+      const raw = await readFile(join(kit.lib.root, ...a.path.split("/")));
+      expect(raw.includes(PNG_TAIL) || raw.includes(MARKER)).toBe(false);
+      const plain = await plainOf(kit, p, a.path);
+      const want = a.kind === "screenshot" ? PNG : Buffer.from(await stripHtmlSnapshot(HTML));
+      expect(plain.equals(want)).toBe(true);
+      expect([a.sha256, a.bytes]).toEqual([sha(want), want.length]);
+    }
+  });
+
   it("joined to the downloaded post: nothing in the clear while the download runs, nor after; the originals decrypt, hashed as plain", async () => {
     const p = await encrypted();
     const post = await addSource(kit, kit.repo.getProject(p.id), { title: "A post" });
@@ -155,6 +196,7 @@ describe("FR-821: an encrypted project's page is sealed in the temporary folder"
     expect((await plainOf(kit, p, page.path)).toString("utf8")).toBe(stripped);
     expect((await plainOf(kit, p, shot.path)).equals(PNG)).toBe(true);
     expect([page.sha256, shot.sha256]).toEqual([sha(stripped), sha(PNG)]);
+    expect(await workDirs()).toEqual([]);
   });
 
   it("the post's download fails: nothing in the clear while it runs, at the store of the page's own source, nor after", async () => {
@@ -165,6 +207,7 @@ describe("FR-821: an encrypted project's page is sealed in the temporary folder"
     expect(r.status).toBe("created");
     expect(seen).toEqual([[], []]);
     expect(await clearFiles()).toEqual([]);
+    expect(await workDirs()).toEqual([]);
   });
 
   it("refused by the project's rules: nothing in the clear at the store, nor after", async () => {
@@ -189,7 +232,7 @@ describe("FR-821: an encrypted project's page is sealed in the temporary folder"
 
   it("a crash between the write and the store leaves sealed files in the project's format, which the next open sweeps", async () => {
     const p = await encrypted();
-    const left = join(kit.lib.root, ".tmp", "capture-crashed-fr821");
+    const left = join(kit.lib.root, ".tmp", CRASHED);
     // What a crash at the store leaves is what the work folder holds then: copied under a name no process holds.
     vi.spyOn(kit.repo, "createSource").mockImplementation(async () => {
       const [dir] = await workDirs();
@@ -206,7 +249,7 @@ describe("FR-821: an encrypted project's page is sealed in the temporary folder"
     expect(plain.some((b) => b.includes(MARKER))).toBe(true);
     vi.restoreAllMocks();
     await kit.reopen();
-    expect((await walk(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("capture-crashed-fr821"))).toEqual([]);
+    expect((await walk(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith(CRASHED))).toEqual([]);
   });
 
   it("a locked encrypted project: refused before anything of the page is written, the downloader not asked", async () => {

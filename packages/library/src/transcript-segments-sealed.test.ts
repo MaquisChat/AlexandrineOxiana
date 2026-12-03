@@ -17,7 +17,6 @@ import { PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { decryptBytes } from "./repo/io.js";
 import { projectDataKey } from "./repo/repo.js";
 import { transcriptVersions } from "./source-actions.js";
-import { activeTemp } from "./tmp-registry.js";
 import { addTranscriptVersion, readTranscript } from "./transcript-segments.js";
 
 /** Test seam: run once before the next sealing of the edit's text (a lock landing mid-way); other sealings pass by. */
@@ -38,7 +37,12 @@ vi.mock("./repo/io.js", async (orig) => {
 
 const MARKER = "FR824-interview-words-Hq5Tz2";
 const VTT = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\nNOTE flags: outside-speech\n\n00:00:02.000 --> 00:00:04.500\nObrigado.\n";
-const EDIT = `WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\n00:00:02.000 --> 00:00:04.500\nShe said ${MARKER} then.\n`;
+// The edit is not ASCII (FR-824 review, M3): a byte-order mark, accented letters, CJK, an emoji and a lone surrogate, so
+// the encoding of what is sealed is guarded (it must be the bytes a plain project stores for the same text).
+const NON_ASCII = "café, naïve, São João; 市场很热闹; 🎉; \uD800 alone";
+/** The same as stored: UTF-8 has no lone surrogate, so it is written as U+FFFD, in a plain project and an encrypted one alike. */
+const NON_ASCII_STORED = NON_ASCII.replace("\uD800", "\uFFFD");
+const EDIT = `\uFEFFWEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\n00:00:02.000 --> 00:00:04.500\nShe said ${MARKER} then: ${NON_ASCII}.\n`;
 const TXT = `Plain words: ${MARKER}.`;
 const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 
@@ -80,10 +84,16 @@ async function clearFiles(): Promise<string[]> {
   return found;
 }
 
-/** The edit's work folders under `.tmp` now. */
+/** The crash test's own copy of a work folder, under a name no process holds (the next open sweeps it). */
+const CRASHED = "worker-edit-crashed-fr824";
+
+/**
+ * Every edit work folder under `.tmp` now, whether an edit still holds it or not (each kit has a library of its own), so a
+ * folder left behind after the edit has ended is seen; only the crash test's own copy is not counted.
+ */
 async function workDirs(): Promise<string[]> {
   try {
-    return (await readdir(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("worker-edit-") && activeTemp.has(n));
+    return (await readdir(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("worker-edit-") && n !== CRASHED);
   } catch {
     return [];
   }
@@ -120,7 +130,7 @@ describe("FR-824: an encrypted project's edited transcript is sealed in the temp
     const plain = (await plainOf(kit, p, a.path)).toString("utf8");
     expect(plain).toContain(MARKER);
     expect(a.sha256).toBe(sha(plain));
-    expect((await readTranscript(kit.repo, p.id, sf.source.id, a.id)).text).toBe(EDIT);
+    expect((await readTranscript(kit.repo, p.id, sf.source.id, a.id)).text).toBe(EDIT.replace(NON_ASCII, NON_ASCII_STORED));
     expect(await workDirs()).toEqual([]);
   });
 
@@ -134,6 +144,7 @@ describe("FR-824: an encrypted project's edited transcript is sealed in the temp
     expect(await clearFiles()).toEqual([]);
     expect((await plainOf(kit, p, a.path)).toString("utf8")).toBe(TXT);
     expect([a.sha256, a.bytes]).toEqual([sha(TXT), Buffer.byteLength(TXT)]);
+    expect(await workDirs()).toEqual([]);
   });
 
   it("refused by the project's rules: nothing in the clear at the store, nor after, nothing left", async () => {
@@ -168,7 +179,7 @@ describe("FR-824: an encrypted project's edited transcript is sealed in the temp
   it("a crash at the store leaves the edit sealed in the project's format, which the next open sweeps", async () => {
     const p = await encrypted();
     const { sf, base } = await transcribed(p);
-    const left = join(kit.lib.root, ".tmp", "worker-edit-crashed-fr824");
+    const left = join(kit.lib.root, ".tmp", CRASHED);
     // What a crash at the store leaves is what the work folder holds then: copied under a name no process holds.
     vi.spyOn(kit.repo, "addDerivedAsset").mockImplementation(async () => {
       const [dir] = await workDirs();
@@ -184,7 +195,7 @@ describe("FR-824: an encrypted project's edited transcript is sealed in the temp
     expect(plain.toString("utf8")).toContain(MARKER);
     vi.restoreAllMocks();
     await kit.reopen();
-    expect((await walk(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("worker-edit-crashed-fr824"))).toEqual([]);
+    expect((await walk(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith(CRASHED))).toEqual([]);
   });
 
   it("a locked encrypted project: refused before anything is written, the store not reached", async () => {
@@ -213,6 +224,15 @@ describe("FR-824: an encrypted project's edited transcript is sealed in the temp
   });
 });
 
+/** The pinned edit as stored: the person's text with the service's marks (the byte-order mark kept, as before). */
+const STORED = `\uFEFFWEBVTT\n\nNOTE ao-segment: unchanged\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\nNOTE ao-segment: edited\n\n00:00:02.000 --> 00:00:04.500\nShe said ${MARKER} then: ${NON_ASCII_STORED}.\n`;
+
+/**
+ * Its sha256, the hash of the bytes a PLAIN project stores for it: re-derived from the plain project's stored file when the
+ * pinned edit gained its non-ASCII line (the code path of a plain project is unchanged by FR-824).
+ */
+const STORED_SHA = "16425a8316c4ad77b3f83783b2c1e52cbb39f3f193f85a0750d9dad3e0105262";
+
 /** What a version is, as pinned: kind, file name, encrypted, hash, size, mime, tool-free derivation (its `at` is the wall clock). */
 const shape = (a: Asset) => ({
   kind: a.kind,
@@ -234,14 +254,14 @@ describe("FR-824: what is stored is as it was (pinned on the unchanged code)", (
     const a = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: EDIT, format: "vtt", basedOn: base.id, lang: "pt" });
     const stored = (await plainOf(kit, p, a.path)).toString("utf8");
     expect(stored).toBe(
-      `WEBVTT\n\nNOTE ao-segment: unchanged\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\nNOTE ao-segment: edited\n\n00:00:02.000 --> 00:00:04.500\nShe said ${MARKER} then.\n`,
+      STORED,
     );
     expect(shape(a)).toEqual({
       kind: "transcript",
       role: "derived",
       name: "2026-11-10 Smith - Talk - transcript - pt - human-edit - modified 2026-11-10 0930.vtt.enc",
       encrypted: true,
-      sha256: "b91198eefc32a373d674a1609ca7a517dd5541167831a3b69e0adfec9224e643",
+      sha256: STORED_SHA,
       bytes: Buffer.byteLength(stored),
       mime: "text/vtt",
       metadata: { flaggedSegments: 0 },
@@ -257,8 +277,9 @@ describe("FR-824: what is stored is as it was (pinned on the unchanged code)", (
     const n = (await auditEvents(kit, p)).length;
     const a = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: EDIT, format: "vtt", basedOn: base.id, lang: "pt" });
     const raw = await readFile(join(kit.lib.root, ...a.path.split("/")));
+    expect(sha(raw)).toBe(STORED_SHA);
     expect(raw.toString("utf8")).toBe(
-      `WEBVTT\n\nNOTE ao-segment: unchanged\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\nNOTE ao-segment: edited\n\n00:00:02.000 --> 00:00:04.500\nShe said ${MARKER} then.\n`,
+      STORED,
     );
     expect(shape(a)).toEqual({
       kind: "transcript",
@@ -275,5 +296,25 @@ describe("FR-824: what is stored is as it was (pinned on the unchanged code)", (
     const t = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: TXT, format: "txt" });
     expect([t.sha256, t.bytes, t.mime, t.encrypted]).toEqual([sha(TXT), Buffer.byteLength(TXT), "text/plain", false]);
     expect((await readFile(join(kit.lib.root, ...t.path.split("/")))).toString("utf8")).toBe(TXT);
+  });
+
+  it("text that is not ASCII: an encrypted project's stored version decrypts to exactly the bytes a plain project stores (same sha256)", async () => {
+    const sealed = await encrypted();
+    const plain = await makeProject(kit);
+    for (const [text, format] of [
+      [EDIT, "vtt"],
+      [`\uFEFF${TXT} ${NON_ASCII}`, "txt"],
+    ] as const) {
+      const stored: Buffer[] = [];
+      const hashes: string[] = [];
+      for (const p of [sealed, plain]) {
+        const { sf, base } = await transcribed(p);
+        const a = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text, format, ...(format === "vtt" ? { basedOn: base.id } : {}) });
+        stored.push(a.encrypted ? await plainOf(kit, p, a.path) : await readFile(join(kit.lib.root, ...a.path.split("/"))));
+        hashes.push(a.sha256);
+      }
+      expect(stored[0]!.equals(stored[1]!), format).toBe(true);
+      expect([sha(stored[0]!), hashes[0]], format).toEqual([sha(stored[1]!), hashes[1]]);
+    }
   });
 });
