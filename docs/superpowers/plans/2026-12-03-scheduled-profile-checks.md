@@ -156,7 +156,7 @@ recordScheduleAttempt(core, projectId, id, a: { trigger: "scheduled" | "now"; ru
 recordScheduleOutcome(core, projectId, id, o: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }): Promise<ProfileSchedule>
 ```
 
-Decisions: the file is `<Project>/schedules.json` (0600, it holds handles, R19) or `<Project>/schedules.json.enc` (encrypted project, whole file sealed), `{ formatVersion: 1, schedules: ProfileSchedule[] }`; a higher `formatVersion` throws `SchedulesNewerError` on read and refuses every write; a missing file is `[]`. `id` is `newId()`; `url` is `classifyUrl(url).canonicalUrl` and must classify as a profile or playlist of YouTube, Instagram or TikTok (`InvalidInputError` with `plainReason("UNSUPPORTED_URL")` otherwise); one schedule per canonical address: `setSchedule` on a scheduled address replaces `every`, `options`, `legalBasis`, `title`, sets `setAt` and keeps `lastAttempt` / `lastOutcome`. `options` refuses `until` and `maxItems` (TypeError: never stored). Governance: `setSchedule` asks `store { identifiable: <policy containsIdentifiable, default true>, hasLocation: false, legalBasis: input.legalBasis ?? the policy's social-media default }` (so a set without a needed legal basis is refused and audited, as a capture's store check); the five others ask `store { identifiable: false, hasLocation: false }` (always allowed, so an outcome can always be recorded). Ops `schedule.set`, `.pause`, `.resume`, `.remove`, `.attempt`, `.outcome`; entity `{ type: "schedule", id }`; `auditDetails` `{ platform, every }` for set and `{ outcome: o.kind }` for an outcome, nothing else. `recordScheduleOutcome` with `attempt` also sets `lastAttempt = { at: o.at, trigger }` (a refusal at the door is an attempt and its outcome in one change). A change for an id that is not there: `NotFoundError("Scheduled check", id)`.
+Decisions: the file is `<Project>/schedules.json` (0600, it holds handles, R19) or `<Project>/schedules.json.enc` (encrypted project, whole file sealed), `{ formatVersion: 1, schedules: ProfileSchedule[] }`; a higher `formatVersion` throws `SchedulesNewerError` on read and refuses every write; a missing file is `[]`. `id` is `newId()`; `url` is `classifyUrl(url).canonicalUrl` and must classify as a profile or playlist of YouTube, Instagram or TikTok (`InvalidInputError` with `plainReason("UNSUPPORTED_URL")` otherwise); one schedule per canonical address: `setSchedule` on a scheduled address replaces `every`, `options`, `legalBasis`, `title`, sets `setAt`, keeps `lastAttempt` / `lastOutcome`, and CLEARS a pause (`paused: false`, no resume instant: setting a schedule is the deliberate act, Ruling R829). The read is strict (R829): an entry without a readable `setAt`, with an unreadable instant or outcome, with an option key the set cannot write, or sharing its id or its address with another entry makes the whole file "could not be read". With `includeComments` a legal basis (given, or the rules' default) is required at the set, and the store is asked as identifiable, as a capture does (R829). A restore brings the copy's schedules back paused (R829). `options` refuses `until` and `maxItems` (TypeError: never stored). Governance: `setSchedule` asks `store { identifiable: <policy containsIdentifiable, default true>, hasLocation: false, legalBasis: input.legalBasis ?? the policy's social-media default }` (so a set without a needed legal basis is refused and audited, as a capture's store check); the five others ask `store { identifiable: false, hasLocation: false }` (allowed in every project whose rules can be read, whatever they say, so an outcome can be recorded where captures are refused; where the rules cannot be read every change is refused, these too: fail closed, Ruling R829). Ops `schedule.set`, `.pause`, `.resume`, `.remove`, `.attempt`, `.outcome`; entity `{ type: "schedule", id }`; `auditDetails` `{ platform, every }` for set and `{ outcome: o.kind }` for an outcome, nothing else. `recordScheduleOutcome` with `attempt` also sets `lastAttempt = { at: o.at, trigger }` (a refusal at the door is an attempt and its outcome in one change). A change for an id that is not there: `NotFoundError("Scheduled check", id)`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -210,7 +210,7 @@ export interface RunEnd { runId: string; state: DownloadRunState | undefined; re
 DownloadRunner.start(s, projectId, url, opts, how?: { startedBy?: CaptureStartedBy; onEnd?: (end: RunEnd) => void })
 // profile-checks.ts
 export const SIGN_IN_WAIT_MS = 900_000;
-export type CheckHold = "read-only" | "run-waiting" | "busy";
+export type CheckHold = "read-only" | "run-waiting" | "busy" | "rules-unreadable";
 export function scheduledRunOptions(s: Session, projectId: string, sch: ProfileSchedule): RunOptions; // since kept; transcribe "project-default" → the project's switch
 export class ProfileChecks {
   startScheduler(state: ServiceState, s: Session): void; stopScheduler(): Promise<void>;
@@ -223,7 +223,7 @@ export class ProfileChecks {
 ```
 
 Decisions (design points 1–5, 7a):
-- **Held** (nothing written, `run` answers `{ attempted: false }`): library not read-write (read-only, or its folder gone: `s.lib.mode` offline), `startsHeld`, shutting down, the project locked, any run of the project held by the runner (`busy`), any run of the project whose summary state is `interrupted`, `paused`, `paused-rate-limited`, `paused-disk` or `paused-tool` (`run-waiting`), and the door's own 423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING`, `RUN_ALREADY_RUNNING`.
+- **Held** (nothing written, `run` answers `{ attempted: false }`): library not read-write (read-only, or its folder gone: `s.lib.mode` offline), `startsHeld`, shutting down, the project locked, any run of the project held by the runner (`busy`), any run of the project whose summary state is `interrupted`, `paused`, `paused-rate-limited`, `paused-disk` or `paused-tool` (`run-waiting`), the project's rules cannot be read (`rules-unreadable`, Ruling R829: asked BEFORE the door, with the read a capture uses, so that no refused decision is written to the audit log at every tick), and the door's own 423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING`, `RUN_ALREADY_RUNNING`.
 - **Refused** (outcome `refused`, `reason` = the engine's text, with `attempt`): `PolicyDeniedError` at the door's `checkCaptureAllowed`; `ACKNOWLEDGEMENT_REQUIRED`; a run ending `failed` with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED_RUN` or `POLICY_DENIED` (`reason` = `plainReason(code)` or the report's `reason`).
 - **Failed** (outcome `failed`, `code`): `WorkerUnavailableError` / 503, `TOOL_NOT_INSTALLED`, a run ending `failed` with any other code, the sign-in wait (`SIGN_IN_NOT_ANSWERED`).
 - **Started**: `recordScheduleAttempt` right after `startProfileRun` answered (so the attempt counts even if the app quits mid-run); at the end `onEnd` → `finished` = `completed` with counts from the report (`created`, `newlyUnavailable` → `removed`, `reappeared` → `back`, `edited`, `failed + incomplete` → `notSaved`); `paused*` = `paused`; `stopped` = `stopped`; `cut: true` (lock, close) = nothing written.
@@ -237,7 +237,10 @@ Decisions (design points 1–5, 7a):
 - A locked project is left out of `items()` before or with `forgetProject`; `dueAt` / `nextDueAt` and `noteAttempt` are never called for a locked project or after its lock.
 - A NEW core for each opened library (`startScheduler` makes one, `stopScheduler` drops it): the core keeps its marks across `stop()` and `start()`.
 - The attempt is recorded right after the start (the core's own count lives only in this process).
-- A schedule whose dates cannot be read is shown on the list as unreadable and is NOT given to the core (the core would run it two minutes after opening).
+- A schedules file with an entry whose dates cannot be read is refused as a whole by Task 2's strict read (R829): the list says S35 and NO item of that project is given to the core (the core would run an undated item two minutes after opening).
+- A project whose rules cannot be read is HELD (`rules-unreadable`, S42): the door is not asked, nothing is recorded, the audit log gains no entry. Test: `held while the project's rules cannot be read; the door is not asked and the audit log gains nothing`.
+- Recording an attempt or an outcome can be refused (`PolicyDeniedError`: the rules became unreadable during the run): it is swallowed with one fixed debug note, the core's own count of the attempt stands, and the next tick holds the project.
+- The legal basis of a run is the schedule's stored one; where none is stored the capture takes the rules' default itself, as by hand (the schedule stores only a basis that was given).
 - `activate(projectId)` at every unlock; the two-minute wait after an unlock exists only through that call.
 - Recording an outcome for a schedule removed while its run was going answers `NotFoundError`: it is swallowed and nothing else is written.
 
@@ -322,7 +325,7 @@ it("dates are in the project's time zone: 2026-12-06T23:30Z in Pacific/Auckland 
 ```
 
 - [ ] **Step 2: Run to verify they fail** — `pnpm --filter @ao/library-service exec vitest run src/scheduled-checks-routes.test.ts`; `pnpm --filter @ao/library exec vitest run src/capture/profile-candidates.test.ts`; `pnpm --filter @ao/ui exec vitest run src/components/ScheduledChecks.test.tsx src/screens/Capture.test.tsx` → FAIL.
-- [ ] **Step 3: Implement** shared types and `SCHEDULED_CHECK_TEXT` (S1–S35 and S37 below, word for word; S36 and S38–S41 come in Task 5), the routes, `profileCandidates`, the UI client, `ScheduledChecks`, the form changes, the stand-ins.
+- [ ] **Step 3: Implement** shared types and `SCHEDULED_CHECK_TEXT` (S1–S35, S37 and S42 below, word for word; S36 and S38–S41 come in Task 5), the routes, `profileCandidates`, the UI client, `ScheduledChecks`, the form changes, the stand-ins.
 - [ ] **Step 4: Run** the same commands → PASS; `pnpm -r typecheck`.
 - [ ] **Step 5: Commit** `feat: the Scheduled checks list and Check again on the Capture screen (stage 1, T4)`; push.
 
@@ -420,6 +423,7 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 - S25 next check held, busy: "Waiting for another download of this project to finish."
 - S26 next check held, read-only: "Waiting: the library cannot be changed right now."
 - S27 next check due: "Due now"
+- S42 next check held, the project's rules cannot be read (added 3 December, Ruling R829): "Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on."
 - S28 queue line: "Started by a scheduled check."
 
 **Add a profile**
@@ -448,7 +452,7 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 2. *"Add a profile" offers only profiles of the download runs this version keeps.* Accepted; S33 tells the person what to do.
 3. *The first check after opening or unlocking waits 2 minutes*, as the Zotero scheduler's (one behaviour for both; "a few minutes" in S8), not 5.
 4. *The first check counts from when the schedule was set.* Accepted (a capture by hand is not a check; "Check now" is there). THE OWNER AGREED (answer (a), Ruling R828).
-5. *An outcome, a pause and a removal must be possible in a project where captures are refused* (test added to Task 2).
+5. *An outcome, a pause and a removal must be possible in a project where captures are refused* (test added to Task 2). NARROWED by Ruling R829: wherever the rules can be READ; where they cannot, nothing in the project can be changed, these included, and the checks of that project are held (S42).
 6. *The sign-in wait stops only a run that has made no progress* (test added to Task 3).
 7. *"Check now" while another download of the project runs is refused with S25*, not queued. Accepted.
 8. *Dates in the list* follow the convention of R824 (e): the project's day when it has a zone, else the computer's, never the word "UTC". The list formats them in the UI as Task 4 says; batch D2 does not touch them.

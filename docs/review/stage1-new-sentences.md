@@ -1,6 +1,6 @@
 # Scheduled profile checks: the new sentences
 
-3 December 2026. These are all the words the first stage of "Capture more, and on a schedule" would add to the app: 41 sentences, labels and buttons. Nothing with these words is built before you have seen them. Tell me the numbers you want changed (for example "S8: shorter"), or say that they are fine.
+3 December 2026. These are all the words the first stage of "Capture more, and on a schedule" would add to the app: 42 sentences, labels and buttons (S42 was added later on 3 December). Nothing with these words is built before you have seen them. Tell me the numbers you want changed (for example "S8: shorter"), or say that they are fine.
 
 Where they appear: S1 to S6 in the "Capture profile" form on the Capture screen; S7 to S28 in the new "Scheduled checks" list below it (S28 in the capture queue); S29 to S33 in "Add a profile"; S34 to S37 when something goes wrong (S36 is the notice shown on every screen); S38 to S41 are the pieces of the "what changed" line, for example "3 new videos, 1 removed, bio changed".
 
@@ -37,6 +37,7 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 - S24 next check held, run waiting: "Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on."
 - S25 next check held, busy: "Waiting for another download of this project to finish."
 - S26 next check held, read-only: "Waiting: the library cannot be changed right now."
+- S42 (added 3 December) next check held, the project's rules cannot be read: "Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on."
 - S27 next check due: "Due now"
 - S28 queue line: "Started by a scheduled check."
 

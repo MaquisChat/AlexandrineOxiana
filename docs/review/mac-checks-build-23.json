@@ -7,7 +7,7 @@
       "id": "sentences",
       "kind": "sentences",
       "title": "To read now: the new sentences for scheduled profile checks",
-      "intro": "These are all the words the first stage of scheduled profile checks would add to the app: 41 sentences, labels and buttons, in five groups. No screen with these words is built until you have answered. In them, {p} is the project's name, {date} a day such as “7 Dec”, {n} a number, and {reason} the app's own reason in its existing words (for example “Protocol expired on 1 December 2026”).",
+      "intro": "These are all the words the first stage of scheduled profile checks would add to the app: 42 sentences, labels and buttons, in five groups (S42 was added on 3 December, in the fourth group). No screen with these words is built until you have answered. In them, {p} is the project's name, {date} a day such as “7 Dec”, {n} a number, and {reason} the app's own reason in its existing words (for example “Protocol expired on 1 December 2026”).",
       "checks": [
         {
           "id": "sent-1",
@@ -215,7 +215,7 @@
         },
         {
           "id": "sent-4",
-          "title": "When something goes wrong (S34 to S37)",
+          "title": "When something goes wrong (S34 to S37, and S42)",
           "why": "S36 is the notice shown on every screen while a profile's last check was refused or failed.",
           "items": [
             {
@@ -237,6 +237,11 @@
               "n": "S37",
               "role": "a change not saved",
               "text": "\"This could not be saved.\""
+            },
+            {
+              "n": "S42",
+              "role": "added 3 December: next check waiting, the project's rules cannot be read",
+              "text": "\"Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on.\""
             }
           ],
           "options": [
