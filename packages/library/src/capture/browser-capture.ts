@@ -23,7 +23,7 @@ import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
-import { InvalidInputError } from "../repo/errors.js";
+import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { htmlStripWorkerUrl } from "../resources.js";
@@ -150,7 +150,18 @@ export async function captureBrowserPage(
   try {
     await fsp.mkdir(work, { recursive: true, mode: 0o700 });
     const files: Array<{ path: string; kind: string; ext: string; mime: string; label: string }> = [];
-    const put = async (p: string, data: Buffer | string) => fsp.writeFile(p, key ? await encryptBytes(key.key, key.keyId, data) : data, { mode: 0o600 });
+    const put = async (p: string, data: Buffer | string) => {
+      let bytes = data;
+      if (key) {
+        try {
+          bytes = await encryptBytes(key.key, key.keyId, data);
+        } catch (err) {
+          // A lock landing now wipes the key: answered as for a locked project, as link capture does (FR-700).
+          throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
+        }
+      }
+      await fsp.writeFile(p, bytes, { mode: 0o600 });
+    };
     if (png) {
       const p = join(work, "screenshot.png");
       await put(p, png);

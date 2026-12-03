@@ -22,6 +22,21 @@ import { activeTemp } from "../tmp-registry.js";
 import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
 
+/** Test seam: run once before the next sealing of a file (a lock landing mid-capture). */
+const sealSeam: { before?: () => Promise<void> } = {};
+vi.mock("../repo/io.js", async (orig) => {
+  const real = await orig<typeof import("../repo/io.js")>();
+  return {
+    ...real,
+    encryptBytes: async (...a: Parameters<typeof real.encryptBytes>) => {
+      const hook = sealSeam.before;
+      sealSeam.before = undefined;
+      await hook?.();
+      return real.encryptBytes(...a);
+    },
+  };
+});
+
 const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture]");
 const MARKER = "FR821-page-text-Zq7Wv3";
 const HTML = `<html><head><title>t</title></head><body><p>${MARKER}</p><script>var s = 1;</script></body></html>`;
@@ -35,6 +50,7 @@ beforeEach(async () => {
   kit = await makeKit("ao-browser-sealed-");
 });
 afterEach(async () => {
+  sealSeam.before = undefined;
   vi.restoreAllMocks();
   await kit.close();
 });
@@ -205,6 +221,19 @@ describe("FR-821: an encrypted project's page is sealed in the temporary folder"
     expect(create).not.toHaveBeenCalled();
     expect(ask).not.toHaveBeenCalled();
     expect(await walk(kit.lib.root)).toEqual(before);
+  });
+});
+
+describe("FR-821: a lock landing mid-capture", () => {
+  it("as the page's files are sealed: refused as for a locked project (PROJECT_LOCKED), nothing of the page in the clear, nothing left", async () => {
+    const p = await encrypted();
+    sealSeam.before = () => kit.repo.lockProject(p.id);
+    const seen: string[][] = [];
+    const create = watchCreate(seen);
+    await expect(captureBrowserPage(kit.repo, p.id, input)).rejects.toBeInstanceOf(ProjectLockedError);
+    expect(create).not.toHaveBeenCalled();
+    expect(await clearFiles()).toEqual([]);
+    expect(await workDirs()).toEqual([]);
   });
 });
 
