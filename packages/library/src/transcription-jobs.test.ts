@@ -97,6 +97,42 @@ describe("transcription as a job", () => {
     expect(await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec) })).toEqual([]);
   });
 
+  it("S3 (R486 c): two reruns of one pending job at once: the second is told the job is not its own, never that it failed; one run, stored once", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const down = await stubWorker(() => ({ status: "done" }), { closers });
+    await closers.pop()!();
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, { model: "small" }, { id });
+    await expect(new WorkerClient({ repo: kit.repo, worker: down, pollMs: 5 }).submit(p.id, job)).rejects.toBeInstanceOf(WorkerUnavailableError);
+    let submitted = 0;
+    const c = await client(async (j) => {
+      submitted++;
+      return transcribe(j);
+    });
+    // Both reruns pass the "running here now?" check before either has prepared its job: each waits in
+    // `prepare` until the other has reached it too, then both go on together.
+    let entered = 0;
+    let both!: () => void;
+    const together = new Promise<void>((r) => (both = r));
+    const ends: Array<{ claimed: boolean; error?: unknown }> = [];
+    const prepare = async (rec: Parameters<typeof transcriptionRerun>[1]) => {
+      if (++entered === 2) both();
+      await together;
+      const extras = await transcriptionRerun(kit.repo, rec);
+      return { ...extras, onEnd: (o: { claimed: boolean; error?: unknown }) => void ends.push({ claimed: o.claimed, ...(o.error !== undefined ? { error: o.error } : {}) }) };
+    };
+    const [a, b] = await Promise.all([c.resumePending(p.id, { prepare }), c.resumePending(p.id, { prepare })]);
+    expect(entered).toBe(2);
+    // One rerun ran it and stored it; the other was told it was not its own, with no error.
+    expect(ends.filter((e) => e.claimed)).toEqual([{ claimed: true }]);
+    expect(ends.filter((e) => !e.claimed)).toEqual([{ claimed: false }]);
+    expect([...a, ...b]).toEqual([{ id, projectId: p.id, result: expect.anything() }]);
+    expect(submitted).toBe(1);
+    expect((await transcriptionRecords(kit.repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["done"]);
+    expect(transcriptVersions(await kit.repo.getSource(p.id, sf.source.id))).toHaveLength(2);
+  });
+
   it("fix 1 I1: a transcription the rules forbid is refused when the job is built: audited once, nothing recorded", async () => {
     const p = await makeProject(kit, `${OPEN_GOV}processing:\n  transcription: []\n`);
     const sf = await audioSource(p);
@@ -127,7 +163,9 @@ describe("transcription as a job", () => {
   });
 
   for (const how of ["lock", "crash"] as const) {
-    it(`F-1: a ${how} between the two store writes, and a rerun whose words differ: every version's files come from one run`, async () => {
+    // FR-393 (R464 c): the two files are stored in one change, so there is no point between them any more; a
+    // ${how} at the store leaves neither, and the rerun leaves exactly one version of each file.
+    it(`F-1: a ${how} at the store, and a rerun whose words differ: one version of each file, every version's files from one run`, async () => {
       const p = await makeProject(kit, OPEN_GOV, true);
       const sf = await audioSource(p);
       const repo = kit.repo;
@@ -140,10 +178,10 @@ describe("transcription as a job", () => {
         await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n${first ? "NOTE flags: outside-speech\n\n" : ""}00:00:00.000 --> 00:00:02.000\n${text}\n`);
         return { status: "done", result: { output: job.body.output, meta: { model: "small", detectedLanguages: ["en"], flaggedCount: first ? 1 : 0 } } };
       };
-      const original = repo.addDerivedAsset.bind(repo);
+      const original = repo.addDerivedAssets.bind(repo);
       let calls = 0;
-      repo.addDerivedAsset = (async (...args: Parameters<typeof original>) => {
-        if (++calls === 2) {
+      repo.addDerivedAssets = (async (...args: Parameters<typeof original>) => {
+        if (++calls === 1) {
           if (how === "lock") repo.lockProject(p.id);
           else throw new JobInterruptedError(); // the process stops here: the journal still says running
         }
@@ -151,8 +189,9 @@ describe("transcription as a job", () => {
       }) as typeof original;
       const job = await transcriptionJob(repo, p.id, sf.source.id, { model: "small" }, { id: randomUUID() });
       await expect((await client(differing)).submit(p.id, job)).rejects.toThrow();
-      repo.addDerivedAsset = original;
+      repo.addDerivedAssets = original;
       if (how === "lock") await repo.unlockProject(p.id, "correct horse battery staple");
+      expect(transcriptVersions(await repo.getSource(p.id, sf.source.id))).toEqual([]); // neither file
       const out = await (await client(differing)).resumePending(p.id, { prepare: (rec) => transcriptionRerun(repo, rec) });
       expect(out.map((x) => x.error)).toEqual([undefined]);
       const versions = transcriptVersions(await repo.getSource(p.id, sf.source.id));
@@ -170,8 +209,8 @@ describe("transcription as a job", () => {
         }
         expect(texts.size).toBe(1); // never two runs' words in one version
       }
-      // The rerun's complete pair is a version of its own.
-      expect([...runsByTime.values()].some((files) => files.length === 2)).toBe(true);
+      // The rerun's complete pair is the one version: one WebVTT and one segments file.
+      expect(versions.map((v) => v.mime).sort()).toEqual(["application/json", "text/vtt"]);
     });
   }
 
@@ -193,5 +232,127 @@ describe("transcription as a job", () => {
     expect(extras?.input).toBe(join(kit.lib.root, ...sf.assets[0]!.path.split("/")));
     expect(extras?.output).toBe(join(kit.lib.root, ".tmp", `worker-${rec.id}`, "transcript"));
     expect(await transcriptionRerun(kit.repo, { ...rec, kind: "image.proxy" })).toBeUndefined();
+  });
+});
+
+/**
+ * R367 (FR-A8): an allowed transcription leaves one audit entry of its processing, written where the
+ * run is authorised, before anything it stores; once per run of the job (a rerun after a restart,
+ * an unlock or a crash continues the same run and adds none); a denial is audited as before.
+ */
+describe("R367: an allowed transcription is audited once, where it runs", () => {
+  const isProcess = (e: { action: string }) => e.action === "process";
+  /** A store of the job's output: a derived asset (not, say, the governance edit a test makes). */
+  const isDerive = (e: { action: string; details?: Record<string, unknown> }) => e.action === "store" && e.details?.op === "asset.derive";
+  const isStore = (e: { action: string; decision?: { result?: string }; details?: Record<string, unknown> }) => isDerive(e) && e.decision?.result !== "deny";
+  /** The entries of the processing and of its storing, in order. */
+  const ofJob = <E extends { action: string; details?: Record<string, unknown> }>(events: E[]) => events.filter((e) => isProcess(e) || isDerive(e));
+
+  it("allowed and stored: one `process` allow entry naming the job, the recording and the tool, before the one `store` entry of both files (FR-393); the chain verifies", async () => {
+    const p = await makeProject(kit);
+    const sf = await audioSource(p);
+    const before = (await auditEvents(kit, p)).length;
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, { model: "small" }, { id: randomUUID() });
+    await (await client()).submit(p.id, job);
+    const events = (await auditEvents(kit, p)).slice(before);
+    const processed = events.filter(isProcess);
+    expect(processed).toHaveLength(1);
+    expect(processed[0]).toMatchObject({
+      action: "process",
+      entity: { type: "asset", id: sf.assets[0]!.id },
+      decision: { result: "allow" },
+      details: { op: "worker.audio.transcribe", process: { op: "transcription", provider: "local" } },
+    });
+    // Nothing of the content: no path, no parameter, no word of the transcript.
+    expect(Object.keys(processed[0]!.details ?? {}).sort()).toEqual(["op", "process"]);
+    expect(events.map((e) => e.action)).toEqual(["process", "store"]);
+    expect(events.filter(isStore).every((e) => (e.details as { op?: string }).op === "asset.derive")).toBe(true);
+    expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  });
+
+  for (const how of ["lock", "crash"] as const) {
+    it(`allowed, then a ${how} before the store: the \`process\` entry is there and no \`store\`; the rerun adds no second \`process\` entry`, async () => {
+      const p = await makeProject(kit, OPEN_GOV, true);
+      const sf = await audioSource(p);
+      const repo = kit.repo;
+      const before = (await auditEvents(kit, p)).length;
+      const original = repo.addDerivedAssets.bind(repo);
+      repo.addDerivedAssets = (async (...args: Parameters<typeof original>) => {
+        if (how === "lock") repo.lockProject(p.id);
+        else throw new JobInterruptedError(); // the process stops here: the journal still says running
+        return original(...args);
+      }) as typeof original;
+      const job = await transcriptionJob(repo, p.id, sf.source.id, { model: "small" }, { id: randomUUID() });
+      await expect((await client()).submit(p.id, job)).rejects.toThrow();
+      repo.addDerivedAssets = original;
+      if (how === "lock") await repo.unlockProject(p.id, "correct horse battery staple");
+      let events = (await auditEvents(kit, p)).slice(before);
+      expect(events.filter(isProcess)).toHaveLength(1);
+      expect(events.filter(isDerive)).toEqual([]);
+      const out = await (await client()).resumePending(p.id, { prepare: (rec) => transcriptionRerun(repo, rec) });
+      expect(out.map((x) => x.error)).toEqual([undefined]);
+      events = (await auditEvents(kit, p)).slice(before);
+      expect(ofJob(events).map((e) => e.action)).toEqual(["process", "store"]);
+      expect((await repo.verifyAudit(p.id)).ok).toBe(true);
+    });
+  }
+
+  it("allowed, then refused at the store: the `process` entry is there, no allowed `store` entry", async () => {
+    const gov = OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: false\n  pseudonymizeFileNames: false");
+    const p = await makeProject(kit, gov);
+    const audio = await scratchFile(kit, "talk.mp3", Buffer.alloc(64, 1));
+    // An identifiable recording with no legal basis, accepted while the project does not ask for one.
+    const sf = await kit.repo.createSource(
+      p.id,
+      {
+        projectIds: [p.id], type: "audio" as never, title: { variants: [{ lang: "en", kind: "original", value: "Talk" }] }, creators: [], identifiers: {},
+        caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+      },
+      [{ path: audio, role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "consented" }, identifiable: true } },
+    );
+    const before = (await auditEvents(kit, p)).length;
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id: randomUUID() });
+    // While the worker runs, the project starts to require a legal basis: the store is refused.
+    const c = await client(async (j) => {
+      const cur = await kit.repo.getGovernance(p.id);
+      await kit.repo.setGovernance(p.id, gov.replace("requireLegalBasis: false", "requireLegalBasis: true"), { baseSha256: cur.sha256 });
+      return transcribe(j);
+    });
+    await expect(c.submit(p.id, job)).rejects.toBeInstanceOf(PolicyDeniedError);
+    const events = ofJob((await auditEvents(kit, p)).slice(before));
+    expect(events.filter(isProcess)).toEqual([expect.objectContaining({ decision: { result: "allow" }, entity: { type: "asset", id: sf.assets[0]!.id } })]);
+    expect(events.filter(isStore)).toEqual([]);
+    expect(events.map((e) => [e.action, e.decision?.result])).toEqual([["process", "allow"], ["store", "deny"]]);
+    expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  });
+
+  it("a rerun after a restart (the worker was unreachable): one `process` entry for the job, not one per resubmission", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const down = await stubWorker(() => ({ status: "done" }), { closers });
+    await closers.pop()!();
+    const before = (await auditEvents(kit, p)).length;
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, { model: "small" }, { id: randomUUID() });
+    await expect(new WorkerClient({ repo: kit.repo, worker: down, pollMs: 5 }).submit(p.id, job)).rejects.toBeInstanceOf(WorkerUnavailableError);
+    expect((await auditEvents(kit, p)).slice(before).filter(isProcess)).toHaveLength(1);
+    // Two resubmissions at the next launch: one of them runs it; neither audits it again.
+    const [a, b] = await Promise.all([
+      (await client()).resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec) }),
+      (await client()).resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec) }),
+    ]);
+    expect([...a, ...b].filter((x) => x.error === undefined)).toHaveLength(1);
+    const events = (await auditEvents(kit, p)).slice(before);
+    expect(ofJob(events).map((e) => e.action)).toEqual(["process", "store"]);
+  });
+
+  it("denied: as before, one deny (at the start), no allow entry, no job", async () => {
+    const p = await makeProject(kit, `${OPEN_GOV}processing:\n  transcription: []\n`);
+    const sf = await audioSource(p);
+    const before = (await auditEvents(kit, p)).length;
+    await expect(transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id: randomUUID() })).rejects.toBeInstanceOf(PolicyDeniedError);
+    const events = (await auditEvents(kit, p)).slice(before);
+    expect(events.map((e) => [e.action, e.decision?.result])).toEqual([["process", "deny"]]);
+    expect(await transcriptionRecords(kit.repo, p.id, sf.source.id)).toEqual([]);
   });
 });

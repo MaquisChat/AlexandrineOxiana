@@ -14,6 +14,14 @@
  * project is locked, when the library is closed or moved, and when the service stops; at most 16
  * are live (the 17th is refused, 429, until one ends: evicting one silently would stop a recording
  * that is playing). Ending a ticket also ends its streams in progress.
+ * A read that finds an encrypted file failing its check — its header or a chunk: changed outside the
+ * app, or damaged — cuts the stream (after the first byte nothing else can be sent) and marks the
+ * ticket, so its revoke answers `ended: "FILE_CHANGED"` and the player can say why it stopped
+ * (FR-217, FR-219, R467 M1). The mark outlives the ticket (a revoke in the route, the idle sweep)
+ * until it is read once, the ticket's lifetime is over, or MEDIA_TICKET_MARKS_MAX newer marks push
+ * it out; it holds the ticket's digest and why only, nothing of the file (R467 M2).
+ * The app's own destruction of raw data ends the tickets of the files it destroys before it
+ * overwrites them, and their revoke answers `ended: "FILE_DESTROYED"` instead (R467 M3).
  *
  * Who may load `/media/<ticket>` (decided here, checked in server.ts before any token logic):
  *  - Host must be ours (as for every route).
@@ -36,11 +44,13 @@
  * or in an error message (every message here is fixed text).
  */
 import { createHash, randomBytes } from "node:crypto";
-import { Transform } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { DecryptionError, EncryptionFormatError, KeyNotAvailableError, ProjectLockedError, isMediaMime, isPictureMime, openAssetContent, type AssetContent } from "@ao/library";
+import { DecryptionError, EncryptionFormatError, KeyNotAvailableError, ProjectLockedError, isMediaMime, isPictureMime, openAssetContent, type AssetContent, type StoredContent } from "@ao/library";
 import {
   MEDIA_TICKETS_MAX,
+  MEDIA_FILE_CHANGED,
+  MEDIA_FILE_DESTROYED,
   MEDIA_TICKET_IDLE_MS,
   MEDIA_TICKET_LIFETIME_MS,
   PICTURE_MAX_BYTES,
@@ -71,13 +81,25 @@ interface Ticket {
   lastUsed: number;
   /** Responses streaming now. */
   streams: Set<Stream>;
+  /** A read for it found the stored file changed outside the app (FR-217): said when it is revoked. */
+  fileChanged?: boolean;
+  /** The app destroyed its file (R467 M3): said when it is revoked, before any change. */
+  destroyed?: boolean;
 }
+
+/** Why an ended ticket's stream stopped, as its revoke says it. */
+type EndedWhy = "changed" | "destroyed";
+
+/** Marks of ended tickets kept at most (R467 M2): the oldest give way. */
+export const MEDIA_TICKET_MARKS_MAX = 2 * MEDIA_TICKETS_MAX;
 
 const digest = (ticket: string) => createHash("sha256").update(ticket, "utf8").digest("hex");
 
 /** The live media tickets (memory only). */
 export class MediaTickets {
   private readonly tickets = new Map<string, Ticket>();
+  /** Ended tickets whose file was found changed or destroyed: digest → why, and when the mark lapses (R467 M2). */
+  private readonly marks = new Map<string, { why: EndedWhy; until: number }>();
   private timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(private readonly now: () => number) {}
@@ -151,6 +173,39 @@ export class MediaTickets {
     return true;
   }
 
+  /**
+   * Ends `ticket` for its player (POST /media-tickets/revoke): whether it was live, and whether a
+   * read for it found the stored file changed — said once, also after the ticket ended (R467 M2).
+   */
+  revokeForPlayer(ticket: string): { revoked: boolean; why?: EndedWhy } {
+    this.sweep();
+    const key = digest(ticket);
+    const revoked = this.revoke(ticket);
+    const why = this.marks.get(key)?.why;
+    this.marks.delete(key);
+    return { revoked, ...(why ? { why } : {}) };
+  }
+
+  /**
+   * Ends the tickets of these assets because the app is destroying them (R467 M3), before any byte
+   * of them is overwritten. Gives their keys, to take the marks back if the destruction is refused.
+   */
+  endDestroyed(projectId: string, assetIds: ReadonlySet<string>): string[] {
+    const keys: string[] = [];
+    for (const [k, t] of this.tickets) {
+      if (t.projectId !== projectId || !assetIds.has(t.assetId)) continue;
+      t.destroyed = true;
+      this.end(k, t);
+      keys.push(k);
+    }
+    return keys;
+  }
+
+  /** The destruction was refused: those tickets ended, but not because their file was destroyed. */
+  forgetDestroyed(keys: readonly string[]): void {
+    for (const k of keys) if (this.marks.get(k)?.why === "destroyed") this.marks.delete(k);
+  }
+
   revokeProject(projectId: string): void {
     for (const [k, t] of this.tickets) if (t.projectId === projectId) this.end(k, t);
   }
@@ -166,6 +221,7 @@ export class MediaTickets {
    */
   sweep(): void {
     const now = this.now();
+    for (const [k, m] of this.marks) if (now >= m.until) this.marks.delete(k);
     for (const [k, t] of this.tickets) {
       const idle = now - t.lastUsed >= MEDIA_TICKET_IDLE_MS;
       if (idle || now - t.issuedAt >= MEDIA_TICKET_LIFETIME_MS) this.end(k, t);
@@ -180,6 +236,13 @@ export class MediaTickets {
 
   private end(key: string, t: Ticket): void {
     this.tickets.delete(key);
+    if ((t.destroyed || t.fileChanged) && this.now() < t.issuedAt + MEDIA_TICKET_LIFETIME_MS) {
+      this.marks.set(key, { why: t.destroyed ? "destroyed" : "changed", until: t.issuedAt + MEDIA_TICKET_LIFETIME_MS });
+      for (const k of this.marks.keys()) {
+        if (this.marks.size <= MEDIA_TICKET_MARKS_MAX) break;
+        this.marks.delete(k);
+      }
+    }
     for (const s of t.streams) {
       this.orphans.add(s);
       s.destroy(ticketEnded());
@@ -292,6 +355,51 @@ function contentHeaders(reply: FastifyReply, mime: string, length: number): void
     .header("Content-Security-Policy", "default-src 'none'; sandbox");
 }
 
+/** How much each guarded read takes (as the library's own stream does). */
+const SLICE = 64 * 1024;
+
+const closedMeanwhile = (): ApiError => new ApiError(409, "CONFLICT", "The library was closed while this file was being read.");
+
+/**
+ * `c` with every read checked by `ok` before and after it (so no byte read after a lock leaves),
+ * and its range stream made of those checked reads.
+ */
+export function guarded<T extends StoredContent>(c: T, ok: () => void): T {
+  const read = async (position: number, length: number): Promise<Buffer> => {
+    ok();
+    const b = await c.read(position, length);
+    ok();
+    return b;
+  };
+  return {
+    ...c,
+    read,
+    range(start, end) {
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= c.size) throw new RangeError("range outside the file");
+      async function* gen(): AsyncGenerator<Buffer> {
+        for (let at = start; at <= end; ) {
+          const n = Math.min(SLICE, end - at + 1);
+          yield await read(at, n);
+          at += n;
+        }
+      }
+      return Readable.from(gen(), { objectMode: false, highWaterMark: SLICE });
+    },
+    close: () => c.close(),
+  };
+}
+
+/**
+ * The check `guarded` makes around every read of a file served to the app (the reader's documents, the held file
+ * looked at, and pictures — FR-739): the same library still open, and the project still unlocked.
+ */
+export function readGuard(state: Ctx["state"], s: ReturnType<Ctx["state"]["requireSession"]>, projectId: string): () => void {
+  return () => {
+    if (state.session !== s) throw closedMeanwhile();
+    if (!s.repo.isUnlocked(projectId)) throw new ProjectLockedError(projectId);
+  };
+}
+
 export function registerMedia(app: FastifyInstance, ctx: Ctx & { pictureMaxBytes?: number; mediaBeforeSend?: () => Promise<void> }): void {
   const { state } = ctx;
   const tickets = state.media;
@@ -309,7 +417,8 @@ export function registerMedia(app: FastifyInstance, ctx: Ctx & { pictureMaxBytes
     const s = state.requireSession();
     const { projectId, sid, aid } = assetParams(req);
     if (!s.repo.listSourceIds(projectId).includes(sid)) throw notFound("That source");
-    const c = await openAssetContent(s.repo, projectId, sid, aid, (a) => isPictureMime(a.mime));
+    // FR-739: every read checked as the document routes check theirs, so a lock while the picture is sent cuts it.
+    const c = guarded(await openAssetContent(s.repo, projectId, sid, aid, (a) => isPictureMime(a.mime)), readGuard(state, s, projectId));
     if (c.size > pictureMax) {
       await c.close();
       throw new ApiError(413, "PAYLOAD_TOO_LARGE", "This picture is too large to show.");
@@ -335,7 +444,10 @@ export function registerMedia(app: FastifyInstance, ctx: Ctx & { pictureMaxBytes
     if (req.caller !== "ui") throw new ApiError(403, "FORBIDDEN", "Only the desktop app can do this.");
     const path = str(bodyAs<MediaTicketRevokeRequest>(req), "path", 128);
     if (!isMediaTicketPath(path)) throw badRequest('"path" must be a media address (/media/…).');
-    return { revoked: tickets.revoke(path.slice("/media/".length)) };
+    const ticket = path.slice("/media/".length);
+    // FR-219: the player learns by this code that its recording stopped because the file was changed outside the app.
+    const { revoked, why } = tickets.revokeForPlayer(ticket);
+    return { revoked, ...(why === "destroyed" ? { ended: MEDIA_FILE_DESTROYED } : why === "changed" ? { ended: MEDIA_FILE_CHANGED } : {}) };
   });
 
   // ---- the media route (no token: the ticket is the credential; checks in server.ts) ----
@@ -363,6 +475,8 @@ export function registerMedia(app: FastifyInstance, ctx: Ctx & { pictureMaxBytes
     try {
       c = await openAssetContent(s.repo, t.projectId, t.sourceId, t.assetId, (a) => isMediaMime(a.mime));
     } catch (err) {
+      // R467 M1: a header that fails its check is marked like a chunk that does.
+      if (err instanceof DecryptionError || err instanceof EncryptionFormatError) t.fileChanged = true;
       tickets.revoke(ticket);
       throw err;
     }
@@ -384,6 +498,10 @@ export function registerMedia(app: FastifyInstance, ctx: Ctx & { pictureMaxBytes
     return sendContent(req, reply, c, range, r ? 206 : 200, {
       track: (stream) => tickets.track(t, stream),
       sent: (n) => tickets.sentBytes(t, n),
+      // An encrypted chunk that fails its check: the file was changed (or damaged) outside the app (FR-217).
+      failed: (cause) => {
+        if (!t.destroyed && (cause instanceof DecryptionError || cause instanceof EncryptionFormatError)) t.fileChanged = true;
+      },
       // Between the first read and the first byte: the ticket must still be live and its project unlocked.
       check: () => {
         if (!tickets.isLive(ticket) || state.session !== s) throw ended();
@@ -418,20 +536,40 @@ const logFailure = (req: FastifyRequest, e: ApiError, when: "before the first by
   else req.log.warn({ code: e.code, when }, "a stored file could not be read for display");
 };
 
-interface SendHooks {
+export interface SendHooks {
   track?: (s: Stream) => () => void;
   sent?: (bytes: number) => void;
   check?: () => void;
   beforeSend?: () => Promise<void>;
+  /** A read of the file failed (before the first byte or while sending), with what it threw. */
+  failed?: (cause: unknown) => void;
 }
 
 /**
  * Streams `range` of `c` (nothing for an empty file). The first slice is read before any header
  * is set, so a damaged file or a lock answers with the service's error shape (R140 5). The file is
  * released when the response ends, however it ends (finished, aborted by the client, or ended by
- * a revocation, after which nothing more is sent).
+ * a revocation, after which nothing more is sent). The release is attached before anything can
+ * fire, and a connection the client closed before this was called (while the caller looked the
+ * file up and opened it) releases the file at once (Task R5 review I2).
  */
-async function sendContent(req: FastifyRequest, reply: FastifyReply, c: AssetContent, range: { start: number; end: number } | undefined, status: number, hooks: SendHooks): Promise<FastifyReply> {
+export async function sendContent(req: FastifyRequest, reply: FastifyReply, c: StoredContent, range: { start: number; end: number } | undefined, status: number, hooks: SendHooks): Promise<FastifyReply> {
+  let released = false;
+  /** What else ends with the response once it is streaming (set below). */
+  let alsoOnRelease = () => {};
+  const release = () => {
+    if (released) return;
+    released = true;
+    alsoOnRelease();
+    void c.close();
+  };
+  reply.raw.once("close", release);
+  // Gone already: its "close" has fired before the listener existed.
+  const gone = () => reply.raw.destroyed || req.raw.destroyed || req.raw.socket?.destroyed === true;
+  if (gone()) {
+    release();
+    return reply.send();
+  }
   if (!range) {
     contentHeaders(reply, c.mime, 0);
     await c.close();
@@ -444,9 +582,15 @@ async function sendContent(req: FastifyRequest, reply: FastifyReply, c: AssetCon
     hooks.check?.();
   } catch (err) {
     await c.close();
+    hooks.failed?.(err);
+    if (released) return reply.send(); // the client left during the read: nobody to answer
     const e = readFailure(err);
     logFailure(req, e, "before the first byte");
     throw e;
+  }
+  if (released || gone()) {
+    release();
+    return reply.send();
   }
   contentHeaders(reply, c.mime, length);
   reply.status(status);
@@ -470,18 +614,14 @@ async function sendContent(req: FastifyRequest, reply: FastifyReply, c: AssetCon
     else out.destroy(err);
   };
   const done = hooks.track?.({ destroy: (err?: Error) => stop(err instanceof ApiError ? err : ticketEnded()) }) ?? (() => {});
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
+  alsoOnRelease = () => {
     done();
     rest?.destroy();
     if (!out.destroyed) out.destroy();
-    void c.close();
   };
-  reply.raw.once("close", release);
   rest?.once("error", (err) => {
     if (stopped) return;
+    hooks.failed?.(err);
     const e = readFailure(err);
     logFailure(req, e, reply.raw.headersSent ? "while sending" : "before the first byte");
     stop(e);

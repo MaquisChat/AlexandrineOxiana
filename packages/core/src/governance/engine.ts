@@ -1,8 +1,24 @@
+import { blank } from "../blank.js";
 import type { Provenance } from "../model/source.js";
 import { effectivePolicy } from "./merge.js";
-import { ENCRYPTION_LEVELS, LOCATION_LEVELS, PROCESSING_OPS, RESIDENCY_KINDS, type GovernanceConfig, type ProcessingOp, type ResidencyKind } from "./schema.js";
+import { ACQUIRE_METHODS, ENCRYPTION_LEVELS, LOCATION_LEVELS, PROCESSING_OPS, RESIDENCY_KINDS, type GovernanceConfig, type ProcessingOp, type ResidencyKind } from "./schema.js";
 
-export type PolicyAction = "capture" | "process" | "store" | "sync" | "view" | "export" | "share" | "delete" | "move" | "backup" | "restore" | "set-aside" | "review-withdrawal";
+/** `close-change` (R509, FR-736): closing, as it is, an interrupted change whose undo can never complete; deletes nothing. */
+export type PolicyAction =
+  | "capture"
+  | "process"
+  | "store"
+  | "sync"
+  | "view"
+  | "export"
+  | "share"
+  | "delete"
+  | "move"
+  | "backup"
+  | "restore"
+  | "set-aside"
+  | "review-withdrawal"
+  | "close-change";
 
 export interface PolicyRequest {
   action: PolicyAction;
@@ -16,7 +32,8 @@ export interface PolicyRequest {
   /** `provider` is 'local' (on-device) or a vendor id. */
   process?: { op: ProcessingOp; provider: string };
   store?: { identifiable: boolean; hasLocation: boolean; legalBasis?: string };
-  move?: { destination: ResidencyKind; cloudFolderId?: string };
+  /** `uncertain`: the destination's kind could not be determined; this is one it may be (R473 M4). */
+  move?: { destination: ResidencyKind; cloudFolderId?: string; uncertain?: boolean };
   export?: { identifiable: boolean; hasLocation: boolean };
   /**
    * A full copy of the project written to `<Library>/Backups/`, i.e. where the library itself lives
@@ -93,6 +110,7 @@ function assertShape(p: GovernanceConfig): void {
   obj(p.processing, "processing");
   for (const op of PROCESSING_OPS) arr(p.processing[op], `processing.${op}`);
   arr(p.captureMethods, "captureMethods");
+  arr(p.acquireMethods, "acquireMethods");
   obj(p.protocol, "protocol");
   arr(p.protocol.platforms, "protocol.platforms");
   obj(p.identifiability, "identifiability");
@@ -163,8 +181,10 @@ function capture(p: GovernanceConfig, req: PolicyRequest, warnings: string[]): P
   const c = need(req.capture, "capture");
   const method = str(c.method, "capture.method");
   if (c.platform !== undefined) str(c.platform, "capture.platform");
-  if (!(p.captureMethods as string[]).includes(method)) return deny(`Capture method ${method} is not enabled for this project`, warnings);
-  if (p.protocol.requireBeforeCapture && !p.protocol.number) {
+  // Each family has its own list: the three ways of acquiring answer to acquireMethods only, every other name to captureMethods only.
+  const list = (ACQUIRE_METHODS as readonly string[]).includes(method) ? p.acquireMethods : p.captureMethods;
+  if (!(list as string[]).includes(method)) return deny(`Capture method ${method} is not enabled for this project`, warnings);
+  if (p.protocol.requireBeforeCapture && blank(p.protocol.number)) {
     return deny("An approved protocol number is required before capture", warnings);
   }
   const today = localDate(req.now, req.tz ?? "UTC");
@@ -212,7 +232,7 @@ function store(p: GovernanceConfig, req: PolicyRequest, warnings: string[]): Pol
     if (!conditions.some((c) => c.type === "encrypt")) conditions.push({ type: "encrypt" });
     conditions.push({ type: "location", mode: p.sharing.locationMetadata });
   }
-  if (s.identifiable && p.consent.requireLegalBasis && !s.legalBasis) {
+  if (s.identifiable && p.consent.requireLegalBasis && blank(s.legalBasis)) {
     return deny("Record a legal basis for identifiable data before storing it", warnings);
   }
   return withConditions(conditions, warnings);
@@ -235,18 +255,18 @@ function exportData(p: GovernanceConfig, req: PolicyRequest, warnings: string[])
 function setAside(req: PolicyRequest, warnings: string[]): PolicyDecision {
   const s = need(req.setAside, "setAside");
   str(s.reason, "setAside.reason");
-  if (s.reason.trim() === "") return deny("A reason is required to set this aside", warnings);
+  if (blank(s.reason)) return deny("A reason is required to set this aside", warnings);
   return allow(warnings);
 }
 
 /**
  * Recording that a source flagged by a consent withdrawal was reviewed (R176 2, following R157):
- * allowed in every profile, but only with a reason that is not empty once trimmed.
+ * allowed in every profile, but only with a reason that is not blank (`blank`, R391 c).
  */
 function reviewWithdrawal(req: PolicyRequest, warnings: string[]): PolicyDecision {
   const s = need(req.reviewWithdrawal, "reviewWithdrawal");
   str(s.reason, "reviewWithdrawal.reason");
-  if (s.reason.trim() === "") return deny("A reason is required to record that this source was reviewed after the withdrawal", warnings);
+  if (blank(s.reason)) return deny("A reason is required to record that this source was reviewed after the withdrawal", warnings);
   return allow(warnings);
 }
 
@@ -266,12 +286,17 @@ function residencyProblem(p: GovernanceConfig, destination: string, cloudFolderI
 }
 
 function move(p: GovernanceConfig, req: PolicyRequest, warnings: string[]): PolicyDecision {
-  const { destination, cloudFolderId } = need(req.move, "move");
+  const { destination, cloudFolderId, uncertain } = need(req.move, "move");
   str(destination, "move.destination");
   if (cloudFolderId !== undefined) str(cloudFolderId, "move.cloudFolderId");
+  const guessed = uncertain === undefined ? false : bool(uncertain, "move.uncertain");
   const problem = residencyProblem(p, destination, cloudFolderId);
-  if (problem === "kind") return deny(`Destination ${destination} is not permitted for project ${req.projectId}`, warnings);
-  if (problem === "folder") return deny(`Cloud folder ${cloudFolderId ?? "(unspecified)"} is not on this project's approved list`, warnings);
+  // The move screen shows the project's name beside the reason, so it names neither the
+  // project's id, nor an internal kind of storage, nor a cloud folder's id (FR-030); a kind
+  // that was only guessed is said as one the new place may be (R473 M4).
+  if (problem !== null && guessed) return deny(`The library's new place may be ${storageWords(destination)}; this project's rules do not allow its data there.`, warnings);
+  if (problem === "kind") return deny(`The library would be moved to ${storageWords(destination)}; this project's rules do not allow its data there.`, warnings);
+  if (problem === "folder") return deny("The library would be moved to a cloud-synced folder that is not on this project's list of approved cloud folders.", warnings);
   return allow(warnings);
 }
 
@@ -415,6 +440,7 @@ function run(cfg: GovernanceConfig, req: PolicyRequest): PolicyDecision {
     case "delete":
     case "view":
     case "share":
+    case "close-change":
       return allow(warnings);
     default:
       throw new Error(`unknown action "${String((req as { action?: unknown }).action)}"`);

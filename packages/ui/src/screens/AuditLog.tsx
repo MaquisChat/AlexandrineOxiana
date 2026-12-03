@@ -11,7 +11,11 @@
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { AttentionMarkView, AuditCheck, AuditEvent, AuditPage, GovernanceApi, LibraryAuditPage } from "../api/governance";
+import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { DialogShell } from "../components/ReasonDialog";
+import { useLatestRead } from "../components/leaveSignals";
+import { usePageRead } from "../components/PageReads";
+import { TryAgain } from "../components/TryAgain";
 import { UserText } from "../components/UserText";
 import "./GovernanceScreens.css";
 
@@ -191,13 +195,39 @@ function MarkSummary({ mark }: { mark: unknown }) {
   }
 }
 
+/** The operations whose entry carries a reason the researcher typed (R362 b). */
+const REASON_OPS = new Set(["attention.set-aside", "project.governance", "consent.document-detach", "review.withdrawal-reviewed"]);
+
+/**
+ * The reason, as the service reads it (R362 b): the text (through UserText), or, for an encrypted project's sealed
+ * reason it cannot show, its plain sentence. Without a reading (an older service), the reason as audited.
+ */
+function ReasonText({ e }: { e: AuditEvent }) {
+  const r = e.reasonShown;
+  if (r) return r.state === "text" ? <UserText>{r.text}</UserText> : <UserText>{r.message}</UserText>;
+  return <UserText>{String(e.details?.reason ?? "")}</UserText>;
+}
+
 /** For a set-aside event: which mark and the reason (who and when are the row's own columns). */
 function SetAsideDetails({ e }: { e: AuditEvent }) {
   if (e.details?.op !== "attention.set-aside") return null;
   return (
     <>
       {" "}
-      — <MarkSummary mark={e.details.mark} />. Reason: <UserText>{String(e.details.reason ?? "")}</UserText>
+      — <MarkSummary mark={e.details.mark} />. Reason: <ReasonText e={e} />
+    </>
+  );
+}
+
+/** For the other operations that carry a reason: the reason. */
+function OtherReason({ e }: { e: AuditEvent }) {
+  const op = e.details?.op;
+  if (typeof op !== "string" || op === "attention.set-aside" || !REASON_OPS.has(op)) return null;
+  if (!e.reasonShown && typeof e.details?.reason !== "string") return null;
+  return (
+    <>
+      {" "}
+      — Reason: <ReasonText e={e} />
     </>
   );
 }
@@ -211,7 +241,11 @@ function NeedsAttention({ api, projectId, onChanged }: { api: GovernanceApi; pro
   const [focusHeading, setFocusHeading] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   const alive = useRef(true);
-  useEffect(() => () => void (alive.current = false), []);
+  // Set again at mount: under strict mode (mount, clean-up, mount) nothing read afterwards would be shown (FR-762).
+  useEffect(() => {
+    alive.current = true;
+    return () => void (alive.current = false);
+  }, []);
   /** The project whose answers are current: an answer for another one is dropped (N8). */
   const current = useRef(projectId);
   current.current = projectId;
@@ -334,7 +368,11 @@ function LibraryAudit({ api }: { api: GovernanceApi }) {
   const loadingRef = useRef(false);
   const checkingRef = useRef(false);
   const alive = useRef(true);
-  useEffect(() => () => void (alive.current = false), []);
+  // Set again at mount: under strict mode (mount, clean-up, mount) nothing read afterwards would be shown (FR-762).
+  useEffect(() => {
+    alive.current = true;
+    return () => void (alive.current = false);
+  }, []);
   const show = async () => {
     if (loadingRef.current) return;
     loadingRef.current = true;
@@ -423,26 +461,59 @@ function LibraryAudit({ api }: { api: GovernanceApi }) {
   );
 }
 
-export function AuditLog({ api, projectId, pageSize = 100 }: { api: GovernanceApi; projectId: string; pageSize?: number }) {
+/** `firstReadMs` (FR-756, R579): how long a page of the log is waited for before the read is given up (smaller in tests). */
+export function AuditLog({ api, projectId, pageSize = 100, firstReadMs = FIRST_READ_TIMEOUT_MS }: { api: GovernanceApi; projectId: string; pageSize?: number; firstReadMs?: number }) {
   const [cursors, setCursors] = useState<Array<number | undefined>>([undefined]);
   const [page, setPage] = useState<AuditPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [check, setCheck] = useState<AuditCheck | null>(null);
   const [checking, setChecking] = useState(false);
+  /**
+   * FR-756: the log's last read got no answer (none in time, or the service could not be reached): its sentence, with
+   * "Try again". Kept apart from `error` (R605 M5): a re-read after an act, given up, never replaces the screen's message.
+   */
+  const [unanswered, setUnanswered] = useState<string | null>(null);
+  /** FR-756's remainder (R601 b): a read of the log's page is out: "Reading the audit log…" is said meanwhile. */
+  const [reading, setReading] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const before = cursors[cursors.length - 1];
   const ids = useId();
 
+  /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
+  const reads = useLatestRead();
   const load = useCallback(async () => {
+    const outer = reads.begin();
+    setReading(true);
     try {
-      setPage(await api.audit(projectId, { limit: pageSize, ...(before !== undefined ? { before } : {}) }));
+      // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
+      const p = await readWithin((signal) => api.audit(projectId, { limit: pageSize, ...(before !== undefined ? { before } : {}), signal }), firstReadMs, outer);
+      if (!reads.settled(outer)) return;
+      setReading(false);
+      setPage(p);
       setError(null);
+      setUnanswered(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "The audit log could not be read.");
+      if (!reads.settled(outer)) return;
+      setReading(false);
+      if (isUnreachable(err)) setUnanswered((err as Error).message);
+      else {
+        setUnanswered(null);
+        setError(err instanceof Error ? err.message : "The audit log could not be read.");
+      }
     }
-  }, [api, projectId, pageSize, before]);
+  }, [api, projectId, pageSize, before, firstReadMs, reads]);
   useEffect(() => {
     void load();
   }, [load]);
+  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
+  const { yields, retryAll } = usePageRead("audit", {
+    sentence: unanswered ?? undefined,
+    out: reads.out,
+    retry: () => {
+      setUnanswered(null);
+      void load();
+    },
+  });
 
   const verify = async () => {
     setChecking(true);
@@ -460,7 +531,9 @@ export function AuditLog({ api, projectId, pageSize = 100 }: { api: GovernanceAp
   const oldest = events[events.length - 1]?.seq;
   return (
     <main className="ao-screen">
-      <h1>Audit log</h1>
+      <h1 ref={headingRef} tabIndex={-1}>
+        Audit log
+      </h1>
       <div className="ao-actions">
         <button type="button" onClick={() => void verify()} disabled={checking}>
           Verify integrity
@@ -478,6 +551,13 @@ export function AuditLog({ api, projectId, pageSize = 100 }: { api: GovernanceAp
           {error}
         </p>
       ) : null}
+      {unanswered && !yields ? (
+        <p role="alert" className="ao-warning">
+          {unanswered}
+        </p>
+      ) : null}
+      {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+      {reading && !unanswered && <p role="status">Reading the audit log…</p>}
       <NeedsAttention api={api} projectId={projectId} onChanged={() => void load()} />
       {page ? (
         <>
@@ -509,6 +589,7 @@ export function AuditLog({ api, projectId, pageSize = 100 }: { api: GovernanceAp
                   <td>
                     <UserText>{whatOf(e)}</UserText>
                     <SetAsideDetails e={e} />
+                    <OtherReason e={e} />
                   </td>
                   <td className={e.decision?.result === "deny" ? "ao-deny" : undefined}>
                     <Decision e={e} />

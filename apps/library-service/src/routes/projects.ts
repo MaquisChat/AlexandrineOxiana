@@ -149,13 +149,24 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
   app.post("/projects/:id/unlock", async (req) => {
     const s = state.requireSession();
     const id = projectParam(ctx, req);
+    // R443 a: the count of locks is noted as the request arrives, before it waits its turn behind another attempt,
+    // so a lock asked while it waits overtakes it too.
+    const lockAsks = s.repo.lockAsksOf(id);
     const secret = str(bodyOf(req), "secret", 1024);
-    await limit.guard(id, () => s.repo.unlockProject(id, secret));
+    // An unlock a lock overtakes rejects as locked (R435 a): 423, and nothing below is resumed.
+    await limit.guard(id, () => s.repo.unlockProject(id, secret, lockAsks));
     // Work that waited for the key: viewing proxies, OCR and worker jobs of this project (R142), and its daily backup (R99 I7).
     state.resumeProject(s, id, { workerJobs: true });
+    // Its transcription list carries on by itself (whole channels, R669: nothing leaves the Mac); downloads do not.
+    state.transcriptionList.kick(s, id);
+    state.resumeFind(s, id); // Find and acquire (Task F5): its queue goes on (the runner waits for the index itself)
     state.startWork("backup", async () => {
       await state.runScheduledBackups(id);
     });
+    // Decision 31 (c), R566 (4): a locked project's left-out lookups waited for its unlock; the automatic pass runs now,
+    // after the holds its entries keep are carried to the lookup client (R600 I1).
+    await state.carryLookUpHolds(s, [id]);
+    state.startLookUpAgain([id]);
     state.publishState();
     return { unlocked: true };
   });
@@ -163,7 +174,11 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
   app.post("/projects/:id/lock", async (req) => {
     const s = state.requireSession();
     const id = projectParam(ctx, req);
-    s.repo.lockProject(id);
+    // Find and acquire (Task F5) stops for an encrypted project BEFORE its key is dropped: nothing more is written.
+    if (s.repo.getProject(id).encryption.enabled) state.stopFind(s, id);
+    // R386 b: the project counts as locked for every read and every new change from here on (the list says so
+    // too); the key itself is wiped when the change being saved, if any, ends (R379): the answer does not wait.
+    s.repo.lockProject(id).catch(() => {});
     // Its recordings stop playing: media tickets end with the key (R135 2).
     state.media.revokeProject(id);
     // Nothing looked up for an encrypted project stays in memory once it is locked (R30, R50),
@@ -172,7 +187,13 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     s.http.purgeSensitive();
     if (s.repo.getProject(id).encryption.enabled) {
       state.endCaptures(id, "lock");
+      // Its download runs too, the one downloading and those waiting their turn: cut and forgotten, nothing
+      // more written or published; after the unlock they are shown interrupted, with Resume downloads (R669).
+      state.downloads.stopProject(id, "lock");
       state.transcriptions.forgetProject(id); // what it was transcribing too (Task 62 R1-2); its journal keeps the run
+      // Its transcription list's loop ends at once; the transcription in hand runs again at the unlock (R142).
+      state.transcriptionList.stopProject(id);
+      state.updateKeepAwake();
     }
     state.publishState();
     return { unlocked: false };
@@ -206,7 +227,8 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     const s = state.requireWritable();
     const id = projectParam(ctx, req);
     try {
-      const r = await backupProject(s.repo, id);
+      // R551 I2: a close that begins meanwhile cancels it (409 LIBRARY_CLOSED, its own sentence; nothing recorded).
+      const r = await backupProject(s.repo, id, { signal: s.closing.signal });
       return { backup: { file: basename(r.path), sha256: r.sha256, bytes: r.bytes, pruned: r.pruned, warnings: r.warnings } };
     } finally {
       state.publishState(); // `backup-failed` set or cleared

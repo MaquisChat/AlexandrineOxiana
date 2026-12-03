@@ -17,4 +17,15 @@ export * from "./capture.js";
 export * from "./errors.js";
 export * from "./settings-reset.js";
 export * from "./device-notices.js";
-
+export * from "./annotations.js";
+export * from "./documents.js";
+export * from "./watched-folders.js";
+export * from "./find.js";
+export * from "./zotero-sync.js";
+export * from "./search-settings.js";
+export * from "./governance.js";
+export * from "./destruction.js";
+export * from "./library-place.js";
+export * from "./interrupted-changes.js";
+export * from "./library-move.js";
+export * from "./background.js";

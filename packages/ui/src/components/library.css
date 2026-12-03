@@ -51,6 +51,16 @@
   margin: var(--space-1) 0 var(--space-2);
 }
 
+/* R447: the suggested folder and the free room, under "Library folder" on "Choose a library". */
+.ao-library-place p {
+  margin: 0 0 var(--space-1);
+}
+
+/* R449 e: the room's line keeps one line's height, empty or not, so the form below never moves. */
+.ao-library-room {
+  min-height: calc(var(--line-spacing) * 1em);
+}
+
 .ao-pane-title {
   font-size: 1rem;
   margin: var(--space-3) 0 var(--space-1);
@@ -433,9 +443,24 @@ button:disabled,
 }
 
 .ao-tree__twisty {
+  position: relative;
   display: inline-block;
   width: 1em;
   margin-inline-end: var(--space-1);
+  cursor: pointer;
+}
+
+/* The clickable area is at least 24 by 24 CSS pixels (WCAG 2.2, 2.5.8; FR-162), centred on the
+   glyph; it is placed absolutely, so the twisty's own box and the row's layout do not change.
+   `left` with the translate centres it whatever the text direction. */
+.ao-tree__twisty::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 50%;
+  left: 50%;
+  inline-size: 24px;
+  block-size: 24px;
+  transform: translate(-50%, -50%);
 }
 
 /* ---- interrupted changes (R27) ---- */

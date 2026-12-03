@@ -1,7 +1,7 @@
 /** OpenAlex: `https://api.openalex.org/works/doi:{doi}` and title search. */
 import { biblioOf, type SourceType } from "@ao/core";
 import { clean, normalizeDate, parseName } from "../extract/names.js";
-import { isSensitive, type LookupContext, type LookupResult } from "./context.js";
+import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 import { cleanBiblio, encodeDoi } from "./crossref.js";
 
 interface OpenAlexWork {
@@ -50,7 +50,8 @@ export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
     ...cleanBiblio(biblioOf({ volume: b?.volume, issue: b?.issue, page })),
     ...(source?.display_name ? { container: clean(source.display_name) } : {}),
     ...(source?.host_organization_name ? { publisher: clean(source.host_organization_name) } : {}),
-    type: TYPES[w.type ?? ""] ?? "other",
+    // An own property only: a kind such as "constructor" or "__proto__" is "other" (R271 M1).
+    type: typeof w.type === "string" && Object.hasOwn(TYPES, w.type) ? TYPES[w.type]! : "other",
     identifiers: doi ? { doi } : {},
     provider: "openalex",
   };
@@ -60,7 +61,7 @@ export async function openAlexWork(doi: string, ctx: LookupContext): Promise<Loo
   const w = await ctx.http.getJson<OpenAlexWork>(`https://api.openalex.org/works/doi:${encodeDoi(doi)}`, {
     cacheKey: `openalex:doi:${doi}`,
     ttlDays: 30,
-    sensitive: isSensitive(ctx),
+    ...requestRules(ctx),
   });
   return w ? mapOpenAlex(w) : null;
 }
@@ -72,7 +73,7 @@ export async function openAlexSearch(title: string, creator: string | undefined,
   const res = await ctx.http.getJson<{ results?: OpenAlexWork[] }>(url, {
     cacheKey: `openalex:search:${q.toLowerCase()}`,
     ttlDays: 30,
-    sensitive: isSensitive(ctx),
+    ...requestRules(ctx),
   });
   return (res?.results ?? []).map(mapOpenAlex).filter((r): r is LookupResult => r !== null);
 }

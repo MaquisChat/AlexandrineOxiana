@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { CREDENTIAL_QUERY_KEYS, GENERIC_FAMILIES, MEDIA_TICKET_PATH, isMediaTicketPath, inferGenericFamily, isCredentialQueryKey, isGenericFamily, isUsableFontFamily, splitFontFamilies, isZoteroApiKeyShape, sniffFontFormat, USER_FONT_MIME, isUserFontId, reservedFontName, CSS_WIDE_KEYWORDS, GENERIC_FONT_KEYWORDS, BUNDLED_FONT_FAMILIES, reviewGroup } from "./index.js";
+import { CREDENTIAL_QUERY_KEYS, GENERIC_FAMILIES, MEDIA_TICKET_PATH, isMediaTicketPath, inferGenericFamily, isCredentialQueryKey, isGenericFamily, isUsableFontFamily, splitFontFamilies, isZoteroApiKeyShape, sniffFontFormat, USER_FONT_MIME, isUserFontId, reservedFontName, CSS_WIDE_KEYWORDS, GENERIC_FONT_KEYWORDS, BUNDLED_FONT_FAMILIES, reviewGroup, HELD_FILE_WHY_TEXT, HELD_FILE_REVIEW_TEXT, HELD_FILE_LOOKS_RIGHT_TEXT, heldFileReviewText, FIND_REASON_TEXT, HELD_FILE_DECISIONS, DEVICE_NOTICE_KINDS, isDeviceNoticeKind, editsNotCheckedText } from "./index.js";
 
 describe("@ao/shared", () => {
+  it("FR-106 (R473 M6): the count of possible edits that could not be checked, said one way", () => {
+    expect(editsNotCheckedText(1)).toBe("1 possible edit could not be checked. Capture the profile again later to check it.");
+    expect(editsNotCheckedText(2)).toBe("2 possible edits could not be checked. Capture the profile again later to check them.");
+  });
+
   it("credential query keys (R96/R98), any case", () => {
     expect([...CREDENTIAL_QUERY_KEYS].sort()).toEqual(["access_token", "api_key", "apikey", "auth", "authorization", "bearer", "code", "key", "passphrase", "password", "secret", "token"]);
     expect(isCredentialQueryKey("Access_Token")).toBe(true);
@@ -99,5 +104,33 @@ describe("font names a researcher's own file cannot take (Task 57 M5): one list"
     // Verification entries by their cause (R176 3: recorded, or read by the library's reviewCauseOf), never by their fields.
     expect(reviewGroup({ kind: "verification", cause: { kind: "capture-conflict" } })).toBe("capture");
     expect(reviewGroup({ kind: "verification", cause: { kind: "consent-withdrawal", consentIds: ["c1"] } })).toBe("withdrawal");
+    // F11 (R277): a file found for a record that did not clearly match it.
+    expect(reviewGroup({ kind: "verification", cause: { kind: "acquired-file-mismatch", findEntryId: "e1" } })).toBe("found-file");
+  });
+
+  it("a held file's reasons each have one plain sentence (F11, R277 d)", () => {
+    expect(Object.keys(HELD_FILE_WHY_TEXT).sort()).toEqual(["looks-right", "no-text", "other-doi", "other-kind", "other-version", "title-absent"]);
+    for (const t of Object.values(HELD_FILE_WHY_TEXT)) expect(t).toMatch(/^[A-Z].*\.$/);
+    expect(HELD_FILE_REVIEW_TEXT).toBe("A file was found for this record, but it did not clearly match.");
+    // R296 b: a file the check found to look right waits all the same; its review entry and its reason say so.
+    expect(HELD_FILE_LOOKS_RIGHT_TEXT).toBe("A file was found for this record. It looks like the right file: its first page shows the record's title with the author directly below.");
+    expect(HELD_FILE_WHY_TEXT["looks-right"]).toBe("This looks like the right file. Check it, then use it.");
+    // Each held file's reason is the find queue's sentence for the same code, declared once.
+    for (const [why, t] of Object.entries(HELD_FILE_WHY_TEXT)) expect(t).toBe(FIND_REASON_TEXT[`file-${why}` as keyof typeof FIND_REASON_TEXT]);
+    expect(heldFileReviewText("looks-right")).toBe(HELD_FILE_LOOKS_RIGHT_TEXT);
+    for (const why of ["other-doi", "title-absent", "no-text", "other-version", "other-kind"] as const) expect(heldFileReviewText(why)).toBe(HELD_FILE_REVIEW_TEXT);
+    expect(HELD_FILE_DECISIONS).toEqual(["attach", "discard"]);
+  });
+});
+
+describe("device notices (R242): the Zotero sync settings notice is one of the closed list", () => {
+  it("isDeviceNoticeKind knows zotero-sync-settings-set-aside, and still refuses an unknown kind", () => {
+    expect(DEVICE_NOTICE_KINDS).toContain("zotero-sync-settings-set-aside");
+    expect(isDeviceNoticeKind("zotero-sync-settings-set-aside")).toBe(true);
+    expect(isDeviceNoticeKind("zotero-sync-history-set-aside")).toBe(false);
+  });
+
+  it("R244 M7: and the notice for sync settings written by a newer version", () => {
+    expect(isDeviceNoticeKind("zotero-sync-settings-newer")).toBe(true);
   });
 });

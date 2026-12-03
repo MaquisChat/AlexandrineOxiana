@@ -1,6 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
 import { AuditLog } from "./AuditLog";
@@ -317,6 +318,34 @@ describe("N3, N8: set-asides in the project's log; stale answers and double clic
     expect(row.textContent).toMatch(/Reason: Recorded on paper/);
   });
 
+  it("R362 b: a sealed reason is shown as the service reads it: the text while unlocked, a sentence while locked or when it cannot be shown; never the SHA-256", async () => {
+    const sha = "a".repeat(64);
+    const sealed = { reasonGiven: true, reasonSha256: sha };
+    server.use(
+      http.get(url(`/projects/${PID}/audit`), () =>
+        HttpResponse.json({
+          events: [
+            { ...ev(4), action: "store", entity: { type: "project", id: PID }, details: { op: "project.governance", ...sealed }, reasonShown: { state: "text", text: "IRB amendment 7" } },
+            { ...ev(3), action: "set-aside", entity: { type: "project", id: PID }, decision: { result: "allow" }, details: { op: "attention.set-aside", ...sealed, mark: { kind: "unrecognised", name: "x.json", entry: "file" } }, reasonShown: { state: "locked", message: "A reason was given. It can be read when the project is unlocked." } },
+            { ...ev(2), action: "store", entity: { type: "consent", id: "c" }, details: { op: "consent.document-detach", ...sealed }, reasonShown: { state: "mismatch", message: "A reason was given, but the text kept for it does not match what the audit log recorded, so it is not shown." } },
+            { ...ev(1), action: "store", entity: { type: "consent", id: "c" }, details: { op: "consent.document-detach", reason: "wrong form" } },
+          ],
+          total: 4,
+        }),
+      ),
+    );
+    render(<AuditLog api={makeApi()} projectId={PID} />);
+    const table = await screen.findByRole("table", { name: "Audit events" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows[0]!.textContent).toMatch(/Reason: IRB amendment 7/);
+    expect(rows[1]!.textContent).toMatch(/A mark was set aside/);
+    expect(rows[1]!.textContent).toMatch(/Reason: A reason was given\. It can be read when the project is unlocked\./);
+    expect(rows[2]!.textContent).toMatch(/does not match what the audit log recorded/);
+    // A reason audited as typed (a project that is not encrypted) is shown as before.
+    expect(rows[3]!.textContent).toMatch(/Reason: wrong form/);
+    expect(table.textContent).not.toContain(sha);
+  });
+
   it("N8: the library's verify button sends one request on a double click", async () => {
     serveAudit(0);
     let calls = 0;
@@ -370,5 +399,38 @@ describe("N3, N8: set-asides in the project's log; stale answers and double clic
     await new Promise((r) => setTimeout(r, 150));
     expect(screen.queryByText(/library\.relink/)).toBeNull();
     expect(screen.getByText(/Nothing needs attention/)).toBeTruthy();
+  });
+});
+
+describe("FR-762: under strict mode (mounted, cleaned up, mounted again) the screen still shows what it reads", () => {
+  it("Needs attention shows its list", async () => {
+    serveAudit(0);
+    render(
+      <StrictMode>
+        <AuditLog api={makeApi()} projectId={PID} />
+      </StrictMode>,
+    );
+    const region = await screen.findByRole("region", { name: "Needs attention" });
+    expect(await within(region).findByText(/Nothing needs attention/)).toBeTruthy();
+  });
+
+  it("the library's audit log and its check are shown", async () => {
+    serveAudit(0);
+    server.use(
+      http.get(url("/libraries/audit"), () =>
+        HttpResponse.json({ events: [{ seq: 1, at: "2026-11-09T10:00:00.000Z", actor: "ana", device: "dev-A", action: "store", decision: { result: "deny", reason: "Governance requires encryption at rest" }, details: { op: "project.create", name: "Field diary", encrypted: false } }], total: 1 }),
+      ),
+      http.get(url("/libraries/audit/verify"), () => HttpResponse.json({ ok: true, events: 1, anchored: true, alteredAt: [] })),
+    );
+    const user = userEvent.setup();
+    render(
+      <StrictMode>
+        <AuditLog api={makeApi()} projectId={PID} />
+      </StrictMode>,
+    );
+    await user.click(await screen.findByRole("button", { name: "Show the library's audit log" }));
+    expect(await screen.findByRole("table", { name: "Library audit events" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Verify the library's audit log" }));
+    expect(await screen.findByText(/1 events? — hash chain intact/)).toBeTruthy();
   });
 });

@@ -7,14 +7,36 @@
  * time). Saving sends the version the edit was made from (R99); a 409 means the file changed
  * elsewhere: the edits stay and the person can reload. Violations the service reports are shown on
  * the card of their control. Also: protocol approval documents and the retention list.
+ *
+ * The cards are read with a lenient reader (so a broken file can still be corrected here); whether
+ * the policy engine can read the rules is the service's to say (R379 FR-A18, R58): when it cannot,
+ * an alert says that every capture, import, change and export is refused and lists the problems;
+ * readable rules with notes show them. Both are re-read after a save.
+ *
+ * Whole channels (Task 9): the section "Automatic transcription" holds the project's switch "Transcribe captured audio
+ * and video automatically" (GET/PUT /projects/:id/automation, saved at once and apart from governance.yaml), off with
+ * the screen's reason on a locked project or a read-only library. On a locked project the section is not shown and nothing
+ * is read for it (R686: a box drawn without its value could show a wrong one); unlocked, it appears and reads as usual.
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
+import { AUTOMATION_TEXT, GOVERNANCE_UNREADABLE_TEXT, backupsStatusText, GOVERNANCE_WARNINGS_TEXT, type GovernanceReadability } from "@ao/shared";
+import type { BackgroundApi } from "../api/background";
 import { ApiClientError } from "../api/client";
+import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
+import { errorText } from "../api/library";
 import type { DestructionCertificate, GovernanceApi, Profile, ProtocolDocument, ProtocolDocumentResult, RetentionDue, Violation } from "../api/governance";
 import { FileDrop } from "../components/FileDrop";
+import { SavedSwitch } from "../components/SavedSwitch";
+import { useLatestRead } from "../components/leaveSignals";
+import { usePageRead } from "../components/PageReads";
+import { TryAgain } from "../components/TryAgain";
 import { ConfirmDialog, ReasonDialog } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
 import {
+  ACQUIRE_LABEL,
+  ACQUIRE_METHODS,
+  type AcquireMethod,
   CAPTURE_LABEL,
   CAPTURE_METHODS,
   WEB_CAPTURE_METHODS,
@@ -49,6 +71,8 @@ import "./GovernanceScreens.css";
 
 interface Pending {
   message: ReactNode;
+  /** The edit records an exception: its reason and the approver's name are written into governance.yaml. */
+  exception?: boolean;
   /** The edit to make once a reason is recorded (returns the new text). */
   apply?: (reason: string, by: string) => string;
   /** The service refused the save for want of a reason: save again with it. */
@@ -67,7 +91,22 @@ export interface GovernanceSettingsProps {
    * the rules are then shown but every control is off, with this reason.
    */
   readOnlyReason?: string | undefined;
+  /** The project is encrypted (from the project list): its governance.yaml is still readable without the passphrase. */
+  encrypted?: boolean | undefined;
+  /** FR-756 (R579): how long the rules are waited for before the read is given up (smaller in tests). */
+  firstReadMs?: number;
+  /** Whole channels (Task 9): the project's automatic transcription switch is read and saved through it; left out, the section is not shown. */
+  background?: Pick<BackgroundApi, "automation" | "setAutomation"> | undefined;
+  /** The project is locked (encrypted and not unlocked): the automatic transcription section is not shown or read (R686). */
+  projectLocked?: boolean | undefined;
 }
+
+/**
+ * R369 a: an exception's reason and its approver's name are written into governance.yaml, which an encrypted project
+ * does not seal (sealing them is the owner's decision); the "Record a reason" dialog says so, tied to its fields.
+ */
+export const EXCEPTION_READABLE_NOTE =
+  "In an encrypted project this reason and the approver's name are kept in the project's rules file, which can be read without the passphrase. Do not put a participant's name in them.";
 
 /** Today in this computer's time zone, YYYY-MM-DD (protocol dates are read in it when no project time zone is set). */
 const localToday = () => {
@@ -75,7 +114,7 @@ const localToday = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
 
-export function GovernanceSettings({ api, projectId, readOnlyReason }: GovernanceSettingsProps) {
+export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, firstReadMs = FIRST_READ_TIMEOUT_MS, background, projectLocked = false }: GovernanceSettingsProps) {
   const [saved, setSaved] = useState<{ yaml: string; sha256: string } | null>(null);
   const [text, setTextNow] = useState("");
   // What the cards show is parsed from `parseText`: at once for form edits, 300 ms after the last
@@ -96,33 +135,56 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
   };
   useEffect(() => () => clearTimeout(rawTimer.current), []);
   const [violations, setViolations] = useState<Violation[]>([]);
+  /** Whether the policy engine can read the saved rules, with its problems or notes (R379 FR-A18). */
+  const [readability, setReadability] = useState<GovernanceReadability | null>(null);
   const [reasons, setReasons] = useState<string[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
   const [status, setStatus] = useState<Status>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  /** FR-756: the rules' last read got no answer (or none in time): "Try again" is offered. */
+  const [loadUnreachable, setLoadUnreachable] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   /** Counts cancelled reason dialogs: a field holding the cancelled value is reset from the rules. */
   const [cancelled, setCancelled] = useState(0);
   const rawId = useId();
 
+  /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
+  const reads = useLatestRead();
   const load = useCallback(async () => {
+    const outer = reads.begin();
     try {
-      const g = await api.getGovernance(projectId);
+      // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled).
+      const g = await readWithin((signal) => api.getGovernance(projectId, { signal }), firstReadMs, outer);
+      if (!reads.settled(outer)) return;
       setSaved({ yaml: g.yaml, sha256: g.sha256 });
       setText(g.yaml);
       setViolations(g.violations);
+      setReadability(readabilityOf(g));
       setReasons([]);
       setStatus(null);
       setLoadError(null);
     } catch (err) {
+      if (!reads.settled(outer)) return;
       setLoadError(err instanceof Error ? err.message : "The rules could not be loaded.");
+      setLoadUnreachable(isUnreachable(err));
     }
-  }, [api, projectId, setText]);
+  }, [api, projectId, setText, firstReadMs, reads]);
 
   useEffect(() => {
     void load();
   }, [load]);
+  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
+  const { yields, retryAll } = usePageRead("rules", {
+    sentence: loadError !== null && loadUnreachable ? loadError : undefined,
+    out: () => !saved && reads.out(),
+    retry: () => {
+      setLoadError(null);
+      setLoadUnreachable(false);
+      void load();
+    },
+  });
 
   const parsed = useMemo((): { cfg: Config | null; error: string | null } => {
     try {
@@ -141,18 +203,23 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
 
   const cfg = parsed.cfg;
 
-  /** One control changed through the form; `said` names the change in plain words for the reason dialog. */
-  const change = (control: string, value: unknown, said?: ReactNode) => {
+  /**
+   * One control changed through the form; `said` names the change in plain words for the reason dialog. `write`, when
+   * given, makes the edit to the text in place of setting `control` to `value` (the Elicit box: the same value, written
+   * so that everything else in the file stays as it is); the reason is asked exactly as for any other control.
+   */
+  const change = (control: string, value: unknown, said?: ReactNode, write?: (text: string) => string) => {
     if (!cfg || readOnlyReason) return;
     setStatus(null);
     const profile = belowProfile(cfg, control, value);
     const needsException = profile !== null && !hasException(cfg, control, value);
     const looser = savedCfg ? isLooser(control, getPath(savedCfg, control), value) : true;
     if (!needsException && !looser) {
-      setText((t) => setIn(t, control, value));
+      setText((t) => (write ? write(t) : setIn(t, control, value)));
       return;
     }
     setPending({
+      exception: needsException,
       message: needsException
         ? `${PROFILE_LABEL[profile!]} requires ${describe(requiredBy(cfg, control).find((r) => r.profile === profile)?.req.value ?? "a value")} for ${control}. Setting it to ${describe(value)} is recorded as an exception with your reason.`
         : said
@@ -163,7 +230,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
           )
           : `Setting ${control} to ${describe(value)} loosens the project's rules, so it needs a reason.`,
       apply: (reason: string, by: string) => {
-        let next = setIn(text, control, value);
+        let next = write ? write(text) : setIn(text, control, value);
         if (needsException) next = addException(next, { control, value, reason, by, at: nowUtc() });
         return next;
       },
@@ -172,11 +239,19 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
 
   const toggleProfile = (profile: Profile, on: boolean) => {
     if (!cfg) return;
+    // FR-156: the text as it is now, parsed once here (R119), not the rules parsed 300 ms after the last raw keystroke,
+    // so that a profiles list or a control just typed in the editor is neither overwritten nor missed.
+    let now: Config;
+    try {
+      now = readConfig(text);
+    } catch {
+      return;
+    }
     setStatus(null);
-    const profiles = on ? [...new Set([...cfg.profiles, profile])] : cfg.profiles.filter((p) => p !== profile);
+    const profiles = on ? [...new Set([...now.profiles, profile])] : now.profiles.filter((p) => p !== profile);
     if (on) {
-      // Every requirement of the profile, worked out from the rules already parsed, applied in one edit (R119).
-      setText(setManyIn(text, profileOnEntries(cfg, profile)));
+      // Every requirement of the profile, worked out from the current text, applied in one edit (R119).
+      setText(setManyIn(text, profileOnEntries(now, profile)));
       return;
     }
     setPending({
@@ -196,10 +271,12 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
       const r = await api.putGovernance(projectId, text, saved.sha256, all.length ? all.join("; ") : undefined);
       setSaved({ yaml: text, sha256: r.sha256 });
       setViolations(r.violations);
+      setReadability(readabilityOf(r));
       setReasons([]);
       setStatus({ kind: "saved" });
     } catch (err) {
-      if (err instanceof ApiClientError && err.status === 409) {
+      // R555 3: a 409 is "changed elsewhere" only when it says so; the closed library's refusal says its own sentence.
+      if (err instanceof ApiClientError && err.status === 409 && err.code !== "LIBRARY_CLOSED") {
         setStatus({ kind: "conflict", message: "These rules were changed elsewhere — reload to see them. Your edits are still here." });
       } else if (err instanceof ApiClientError && err.code === "VALIDATION" && /needs a reason/i.test(err.message)) {
         setReasons(all);
@@ -228,17 +305,24 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
   if (loadError) {
     return (
       <main className="ao-screen">
-        <h1>Governance</h1>
-        <p role="alert" className="ao-warning">
-          {loadError}
-        </p>
+        <h1 ref={headingRef} tabIndex={-1}>
+          Governance
+        </h1>
+        {!(loadUnreachable && yields) && (
+          <p role="alert" className="ao-warning">
+            {loadError}
+          </p>
+        )}
+        {loadUnreachable && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
       </main>
     );
   }
   if (!saved) {
     return (
       <main className="ao-screen">
-        <h1>Governance</h1>
+        <h1 ref={headingRef} tabIndex={-1}>
+          Governance
+        </h1>
         <p role="status">Loading the project's rules…</p>
       </main>
     );
@@ -248,7 +332,10 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
 
   return (
     <main className="ao-screen">
-      <h1>Governance</h1>
+      <h1 ref={headingRef} tabIndex={-1}>
+        Governance
+      </h1>
+      <RulesReadability readability={readability} />
       <p className="ao-hint">These rules are checked on every capture, import, change and export in this project. You may make any rule stricter; making one looser asks for a reason, which is kept in the audit log.</p>
       {readOnlyReason ? (
         <p id={`${rawId}-why`} className="ao-warning">
@@ -295,7 +382,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
         <ControlCard violations={violations} title="Processing location" controls={["processing", "vendors"]}>
           <p className="ao-hint">Per operation: "local" (on this computer) or named vendors, separated by commas.</p>
           {PROCESSING_OPS.map((op) => (
-            <ListInput key={op} label={PROCESSING_LABEL[op]} disabled={off} value={cfg?.processing[op] ?? []} onCommit={(v) => change(`processing.${op}`, v)} />
+            <ListInput key={op} reset={cancelled} label={PROCESSING_LABEL[op]} disabled={off} value={cfg?.processing[op] ?? []} onCommit={(v) => change(`processing.${op}`, v)} />
           ))}
           <ProfileNotes cfg={cfg} rules={PROFILE_VENDOR_RULES} />
         </ControlCard>
@@ -313,6 +400,23 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
         <ControlCard violations={violations} title="Capture methods" controls={["captureMethods", "consent.defaultLegalBasis"]}>
           <CaptureMethods
             cfg={cfg}
+            disabled={off}
+            {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
+            cancelled={cancelled}
+            onChange={change}
+            onClearDefault={(path) => {
+              setStatus(null);
+              setText((t) => removeIn(t, path));
+            }}
+          />
+        </ControlCard>
+
+        <ControlCard violations={violations} title="How Find and acquire may get works" controls={["acquireMethods", `consent.defaultLegalBasis.${FIND_LEGAL_CATEGORY}`, "processing.metadata_lookup"]}>
+          <FindAcquireWays
+            cfg={cfg}
+            savedVendors={savedCfg ? getPath(savedCfg, "vendors") : undefined}
+            violations={violations}
+            unsaved={text !== saved.yaml}
             disabled={off}
             {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})}
             cancelled={cancelled}
@@ -377,9 +481,9 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
           <TextField type="date" label="Approved from" disabled={off} value={cfg?.protocol.approvedFrom ?? ""} onChange={(v) => change("protocol.approvedFrom", v || null)} />
           <TextField type="date" label="Approval expires" disabled={off} value={cfg?.protocol.expires ?? ""} onChange={(v) => change("protocol.expires", v || null)} />
           <p className="ao-hint">Approved scope, separated by commas (empty: not restricted).</p>
-          <ListInput label="Platforms" disabled={off} value={cfg?.protocol.platforms ?? []} onCommit={(v) => change("protocol.platforms", v)} />
-          <ListInput label="Populations" disabled={off} value={cfg?.protocol.populations ?? []} onCommit={(v) => change("protocol.populations", v)} />
-          <ListInput label="Languages" disabled={off} value={cfg?.protocol.languages ?? []} onCommit={(v) => change("protocol.languages", v)} />
+          <ListInput reset={cancelled} label="Platforms" disabled={off} value={cfg?.protocol.platforms ?? []} onCommit={(v) => change("protocol.platforms", v)} />
+          <ListInput reset={cancelled} label="Populations" disabled={off} value={cfg?.protocol.populations ?? []} onCommit={(v) => change("protocol.populations", v)} />
+          <ListInput reset={cancelled} label="Languages" disabled={off} value={cfg?.protocol.languages ?? []} onCommit={(v) => change("protocol.languages", v)} />
           <CheckControl cfg={cfg} disabled={off} onChange={change} control="protocol.requireBeforeCapture" label="A protocol record is required before capture" />
           <ProtocolDocuments api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
@@ -391,13 +495,19 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
             <Required cfg={cfg} control="dmp.repository" />
           </div>
           <div className="ao-field">
-            <ListInput label="Formats" disabled={off} value={cfg?.dmp.formats ?? []} onCommit={(v) => change("dmp.formats", v)} />
+            <ListInput reset={cancelled} label="Formats" disabled={off} value={cfg?.dmp.formats ?? []} onCommit={(v) => change("dmp.formats", v)} />
             <Required cfg={cfg} control="dmp.formats" />
           </div>
           <TextField label="Metadata standard" disabled={off} value={cfg?.dmp.metadataStandard ?? ""} onChange={(v) => change("dmp.metadataStandard", v || null)} />
           <TextField type="date" label="Embargo until" disabled={off} value={cfg?.dmp.embargoUntil ?? ""} onChange={(v) => change("dmp.embargoUntil", v || null)} />
         </ControlCard>
       </div>
+
+      {background && !projectLocked ? (
+        <AutomaticTranscription background={background} projectId={projectId} firstReadMs={firstReadMs} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+      ) : null}
+
+      <BackUpNow api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
 
       <div className="ao-actions">
         <button type="button" onClick={() => void save()} disabled={busy || text === saved.yaml || off}>
@@ -427,6 +537,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
       {pending ? (
         <ReasonDialog
           message={pending.message}
+          {...(encrypted && pending.exception ? { fieldNote: EXCEPTION_READABLE_NOTE } : {})}
           onConfirm={confirmReason}
           onCancel={() => {
             setPending(null);
@@ -436,6 +547,135 @@ export function GovernanceSettings({ api, projectId, readOnlyReason }: Governanc
         />
       ) : null}
     </main>
+  );
+}
+
+/**
+ * Whole channels (Task 9): the project's switch, saved at once (Task 7's route; governed and audited by the library).
+ * Its first read has the screen's first-read limit. Not rendered while the project is locked (R686).
+ */
+function AutomaticTranscription({
+  background,
+  projectId,
+  whyId,
+  firstReadMs,
+}: {
+  background: Pick<BackgroundApi, "automation" | "setAutomation">;
+  projectId: string;
+  whyId?: string;
+  firstReadMs: number;
+}) {
+  const id = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const read = useCallback(async (signal: AbortSignal) => (await background.automation(projectId, { signal })).transcribeNewMedia === true, [background, projectId]);
+  const save = useCallback(async (on: boolean) => (await background.setAutomation(projectId, { transcribeNewMedia: on })).transcribeNewMedia === true, [background, projectId]);
+  return (
+    <section className="ao-card" aria-labelledby={id}>
+      <h2 id={id} ref={heading} tabIndex={-1}>
+        {AUTOMATION_TEXT.heading}
+      </h2>
+      <SavedSwitch label={AUTOMATION_TEXT.label} hint={AUTOMATION_TEXT.hint} read={read} save={save} whyId={whyId} focusTo={heading} firstReadMs={firstReadMs} />
+    </section>
+  );
+}
+
+/**
+ * FR-754 (R641 C3): "Back up now" asks the service for a backup of the project (the route is governed and audited, R125).
+ * While it runs the button reads "Backing up…" and a press sends nothing (aria-disabled, so focus stays on it); a
+ * success says so; a failure shows the route's own sentence (a backup cut by the library's closing included, R551).
+ * `whyId`: as for ProtocolDocuments (a locked project, a read-only library): the button is then off, as the screen's
+ * other changing controls are; the route's refusal still answers anything that slips through.
+ */
+function BackUpNow({ api, projectId, whyId }: { api: GovernanceApi; projectId: string; whyId?: string }) {
+  const [running, setRunning] = useState(false);
+  const [outcome, setOutcome] = useState<{ made: true; warnings: string[] } | { error: string } | null>(null);
+  // A ref, not state: a double click fires before the button re-renders (N8, R113).
+  const sending = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => void (alive.current = false);
+  }, []);
+  const backUp = async () => {
+    if (sending.current || whyId) return;
+    sending.current = true;
+    setRunning(true);
+    setOutcome(null);
+    try {
+      const { backup } = await api.backUpNow(projectId);
+      if (alive.current) setOutcome({ made: true, warnings: backup.warnings ?? [] });
+    } catch (err) {
+      if (alive.current) setOutcome({ error: errorText(err, "That could not be done. Try again.") });
+    } finally {
+      sending.current = false;
+      if (alive.current) setRunning(false);
+    }
+  };
+  return (
+    <div className="ao-actions">
+      <button type="button" disabled={!!whyId} aria-describedby={whyId} aria-disabled={running || undefined} onClick={() => void backUp()}>
+        {running ? "Backing up…" : "Back up now"}
+      </button>
+      {/* Review I1, review 2 M1: what the backup itself warns of, below the success line and announced with it (inside its
+          status region), in the route's own words. */}
+      <div role="status">
+        {outcome && "made" in outcome ? "A backup of this project was made." : null}
+        {outcome && "made" in outcome
+          ? outcome.warnings.map((w, i) => (
+              <p key={i} className="ao-warning">
+                <UserText>{w}</UserText>
+              </p>
+            ))
+          : null}
+      </div>
+      {outcome && "error" in outcome ? (
+        <p role="alert" className="ao-warning">
+          <UserText>{outcome.error}</UserText>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** The service's readability answer, as given (lists default to empty). */
+function readabilityOf(g: Partial<GovernanceReadability>): GovernanceReadability {
+  return { readable: g.readable !== false, issues: g.issues ?? [], warnings: g.warnings ?? [] };
+}
+
+/**
+ * Rules the policy engine cannot read (an alert: every request in the project is refused), or the
+ * notes from reading readable ones (R379 FR-A18, R58). The alert does not move focus.
+ */
+function RulesReadability({ readability }: { readability: GovernanceReadability | null }) {
+  if (!readability) return null;
+  if (!readability.readable) {
+    return (
+      <div role="alert" className="ao-warning">
+        <p>{GOVERNANCE_UNREADABLE_TEXT}</p>
+        {readability.issues.length ? (
+          <ul className="ao-list">
+            {readability.issues.map((issue, i) => (
+              <li key={i}>
+                <UserText>{issue}</UserText>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    );
+  }
+  if (!readability.warnings.length) return null;
+  return (
+    <div className="ao-hint">
+      <p>{GOVERNANCE_WARNINGS_TEXT}</p>
+      <ul className="ao-list">
+        {readability.warnings.map((w, i) => (
+          <li key={i}>
+            <UserText>{w}</UserText>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -540,7 +780,7 @@ function CaptureMethods({
           )}
         </div>
         <CommitInput
-          key={cancelled}
+          reset={cancelled}
           label="Default legal basis for captures from the web (recorded with each capture that gives none)"
           hint="For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason."
           disabled={disabled}
@@ -566,11 +806,236 @@ function CaptureMethods({
   );
 }
 
+/** The data category of records made from typed references (the library's FIND_LEGAL_CATEGORY; plan Amendment A3). */
+const FIND_LEGAL_CATEGORY = "reference-lookup";
+/** The provider name a project's rules give Elicit under metadata lookups, with a vendor of that id (F12's report; R302 b). */
+const ELICIT = "elicit";
+const ELICIT_LABEL = "Elicit (a commercial service; it receives the words you type and nothing about this project)";
+/** What the profiles' vendor rules mean for Elicit (core merge.ts: a vendor without the agreement is dropped). */
+const ELICIT_PROFILE_NOTE: Partial<Record<Profile, string>> = {
+  gdpr: "Under GDPR, Elicit is used only once its entry under vendors in governance.yaml records a data processing agreement (dpa: true).",
+  hipaa: "Under HIPAA, Elicit is used only once its entry under vendors in governance.yaml records a business associate agreement (baa: true).",
+};
+
+/** Edits the YAML text in place with one parse, keeping comments and layout elsewhere. */
+function editYaml(text: string, fn: (doc: Document) => void): string {
+  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
+  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
+  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  fn(doc);
+  return String(doc);
+}
+
+/**
+ * Elicit added to or taken out of `processing.metadata_lookup`: in the list as written when there is one (its other
+ * entries untouched), else the list in force (`current`) written with or without it. Added, a vendor `elicit` is
+ * declared unless one is already (an existing declaration, with its agreements, is kept as it is). Taken out, nothing
+ * else changes: the vendors stay byte for byte (a declared vendor that no operation names allows nothing).
+ */
+/** Exactly the entry the Elicit box writes: `- id: elicit`, no other key, no comment anywhere on it. */
+function isBoxEntry(v: unknown): boolean {
+  if (!isMap(v) || v.items.length !== 1 || v.get("id") !== ELICIT) return false;
+  const pair = v.items[0]!;
+  const nodes = [v, pair.key, pair.value] as { comment?: string | null; commentBefore?: string | null }[];
+  return nodes.every((n) => !n || (!n.comment && !n.commentBefore));
+}
+
+function writeElicit(text: string, on: boolean, current: string[], savedVendors: unknown): string {
+  return editYaml(text, (doc) => {
+    const path = ["processing", "metadata_lookup"];
+    const list = doc.getIn(path, true);
+    const isElicit = (n: unknown) => isScalar(n) && n.value === ELICIT;
+    if (isSeq(list)) {
+      if (on && !list.items.some(isElicit)) list.add(doc.createNode(ELICIT));
+      if (!on) list.items = list.items.filter((n) => !isElicit(n));
+    } else {
+      const rest = current.filter((x) => x !== ELICIT);
+      doc.setIn(path, doc.createNode(on ? [...rest, ELICIT] : rest));
+    }
+    const vendors = doc.getIn(["vendors"], true);
+    if (!on) {
+      // R314 e: a vendor entry for Elicit that this draft added (the saved file had none) goes with the tick.
+      if (vendorDeclared(savedVendors) || !isSeq(vendors)) return;
+      // R316 c: only an entry that is exactly what the box writes (the id alone, no comment) goes; anything typed stays.
+      vendors.items = vendors.items.filter((v) => !isBoxEntry(v));
+      if (vendors.items.length === 0 && savedVendors === undefined) doc.deleteIn(["vendors"]);
+      return;
+    }
+    if (isSeq(vendors)) {
+      if (!vendors.items.some((v) => isMap(v) && v.get("id") === ELICIT)) vendors.add(doc.createNode({ id: ELICIT }));
+    } else if (vendors === undefined || vendors === null || (isScalar(vendors) && vendors.value === null)) {
+      doc.setIn(["vendors"], doc.createNode([{ id: ELICIT }]));
+    }
+  });
+}
+
+/** Whether a vendors list (as read) declares Elicit. */
+const vendorDeclared = (vendors: unknown): boolean =>
+  Array.isArray(vendors) && vendors.some((v) => typeof v === "object" && v !== null && (v as { id?: unknown }).id === ELICIT);
+
+/**
+ * Why the rules in force do not allow Elicit, from the service's own evaluation (R314 a): a violation of the saved rules
+ * for `processing.metadata_lookup` whose file names Elicit and whose effective list drops it. The service gives the
+ * profile that dropped it (core merge.ts: a vendor without the agreement the profile requires); its reason in words is
+ * R314's. Empty when the service reports no such violation.
+ */
+const ELICIT_DROPPED_BY: Partial<Record<Profile, string>> = {
+  gdpr: "under GDPR, a data processing agreement must be recorded for Elicit under vendors (dpa: true).",
+  hipaa: "under HIPAA, a business associate agreement must be recorded for Elicit under vendors (baa: true).",
+};
+function elicitRefusals(violations: Violation[]): string[] {
+  return violations
+    .filter((v) => v.control === "processing.metadata_lookup" && Array.isArray(v.actual) && v.actual.includes(ELICIT) && Array.isArray(v.required) && !v.required.includes(ELICIT))
+    .map((v) => ELICIT_DROPPED_BY[v.profile] ?? "");
+}
+
+/**
+ * How Find and acquire may get works (Find and acquire Task F13; R225 2, R301, R302 b): the three ways, written to
+ * `acquireMethods` through the same governed change as every other control (adding one is a loosening: a reason is
+ * asked); Elicit, allowed per project by one box that writes what the "Metadata lookups" field of "Processing location"
+ * writes (the provider `elicit`, with its vendor declared), so the two always agree; and the default legal basis for
+ * records made from typed references.
+ */
+function FindAcquireWays({
+  cfg,
+  savedVendors,
+  violations,
+  unsaved,
+  disabled,
+  whyId,
+  cancelled,
+  onChange,
+  onClearDefault,
+}: {
+  cfg: Config | null;
+  /** The vendors of the saved rules (R314 e). */
+  savedVendors: unknown;
+  /** The service's violations of the saved rules (R314 a). */
+  violations: Violation[];
+  /** The form holds changes not yet saved: the service's verdict is about the saved rules only. */
+  unsaved: boolean;
+  disabled: boolean;
+  whyId?: string;
+  cancelled: number;
+  onChange: (control: string, value: unknown, said?: ReactNode, write?: (text: string) => string) => void;
+  onClearDefault: (path: string) => void;
+}) {
+  const id = useId();
+  const listed = cfg?.acquireMethods ?? [];
+  const on = new Set(listed);
+  const toggle = (m: AcquireMethod, checked: boolean) => {
+    if (!cfg) return;
+    const next = ACQUIRE_METHODS.filter((x) => (x === m ? checked : on.has(x)));
+    // Ways the rules file names that this version does not know are kept as written.
+    const unknown = listed.filter((x) => !(ACQUIRE_METHODS as readonly string[]).includes(x));
+    onChange("acquireMethods", [...next, ...unknown], `${checked ? "Allowing" : "Not allowing"} “${ACQUIRE_LABEL[m]}”`);
+  };
+  const lookups = cfg?.processing.metadata_lookup ?? [];
+  const elicitOn = lookups.includes(ELICIT);
+  const vendors = cfg ? getPath(cfg, "vendors") : undefined;
+  const declared = vendorDeclared(vendors);
+  const toggleElicit = (checked: boolean) => {
+    if (!cfg) return;
+    const next = checked ? [...lookups.filter((x) => x !== ELICIT), ELICIT] : lookups.filter((x) => x !== ELICIT);
+    onChange("processing.metadata_lookup", next, `${checked ? "Allowing" : "Not allowing"} Elicit`, (t) => writeElicit(t, checked, lookups, savedVendors));
+  };
+  // The general note on GDPR and HIPAA is said only while the box is unticked: once ticked, the verdict below says it.
+  const profileNotes = elicitOn ? [] : (cfg?.profiles ?? []).flatMap((p) => (ELICIT_PROFILE_NOTE[p] ? [ELICIT_PROFILE_NOTE[p]!] : []));
+  const refusals = elicitRefusals(violations);
+  const reasons = refusals.filter(Boolean).join(" ");
+  const verdict: ReactNode = !elicitOn ? null : unsaved ? (
+    "What this project's rules allow for Elicit is said here once the changes are saved."
+  ) : refusals.length ? (
+    reasons ? (
+      <>
+        <strong>Named, but NOT allowed:</strong> {reasons}
+      </>
+    ) : (
+      // R316 a: no words for the profile (or none given): no reason is invented.
+      <strong>Named, but NOT allowed by the rules in force.</strong>
+    )
+  ) : !on.has("reference_lookup") ? (
+    // R316 b: Find and acquire does not ask Elicit where it may not look references up (the card's first box, above).
+    "Named, but Find and acquire may not look references up in this project, so Elicit is not asked."
+  ) : (
+    "Allowed by this project's rules."
+  );
+  const basisPath = `consent.defaultLegalBasis.${FIND_LEGAL_CATEGORY}`;
+  const basis = cfg?.consent.defaultLegalBasis?.[FIND_LEGAL_CATEGORY] ?? "";
+  return (
+    <>
+      <fieldset className="ao-fieldset" aria-describedby={whyId}>
+        <legend>Ways allowed in this project</legend>
+        {ACQUIRE_METHODS.map((m) => (
+          <label key={m} className="ao-choice">
+            <input type="checkbox" disabled={disabled || !cfg} checked={on.has(m)} onChange={(e) => toggle(m, e.target.checked)} />
+            {ACQUIRE_LABEL[m]}
+          </label>
+        ))}
+      </fieldset>
+      <p className="ao-hint">A file found for a record is never added without your confirmation.</p>
+      <fieldset className="ao-fieldset" aria-describedby={whyId}>
+        <legend>Search services that need this project's permission</legend>
+        <label className="ao-choice">
+          <input
+            type="checkbox"
+            disabled={disabled || !cfg}
+            checked={elicitOn}
+            aria-describedby={[verdict ? `${id}-elicit-verdict` : "", `${id}-elicit`, profileNotes.length ? `${id}-elicit-profiles` : "", elicitOn && !declared ? `${id}-elicit-undeclared` : ""].filter(Boolean).join(" ")}
+            onChange={(e) => toggleElicit(e.target.checked)}
+          />
+          {ELICIT_LABEL}
+        </label>
+        {verdict ? (
+          <p id={`${id}-elicit-verdict`} className={refusals.length && !unsaved ? "ao-warning" : "ao-hint"}>
+            {verdict}
+          </p>
+        ) : null}
+        <p id={`${id}-elicit`} className="ao-hint">
+          The same setting as “elicit” in Metadata lookups under Processing location. Elicit is asked only when it is also switched on in Search sources and its key is saved there.
+        </p>
+        {elicitOn && !declared ? (
+          <p id={`${id}-elicit-undeclared`} className="ao-warning">
+            Elicit is named under Metadata lookups but not declared under vendors in governance.yaml, so these rules cannot be saved as they are. Untick the box and tick it again to declare it.
+          </p>
+        ) : null}
+        {profileNotes.length ? (
+          <ul id={`${id}-elicit-profiles`} className="ao-list">
+            {profileNotes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        ) : null}
+      </fieldset>
+      <CommitInput
+        reset={cancelled}
+        label="Default legal basis for records made from typed references (recorded with each such record)"
+        hint="For records made from references you type into Find and acquire. For example: Legitimate interest, GDPR Art. 6(1)(f). Setting or changing it loosens the rules, so it asks for a reason."
+        disabled={disabled}
+        value={basis}
+        onCommit={(v) =>
+          v
+            ? onChange(
+                basisPath,
+                v,
+                <>
+                  Setting the default legal basis for records made from typed references to “<UserText>{v}</UserText>”
+                </>,
+              )
+            : onClearDefault(basisPath)
+        }
+      />
+    </>
+  );
+}
+
 /** One line of text, committed when the field loses focus or on Enter (a loosening asks for a reason once, not per keystroke). */
-function CommitInput({ label, hint, value, onCommit, disabled }: { label: string; hint: string; value: string; onCommit: (v: string) => void; disabled?: boolean }) {
+function CommitInput({ label, hint, value, onCommit, disabled, reset }: { label: string; hint: string; value: string; onCommit: (v: string) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
+  // `reset` (the count of cancelled reason dialogs): the draft goes back to the rules in place, not
+  // by a remount, so focus stays on the field (R468).
+  useEffect(() => setDraft(value), [value, reset]);
   const commit = () => {
     const next = draft.trim();
     if (next !== value.trim()) onCommit(next);
@@ -621,12 +1086,17 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
   );
 }
 
-/** A comma-separated list, committed when the field loses focus or on Enter. */
-function ListInput({ label, value, onCommit, disabled }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean }) {
+/**
+ * A comma-separated list, committed when the field loses focus or on Enter. `reset` is the count of
+ * cancelled reason dialogs: when it changes the draft goes back to the rules as they are, so a list
+ * whose loosening was not recorded is not left showing it (FR-390). The field is not remounted for
+ * this, so focus stays where it was (R468).
+ */
+function ListInput({ label, value, onCommit, disabled, reset }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number }) {
   const id = useId();
   const joined = value.join(", ");
   const [draft, setDraft] = useState(joined);
-  useEffect(() => setDraft(joined), [joined]);
+  useEffect(() => setDraft(joined), [joined, reset]);
   const commit = () => {
     const next = draft
       .split(",")
@@ -715,6 +1185,11 @@ function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
   const [busy, setBusy] = useState(false);
   const [cert, setCert] = useState<{ certificate: DestructionCertificate; certificateFile: string } | null>(null);
   const certId = useId();
+  /** After a destruction nothing may be left to destroy (its button is then disabled): focus goes to the certificate's heading (R467 I2). */
+  const certHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (cert) certHeading.current?.focus();
+  }, [cert]);
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
@@ -855,11 +1330,13 @@ function Retention({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
       ) : null}
       {cert ? (
         <section className="ao-certificate" aria-labelledby={certId}>
-          <h3 id={certId}>Destruction certificate</h3>
+          <h3 id={certId} ref={certHeading} tabIndex={-1}>
+            Destruction certificate
+          </h3>
           <p>
             {cert.certificate.assets.length === 1 ? "1 file destroyed" : `${cert.certificate.assets.length} files destroyed`} on {cert.certificate.at} by <UserText>{cert.certificate.actor}</UserText>.
           </p>
-          <p>Backups holding them: {cert.certificate.backups.status}.</p>
+          <p>{backupsStatusText(cert.certificate.backups.status)}</p>
           <p className="ao-hint">{cert.certificate.notice}</p>
           {cert.certificateFile ? (
             <p>

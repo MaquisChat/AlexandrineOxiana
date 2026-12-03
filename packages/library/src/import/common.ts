@@ -5,9 +5,11 @@
  */
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { primary, type DupKey, type PolicyDecision, type PolicyRequest, type Provenance, type SourceFile } from "@ao/core";
+import { nonBlank, primary, type DupKey, type PolicyDecision, type PolicyRequest, type Provenance, type SourceFile } from "@ao/core";
+import { LOOKUP_WAITING_TEXT } from "@ao/shared";
 import type { ReviewInput } from "../repo/review.js";
 import { projectPolicy, type Repo } from "../repo/repo.js";
+import { isAskedToWait } from "./look-up-state.js";
 import { AUTO_ACCEPT_THRESHOLD, type Resolution } from "./resolve.js";
 
 /**
@@ -46,6 +48,8 @@ export const ITEM_REASONS = {
   review: "Some details could not be confirmed, so the source is in the review queue.",
   likelyDuplicate: "This may be a duplicate of a source already in the project, so it is in the review queue.",
   lowConfidence: "The item could not be identified with enough confidence.",
+  /** Decision 31 (b), R556 (2) iii: in review while a service it would have asked had asked to wait (the owner's words). */
+  waiting: LOOKUP_WAITING_TEXT,
 };
 
 export async function sha256File(path: string): Promise<string> {
@@ -75,7 +79,8 @@ export async function storeInputs(
     }
   }
   const identifiable = policy?.identifiability.containsIdentifiable ?? true;
-  const legalBasis = policy?.consent.defaultLegalBasis?.[category]?.trim() || undefined;
+  // A blank basis (invisible characters only) is none: core's one `blank()` (R391 c, R415 d).
+  const legalBasis = nonBlank(policy?.consent.defaultLegalBasis?.[category]);
   return { identifiable, ...(legalBasis ? { legalBasis } : {}) };
 }
 
@@ -115,7 +120,10 @@ export function candidateKey(r: Resolution, sha256s: string[]): DupKey {
 
 /**
  * Whether a resolved item goes to review (a likely duplicate, below the threshold, or its
- * verification needs review) and, if so, its review entry.
+ * verification needs review) and, if so, its review entry. Decision 31 (b), R556 (2) iii, iv: an item in review whose
+ * resolution left lookups out (their services asked to wait) says so first after a likely duplicate (ITEM_REASONS.waiting)
+ * and keeps what was left out (`leftOut`; decision 31 c: with the lookups that failed outright, which add no sentence). An item not in review shows nothing of it. Only the attach and watched folders
+ * leave lookups out; Bulk Import's resolutions never have any.
  */
 export function reviewFor(
   r: Resolution,
@@ -127,8 +135,11 @@ export function reviewFor(
   const fields = Object.fromEntries(
     Object.entries(r.verification.fields).filter(([, v]) => v.status === "conflict" || v.status === "unverified").map(([k, v]) => [k, v.status]),
   );
+  // Decision 31 (c), R577 iv: a lookup that failed outright is kept (`why: "failed"`) but never makes the item read as waiting.
+  const waiting = r.leftOut.some(isAskedToWait);
   const reasons = [
     ...(dup ? [ITEM_REASONS.likelyDuplicate] : []),
+    ...(waiting ? [ITEM_REASONS.waiting] : []),
     ...r.verification.reasons,
     ...(r.confidence < threshold && r.verification.reasons.length === 0 ? [ITEM_REASONS.lowConfidence] : []),
   ];
@@ -141,6 +152,7 @@ export function reviewFor(
     candidates: r.candidates,
     ...(dup ? { duplicateOf: { sourceId: dup.sourceId, reason: dup.reason } } : {}),
     ...(r.identifierHints.length ? { hints: r.identifierHints } : {}),
+    ...(r.leftOut.length ? { leftOut: r.leftOut } : {}),
   };
 }
 

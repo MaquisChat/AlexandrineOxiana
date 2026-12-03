@@ -7,10 +7,23 @@
  * Citations are always rendered by the service (participant codes and withheld sources are applied
  * there, R88/R90); the UI only shows and copies the string it returns.
  */
-import type { DeviceNotice, DeviceNoticeDismissRequest, DeviceNoticeKind, ProjectReviewPage } from "@ao/shared";
+import type {
+  DestructionOldCopiesState,
+  DeviceNotice,
+  DeviceNoticeDismissRequest,
+  DeviceNoticeKind,
+  IncompleteRollback,
+  LibraryFolderRoomRequest,
+  LibraryFolderRoomResponse,
+  LibrarySuggestedFolderResponse,
+  ProjectReviewPage,
+} from "@ao/shared";
+import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 
-import { ApiClientError, type ApiClient, type ServiceError, type ServiceEvent } from "./client";
+import { ApiClientError, type ApiClient, type EventsOptions, type ServiceError, type ServiceEvent } from "./client";
 import { verificationApi } from "./verification";
+import { watchedFoldersApi } from "./watchedFolders";
+import { zoteroSyncApi } from "./zoteroSync";
 
 // ---------------------------------------------------------------------------------------------
 // Shapes
@@ -40,6 +53,15 @@ export interface CurrentLibrary {
   name: string;
   mode: "read-write" | "read-only";
   readOnlyReason?: ReadOnlyReason | (string & {});
+  /** With "moved": the new place of this old copy's move when that move has not finished (FR-755, R578 (2)). */
+  moveUnfinishedTo?: string;
+  /** With `moveUnfinishedTo`: the record of that move at the new place is damaged, so the app cannot finish it (R590 N5). */
+  moveCannotFinish?: true;
+  /**
+   * With "move-incomplete": this folder holds the copy of a move that stopped before its old copy was marked; the library
+   * is still at this old place (FR-068, R607 c).
+   */
+  staleMoveOf?: string;
   /** With "locked-by-other-device": the name of the device holding the library (R118; never a user name). */
   lockedBy?: string;
   /** The index when it is not ready (D8). */
@@ -83,6 +105,14 @@ export interface PendingWrite {
   canRollBack: boolean;
   steps: number;
   detail?: string;
+  /** FR-736: its latest undo was not complete: the state, and what is in the way with its library-relative path. */
+  rollback?: IncompleteRollback;
+  /** `somethingThere` (R527, `kept-copy-gone` only): something stands at the place that the app cannot confirm is the file. */
+  /** `copyUnread` (R533 (1), `could-not-look` only): what could not be read is the copy the app kept, not the place. */
+  causes?: Array<{ kind: string; path: string; somethingThere?: boolean; copyUnread?: boolean }>;
+  /** R509: it can be closed as it is (its undo can never complete); `lost`: what that leaves lost, and what is there now. */
+  canClose?: boolean;
+  lost?: Array<{ path: string; now: "nothing" | "a file" | "something else" | "could-not-look"; source?: string }>;
 }
 
 export type PendingWriteChoice = "roll-back" | "keep";
@@ -92,6 +122,14 @@ export interface IntegrityWarning {
   project: string;
   kind: string;
   detail: string;
+  /** FR-736: an undo that is not complete, by its state (chooses the banner's sentence); R527: "unconfirmed" on a closed change. */
+  state?: IncompleteRollback;
+  /** FR-729: kept with the library until dismissed: its id there. */
+  keptId?: string;
+  /** R583 M5: for the opening's words about an unfinished move: how many files no longer match. */
+  count?: number;
+  /** R583: the old copy's place (the researcher's own path), for those words. */
+  place?: string;
 }
 
 /** The `library.state` event (LibraryState.libraryState in the service). */
@@ -101,10 +139,15 @@ export interface LibraryState {
   name?: string;
   mode?: CurrentLibrary["mode"];
   readOnlyReason?: CurrentLibrary["readOnlyReason"];
+  moveUnfinishedTo?: CurrentLibrary["moveUnfinishedTo"];
+  moveCannotFinish?: CurrentLibrary["moveCannotFinish"];
+  staleMoveOf?: CurrentLibrary["staleMoveOf"];
   lockedBy?: CurrentLibrary["lockedBy"];
   index?: IndexStatus;
   integrityWarnings?: IntegrityWarning[];
   projectWarnings?: Record<string, string[]>;
+  /** What stands behind `destruction-old-copies-pending`, per project (R409 d). */
+  destructionOldCopiesPending?: Record<string, DestructionOldCopiesState>;
   /** This computer's own notices (Task 68): kind and time only. */
   notices?: DeviceNotice[];
 }
@@ -195,6 +238,8 @@ export interface SourceRow {
   annotationsPartial?: true;
   /** The record's availability (Task 69); absent for a locked row or a record that could not be read. */
   availability?: SourceAvailability;
+  /** R222: the source has a PDF the reader can open (the service's rule); absent in an older answer: cannot tell. */
+  hasReadablePdf?: boolean;
 }
 
 /**
@@ -205,6 +250,8 @@ export interface SourceRow {
 export interface SourceAvailability {
   status: string;
   firstNoticedAt?: string;
+  /** Task Z5: with "unavailable-on-platform", the item was deleted in the researcher's Zotero library, or is in its bin. */
+  zotero?: "deleted" | "bin";
 }
 
 /** A page of sources (GET /projects/:id/sources). */
@@ -281,7 +328,8 @@ export interface SourceFile {
 
 export type SourcePatch = Partial<Pick<SourceFile["source"], "type" | "title" | "creators" | "publisher" | "issued" | "accessed" | "identifiers" | "collectionIds" | "tagIds">> & Record<string, unknown>;
 
-export type AttachStatus = "created" | "attached" | "duplicate" | "needs-review" | "failed";
+/** `cancelled` (FR-749, R546): the library's closing cancelled the file's attach before anything of it was written. */
+export type AttachStatus = "created" | "attached" | "duplicate" | "needs-review" | "failed" | "cancelled";
 export interface AttachOutcome {
   path: string;
   outcome: AttachStatus;
@@ -317,18 +365,28 @@ const proj = (id: string) => `/projects/${seg(id)}`;
 export function libraryApi(client: ApiClient) {
   const r = client.request;
   return {
-    events: (opts: { signal?: AbortSignal } = {}): AsyncGenerator<ServiceEvent, void, undefined> => client.events(opts),
+    /** The client itself, for the parts of the library screen that take one (the work lines, components/WorkLines.tsx). */
+    client,
+    events: (opts: EventsOptions = {}): AsyncGenerator<ServiceEvent, void, undefined> => client.events(opts),
     /** Interrupted changes recovery could not settle, resolved by the researcher's choice (R27). */
     pendingWrites: {
       list: async () => (await r<{ pendingWrites: PendingWrite[] }>("GET", "/libraries/pending-writes")).pendingWrites,
       resolve: (txn: string, choice: PendingWriteChoice) => r<{ txn: string; choice: PendingWriteChoice; projectId: string }>("POST", `/libraries/pending-writes/${seg(txn)}/resolve`, { body: { choice } }),
+      /** R509: closes, as it is, a change whose undo can never complete; named with its project. */
+      close: (txn: string, projectId: string) => r<{ txn: string; projectId: string }>("POST", `/libraries/pending-writes/${seg(txn)}/close`, { body: { projectId } }),
     },
     libraries: {
-      list: () => r<LibraryList>("GET", "/libraries"),
+      list: (opts: { signal?: AbortSignal } = {}) => r<LibraryList>("GET", "/libraries", opts.signal ? { signal: opts.signal } : {}),
       /** The researcher's "Got it" for a device-level notice (Task 68): POST /settings/notices/dismiss. */
+      /** FR-729: dismisses, for good, a warning kept with the library. */
+      dismissWarning: (id: string) => r<{ dismissed: true }>("POST", `/libraries/recovery-warnings/${seg(id)}/dismiss`),
       dismissNotice: (kind: DeviceNoticeKind) => r<{ notices: DeviceNotice[] }>("POST", "/settings/notices/dismiss", { body: { kind } satisfies DeviceNoticeDismissRequest }),
       open: (path: string) => r<CurrentLibrary>("POST", "/libraries/open", { body: { path } }),
       create: (path: string, name: string) => r<CurrentLibrary>("POST", "/libraries", { body: { path, name } }),
+      /** A folder to offer for a new library, if the service has one (R447 a); nothing is created. */
+      suggestedFolder: () => r<LibrarySuggestedFolderResponse>("GET", "/libraries/suggested-folder"),
+      /** The free room on the disk under a full path, sent in the body (R447 b, c); absent when it cannot be told. */
+      folderRoom: (path: string) => r<LibraryFolderRoomResponse>("POST", "/libraries/folder-room", { body: { path } satisfies LibraryFolderRoomRequest }),
       close: () => r<{ closed: true }>("POST", "/libraries/close"),
       reconnect: (path: string, libraryId: string, opts: { signal?: AbortSignal } = {}) =>
         r<ReconnectResult>("POST", "/libraries/reconnect", { body: { path, libraryId }, ...(opts.signal ? { signal: opts.signal } : {}) }),
@@ -347,7 +405,7 @@ export function libraryApi(client: ApiClient) {
       rebuildIndex: () => r<{ indexed: number; lockedProjects: number; errors: number }>("POST", "/libraries/rebuild-index"),
     },
     projects: {
-      list: () => r<{ projects: ProjectSummary[] }>("GET", "/projects"),
+      list: (opts: { signal?: AbortSignal } = {}) => r<{ projects: ProjectSummary[] }>("GET", "/projects", opts.signal ? { signal: opts.signal } : {}),
       /** Creates a project; the recovery code in the answer is a secret shown once (never kept). */
       create: (body: NewProjectRequest) => r<NewProjectResult>("POST", "/projects", { body }),
       unlock: (id: string, secret: string) => r<{ unlocked: true }>("POST", `${proj(id)}/unlock`, { body: { secret } }),
@@ -357,13 +415,13 @@ export function libraryApi(client: ApiClient) {
       governance: (id: string) => r<{ yaml: string; sha256: string; violations: unknown[] }>("GET", `${proj(id)}/governance`),
     },
     collections: {
-      list: (pid: string) => r<{ collections: Collection[] }>("GET", `${proj(pid)}/collections`),
+      list: (pid: string, opts: { signal?: AbortSignal } = {}) => r<{ collections: Collection[] }>("GET", `${proj(pid)}/collections`, opts.signal ? { signal: opts.signal } : {}),
       create: (pid: string, name: string, parentId?: string) => r<Collection>("POST", `${proj(pid)}/collections`, { body: { name, ...(parentId ? { parentId } : {}) } }),
       update: (pid: string, cid: string, change: { name?: string; parentId?: string | null }) => r<Collection>("PATCH", `${proj(pid)}/collections/${seg(cid)}`, { body: change }),
       remove: (pid: string, cid: string) => r<{ deleted: true }>("DELETE", `${proj(pid)}/collections/${seg(cid)}`),
     },
     tags: {
-      list: (pid: string) => r<{ tags: Tag[]; workspaceTags: Tag[] }>("GET", `${proj(pid)}/tags`),
+      list: (pid: string, opts: { signal?: AbortSignal } = {}) => r<{ tags: Tag[]; workspaceTags: Tag[] }>("GET", `${proj(pid)}/tags`, opts.signal ? { signal: opts.signal } : {}),
       create: (pid: string, name: string, scope: "project" | "workspace" = "project") => r<Tag>("POST", `${proj(pid)}/tags`, { body: { name, scope } }),
       /** Project tags; workspace tags use renameWorkspace / removeWorkspace. */
       rename: (pid: string, tid: string, name: string) => r<Tag>("PATCH", `${proj(pid)}/tags/${seg(tid)}`, { body: { name } }),
@@ -379,7 +437,7 @@ export function libraryApi(client: ApiClient) {
           query: { text: q.text || undefined, type: q.type, collection: q.collection, tag: q.tag, limit: q.limit, offset: q.offset },
           ...(opts.signal ? { signal: opts.signal } : {}),
         }),
-      get: (pid: string, sid: string) => r<SourceFile>("GET", `${proj(pid)}/sources/${seg(sid)}`),
+      get: (pid: string, sid: string, opts: { signal?: AbortSignal } = {}) => r<SourceFile>("GET", `${proj(pid)}/sources/${seg(sid)}`, opts.signal ? { signal: opts.signal } : {}),
       update: (pid: string, sid: string, patch: SourcePatch) => r<SourceFile>("PATCH", `${proj(pid)}/sources/${seg(sid)}`, { body: patch }),
       attach: async (pid: string, paths: string[], toSourceId?: string) =>
         (await r<{ items: AttachOutcome[] }>("POST", `${proj(pid)}/attach`, { body: { paths, ...(toSourceId ? { toSourceId } : {}) } })).items,
@@ -391,6 +449,10 @@ export function libraryApi(client: ApiClient) {
     },
     /** Field verification, recheck, pictures and retries (Task 34d, api/verification.ts). */
     verification: verificationApi(client),
+    /** Where a source came from, and the two acts on it (Task W9, api/watchedFolders.ts). */
+    watchedFolders: watchedFoldersApi(client),
+    /** The Zotero sync's state, read for the lines under a project's header (Task Z12; only `state` is used here). */
+    zotero: zoteroSyncApi(client),
     citations: {
       styles: async (q?: string, opts: { signal?: AbortSignal } = {}) =>
         (await r<{ styles: StyleEntry[] }>("GET", "/styles", { query: { q: q || undefined }, ...(opts.signal ? { signal: opts.signal } : {}) })).styles,
@@ -413,6 +475,8 @@ const CODE_LEAD: Partial<Record<string, string>> = {
   POLICY_DENIED: "The project's rules don't allow this.",
   READ_ONLY: "This library is read-only, so nothing was changed.",
   LIBRARY_OFFLINE: "The library is offline, so nothing was changed. It reconnects when its drive returns.",
+  // R551 M5: a change that reached a library after it was closed (not the offline case: no drive is coming back).
+  LIBRARY_CLOSED: LIBRARY_CLOSED_TEXT,
   PROJECT_LOCKED: "This project is locked. Unlock it to continue.",
   UNAVAILABLE: "The library service could not be reached.",
   RATE_LIMITED: "Too many attempts. Wait a moment, then try again.",
@@ -425,7 +489,8 @@ export function errorText(err: unknown, fallback: string): string {
   if (!(err instanceof ApiClientError)) return fallback;
   const parts: string[] = [];
   // A rate limit the service explains itself is said once, in its words.
-  const lead = err.code === "RATE_LIMITED" && err.message ? undefined : CODE_LEAD[err.code];
+  // So is a closed library's refusal: its own sentence (a cancelled backup's names the project), else the lead (R551 M5).
+  const lead = (err.code === "RATE_LIMITED" || err.code === "LIBRARY_CLOSED") && err.message ? undefined : CODE_LEAD[err.code];
   if (lead) parts.push(lead);
   if (err.message && !parts.includes(err.message) && !(err.code === "PROJECT_LOCKED" || err.code === "READ_ONLY")) parts.push(err.message);
   if (err.reason && !parts.some((p) => p.includes(err.reason!))) parts.push(err.reason);

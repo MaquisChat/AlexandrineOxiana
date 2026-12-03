@@ -6,7 +6,10 @@
  *   sources.bib        BibTeX of the same (read back exactly by bibtexAdapter)
  *   notes.txt          what was left out and why (only when something was)
  *   Sources/<source folder name>/
- *     source.json      the source as stored (metadata, provenance, annotations …), decrypted
+ *     source.json      the source as stored (metadata, provenance, annotations …), decrypted; a file linked in
+ *                      place is recorded without where it is on the computer (R379, FR-A14): no `linked` paths,
+ *                      `linkedInPlace: true`, and `path` its place in this export (`files/<name>`), or its
+ *                      name alone when it is not in the export (see notes.txt)
  *     <name>.md        Markdown: metadata, annotations, notes — all user text escaped
  *     files/           the original files, decrypted
  *     files/derived/   derived text (transcripts, OCR, translations), decrypted, listed in the Markdown
@@ -18,7 +21,9 @@
  * location rule (`sharing.locationMetadata`): keep → the original; coarsen / strip → the source's
  * verified viewing proxy for it (its recorded rule at least as strict), else the original only if
  * its metadata, read again, shows no location; otherwise the file is left out with a note.
- * Destroyed files (retention) are not there to export. The folder is written as
+ * Destroyed files (retention) are not there to export; notes.txt states a destruction as fact only
+ * while the project's log verifies and no restore named the file as left out on records the app
+ * could not vouch for (FR-410). The folder is written as
  * `<folder>.partial` and renamed when complete; leftover .partial folders (a crash) are overwritten
  * and removed by the next export. `dest` is checked where it really is (the realpath of its nearest
  * existing ancestor), before and after it is created. File and folder names are pseudonymized
@@ -38,6 +43,7 @@ import {
   type Anchor,
   type Annotation,
   type Asset,
+  type AuditEvent,
   type Creator,
   type SourceFile,
 } from "@ao/core";
@@ -47,7 +53,9 @@ import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "../fs/atomic.j
 import { shredPath } from "../fs/shred.js";
 import { LOCATED_MEDIA, mayHaveLocation } from "../import/resolve.js";
 import { stricterLocation, type LocationMode } from "../repo/assets.js";
-import { PolicyDeniedError } from "../repo/errors.js";
+import { LibraryClosedError, PolicyDeniedError, isLockedRefusal } from "../repo/errors.js";
+import { isClosed } from "../library.js";
+import { exportClosedSentence } from "@ao/shared";
 import { foldName, namesIn } from "../repo/io.js";
 import {
   appendLibraryEvent,
@@ -56,13 +64,15 @@ import {
   lookupPolicyInfo,
   projectDataKey,
   projectPseudonymMap,
+  repoProjectInfo,
   pseudonymizesIdentifiable,
   repoLibrary,
+  verifiedAuditEvents,
   type Repo,
 } from "../repo/repo.js";
 import { activeTemp } from "../tmp-registry.js";
 import { WITHHELD_NOTE } from "./bibliography.js";
-import { buildExport } from "./refman-export.js";
+import { PARTICIPANT_CODE_MISSING_NOTE, PARTICIPANT_NO_LIST_NOTE, buildExport } from "./refman-export.js";
 
 /** The export destination is inside the library (or not a folder). */
 export class ExportDestinationError extends Error {
@@ -89,7 +99,141 @@ function isDerivedText(a: Asset): boolean {
   return m.startsWith("text/") || /\.(?:txt|vtt|srt|md|json)(?:\.enc)?$/iu.test(a.path);
 }
 
+/**
+ * The source record as exported (R379, FR-A14): a file linked in place loses its `linked` paths (its absolute path, and
+ * a library-relative one that may climb out with ".."), is marked `linkedInPlace`, and its `path` becomes its place in
+ * this export, or its (exported) name alone when it is not in it. The library's own record is not changed.
+ */
+function exportedRecord(sf: SourceFile, exportedAs: ReadonlyMap<string, string>, nameOf: (n: string) => string): unknown {
+  if (!sf.assets.some((a) => a.linked)) return sf;
+  return {
+    ...sf,
+    assets: sf.assets.map((a) => {
+      if (!a.linked) return a;
+      const { linked: _linked, ...rest } = a;
+      return { ...rest, path: exportedAs.get(a.id) ?? nameOf(a.path.slice(a.path.lastIndexOf("/") + 1)), linkedInPlace: true };
+    }),
+  };
+}
+
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * What the project's records say of a destroyed file, for the export's notes (FR-410, R365 a; the
+ * sentences are R473's, each no more than its evidence gives):
+ *   own — the project's own verified log records its destruction by the file's own id, or by its moment in an
+ *     entry recorded since the copy's last restore;
+ *   ownOrSameContent — in a restored copy, its moment is that of a destruction the log recorded before a restore
+ *     (FR-724): the file was destroyed in the project the copy was restored from, or it was left out at that restore
+ *     for having the bytes of a file destroyed then (the log keeps the earlier project's ids, and the two records are
+ *     alike), so the sentence says it is one or the other;
+ *   restoredVerified — a restore left it out on a verified record in this library (possibly another project's);
+ *   restoredUnverified — a restore left it out on records the app could not verify;
+ *   anchorMissing — the log itself holds together, but this computer's record of where it ends (its anchor kept
+ *     outside the library) is missing or unreadable now, or this computer recorded it so (`audit.anchor-missing`)
+ *     after the copy's latest restore, so nothing is stated as fact (FR-732 1, R507 b);
+ *   anchorMissingElsewhere — the same, recorded only by another computer, or before the latest restore (in the
+ *     project the copy was restored from): the note says when, and claims nothing of this computer (R507 b);
+ *   logNotIntact — the project's own audit log is not whole (`Repo.verifyAudit`: its chain, its end against the
+ *     anchor, no alteration of the log recorded at an earlier opening), so nothing is stated as fact.
+ * Both of the last two stand for good once an earlier opening recorded the finding: the log is never rewritten, so
+ * the entry that records it stays, and what was written before it cannot be vouched for again (R82).
+ */
+type DestroyedBasis = "own" | "ownOrSameContent" | "restoredVerified" | "restoredUnverified" | "anchorMissing" | "anchorMissingElsewhere" | "logNotIntact";
+const DESTROYED_BASES: DestroyedBasis[] = ["own", "ownOrSameContent", "restoredVerified", "restoredUnverified", "anchorMissing", "anchorMissingElsewhere", "logNotIntact"];
+/** `on`: for `anchorMissingElsewhere`, the dates of the recorded losses ("2026-12-02", or "2026-12-02 and 2026-12-05"). */
+const DESTROYED_NOTE: Record<DestroyedBasis, (n: number, on: string) => string> = {
+  own: (n) => `${plural(n, "file was", "files were")} destroyed under the project's retention rule and ${n === 1 ? "is" : "are"} not included.`,
+  ownOrSameContent: (n) =>
+    n === 1
+      ? "1 file is not included. A verified record in this library shows that it, or another file with the same content, was destroyed under a retention rule."
+      : `${n} files are not included. Verified records in this library show that they, or other files with the same content, were destroyed under a retention rule.`,
+  restoredVerified: (n) =>
+    n === 1
+      ? "1 file is not included. It was left out when this project was restored from a backup, because a verified record in this library shows it was destroyed."
+      : `${n} files are not included. They were left out when this project was restored from a backup, because verified records in this library show they were destroyed.`,
+  restoredUnverified: (n) =>
+    n === 1
+      ? "1 file is not included. It was left out when this project was restored from a backup, because records the app could not verify name it as destroyed."
+      : `${n} files are not included. They were left out when this project was restored from a backup, because records the app could not verify name them as destroyed.`,
+  anchorMissing: (n) =>
+    n === 1
+      ? "1 file is not included. It is marked as destroyed, but this computer's record of where the project's audit log ends was missing or could not be read, so the app cannot confirm that the log is complete or that the file was destroyed."
+      : `${n} files are not included. They are marked as destroyed, but this computer's record of where the project's audit log ends was missing or could not be read, so the app cannot confirm that the log is complete or that they were destroyed.`,
+  anchorMissingElsewhere: (n, on) =>
+    n === 1
+      ? `1 file is not included. It is marked as destroyed, but on ${on} a computer that kept this project's audit log found its record of where the log ends missing or unreadable, so the app cannot confirm that the log is complete or that the file was destroyed.`
+      : `${n} files are not included. They are marked as destroyed, but on ${on} a computer that kept this project's audit log found its record of where the log ends missing or unreadable, so the app cannot confirm that the log is complete or that they were destroyed.`,
+  logNotIntact: (n) =>
+    n === 1
+      ? "1 file is not included. It is marked as destroyed, but the project's audit log does not hold together, so the app cannot confirm it."
+      : `${n} files are not included. They are marked as destroyed, but the project's audit log does not hold together, so the app cannot confirm it.`,
+};
+
+/**
+ * From the project's verified audit log: what each destroyed file rests on. A destruction the log
+ * records is the change's `delete` event (op `retention.destroy`) naming the file's id, or, for a
+ * file destroyed in the project a copy was restored from before its backup was made (the log keeps
+ * that project's ids), the same moment (`destroyedAt` is that change's time) — also for an entry of
+ * the earlier form, which lists no files (R484 j). A match by a moment recorded before a restore cannot
+ * tell such a file from one that restore left out because a file with its bytes was destroyed at that
+ * moment (FR-724; or, by a coincidence of moments, because another project destroyed the same bytes):
+ * it gets the sentence that says it is one or the other. A file a restore
+ * named as left out on unverified records keeps that mark. Any other destroyed file of a restored
+ * copy was left out by a restore: on a verified record, unless a restore made before the files were
+ * named (a count of unverified ones, no list; R473 M1) may have left it out. Such an entry holds only
+ * its counts and its time, so the files it may have left out are told by time (R484 k): a restore
+ * leaves a file out only on a destruction recorded before it, and the file's `destroyedAt` is that
+ * destruction's time; so a file whose `destroyedAt` is at or before the latest such entry's time (or
+ * that has none) may be one of them and gets the unverified sentence. A file whose `destroyedAt` is
+ * later may still be one of them, on unverified records that claim a later time (FR-732 3): it keeps
+ * the verified sentence only where a later restore that left files out on a verified record was made
+ * at or after that time, and so could have left it out; otherwise it gets the unverified one. (A later
+ * restore's verified files are not named by it, so one of them destroyed at or before the earlier
+ * entry's time still gets the unverified sentence: never stated as fact.)
+ */
+function destroyedBasis(events: AuditEvent[]): (a: Asset) => DestroyedBasis {
+  const namedUnverified = new Set<string>();
+  const recordedIds = new Set<string>();
+  /** Moments of destructions recorded since the last restore entry, and before one. */
+  let recordedSince = new Set<string>();
+  const recordedBeforeRestore = new Set<string>();
+  let restored = false;
+  /** The latest time of a restore entry that counted files left out on unverified records without naming them. */
+  let countOnlyUntil = Number.NEGATIVE_INFINITY;
+  /** The latest time of a restore entry that names its unverified files and left files out on a verified record. */
+  let verifiedLeftOutUntil = Number.NEGATIVE_INFINITY;
+  for (const e of events) {
+    const d = (e.details ?? {}) as { op?: unknown; destroyedAssets?: unknown; destroyedUnverifiedAssetIds?: unknown; leftOutUnverified?: unknown; leftOutDestroyed?: unknown };
+    if (e.action === "delete" && d.op === "retention.destroy") {
+      if (Array.isArray(d.destroyedAssets)) for (const id of d.destroyedAssets) if (typeof id === "string") recordedIds.add(id);
+      // Its moment counts whatever the entry's form: one of the earlier form names no files (R484 j).
+      recordedSince.add(e.at);
+    }
+    if (e.action !== "project.restored") continue;
+    restored = true;
+    for (const t of recordedSince) recordedBeforeRestore.add(t);
+    recordedSince = new Set();
+    const t = Date.parse(e.at);
+    if (Array.isArray(d.destroyedUnverifiedAssetIds)) {
+      for (const id of d.destroyedUnverifiedAssetIds) if (typeof id === "string") namedUnverified.add(id);
+    } else if (typeof d.leftOutUnverified === "number" && d.leftOutUnverified > 0) {
+      countOnlyUntil = Math.max(countOnlyUntil, Number.isNaN(t) ? Number.POSITIVE_INFINITY : t);
+      continue;
+    }
+    if (typeof d.leftOutDestroyed === "number" && d.leftOutDestroyed > 0 && !Number.isNaN(t)) verifiedLeftOutUntil = Math.max(verifiedLeftOutUntil, t);
+  }
+  return (a) => {
+    if (namedUnverified.has(a.id)) return "restoredUnverified";
+    if (recordedIds.has(a.id)) return "own";
+    if (a.destroyedAt !== undefined && recordedBeforeRestore.has(a.destroyedAt)) return "ownOrSameContent";
+    if (a.destroyedAt !== undefined && recordedSince.has(a.destroyedAt)) return "own";
+    if (!restored) return "own";
+    if (countOnlyUntil === Number.NEGATIVE_INFINITY) return "restoredVerified";
+    const t = a.destroyedAt === undefined ? Number.NaN : Date.parse(a.destroyedAt);
+    return Number.isNaN(t) || t <= countOnlyUntil || t > verifiedLeftOutUntil ? "restoredUnverified" : "restoredVerified";
+  };
+}
 
 // ------------------------------------------------------------------------------------------
 // Markdown
@@ -185,16 +329,21 @@ function markdownOf(sf: SourceFile, files: string[], derived: Array<{ file: stri
       out.push("", `### ${KIND_LABEL[a.kind]}${escapeMarkdown(at)}`, "");
       if (a.quote) out.push(quote(a.quote), "");
       if (a.body) out.push(para(a.body), "");
-      out.push(`*${escapeMarkdown(a.author)}, ${escapeMarkdown(a.createdAt)}*`);
+      out.push(`*${byline(a)}*`);
     }
   }
   if (notes.length) {
     out.push("", "## Notes");
     for (const n of notes) {
-      out.push("", para(n.body ?? ""), "", `*${escapeMarkdown(n.author)}, ${escapeMarkdown(n.createdAt)}*`);
+      out.push("", para(n.body ?? ""), "", `*${byline(n)}*`);
     }
   }
   return `${out.join("\n")}\n`;
+}
+
+/** An annotation's author and time; an imported one its source gave no author for has none (D22): its time alone. */
+function byline(a: { author?: string; createdAt: string }): string {
+  return a.author ? `${escapeMarkdown(a.author)}, ${escapeMarkdown(a.createdAt)}` : escapeMarkdown(a.createdAt);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -233,18 +382,33 @@ export class ExportFailedError extends Error {
   }
 }
 
+/**
+ * R551 M6: the library was closed (or went offline) while the export read it: a read through the closed library is
+ * refused, so the export would not be true. Nothing is left in the destination, nothing is recorded as a failure.
+ */
+export class ExportCancelledError extends Error {
+  override name = "ExportCancelledError";
+  constructor(projectName: string) {
+    super(exportClosedSentence(projectName));
+  }
+}
+
 const inside = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 
 /**
  * Exports the project in open formats into a new folder in `dest` (outside the library). Errors
- * other than the plain refusals (destination, governance) become ExportFailedError, whose message
- * names no path (R94).
+ * other than the plain refusals (destination, governance) and "locked" become ExportFailedError, whose message
+ * names no path (R94). An export a lock cuts short is "locked" (R386 a), never a failure or a damaged file.
  */
 export async function exportProjectOpenFormats(repo: Repo, projectId: string, dest: string): Promise<ProjectExportResult> {
   try {
     return await exportInner(repo, projectId, dest);
   } catch (err) {
+    // R551 M6: cut by the library's close: cancelled, in its own sentence (never "could not be completed").
+    if (err instanceof LibraryClosedError) throw new ExportCancelledError(repo.getProject(projectId).name);
     if (err instanceof ExportDestinationError || err instanceof PolicyDeniedError || err instanceof ExportFailedError) throw err;
+    // Only a lock is "locked" (R435 d): a file sealed under another key id is damage, an ExportFailedError.
+    if (isLockedRefusal(err)) throw err;
     const code = (err as NodeJS.ErrnoException)?.code;
     throw new ExportFailedError(typeof code === "string" && /^[A-Z_]{2,32}$/u.test(code) ? code : undefined);
   }
@@ -252,6 +416,7 @@ export async function exportProjectOpenFormats(repo: Repo, projectId: string, de
 
 async function exportInner(repo: Repo, projectId: string, dest: string): Promise<ProjectExportResult> {
   const lib = repoLibrary(repo);
+  if (isClosed(lib)) throw new LibraryClosedError(); // R551 M6: nothing read from, or written into, a closed library
   const libReal = await realOrResolved(lib.root);
   const refuseInside = async () => {
     if (inside(await realOrResolved(dest), libReal) || inside(resolve(dest), resolve(lib.root))) {
@@ -296,6 +461,43 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     }
     const loc = conditions.find((c) => c.type === "location");
     allowed.push({ sf, mode: loc && loc.type === "location" ? loc.mode : "keep" });
+  }
+
+  /** Destroyed files by what the project's records say of them (FR-410, R365 a, R473 I2/M1/M5). */
+  const omitted: Record<DestroyedBasis, number> = { own: 0, ownOrSameContent: 0, restoredVerified: 0, restoredUnverified: 0, anchorMissing: 0, anchorMissingElsewhere: 0, logNotIntact: 0 };
+  /** The dates of the recorded losses an `anchorMissingElsewhere` note gives. */
+  let lossDates = "";
+  /** Read only when there is a destroyed original; before the export folder is made, so a read that fails leaves none (R473 M2). */
+  let basisOf: (a: Asset) => DestroyedBasis = () => "own";
+  if (allowed.some(({ sf }) => sf.assets.some((a) => a.role === "original" && a.status === "destroyed"))) {
+    // The log counts as intact only where `verifyAudit` finds it whole (R484 i): besides a chain that
+    // verifies to the head this process holds (`verifiedAuditEvents`), it ends where the anchor kept
+    // outside the library says and no earlier opening recorded it altered — a log cut at its end
+    // verifies again from the reopen's head, and would otherwise lose the restore's entry unnoticed.
+    const log = await verifiedAuditEvents(repo, projectId);
+    const check = log.ok ? await repo.verifyAudit(projectId) : undefined;
+    // What is wrong is said of what it is (FR-732 1): the log itself, or only this computer's record of where it
+    // ends (missing or unreadable now, or recorded as missing at an earlier opening, with the log otherwise whole).
+    const anchorOnly =
+      log.ok &&
+      check !== undefined &&
+      (check.problem === undefined || check.problem.kind === "anchor-missing" || check.problem.kind === "anchors-unreadable") &&
+      !log.events.some((e) => e.action === "audit.anchor-mismatch");
+    let anchorBasis: DestroyedBasis = "anchorMissing";
+    if (log.ok && anchorOnly && check?.problem === undefined) {
+      // Only recorded losses (R507 b): "this computer's" only for one this computer recorded after the latest restore;
+      // otherwise the dates the entries give, and nothing of this computer. Both kinds: the one true note of this
+      // computer, which covers the same files (never two notes for them).
+      const device = repoProjectInfo(repo, projectId).device;
+      const lastRestore = log.events.reduce((at, e, i) => (e.action === "project.restored" ? i : at), -1);
+      const losses = log.events.map((e, i) => ({ e, i })).filter(({ e }) => e.action === "audit.anchor-missing");
+      if (!losses.some(({ e, i }) => e.device === device && i > lastRestore)) {
+        anchorBasis = "anchorMissingElsewhere";
+        const dates = [...new Set(losses.map(({ e }) => formatModified(new Date(e.at), tz).slice(0, 10)))].sort();
+        lossDates = dates.length > 1 ? `${dates.slice(0, -1).join(", ")} and ${dates.at(-1)}` : (dates[0] ?? "");
+      }
+    }
+    basisOf = log.ok && check?.ok ? destroyedBasis(log.events) : anchorOnly ? () => anchorBasis : () => "logNotIntact";
   }
 
   // 2. The export folder (new; never an existing one), written as "<folder>.partial" and renamed
@@ -343,7 +545,6 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
   const getKey = (id: string) => (key && id === key.keyId ? key.key : undefined);
   const notes: string[] = [];
   let omittedLocated = 0;
-  let omittedDestroyed = 0;
   let filesWritten = 0;
   const work = `worker-export-${randomUUID()}`;
   const workDir = join(lib.root, ".tmp", work);
@@ -371,15 +572,17 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
           ...(a.encrypted ? { decode: (r) => r.pipe(decryptStream(getKey)) } : {}),
         });
         if (!sub) written.push(fileName);
+        exportedAs.set(a.id, sub ? `files/${sub}/${fileName}` : `files/${fileName}`);
         filesWritten++;
         return fileName;
       };
+      const exportedAs = new Map<string, string>();
       const takenDerived = new Set<string>();
       const derivedOut: Array<{ file: string; kind: string; lang?: string }> = [];
       for (const a of sf.assets) {
         if (a.role !== "original") continue;
         if (a.status === "destroyed") {
-          omittedDestroyed++;
+          omitted[basisOf(a)]++;
           continue;
         }
         if (mode === "keep" || !LOCATED_MEDIA.test(a.mime)) {
@@ -421,7 +624,7 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
         const lang = typeof a.derivation?.params.lang === "string" ? a.derivation.params.lang : undefined;
         derivedOut.push({ file, kind: a.kind, ...(lang ? { lang } : {}) });
       }
-      await writeFileAtomic(join(dir, "source.json"), `${JSON.stringify(sf, null, 2)}\n`, { mode: 0o600 });
+      await writeFileAtomic(join(dir, "source.json"), `${JSON.stringify(exportedRecord(sf, exportedAs, nameOf), null, 2)}\n`, { mode: 0o600 });
       await writeFileAtomic(join(dir, `${name}.md`), markdownOf(sf, written, derivedOut), { mode: 0o600 });
     }
 
@@ -433,12 +636,26 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     await writeFileAtomic(join(root, "sources.bib"), bib.text, { mode: 0o600 });
 
     if (withheld) notes.push(WITHHELD_NOTE(withheld));
+    // The reference files follow R88's participant rules (R379, FR-A14): a source failing closed is not in them.
+    const codeMissing = csl.excluded.filter((e) => e.reason === PARTICIPANT_CODE_MISSING_NOTE).length;
+    if (codeMissing) {
+      notes.push(
+        `${plural(codeMissing, "source is", "sources are")} not in sources.bib and sources.csl.json because a participant in ${codeMissing === 1 ? "it has" : "them has"} no participant code yet.`,
+      );
+    }
+    // No list of participants' names (an unencrypted project): the true reason and what can be done (R390 d).
+    const noList = csl.excluded.filter((e) => e.reason === PARTICIPANT_NO_LIST_NOTE).length;
+    if (noList) {
+      notes.push(
+        `${plural(noList, "source is", "sources are")} not in sources.bib and sources.csl.json because ${noList === 1 ? "it involves" : "they involve"} a participant and this project keeps no list of participants' names (it is not encrypted), so the app cannot tell which names to replace. Cite them by hand, or keep such sources in an encrypted project.`,
+      );
+    }
     if (omittedLocated) {
       notes.push(
         `${plural(omittedLocated, "file with a location was", "files with a location were")} left out: this project hides locations and no viewing copy without the location exists yet.`,
       );
     }
-    if (omittedDestroyed) notes.push(`${plural(omittedDestroyed, "file was", "files were")} destroyed under the project's retention rule and ${omittedDestroyed === 1 ? "is" : "are"} not included.`);
+    for (const basis of DESTROYED_BASES) if (omitted[basis]) notes.push(DESTROYED_NOTE[basis](omitted[basis], lossDates));
     if (notes.length) await writeFileAtomic(join(root, "notes.txt"), `${notes.join("\n")}\n`, { mode: 0o600 });
     await renameWithRetry(root, finalRoot);
   } catch (err) {
@@ -450,11 +667,16 @@ async function exportInner(repo: Repo, projectId: string, dest: string): Promise
     await shredPath(workDir).catch(() => {});
     activeTemp.delete(work);
   }
+  const omittedDestroyed = DESTROYED_BASES.reduce((n, b) => n + omitted[b], 0);
   await appendLibraryEvent(repo, projectId, "export.project", {
     exported: allowed.length,
     withheld,
     files: filesWritten,
     omittedFiles: omittedLocated + omittedDestroyed,
+  }).catch(async (err: unknown) => {
+    // R551 M6: the library closed before the export could be recorded: no unrecorded export is left behind.
+    if (err instanceof LibraryClosedError) await shredPath(finalRoot).catch(() => {});
+    throw err;
   });
   return { path: finalRoot, exported: allowed.length, withheld, omittedFiles: omittedLocated + omittedDestroyed, notes };
 }

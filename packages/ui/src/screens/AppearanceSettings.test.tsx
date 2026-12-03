@@ -208,6 +208,57 @@ describe("Appearance settings screen", () => {
     await waitFor(() => expect(get).toHaveBeenCalled());
     await act(async () => {});
   });
+
+  it("a failed load offers to load again, not to save again, and loading again clears it (FR-155)", async () => {
+    let fail = true;
+    const saved = { ...DEFAULT_APPEARANCE, theme: "dark" as const };
+    const get = vi.fn(async () => {
+      if (fail) throw new ApiClientError(503, { code: "UNAVAILABLE", message: "The library service is not answering." });
+      return structuredClone(saved);
+    });
+    const put = vi.fn(async () => structuredClone(saved));
+    const client = { appearance: { get, put } } as unknown as ApiClient;
+    render(
+      <AppearanceProvider client={client}>
+        <AppearanceSettingsScreen />
+      </AppearanceProvider>,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load your appearance settings");
+    expect(within(alert).queryByRole("button", { name: "Try saving again" })).toBeNull();
+    fail = false;
+    await userEvent.setup().click(within(alert).getByRole("button", { name: "Try loading again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(put).not.toHaveBeenCalled();
+    expect(root().dataset.theme).toBe("dark");
+  });
+
+  // R468 (M6): focus is not lost to the page when "Try loading again" goes away with its alert.
+  it("after loading again succeeds, focus is on the screen's heading; after it fails again, it stays on the button (FR-155, R468)", async () => {
+    let fail = true;
+    const get = vi.fn(async () => {
+      if (fail) throw new ApiClientError(503, { code: "UNAVAILABLE", message: "The library service is not answering." });
+      return structuredClone({ ...DEFAULT_APPEARANCE, theme: "dark" as const });
+    });
+    const client = { appearance: { get, put: vi.fn() } } as unknown as ApiClient;
+    render(
+      <AppearanceProvider client={client}>
+        <AppearanceSettingsScreen />
+      </AppearanceProvider>,
+    );
+    const user = userEvent.setup();
+    const retry = within(await screen.findByRole("alert")).getByRole("button", { name: "Try loading again" });
+    await user.click(retry);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(document.activeElement).toBe(retry);
+    fail = false;
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Appearance", level: 1 }));
+  });
 });
 
 describe("a typeface from the researcher's own file (R100, Task 57)", () => {
@@ -334,5 +385,52 @@ describe("a typeface from the researcher's own file (R100, Task 57)", () => {
     await waitFor(() => expect(within(region).queryByText("Brill")).toBeNull());
     expect(request).toHaveBeenCalledWith("DELETE", `/settings/fonts/${ID}`);
     expect(screen.queryByRole("option", { name: "From file: Brill" })).toBeNull();
+  });
+});
+
+// FR-756's remainder (R601 b, R617): the saved settings' read has the time limit. Given up, it shows the same alert and
+// "Try loading again" as a failed read, with the true sentence; until then the defaults are shown, with no alert.
+describe("Appearance: a read of the saved settings that never settles (FR-756 remainder)", () => {
+  const NO_ANSWER = "The library service did not answer in time.";
+
+  it("is given up at the limit: the failed read's alert with the true sentence and “Try loading again”, which reads again", async () => {
+    let answer = false;
+    const signals: Array<AbortSignal | undefined> = [];
+    const get = vi.fn((o?: { signal?: AbortSignal }) => {
+      signals.push(o?.signal);
+      return answer ? Promise.resolve(structuredClone({ ...DEFAULT_APPEARANCE, theme: "dark" as const })) : new Promise<AppearanceSettings>(() => undefined);
+    });
+    const client = { appearance: { get, put: vi.fn() } } as unknown as ApiClient;
+    render(
+      <AppearanceProvider client={client} firstReadMs={300}>
+        <AppearanceSettingsScreen />
+      </AppearanceProvider>,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    const alert = await screen.findByRole("alert", {}, { timeout: 5000 });
+    expect(alert.textContent).toContain(`Couldn't load your appearance settings: ${NO_ANSWER}`);
+    expect(alert.textContent).not.toContain("could not be reached");
+    expect(signals[0]?.aborted).toBe(true);
+    answer = true;
+    await userEvent.setup().click(within(alert).getByRole("button", { name: "Try loading again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(root().dataset.theme).toBe("dark");
+  });
+
+  it("a late answer of the read given up changes nothing", async () => {
+    let release!: (s: AppearanceSettings) => void;
+    const get = vi.fn(() => new Promise<AppearanceSettings>((r) => (release = r)));
+    const client = { appearance: { get, put: vi.fn() } } as unknown as ApiClient;
+    render(
+      <AppearanceProvider client={client} firstReadMs={300}>
+        <AppearanceSettingsScreen />
+      </AppearanceProvider>,
+    );
+    await screen.findByRole("alert", {}, { timeout: 5000 });
+    const before = root().dataset.theme;
+    await act(async () => release(structuredClone({ ...DEFAULT_APPEARANCE, theme: "dark" as const })));
+    expect(screen.getByRole("alert").textContent).toContain(NO_ANSWER);
+    expect(root().dataset.theme).toBe(before);
   });
 });

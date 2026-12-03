@@ -12,23 +12,36 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { AttachOutcome, Collection, CurrentLibrary, LibraryApi, LibraryState, ProfileId, IndexStatus, ProjectSummary, SourcePage, Tag } from "../api/library";
 import { errorText, isProjectLocked, knownProfiles } from "../api/library";
+import { ApiClientError, SERVICE_NO_ANSWER, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS } from "../api/client";
+import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { CollectionTree } from "../components/CollectionTree";
 import { DropZone } from "../components/DropZone";
 import { JobsIndicator, type Job } from "../components/JobsIndicator";
+import { PageReads, usePageHost } from "../components/PageReads";
 import { ProjectNav } from "../components/ProjectNav";
 import { RecheckProjectButton, useProjectRecheck } from "../components/RecheckProject";
+import { TranscribeAll } from "../components/TranscribeAll";
+import { useEventFeed, WorkLines } from "../components/WorkLines";
 import { SearchBox } from "../components/SearchBox";
 import { SourceTable } from "../components/SourceTable";
 import { PendingWritesDialog } from "../components/PendingWritesDialog";
 import { StatusBanner, bannersFor, useNoticeDismiss, volumeOf } from "../components/StatusBanner";
 import { TagList } from "../components/TagList";
 import { UserText } from "../components/UserText";
+import { ATTACH_CLOSED_TEXT } from "@ao/shared";
+import { findHref } from "../api/find";
+import { zoteroSyncEventOf } from "../api/zoteroSync";
+import { watchedFoldersHref } from "../api/watchedFolders";
 import "../components/library.css";
-import { PATHS } from "../navigation";
-import { madeSince, NewProject, type UnresolvedCreate } from "./NewProject";
+import { navigate as goTo, PATHS } from "../navigation";
+import { clearPendingFind, guardPendingFind, setPendingFind } from "../reader/readerHandoff";
+import { readerHref } from "../routes/reader";
+import { listInWords, madeSince, NewProject, SameNamedProjects, stillToFillIn, type UnresolvedCreate } from "./NewProject";
 import { NewRecoveryCode } from "./NewRecoveryCode";
 import { SourceDetail } from "./SourceDetail";
 import { UnlockProject } from "./UnlockProject";
+import { LibraryZotero, type ZoteroEvents } from "./LibraryZotero";
+import { noteLostCreate } from "./lostCreates";
 
 /** Where "needs review" outcomes send the researcher (the import review queue, Task 35). */
 export const REVIEW_QUEUE_PATH = PATHS.reviewQueue;
@@ -61,9 +74,32 @@ export interface LibraryProps {
    * while a locked project's unlock screen is shown (it stays mounted, so it is not asked anew).
    */
   firstUse?: (hidden: boolean) => ReactNode;
+  /**
+   * FR-756 B: how long each of the screen's reads of what it shows (the projects, the collections and tags, the sources)
+   * is waited for before it is given up as a read that got no answer (FIRST_READ_TIMEOUT_MS; smaller in tests).
+   */
+  firstReadMs?: number;
+  /**
+   * FR-756 C (R586 M2): how long the event stream is waited for to open before it is closed and tried afresh, after the
+   * screen's usual pause (STREAM_OPEN_TIMEOUT_MS; smaller in tests). A stream that has opened is never ended by it.
+   */
+  streamOpenMs?: number;
+  /**
+   * R641 D2: how long an open event stream may deliver nothing (not even the service's keep-alive) before it is taken
+   * as lost, closed and, after the same pause, opened afresh (STREAM_QUIET_TIMEOUT_MS; smaller in tests).
+   */
+  streamQuietMs?: number;
 }
 
 const message = (err: unknown, fallback: string) => errorText(err, fallback);
+/**
+ * FR-756 B (R586 M5): a read that got no answer says its own sentence — "did not answer in time" where the limit ended
+ * it, "could not be reached" where it failed — never both run together.
+ */
+const noAnswerText = (err: unknown) => (err as ApiClientError).message;
+
+/** FR-756 B: the screen's reads that "Try again" (and a new opening of the event stream) can make again. */
+type FirstRead = "projects" | "collections" | "sources";
 
 /** Sources asked for per page; "Load more" asks for the next page by offset. */
 export const SOURCE_PAGE_SIZE = 100;
@@ -75,11 +111,13 @@ const OUTCOME_TEXT: Record<AttachOutcome["outcome"], string> = {
   duplicate: "Already in the library",
   "needs-review": "Stored; it",
   failed: "Not added",
+  // Said in its own sentence (ATTACH_CLOSED_TEXT, below); never shown on its own.
+  cancelled: "Not added",
 };
 
 const JOB_LABELS: Record<string, string> = { recheck: "Rechecking sources", ocr: "Recognising text", proxy: "Making viewing copies", import: "Importing", transcription: "Transcribing recordings" };
 
-export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse }: LibraryProps) {
+export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, onClosed, projectFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
   const [state, setState] = useState<LibraryState>({
     mode: current.mode,
     ...(current.readOnlyReason ? { readOnlyReason: current.readOnlyReason } : {}),
@@ -104,6 +142,11 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   const [error, setError] = useState<string | undefined>();
   const [sourcesError, setSourcesError] = useState<string | undefined>();
   const [loadingMore, setLoadingMore] = useState(false);
+  /**
+   * The list on screen answers the current search: false from a new search (or reload) until its
+   * first page arrives, so "Load more" never asks at the old list's offset (FR-152).
+   */
+  const [listCurrent, setListCurrent] = useState(false);
   const [reload, setReload] = useState(0);
   /** The address named a project this library does not have (41b2 I1). */
   const [unknownProject, setUnknownProject] = useState(false);
@@ -127,14 +170,101 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
       setNoticeGone((n) => n + 1);
     },
   );
+  // FR-729: a warning kept with the library, dismissed for good: one request each; the banner goes, focus stays in the banners.
+  const dismissing = useRef(new Set<string>());
+  const [warningError, setWarningError] = useState<string | null>(null);
+  const dismissWarning = (id: string) => {
+    if (dismissing.current.has(id)) return;
+    dismissing.current.add(id);
+    setWarningError(null);
+    api.libraries.dismissWarning(id).then(
+      () => {
+        dismissing.current.delete(id);
+        setState((s) => ({ ...s, integrityWarnings: (s.integrityWarnings ?? []).filter((w) => w.keptId !== id) }));
+        setNoticeGone((n) => n + 1);
+      },
+      (err: unknown) => {
+        dismissing.current.delete(id);
+        setWarningError(errorText(err, "The warning could not be dismissed."));
+      },
+    );
+  };
   /** A dialog shows a recovery code not yet confirmed: a library close waits for it. */
   const holdClose = useRef(false);
   /** The library closed while that code was on screen. */
   const [closedUnder, setClosedUnder] = useState(false);
   /** A create whose answer was lost and could not be checked when the dialog closed (fix round 2). */
-  const [unresolved, setUnresolved] = useState<{ create: UnresolvedCreate; state: "unknown" | "still-unknown" | "checking" | "not-created" | { found: ProjectSummary } } | null>(null);
+  const [unresolved, setUnresolved] = useState<{ create: UnresolvedCreate; state: "unknown" | "still-unknown" | "checking" | "not-created" | { found: ProjectSummary } | { many: ProjectSummary[] } } | null>(null);
+  /** FR-187, FR-188: a project just made whose rules ask for what only the researcher can give: a hint, until dismissed. */
+  const [toFillIn, setToFillIn] = useState<{ project: ProjectSummary; words: string[] } | null>(null);
   /** Counts library.state events: an open "Resolve…" dialog reads its list again on each. */
   const [stateSeq, setStateSeq] = useState(0);
+  /** What the Zotero sync's events said (Task Z12: the lines under the header read again after a finished one), and whether the library is still open. */
+  const [zoteroEvents, setZoteroEvents] = useState<ZoteroEvents>({ n: 0, finished: 0 });
+  const [libraryOpen, setLibraryOpen] = useState(true);
+  /**
+   * FR-756 B: the reads that got no answer (none at all, or none in time), with what is said for each; "Try again" is
+   * offered while there is one. `tries` moves each read on: a press, or a new opening of the event stream.
+   */
+  const [unanswered, setUnanswered] = useState<Partial<Record<FirstRead, string>>>({});
+  const [tries, setTries] = useState<Record<FirstRead, number>>({ projects: 0, collections: 0, sources: 0 });
+  /** The reads out now (begun and not settled): a new opening of the stream makes them again, as they may never settle. */
+  const out = useRef(new Set<FirstRead>());
+  const answered = useCallback((r: FirstRead) => {
+    out.current.delete(r);
+    setUnanswered((u) => {
+      if (!(r in u)) return u;
+      const { [r]: _gone, ...rest } = u;
+      return rest;
+    });
+  }, []);
+  const noAnswer = useCallback((r: FirstRead, err: unknown) => {
+    out.current.delete(r);
+    setUnanswered((u) => ({ ...u, [r]: noAnswerText(err) }));
+  }, []);
+  const unansweredRef = useRef(unanswered);
+  unansweredRef.current = unanswered;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  /**
+   * FR-756 B: what has not been read is read again — a read that got no answer, one still out (it may never settle),
+   * and the projects whenever they have not been read. Once per press, once per new opening of the event stream.
+   */
+  const readAgain = useCallback(() => {
+    const again = (r: FirstRead) => r in unansweredRef.current || out.current.has(r) || (r === "projects" && !projectsRef.current);
+    const which = (["projects", "collections", "sources"] as const).filter(again);
+    if (which.length) setTries((t) => ({ ...t, ...Object.fromEntries(which.map((r) => [r, t[r] + 1])) }));
+  }, []);
+  const readAgainRef = useRef(readAgain);
+  readAgainRef.current = readAgain;
+  /** "Try again" was pressed: once nothing is left unanswered, focus goes to the main pane if it was lost. */
+  const triedAgain = useRef(false);
+  const showTryAgain = Object.keys(unanswered).length > 0;
+  /**
+   * R602 M1: one sentence at a time. A read that could not be made at all explains one that got no answer in time, so
+   * "could not be reached" is said alone where any read failed so; "did not answer in time" where every one was given up.
+   */
+  const unansweredText = showTryAgain ? (Object.values(unanswered).find((t) => t !== SERVICE_NO_ANSWER) ?? SERVICE_NO_ANSWER) : undefined;
+  /**
+   * FR-756's remainder: the source's detail, opened beside the list, is part of this page. While the screen says its
+   * one sentence, the panel says none of its own, the sentence covers the panel's read too (R602 M1), and the one
+   * "Try again" reads it again as well (R605 I2). The panel is a side panel: once the screen's own read is unanswered the
+   * screen says the page's sentence in its own place, even where the panel said it first (R641 C2 i).
+   */
+  const { page, sentence: pageSentence, retryAll, tryAgainRef } = usePageHost({
+    sentence: unansweredText,
+    out: () => out.current.size > 0 || !projectsRef.current,
+    retry: () => {
+      triedAgain.current = true;
+      readAgain();
+    },
+  }, { panelsOnly: true });
+  useEffect(() => {
+    if (showTryAgain || !triedAgain.current) return;
+    triedAgain.current = false;
+    const now = document.activeElement;
+    if (!now || now === document.body || !now.isConnected) mainRef.current?.focus();
+  }, [showTryAgain]);
 
   const readOnly = state.mode !== "read-write";
   const project = projects?.find((p) => p.id === projectId);
@@ -157,12 +287,26 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
 
   const closedRef = useRef(onClosed);
   closedRef.current = onClosed;
+  /** The new-project dialog's create whose outcome is being checked or cannot be told (FR-194). */
+  const dialogUncertain = useRef<UnresolvedCreate | null>(null);
+  const libraryNameRef = useRef(current.name);
+  /**
+   * FR-194 (R461 b): as the library closes, each create whose outcome is not known (in the dialog, or this screen's
+   * notice) is left for the chooser, which asks the researcher to look for it when the library is open again.
+   */
+  const noteUnknownCreates = useCallback(() => {
+    const u = unresolvedRef.current;
+    const creates = [u && (u.state === "unknown" || u.state === "still-unknown" || u.state === "checking") ? u.create : null, dialogUncertain.current];
+    for (const c of creates) if (c) noteLostCreate(current.libraryId, libraryNameRef.current, c.name);
+  }, [current.libraryId]);
 
   /**
    * Forgets everything read from a project that is now locked (R114): its collections, tags,
    * sources, open source and attach outcomes; UnlockProject shows in their place.
    */
   const forgetDecrypted = useCallback(() => {
+    // A search's words waiting for the reader are not kept past a lock (Task R12).
+    clearPendingFind();
     staleMore();
     setCollections([]);
     setTags({ tags: [], workspaceTags: [] });
@@ -202,29 +346,59 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
       refresh();
     },
     onLocked: markLocked,
+    firstReadMs,
   });
   const recheckEvent = useRef(recheck.onEvent);
   recheckEvent.current = recheck.onEvent;
+  /** How many times the event stream below has connected again after dropping (R515 N2: the recheck asks again). */
+  const [reconnects, setReconnects] = useState(0);
+
+  /** The work lines follow this screen's own event stream (R679 A2). */
+  const feed = useEventFeed();
 
   // ---- service events: library state, index progress, background jobs ----
   useEffect(() => {
     const ac = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let streams = 0;
     const listen = async () => {
+      const again = streams++ > 0;
+      let first = true;
+      // FR-756 B: at an opening after the stream was lost, without waiting for an event on it, what has not been read is
+      // read again (as FR-750's screens do). The first opening, with the first reads still out, reads nothing more.
+      const onOpen = () => {
+        feed.opened();
+        if (again) readAgainRef.current();
+      };
       try {
-        for await (const e of api.events({ signal: ac.signal })) {
+        for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
+          feed.event(e);
+          // A stream after a drop is open once its first event (the fresh state) arrives: what was missed is asked for.
+          if (first) {
+            first = false;
+            if (again) setReconnects((n) => n + 1);
+          }
           if (e.type === "library.state" && e.data && typeof e.data === "object") {
             const d = e.data as LibraryState;
             if (d.open === false) {
+              setLibraryOpen(false);
+              noteUnknownCreates();
+              clearPendingFind();
               // A new project's recovery code on screen is never taken away (R134 I2): the dialog
               // says the library closed, and the library is left once the code is confirmed.
               if (holdClose.current) setClosedUnder(true);
               else closedRef.current?.();
               continue;
             }
+            setLibraryOpen(true);
             // Each event is the whole state: a reason, lock holder or index state it no longer names is gone.
             setState(({ readOnlyReason: _r, lockedBy: _l, index: _i, ...s }) => ({ ...s, ...d }));
             setStateSeq((n) => n + 1);
+          }
+          const zotero = zoteroSyncEventOf(e);
+          if (zotero) {
+            const done = zotero.state === "finished";
+            setZoteroEvents((z) => ({ n: z.n + 1, finished: z.finished + (done ? 1 : 0), ...(done ? {} : { run: { ref: zotero.ref, done: zotero.done ?? 0, total: zotero.total ?? 0 } }) }));
           }
           if (e.type === "job.progress" && e.data && typeof e.data === "object") {
             const d = e.data as { kind?: string; jobId?: string; done?: number; total?: number; finished?: boolean };
@@ -245,7 +419,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
           }
         }
       } catch {
-        // the stream dropped: listen again shortly (a fresh state arrives first)
+        // the stream dropped, did not open in time (FR-756 C) or fell silent (R641 D2): listen again shortly (a fresh state arrives first)
       }
       if (!ac.signal.aborted) retry = setTimeout(() => void listen(), 2000);
     };
@@ -254,7 +428,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
       ac.abort();
       clearTimeout(retry);
     };
-  }, [api]);
+  }, [api, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
 
   // ---- projects and their profile badges ----
   const showProjects = useCallback((list: ProjectSummary[]) => {
@@ -263,22 +437,34 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     setProfiles(Object.fromEntries(list.map((p) => [p.id, knownProfiles(p.profiles)])));
   }, []);
   useEffect(() => {
-    let live = true;
-    api.projects
-      .list()
-      .then(({ projects: list }) => live && showProjects(list))
-      .catch((err: unknown) => live && setError(message(err, "The projects could not be read.")));
+    const ac = new AbortController();
+    out.current.add("projects");
+    readWithin((signal) => api.projects.list({ signal }), firstReadMs, ac.signal)
+      .then(({ projects: list }) => {
+        if (ac.signal.aborted) return;
+        answered("projects");
+        showProjects(list);
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        if (isUnreachable(err)) return noAnswer("projects", err);
+        // An answer, though a refusal: the give-up it followed is no longer true (R602 I2).
+        answered("projects");
+        setError(message(err, "The projects could not be read."));
+      });
     return () => {
-      live = false;
+      ac.abort();
+      out.current.delete("projects");
     };
-  }, [api, showProjects]);
+  }, [api, showProjects, firstReadMs, tries.projects, answered, noAnswer]);
   const mounted = useRef(true);
-  useEffect(
-    () => () => {
+  // Set again at mount: under strict mode (mount, clean-up, mount) the screen otherwise reads nothing after (FR-762).
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
       mounted.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
   /** Reads the project list again (after the new-project dialog closes, whatever the reason). */
   const reloadProjects = useCallback(async (keep?: ProjectSummary) => {
     const { projects: read } = await api.projects.list();
@@ -292,18 +478,35 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
    * Settles a create whose answer was lost (fix round 2): a successful read of the list says whether
    * the project was made; until then the notice stays. `auto`: the read made as the dialog closed.
    */
+  /** A check is in flight: an automatic one does not start another (R463 M8). */
+  const checkingNow = useRef(false);
   const checkUnresolved = useCallback(
-    async (create: UnresolvedCreate, auto = false) => {
-      setUnresolved({ create, state: "checking" });
+    async (create: UnresolvedCreate, auto = false, quiet = false) => {
+      // R463 M8: an automatic re-check (`quiet`) changes nothing on screen unless it settles the outcome, so the alert
+      // that says the app cannot tell is not taken down and announced again at each one.
+      if (quiet && checkingNow.current) return;
+      checkingNow.current = true;
+      if (!quiet) setUnresolved({ create, state: "checking" });
       try {
         const fresh = madeSince(await reloadProjects(), create);
-        if (mounted.current) setUnresolved({ create, state: fresh.length ? { found: fresh[fresh.length - 1]! } : "not-created" });
+        // FR-204, FR-205: more than one new project with that name is said, and none is taken for the one made then.
+        if (mounted.current) setUnresolved((u) => (quiet && u?.create !== create ? u : { create, state: fresh.length > 1 ? { many: fresh } : fresh.length ? { found: fresh[0]! } : "not-created" }));
       } catch {
-        if (mounted.current) setUnresolved({ create, state: auto ? "unknown" : "still-unknown" });
+        if (mounted.current && !quiet) setUnresolved({ create, state: auto ? "unknown" : "still-unknown" });
+      } finally {
+        checkingNow.current = false;
       }
     },
     [reloadProjects],
   );
+  // FR-182: a notice that cannot tell yet checks again by itself each time the service reports the library's state (it
+  // is answering again); a check that fails leaves the notice as it was, and "Check again" stays.
+  const unresolvedRef = useRef(unresolved);
+  unresolvedRef.current = unresolved;
+  useEffect(() => {
+    const u = unresolvedRef.current;
+    if (stateSeq && u && (u.state === "unknown" || u.state === "still-unknown")) void checkUnresolved(u.create, u.state === "unknown", true);
+  }, [stateSeq, checkUnresolved]);
   const dialogClosed = (unresolvedCreate?: UnresolvedCreate, made?: ProjectSummary) => {
     setCreating(false);
     if (unresolvedCreate) void checkUnresolved(unresolvedCreate, true);
@@ -312,38 +515,74 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
 
   // ---- the selected project's collections and tags ----
   useEffect(() => {
-    if (!projectId || locked) return;
+    if (!projectId || locked) return answered("collections");
     let live = true;
-    Promise.all([api.collections.list(projectId), api.tags.list(projectId)])
+    const ac = new AbortController();
+    out.current.add("collections");
+    readWithin((signal) => Promise.all([api.collections.list(projectId, { signal }), api.tags.list(projectId, { signal })]), firstReadMs, ac.signal)
       .then(([c, t]) => {
         if (!live) return;
+        answered("collections");
         setCollections(c.collections);
         setTags({ tags: t.tags, workspaceTags: t.workspaceTags });
       })
-      .catch((err: unknown) => live && fail(err, "The collections and tags could not be read."));
+      .catch((err: unknown) => {
+        if (!live) return;
+        if (isUnreachable(err)) return noAnswer("collections", err);
+        // An answer, though a refusal: the give-up it followed is no longer true (R602 I2).
+        answered("collections");
+        fail(err, "The collections and tags could not be read.");
+      });
     return () => {
       live = false;
+      ac.abort();
+      out.current.delete("collections");
     };
-  }, [api, projectId, locked, reload]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, projectId, locked, reload, firstReadMs, tries.collections]);
 
   // ---- the sources for the current search and filters ----
   useEffect(() => {
     staleMore();
-    if (!projectId || locked) return;
+    setListCurrent(false);
+    if (!projectId || locked) return answered("sources");
     const ac = new AbortController();
-    api.sources
-      .search(projectId, { ...query(), limit: SOURCE_PAGE_SIZE }, { signal: ac.signal })
+    const asked = filter.text;
+    out.current.add("sources");
+    readWithin((signal) => api.sources.search(projectId, { ...query(), limit: SOURCE_PAGE_SIZE }, { signal }), firstReadMs, ac.signal)
       .then((r) => {
         if (ac.signal.aborted) return;
+        answered("sources");
         setSources(r);
+        setListCurrent(true);
+        setSearched(asked);
         setSourcesError(undefined); // only the sources' own error: other errors stay until dismissed or replaced
       })
       .catch((err: unknown) => {
-        if (!ac.signal.aborted) fail(err, "The sources could not be read.", setSourcesError);
+        if (ac.signal.aborted) return;
+        if (isUnreachable(err)) return noAnswer("sources", err);
+        // An answer, though a refusal: the give-up it followed is no longer true (R602 I2).
+        answered("sources");
+        fail(err, "The sources could not be read.", setSourcesError);
       });
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+      out.current.delete("sources");
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, projectId, locked, filter, reload]);
+  }, [api, projectId, locked, filter, reload, firstReadMs, tries.sources]);
+
+  // ---- Task R12: "Show in the reader" for a hit in an annotation (no request per row: a row does not say whether it has a PDF) ----
+  /** The text of the search whose answer is shown (what the reader is handed). */
+  const [searched, setSearched] = useState("");
+  /** "Show in the reader": the words searched for go to the reader in memory; the address carries ids only. */
+  const showInReader = (sourceId: string) => {
+    if (!projectId) return;
+    setPendingFind(projectId, sourceId, searched);
+    // Watched while the reader opens: a lock, a close or a switch on the way drops them.
+    guardPendingFind((o) => api.events(o));
+    (navigate ?? goTo)(readerHref(projectId, sourceId));
+  };
 
   // ---- how many entries wait in the project's review queue (Task 67): read with the list, never for a locked project ----
   const [waiting, setWaiting] = useState<{ projectId: string; total: number } | undefined>();
@@ -351,15 +590,15 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     setWaiting(undefined);
     if (!projectId || locked) return;
     const ac = new AbortController();
-    api.reviewQueue
-      .count(projectId, { signal: ac.signal })
+    // FR-756 M4 (R602): given up silently at the limit, as when it fails.
+    readWithin((signal) => api.reviewQueue.count(projectId, { signal }), firstReadMs, ac.signal)
       .then((total) => {
         if (!ac.signal.aborted) setWaiting({ projectId, total });
       })
       // Without the count (a read-only library, a lock meanwhile) the link is not offered; the list says why.
       .catch(() => {});
     return () => ac.abort();
-  }, [api, projectId, locked, reload]);
+  }, [api, projectId, locked, reload, firstReadMs]);
 
   // ---- the index (D8): when a rebuild ends, the sources are read again ----
   const indexState = state.index?.state;
@@ -387,7 +626,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   const query = () => ({ text: filter.text, ...(filter.collection ? { collection: filter.collection } : {}), ...(filter.tag ? { tag: filter.tag } : {}) });
 
   const loadMore = async () => {
-    if (!projectId || !sources) return;
+    if (!projectId || !sources || !listCurrent) return;
     const pid = projectId;
     const gen = pageGen.current;
     const ac = new AbortController();
@@ -424,7 +663,10 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
       }
       if (id === projectIdRef.current) return;
       projectIdRef.current = id;
+      clearPendingFind();
       staleMore();
+      // R602 I2: what the project left got no answer for is not said of the next one.
+      setUnanswered(({ projects }) => (projects ? { projects } : {}));
       setProjectId(id);
       setCollections([]);
       setTags({ tags: [], workspaceTags: [] });
@@ -450,6 +692,9 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     }
     if (projects.some((p) => p.id === projectFromAddress)) {
       selectProject(projectFromAddress);
+      // The address already names it, so nothing waits for the address to catch up: a later change
+      // of the address (browser Back or Forward) is followed (FR-151).
+      written.current = undefined;
       return;
     }
     // Not one of this library's projects: select none, so nothing is dropped into the wrong one.
@@ -464,6 +709,23 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
     run()
       .then(refresh)
       .catch((err: unknown) => fail(err, `${what} could not be done.`));
+  };
+
+  /**
+   * A workspace tag's change (R118): it can be refused because some other project is locked (a 409
+   * whose words say so, shown after what could not be done rather than under "Something changed"),
+   * and an interrupted one may have changed some projects, so the tags and sources are read again
+   * whether it worked or not (FR-165).
+   */
+  const editWorkspace = (what: string, run: () => Promise<unknown>) => {
+    setError(undefined);
+    run()
+      .then(refresh)
+      .catch((err: unknown) => {
+        refresh();
+        if (err instanceof ApiClientError && err.code === "CONFLICT" && err.message) setError(`${what} could not be done. ${err.message}`);
+        else fail(err, `${what} could not be done.`);
+      });
   };
 
   const attach = async (paths: string[]) => {
@@ -487,10 +749,12 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
   };
 
   const projectNames = useMemo(() => Object.fromEntries((projects ?? []).map((p) => [p.id, p.name])), [projects]);
+  libraryNameRef.current = state.name ?? current.name;
   const banners = bannersFor(state, { projectNames, index, ...(libraryPath ? { volume: volumeOf(libraryPath) } : {}), ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
   const readOnlyReason = state.readOnlyReason === "offline" ? "The library is offline; attaching waits until it is back." : "This library is read-only.";
 
   return (
+    <PageReads value={page}>
     <div className="ao-library">
       <header className="ao-library__header">
         <UserText as="h1">{state.name ?? current.name}</UserText>
@@ -515,7 +779,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               New recovery code…
             </button>
           )}
-          {project && !locked && <RecheckProjectButton control={recheck} projectId={project.id} readOnly={readOnly} />}
+          {project && !locked && <RecheckProjectButton control={recheck} projectId={project.id} readOnly={readOnly} reconnects={reconnects} />}
           {!locked && !readOnly && project && (
             <a href={importHref(project.id)} onClick={(e) => follow(e, importHref(project.id))}>
               Import
@@ -525,6 +789,11 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
           {!locked && !readOnly && project && (
             <a href={captureHref(project.id)} onClick={(e) => follow(e, captureHref(project.id))}>
               Capture from the web
+            </a>
+          )}
+          {!locked && !readOnly && project && (
+            <a href={findHref(project.id)} onClick={(e) => follow(e, findHref(project.id))}>
+              Find and acquire
             </a>
           )}
           {/* What the ways in left for the researcher to decide (Task 67): after Import and Capture. */}
@@ -541,20 +810,31 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
           <a href={PATHS.appearance} onClick={(e) => follow(e, PATHS.appearance)}>
             Appearance
           </a>
+          <a href={PATHS.zotero} onClick={(e) => follow(e, PATHS.zotero)}>Zotero</a>
+          <a href={PATHS.searchSources} onClick={(e) => follow(e, PATHS.searchSources)}>Search sources</a>
+          <a href={PATHS.yourLibrary} onClick={(e) => follow(e, PATHS.yourLibrary)}>Your library</a>
           <a href={PATHS.extension} onClick={(e) => follow(e, PATHS.extension)}>
             Browser extension
           </a>
           <a href={PATHS.tools} onClick={(e) => follow(e, PATHS.tools)}>
             Optional tools
           </a>
+          {project && <a href={watchedFoldersHref(project.id)} onClick={(e) => follow(e, watchedFoldersHref(project.id))}>Watched folders</a>}
           <a href={PATHS.about} onClick={(e) => follow(e, PATHS.about)}>About and third-party notices</a>
           {onSwitchLibrary && (
-            <button type="button" onClick={onSwitchLibrary}>
+            <button
+              type="button"
+              onClick={() => {
+                noteUnknownCreates();
+                onSwitchLibrary();
+              }}
+            >
               Switch library
             </button>
           )}
         </div>
       </header>
+      <LibraryZotero api={api} projectId={project?.id} open={libraryOpen && !closedUnder} events={zoteroEvents} firstReadMs={firstReadMs} />
       {recovering && (
         <NewRecoveryCode
           api={api}
@@ -599,6 +879,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               variant={b}
               onResolve={() => setResolving({ from: document.activeElement instanceof HTMLElement ? document.activeElement : null })}
               onDismiss={dismissNotice}
+              {...(readOnly ? {} : { onDismissWarning: dismissWarning })}
             />
           ))}
           {noticeError && (
@@ -606,12 +887,17 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               {noticeError}
             </p>
           )}
+          {warningError && (
+            <p role="alert" className="ao-warning">
+              {warningError}
+            </p>
+          )}
         </div>
       )}
       {firstUse?.(locked)}
       <aside className="ao-library__side">
         {projects === undefined ? (
-          <p aria-live="polite">Loading projects…</p>
+          !unanswered.projects && <p aria-live="polite">Loading projects…</p>
         ) : (
           <ProjectNav projects={projects} profiles={profiles} selectedId={projectId} onSelect={selectProject} />
         )}
@@ -621,6 +907,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
         {creating && (
           <NewProject
             api={api}
+            firstReadMs={firstReadMs}
             returnFocusTo={() => {
               // The opener, unless it was disabled meanwhile (the library turned read-only): then the project list.
               const b = newProjectButton.current;
@@ -631,8 +918,21 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               holdClose.current = pending;
             }}
             libraryClosed={closedUnder}
-            onCancel={dialogClosed}
+            onUncertain={(c) => {
+              dialogUncertain.current = c;
+            }}
+            onCancel={(u) => {
+              if (closedUnder) {
+                // The library went away while a held panel was on screen (FR-194): now leave it.
+                setCreating(false);
+                closedRef.current?.();
+                return;
+              }
+              dialogClosed(u);
+            }}
             onCreated={(made) => {
+              // FR-180: a project this dialog made is known, so a notice still unsettled never takes it for the lost create.
+              setUnresolved((u) => (u ? { ...u, create: { ...u.create, before: new Set([...u.create.before, made.id]) } } : u));
               if (closedUnder) {
                 // The library went away while the recovery code was on screen: now leave it.
                 setCreating(false);
@@ -640,6 +940,8 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
                 return;
               }
               dialogClosed(undefined, made);
+              const words = stillToFillIn(made.profiles);
+              setToFillIn(words.length ? { project: made, words } : null);
               setProjects((list) => [...(list ?? []).filter((p) => p.id !== made.id), made]);
               setProfiles((all) => ({ ...all, [made.id]: knownProfiles(made.profiles) }));
               // Selected like any other project: the address names it (41b2 I1).
@@ -647,9 +949,39 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
             }}
           />
         )}
+        {toFillIn && (
+          <section aria-label="What the new project still needs" className="ao-newproject-notice">
+            <p role="status">
+              “<UserText>{toFillIn.project.name}</UserText>” follows rules that ask for what only you can give: {listInWords(toFillIn.words)}. Fill them in under Governance; until then, Governance lists them as not met.
+            </p>
+            <div className="ao-row">
+              <a href={governanceHref(toFillIn.project.id)} onClick={(e) => follow(e, governanceHref(toFillIn.project.id))}>
+                Open Governance
+              </a>
+              <button type="button" onClick={() => setToFillIn(null)}>
+                Dismiss
+              </button>
+            </div>
+          </section>
+        )}
         {unresolved && (
           <section aria-label="A project that may have been created" className="ao-newproject-notice">
-            {typeof unresolved.state === "object" ? (
+            {typeof unresolved.state === "object" && "many" in unresolved.state ? (
+              <>
+                <p role="status">
+                  {unresolved.state.many.length} projects named “<UserText>{unresolved.create.name}</UserText>” were found that were not there before, so the app cannot tell which one was made then.
+                  {unresolved.create.encrypted &&
+                    " The one made then opens with the passphrase you chose; its recovery code was not shown and cannot be shown again. Once it is unlocked, choose “New recovery code…” to get a recovery code you can save."}
+                </p>
+                <SameNamedProjects
+                  projects={unresolved.state.many}
+                  onOpen={(p) => {
+                    setUnresolved(null);
+                    selectProject(p.id);
+                  }}
+                />
+              </>
+            ) : typeof unresolved.state === "object" ? (
               <p role="status">
                 “<UserText>{unresolved.create.name}</UserText>” was created.
                 {unresolved.create.encrypted &&
@@ -668,7 +1000,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               </p>
             )}
             <div className="ao-row">
-              {typeof unresolved.state === "object" ? (
+              {typeof unresolved.state === "object" && "found" in unresolved.state ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -679,7 +1011,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
                 >
                   Open the project
                 </button>
-              ) : unresolved.state === "not-created" ? (
+              ) : unresolved.state === "not-created" || typeof unresolved.state === "object" ? (
                 <button type="button" onClick={() => setUnresolved(null)}>
                   Dismiss
                 </button>
@@ -698,6 +1030,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               selectedId={filter.collection}
               readOnly={readOnly}
               onSelect={(collection) => setFilter((f) => ({ ...f, collection }))}
+              encrypted={project.encrypted}
               onCreate={(name, parentId) => edit("Creating the collection", () => api.collections.create(project.id, name, parentId))}
               onRename={(cid, name) => edit("Renaming the collection", () => api.collections.update(project.id, cid, { name }))}
               onDelete={(cid) =>
@@ -713,11 +1046,12 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               selectedId={filter.tag}
               readOnly={readOnly}
               onSelect={(tag) => setFilter((f) => ({ ...f, tag }))}
+              encrypted={project.encrypted}
               onCreate={(name, scope) => edit("Creating the tag", () => api.tags.create(project.id, name, scope))}
               onRename={(tid, name) => edit("Renaming the tag", () => api.tags.rename(project.id, tid, name))}
-              onRenameWorkspace={(tid, name) => edit("Renaming the workspace tag", () => api.tags.renameWorkspace(tid, name))}
+              onRenameWorkspace={(tid, name) => editWorkspace("Renaming the workspace tag", () => api.tags.renameWorkspace(tid, name))}
               onDeleteWorkspace={(tid) =>
-                edit("Deleting the workspace tag", async () => {
+                editWorkspace("Deleting the workspace tag", async () => {
                   await api.tags.removeWorkspace(tid);
                   setFilter((f) => (f.tag === tid ? { ...f, tag: undefined } : f));
                 })
@@ -738,6 +1072,19 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
             {error}
           </p>
         )}
+        {/* FR-756 B: a read that got no answer says so (each sentence once) and is offered again. */}
+        {pageSentence && (
+          <p role="alert" className="ao-error">
+            {pageSentence}
+          </p>
+        )}
+        {pageSentence !== undefined && (
+          <p>
+            <button type="button" ref={tryAgainRef} onClick={retryAll}>
+              Try again
+            </button>
+          </p>
+        )}
         {unknownProject && (
           <p role="alert" className="ao-error">
             The project named in the address is not in this library. Choose a project from the list.
@@ -756,13 +1103,25 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
         )}
         {project && !locked && (
           <>
+            <WorkLines client={api.client} projectId={project.id} events={feed.events} />
             <SearchBox label="Search sources" onSearch={(text) => setFilter((f) => (f.text === text ? f : { ...f, text }))} />
             <DropZone onPaths={(paths) => void attach(paths)} disabled={readOnly || attaching} disabledReason={attaching ? "Attaching…" : readOnlyReason} target={project.name} />
             {outcomes && (
               <ul aria-label="Attached files" className="ao-plain-list ao-outcomes">
                 {outcomes.map((o, i) => (
-                  <li key={`${o.path}-${i}`} className={o.outcome === "failed" ? "ao-outcome--failed" : undefined}>
-                    <UserText>{baseName(o.path)}</UserText> — {OUTCOME_TEXT[o.outcome] ?? o.outcome}
+                  <li key={`${o.path}-${i}`} className={o.outcome === "failed" || o.outcome === "cancelled" ? "ao-outcome--failed" : undefined}>
+                    {o.outcome === "cancelled" ? (
+                      // FR-749 (R546): one sentence, the service's and the page's (ATTACH_CLOSED_TEXT), the name as the researcher's own text.
+                      <>
+                        {ATTACH_CLOSED_TEXT.before}
+                        <UserText>{baseName(o.path)}</UserText>
+                        {ATTACH_CLOSED_TEXT.after}
+                      </>
+                    ) : (
+                      <>
+                        <UserText>{baseName(o.path)}</UserText> — {OUTCOME_TEXT[o.outcome] ?? o.outcome}
+                      </>
+                    )}
                     {o.outcome === "needs-review" && (
                       <>
                         {" "}
@@ -771,7 +1130,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
                         </a>
                       </>
                     )}
-                    {o.reason && (
+                    {o.reason && o.outcome !== "cancelled" && (
                       <>
                         : <UserText>{o.reason}</UserText>
                       </>
@@ -788,6 +1147,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
                 ))}
               </ul>
             )}
+            <TranscribeAll client={api.client} projectId={project.id} readOnly={readOnly} />
             {sourcesError && (
               <p role="alert" className="ao-error">
                 {sourcesError}
@@ -797,7 +1157,7 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
               <p className="ao-muted">This library is open read-only, so its search index cannot be built here: sources are listed from the library's files, and search looks at titles only.</p>
             )}
             {sources === undefined ? (
-              !sourcesError && <p aria-live="polite">Loading sources…</p>
+              !sourcesError && !unanswered.sources && <p aria-live="polite">Loading sources…</p>
             ) : (sources.total === 0 || listPartial) && (listRebuilding || indexState === "rebuilding") ? (
               // An index being rebuilt is never passed off as an empty library (D8).
               <p role="status">The library's search index is being rebuilt from its files. The sources appear here as soon as it has finished; nothing in the library has been lost.</p>
@@ -821,9 +1181,10 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
                   rebuilding={!!index && index.done < index.total}
                   reviewHref={readOnly ? undefined : (sid) => reviewQueueHref(project.id, sid)}
                   onFollow={follow}
+                  onShowInReader={showInReader}
                 />
                 {sources.items.length < sources.total && (
-                  <button type="button" disabled={loadingMore} onClick={() => void loadMore()}>
+                  <button type="button" disabled={loadingMore || !listCurrent} onClick={() => void loadMore()}>
                     Load more sources
                   </button>
                 )}
@@ -831,12 +1192,13 @@ export function Library({ api, current, libraryPath, onSwitchLibrary, navigate, 
             )}
             {openSource && (
               <div className="ao-library__detail">
-                <SourceDetail api={api} projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} />
+                <SourceDetail api={api} projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} firstReadMs={firstReadMs} />
               </div>
             )}
           </>
         )}
       </main>
     </div>
+    </PageReads>
   );
 }

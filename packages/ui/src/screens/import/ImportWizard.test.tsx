@@ -125,6 +125,31 @@ describe("Bulk Import wizard", () => {
     expect(await screen.findByRole("button", { name: "Pause" })).toBeTruthy();
   });
 
+  it("FR-A21 (R392): no total → \"97 items so far\" and an open-ended bar; a total arriving mid-run → \"x of y\"", async () => {
+    const { m, user } = setup();
+    await scanFolder(user);
+    await toOptions(user);
+    await user.click(screen.getByRole("button", { name: "Start import" }));
+    await screen.findByRole("heading", { name: "Run" });
+    await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+    const bar = await screen.findByRole("progressbar", { name: "Import progress" });
+    expect(screen.getByRole("status").textContent).toBe("Starting…");
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 1 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("1 item so far"));
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 97 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("97 items so far"));
+    expect(screen.queryByText(/of 98/u)).toBeNull();
+    // An open-ended bar: no maximum (and no value, which would read as a full bar of maximum 1).
+    expect(bar.hasAttribute("max")).toBe(false);
+    expect(bar.hasAttribute("value")).toBe(false);
+    expect(screen.getByRole("progressbar", { name: "Import progress" })).toBe(bar);
+    // The source tells its total once it knows it (Zotero web: once its listing is read, R423): the screen switches to "x of y".
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 97, total: 3412 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("97 of 3,412 items"));
+    expect(bar.getAttribute("max")).toBe("3412");
+    expect(bar.getAttribute("value")).toBe("97");
+  });
+
   it("Undo asks with the real counts and calls undo on confirm", async () => {
     const { m, user } = setup();
     await scanFolder(user);
@@ -443,6 +468,23 @@ describe("Bulk Import wizard", () => {
     await waitFor(() => expect((screen.getByRole("radio", { name: "Folders become collections" }) as HTMLInputElement).checked).toBe(true), { timeout: 1000 });
   });
 
+  const UNREADABLE = "This project's rules cannot be read, so nothing can be imported here. Correct them on the Governance screen.";
+
+  it("says why nothing can be imported when the service cannot read the rules; the options stay strict (R379 FR-A18)", async () => {
+    const { user } = setup({ governanceUnreadable: true });
+    expect(await screen.findByText(UNREADABLE)).toBeTruthy();
+    await scanFolder(user);
+    await toOptions(user);
+    expect((screen.getByRole("radio", { name: "Link in place" }) as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("does not say it when the rules are readable (R379 FR-A18)", async () => {
+    const { m } = setup();
+    await waitFor(() => expect(m.calls.some((c) => c.path.endsWith("/governance"))).toBe(true));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByText(UNREADABLE)).toBeNull();
+  });
+
   it("keeps the researcher's own options when the rules arrive", async () => {
     const { user } = setup({ governanceDelayMs: 300 });
     await scanFolder(user);
@@ -659,6 +701,38 @@ describe("Bulk Import wizard", () => {
       open(B1, { batches: [batch("running")] });
       const run = await screen.findByRole("heading", { name: "Run" });
       await waitFor(() => expect(document.activeElement).toBe(run));
+    });
+
+    it("when the run ends, focus stays where the researcher moved it outside the wizard (FR-363)", async () => {
+      const m = mockService({ batches: [batch("running")] });
+      const user = userEvent.setup();
+      render(
+        <>
+          <button type="button">Elsewhere on the page</button>
+          <ImportWizard client={m.client} projectId={P1} batchId={B1} />
+        </>,
+      );
+      const run = await screen.findByRole("heading", { name: "Run" });
+      await waitFor(() => expect(document.activeElement).toBe(run));
+      await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+      const elsewhere = screen.getByRole("button", { name: "Elsewhere on the page" });
+      await user.click(elsewhere);
+      expect(document.activeElement).toBe(elsewhere);
+      await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "finished", counts: REPORT.counts }));
+      await screen.findByRole("heading", { name: "Report and undo" });
+      await screen.findByRole("button", { name: "Undo import" });
+      expect(document.activeElement).toBe(elsewhere);
+    });
+
+    it("when the run ends with focus on the run, focus goes to the report's heading (FR-363)", async () => {
+      const m = mockService({ batches: [batch("running")] });
+      render(<ImportWizard client={m.client} projectId={P1} batchId={B1} />);
+      const run = await screen.findByRole("heading", { name: "Run" });
+      await waitFor(() => expect(document.activeElement).toBe(run));
+      await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+      await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "finished", counts: REPORT.counts }));
+      const report = await screen.findByRole("heading", { name: "Report and undo" });
+      expect(document.activeElement).toBe(report);
     });
 
     it("opened on a running import, it shows the run", async () => {

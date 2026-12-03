@@ -6,8 +6,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { FIXTURE_DOI, FIXTURE_ISBN, buildPdf, buildZip, generateFixtures, type GeneratedFixtures } from "../../../../tests/fixtures/generate.mjs";
+import { FIXTURE_DOI, FIXTURE_ISBN, buildMobi, buildPdf, buildZip, generateFixtures, type GeneratedFixtures } from "../../../../tests/fixtures/generate.mjs";
 import { docxText } from "./docx.js";
+import { extractHtml } from "./html.js";
+import { extractMobi } from "./mobi.js";
+import { extractPdf, pdfSeams } from "./pdf.js";
 import { elements } from "./scan.js";
 import { MAX_TEXT_CHARS, UnsafeFileError, extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
 
@@ -78,6 +81,57 @@ describe("PDF", () => {
     await writeFile(bad, "%PDF-1.7\nnot really a pdf");
     const x = await extractMetadata(bad, "application/pdf");
     expect(x.identifiers).toEqual({ dois: [], isbns: [], arxiv: [] });
+  });
+});
+
+describe("FR-577: a large PDF is not read whole", () => {
+  /** Page 1 with the title, then pages carrying a large image each (the bulk of the file, beyond the first 3 pages). */
+  async function bulkyPdf(): Promise<Buffer> {
+    const { PDFDocument, PDFName, StandardFonts } = await import("pdf-lib");
+    const doc = await PDFDocument.create({ updateMetadata: false });
+    doc.setTitle("Rivers and Memory in Upland Villages");
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    for (let i = 1; i <= 3; i++) doc.addPage([595, 842]).drawText(`Rivers and Memory in Upland Villages, page ${i}`, { x: 50, y: 780, size: 11, font });
+    for (let i = 0; i < 4; i++) {
+      // 8 MiB of bytes no reader of the first pages needs (an unfiltered image, referenced by a later page only).
+      const bulk = doc.context.register(doc.context.stream(Buffer.alloc(8 * 1024 * 1024, i + 1), { Type: "XObject", Subtype: "Image", Width: 2048, Height: 4096, ColorSpace: "DeviceGray", BitsPerComponent: 8 }));
+      const page = doc.addPage([595, 842]);
+      page.node.set(PDFName.of("Resources"), doc.context.obj({ XObject: { Im0: bulk } }));
+    }
+    return Buffer.from(await doc.save({ useObjectStreams: false }));
+  }
+
+  it("reads only the parts it needs (by range from the file), and still gets the title and the first pages' text", async () => {
+    const p = join(tmp, "bulky.pdf");
+    const bytes = await bulkyPdf();
+    await writeFile(p, bytes);
+    let read = 0;
+    pdfSeams.onRead = (n) => (read += n);
+    try {
+      const x = await extractPdf(p);
+      expect(x.title).toBe("Rivers and Memory in Upland Villages");
+      expect(x.text).toContain("page 3");
+    } finally {
+      delete pdfSeams.onRead;
+    }
+    expect(bytes.length).toBeGreaterThan(32 * 1024 * 1024);
+    expect(read).toBeGreaterThan(0);
+    // Far less than the file: the images beyond the first pages are never read.
+    expect(read).toBeLessThan(bytes.length / 8);
+  });
+
+  it("a file that cannot be read part-way ends as unreadable, without waiting for ever", async () => {
+    const p = join(tmp, "bulky-fails.pdf");
+    await writeFile(p, await bulkyPdf());
+    let calls = 0;
+    pdfSeams.onRead = () => {
+      if (++calls > 1) throw new Error("the disk went away");
+    };
+    try {
+      expect(await extractPdf(p)).toEqual({ readFailed: true });
+    } finally {
+      delete pdfSeams.onRead;
+    }
   });
 });
 
@@ -325,9 +379,10 @@ describe("review round 2", () => {
 
   it("text survives a page with no </head> and no <body>", async () => {
     const f = join(tmp, "nohead.html");
-    await writeFile(f, "<html><head><title>T</title><p>Paragraph text here</p>");
+    // A title that looks like one (R394 a: a one-letter "T" is no title any more).
+    await writeFile(f, "<html><head><title>Market Days</title><p>Paragraph text here</p>");
     const x = await extractMetadata(f, "text/html");
-    expect(x.title).toBe("T");
+    expect(x.title).toBe("Market Days");
     expect(x.text).toContain("Paragraph text here");
   });
 
@@ -380,5 +435,107 @@ describe("dispatch", () => {
     const f = join(tmp, "notes.bin");
     await writeFile(f, "binary");
     expect(await extractMetadata(f, "application/octet-stream")).toEqual({ identifiers: { dois: [], isbns: [], arxiv: [] } });
+  });
+});
+
+describe("R394: an embedded title or author is kept only when it looks like one", () => {
+  /** A PDF with the given Info Title/Author and, optionally, an XMP dc:title. */
+  async function pdfWith(o: { info?: string; author?: string; xmpTitle?: string }): Promise<Buffer> {
+    const { PDFDocument, PDFName, StandardFonts } = await import("pdf-lib");
+    const doc = await PDFDocument.create({ updateMetadata: false });
+    if (o.info) doc.setTitle(o.info);
+    if (o.author) doc.setAuthor(o.author);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    doc.addPage([595, 842]).drawText("Subsistence and persistence: agriculture in the Central Plains of China", { x: 50, y: 780, size: 11, font });
+    if (o.xmpTitle) {
+      const xmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">${o.xmpTitle}</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>`;
+      doc.catalog.set(PDFName.of("Metadata"), doc.context.register(doc.context.stream(Buffer.from(xmp, "utf8"), { Type: "Metadata", Subtype: "XML" })));
+    }
+    return Buffer.from(await doc.save({ useObjectStreams: false }));
+  }
+
+  it("the owner's case: an Info Title that is a production code, no XMP title → no title", async () => {
+    const p = join(tmp, "r394-owner.pdf");
+    await writeFile(p, await pdfWith({ info: "S0003598X20000800jra 900..915" }));
+    const x = await extractMetadata(p, "application/pdf");
+    expect(x.title).toBeUndefined();
+    expect(x.text).toContain("Subsistence and persistence");
+  });
+
+  it("an XMP title that is junk and an Info Title that is real → the real one", async () => {
+    const p = join(tmp, "r394-xmp-junk.pdf");
+    await writeFile(p, await pdfWith({ xmpTitle: "JQE-2020-0041.R1", info: "Subsistence and persistence" }));
+    expect((await extractMetadata(p, "application/pdf")).title).toBe("Subsistence and persistence");
+  });
+
+  it("an embedded title that is the file's own name is dropped", async () => {
+    const p = join(tmp, "Field Notes Draft.pdf");
+    await writeFile(p, await pdfWith({ info: "Field Notes Draft" }));
+    expect((await extractMetadata(p, "application/pdf")).title).toBeUndefined();
+  });
+
+  it("stock authors are dropped; a real name is kept", async () => {
+    const a = join(tmp, "r394-admin.pdf");
+    await writeFile(a, await pdfWith({ info: "On Liberty", author: "Administrator" }));
+    const xa = await extractMetadata(a, "application/pdf");
+    expect(xa.title).toBe("On Liberty");
+    expect(xa.creators).toBeUndefined();
+    const b = join(tmp, "r394-maria.pdf");
+    await writeFile(b, await pdfWith({ author: "Maria Lopez; Microsoft Office User" }));
+    expect((await extractMetadata(b, "application/pdf")).creators).toEqual([{ given: "Maria", family: "Lopez", role: "author" }]);
+  });
+
+  it("DOCX core properties: 'Document1' by 'User' gives no title and no author", async () => {
+    const f = join(tmp, "r394.docx");
+    const core = `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Document1</dc:title><dc:creator>User</dc:creator></cp:coreProperties>`;
+    await writeFile(f, buildZip([{ name: "docProps/core.xml", data: core }, { name: "word/document.xml", data: "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>" }]));
+    const x = await extractMetadata(f, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    expect(x.title).toBeUndefined();
+    expect(x.creators).toBeUndefined();
+  });
+
+  it("EPUB (R410 f): an OPF title 'Untitled' by 'calibre' gives no title and no author; the title as found does not reach the import", async () => {
+    const f = join(tmp, "r410.epub");
+    const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Untitled</dc:title><dc:creator>calibre</dc:creator></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>`;
+    await writeFile(
+      f,
+      buildZip([
+        { name: "mimetype", data: "application/epub+zip", store: true },
+        { name: "META-INF/container.xml", data: '<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>' },
+        { name: "c.opf", data: opf },
+        { name: "c1.xhtml", data: "<html><body><p>Some text of the book.</p></body></html>" },
+      ]),
+    );
+    const x = await extractMetadata(f, "application/epub+zip");
+    expect(x.title).toBeUndefined();
+    expect(x.creators).toBeUndefined();
+    expect(x).not.toHaveProperty("rawTitles");
+  });
+
+  it("MOBI (R410 f): an EXTH title 'Untitled' by 'calibre' gives the PalmDB name and no author", async () => {
+    const f = join(tmp, "r410.mobi");
+    await writeFile(f, buildMobi({ exth: [[503, "Untitled"], [100, "calibre"]], fullName: "Document1" }));
+    const x = await extractMetadata(f, "application/x-mobipocket-ebook");
+    expect(x.title).toBe("salt_roads");
+    expect(x.creators).toBeUndefined();
+    expect(x).not.toHaveProperty("rawTitles");
+  });
+
+  it("R425 a: every embedded title as found, in reading order, for the file check (PDF, MOBI, HTML)", async () => {
+    const p = join(tmp, "r425.pdf");
+    await writeFile(p, await pdfWith({ xmpTitle: "untitled", info: "Front Matter" }));
+    expect((await extractPdf(p)).rawTitles).toEqual(["untitled", "Front Matter"]);
+    const m = join(tmp, "r425.mobi");
+    await writeFile(m, buildMobi({ exth: [[503, "Untitled"]], fullName: "Front Matter" }));
+    expect((await extractMobi(m)).rawTitles).toEqual(["Untitled", "Front Matter", "salt_roads"]);
+    const h = join(tmp, "r425.html");
+    await writeFile(h, '<html><head><meta name="citation_title" content="Untitled"><title>Index</title></head><body>x</body></html>');
+    expect((await extractHtml(h)).rawTitles).toEqual(["Untitled", "Index"]);
+  });
+
+  it("HTML: a <title> that is a file name is dropped", async () => {
+    const f = join(tmp, "r394.html");
+    await writeFile(f, "<html><head><title>chapter3.pdf</title></head><body>x</body></html>");
+    expect((await extractMetadata(f, "text/html")).title).toBeUndefined();
   });
 });

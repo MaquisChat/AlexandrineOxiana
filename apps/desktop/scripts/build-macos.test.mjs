@@ -49,7 +49,10 @@ describe("macosTarget", () => {
     assert.equal(a.triple, "aarch64-apple-darwin");
     assert.equal(a.label, "apple-silicon");
     assert.equal(a.node.key, "darwin-arm64");
-    assert.deepEqual(a.workerArgs, ["--constraints", "none"]);
+    // FR-730 (R503 j): Apple Silicon on its complete pin set, every package of the bundle named.
+    assert.equal(a.workerArgs[0], "--constraints");
+    assert.match(a.workerArgs[1], /services\/media-worker\/packaging\/constraints-macos-arm64\.txt$/);
+    assert.ok(existsSync(a.workerArgs[1]));
     assert.match(a.workerBundle, /apps\/desktop\/sidecars\/ao-worker-aarch64-apple-darwin$/);
     assert.equal(a.dmgName("0.1.0"), "Alexandrine-Oxiana-0.1.0-apple-silicon.dmg");
 
@@ -101,6 +104,67 @@ describe("the resource layout", () => {
     const plist = readFileSync(join(DESKTOP, "src-tauri", "Info.plist"), "utf8");
     assert.match(plist, /<key>NSAppTransportSecurity<\/key>\s*<dict>\s*<key>NSAllowsLocalNetworking<\/key>\s*<true\/>\s*<\/dict>/);
     assert.doesNotMatch(plist, /NSAllowsArbitraryLoads/);
+  });
+
+  // A small reader for the plist's top-level dictionary: keys with their value's tag and text. It checks that
+  // the tags are balanced (so the file is well-formed XML for this simple shape) and throws otherwise.
+  function readTopLevelPlist(xml) {
+    const body = xml.replace(/<!--[\s\S]*?-->/g, "").replace(/<\?xml[^>]*\?>/, "").replace(/<!DOCTYPE[^>]*>/, "");
+    const stack = [];
+    const tokens = body.match(/<[^>]+>|[^<]+/g) ?? [];
+    const entries = [];
+    let key = null;
+    let valueStart = null;
+    for (const t of tokens) {
+      if (t.startsWith("<")) {
+        const closing = t.startsWith("</");
+        const selfClosing = t.endsWith("/>");
+        const name = /^<\/?([A-Za-z]+)/.exec(t)?.[1];
+        assert.ok(name, `unreadable tag ${t}`);
+        if (closing) {
+          assert.equal(stack.pop(), name, `unbalanced </${name}>`);
+          if (stack.length === 2 && valueStart !== null && key !== null) {
+            entries.push({ key, tag: name, text: valueStart.text ?? "" });
+            key = null;
+            valueStart = null;
+          }
+        } else if (selfClosing) {
+          if (stack.length === 2 && key !== null) {
+            entries.push({ key, tag: name, text: "" });
+            key = null;
+          }
+        } else {
+          stack.push(name);
+          if (stack.length === 3 && name !== "key" && valueStart === null && key !== null) valueStart = { text: "" };
+          if (stack.length === 3 && name === "key") {
+            /* key text follows */
+          }
+        }
+      } else if (stack.length === 3 && stack[2] === "key") {
+        key = t;
+      } else if (stack.length === 3 && valueStart !== null) {
+        valueStart.text += t;
+      }
+    }
+    assert.deepEqual(stack, [], "every tag is closed");
+    return entries;
+  }
+
+  it("Info.plist declares NSFileProviderDomainUsageDescription", () => {
+    const xml = readFileSync(join(DESKTOP, "src-tauri", "Info.plist"), "utf8");
+    const entries = readTopLevelPlist(xml);
+    const text = entries.find((e) => e.key === "NSFileProviderDomainUsageDescription");
+    assert.ok(text, "the key is declared");
+    assert.equal(text.tag, "string");
+    assert.equal(
+      text.text,
+      "Alexandrine Oxiana reads the files in the cloud-drive folders you choose to watch, to copy them into your library. It never changes, moves or deletes them.",
+    );
+    // Nothing else in the plist changed: the App Transport Security entry is still there, and these are the only top-level keys.
+    assert.deepEqual(entries.map((e) => e.key).sort(), ["NSAppTransportSecurity", "NSFileProviderDomainUsageDescription"]);
+    assert.match(xml, /<key>NSAppTransportSecurity<\/key>\s*<dict>\s*<key>NSAllowsLocalNetworking<\/key>\s*<true\/>\s*<\/dict>/);
+    // The comment above the key names Apple's page and the date it was read, as the App Transport Security comment does.
+    assert.match(xml, /protected-resources,\s*read 2026-11-13/);
   });
 
   it("stages the three helpers, keeping the worker's symbolic links and the programs executable", () => {
@@ -391,6 +455,25 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     assert.match(wf, new RegExp(`MACOSX_DEPLOYMENT_TARGET: "${PINS.minimumSystemVersion.replace(".", "\\.")}"`));
   });
 
+  it("smoke-tests the worker on the build's own pin set, and keys the build venv's cache on both constraints files (FR-730)", () => {
+    const smoke = wf.split("\n").find((l) => l.includes("build-sidecars.mjs --skip-build --smoke"));
+    assert.ok(smoke, "no smoke step");
+    // build-sidecars.mjs picks the Mac's own constraints file by default, as build-macos.mjs passes it.
+    assert.doesNotMatch(smoke, /--constraints/);
+    const keys = wf.split("\n").filter((l) => /desktop-macos-build-\$\{\{ matrix\.runner \}\}/.test(l));
+    assert.equal(keys.length, 2);
+    for (const k of keys) assert.match(k, /'services\/media-worker\/packaging\/constraints-macos-x86_64\.txt', 'services\/media-worker\/packaging\/constraints-macos-arm64\.txt'\)/);
+  });
+
+  it("asks for Python 3.13.17 exactly, the patch release Mac build 10 shipped, and keys the build venv's cache on it (R506 M4)", () => {
+    const setup = wf.slice(wf.indexOf("uses: actions/setup-python@"), wf.indexOf("name: Rust"));
+    assert.match(setup, /^ {10}python-version: "3\.13\.17"$/m);
+    assert.doesNotMatch(wf, /python-version: "3\.13"$/m);
+    const keys = wf.split("\n").filter((l) => /desktop-macos-build-\$\{\{ matrix\.runner \}\}/.test(l));
+    assert.equal(keys.length, 2);
+    for (const k of keys) assert.match(k, /-py3\.13\.17-/);
+  });
+
   it("pins every action by full commit id, with its release named (R167 b)", () => {
     const uses = wf.split("\n").filter((l) => /^\s*-?\s*uses:/.test(l));
     assert.ok(uses.length >= 10);
@@ -406,6 +489,20 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     const between = wf.slice(at("run: node apps/desktop/scripts/build-macos.mjs"), at("name: Upload the disk image"));
     assert.doesNotMatch(between, /\n {6}- (uses|name|run):/, "no step between the build and the upload");
     assert.match(wf.slice(at("name: Upload the disk image"), at("uses: actions/upload-artifact")), /if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}/);
+  });
+
+  it("keeps the system's crash reports after the launch checks, also when one failed (Task MAC5)", () => {
+    const at = (s) => wf.indexOf(s);
+    const start = at("name: Upload the crash reports");
+    assert.ok(start > at("name: Launch check R"), "after both launch checks");
+    const block = wf.slice(start, wf.indexOf("\n      - ", start));
+    assert.match(block, /if: \$\{\{ !cancelled\(\) \}\}/);
+    assert.match(block, /uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\.6\.2/);
+    assert.match(block, /name: mac-crash-reports\n/);
+    assert.match(block, /path: ~\/Library\/Logs\/DiagnosticReports\/\*\n/);
+    assert.match(block, /if-no-files-found: ignore/);
+    // Both launch checks run after a failed one (each needs only the build).
+    for (const name of ["Launch check A-D", "Launch check R"]) assert.match(wf.slice(at(`name: ${name}`), wf.indexOf("run:", at(`name: ${name}`))), /if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}/, name);
   });
 
   it("saves the caches even when a later step failed", () => {
@@ -499,7 +596,8 @@ describe("plan (--dry-run)", () => {
       const text = steps.map((s) => s.describe).join("\n");
       assert.match(text, new RegExp(`node-${PINS.node.version}-darwin-${arch}\\.tar\\.gz`));
       assert.match(text, /MACOSX_DEPLOYMENT_TARGET=15\.0/);
-      assert.match(text, new RegExp(arch === "x64" ? "constraints-macos-x86_64\\.txt" : "--constraints none"));
+      assert.match(text, new RegExp(arch === "x64" ? "constraints-macos-x86_64\\.txt" : "constraints-macos-arm64\\.txt"));
+      assert.doesNotMatch(text, /--constraints none/);
       assert.match(text, /notices\.mjs .*--node .*bin\/node/);
     }
     assert.ok(!plan(macosTarget("arm64"), { debugApp: false }).some((s) => s.id.endsWith("-debug")));

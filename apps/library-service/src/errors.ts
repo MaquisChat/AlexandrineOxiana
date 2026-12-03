@@ -4,8 +4,9 @@
  * one place.
  */
 import { CslBundleMissingError, CustomStyleSandboxError, GovernanceParseError, ParticipantCodeMissingError, UnknownStyleError } from "@ao/core";
-import type { ResettableSetting, ServiceErrorBody, ServiceErrorCode } from "@ao/shared";
+import { LIBRARY_CLOSED_TEXT, RECOVERY_PENDING_REOPEN_TEXT, RECOVERY_PENDING_TEXT, type ResettableSetting, type ServiceErrorBody, type ServiceErrorCode } from "@ao/shared";
 import {
+  AnnotationLimitError,
   AppSettingReadableError,
   AppSettingUnreadableError,
   AcknowledgementRequiredError,
@@ -19,6 +20,7 @@ import {
   EncryptionFormatError,
   ExportDestinationError,
   ExportFailedError,
+  ExportCancelledError,
   FieldworkInUseError,
   ReviewEntryDecidedError,
   GovernanceConflictError,
@@ -31,6 +33,9 @@ import {
   MoveVerificationError,
   OldCopiesUnreadableError,
   WatchedFoldersUnreadableError,
+  WatchFileNotLocalError,
+  FolderNotAnsweringError,
+  WatchStoppedError,
   ApprovedFoldersUnreadableError,
   PathEscapeError,
   ProxyRecordRefusedError,
@@ -49,6 +54,8 @@ import {
   ImmutableProvenanceError,
   InvalidConfirmTokenError,
   InvalidRecoveryCodeError,
+  LibraryClosedError,
+  BackupCancelledError,
   LibraryMovedError,
   LibraryNotWritableError,
   MoveNotAllowedError,
@@ -59,6 +66,7 @@ import {
   ProjectLockedError,
   ReadOnlyLibraryError,
   RecoveryPendingError,
+  isDiskFull,
   ResourceMissingError,
   WorkerJobError,
   WorkerToolError,
@@ -94,8 +102,12 @@ export const SETTINGS_FILES: Record<string, { reason?: ResettableSetting; what: 
   "extension-pairings.json": { reason: "extension-pairings", what: "The list of paired browsers", it: "it was" },
   "fonts.json": { reason: "fonts", what: "The list of added fonts", it: "it was" },
   "appearance.json": { reason: "appearance", what: "The appearance settings", it: "they were" },
+  "background.json": { reason: "background", what: "The setting for keeping this Mac awake", it: "it was" },
   "notices.json": { what: "The app's list of notices on this computer", it: "it was" },
 };
+
+/** A missing optional tool, in general words (409 TOOL_NOT_INSTALLED; its id, when known, is the reason). */
+export const TOOL_NOT_INSTALLED_TEXT = "A tool this needs is not installed on this computer. The Optional tools screen shows how to get it.";
 
 /** Library error → status, code, plain message. Unknown errors are INTERNAL with a generic message. */
 export function toApiError(err: unknown): ApiError {
@@ -103,7 +115,8 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof PolicyDeniedError) return new ApiError(403, "POLICY_DENIED", "This project's rules do not allow that.", err.reason);
   if (err instanceof PendingWriteChoiceError) return new ApiError(409, "CONFLICT", err.message, err.allowed.length ? `allowed: ${err.allowed.join(", ")}` : "allowed: none");
   // A recorded choice whose step could not be carried out yet: the plain reason is kept (R131 c).
-  if (err instanceof PendingWriteIncompleteError) return new ApiError(409, "CONFLICT", err.message);
+  // FR-736: marked, so that the list says the library's sentence of the undo's state, not "something changed meanwhile".
+  if (err instanceof PendingWriteIncompleteError) return new ApiError(409, "CONFLICT", err.message, "rollback-incomplete");
   if (err instanceof BatchRefusedError) {
     if (err.denied) return new ApiError(403, "POLICY_DENIED", "This project's rules do not allow that.", err.reason);
     // Running (being paused or undone) or already finished: a state conflict (R102, by kind — R106).
@@ -111,7 +124,15 @@ export function toApiError(err: unknown): ApiError {
     if (err.kind === "locked") return new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.", err.reason);
     return new ApiError(400, "VALIDATION", err.reason);
   }
+  // A source's annotations at a cap (R74 I4): nothing was written (Task R4).
+  if (err instanceof AnnotationLimitError) return err.kind === "count" ? new ApiError(409, "CONFLICT", err.message) : new ApiError(413, "PAYLOAD_TOO_LARGE", err.message);
   if (err instanceof ReadOnlyLibraryError) return new ApiError(409, "READ_ONLY", "This library is open read-only, so nothing can be changed.");
+  // FR-749 (R546; R551 M5): the change reached the engine after its library was closed; nothing was written. A code of
+  // its own (not the offline one, whose words speak of a drive coming back), true whether or not another library is
+  // open by now. A request that finds no library open at all keeps 503 LIBRARY_OFFLINE (requireSession).
+  if (err instanceof LibraryClosedError) return new ApiError(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT);
+  // R551 I2: a backup the close cancelled: nothing kept, nothing recorded; its own sentence names the project.
+  if (err instanceof BackupCancelledError) return new ApiError(409, "LIBRARY_CLOSED", err.message);
   if (err instanceof WrongPassphraseError) return new ApiError(401, "WRONG_PASSPHRASE", "That passphrase is not correct.");
   if (err instanceof InvalidRecoveryCodeError) return new ApiError(401, "WRONG_PASSPHRASE", "That recovery code is not valid.");
   if (err instanceof ProjectLockedError) return new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.");
@@ -142,6 +163,7 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof CustomStyleSandboxError || err instanceof SandboxError) return new ApiError(400, "VALIDATION", "That citation style could not be used (it is too complex or took too long).");
   if (err instanceof ParticipantCodeMissingError) return new ApiError(409, "CONFLICT", "A participant in these sources has no participant code yet, so they cannot be cited.");
   if (err instanceof ExportDestinationError) return new ApiError(400, "VALIDATION", err.message);
+  if (err instanceof ExportCancelledError) return new ApiError(409, "LIBRARY_CLOSED", err.message); // R551 M6
   if (err instanceof ExportFailedError) return new ApiError(500, "INTERNAL", "The export could not be finished; nothing was left half-written.");
   if (err instanceof BackupNotRecordedError) return new ApiError(500, "INTERNAL", err.message);
   if (err instanceof DestroyedParentError || err instanceof MissingParentError) return new ApiError(409, "CONFLICT", "The file this would be made from is no longer there.");
@@ -158,6 +180,13 @@ export function toApiError(err: unknown): ApiError {
   // This computer's list of old library copies could not be read: nothing written (Task 68, ruling 1).
   if (err instanceof OldCopiesUnreadableError) return new ApiError(503, "UNAVAILABLE", err.message);
   if (err instanceof WatchedFoldersUnreadableError) return new ApiError(503, "UNAVAILABLE", err.message);
+  // A watched folder's file the researcher acted on is not on this computer, or is changing: nothing was read (W7).
+  if (err instanceof WatchFileNotLocalError) return new ApiError(409, "CONFLICT", err.message);
+  // A watched folder that did not answer (A6).
+  // FR-741 (R503 m): the watch stopped between the act's request and its turn; nothing was done, and a new try runs
+  // without the watch.
+  if (err instanceof WatchStoppedError) return new ApiError(409, "CONFLICT", "Watching of this folder stopped before this could be done, so nothing was changed. Try again.");
+  if (err instanceof FolderNotAnsweringError) return new ApiError(503, "UNAVAILABLE", "The folder did not answer. Try again when it is reachable.");
   if (err instanceof ApprovedFoldersUnreadableError) return new ApiError(503, "UNAVAILABLE", err.message);
   if (err instanceof MoveVerificationError) return new ApiError(409, "CONFLICT", "The copied library did not verify; the old copy is kept and nothing was switched.");
   if (err instanceof LockNotWritableError) return new ApiError(409, "READ_ONLY", "The library's lock file cannot be written.");
@@ -167,22 +196,26 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof CustomStyleError) return new ApiError(400, "VALIDATION", err.message);
   if (err instanceof NoMediaError) return new ApiError(400, "VALIDATION", err.message);
   if (err instanceof AcknowledgementRequiredError) return new ApiError(409, "ACKNOWLEDGEMENT_REQUIRED", err.explanation);
-  if (err instanceof RecoveryPendingError) return new ApiError(409, "CONFLICT", "This project refuses changes until an interrupted change is resolved; see the library's integrity warnings.");
+  if (err instanceof RecoveryPendingError) return new ApiError(409, "CONFLICT", err.reason === "reopen" ? RECOVERY_PENDING_REOPEN_TEXT : RECOVERY_PENDING_TEXT);
   if (err instanceof FolderNotEmptyError || err instanceof AlreadyALibraryError) return new ApiError(409, "CONFLICT", err.message);
   if (err instanceof WrongLibraryError || err instanceof LibraryMovedError || err instanceof CorruptLibraryError) return new ApiError(409, "CONFLICT", err.message);
   if (err instanceof LibraryNotWritableError) return new ApiError(409, "READ_ONLY", err.message);
   if (err instanceof MoveNotAllowedError) {
     // Changes still being written are a passing conflict, not a rule (R106).
     if (err.code === "pending-writes") return new ApiError(409, "CONFLICT", "Some changes are still being written. Try the move again in a moment.");
+    if (err.code === "move-unfinished") return new ApiError(409, "CONFLICT", err.message);
     return new ApiError(403, "POLICY_DENIED", "The library cannot be moved there.", err.message);
   }
   if (err instanceof InvalidConfirmTokenError) return new ApiError(400, "VALIDATION", "That confirmation is not valid (it is single use and expires).");
   if (err instanceof WorkerUnavailableError) return new ApiError(503, "WORKER_UNAVAILABLE", "The media helper is not running.", err.message);
   // An optional tool (Task 48a, R126): a missing one is named (reason = its tool id) so the interface
   // can offer the Optional tools screen; a failed install or update keeps the worker's code (reason).
-  if (err instanceof WorkerToolError && err.code === "TOOL_NOT_INSTALLED") return new ApiError(409, "TOOL_NOT_INSTALLED", "A tool this needs is not installed on this computer. The Optional tools screen shows how to get it.", err.tool);
+  if (err instanceof WorkerToolError && err.code === "TOOL_NOT_INSTALLED") return new ApiError(409, "TOOL_NOT_INSTALLED", TOOL_NOT_INSTALLED_TEXT, err.tool);
   if (err instanceof WorkerJobError && err.code.startsWith("TOOL_")) return new ApiError(502, "TOOL_FAILED", "The tool could not be installed or updated. Nothing was left half-installed; try again later.", err.code);
   if (err instanceof WorkerJobError) return new ApiError(502, "INTERNAL", "The media helper could not finish the job.", err.code);
+  // R439 (1): a full disk (or a quota), by its code or one it wraps, in plain words on every route: a condition the
+  // researcher can mend and then retry (503, as the file's other "not available now" answers), no path or system text.
+  if (isDiskFull(err)) return new ApiError(503, "DISK_FULL", "The disk is full. Free some space and try again.");
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT" || code === "ENOTDIR") return new ApiError(404, "NOT_FOUND", "That file or folder could not be found.");
   if (code === "EACCES" || code === "EPERM") return new ApiError(409, "READ_ONLY", "That file or folder cannot be written to.");

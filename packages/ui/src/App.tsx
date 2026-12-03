@@ -12,13 +12,19 @@ import { BackToLibrary, normalisePath, PATHS, projectInQuery, useDropGuard, useL
 import { GovernanceRoutes, isGovernancePath } from "./routes/governance";
 import { importRoute, isImportPath } from "./routes/import";
 import { isLibraryPath, LibraryRoutes } from "./routes/library";
+import { isReaderPath, ReaderRoute } from "./routes/reader";
 import { isTranscriptPath, TranscriptRoute } from "./routes/transcript";
 import { About } from "./screens/About";
 import { AppearanceSettingsScreen } from "./screens/AppearanceSettings";
 import { CaptureRoute } from "./screens/Capture";
 import { ExtensionPairingRoute } from "./screens/ExtensionPairing";
+import { FindAcquire } from "./screens/FindAcquire";
 import { ToolsSetupRoute } from "./screens/ToolsSetup";
+import { WatchedFoldersRoute } from "./screens/WatchedFolders";
+import { ZoteroSync } from "./screens/ZoteroSync";
 import { ResearcherNameSetting } from "./screens/ResearcherName";
+import { SearchSources } from "./screens/SearchSources";
+import { YourLibrary } from "./screens/YourLibrary";
 import type { ServiceConnection } from "./serviceConnection";
 import { AppearanceProvider } from "./theme/AppearanceProvider";
 
@@ -38,9 +44,15 @@ export const ROUTES: readonly AppRoute[] = [
   { matches: isImportPath, render: (loc, client) => importRoute(loc, client), back: true },
   { matches: isGovernancePath, render: (loc, client) => <GovernanceRoutes client={client} loc={loc} />, back: true },
   { matches: isTranscriptPath, render: (loc, client) => <TranscriptRoute client={client} loc={loc} />, back: true },
+  { matches: isReaderPath, render: (loc, client) => <ReaderRoute client={client} loc={loc} />, back: true },
   { matches: (p) => p === PATHS.capture, render: (loc, client) => <CaptureRoute client={client} loc={loc} />, back: true },
+  { matches: (p) => p === PATHS.find, render: (loc, client) => <FindAcquire client={client} loc={loc} />, back: true },
   { matches: (p) => p === PATHS.extension, render: (_loc, client, port) => <ExtensionPairingRoute client={client} port={port} />, back: true },
   { matches: (p) => p === PATHS.tools, render: (loc, client) => <ToolsSetupRoute client={client} loc={loc} />, back: true },
+  { matches: (p) => p === PATHS.watchedFolders, render: (loc, client) => <WatchedFoldersRoute client={client} loc={loc} />, back: true },
+  { matches: (p) => p === PATHS.zotero, render: (_loc, client) => <ZoteroSync client={client} />, back: true },
+  { matches: (p) => p === PATHS.searchSources, render: (loc, client) => <SearchSources client={client} loc={loc} />, back: true },
+  { matches: (p) => p === PATHS.yourLibrary, render: (_loc, client) => <YourLibrary client={client} />, back: true },
   { matches: (p) => p === PATHS.about, render: () => <About />, back: true },
   {
     matches: (p) => p === PATHS.appearance,

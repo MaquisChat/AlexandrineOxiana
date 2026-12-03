@@ -76,6 +76,7 @@
  * (`project.backups.automatic`, default on), the project is unlocked, and the last backup is a day
  * old (or there is none).
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -84,7 +85,7 @@ import { Writable, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import yazl from "yazl";
 import { datedFileName, formatModified, newId, withCollisionSuffix, type PolicyRequest, type Project } from "@ao/core";
-import { encryptStream, readKeyId } from "../crypto/format.js";
+import { KeyNotAvailableError, encryptStream, readKeyId } from "../crypto/format.js";
 import { unwrapKey, unwrapWithRecovery, WrongPassphraseError } from "../crypto/keys.js";
 import { openSealedZip } from "../crypto/random-access.js";
 import { UnsafeFileError } from "../extract/errors.js";
@@ -95,7 +96,9 @@ import { scrubPaths } from "../app-settings.js";
 import { defaultLocationEnv, type LocationEnv } from "../location.js";
 import { candidates, locate } from "../move.js";
 import { AuditStore } from "../repo/audit-store.js";
-import { PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import { isClosed, onClose, type Library } from "../library.js";
+import { backupClosedSentence } from "@ao/shared";
 import { SimulatedCrash } from "../repo/seams.js";
 import { foldName, namesIn, readMaybe } from "../repo/io.js";
 import type { ProjectKeyFile } from "../repo/projects.js";
@@ -103,6 +106,7 @@ import { AuditChainInvalidError, DestructionRecordError, RestoreError, Unreadabl
 import { parseProjectJson } from "../repo/state.js";
 import {
   DESTRUCTION_BACKUPS_PENDING_WARNING,
+  DESTRUCTION_OLD_COPIES_PENDING_WARNING,
   adoptRestoredProject,
   appendLibraryEvent,
   authorizeProcessing,
@@ -124,7 +128,7 @@ import {
 import { isDue, projectTimeZone } from "../retention-date.js";
 // The readers a restore needs: built on the shared reading of the destruction record, and importing
 // neither this module nor retention.ts (which imports this module).
-import { destroyedOnRecord, inheritedOutstanding, type DestroyedOnRecord } from "../restore-record.js";
+import { destroyedOnRecord, inheritedOldCopies, inheritedOutstanding, type DestroyedOnRecord } from "../restore-record.js";
 
 export { AuditChainInvalidError, DestructionRecordError, RestoreError, UnreadableBackupError };
 
@@ -167,6 +171,10 @@ export const backupSeams: {
   beforePruneAudit?: () => Promise<void>;
   /** Runs once the archive is complete and recorded, before it is named and committed (R138 probes). */
   beforeCommit?: (hold: MaintenanceHold) => Promise<void>;
+  /** Runs before each piece of the zip is written to its temp file (R551 I2 probes: a close in the middle of the zip). */
+  zipChunk?: () => Promise<void>;
+  /** Runs inside each write of the state file, before it is written (R555 4 probes: a close while one is being made). */
+  stateWrite?: () => Promise<void>;
 } = {};
 
 function crashPoint(point: BackupCrashPoint): void {
@@ -178,6 +186,72 @@ function crashPoint(point: BackupCrashPoint): void {
 
 /** Package-internal (retention): the same test seam, for the steps of a destruction's backups. */
 export const backupCrashPoint = crashPoint;
+
+/**
+ * R551 I2 (R247 c): the library was closed (or its session began to close: the close, the close inside opening or
+ * creating another library or a reconnect, the service's stop) while the backup was being made. It stopped at its next
+ * step, before its commit point; its temporary file is removed; neither a success nor a failure is recorded. The
+ * message is the one sentence for whoever asked (`backupClosedSentence`).
+ */
+export class BackupCancelledError extends Error {
+  override name = "BackupCancelledError";
+  constructor(projectName: string) {
+    super(backupClosedSentence(projectName));
+  }
+}
+
+/**
+ * R551 I2: the backups in flight on each library. Its `close()` waits for them (registered once, as a repository's
+ * write queue is) before the lock is released: a backup cut by the close removes its temporary file and its pending
+ * record first, so nothing under Backups/ changes after the close.
+ */
+const backupsInFlight = new WeakMap<Library, Set<Promise<unknown>>>();
+
+/**
+ * Package-internal (retention, R554): runs `run` as work under Backups/ that the library's `close()` waits for — a
+ * backup, or a destruction's backups step (its fresh backup, its removals, its record).
+ */
+export function inFlight<T>(lib: Library, run: () => Promise<T>): Promise<T> {
+  let set = backupsInFlight.get(lib);
+  if (!set) {
+    const mine = new Set<Promise<unknown>>();
+    set = mine;
+    backupsInFlight.set(lib, mine);
+    onClose(lib, { drain: async () => void (await Promise.allSettled([...mine])), holdsTurn: () => false });
+  }
+  const work: InFlightWork = { lib, beganOpen: !isClosed(lib), live: true };
+  const p = inFlightWork.run(work, run);
+  const held = set;
+  const forget = () => {
+    work.live = false;
+    held.delete(p);
+  };
+  held.add(p);
+  p.then(forget, forget);
+  return p;
+}
+
+/**
+ * R555 4: the work in flight the current code runs for. Work that began while its library was open is what the close
+ * is waiting for: its own last writes of the state file (a cut backup taking back its pending record; a destruction's
+ * step) land before `close()` resolves. A callback that outlives the work carries this context, so `live` says whether
+ * the work is still running.
+ */
+interface InFlightWork {
+  lib: Library;
+  beganOpen: boolean;
+  live: boolean;
+}
+const inFlightWork = new AsyncLocalStorage<InFlightWork>();
+
+/** True while the current code runs for work of `lib` that the close waits for (begun while the library was open). */
+function waitedForByClose(lib: Library): boolean {
+  const w = inFlightWork.getStore();
+  return w !== undefined && w.lib === lib && w.beganOpen && w.live;
+}
+
+/** A close (or the session's closing) cut the backup: the library refused a step, or the backup saw it between steps. Package-internal (retention, R554). */
+export const cutByClose = (err: unknown): boolean => err instanceof BackupCancelledError || err instanceof LibraryClosedError;
 
 /** The `backup.create` event (the commit point) could not be written: the backup was not kept. */
 export class BackupNotRecordedError extends Error {
@@ -248,8 +322,9 @@ function withManifest<T>(repo: Repo, fn: (m: BackupManifest) => Promise<T>): Pro
     const m = await loadManifest(repo);
     const before = JSON.stringify(m);
     const out = await fn(m);
-    // (Never into a library this computer does not hold for writing: its readers change nothing.)
-    if (JSON.stringify(m) !== before && repoLibrary(repo).mode === "read-write") await writeManifest(dir, m);
+    // (Never into a library this computer does not hold for writing: its readers change nothing. Nor into a closed one,
+    // R560 M1: kept in memory only.)
+    if (JSON.stringify(m) !== before && repoLibrary(repo).mode === "read-write") await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, m));
     return out;
   });
   manifestLocks.set(
@@ -257,6 +332,18 @@ function withManifest<T>(repo: Repo, fn: (m: BackupManifest) => Promise<T>): Pro
     run.catch(() => {}),
   );
   return run;
+}
+
+/**
+ * R560 M1 (R247 c; as the state file's one writer, R555 4, R558 a): runs `write` — a write under Backups/ — only while the
+ * library is open, counted in the close's wait (`inFlight`, checked and registered in the same tick), or for work the close
+ * was already waiting for when it began. Once the library is closed it writes nothing and resolves (the caller's reading
+ * stands in memory; whatever it would have tidied is left for the next opening).
+ */
+function whileOpenOrWaited(lib: Library, write: () => Promise<unknown>): Promise<void> {
+  if (waitedForByClose(lib)) return write().then(() => undefined);
+  if (isClosed(lib)) return Promise.resolve();
+  return inFlight(lib, write).then(() => undefined);
 }
 
 const writeManifest = async (dir: string, m: BackupManifest) => {
@@ -281,7 +368,7 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
     const rebuilt = await rebuildManifest(repo);
     // Nothing to list: nothing is written (a library that never made a backup keeps no manifest).
     if (!rebuilt.backups.length && !rebuilt.unresolved?.length) return { formatVersion: 1, backups: [] };
-    if (mayWrite) await writeManifest(dir, rebuilt);
+    if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, rebuilt));
     return rebuilt;
   }
   let m: BackupManifest;
@@ -294,15 +381,16 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
       ...(Array.isArray(parsed.unresolved) ? { unresolved: parsed.unresolved.filter((x) => typeof x === "string") } : {}),
     };
   } catch {
-    if (mayWrite) await fsp.rename(join(dir, BACKUPS_MANIFEST), join(dir, `${BACKUPS_MANIFEST}.unreadable-${Date.now()}`)).catch(() => {});
+    if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => fsp.rename(join(dir, BACKUPS_MANIFEST), join(dir, `${BACKUPS_MANIFEST}.unreadable-${Date.now()}`)).catch(() => {}));
     const rebuilt = await rebuildManifest(repo);
-    if (mayWrite) await writeManifest(dir, rebuilt);
+    if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, rebuilt));
     return rebuilt;
   }
   // Files a rebuild could not read are tried again every time (R94): e.g. a sealed backup whose
   // project has been unlocked since.
   if (m.unresolved?.length) {
     const still: string[] = [];
+    const added: BackupEntry[] = [];
     let moved = false;
     for (const f of m.unresolved) {
       if (!(await fsp.stat(join(dir, f)).then((x) => x.isFile(), () => false))) {
@@ -312,14 +400,20 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
       const e = await readEntry(repo, f);
       if (e && !m.backups.some((b) => b.file === f)) {
         m.backups.push(e);
+        added.push(e);
         moved = true;
       } else if (e) moved = true;
       else still.push(f);
     }
+    // Read before a lock that came meanwhile: unreadable now, as the rest (R435 e).
+    const back: string[] = [];
+    await asLockedNow(repo, dir, added, back);
+    if (back.length) m.backups = m.backups.filter((b) => !back.includes(b.file));
+    still.push(...back);
     if (moved) {
       if (still.length) m.unresolved = still;
       else delete m.unresolved;
-      if (mayWrite) await writeManifest(dir, m);
+      if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, m));
     }
   }
   return m;
@@ -359,6 +453,21 @@ interface BackupState {
   destructionProblems: Record<string, Record<string, string>>;
   /** Per destruction certificate (`<projectId>:<rel>`): the retry record of its backups step (R2-I1). Bookkeeping, not authority. */
   retries: Record<string, RetentionRetry>;
+  /**
+   * Per project, per destruction certificate: the old copies of the library left by a move that
+   * still hold destroyed files, or a list that could not be checked (R379): what raises
+   * `destruction-old-copies-pending`. A note for the warning only, rewritten from the audit log at
+   * every retry pass, as `undestroyed` is.
+   */
+  oldCopiesUndestroyed: Record<string, Record<string, OldCopiesNote>>;
+}
+
+/** Package-internal (retention, R379): what the state file notes of one destruction's old copies. */
+export interface OldCopiesNote {
+  /** Each by the id of this computer's record of it and the time of the move that left it (never a path). */
+  copies: Array<{ id: string; movedAt: string }>;
+  /** The list of old copies could not be read, so this was not checked yet. */
+  unchecked?: true;
 }
 
 /** Why the project's last backup failed (plain text; never a path), and when. */
@@ -402,6 +511,23 @@ function undestroyedOf(v: unknown): Record<string, Record<string, string[]>> {
   return out;
 }
 
+/** Per project, per certificate: the old copies noted (R379); anything malformed is dropped. */
+function oldCopiesNotesOf(v: unknown): Record<string, Record<string, OldCopiesNote>> {
+  const out: Record<string, Record<string, OldCopiesNote>> = {};
+  if (!isObject(v)) return out;
+  for (const [pid, per] of Object.entries(v)) {
+    if (!isObject(per)) continue;
+    const mine: Record<string, OldCopiesNote> = {};
+    for (const [rel, n] of Object.entries(per)) {
+      if (!isObject(n)) continue;
+      const copies = (Array.isArray(n.copies) ? n.copies : []).filter((c): c is { id: string; movedAt: string } => isObject(c) && typeof c.id === "string" && typeof c.movedAt === "string").map((c) => ({ id: c.id, movedAt: c.movedAt }));
+      if (copies.length || n.unchecked === true) mine[rel] = { copies, ...(n.unchecked === true ? { unchecked: true as const } : {}) };
+    }
+    if (Object.keys(mine).length) out[pid] = mine;
+  }
+  return out;
+}
+
 /** Per project, per certificate: one plain sentence or more. */
 function problemsOf(v: unknown): Record<string, Record<string, string>> {
   const out: Record<string, Record<string, string>> = {};
@@ -426,18 +552,50 @@ async function readState(dir: string): Promise<BackupState> {
       undestroyed: undestroyedOf(s.undestroyed),
       destructionProblems: problemsOf(s.destructionProblems),
       retries: isObject(s.retries) ? (s.retries as Record<string, RetentionRetry>) : {},
+      oldCopiesUndestroyed: oldCopiesNotesOf(s.oldCopiesUndestroyed),
     };
   } catch {
-    return { formatVersion: 1, owners: {}, failures: {}, pending: {}, undestroyed: {}, destructionProblems: {}, retries: {} };
+    return { formatVersion: 1, owners: {}, failures: {}, pending: {}, undestroyed: {}, destructionProblems: {}, retries: {}, oldCopiesUndestroyed: {} };
   }
 }
 
-/** Reads, edits and writes the state; the caller holds the manifest's queue. */
-async function editStateNow(dir: string, fn: (s: BackupState) => void): Promise<void> {
+/**
+ * Reads, edits and writes the state; the caller holds the manifest's queue. The one writer of the state file (R555 4):
+ * refused once the library is closed (LibraryClosedError, "cannot run now" for every caller) — except by work the close is
+ * already waiting for — and counted in the close's wait while it is being made (`inFlight`), so the file never changes
+ * after `close()` resolved.
+ */
+function editStateNow(repo: Repo, dir: string, fn: (s: BackupState) => void, dropIfEmpty = false): Promise<void> {
+  const lib = repoLibrary(repo);
+  // Checked and registered in the same tick: no gap between the check and the close's wait. Work the close already waits
+  // for (a backup or a destruction's step begun while the library was open) still finishes its own writes in that wait.
+  if (isClosed(lib) && !waitedForByClose(lib)) return Promise.reject(new LibraryClosedError());
+  return inFlight(lib, () => writeState(dir, fn, dropIfEmpty));
+}
+
+async function writeState(dir: string, fn: (s: BackupState) => void, dropIfEmpty = false): Promise<void> {
   const s = await readState(dir);
+  await backupSeams.stateWrite?.();
   fn(s);
+  // R560 M4: a record put back where there was no state file before leaves none, when nothing else is kept in it.
+  if (dropIfEmpty && isEmptyState(s)) {
+    await fsp.rm(join(dir, BACKUPS_STATE), { force: true });
+    return;
+  }
+  // Written only when it holds something (R379): a library with no such note keeps the file as before.
+  const { oldCopiesUndestroyed, ...rest } = s;
+  const out = Object.keys(oldCopiesUndestroyed).length ? s : rest;
   await fsp.mkdir(dir, { recursive: true });
-  await writeFileAtomic(join(dir, BACKUPS_STATE), `${JSON.stringify(s, null, 2)}\n`, { mode: 0o600 });
+  await writeFileAtomic(join(dir, BACKUPS_STATE), `${JSON.stringify(out, null, 2)}\n`, { mode: 0o600 });
+}
+
+/** Nothing is kept in the state: as a library with no state file reads. */
+const isEmptyState = (s: BackupState): boolean =>
+  [s.owners, s.failures, s.pending, s.undestroyed, s.destructionProblems, s.retries, s.oldCopiesUndestroyed].every((x) => Object.keys(x).length === 0);
+
+/** Package-internal (retention, R560 M4): whether the state file is there now. */
+export async function backupStateExists(repo: Repo): Promise<boolean> {
+  return exists(join(backupsDir(repo), BACKUPS_STATE));
 }
 
 /** The recorded failure of the project's last backup (the warning `backup-failed`), if any. */
@@ -447,10 +605,10 @@ export async function backupFailure(repo: Repo, projectId: string): Promise<Back
 }
 
 /** Edits the state (in the manifest's queue, so writes never interleave). */
-function withState(repo: Repo, fn: (s: BackupState) => void): Promise<void> {
+function withState(repo: Repo, fn: (s: BackupState) => void, opts: { dropIfEmpty?: boolean } = {}): Promise<void> {
   const dir = backupsDir(repo);
   const prev = manifestLocks.get(dir) ?? Promise.resolve();
-  const run = prev.then(() => editStateNow(dir, fn));
+  const run = prev.then(() => editStateNow(repo, dir, fn, opts.dropIfEmpty === true));
   manifestLocks.set(
     dir,
     run.catch(() => {}),
@@ -500,7 +658,24 @@ async function rebuildManifest(repo: Repo): Promise<BackupManifest> {
     if (e) m.backups.push(e);
     else m.unresolved!.push(file);
   }
+  await asLockedNow(repo, dir, m.backups, m.unresolved!);
   return m;
+}
+
+/**
+ * R435 e: a project locked (or being locked) while the manifest was being read: its sealed backups read before the
+ * lock count as unreadable now, as all of them would had it been locked from the start, so the listing is never a
+ * part of its backups (they are read again at the next load, as every unresolved file is). Moves them from
+ * `entries` to `unresolved`.
+ */
+async function asLockedNow(repo: Repo, dir: string, entries: BackupEntry[], unresolved: string[]): Promise<void> {
+  for (const e of [...entries]) {
+    if (!e.encrypted) continue;
+    const keyId = await readKeyId(join(dir, e.file)).catch(() => undefined);
+    if (keyId === undefined || keyFromRing(repo, keyId)) continue;
+    entries.splice(entries.indexOf(e), 1);
+    unresolved.push(e.file);
+  }
 }
 
 /** A backup's manifest entry, read back from its own backup.json (undefined: unreadable now). */
@@ -566,6 +741,15 @@ export async function listBackups(repo: Repo, projectId: string): Promise<Backup
 }
 
 /**
+ * Package-internal (here, and retention's look into an old copy, R429 d): whether the sealed backup
+ * at `abs` is sealed with the key `keyId` (read from its header; false when it cannot be read or
+ * the project has no key).
+ */
+export async function sealedWithKey(abs: string, keyId: string | undefined): Promise<boolean> {
+  return !!keyId && (await readKeyId(abs).catch(() => undefined)) === keyId;
+}
+
+/**
  * Package-internal (retention, R92 I2): backup files that could not be read when the manifest was
  * rebuilt and whose name is the project's — they may hold its data.
  */
@@ -585,7 +769,7 @@ export async function unresolvedBackupsOf(repo: Repo, projectId: string): Promis
     const owner = Object.hasOwn(state.owners, f) ? state.owners[f] : undefined;
     let mine: boolean;
     if (owner) mine = owner === projectId;
-    else if (f.endsWith(".enc")) mine = !!project.encryption.keyId && (await readKeyId(abs).catch(() => undefined)) === project.encryption.keyId;
+    else if (f.endsWith(".enc")) mine = await sealedWithKey(abs, project.encryption.keyId);
     else mine = f.startsWith(`${stem} - modified `);
     if (mine) out.push(f);
   }
@@ -680,30 +864,36 @@ async function snapshot(repo: Repo, projectId: string): Promise<Snapshot> {
 const DOS_EPOCH = new Date("1980-01-02T00:00:00Z");
 
 /** Streams the zip of the snapshot (backup.json first) through the encryption (if any) into `tmp`. */
-async function writeZip(tmp: string, snap: Snapshot, header: Record<string, unknown>): Promise<{ sha256: string; bytes: number }> {
-  const zip = new yazl.ZipFile();
-  zip.addBuffer(Buffer.from(JSON.stringify(header, null, 2)), "backup.json", { mtime: new Date(snap.at), compress: true });
-  for (const f of snap.files) {
-    const mtime = new Date(Math.max(f.mtimeMs, DOS_EPOCH.getTime()));
-    if (f.size === 0) {
-      zip.addBuffer(Buffer.alloc(0), f.rel, { mtime });
-      continue;
-    }
-    // `size` makes yazl fail when the file holds other than the snapshot's bytes; logs are cut at it.
-    zip.addReadStreamLazy(f.rel, { mtime, size: f.size, compress: !f.rel.endsWith(".enc") }, (cb) => {
-      const s = createReadStream(f.abs, f.appendOnly ? { start: 0, end: f.size - 1 } : {});
-      s.once("open", () => cb(null, s));
-      s.once("error", (err) => cb(err, s));
-    });
-  }
-  zip.end();
+async function writeZip(tmp: string, snap: Snapshot, header: Record<string, unknown>, step: () => void = () => {}): Promise<{ sha256: string; bytes: number }> {
+  // R454: the zip starts reading its files as soon as they are added, so nothing is awaited from here on until its
+  // errors are listened to and its output consumed: the temp file is opened first.
   const hash = createHash("sha256");
   let bytes = 0;
   const fh = await fsp.open(tmp, "wx", 0o600);
   try {
+    const zip = new yazl.ZipFile();
+    zip.addBuffer(Buffer.from(JSON.stringify(header, null, 2)), "backup.json", { mtime: new Date(snap.at), compress: true });
+    for (const f of snap.files) {
+      const mtime = new Date(Math.max(f.mtimeMs, DOS_EPOCH.getTime()));
+      if (f.size === 0) {
+        zip.addBuffer(Buffer.alloc(0), f.rel, { mtime });
+        continue;
+      }
+      // `size` makes yazl fail when the file holds other than the snapshot's bytes; logs are cut at it.
+      zip.addReadStreamLazy(f.rel, { mtime, size: f.size, compress: !f.rel.endsWith(".enc") }, (cb) => {
+        const s = createReadStream(f.abs, f.appendOnly ? { start: 0, end: f.size - 1 } : {});
+        s.once("open", () => cb(null, s));
+        s.once("error", (err) => cb(err, s));
+      });
+    }
+    zip.end();
     const sink = new Writable({
       async write(chunk: Buffer, _enc, cb) {
         try {
+          // R551 I2: a close cuts the zip between two of its pieces (the stream ends with the error; the caller shreds
+          // the temp file).
+          await backupSeams.zipChunk?.();
+          step();
           hash.update(chunk);
           bytes += chunk.length;
           for (let off = 0; off < chunk.length; ) off += (await fh.write(chunk, off)).bytesWritten;
@@ -818,8 +1008,8 @@ export function backupFailureReason(repo: Repo, err: unknown): string {
 }
 
 async function recordFailure(repo: Repo, projectId: string, err: unknown): Promise<void> {
-  // A locked project or a read-only library: nothing failed, it cannot run now (M3).
-  if (err instanceof ProjectLockedError || err instanceof ReadOnlyLibraryError) return;
+  // A locked project or a read-only library: nothing failed, it cannot run now (M3). Nor a closed one (R551 I2).
+  if (err instanceof ProjectLockedError || err instanceof ReadOnlyLibraryError || cutByClose(err)) return;
   const at = repoClock(repo)().toISOString();
   const f: BackupFailure = { at, reason: backupFailureReason(repo, err), ...(err instanceof PolicyDeniedError ? { refused: true as const } : {}) };
   await withState(repo, (s) => {
@@ -859,7 +1049,7 @@ function reserveName(repo: Repo, backupId: string, wanted: string, tmp?: string)
   return underManifestLock(repo, async () => {
     const taken = await namesIn(dir);
     let out = wanted;
-    await editStateNow(dir, (s) => {
+    await editStateNow(repo, dir, (s) => {
       const reserved = new Set(
         Object.entries(s.pending).flatMap(([id, op]) => (id !== backupId && op.kind === "create" && op.file ? [foldName(op.file)] : [])),
       );
@@ -922,6 +1112,12 @@ async function discardArchive(dir: string, op: { tmp?: string; file?: string; en
  */
 async function settlePending(repo: Repo): Promise<void> {
   if (repoLibrary(repo).mode !== "read-write") return;
+  // R560 M1: not in a closed library (the interrupted record and its files are left for the next opening), unless the
+  // close already waits for the caller; otherwise counted in the close's wait while it settles.
+  await whileOpenOrWaited(repoLibrary(repo), () => settlePendingNow(repo));
+}
+
+async function settlePendingNow(repo: Repo): Promise<void> {
   const state = await readState(backupsDir(repo));
   for (const [id, op] of Object.entries(state.pending)) {
     if (activeOps.has(id)) continue;
@@ -1023,6 +1219,11 @@ export interface BackupOptions {
   prune?: boolean;
   /** Where things are on this machine, to classify the library's folder (default: probed). */
   locationEnv?: LocationEnv;
+  /**
+   * R551 I2: the closing signal of the library's session (the service's). Once it is aborted the backup stops at its
+   * next step, as when the library itself is closed: BackupCancelledError, nothing kept, nothing recorded.
+   */
+  signal?: AbortSignal;
 }
 
 /** The commit could not be appended (as opposed to a refusal or a discard at the commit point). */
@@ -1039,7 +1240,20 @@ export function backupProject(repo: Repo, projectId: string, opts: BackupOptions
   return withProjectMaintenance(repo, projectId, (hold) => backupLocked(repo, projectId, opts, hold));
 }
 
-async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, hold: MaintenanceHold): Promise<BackupResult> {
+function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, hold: MaintenanceHold): Promise<BackupResult> {
+  const lib = repoLibrary(repo);
+  return inFlight(lib, () => backupRun(repo, projectId, opts, hold, lib));
+}
+
+async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hold: MaintenanceHold, lib: Library): Promise<BackupResult> {
+  // R551 I2: between its steps, up to its commit point, the backup stops once its library is closed or its session
+  // closing (nothing is written by this check itself; what was written is taken back below).
+  const projectName = repo.getProject(projectId).name;
+  const cut = () => isClosed(lib) || opts.signal?.aborted === true;
+  const step = () => {
+    if (cut()) throw new BackupCancelledError(projectName);
+  };
+  step();
   const dir = backupsDir(repo);
   await fsp.mkdir(dir, { recursive: true });
   await settlePending(repo);
@@ -1050,16 +1264,20 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
   let made: { entry: BackupEntry; project: Project };
   /** The pending record exists. */
   let recorded = false;
+  /** There was no state file before this backup's pending record (R560 M4). */
+  let stateWasAbsent = false;
   /** The commit could not be confirmed either way: the pending record stays for the audit log to decide. */
   let undecided = false;
   const temps: string[] = [];
   try {
+    step();
     if (backupSeams.failBackup) throw new Error("simulated backup failure");
     const destinations = await backupDestinations(dir, opts.locationEnv ?? (await defaultLocationEnv()));
     const request = { action: "backup" as const, backup: { destinations } };
     const entity = { type: "project" as const, id: projectId };
     // Recorded first, so an interruption from here on is settled (and shown) later.
     activeOps.add(backupId);
+    stateWasAbsent = !(await exists(join(dir, BACKUPS_STATE)));
     await withState(repo, (s) => {
       s.pending[backupId] = { kind: "create", projectId, at: repoClock(repo)().toISOString() };
     });
@@ -1068,6 +1286,7 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
     const decision = await authorizeProcessing(repo, projectId, request, { op: "backup.create", entity, auditAllow: { details: { backupId } } });
     const mustSeal = decision.result === "allow_with_conditions" && decision.conditions.some((c) => c.type === "encrypt");
     crashPoint("after-decision");
+    step();
 
     // 2. The zip, complete and fsynced under its temp name; the backup name reserved.
     let result: { snap: Snapshot; tmp: string; sha256: string; bytes: number; name: string; wanted: string } | undefined;
@@ -1077,6 +1296,7 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
         // Never an unsealed backup of a project whose rules require encryption (the engine's condition).
         if (mustSeal && !snap.key) throw new PolicyDeniedError("Governance requires encryption at rest, but this project is not encrypted", "backup");
         await backupSeams.afterSnapshot?.();
+        step();
         let wanted = datedFileName(`${snap.project.name} - backup`, new Date(snap.at), "zip", tz);
         if (snap.key) wanted = `${wanted}.enc`;
         const tmp = join(dir, `${wanted}.tmp-${randomBytes(6).toString("hex")}`);
@@ -1085,7 +1305,7 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
         const name = await reserveName(repo, backupId, wanted, basename(tmp));
         try {
           const header = { formatVersion: 1, projectId, projectName: snap.project.name, createdAt: snap.at, encrypted: !!snap.key, auditHead: snap.head, files: snap.files.length, assets: snap.assets };
-          const r = await writeZip(tmp, snap, header);
+          const r = await writeZip(tmp, snap, header, step);
           if (await changedSince(snap.files)) {
             if (attempt === 0) {
               await shredPath(tmp);
@@ -1099,6 +1319,7 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
           if (err instanceof SimulatedCrash) throw err;
           await shredPath(tmp).catch(() => {});
           activeTemps.delete(tmp);
+          if (cutByClose(err)) throw err;
           // A file that changed size or went away while it was read: start again once.
           if (attempt === 0 && (await changedSince(snap.files))) continue;
           throw err;
@@ -1127,6 +1348,7 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
       if (p?.kind === "create") Object.assign(p, { tmp: basename(result.tmp), file: result.name, entry: entryOf(result.name) });
     });
     await backupSeams.beforeCommit?.(hold);
+    step();
 
     // 3. Its name, never over an existing file (a taken name gets the next counter), then the
     // bytes under that name checked against what was recorded (R138 b).
@@ -1147,6 +1369,7 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
       throw new BackupDiscardedError(CHANGED_ON_DISK);
     }
     crashPoint("before-commit");
+    step();
 
     // 4. The commit point, in one write-queue turn (R138 c, d): the decision again, against the
     // governance in force now (a deny is audited, with this attempt's id and name, and thrown); no
@@ -1198,10 +1421,17 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
       // Nothing was committed (a committed backup does not get here): anything left of it goes.
       const p = (await readState(dir)).pending[backupId];
       if (p?.kind === "create") await discardArchive(dir, p).catch(() => {});
-      await withState(repo, (s) => {
-        delete s.pending[backupId];
-      }).catch(() => {});
+      // R560 M4: cut by the close where there was no state file before: none is left.
+      await withState(
+        repo,
+        (s) => {
+          delete s.pending[backupId];
+        },
+        { dropIfEmpty: stateWasAbsent && cutByClose(err) },
+      ).catch(() => {});
     }
+    // R551 I2: cut by a close: neither a success nor a failure is recorded; whoever asked reads the one sentence.
+    if (cutByClose(err)) throw err instanceof BackupCancelledError ? err : new BackupCancelledError(projectName);
     await recordFailure(repo, projectId, err);
     throw err;
   } finally {
@@ -1209,7 +1439,8 @@ async function backupLocked(repo: Repo, projectId: string, opts: BackupOptions, 
     for (const t of temps) activeTemps.delete(t);
   }
   let pruned: string[] = [];
-  if (opts.prune !== false) {
+  // R551 I2: the backup is made and recorded; with the library closing, its older backups are left for the next one.
+  if (opts.prune !== false && !cut()) {
     try {
       pruned = await pruneLocked(repo, projectId, opts.keep ?? made.project.backups?.keep ?? DEFAULT_KEEP);
     } catch (err) {
@@ -1259,6 +1490,7 @@ async function pruneLocked(repo: Repo, projectId: string, keep: number): Promise
   // Never in a library this computer does not hold for writing (R154 e): nothing is removed or noted.
   const lib = repoLibrary(repo);
   if (lib.mode !== "read-write") throw new ReadOnlyLibraryError(lib.readOnlyReason);
+  if (isClosed(lib)) throw new LibraryClosedError(); // R551 I2: nothing removed from a closed library
   await settlePending(repo);
   const pruneId = newId();
   activeOps.add(pruneId);
@@ -1270,7 +1502,7 @@ async function pruneLocked(repo: Repo, projectId: string, keep: number): Promise
       const out: string[] = [];
       if (!doomed.length) return out;
       // Recorded before the first removal, so a crash cannot lose the record of it.
-      await editStateNow(dir, (s) => {
+      await editStateNow(repo, dir, (s) => {
         s.pending[pruneId] = { kind: "prune", projectId, at: repoClock(repo)().toISOString(), files: doomed, keep };
       });
       try {
@@ -1312,12 +1544,14 @@ async function pruneLocked(repo: Repo, projectId: string, keep: number): Promise
  * not remove it. Either way the manifest lists it no longer. A failure does not stop the others.
  * Only plain names of the backup pattern, inside Backups/, are ever touched. With `expect` (name →
  * sha256, for a list inherited through a restore, R175) a file is removed only when its bytes are
- * those: one of another content is `other` and is left alone, with its manifest entry.
+ * those: one of another content is `other` and is left alone, with its manifest entry. With `step`, it is called
+ * before each file; what it throws ends the removals there (R554: the library's close), the ones made standing.
  */
 export async function removeHoldingBackups(
   repo: Repo,
   files: string[],
   expect?: ReadonlyMap<string, string>,
+  step?: () => void,
 ): Promise<{ removed: string[]; gone: string[]; other: string[]; failed: Array<{ file: string; error: unknown }> }> {
   const dir = backupsDir(repo);
   const removed: string[] = [];
@@ -1325,6 +1559,8 @@ export async function removeHoldingBackups(
   const other: string[] = [];
   const failed: Array<{ file: string; error: unknown }> = [];
   for (const f of files) {
+    // R554: before each removal (never in the middle of one), the caller's step may stop the rest by throwing.
+    step?.();
     if (!isBackupFileName(f) || (expect && !expect.has(f))) {
       failed.push({ file: f, error: new Error(isBackupFileName(f) ? "the making of this backup is not on record" : "this is not the name of a backup") });
       continue;
@@ -1464,6 +1700,47 @@ export async function setDestructionNotes(repo: Repo, projectId: string, notes: 
   });
 }
 
+/** Package-internal (retention, R379): the project's notes of old copies still holding destroyed files, by certificate (library-relative). */
+export async function oldCopiesNotes(repo: Repo, projectId: string): Promise<Record<string, OldCopiesNote>> {
+  const u = (await readState(backupsDir(repo))).oldCopiesUndestroyed;
+  return Object.hasOwn(u, projectId) ? structuredClone(u[projectId]!) : {};
+}
+
+/**
+ * Package-internal (retention, R379): replaces the project's notes of old copies (every certificate
+ * at once, from the audit log, as setDestructionNotes does for backups). Written only when something differs.
+ */
+export async function setOldCopiesNotes(repo: Repo, projectId: string, notes: Record<string, OldCopiesNote>): Promise<void> {
+  const wanted = Object.fromEntries(Object.entries(notes).filter(([, n]) => n.copies.length || n.unchecked));
+  const key = (x: Record<string, OldCopiesNote>) => JSON.stringify(Object.keys(x).sort().map((k) => [k, x[k]!.copies.map((c) => [c.id, c.movedAt]), x[k]!.unchecked === true]));
+  if (key(await oldCopiesNotes(repo, projectId)) === key(wanted)) return;
+  await withState(repo, (s) => setOrDrop(s.oldCopiesUndestroyed, projectId, wanted));
+}
+
+/**
+ * Package-internal (move, retention, R409 a): whether the notes in the Backups folder `dir` (any
+ * project of that library) still name the old copy `id` as holding destroyed files. A note file
+ * that is missing names none; one that cannot be read or parsed counts as naming it (the record of
+ * the old copy is then kept: the warning errs toward staying, R147).
+ */
+export async function oldCopyNotedIn(dir: string, id: string): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(join(dir, BACKUPS_STATE), "utf8");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  let s: unknown;
+  try {
+    s = JSON.parse(raw);
+  } catch {
+    return true;
+  }
+  if (!isObject(s)) return true;
+  const notes = oldCopiesNotesOf(s.oldCopiesUndestroyed);
+  return Object.values(notes).some((per) => Object.values(per).some((n) => n.copies.some((c) => c.id === id)));
+}
+
 /** Package-internal: every backup of the project still to be removed for a destruction (all certificates). */
 export async function holdingNotRemoved(repo: Repo, projectId: string): Promise<string[]> {
   const u = (await readState(backupsDir(repo))).undestroyed;
@@ -1488,11 +1765,15 @@ export async function retentionRetry(repo: Repo, key: string): Promise<Retention
   return Object.hasOwn(r, key) ? r[key] : undefined;
 }
 
-export function setRetentionRetry(repo: Repo, key: string, rec: RetentionRetry | undefined): Promise<void> {
-  return withState(repo, (s) => {
-    if (rec) s.retries[key] = rec;
-    else delete s.retries[key];
-  });
+export function setRetentionRetry(repo: Repo, key: string, rec: RetentionRetry | undefined, opts: { dropIfEmpty?: boolean } = {}): Promise<void> {
+  return withState(
+    repo,
+    (s) => {
+      if (rec) s.retries[key] = rec;
+      else delete s.retries[key];
+    },
+    opts,
+  );
 }
 
 /** Package-internal: an error's message in plain words, paths in the library scrubbed (its class name when it has none). */
@@ -1513,13 +1794,13 @@ export function setBackupSettings(repo: Repo, projectId: string, settings: { aut
  * as the project's warning `backup-failed`, with its reason. A refused one is asked again a day
  * later, not at every pass of the scheduler (one denial in the audit log a day, not one an hour).
  */
-export function backupIfDue(repo: Repo, projectId: string, now: Date, opts: Pick<BackupOptions, "locationEnv"> = {}): Promise<BackupResult | null> {
+export function backupIfDue(repo: Repo, projectId: string, now: Date, opts: Pick<BackupOptions, "locationEnv" | "signal"> = {}): Promise<BackupResult | null> {
   // Whether one is due is decided while holding the project (R138 a): a manual backup running at
   // the same time makes this one not due, instead of a second backup.
   return withProjectMaintenance(repo, projectId, (hold) => backupIfDueLocked(repo, projectId, now, opts, hold));
 }
 
-async function backupIfDueLocked(repo: Repo, projectId: string, now: Date, opts: Pick<BackupOptions, "locationEnv">, hold: MaintenanceHold): Promise<BackupResult | null> {
+async function backupIfDueLocked(repo: Repo, projectId: string, now: Date, opts: Pick<BackupOptions, "locationEnv" | "signal">, hold: MaintenanceHold): Promise<BackupResult | null> {
   const p = repo.getProject(projectId);
   if (p.backups?.automatic === false) return null;
   if (!repo.isUnlocked(projectId)) return null;
@@ -1530,7 +1811,8 @@ async function backupIfDueLocked(repo: Repo, projectId: string, now: Date, opts:
   try {
     return await backupLocked(repo, projectId, opts, hold);
   } catch (err) {
-    if (err instanceof ProjectLockedError || err instanceof ReadOnlyLibraryError) return null;
+    // Cannot run now: locked, read-only, or the library closed under it (R551 I2: nothing kept, nothing recorded).
+    if (err instanceof ProjectLockedError || err instanceof ReadOnlyLibraryError || cutByClose(err)) return null;
     throw err;
   }
 }
@@ -1547,6 +1829,7 @@ export interface RestoreResult {
   /**
    * `retention-due`: the restored project's retention date has passed.
    * `destruction-backups-pending`: it inherits backups a destruction still lists for removal (R175).
+   * `destruction-old-copies-pending`: it inherits old copies of the library a destruction named as not destroyed (R379).
    */
   warnings: string[];
   /**
@@ -1558,6 +1841,11 @@ export interface RestoreResult {
    * what those records say (R182 d).
    */
   leftOut: Array<{ sourceId: string; assetId: string; destroyedAt: string; unverified?: true }>;
+  /**
+   * Complete lines of the Find and acquire queue and of watch registers that the restore could not open
+   * and copied through unchanged (still unreadable in the copy). Showing it is a later task's.
+   */
+  linesCopiedUnread: { findQueue: number; watchRegister: number };
 }
 
 export interface RestoreOptions {
@@ -1578,6 +1866,20 @@ const PROJECT_JSON_MAX = 256 * 1024 * 1024;
 
 /** How a restore finds the key a sealed backup needs: from the key ring, or the one derived for this restore alone. */
 type KeyOf = (keyId: string) => Uint8Array | undefined;
+
+/** The answer for a sealed backup whose project is locked and no passphrase was given (as from the start). */
+const lockedBackup = () => new RestoreError("This backup is encrypted: unlock its project, or give the project's passphrase");
+
+/**
+ * R435 b: a sealed backup refused for want of its key because ITS project (a project of this library with that key
+ * id) was locked, or is being locked, while it was being read: a lock, never damage. Not the answer for a key id no
+ * project here has, nor for any other failure (truncated, a flipped byte), which stay `UnreadableBackupError`.
+ */
+async function lockedMeanwhile(repo: Repo, abs: string, err: unknown, keyOf: KeyOf): Promise<boolean> {
+  if (!(err instanceof KeyNotAvailableError)) return false;
+  const keyId = await readKeyId(abs).catch(() => undefined);
+  return keyId !== undefined && keyOf(keyId) === undefined && repo.listProjects().some((p) => p.encryption.keyId === keyId);
+}
 
 /** A backup file opened for reading single entries: as it is, or through the project key when sealed. */
 async function openBackup(repo: Repo, abs: string, keyOf: KeyOf = (id) => keyFromRing(repo, id)): Promise<{ src: ZipSource; failure: () => unknown; close: () => Promise<void> }> {
@@ -1601,7 +1903,10 @@ async function projectIdIn(repo: Repo, abs: string): Promise<string | undefined>
     const pj = await readArchiveEntry(z.src, "project.json", PROJECT_JSON_MAX);
     const own = pj ? (JSON.parse(pj.toString("utf8")) as { project?: { id?: unknown } }).project?.id : undefined;
     return typeof own === "string" ? own : undefined;
-  } catch {
+  } catch (err) {
+    // Locked meanwhile (R435 b): answered as for a project locked from the start, not run without its maintenance lock.
+    // Defensive (R443 d, no test): without it the restore's key check answers locked too, but an unlock before that check would restore without the maintenance lock.
+    if (await lockedMeanwhile(repo, abs, err, (id) => keyFromRing(repo, id))) throw lockedBackup();
     return undefined;
   } finally {
     await z?.close().catch(() => {});
@@ -1615,8 +1920,8 @@ async function projectIdIn(repo: Repo, abs: string): Promise<string | undefined>
  */
 async function restoreRequestOf(repo: Repo, abs: string, sealed: boolean, rest: Pick<RestoreRequest, "destinations" | "backupSha256" | "file">, keyOf: KeyOf): Promise<RestoreRequest> {
   const undecryptable = () => new UnreadableBackupError("This backup cannot be decrypted: it is damaged, or it was sealed with another key");
-  const z = await openBackup(repo, abs, keyOf).catch(() => {
-    throw undecryptable();
+  const z = await openBackup(repo, abs, keyOf).catch(async (err: unknown) => {
+    throw (await lockedMeanwhile(repo, abs, err, keyOf)) ? lockedBackup() : undecryptable();
   });
   try {
     const raw = await readArchiveEntry(z.src, "project.json", PROJECT_JSON_MAX);
@@ -1750,7 +2055,7 @@ async function restoreHashed(repo: Repo, abs: string, backupSha256: string, opts
       });
       if (!keyFromRing(repo, keyId)) {
         const kf = entry?.keyFile;
-        if (!opts.passphrase || !kf || kf.keyId !== keyId) throw new RestoreError("This backup is encrypted: unlock its project, or give the project's passphrase");
+        if (!opts.passphrase || !kf || kf.keyId !== keyId) throw lockedBackup();
         let key: Uint8Array;
         try {
           key = await unwrapKey(kf.passphrase, opts.passphrase);
@@ -1783,7 +2088,8 @@ async function restoreOpened(
   let close: (() => Promise<void>) | undefined;
   let decryptFailure: (() => unknown) | undefined;
   if (sealed) {
-    const z = await openSealedZip(abs, keyOf).catch(() => {
+    const z = await openSealedZip(abs, keyOf).catch(async (err: unknown) => {
+      if (await lockedMeanwhile(repo, abs, err, keyOf)) throw lockedBackup(); // R435 b: locked, not audited as damage
       throw new UnreadableBackupError("This backup cannot be decrypted: it is damaged, or it was sealed with another key");
     });
     source = { reader: z.reader, size: z.size };
@@ -1841,7 +2147,7 @@ async function restoreOpened(
     if (!destinations) throw new UnreadableBackupError("The backup could not be read; it was not restored");
     const date = formatModified(repoClock(repo)(), repoTz(repo)).slice(0, 10);
     await restoreSeams.beforeAdopt?.(staging);
-    const { project, notes, leftOut, warnings: inherited } = await adoptRestoredProject(repo, {
+    const { project, notes, leftOut, warnings: inherited, linesCopiedUnread } = await adoptRestoredProject(repo, {
       staging,
       backupSha256,
       ...(expectedHead !== undefined ? { expectedHead } : {}),
@@ -1857,16 +2163,32 @@ async function restoreOpened(
       // removed are noted, so its warning stands from that moment (R175); taken back if it does not go live.
       beforeLive: async (copy) => {
         const outstanding = inheritedOutstanding(copy.events, copy.folder);
-        if (!Object.keys(outstanding).length) return { warnings: [], undo: async () => {} };
-        await setDestructionNotes(repo, copy.projectId, outstanding);
-        return { warnings: [DESTRUCTION_BACKUPS_PENDING_WARNING], undo: () => setDestructionNotes(repo, copy.projectId, {}) };
+        // The old copies of the library a destruction named as not destroyed are inherited the same way (R379).
+        const copies = inheritedOldCopies(copy.events, copy.folder);
+        const warnings: string[] = [];
+        if (Object.keys(outstanding).length) {
+          await setDestructionNotes(repo, copy.projectId, outstanding);
+          warnings.push(DESTRUCTION_BACKUPS_PENDING_WARNING);
+        }
+        if (Object.keys(copies).length) {
+          await setOldCopiesNotes(repo, copy.projectId, copies);
+          warnings.push(DESTRUCTION_OLD_COPIES_PENDING_WARNING);
+        }
+        if (!warnings.length) return { warnings, undo: async () => {} };
+        return {
+          warnings,
+          undo: async () => {
+            if (Object.keys(outstanding).length) await setDestructionNotes(repo, copy.projectId, {});
+            if (Object.keys(copies).length) await setOldCopiesNotes(repo, copy.projectId, {});
+          },
+        };
       },
     });
     const warnings: string[] = [...inherited];
     const { policy } = await lookupPolicyInfo(repo, project.id);
     const due = policy?.retention.rawDataDestroyAfter;
     if (due && isDue(due, repoClock(repo)(), projectTimeZone(repo, project.id))) warnings.push("retention-due");
-    return { projectId: project.id, folder: project.folder, notes, warnings, leftOut };
+    return { projectId: project.id, folder: project.folder, notes, warnings, leftOut, linesCopiedUnread };
   } catch (err) {
     await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
     throw err;

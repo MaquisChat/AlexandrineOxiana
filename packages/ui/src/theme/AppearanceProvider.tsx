@@ -8,6 +8,7 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isUsableFontFamily, isUserFontId } from "@ao/shared";
 import { ApiClientError, type ApiClient } from "../api/client";
+import { FIRST_READ_TIMEOUT_MS, readWithin } from "../api/firstRead";
 import { canLoadFaces, fontsApi, loadUserFace, type FontsApi, type FontsClient } from "../api/fonts";
 import { DEFAULT_APPEARANCE, FONT_SLOTS, applyPatch, checkAccent, type AppearancePatch, type AppearanceSettings, type FontSlot } from "./appearance";
 import { fontStack, type FontChoice } from "./fonts";
@@ -24,7 +25,7 @@ export interface AppearanceContextValue {
   /** Applies a change at once and saves it; resolves when saved (or the save failed). */
   update(patch: AppearancePatch): Promise<void>;
   /**
-   * Plain-language message when loading or saving failed. A change that failed to save stays on
+   * Plain-language message when saving failed. A change that failed to save stays on
    * screen, and the message stays, until retrySave() saves it (R109).
    */
   saveError?: string;
@@ -35,6 +36,10 @@ export interface AppearanceContextValue {
   saveErrorReason?: string;
   /** Sends the changes that failed to save again. */
   retrySave(): Promise<void>;
+  /** Plain-language message when loading the saved settings failed (kept apart from saving, FR-155). */
+  loadError?: string;
+  /** Asks the service for the saved settings again after a failed load. */
+  retryLoad(): void;
   /** The researcher's own font files (R100), when the service is connected. */
   fonts?: FontsApi;
   /** Plain-language message when a chosen font file could not be loaded (its fallbacks are used). */
@@ -74,13 +79,21 @@ export interface AppearanceProviderProps {
   client?: Pick<ApiClient, "appearance"> & Partial<Pick<ApiClient, "request" | "bytes">>;
   /** Settings to start with (before the service answers). */
   initial?: AppearanceSettings;
+  /**
+   * FR-756: how long the read of the saved settings is waited for (smaller in tests). Given up, it is a failed load:
+   * the same alert and "Try loading again", with "The library service did not answer in time.".
+   */
+  firstReadMs?: number;
   children?: ReactNode;
 }
 
-export function AppearanceProvider({ client, initial, children }: AppearanceProviderProps) {
+export function AppearanceProvider({ client, initial, children, firstReadMs = FIRST_READ_TIMEOUT_MS }: AppearanceProviderProps) {
   const [settings, setSettings] = useState<AppearanceSettings>(initial ?? DEFAULT_APPEARANCE);
   const [saveError, setSaveError] = useState<string | undefined>();
   const [saveErrorReason, setSaveErrorReason] = useState<string | undefined>();
+  const [loadError, setLoadError] = useState<string | undefined>();
+  // Bumped by retryLoad() to read the saved settings again.
+  const [loadTry, setLoadTry] = useState(0);
   const systemDark = useMedia("(prefers-color-scheme: dark)");
   const systemReduce = useMedia("(prefers-reduced-motion: reduce)");
   // Set once the user changes something, so a slow initial load never overwrites that change.
@@ -95,18 +108,24 @@ export function AppearanceProvider({ client, initial, children }: AppearanceProv
   useEffect(() => {
     if (!client) return;
     let live = true;
-    client.appearance.get().then(
+    // FR-756: a read that never settles is given up after `firstReadMs` (its request cancelled; a late answer changes nothing).
+    const ac = new AbortController();
+    readWithin((signal) => client.appearance.get({ signal }), firstReadMs, ac.signal).then(
       (s) => {
-        if (live && !changed.current) setSettings((cur) => keepLocalGenerics(s, cur));
+        if (!live) return;
+        setLoadError(undefined);
+        if (!changed.current) setSettings((cur) => keepLocalGenerics(s, cur));
       },
       (err: unknown) => {
-        if (live) setSaveError(`Couldn't load your appearance settings: ${messageOf(err)}`);
+        if (live) setLoadError(`Couldn't load your appearance settings: ${messageOf(err)}`);
       },
     );
     return () => {
       live = false;
+      ac.abort();
     };
-  }, [client]);
+  }, [client, loadTry, firstReadMs]);
+  const retryLoad = useCallback(() => setLoadTry((n) => n + 1), []);
 
   const theme = resolveTheme(settings.theme, settings.highContrast, systemDark);
   const reducedMotion = settings.reducedMotion === "system" ? systemReduce : settings.reducedMotion === "on";
@@ -232,8 +251,8 @@ export function AppearanceProvider({ client, initial, children }: AppearanceProv
   const fontError = Object.values(faceErrors)[0];
 
   const value = useMemo<AppearanceContextValue>(
-    () => ({ settings, theme, reducedMotion, accentApplied, update, retrySave, ...(saveError ? { saveError } : {}), ...(saveError && saveErrorReason ? { saveErrorReason } : {}), ...(fonts ? { fonts } : {}), ...(fontError ? { fontError } : {}) }),
-    [settings, theme, reducedMotion, accentApplied, update, retrySave, saveError, saveErrorReason, fonts, fontError],
+    () => ({ settings, theme, reducedMotion, accentApplied, update, retrySave, retryLoad, ...(loadError ? { loadError } : {}), ...(saveError ? { saveError } : {}), ...(saveError && saveErrorReason ? { saveErrorReason } : {}), ...(fonts ? { fonts } : {}), ...(fontError ? { fontError } : {}) }),
+    [settings, theme, reducedMotion, accentApplied, update, retrySave, retryLoad, loadError, saveError, saveErrorReason, fonts, fontError],
   );
   return <AppearanceContext.Provider value={value}>{children}</AppearanceContext.Provider>;
 }

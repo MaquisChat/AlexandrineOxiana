@@ -47,25 +47,43 @@ const RETRY_DELAYS_MS = [20, 40, 80, 160, 320];
  * hold files open there, making rename fail with EPERM/EACCES/EBUSY. We retry
  * up to 5 times (20 → 320 ms backoff, ~620 ms in all), only on win32 or when a
  * test sets `force`. Elsewhere those codes are real permission errors. Also
- * used for directory renames (trash, rollback, project staging).
+ * used for directory renames (trash, rollback, project staging), and for reading
+ * the anchors file (`readMaybeWithRetry`, FR-732 2).
  */
 export const _renameRetry = {
   force: false,
   sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 
-export async function renameWithRetry(from: string, to: string): Promise<void> {
+/** Runs `op`, trying again on a file briefly held by another program, as above (the one wait-and-retry). */
+async function withHeldFileRetry<T>(op: () => Promise<T>): Promise<T> {
   const retry = process.platform === "win32" || _renameRetry.force;
   for (let attempt = 0; ; attempt++) {
     try {
-      await fsp.rename(from, to);
-      return;
+      return await op();
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code ?? "";
       const delay = RETRY_DELAYS_MS[attempt];
       if (!retry || !RETRY_CODES.has(code) || delay === undefined) throw err;
       await _renameRetry.sleep(delay);
     }
+  }
+}
+
+export async function renameWithRetry(from: string, to: string): Promise<void> {
+  await withHeldFileRetry(() => fsp.rename(from, to));
+}
+
+/**
+ * Reads a whole file, or null when there is none, with the same retry as `renameWithRetry` for a file briefly held
+ * by another program (FR-732 2: the anchors file, which a scanner or sync client may hold while an export reads it).
+ */
+export async function readMaybeWithRetry(path: string): Promise<Buffer | null> {
+  try {
+    return await withHeldFileRetry(() => fsp.readFile(path));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
   }
 }
 
@@ -184,15 +202,18 @@ export interface CopyOptions {
 /**
  * Atomically copies `src` to `dest`, optionally through `transform`.
  * Returns the SHA-256 (hex) and byte count of the source content, i.e. the
- * plaintext when `transform` encrypts.
+ * plaintext when `transform` encrypts, and `storedSha256`, the SHA-256 of the
+ * bytes as written to `dest`, hashed as they are written.
  */
 export async function copyFileAtomic(
   src: string,
   dest: string,
   opts: CopyOptions = {},
-): Promise<{ sha256: string; bytes: number }> {
-  // Open the temp file first so that every stream below gets its error
-  // listeners attached synchronously, before any error can be emitted.
+): Promise<{ sha256: string; bytes: number; storedSha256: string }> {
+  // R454: every stream below is made, given its error listeners and consumed with NO `await` in between. The source
+  // starts reading (and failing: a missing file, a lock, a damaged or foreign file) as soon as it is made; an `await`
+  // there lets that error arrive with no listener — an uncaught exception, which stops the service — and leaves the
+  // copy waiting for ever on a stream that is already dead. So both files are opened and the mode applied first.
   const tmp = tempPathFor(dest);
   // With noFollow, the source is opened first, without following a link at its path (ELOOP).
   const nf = opts.noFollow ? fs.constants.O_NOFOLLOW : undefined;
@@ -200,15 +221,17 @@ export async function copyFileAtomic(
   let fh: fsp.FileHandle | undefined;
   try {
     fh = await fsp.open(tmp, "wx", opts.mode);
+    await applyMode(fh, opts.mode);
   } catch (err) {
+    await fh?.close().catch(() => {});
     await srcFh?.close().catch(() => {});
+    if (fh) await removeQuietly(tmp); // a failed exclusive open made no temp file (it may be another's)
     throw err;
   }
   const hash = createHash("sha256");
+  /** Of the bytes as written to `dest` (after `transform`), in the same pass (R519 (2)): differs from `hash` when encrypting. */
+  const stored = createHash("sha256");
   let bytes = 0;
-  const raw = srcFh ? srcFh.createReadStream() : createReadStream(src);
-  const source: Readable = opts.decode ? opts.decode(raw) : raw;
-  if (source !== raw) raw.on("error", (err) => source.destroy(err));
   const hasher = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       hash.update(chunk);
@@ -216,15 +239,24 @@ export async function copyFileAtomic(
       cb(null, chunk);
     },
   });
+  let raw: Readable | undefined;
+  let source: Readable | undefined;
   let out: Readable = hasher;
   try {
-    await applyMode(fh, opts.mode);
-    // `pipe` does not forward errors; do it by hand so the output fails too.
-    source.on("error", (err) => hasher.destroy(err));
-    const hashed = source.pipe(hasher);
+    // From here to the `for await`, nothing awaits (R454).
+    const r = srcFh ? srcFh.createReadStream() : createReadStream(src);
+    raw = r;
+    // `raw` has its listener before `decode` is called (R455), so even a `decode` that throws leaves nothing
+    // uncaught. `pipe` does not forward errors; this does: to the decoded stream once there is one, else the hasher.
+    r.on("error", (err: Error) => (source !== undefined && source !== r ? source : hasher).destroy(err));
+    const s = opts.decode ? opts.decode(r) : r;
+    source = s;
+    if (s !== r) s.on("error", (err: Error) => hasher.destroy(err));
+    const hashed = s.pipe(hasher);
     out = opts.transform ? opts.transform(hashed) : hashed;
     if (out !== hashed) hashed.on("error", (err) => out.destroy(err));
     for await (const chunk of out as AsyncIterable<Uint8Array>) {
+      stored.update(chunk);
       for (let off = 0; off < chunk.length; ) {
         off += (await fh.write(chunk, off)).bytesWritten;
       }
@@ -236,13 +268,14 @@ export async function copyFileAtomic(
     await fh.close();
     fh = undefined;
     await commit(tmp, dest);
-    return { sha256: hash.digest("hex"), bytes };
+    return { sha256: hash.digest("hex"), bytes, storedSha256: stored.digest("hex") };
   } catch (err) {
-    raw.destroy();
-    source.destroy();
+    raw?.destroy();
+    source?.destroy();
     hasher.destroy();
     out.destroy();
     await fh?.close().catch(() => {});
+    await srcFh?.close().catch(() => {});
     await removeQuietly(tmp);
     throw err;
   }

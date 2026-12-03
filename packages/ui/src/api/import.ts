@@ -11,10 +11,10 @@
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { parseGovernance } from "@ao/core/governance/schema";
 import { isId } from "@ao/core/ids";
-import { PICTURE_MAX_BYTES, type MultiTextValue, type ProjectReviewPage, type ReviewBulkEditRequest, type ReviewBulkEditResponse, type ReviewCause, type ReviewDecideRequest, type ReviewDecideResponse, type ReviewEntryDecision, type ReviewEntryPatch, type ReviewGroup, type WithdrawalReviewedRequest, type WithdrawalReviewedResponse, type SecretDeleteResponse, type SecretPutRequest, type SecretStatusResponse, type ZoteroDataFolder, type ZoteroDataFoldersResponse } from "@ao/shared";
+import { PICTURE_MAX_BYTES, type GovernanceReadability, type MultiTextValue, type ProjectReviewPage, type ReviewBulkEditRequest, type ReviewBulkEditResponse, type ReviewCause, type ReviewDecideRequest, type ReviewDecideResponse, type ReviewEntryDecision, type ReviewEntryPatch, type ReviewGroup, type ReviewLookUp, type ReviewLookUpAgainRequest, type ReviewLookUpAgainResponse, type ReviewLookUpOutcome, type WithdrawalReviewedRequest, type WithdrawalReviewedResponse, type SecretDeleteResponse, type SecretPutRequest, type SecretStatusResponse, type ZoteroDataFolder, type ZoteroDataFoldersResponse, type ZoteroSyncUndoNote } from "@ao/shared";
 import type { ApiClient } from "./client";
 
-export type { ProjectReviewPage, ReviewCause, ReviewGroup, WithdrawalReviewedResponse, ZoteroDataFolder };
+export type { ProjectReviewPage, ReviewCause, ReviewGroup, ReviewLookUp, ReviewLookUpOutcome, WithdrawalReviewedResponse, ZoteroDataFolder };
 
 // ---------------------------------------------------------------------------------------------
 // Shapes
@@ -67,6 +67,13 @@ export interface ScanSummary {
   outsideFiles: Array<{ item: string; folder: string; file: string }>;
   /** Files the source links in place (Zotero linked attachments), approved or not (R136); absent from an older service. */
   linkedFiles?: number;
+  /**
+   * R413 a: the bytes a batch with the default options would copy into the library, the free room on its disk, and the
+   * sentence a start would be refused with when they do not fit (all absent from an older service).
+   */
+  copyBytes?: number;
+  freeBytes?: number;
+  spaceWarning?: string;
 }
 
 export type BatchState = "running" | "paused" | "cancelled" | "finished" | "failed" | "undone" | "interrupted";
@@ -81,6 +88,27 @@ export interface BatchCounts {
   unchanged: number;
   deletedHere: number;
   failed: number;
+  /**
+   * Zotero (Task Z5, R224; absent from older reports): sources this import marked gone from Zotero (of them in its
+   * bin), sources already marked so earlier, sources back in Zotero (of them also updated, which are in `updated`
+   * too), and gone items with no source of their own here.
+   */
+  goneInZotero?: number;
+  goneInZoteroBin?: number;
+  goneAlready?: number;
+  backInZotero?: number;
+  backInZoteroUpdated?: number;
+  goneNotMarked?: number;
+  /** R474 M7 (only when not 0): of `goneInZotero`, the sources whose undo puts back the mark they had before. */
+  goneInZoteroMarkBefore?: number;
+  /**
+   * Zotero account sync (Task Z6, R236; absent from older reports): sources with a field changed in Zotero and here,
+   * Zotero's value waiting for the researcher's decision (an updated one is in `updated` too); sources with a field
+   * Zotero cleared that keeps its value here; collections renamed in Zotero.
+   */
+  conflicts?: number;
+  clearedInZoteroKept?: number;
+  collectionsRenamed?: number;
 }
 
 export interface GovernanceNote {
@@ -105,6 +133,8 @@ export interface ImportReport {
   fileNotes: Array<{ item: string; note: string }>;
   pendingReview: Array<{ reviewId: string; sourceId?: string; reasons: string[] }>;
   keptFields: Array<{ item: string; fields: string[] }>;
+  /** Highlights you deleted here that the reference manager still has: not added again; absent from an older service. */
+  annotationsDeletedHere?: number;
   governance: GovernanceNote[];
   notes: string[];
   created?: CreatedByBatch;
@@ -131,7 +161,11 @@ export interface CreatedByBatch {
 export interface UndoResult {
   removedSources: number;
   revertedMerges: number;
+  /** Of revertedMerges, by what the import had done (Z5; absent from an older service). */
+  reverted?: { merged: number; updated: number; unmarked: number; remarked: number; /** Z6: sources whose waiting Zotero values were taken off (absent when none). */ conflicts?: number; /** FR-467: sources given back the Zotero mark they had before (absent when none). */ restoredMarks?: number };
   kept: Array<{ kind: string; id: string; sourceId?: string; reason: string }>;
+  /** Z8: the undo of a Zotero sync's batch paused its link (or could not), in the service's words. */
+  zoteroSync?: ZoteroSyncUndoNote;
 }
 
 /** A lookup candidate (LookupResult, packages/library/src/lookup/context.ts). */
@@ -168,6 +202,8 @@ export interface ReviewItem {
   group?: ReviewGroup;
   /** Verification entries: what queued it (R176 3). */
   cause?: ReviewCause;
+  /** Decision 31 (c): an import entry whose lookups were left out — what "Look up again" needs (no title, no identifier). */
+  lookUp?: ReviewLookUp;
 }
 
 /** A decision on an import entry, and a bulk edit's changes (@ao/shared). */
@@ -263,6 +299,12 @@ export interface ImportPolicy {
   encryptionRequired: boolean;
 }
 
+/** The policy as read for the wizard: also whether the service can read the rules at all (R379 FR-A18). */
+export interface ImportPolicyRead extends ImportPolicy {
+  /** False when the policy engine cannot read the rules: every import is refused, and the reading is the strictest. */
+  readable: boolean;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Methods
 
@@ -288,23 +330,38 @@ const bid = (s: string) => id("batch", s);
  * strictest reading (pseudonymise, encrypt), as the service denies everything then.
  */
 export function importPolicyFromYaml(yaml: string): ImportPolicy {
+  const { readable: _readable, ...policy } = readImportPolicy(yaml);
+  return policy;
+}
+
+/** As `importPolicyFromYaml`, and whether the rules could be read here at all. */
+function readImportPolicy(yaml: string): ImportPolicyRead {
   try {
     const p = effectivePolicy(parseGovernance(yaml)).policy;
     return {
       pseudonymizeNames: p.identifiability.containsIdentifiable && p.identifiability.pseudonymizeFileNames,
       encryptionRequired: p.encryption.atRest === "required",
+      readable: true,
     };
   } catch {
-    return { pseudonymizeNames: true, encryptionRequired: true };
+    return { pseudonymizeNames: true, encryptionRequired: true, readable: false };
   }
 }
 
 export function importApi(client: ApiClient) {
   const r = client.request;
   return {
-    projects: async () => (await r<{ projects: ProjectInfo[] }>("GET", "/projects")).projects,
-    policy: async (projectId: string): Promise<ImportPolicy> =>
-      importPolicyFromYaml((await r<{ yaml: string }>("GET", `/projects/${pid(projectId)}/governance`)).yaml),
+    projects: async (o: { signal?: AbortSignal } = {}) => (await r<{ projects: ProjectInfo[] }>("GET", "/projects", o)).projects,
+    /**
+     * The service's `readable: false` reads the rules strictly and says so (R379 FR-A18); an answer
+     * without the field (an older or partial one) is readable only if the rules read here (R397 f).
+     */
+    policy: async (projectId: string, o: { signal?: AbortSignal } = {}): Promise<ImportPolicyRead> => {
+      const g = await r<{ yaml: string } & Partial<GovernanceReadability>>("GET", `/projects/${pid(projectId)}/governance`, o);
+      if (g.readable === false) return { pseudonymizeNames: true, encryptionRequired: true, readable: false };
+      const read = readImportPolicy(g.yaml);
+      return g.readable === undefined ? read : { ...read, readable: true };
+    },
 
     dryRun: (projectId: string, adapter: ImportAdapter, approveOutside?: ApproveOutside) =>
       r<ScanSummary>("POST", `/projects/${pid(projectId)}/import/dry-run`, { body: { adapter, ...(approveOutside ? { approveOutside } : {}) } }),
@@ -312,18 +369,19 @@ export function importApi(client: ApiClient) {
       r<{ batchId: string }>("POST", `/projects/${pid(projectId)}/import`, { body: { adapter, options } }),
     deviceImport: (projectId: string, body: { dir: string; sessionId?: string; participantIds?: string[]; options: ImportOptions & { researcherName?: string } }) =>
       r<{ batchId: string }>("POST", `/projects/${pid(projectId)}/device-import`, { body }),
-    batches: async (projectId: string) => (await r<{ batches: BatchSummary[] }>("GET", `/projects/${pid(projectId)}/imports`)).batches,
+    batches: async (projectId: string, o: { signal?: AbortSignal } = {}) => (await r<{ batches: BatchSummary[] }>("GET", `/projects/${pid(projectId)}/imports`, o)).batches,
 
     pause: (batchId: string) => r<{ batchId: string; action: string }>("POST", `/imports/${bid(batchId)}/pause`),
     resume: (batchId: string) => r<{ batchId: string; action: string }>("POST", `/imports/${bid(batchId)}/resume`),
     cancel: (batchId: string) => r<{ batchId: string; action: string }>("POST", `/imports/${bid(batchId)}/cancel`),
     undo: (batchId: string) => r<UndoResult>("POST", `/imports/${bid(batchId)}/undo`),
     report: (batchId: string) => r<ImportReport>("GET", `/imports/${bid(batchId)}/report`),
-    review: async (batchId: string) => (await r<{ items: ReviewItem[] }>("GET", `/imports/${bid(batchId)}/review`)).items,
+    review: async (batchId: string, o: { signal?: AbortSignal } = {}) => (await r<{ items: ReviewItem[] }>("GET", `/imports/${bid(batchId)}/review`, o)).items,
     /** One page of the project's whole review queue (Task 67, R172): every pending entry of every kind, oldest first. */
-    projectReview: async (projectId: string, q: { offset?: number; limit?: number; source?: string } = {}) => {
+    projectReview: async (projectId: string, q: { offset?: number; limit?: number; source?: string } = {}, o: { signal?: AbortSignal } = {}) => {
       const page = await r<ProjectReviewPage>("GET", `/projects/${pid(projectId)}/review`, {
         query: { ...(q.offset ? { offset: q.offset } : {}), ...(q.limit !== undefined ? { limit: q.limit } : {}), ...(q.source ? { source: q.source } : {}) },
+        ...(o.signal ? { signal: o.signal } : {}),
       });
       // Every field of the shared entry is typed through; only the candidates (lookup results) are narrowed.
       const items: ReviewItem[] = page.items.map(({ candidates, ...e }) => ({ ...e, ...(candidates ? { candidates: candidates as Candidate[] } : {}) }));
@@ -335,6 +393,18 @@ export function importApi(client: ApiClient) {
       pid(projectId);
       const body: ReviewDecideRequest = { projectId, decision };
       return r<ReviewDecideResponse>("POST", `/review/${seg(itemId)}/decide`, { body });
+    },
+    /**
+     * Decision 31 (c), "Look up again" (R577): the entry's left-out lookups asked again (or "not yet", nothing sent);
+     * answered with what happened and the entry as the queue lists it now (its candidates narrowed as in `projectReview`).
+     */
+    lookUpAgain: async (projectId: string, itemId: string, sourceId?: string): Promise<{ outcome: ReviewLookUpOutcome; entry: ReviewItem }> => {
+      pid(projectId);
+      // R600 m4: the entry's source, so that the answer reads only that source's entries.
+      const body: ReviewLookUpAgainRequest = { projectId, ...(sourceId ? { sourceId } : {}) };
+      const res = await r<ReviewLookUpAgainResponse>("POST", `/review/${seg(itemId)}/look-up-again`, { body });
+      const { candidates, ...e } = res.entry;
+      return { outcome: res.outcome, entry: { ...e, ...(candidates ? { candidates: candidates as Candidate[] } : {}) } };
     },
     /** "Reviewed after the withdrawal" (R176 2): the reason is required and sent exactly as typed. */
     reviewedAfterWithdrawal: (projectId: string, itemId: string, reason: string) => {
@@ -351,10 +421,10 @@ export function importApi(client: ApiClient) {
     source: (projectId: string, sourceId: string) => r<SourceFile>("GET", `/projects/${pid(projectId)}/sources/${seg(sourceId)}`),
     searchSources: async (projectId: string, text: string) =>
       (await r<{ items: SourceListItem[] }>("GET", `/projects/${pid(projectId)}/sources`, { query: { text, limit: 20 } })).items,
-    collections: async (projectId: string) => (await r<{ collections: Collection[] }>("GET", `/projects/${pid(projectId)}/collections`)).collections,
+    collections: async (projectId: string, o: { signal?: AbortSignal } = {}) => (await r<{ collections: Collection[] }>("GET", `/projects/${pid(projectId)}/collections`, o)).collections,
     /** The project's tags and the workspace's (both can be added to a source). */
-    tags: async (projectId: string) => {
-      const t = await r<{ tags: Tag[]; workspaceTags?: Tag[] }>("GET", `/projects/${pid(projectId)}/tags`);
+    tags: async (projectId: string, o: { signal?: AbortSignal } = {}) => {
+      const t = await r<{ tags: Tag[]; workspaceTags?: Tag[] }>("GET", `/projects/${pid(projectId)}/tags`, o);
       return [...t.tags, ...(t.workspaceTags ?? []).map((w) => ({ ...w, scope: "workspace" }))];
     },
     // ---- before an import (Task 57) ----

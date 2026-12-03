@@ -6,9 +6,11 @@
  * lets the screen read the badges again. Events that arrive before the start is answered are kept
  * by job id, so a job that finished at once is not left showing progress.
  */
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText, isProjectLocked, type LibraryApi } from "../api/library";
 import type { RecheckProgress } from "../api/verification";
+import { readWithin } from "../api/firstRead";
+import { useLeaveSignal } from "./leaveSignals";
 
 export type ProjectRecheck =
   | { state: "starting" }
@@ -21,7 +23,8 @@ const isRecheck = (d: unknown): d is RecheckProgress => {
   return !!x && x.kind === "recheck" && typeof x.jobId === "string" && typeof x.projectId === "string" && typeof x.done === "number" && typeof x.total === "number";
 };
 
-export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: { onFinished: (projectId: string) => void; onLocked: (projectId: string) => void }) {
+/** `opts.firstReadMs` (FR-756 M4, R602): a question about the running recheck is given up silently after that long. */
+export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: { onFinished: (projectId: string) => void; onLocked: (projectId: string) => void; firstReadMs?: number }) {
   const [jobs, setJobs] = useState<Record<string, ProjectRecheck>>({});
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
@@ -30,6 +33,8 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const starting = useRef(new Set<string>());
+  /** FR-756's remainder (R609 N3): the reads of the recheck's state are cancelled when the screen is left. */
+  const leaving = useLeaveSignal();
 
   const apply = useCallback((projectId: string, e: RecheckProgress) => {
     if (e.finished) {
@@ -48,6 +53,13 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
       if (seen.current.size > 50) seen.current.delete(seen.current.keys().next().value!);
       const cur = jobsRef.current[data.projectId];
       if (cur?.state === "running" && cur.jobId === data.jobId) apply(data.projectId, data);
+      // FR-348: a recheck of a project this screen is not following (started before the researcher left the library and
+      // came back, so its start is not known here) is taken up from its event, so its progress and end are shown again
+      // and the button stays off while it runs. A start being answered keeps its own job (its early events are kept above).
+      else if (!cur || cur.state === "finished" || cur.state === "failed") {
+        if (!data.finished) jobsRef.current = { ...jobsRef.current, [data.projectId]: { state: "running", jobId: data.jobId, done: data.done, total: data.total } };
+        apply(data.projectId, data);
+      }
     },
     [apply],
   );
@@ -75,7 +87,49 @@ export function useProjectRecheck(api: Pick<LibraryApi, "verification">, opts: {
     [api, apply],
   );
 
-  return { jobs, start, onEvent };
+  /**
+   * FR-717: asks the service whether the project's recheck is running (a recheck started before the researcher left the
+   * library and came back), so it is shown, and its button kept off, before its next event. The screen's own state wins:
+   * a start being answered or a job followed is kept, and an answer about a job whose event has already arrived here is
+   * older than that event and is dropped. A failed read leaves things as they are (the job's next event still shows it).
+   *
+   * R515 N2: asked `again` when the screen's event stream has reconnected, events of the job shown as running may have
+   * been lost meanwhile. If the service then says it runs no recheck, that job has ended (its entry goes only at its end,
+   * or when it stops for a move): it is no longer shown running, the button is free, and the badges are read again. If
+   * it still runs, its progress is brought up to date. Only for the job shown when the question was asked.
+   */
+  const ask = useCallback(async (projectId: string, live: () => boolean, o: { again?: boolean } = {}) => {
+    const before = jobsRef.current[projectId];
+    let running: { jobId: string; done: number; total: number } | null;
+    try {
+      const ms = optsRef.current.firstReadMs;
+      const left = leaving();
+      ({ running } = ms === undefined ? await api.verification.recheckState(projectId, { signal: left }) : await readWithin((signal) => api.verification.recheckState(projectId, { signal }), ms, left));
+    } catch {
+      return;
+    }
+    if (!live() || starting.current.has(projectId)) return;
+    const cur = jobsRef.current[projectId];
+    if (o.again && before?.state === "running" && cur?.state === "running" && cur.jobId === before.jobId) {
+      if (!running) {
+        jobsRef.current = Object.fromEntries(Object.entries(jobsRef.current).filter(([id]) => id !== projectId));
+        setJobs((all) => Object.fromEntries(Object.entries(all).filter(([id]) => id !== projectId)));
+        optsRef.current.onFinished(projectId);
+      } else if (running.jobId === cur.jobId && running.done > cur.done) {
+        const shown: ProjectRecheck = { state: "running", jobId: running.jobId, done: running.done, total: running.total };
+        jobsRef.current = { ...jobsRef.current, [projectId]: shown };
+        setJobs((all) => ({ ...all, [projectId]: shown }));
+      }
+      return;
+    }
+    if (!running || seen.current.has(running.jobId)) return;
+    if (cur?.state === "starting" || cur?.state === "running") return;
+    const shown: ProjectRecheck = { state: "running", jobId: running.jobId, done: running.done, total: running.total };
+    jobsRef.current = { ...jobsRef.current, [projectId]: shown };
+    setJobs((all) => ({ ...all, [projectId]: shown }));
+  }, [api, leaving]);
+
+  return { jobs, start, onEvent, ask };
 }
 
 export type ProjectRecheckControl = ReturnType<typeof useProjectRecheck>;
@@ -87,8 +141,28 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
  * the end are announced (the live region's text changes twice, R113); the counter and the bar move
  * outside it, where a screen reader finds them when asked.
  */
-export function RecheckProjectButton({ control, projectId, readOnly }: { control: ProjectRecheckControl; projectId: string; readOnly: boolean }) {
+export function RecheckProjectButton({ control, projectId, readOnly, reconnects = 0 }: { control: ProjectRecheckControl; projectId: string; readOnly: boolean; reconnects?: number }) {
   const job = control.jobs[projectId];
+  const { ask } = control;
+  // FR-717: a recheck already running is shown from the service's answer, not only from its next event.
+  useEffect(() => {
+    let live = true;
+    void ask(projectId, () => live);
+    return () => {
+      live = false;
+    };
+  }, [ask, projectId]);
+  // R515 N2: asked again each time the screen's event stream reconnects (`reconnects` counts them), as events may be lost.
+  const projectRef = useRef(projectId);
+  projectRef.current = projectId;
+  useEffect(() => {
+    if (reconnects === 0) return;
+    let live = true;
+    void ask(projectRef.current, () => live, { again: true });
+    return () => {
+      live = false;
+    };
+  }, [ask, reconnects]);
   const busy = job?.state === "starting" || job?.state === "running";
   return (
     <>

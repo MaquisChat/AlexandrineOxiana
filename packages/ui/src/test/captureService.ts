@@ -5,8 +5,9 @@
  */
 import { http, HttpResponse, type RequestHandler } from "msw";
 import { setupServer } from "msw/node";
-import type { CaptureQueueDetail } from "@ao/shared";
+import type { CaptureEstimate, CaptureQueueDetail } from "@ao/shared";
 import { createClient, type ApiClient } from "../api/client";
+import { backgroundDefaults } from "./backgroundService";
 
 export const BASE = "http://127.0.0.1:4100";
 export const TOKEN = "t".repeat(40);
@@ -22,6 +23,29 @@ export const STRICT_RULES = "captureMethods: [downloader]\n";
 /** Rules whose data is not identifiable: no legal basis needed. */
 export const ANON_RULES = "captureMethods: [downloader]\nidentifiability:\n  containsIdentifiable: false\n";
 
+/**
+ * The estimate of POST /projects/:id/capture-estimate (whole channels, Task 5's route): the spec's channel of 412
+ * videos and 310 hours, 380 GB free on "Macintosh HD", Video tools installed.
+ */
+export function exampleEstimate(over: Partial<CaptureEstimate> = {}): CaptureEstimate {
+  return {
+    kind: "channel",
+    platform: "youtube",
+    title: "Example Channel",
+    count: 412,
+    alreadyInProject: 0,
+    soundSeconds: 310 * 3600,
+    unknownLengths: 0,
+    listComplete: true,
+    freeBytes: 380_000_000_000,
+    diskName: "Macintosh HD",
+    videoToolsInstalled: true,
+    speechModel: "medium",
+    metadataOnly: false,
+    ...over,
+  };
+}
+
 export interface Recorded {
   method: string;
   path: string;
@@ -36,8 +60,27 @@ export interface CaptureSetup {
   captureAnswer?: (n: number) => Response | undefined;
   captureDelayMs?: number;
   profileAnswer?: (n: number) => Response | undefined;
+  /** Delay before POST /projects/:id/capture-profile answers. */
+  profileDelayMs?: number;
+  /** Held until this settles before POST /projects/:id/capture-profile answers. */
+  profileHold?: Promise<unknown>;
+  /**
+   * Answer of POST /projects/:id/capture-estimate (default: `exampleEstimate`, with `metadataOnly` as asked); a
+   * CaptureEstimate is sent as JSON.
+   */
+  estimateAnswer?: (n: number, body: unknown) => Response | CaptureEstimate | undefined;
+  /** Held until this settles before the estimate is answered. */
+  estimateHold?: Promise<unknown>;
+  /** Per project: `automation.transcribeNewMedia` (GET /projects/:id/automation, Task 7's route); default false. */
+  automation?: Record<string, boolean>;
+  /** Answer of GET /projects/:id/automation instead of the switch (e.g. a 500). */
+  automationAnswer?: (projectId: string) => Response | undefined;
+  /** Held until this settles before the project's switch is answered. */
+  automationHold?: Promise<unknown>;
   /** Delay before GET /projects/:id/governance answers. */
   governanceDelayMs?: number;
+  /** Projects whose rules the service says it cannot read (`readable: false`, R379 FR-A18). */
+  unreadable?: string[];
   versions?: Record<string, string | null>;
   versionsAnswer?: () => Response | undefined;
   updateAnswer?: () => Response | undefined;
@@ -51,6 +94,10 @@ export interface CaptureSetup {
   queuesDelayMs?: number;
   /** Answer of GET /projects/:id/captures (default: the queues). */
   queuesAnswer?: () => Response | undefined;
+  /** Per project: the links a lock cut, told with its queues until acknowledged (R464 b). */
+  cutByLock?: Record<string, number>;
+  /** Answer of POST /projects/:id/captures/cut-by-lock/acknowledge (default: forgets the count). */
+  cutAckAnswer?: () => Response | undefined;
 }
 
 export interface CaptureMock {
@@ -65,6 +112,10 @@ export interface CaptureMock {
   setQueues(queues: CaptureQueueDetail[]): void;
   /** GET /projects/:id/captures answers sent so far. */
   queueReads(): number;
+  /** The POST /projects/:id/capture-estimate requests as received (their `signal` says whether the screen cancelled them). */
+  estimateRequests(): Request[];
+  /** The screen's requests by "METHOD path" whose answer (or failure) has reached the screen. */
+  settled(key: string): number;
   client: ApiClient;
 }
 
@@ -76,14 +127,19 @@ export const errorResponse = (status: number, code: string, message: string, rea
 export function mockCapture(o: CaptureSetup = {}): CaptureMock {
   const calls: Recorded[] = [];
   const open = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const held: Request[] = [];
+  const estimateRequests: Request[] = [];
+  const settled = new Map<string, number>();
   const enc = new TextEncoder();
   const acks = new Set(o.acknowledged ?? []);
   const url = (p: string) => `${BASE}${p}`;
   const wait = (ms: number | undefined) => (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
   let captures = 0;
   let profiles = 0;
+  let estimates = 0;
   let queues = o.queues ?? [];
   let queueReads = 0;
+  const cut = { ...(o.cutByLock ?? {}) };
   const rec = async (request: Request, path: string) => {
     const text = await request.text();
     let body: unknown;
@@ -106,7 +162,15 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
     http.get(url("/projects/:id/governance"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/governance`);
       await wait(o.governanceDelayMs);
-      return HttpResponse.json({ yaml: o.governance?.[params.id as string] ?? OPEN_RULES, sha256: "0".repeat(64), violations: [] });
+      const unreadable = o.unreadable?.includes(params.id as string) ?? false;
+      return HttpResponse.json({
+        yaml: o.governance?.[params.id as string] ?? OPEN_RULES,
+        sha256: "0".repeat(64),
+        violations: [],
+        readable: !unreadable,
+        issues: unreadable ? ["residencey: unknown key (check spelling) in governance.yaml"] : [],
+        warnings: [],
+      });
     }),
     http.post(url("/projects/:id/acknowledge"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/acknowledge`);
@@ -122,7 +186,28 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
     http.post(url("/projects/:id/capture-profile"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/capture-profile`);
       profiles++;
-      return o.profileAnswer?.(profiles) ?? HttpResponse.json({ queueId: `qp${profiles}` });
+      const n = profiles;
+      await wait(o.profileDelayMs);
+      await o.profileHold;
+      return o.profileAnswer?.(n) ?? HttpResponse.json({ queueId: `qp${n}` });
+    }),
+    http.post(url("/projects/:id/capture-estimate"), async ({ request, params }) => {
+      estimateRequests.push(request);
+      const body = await rec(request, `/projects/${params.id as string}/capture-estimate`);
+      estimates++;
+      const n = estimates;
+      await o.estimateHold;
+      const answer = o.estimateAnswer?.(n, body);
+      if (answer instanceof Response) return answer;
+      const asked = (body as { options?: { metadataOnly?: boolean } } | undefined)?.options;
+      return HttpResponse.json(answer ?? exampleEstimate({ metadataOnly: asked?.metadataOnly === true }));
+    }),
+    http.get(url("/projects/:id/automation"), async ({ request, params }) => {
+      await rec(request, `/projects/${params.id as string}/automation`);
+      await o.automationHold;
+      const answer = o.automationAnswer?.(params.id as string);
+      if (answer) return answer;
+      return HttpResponse.json({ transcribeNewMedia: o.automation?.[params.id as string] ?? false });
     }),
     http.get(url("/projects/:id/captures"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/captures`);
@@ -131,7 +216,15 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
       queueReads++;
       if (answer) return answer;
       const summaries = queues.filter((q) => q.projectId === params.id).map(({ urls: _u, items: _i, itemsOmitted: _o, ...summary }) => summary);
-      return HttpResponse.json({ queues: summaries });
+      const n = cut[params.id as string];
+      return HttpResponse.json({ queues: summaries, ...(n ? { cutByLock: n } : {}) });
+    }),
+    http.post(url("/projects/:id/captures/cut-by-lock/acknowledge"), async ({ request, params }) => {
+      await rec(request, `/projects/${params.id as string}/captures/cut-by-lock/acknowledge`);
+      const answer = o.cutAckAnswer?.();
+      if (answer) return answer;
+      delete cut[params.id as string];
+      return HttpResponse.json({ acknowledged: true });
     }),
     http.get(url("/projects/:id/captures/:qid"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/captures/${params.qid as string}`);
@@ -163,11 +256,17 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
           open.delete(ctl);
         },
       });
+      // The request is kept: Node's Request passes the caller's abort on through a weak reference, so a listener on the
+      // signal of a request no longer held can miss it.
+      held.push(request);
       request.signal.addEventListener("abort", () => open.delete(ctl));
       return new HttpResponse(stream, { headers: { "Content-Type": "text/event-stream" } });
     }),
+    // The work lines (whole channels): no download run, and an idle transcription list (not recorded in `calls`).
+    ...backgroundDefaults(BASE),
   );
 
+  const client = createClient(BASE, TOKEN);
   return {
     calls,
     bodies: (key) => calls.filter((c) => `${c.method} ${c.path}` === key).map((c) => c.body),
@@ -185,6 +284,8 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
       queues = q;
     },
     queueReads: () => queueReads,
+    estimateRequests: () => [...estimateRequests],
+    settled: (key) => settled.get(key) ?? 0,
     closeStreams() {
       for (const c of [...open]) {
         open.delete(c);
@@ -195,6 +296,15 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
         }
       }
     },
-    client: createClient(BASE, TOKEN),
+    client: {
+      ...client,
+      request<T>(...args: Parameters<ApiClient["request"]>): Promise<T> {
+        const answer = client.request<T>(...args);
+        const key = `${args[0]} ${args[1]}`;
+        const note = () => settled.set(key, (settled.get(key) ?? 0) + 1);
+        answer.then(note, note);
+        return answer;
+      },
+    },
   };
 }

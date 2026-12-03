@@ -11,6 +11,7 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { devWorkerPython, openLibrary } from "@ao/library";
+import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -537,6 +538,34 @@ describe("import, export, secrets and maintenance", () => {
     expect(r.stderr).not.toContain(tmp);
   }, 60_000);
 
+  it("R362 c: the library's own folder, a project's folder and a folder holding the library are refused, nothing imported", async () => {
+    for (const dir of [lib, join(lib, "Projects", "Imp"), tmp]) {
+      for (const extra of [["--dry-run"], []]) {
+        const r = await run(["import", dir, "--project", "Imp", ...extra]);
+        expect([r.code, r.stderr.includes(IN_LIBRARY_TEXT.folder)], r.stderr).toEqual([1, true]);
+      }
+    }
+    expect(json(await run(["--json", "list", "--project", "Imp"])).sources).toEqual([]);
+    expect(await readdir(join(lib, "Projects", "Imp"))).not.toContain("imports");
+  }, 120_000);
+
+  it("R368 a: a ZIP inside the library (a backup) and an export file inside it are refused whole, nothing imported", async () => {
+    const zip = join(lib, "Backups", "Imp - backup.zip");
+    const bib = join(lib, "Exports", "refs.bib");
+    await writeFile(zip, "not read");
+    await writeFile(bib, "@book{a, title = {Not read}}\n");
+    for (const file of [zip, bib]) {
+      for (const extra of [["--dry-run"], []]) {
+        const r = await run(["import", file, "--project", "Imp", ...extra]);
+        expect([r.code, r.stderr.includes(IN_LIBRARY_TEXT.importFile)], r.stderr).toEqual([1, true]);
+      }
+    }
+    expect(json(await run(["--json", "list", "--project", "Imp"])).sources).toEqual([]);
+    expect(await readdir(join(lib, "Projects", "Imp"))).not.toContain("imports");
+    await rm(zip);
+    await rm(bib);
+  }, 120_000);
+
   it("imports a folder, then the same folder again finds the duplicates", async () => {
     const r = await run(["--json", "import", papers, "--project", "Imp", "--structure", "tags", "--duplicates", "skip"]);
     expect(r.code, r.stderr).toBe(0);
@@ -734,6 +763,15 @@ describe("import, export, secrets and maintenance", () => {
     expect([1, 4]).toContain(webDry.code);
     expect(webDry.stderr).not.toMatch(/was not saved/u);
   }, 120_000);
+
+  it("R379 (FR-A14): export --output inside the library is refused (exit 1, the sentence); the rules file is unchanged", async () => {
+    const gov = join(lib, "Projects", "RefsB", "governance.yaml");
+    const before = await readFile(gov);
+    const r = await run(["export", "--project", "RefsB", "--format", "bibtex", "--output", gov]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(IN_LIBRARY_TEXT.exportFile);
+    expect(await readFile(gov)).toEqual(before);
+  }, 60_000);
 
   it("review round 1: export --output to a folder or into a missing folder gives a plain message", async () => {
     const dir = await run(["export", "--project", "RefsB", "--format", "ris", "--output", tmp]);

@@ -4,7 +4,7 @@
  * service's entry point.
  */
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -30,14 +30,20 @@ import {
   type JobResult,
   type WorkerClient,
   type WorkerJob,
+  writeQueueTurn,
 } from "@ao/library";
 import { existsSync } from "node:fs";
 import { buildPdf, tinyPng } from "../../../tests/fixtures/generate.mjs";
+import { buildZoteroFixture } from "../../../packages/library/tests/fixtures/zotero/build-fixture.mjs";
 // Test seam of the library (same module instance as @ao/library's): makes overwriting a file fail.
 import { shredSeams } from "../../../packages/library/src/fs/shred.js";
+import { seams as repoSeams } from "../../../packages/library/src/repo/seams.js";
 import * as authModule from "./auth.js";
-import { CREDENTIAL_QUERY_KEYS } from "@ao/shared";
+import { ApiError } from "./errors.js";
+import { CREDENTIAL_QUERY_KEYS, IN_LIBRARY_TEXT } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
+// The service has no undici of its own: the library's (the one its lookup client uses) sets the global dispatcher.
+import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 
 // The library as it is, with the destruction retry observable: a test can tell whether the service
 // started it for a project at all (R3-M3), not only what it changed.
@@ -316,7 +322,13 @@ describe("governance, audit, citations", () => {
     expect(ok.json.loosened).toEqual([]); // the effective policy still requires encryption: only the violation is new
     expect((await call({ url: `/projects/${pid}/governance` })).json.yaml).toBe(looser);
     const audit = await call({ url: `/projects/${pid}/audit?limit=5` });
-    expect(audit.json.events.some((e: { details?: { reason?: string } }) => e.details?.reason === "IRB amendment 7")).toBe(true);
+    // An encrypted project (R362 b): the record holds the reason's keyed digest (R369 b), the screen's reading the text (unlocked).
+    const ev = audit.json.events.find((e: { details?: { op?: string } }) => e.details?.op === "project.governance");
+    expect(ev.details).toMatchObject({ reasonGiven: true, reasonMac: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(ev.details.reasonSha256).toBeUndefined();
+    expect(ev.details.reasonMac).not.toBe((await import("node:crypto")).createHash("sha256").update("IRB amendment 7", "utf8").digest("hex"));
+    expect(ev.details.reason).toBeUndefined();
+    expect(ev.reasonShown).toEqual({ state: "text", text: "IRB amendment 7" });
   });
 
   it("PUT governance: invalid YAML, custom tags, alias bombs and oversize text are refused", async () => {
@@ -354,6 +366,35 @@ describe("governance, audit, citations", () => {
     const rm = await call({ method: "POST", url: "/export/refman", body: { projectId: pid, sourceIds: [sid], format: "bibtex" } });
     expect(rm.status, rm.body).toBe(200);
     expect(rm.json.text).toContain("@");
+  });
+
+  it("R379 (FR-A14): POST /export/refman refuses an outputPath inside the library (400, the sentence); the rules file is unchanged", async () => {
+    const libPath = await openNewLibrary();
+    const pid = await newProject();
+    const sid = (await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await fixturePdf()] } })).json.items[0].sourceId;
+    const gov = join(libPath, "Projects", "Study", "governance.yaml");
+    const before = await readFile(gov);
+    const r = await call({ method: "POST", url: "/export/refman", body: { projectId: pid, sourceIds: [sid], format: "ris", outputPath: gov } });
+    expect([r.status, r.json.error]).toEqual([400, { code: "VALIDATION", message: IN_LIBRARY_TEXT.exportFile }]);
+    expect(await readFile(gov)).toEqual(before);
+    const rel = await call({ method: "POST", url: "/export/refman", body: { projectId: pid, sourceIds: [sid], format: "ris", outputPath: "refs.ris" } });
+    expect(rel.status).toBe(400);
+    const ok = await call({ method: "POST", url: "/export/refman", body: { projectId: pid, sourceIds: [sid], format: "ris", outputPath: join(tmp, "refs.ris") } });
+    expect(ok.status, ok.body).toBe(200);
+    expect(await readFile(join(tmp, "refs.ris"), "utf8")).toContain("TY  - ");
+  });
+
+  it("R390 (c): POST /bibliography refuses a dest inside the library (400, the sentence) and makes no folder; one outside works", async () => {
+    const libPath = await openNewLibrary();
+    const pid = await newProject();
+    const sid = (await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await fixturePdf()] } })).json.items[0].sourceId;
+    const dest = join(libPath, "Projects", "Study", "sources", "zz-new");
+    const r = await call({ method: "POST", url: "/bibliography", body: { projectId: pid, selection: { sourceIds: [sid] }, style: "apa", format: "text", dest } });
+    expect([r.status, r.json.error]).toEqual([400, { code: "VALIDATION", message: IN_LIBRARY_TEXT.exportFile }]);
+    await expect(stat(dest)).rejects.toThrow();
+    const ok = await call({ method: "POST", url: "/bibliography", body: { projectId: pid, selection: { sourceIds: [sid] }, style: "apa", format: "text", dest: join(tmp, "bibs") } });
+    expect(ok.status, ok.body).toBe(200);
+    expect(await readFile(ok.json.path, "utf8")).toContain("Coastal");
   });
 });
 
@@ -483,6 +524,89 @@ describe("background work (R96 carry-overs)", () => {
     expect(state).toMatchObject({ open: true, integrityWarnings: [], projectWarnings: { [pid]: [] } });
   });
 
+  it("FR-420: GET /libraries/integrity confirms a finding in the write queue's turn: a change in progress gives none", async () => {
+    await start();
+    await openNewLibrary();
+    const pid = await newProject();
+    const repo = svc.state.session!.repo;
+    const sf = await repo.createSource(
+      pid,
+      { projectIds: [pid], type: "report", title: { variants: [{ lang: "en", kind: "original", value: "Paper" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: await fixturePdf(), role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false } },
+    );
+    const file = join(svc.state.session!.lib.root, ...sf.assets[0]!.path.split("/"));
+    // A change holds the write queue and has the file out of its place for the moment (as a change moves a file
+    // aside before it writes the record): read outside the queue, it looks missing.
+    let release!: () => void;
+    let holding!: () => void;
+    const held = new Promise<void>((r) => (holding = r));
+    const change = writeQueueTurn(repo)(async () => {
+      await rename(file, `${file}.aside`);
+      holding();
+      await new Promise<void>((r) => (release = r));
+      await rename(`${file}.aside`, file);
+    });
+    await held;
+    // The route's way into the queue, observed: the check asks for a turn once it has found the file missing.
+    const state = svc.state as unknown as { writeQueueTurn(s: unknown): <T>(fn: () => Promise<T>) => Promise<T> };
+    const own = state.writeQueueTurn.bind(state);
+    let asked!: () => void;
+    const askedTurn = new Promise<void>((r) => (asked = r));
+    state.writeQueueTurn = (s) => {
+      const turn = own(s);
+      return (fn) => (asked(), turn(fn));
+    };
+    const answer = call({ url: "/libraries/integrity?sample=full" });
+    // Without the queue the answer comes while the change is still in progress, and says the file is missing.
+    await Promise.race([askedTurn, answer]);
+    release();
+    await change;
+    const r = await answer;
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.report).toMatchObject({ missing: [], mismatched: [] });
+  });
+
+  it("R491 C b: GET /libraries/integrity ended by a close answers 409 with its own sentence, not the read-only one", async () => {
+    await start();
+    await openNewLibrary();
+    const pid = await newProject();
+    const repo = svc.state.session!.repo;
+    const sf = await repo.createSource(
+      pid,
+      { projectIds: [pid], type: "report", title: { variants: [{ lang: "en", kind: "original", value: "Paper" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: await fixturePdf(), role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false } },
+    );
+    // A real finding, so that the check asks for the write queue's turn to confirm it.
+    await rm(join(svc.state.session!.lib.root, ...sf.assets[0]!.path.split("/")));
+    const state = svc.state as unknown as { writeQueueTurn(s: unknown): <T>(fn: () => Promise<T>) => Promise<T>; closeLibrary(): Promise<void> };
+    const own = state.writeQueueTurn.bind(state);
+    let closedNow!: () => void;
+    const closed = new Promise<void>((r) => (closedNow = r));
+    let asked!: () => void;
+    const askedTurn = new Promise<void>((r) => (asked = r));
+    // The library is closed while the check waits for its turn.
+    state.writeQueueTurn = (s) => {
+      const turn = own(s);
+      return async (fn) => {
+        asked();
+        await closed;
+        return turn(fn);
+      };
+    };
+    const answer = call({ url: "/libraries/integrity?sample=full" });
+    await askedTurn;
+    await state.closeLibrary();
+    closedNow();
+    const r = await answer;
+    expect(r.status, r.body).toBe(409);
+    expect(r.json.error).toMatchObject({
+      code: "CONFLICT",
+      message: "The check was stopped because the library was closed or moved. Open the library again and run the check again.",
+    });
+  });
+
   it("closing the library cancels running work, disposes of its queues and releases the lock", async () => {
     await start();
     const path = await openNewLibrary();
@@ -543,6 +667,69 @@ describe("appearance, fieldwork, import", () => {
     expect(undo.status, undo.body).toBe(200);
     expect((await call({ url: `/projects/${pid}/sources` })).json.total).toBe(0);
     expect((await call({ method: "POST", url: `/projects/${pid}/import/dry-run`, body: { adapter: { kind: "nonsense" } } })).status).toBe(400);
+  });
+
+  it("FR-A21 (R392): a Zotero import's progress events carry its real total (the dry run's items), never done + 1", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const dataDir = join(tmp, "Zotero");
+    buildZoteroFixture(dataDir, { pdf: await buildPdf({ extra: "z one" }), linkedPdf: await buildPdf({ extra: "z two" }), linkedDir: join(tmp, "Elsewhere") });
+    const adapter = { kind: "zotero-local", dataDir };
+    const dry = await call({ method: "POST", url: `/projects/${pid}/import/dry-run`, body: { adapter } });
+    expect(dry.status, dry.body).toBe(200);
+    expect(dry.json.items).toBe(5);
+    const events: Array<{ type: string; data: any }> = [];
+    svc.state.events.subscribe((e) => events.push(e));
+    const started = await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter, options: {} } });
+    expect(started.status, started.body).toBe(200);
+    await svc.state.idle();
+    const running = events.filter((e) => e.type === "import.progress" && e.data.batchId === started.json.batchId && e.data.state === "running" && e.data.done > 0);
+    expect(running.length).toBeGreaterThan(0);
+    expect(running.every((e) => e.data.total === 5)).toBe(true);
+  });
+
+  it("R362 c: a file inside the library is not attached, a folder inside it (or holding it) is not imported — said in plain words", async () => {
+    const lib = await openNewLibrary();
+    const pid = await newProject();
+    const att = await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [await fixturePdf()] } });
+    const sid = att.json.items[0].sourceId as string;
+    const stored = (await svc.state.session!.repo.getSource(pid, sid)).assets.find((a) => a.role === "original")!.path;
+    const inside = join(lib, stored);
+    const other = await fixturePdf("other.pdf", "Another Paper on Deltas");
+    const again = await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [other, inside], toSourceId: sid } });
+    expect(again.status, again.body).toBe(200);
+    expect(again.json.items).toEqual([
+      { path: other, outcome: "attached", sourceId: sid },
+      { path: inside, outcome: "failed", reason: IN_LIBRARY_TEXT.file },
+    ]);
+    for (const path of [lib, join(lib, "Projects"), tmp]) {
+      for (const url of [`/projects/${pid}/import/dry-run`, `/projects/${pid}/import`]) {
+        const r = await call({ method: "POST", url, body: { adapter: { kind: "folder", path }, options: {} } });
+        expect([r.status, r.json.error]).toEqual([400, { code: "VALIDATION", message: IN_LIBRARY_TEXT.folder }]);
+      }
+    }
+    expect((await call({ url: `/projects/${pid}/imports` })).json).toEqual({ batches: [] });
+  });
+
+  it("R368 a: an import whose own file (a ZIP, an export) or Zotero folder lies inside the library is refused whole — said in plain words", async () => {
+    const lib = await openNewLibrary();
+    const pid = await newProject();
+    const zip = join(lib, "Backups", "copy.zip");
+    const bib = join(lib, "refs.bib");
+    await writeFile(zip, "not read");
+    await writeFile(bib, "@book{a, title = {Not read}}\n");
+    const cases: Array<[Record<string, string>, string]> = [
+      [{ kind: "zip", path: zip }, IN_LIBRARY_TEXT.importFile],
+      [{ kind: "bibtex", path: bib }, IN_LIBRARY_TEXT.importFile],
+      [{ kind: "zotero-local", dataDir: join(lib, "Projects") }, IN_LIBRARY_TEXT.folder],
+    ];
+    for (const [adapter, message] of cases) {
+      for (const url of [`/projects/${pid}/import/dry-run`, `/projects/${pid}/import`]) {
+        const r = await call({ method: "POST", url, body: { adapter, options: {} } });
+        expect([r.status, r.json.error]).toEqual([400, { code: "VALIDATION", message }]);
+      }
+    }
+    expect((await call({ url: `/projects/${pid}/imports` })).json).toEqual({ batches: [] });
   });
 });
 
@@ -811,6 +998,311 @@ describe("review round 1: governance PUT (R99 I1)", () => {
   });
 });
 
+describe("FR-A18 (R379, R58): the rules' answer says whether the engine can read them", () => {
+  beforeEach(() => start());
+
+  const folderOf = async () => (await call({ url: "/projects" })).json.projects[0].folder as string;
+
+  it("an unknown key: readable false, an issue naming the key, no path; GET's yaml is still the text", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const text = "encryption: {atRest: optional}\nresidencey: {allowed: [local]}\n";
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), text);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.status).toBe(200);
+    expect(g.json.yaml).toBe(text);
+    expect(g.json.readable).toBe(false);
+    expect(g.json.issues.length).toBeGreaterThan(0);
+    expect(g.json.issues.some((i: string) => i.includes("residencey"))).toBe(true);
+    expect(g.json.warnings).toEqual([]);
+    expect(g.body).not.toContain(tmp);
+    expect(g.body).not.toContain(join(tmp, "Lib"));
+    for (const i of g.json.issues as string[]) expect(i).not.toMatch(/\n|at .*\.(js|ts):\d/);
+  });
+
+  it("text that is not YAML: readable false with one plain line", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), "encryption: [broken");
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json.readable).toBe(false);
+    expect(g.json.issues).toHaveLength(1);
+    expect(g.json.issues[0]).not.toContain("\n");
+    expect(g.body).not.toContain(tmp);
+  });
+
+  it("the old spelling of a legal-basis key: readable, with the note; an ordinary file: readable, no notes", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const g0 = await call({ url: `/projects/${pid}/governance` });
+    expect(g0.json).toMatchObject({ readable: true, issues: [], warnings: [] });
+    const old = `${OPEN_GOV.replace("consent:\n  requireLegalBasis: false\n", "consent:\n  requireLegalBasis: false\n  defaultLegalBasis:\n    manual_upload: consent\n    manual-upload: consent\n")}`;
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), old);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json.readable).toBe(true);
+    expect(g.json.issues).toEqual([]);
+    expect(g.json.warnings).toHaveLength(1);
+    expect(g.json.warnings[0]).toContain("consent.defaultLegalBasis.manual_upload: ignored");
+  });
+
+  it("the save answer carries the same fields for the text just saved", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const { sha256 } = (await call({ url: `/projects/${pid}/governance` })).json;
+    const withNote = `${OPEN_GOV}exceptions:\n  - control: residencey.allowed\n    value: [local]\n    reason: x\n    by: y\n    at: 2026-01-01T09:30:00Z\n`;
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: withNote, baseSha256: sha256, reason: "test" } });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.readable).toBe(true);
+    expect(r.json.issues).toEqual([]);
+    expect(r.json.warnings.some((w: string) => w.includes("residencey.allowed"))).toBe(true);
+    const r2 = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: r.json.sha256, reason: "back" } });
+    expect(r2.json).toMatchObject({ readable: true, issues: [], warnings: [] });
+    expect(r2.body).not.toContain(tmp);
+  });
+});
+
+describe("FR-A18 round 2 (R397 a): a missing or unreadable rules file is said, and a save of readable rules puts it back", () => {
+  beforeEach(() => start());
+
+  const MISSING = "The rules file (governance.yaml) is missing from this project's folder.";
+  const folderOf = async () => (await call({ url: "/projects" })).json.projects[0].folder as string;
+  const govFile = async () => join(tmp, "Lib", await folderOf(), "governance.yaml");
+  /** Three kinds of change: a collection, a tag, the project's time zone. */
+  const changes = (pid: string) => [
+    () => call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: `C${Math.random()}` } }),
+    () => call({ method: "POST", url: `/projects/${pid}/tags`, body: { name: `t${Math.random()}` } }),
+    () => call({ method: "PUT", url: `/projects/${pid}/time-zone`, body: { timeZone: "Europe/Berlin" } }),
+  ];
+
+  async function repairs(pid: string, expectIssue: (issues: string[]) => void, mark: Record<string, unknown>) {
+    for (const c of changes(pid)) expect((await c()).status).toBe(403);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.status).toBe(200);
+    expect(g.json.readable).toBe(false);
+    expectIssue(g.json.issues);
+    expect(g.body).not.toContain(tmp);
+    // An unreadable text is still refused.
+    const bad = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: "residencey: {allowed: [local]}\n", baseSha256: g.json.sha256, reason: "x (y)" } });
+    expect(bad.status).toBe(400);
+    // No reason: "a reason is needed" (the screen's "Record a reason" dialog opens on it).
+    const noReason = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: g.json.sha256 } });
+    expect(noReason.status, noReason.body).toBe(400);
+    expect(noReason.json.error.code).toBe("VALIDATION");
+    expect(noReason.json.error.message).toMatch(/needs a reason/i);
+    for (const c of changes(pid)) expect((await c()).status).toBe(403);
+    const ok = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: g.json.sha256, reason: "putting the rules back (Ana)" } });
+    expect(ok.status, ok.body).toBe(200);
+    expect(await readFile(await govFile(), "utf8")).toBe(OPEN_GOV);
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ readable: true, issues: [] });
+    for (const c of changes(pid)) expect((await c()).status).toBe(200);
+    const events = (await call({ url: `/projects/${pid}/audit?limit=1000` })).json.events as Array<{ details?: Record<string, unknown> }>;
+    const edit = events.find((e) => e.details?.op === "project.governance");
+    expect(edit?.details).toMatchObject({ reason: "putting the rules back (Ana)", ...mark });
+    expect(JSON.stringify(edit)).not.toContain(tmp);
+    expect((await call({ url: `/projects/${pid}/audit/verify` })).json.ok).toBe(true);
+  }
+
+  it("a deleted rules file: refused, said missing, and a save with a reason puts it back", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await rm(await govFile());
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json).toMatchObject({ yaml: "", readable: false, issues: [MISSING], warnings: [] });
+    await repairs(pid, (i) => expect(i).toEqual([MISSING]), { rulesFile: "missing" });
+  });
+
+  it("R421 a: a repair whose reason holds only invisible characters is answered as one without a reason", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await rm(await govFile());
+    const g = await call({ url: `/projects/${pid}/governance` });
+    const r = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: g.json.sha256, reason: "\u200B\u2060 \uFEFF" } });
+    expect(r.status, r.body).toBe(400);
+    expect(r.json.error.message).toMatch(/needs a reason/i);
+    expect((await call({ url: `/projects/${pid}/governance` })).json.readable).toBe(false);
+  });
+
+  it("in an encrypted project even rules as strict as the defaults need a reason to put back", async () => {
+    await openNewLibrary();
+    const pid = await newProject(HIPAA_GOV, true);
+    await rm(await govFile());
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json).toMatchObject({ readable: false, issues: [MISSING] });
+    const strict = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: "# the default rules\n", baseSha256: g.json.sha256 } });
+    expect(strict.status, strict.body).toBe(400);
+    expect(strict.json.error.message).toMatch(/needs a reason/i);
+    const ok = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: "# the default rules\n", baseSha256: g.json.sha256, reason: "back (Ana)" } });
+    expect(ok.status, ok.body).toBe(200);
+    expect((await call({ method: "POST", url: `/projects/${pid}/tags`, body: { name: "kin" } })).status).toBe(200);
+  });
+
+  it("an empty file stays readable (the default rules)", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "");
+    expect((await call({ url: `/projects/${pid}/governance` })).json).toMatchObject({ yaml: "", readable: true, issues: [] });
+  });
+
+  it("a file the engine cannot read: refused, said, and a save with a reason puts it back", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(await govFile(), "encryption: {atRest: optional}\nresidencey: {allowed: [local]}\n");
+    await repairs(pid, (i) => expect(i.some((x) => x.includes("residencey"))).toBe(true), { rulesFile: "unreadable" });
+  });
+});
+
+describe("FR-A18 round 2 (R397 e): a rules file that cannot be opened is said, never a 500", () => {
+  beforeEach(() => start());
+
+  const OPENED = "The rules file could not be opened.";
+  const folderOf = async () => (await call({ url: "/projects" })).json.projects[0].folder as string;
+  const govFile = async () => join(tmp, "Lib", await folderOf(), "governance.yaml");
+
+  it("a folder in the rules file's place: readable false with one issue; a save over it is refused in plain words", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const f = await govFile();
+    await rm(f);
+    await mkdir(f);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.status, g.body).toBe(200);
+    expect(g.json).toMatchObject({ yaml: "", readable: false, issues: [OPENED], warnings: [] });
+    const put = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: g.json.sha256, reason: "back (Ana)" } });
+    expect(put.status, put.body).toBe(400);
+    expect(put.json.error.message).toMatch(/could not be opened/);
+    expect(put.body).not.toContain(tmp);
+    expect(put.body).not.toMatch(/EISDIR/);
+    expect((await call({ url: `/projects/${pid}/retention` })).status).toBe(200);
+  });
+
+  it("R421 b: a symbolic link whose target is missing cannot be opened; a save says to remove it, not that the path is refused", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const f = await govFile();
+    await rm(f);
+    await symlink(join(tmp, "nowhere.yaml"), f);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.status, g.body).toBe(200);
+    expect(g.json).toMatchObject({ yaml: "", readable: false, issues: [OPENED], warnings: [] });
+    const put = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: OPEN_GOV, baseSha256: g.json.sha256, reason: "back (Ana)" } });
+    expect(put.status, put.body).toBe(400);
+    expect(put.json.error.message).toMatch(/could not be opened.*Remove it from the project's folder/);
+    expect(put.body).not.toContain(tmp);
+  });
+
+  it("R421 b: a symbolic link to a readable file outside the library: read through the link; a save over it is refused", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const f = await govFile();
+    const outside = join(tmp, "elsewhere.yaml");
+    await writeFile(outside, OPEN_GOV);
+    await rm(f);
+    await symlink(outside, f);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json).toMatchObject({ yaml: OPEN_GOV, readable: true, issues: [] });
+    expect((await call({ method: "POST", url: `/projects/${pid}/tags`, body: { name: "kin" } })).status).toBe(200);
+    const put = await call({ method: "PUT", url: `/projects/${pid}/governance`, body: { yaml: `${OPEN_GOV}# note\n`, baseSha256: g.json.sha256, reason: "x (y)" } });
+    // Unchanged by R421: the transaction's path guard refuses to write through the link.
+    expect(put.status, put.body).toBe(400);
+    expect(put.json.error.message).toBe("That path is not allowed.");
+    expect(await readFile(outside, "utf8")).toBe(OPEN_GOV);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("a rules file that cannot be opened (no permission): readable false with one issue", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const f = await govFile();
+    await chmod(f, 0o000);
+    try {
+      const g = await call({ url: `/projects/${pid}/governance` });
+      expect(g.status, g.body).toBe(200);
+      expect(g.json).toMatchObject({ readable: false, issues: [OPENED] });
+    } finally {
+      await chmod(f, 0o644);
+    }
+  });
+});
+
+describe("FR-A18 round 2 (R397 b–d): the issues are bounded, scrubbed, on one line, without hidden characters", () => {
+  beforeEach(() => start());
+
+  const folderOf = async () => (await call({ url: "/projects" })).json.projects[0].folder as string;
+  async function issuesOf(text: string): Promise<string[]> {
+    await openNewLibrary();
+    const pid = await newProject();
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), text);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.status).toBe(200);
+    expect(g.json.readable).toBe(false);
+    return g.json.issues as string[];
+  }
+
+  it("b: 60 unknown keys → twenty issues, then \"and 40 more.\"", async () => {
+    const text = Array.from({ length: 60 }, (_, i) => `unknown${i}: 1`).join("\n") + "\n";
+    const issues = await issuesOf(text);
+    expect(issues).toHaveLength(21);
+    expect(issues.slice(0, 20).every((i) => /^unknown\d+: unknown key/.test(i))).toBe(true);
+    expect(issues[20]).toBe("and 40 more.");
+  });
+
+  it("b: a 100,000-character key → an issue of at most 300 characters, cut with …", async () => {
+    const issues = await issuesOf(`? ${"k".repeat(100_000)}\n: 1\n`);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]!.length).toBeLessThanOrEqual(300);
+    expect(issues[0]!.endsWith("…")).toBe(true);
+  });
+
+  it("c: a value holding the library's folder path is scrubbed", async () => {
+    const inLib = await issuesOf(`encryption: {atRest: "${join(tmp, "Lib")}/secret-notes.txt"}\n`);
+    expect(inLib.join(" ")).not.toContain(tmp);
+    expect(inLib.join(" ")).toContain("secret-notes.txt");
+  });
+
+  it("c: an absolute path outside the library is scrubbed", async () => {
+    const outside = await issuesOf(`encryption: {atRest: "/Users/ana/private/consent.pdf"}\n`);
+    expect(outside.join(" ")).not.toContain("/Users/ana");
+    expect(outside.join(" ")).toContain("<path>");
+  });
+
+  it("c: a message with a newline in it is collapsed to one line", async () => {
+    const issues = await issuesOf(`encryption: {atRest: "first line\\nsecond line"}\n`);
+    expect(issues.some((i) => i.includes("first line second line"))).toBe(true);
+    for (const i of issues) expect(i).not.toMatch(/[\n\r]/);
+  });
+
+  it("R421 d: thirty exceptions that waive nothing → twenty warnings, then \"and 10 more.\"", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const ex = Array.from({ length: 30 }, (_, i) => `  - control: unknown${i}.allowed\n    value: [local]\n    reason: x\n    by: y\n    at: 2026-01-01T09:30:00Z\n`).join("");
+    await writeFile(join(tmp, "Lib", await folderOf(), "governance.yaml"), `${OPEN_GOV}exceptions:\n${ex}`);
+    const g = await call({ url: `/projects/${pid}/governance` });
+    expect(g.json.readable).toBe(true);
+    expect(g.json.warnings).toHaveLength(21);
+    expect(g.json.warnings.slice(0, 20).every((w: string) => /unknown\d+\.allowed/.test(w))).toBe(true);
+    expect(g.json.warnings[20]).toBe("and 10 more.");
+  });
+
+  it("R421 c: the soft hyphen, a tag character, the Hangul filler and a variation selector are taken out too", async () => {
+    const issues = await issuesOf(`"ab\\u00ADc\\U000E0041d\\u3164e\\uFE0Ff\\u034Fg\\u115Fh\\u1160i": 1\n`);
+    expect(issues[0]).toMatch(/^abcdefghi: unknown key/);
+  });
+
+  it("R421 c: the cut at 300 is by whole characters, never half a pair", async () => {
+    const issues = await issuesOf(`? ${"k".repeat(298)}${"\u{1F600}".repeat(50)}\n: 1\n`);
+    const i = issues[0]!;
+    expect([...i]).toHaveLength(300);
+    expect(i.endsWith("\u{1F600}…")).toBe(true);
+    expect(i).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  });
+
+  it("d: control characters and the marks that reorder or hide text are taken out; angle brackets stay", async () => {
+    const issues = await issuesOf(`"<img src=x onerror=alert(1)>\\u202E\\a\\u200B\\u2066": 1\n`);
+    const i = issues.find((x) => x.includes("<img src=x onerror=alert(1)>"))!;
+    expect(i).toBeTruthy();
+    expect(i).not.toMatch(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/);
+  });
+});
+
 describe("review round 1: errors, query credentials, pairing (R98, R99)", () => {
   beforeEach(() => start());
 
@@ -873,6 +1365,25 @@ describe("review round 1: batches (R99 I3, I4)", () => {
     expect((await call({ url: `/projects/${pid}/sources` })).json.total).toBe(12);
     expect((await call({ method: "POST", url: `/imports/${batchId}/resume` })).status).toBe(409);
     expect((await call({ url: `/jobs?projectId=${pid}` })).json.imports).toEqual([]);
+  });
+
+  it("R436 e: a Resume for a batch whose run has ended, its handle still kept, starts the resume (never 200 for nothing)", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(12);
+    const progressed = holdBatch((d) => d.done >= 2);
+    const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+    await progressed;
+    const kept = svc.state.session!.batches.get(batchId)!;
+    expect((await call({ method: "POST", url: `/imports/${batchId}/cancel` })).status).toBe(200);
+    await svc.state.idle();
+    expect(await batchState(pid, batchId)).toBe("cancelled");
+    // The window the review found: the run has settled, but its handle is still kept (it leaves in followBatch's end).
+    svc.state.session!.batches.set(batchId, kept);
+    expect((await call({ method: "POST", url: `/imports/${batchId}/resume` })).status).toBe(200);
+    await svc.state.idle();
+    expect(await batchState(pid, batchId)).toBe("finished");
+    expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(12);
   });
 
   it("lock mid-import, unlock, resume: every item imported once", async () => {
@@ -1257,6 +1768,94 @@ processing:
     }
   });
 
+  it("FR-A16 (R379): the library state carries destruction-old-copies-pending with its sentence and what stands behind it, without a path", async () => {
+    await openNewLibrary();
+    // This computer's list of old copies cannot be read: the destruction cannot check them.
+    await import("node:fs/promises").then((f) => f.mkdir(join(deps.appConfigDir, "pending-old-copies.json"), { recursive: true }));
+    const pid = await newProject(RETAIN, false, "Retain");
+    const file = join(tmp, "in", "interview.mp3");
+    await import("node:fs/promises").then((f) => f.mkdir(dirname(file), { recursive: true }));
+    await writeFile(file, "RAW interview audio bytes");
+    const sf = await svc.state.session!.repo.createSource(
+      pid,
+      { projectIds: [pid], type: "interview", title: { variants: [{ lang: "en", kind: "original", value: "Interview" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: file, role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "consented", basis: "test" }, identifiable: true } },
+    );
+    const d = await destroyRaw(svc.state.session!.repo, pid, [sf.assets[0]!.id], "tester");
+    expect(d.original.oldCopies).toMatchObject({ status: "unknown-pending" });
+    await svc.state.projectWarnings(svc.state.session!);
+    const state = svc.state.libraryState() as { projectWarnings: Record<string, string[]>; destructionOldCopiesPending: Record<string, unknown> };
+    expect(state.projectWarnings[pid]).toContain("destruction-old-copies-pending");
+    expect(state.destructionOldCopiesPending[pid]).toEqual({
+      // R409 d: the list could not be checked — round 1's "could not be checked" sentence.
+      message:
+        "This computer's list of old copies of this library left by a move could not be read, so whether such a copy still holds the destroyed data could not be checked. Any that does was not destroyed.",
+      destructions: [{ certificateFile: expect.stringMatching(/^Projects\/.+\/retention\/destruction-.+\.json$/u), oldCopies: [], unchecked: true }],
+      oldCopies: [],
+      unchecked: true,
+    });
+    expect(JSON.stringify(state)).not.toContain(tmp);
+  });
+
+  it("R409 d: the warning tells the researcher's screen the old copy's place and what can be done — by hand, on the Move library screen, or that this computer has no record of it; the place is in no file of the library", async () => {
+    const libRoot = await openNewLibrary();
+    const pid = await newProject(RETAIN, false, "Retain");
+    const file = join(tmp, "in", "interview.mp3");
+    const fsp = await import("node:fs/promises");
+    await fsp.mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "RAW interview audio bytes");
+    const repo = svc.state.session!.repo;
+    const sf = await repo.createSource(
+      pid,
+      { projectIds: [pid], type: "interview", title: { variants: [{ lang: "en", kind: "original", value: "Interview" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: file, role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "consented", basis: "test" }, identifiable: true } },
+    );
+    // An old copy of this library left by a move, still holding the file.
+    const oldRoot = join(tmp, "OldPlace");
+    const asset = sf.assets[0]!;
+    await fsp.mkdir(join(oldRoot, ...asset.path.split("/").slice(0, -1)), { recursive: true });
+    await writeFile(join(oldRoot, ...asset.path.split("/")), "RAW interview audio bytes");
+    // This computer's list of old copies (as a finished move writes it).
+    const record = { id: "rec1", oldRoot, newRoot: libRoot, libraryId: svc.state.session!.lib.id, verifiedHashesFile: join(deps.appConfigDir, "old-copies", "rec1.json"), createdAt: clock.now.toISOString(), split: false, movedFolders: [], movedProjectIds: [pid], moveId: "m1", complete: true };
+    await fsp.mkdir(deps.appConfigDir, { recursive: true });
+    await writeFile(join(deps.appConfigDir, "pending-old-copies.json"), JSON.stringify({ formatVersion: 1, records: [record] }));
+    const d = await destroyRaw(repo, pid, [asset.id], "tester");
+    expect(d.original.oldCopies).toMatchObject({ status: "pending" });
+    const entry = async () => {
+      await svc.state.projectWarnings(svc.state.session!);
+      return (svc.state.libraryState() as { destructionOldCopiesPending: Record<string, { message: string; oldCopies: unknown[] }> }).destructionOldCopiesPending[pid]!;
+    };
+    // The service holds no token for it: by hand, the folder named below.
+    expect(await entry()).toMatchObject({
+      message: "Old copies of this library, left by a move, still hold data that was destroyed here. Delete the folder named below by hand to complete the destruction; the app will notice when it is gone.",
+      oldCopies: [{ movedOn: "2026-12-02", place: oldRoot, canDelete: false }],
+    });
+    // Its offer is open and the service holds its token: on the Move library screen.
+    svc.state.recordMove({ oldRoot, newRoot: libRoot, confirmToken: "a-token", warnings: [] });
+    expect(await entry()).toMatchObject({
+      message: "Old copies of this library, left by a move, still hold data that was destroyed here. Delete them on the Move library screen to complete the destruction.",
+      oldCopies: [{ movedOn: "2026-12-02", place: oldRoot, canDelete: true }],
+    });
+    svc.state.forgetMove();
+    // This computer has no record of it.
+    await rm(join(deps.appConfigDir, "pending-old-copies.json"));
+    expect(await entry()).toEqual({
+      message:
+        "An old copy of this library, left by the move of 2026-12-02, may still hold data that was destroyed here. This computer has no record of where it is: open the library on the computer that moved it.",
+      destructions: [expect.objectContaining({ oldCopies: [{ movedAt: clock.now.toISOString() }] })],
+      oldCopies: [{ movedOn: "2026-12-02", canDelete: false }],
+    });
+    // The place is never written into the library.
+    const all = async (dir: string): Promise<string> => {
+      let out = "";
+      for (const e of await fsp.readdir(dir, { withFileTypes: true })) out += e.isDirectory() ? await all(join(dir, e.name)) : await readFile(join(dir, e.name), "latin1");
+      return out;
+    };
+    expect(await all(libRoot)).not.toContain(oldRoot);
+  });
+
   describe("Task 46a: a reopen at start that the researcher's own choice supersedes starts nothing", () => {
     /**
      * The service stopped with a library open (so it is the one reopened at the next start) whose
@@ -1383,23 +1982,8 @@ describe("review round 1: smaller route fixes (R99 minors)", () => {
     expect((await finished).data).toMatchObject({ jobId: r.json.jobId, done: 1, total: 1 });
   });
 
-  it("watches restarted after removing one keep reporting events", async () => {
-    await svc.close();
-    await start({ watchStabilityMs: 50 });
-    await openNewLibrary();
-    const pid = await newProject();
-    const { mkdir } = await import("node:fs/promises");
-    const keep = join(tmp, "watch-keep");
-    const drop = join(tmp, "watch-drop");
-    await mkdir(keep);
-    await mkdir(drop);
-    expect((await call({ method: "POST", url: `/projects/${pid}/watched-folders`, body: { dir: keep } })).status).toBe(200);
-    const w2 = (await call({ method: "POST", url: `/projects/${pid}/watched-folders`, body: { dir: drop } })).json;
-    expect((await call({ method: "DELETE", url: `/projects/${pid}/watched-folders/${w2.id}` })).status).toBe(200);
-    const seen = nextEvent((e) => e.type === "job.progress" && e.data.kind === "watch" && e.data.event?.kind === "imported");
-    await writeFile(join(keep, "dropped.pdf"), await buildPdf({ title: "Dropped Later Into The Folder" }));
-    expect((await seen).data.projectId).toBe(pid);
-  }, 60_000);
+  // The watched-folder routes (adding by grant, what comes in is registered, a remove leaves the other watches
+  // running) are tested in watched-folders-routes.test.ts (Task W7).
 
   it("library errors map to their codes; a TypeError is 500 INTERNAL without its message", async () => {
     const { toApiError } = await import("./errors.js");
@@ -1470,6 +2054,57 @@ describe("review round 2: library move (R102 N1–N3)", () => {
     const done = await moving;
     expect(done.body).toContain('"done":true');
     expect((await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [pdfs[0]] } })).status).toBe(200);
+  });
+
+  it("while a move runs: a change to this app's own settings or pairings is refused in words that say so, not as if it were in the library (FR-329)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inMove = new Promise<void>((r) => (entered = r));
+    await start({ beforeExecuteMove: async () => (entered(), gate) });
+    await openNewLibrary();
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    await inMove;
+    const DEVICE = "While the library is being moved, this app changes nothing, not even its own settings or its list of paired browsers. Try again when the move has finished.";
+    try {
+      for (const [method, url] of [["DELETE", "/settings/fonts/f1"], ["DELETE", "/secrets/zotero-api-key"], ["DELETE", "/extension/pairings/p1"]] as const) {
+        const r = await call({ method, url });
+        expect(r.status).toBe(503);
+        expect(r.json.error).toEqual({ code: "MOVE_IN_PROGRESS", message: DEVICE });
+      }
+    } finally {
+      release();
+    }
+    expect((await moving).body).toContain('"done":true');
+  });
+
+  it("while a move runs: each route is refused in the words true of it, and a route that writes nothing is not refused (FR-329, R466 M4)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inMove = new Promise<void>((r) => (entered = r));
+    await start({ beforeExecuteMove: async () => (entered(), gate) });
+    await openNewLibrary();
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    await inMove;
+    const DEVICE = "While the library is being moved, this app changes nothing, not even its own settings or its list of paired browsers. Try again when the move has finished.";
+    const TOOLS = "While the library is being moved, this app installs, updates and removes no tools, and stops none being installed. Try again when the move has finished.";
+    try {
+      // The Find screen's choices are remembered on this computer, not in the library.
+      const screenChoice = await call({ method: "PUT", url: "/find/screen", body: {} });
+      expect([screenChoice.status, screenChoice.json.error]).toEqual([503, { code: "MOVE_IN_PROGRESS", message: DEVICE }]);
+      // The optional tools are on this computer.
+      for (const [method, url] of [["POST", "/tools/yt-dlp/install"], ["POST", "/tools/update"], ["POST", "/tools/jobs/j1/cancel"]] as const) {
+        const r = await call({ method, url });
+        expect([url, r.status, r.json.error]).toEqual([url, 503, { code: "MOVE_IN_PROGRESS", message: TOOLS }]);
+      }
+      // Working out a library's address from a link writes nothing: it is answered as at any other time.
+      const derive = await call({ method: "POST", url: "/settings/your-library/derive", body: { link: "https://example.org/" } });
+      expect(derive.status, derive.body).toBe(200);
+    } finally {
+      release();
+    }
+    expect((await moving).body).toContain('"done":true');
   });
 
   it("quiesce fails (an import cannot pause): what it paused resumes, the library carries on, 409", async () => {
@@ -2368,6 +3003,227 @@ describe("screens integration (R118): resolve a pending write (R27)", () => {
   });
 });
 
+describe("FR-736: an interrupted change whose undo is not complete, as the service says it", () => {
+  beforeEach(() => start());
+
+  /** A change that trashed an original and stopped before its audit entry; the copy the app kept of it is gone. */
+  async function lostOriginal(): Promise<{ path: string; pid: string; folder: string; txn: string; rel: string }> {
+    const { mkdir } = await import("node:fs/promises");
+    const path = await openNewLibrary();
+    const pid = await newProject();
+    const folder = (await call({ url: "/projects" })).json.projects[0].folder as string;
+    const txn = "019a7000-0000-7000-8000-0000000000d1";
+    const rel = `${folder}/kept.txt`;
+    const auditLines = (await readFile(join(path, folder, "audit", "0001.jsonl"), "utf8")).trim().split("\n").length;
+    await mkdir(join(path, ".tmp"), { recursive: true });
+    await writeFile(
+      join(path, ".tmp", `txn-${txn}.json`),
+      JSON.stringify({ formatVersion: 1, txn, projectId: pid, projectFolder: folder, auditEvents: 1, auditSeqBefore: auditLines, entries: [{ kind: "trashed", from: rel, to: `.tmp/trash-${txn}-0`, ino: "1", birthtimeNs: "1" }] }),
+    );
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    return { path, pid, folder, txn, rel };
+  }
+
+  it("the list names what is in the way with its place in the library; the warnings say the state, never a path", async () => {
+    const { path, txn, rel } = await lostOriginal();
+    const list = (await call({ url: "/libraries/pending-writes" })).json.pendingWrites as Array<Record<string, unknown>>;
+    expect(list).toEqual([expect.objectContaining({ txn, status: "uncommitted", canRollBack: true, rollback: "lost", causes: [{ kind: "kept-copy-gone", path: rel }] })]);
+    expect(JSON.stringify(list)).not.toContain(path);
+    const integrity = (await call({ url: "/libraries/integrity" })).json.integrityWarnings as Array<Record<string, unknown>>;
+    const w = integrity.find((x) => x.kind === "rolled-back-incomplete-write")!;
+    expect(w).toMatchObject({ project: "Study", state: "lost" });
+    expect(JSON.stringify(integrity)).not.toContain("kept.txt");
+    expect(Object.keys(w)).not.toContain("causes");
+  });
+
+  it("R533 (1): could-not-look carries whether what could not be read is the kept copy or the place", async () => {
+    const { path, txn, rel } = await lostOriginal();
+    const copy = `.tmp/trash-${txn}-0`;
+    await writeFile(join(path, copy), "the original\n");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    repoSeams.failLook = copy;
+    try {
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+      const list = (await call({ url: "/libraries/pending-writes" })).json.pendingWrites as Array<Record<string, unknown>>;
+      expect(list).toEqual([expect.objectContaining({ txn, rollback: "could-not-read", causes: [{ kind: "could-not-look", path: rel, copyUnread: true }] })]);
+      await rm(join(path, copy));
+      expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      repoSeams.failLook = rel;
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+      const again = (await call({ url: "/libraries/pending-writes" })).json.pendingWrites as Array<Record<string, unknown>>;
+      expect(again).toEqual([expect.objectContaining({ txn, causes: [{ kind: "could-not-look", path: rel }] })]);
+    } finally {
+      repoSeams.failLook = undefined;
+    }
+  });
+
+  it("R527: something stands at the place: the list's cause says so, and the warning's state is unconfirmed (never lost)", async () => {
+    const { path, txn, rel } = await lostOriginal();
+    await writeFile(join(path, rel), "a file at the place\n");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    const list = (await call({ url: "/libraries/pending-writes" })).json.pendingWrites as Array<Record<string, unknown>>;
+    expect(list).toEqual([expect.objectContaining({ txn, rollback: "unconfirmed", causes: [{ kind: "kept-copy-gone", path: rel, somethingThere: true }] })]);
+    const integrity = (await call({ url: "/libraries/integrity" })).json.integrityWarnings as Array<Record<string, unknown>>;
+    expect(integrity.find((x) => x.kind === "rolled-back-incomplete-write")).toMatchObject({ state: "unconfirmed" });
+  });
+
+  it("\"Roll it back\" answers with the state's sentence, marked; a write is refused without advice to reopen", async () => {
+    const { pid, txn } = await lostOriginal();
+    const back = await call({ method: "POST", url: `/libraries/pending-writes/${txn}/resolve`, body: { choice: "roll-back" } });
+    expect([back.status, back.json.error]).toEqual([
+      409,
+      // R528 M5: the answer names the next step, the close the list then offers.
+      {
+        code: "CONFLICT",
+        message: "The change cannot be undone completely: the copy the app kept of a file it removed is gone, so that file cannot be put back. You can now close the change as it is from the list.",
+        reason: "rollback-incomplete",
+      },
+    ]);
+    const write = await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } });
+    expect([write.status, write.json.error.message]).toEqual([409, "This project takes no changes until an interrupted change is resolved. The warning on the library's main screen says what to do."]);
+  });
+
+  it("R528 I2: a refused \"Roll it back\" or close publishes the library's state, so that the banner follows the list", async () => {
+    const { txn, pid, path, folder } = await lostOriginal();
+    // What the opening published is out of the way first.
+    await svc.state.idle();
+    const states: Array<{ integrityWarnings: Array<{ kind: string; state?: string }> }> = [];
+    svc.state.events.subscribe((e) => {
+      if (e.type === "library.state") states.push(e.data as (typeof states)[number]);
+    });
+    expect((await call({ method: "POST", url: `/libraries/pending-writes/${txn}/resolve`, body: { choice: "roll-back" } })).status).toBe(409);
+    await svc.state.idle();
+    expect(states).toHaveLength(1);
+    expect(states[0]!.integrityWarnings.find((w) => w.kind === "rolled-back-incomplete-write")).toMatchObject({ state: "lost" });
+    // A close refused (named with the right project, but the project's rules cannot be read): published too.
+    await writeFile(join(path, folder, "governance.yaml"), "identifiability: [not: valid");
+    expect((await call({ method: "POST", url: `/libraries/pending-writes/${txn}/close`, body: { projectId: pid } })).status).toBe(403);
+    await svc.state.idle();
+    expect(states).toHaveLength(2);
+  });
+
+  it("R533 (3): a close asked of a completed change, or of one whose record cannot be read, is refused in words true of it", async () => {
+    const path = await openNewLibrary();
+    const pid = await newProject();
+    repoSeams.crashAt = "before-marker-delete";
+    try {
+      expect((await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } })).status).toBe(500);
+    } finally {
+      repoSeams.crashAt = undefined;
+    }
+    const [done] = (await call({ url: "/libraries/pending-writes" })).json.pendingWrites as Array<{ txn: string; status: string }>;
+    expect(done).toMatchObject({ status: "committed" });
+    const a = await call({ method: "POST", url: `/libraries/pending-writes/${done!.txn}/close`, body: { projectId: pid } });
+    expect([a.status, a.json.error.message]).toEqual([409, "This change was completed, so it cannot be closed; it can only be kept."]);
+    const txn = "019a7000-0000-7000-8000-0000000000d2";
+    await writeFile(join(path, ".tmp", `txn-${txn}.json`), "{ not json");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    const b = await call({ method: "POST", url: `/libraries/pending-writes/${txn}/close`, body: { projectId: "*" } });
+    expect([b.status, b.json.error.message]).toEqual([409, "Its record cannot be read safely, so nothing it names can be undone or kept."]);
+  });
+
+  it("R509: the list offers to close it, with what is lost; closing is for the app's own token, names its project, and unblocks the project", async () => {
+    const { pid, txn, rel } = await lostOriginal();
+    const [listed] = (await call({ url: "/libraries/pending-writes" })).json.pendingWrites as Array<Record<string, unknown>>;
+    expect(listed).toMatchObject({ txn, canClose: true, lost: [{ path: rel, now: "nothing" }] });
+    // The browser extension's token never reaches it.
+    const p = await call({ method: "POST", url: "/extension/pair" });
+    const EXT = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    const c = await svc.app.inject({ method: "POST", url: "/extension/pair/confirm", headers: { origin: EXT, "content-type": "application/json" }, payload: JSON.stringify({ code: p.json.code }) });
+    const ext = await svc.app.inject({
+      method: "POST",
+      url: `/libraries/pending-writes/${txn}/close`,
+      headers: { authorization: `Bearer ${c.json().token as string}`, origin: EXT, "content-type": "application/json" },
+      payload: JSON.stringify({ projectId: pid }),
+    });
+    expect(ext.statusCode).toBe(403);
+    // Named with another project, or with none: refused, nothing changed.
+    expect((await call({ method: "POST", url: `/libraries/pending-writes/${txn}/close`, body: { projectId: "019a7000-0000-7000-8000-0000000000ee" } })).status).toBe(404);
+    expect((await call({ method: "POST", url: `/libraries/pending-writes/${txn}/close`, body: {} })).status).toBe(400);
+    expect((await call({ url: "/libraries/pending-writes" })).json.pendingWrites).toHaveLength(1);
+    const closed = await call({ method: "POST", url: `/libraries/pending-writes/${txn}/close`, body: { projectId: pid } });
+    expect([closed.status, closed.json]).toEqual([200, { txn, projectId: pid }]);
+    expect((await call({ url: "/libraries/pending-writes" })).json.pendingWrites).toEqual([]);
+    const integrity = (await call({ url: "/libraries/integrity" })).json.integrityWarnings as Array<Record<string, unknown>>;
+    expect(integrity.filter((w) => w.projectId === pid).map((w) => w.kind)).toEqual(["interrupted-change-closed"]);
+    expect((await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } })).status).toBe(200);
+  });
+});
+
+describe("R530: a change resolved while its audit log does not match this computer's record, as the service says it", () => {
+  beforeEach(() => start());
+
+  it("the status lists a warning of its own kind; a write is refused with the sentence for a project held until the library is opened again", async () => {
+    const path = await openNewLibrary();
+    const pid = await newProject();
+    const folder = (await call({ url: "/projects" })).json.projects[0].folder as string;
+    // A plainly uncommitted change (its marker matches the audit log) whose undo at the opening failed part-way, so the
+    // project is held; then an anchor that names the change's start with a different event there.
+    const txn = "019a7000-0000-7000-8000-0000000000e1";
+    const lines = (await readFile(join(path, folder, "audit", "0001.jsonl"), "utf8")).trim().split("\n").length;
+    await mkdir(join(path, ".tmp"), { recursive: true });
+    await writeFile(
+      join(path, ".tmp", `txn-${txn}.json`),
+      JSON.stringify({ formatVersion: 1, txn, projectId: pid, projectFolder: folder, auditEvents: 1, auditSeqBefore: lines, entries: [{ kind: "created", path: `${folder}/half-written.txt` }] }),
+    );
+    await writeFile(join(path, folder, "half-written.txt"), "half");
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    repoSeams.failUndo = "created";
+    try {
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    } finally {
+      repoSeams.failUndo = undefined;
+    }
+    const anchors = join(tmp, "config", "audit-anchors.json");
+    const raw = JSON.parse(await readFile(anchors, "utf8")) as { anchors: Record<string, { seq: number; hash: string }> };
+    const key = Object.keys(raw.anchors).find((k) => k.endsWith(`/${pid}`))!;
+    raw.anchors[key]!.hash = "0".repeat(64);
+    await writeFile(anchors, JSON.stringify(raw));
+    const r = await call({ method: "POST", url: `/libraries/pending-writes/${txn}/resolve`, body: { choice: "roll-back" } });
+    expect(r.status, r.body).toBe(200);
+    const integrity = (await call({ url: "/libraries/integrity" })).json.integrityWarnings as Array<Record<string, unknown>>;
+    expect(integrity.filter((w) => w.projectId === pid).map((w) => [w.kind, w.project])).toEqual([["interrupted-change-resolved-reopen", "Study"]]);
+    const write = await call({ method: "POST", url: `/projects/${pid}/collections`, body: { name: "Chapter" } });
+    expect([write.status, write.json.error.message]).toEqual([409, "This project takes no changes until the library is opened again. The warning on the library's main screen says why."]);
+  });
+});
+
+describe("FR-729: recovery's warnings, kept with the library until dismissed, as the service says them", () => {
+  beforeEach(() => start());
+
+  it("a change undone at the opening: its warning carries its id, is said again after a close and reopen, and once dismissed is gone for good", async () => {
+    const { mkdir } = await import("node:fs/promises");
+    const path = await openNewLibrary();
+    const pid = await newProject();
+    const folder = (await call({ url: "/projects" })).json.projects[0].folder as string;
+    const txn = "019a7000-0000-7000-8000-0000000000e1";
+    const auditLines = (await readFile(join(path, folder, "audit", "0001.jsonl"), "utf8")).trim().split("\n").length;
+    await mkdir(join(path, ".tmp"), { recursive: true });
+    await writeFile(join(path, ".tmp", `txn-${txn}.json`), JSON.stringify({ formatVersion: 1, txn, projectId: pid, projectFolder: folder, auditEvents: 1, auditSeqBefore: auditLines, entries: [{ kind: "created", path: `${folder}/half.txt` }] }));
+    await writeFile(join(path, folder, "half.txt"), "half");
+    const reopen = async () => {
+      expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    };
+    const keptOf = async () => ((await call({ url: "/libraries/integrity" })).json.integrityWarnings as Array<Record<string, unknown>>).filter((w) => w.keptId !== undefined);
+    await reopen();
+    const [w] = await keptOf();
+    expect(w).toMatchObject({ projectId: pid, project: "Study", kind: "rolled-back-incomplete-write", keptId: expect.any(String) });
+    await reopen();
+    // The same warning (its detail, which no screen shows, says it was kept from an earlier opening).
+    expect(await keptOf()).toEqual([{ ...w, detail: expect.any(String) }]);
+    expect((await call({ method: "POST", url: `/libraries/recovery-warnings/019a7000-0000-7000-8000-0000000000ff/dismiss` })).status).toBe(404);
+    const gone = await call({ method: "POST", url: `/libraries/recovery-warnings/${w!.keptId as string}/dismiss` });
+    expect([gone.status, gone.json]).toEqual([200, { dismissed: true }]);
+    expect(await keptOf()).toEqual([]);
+    await reopen();
+    expect(await keptOf()).toEqual([]);
+  });
+});
+
 describe("Task 46b D2 (R137): a library row's needsReview means an item waits in the import review queue", () => {
   beforeEach(() => start());
 
@@ -2550,13 +3406,15 @@ describe("worker client and the index (Task 51)", () => {
         }),
       };
       await start({ worker: provider, autoStartWorker: true });
-      await openNewLibrary();
+      const root = await openNewLibrary();
       const pid = await newProject();
       const client = await svc.state.workerClient();
-      const input = join(tmp, "a.png");
+      // Job paths inside the library (R379).
+      const input = join(root, "test-files", "a.png");
+      await mkdir(dirname(input), { recursive: true });
       await writeFile(input, "png");
       expect((await call({ method: "POST", url: "/libraries/rebuild-index" })).status).toBe(200);
-      const r = await client.submit(pid, { type: "image.proxy", input, output: join(tmp, "out", "a.jpg"), params: {} });
+      const r = await client.submit(pid, { type: "image.proxy", input, output: join(root, ".tmp", "test-files", "out", "a.jpg"), params: {} });
       const db = svc.state.session!.index!.db;
       expect(db.prepare("SELECT status FROM jobs WHERE id = ?").get(r.id)).toEqual({ status: "done" });
     } finally {
@@ -2625,9 +3483,11 @@ describe("worker jobs rerun at an unlock (Task 51 N-2)", () => {
     const client = await svc.state.workerClient();
     await svc.state.idle();
     onFirst = () => svc.state.session!.repo.lockProject(pid);
-    const input = join(tmp, "a.png");
+    // Job paths inside the library (R379).
+    const input = join(root, "test-files", "a.png");
+    await mkdir(dirname(input), { recursive: true });
     await writeFile(input, "png");
-    const err = await client.submit(pid, { type: "image.proxy", input, output: join(tmp, "out", "a.jpg"), params: {} }).catch((e: unknown) => e);
+    const err = await client.submit(pid, { type: "image.proxy", input, output: join(root, ".tmp", "test-files", "out", "a.jpg"), params: {} }).catch((e: unknown) => e);
     expect((err as Error).name).toBe("ProjectLockedError");
     const folder = (await call({ url: "/projects" })).json.projects.find((p: { id: string }) => p.id === pid).folder as string;
     const journalLines = async (libRoot: string) =>
@@ -2686,5 +3546,164 @@ describe("worker jobs rerun at an unlock (Task 51 N-2)", () => {
     }
     await svc.state.idle();
     expect(stub!.runs).toHaveLength(1);
+  });
+});
+
+describe("R379 (FR-A12): a dropped recording's name never leaves the device", () => {
+  beforeEach(() => start());
+
+  it("a recording dropped in a project under the default rules makes no title search request", async () => {
+    // The made-up services as the global dispatcher (nothing reaches the network); every request is kept.
+    const previous = getGlobalDispatcher();
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    const sent: string[] = [];
+    for (const origin of ["https://api.openalex.org", "https://api.crossref.org"]) {
+      agent
+        .get(origin)
+        .intercept({ path: () => true, method: "GET" })
+        .reply((o) => (sent.push(`${origin}${String(o.path)}`), { statusCode: 404, data: "{}", responseOptions: { headers: { "content-type": "application/json" } } }))
+        .persist();
+    }
+    setGlobalDispatcher(agent);
+    try {
+      await openNewLibrary();
+      // The default rules (identifiable data, encryption required), with a legal basis for dropped files.
+      const pid = await newProject('consent:\n  defaultLegalBasis:\n    manual-upload: "legitimate interest; ethics approval 2026-01"\n', true);
+      const m4a = Buffer.alloc(64);
+      m4a.writeUInt32BE(32, 0);
+      m4a.write("ftypM4A ", 4, "latin1");
+      const path = join(tmp, "in", "Gonzalez 2024 Interview about her eviction.m4a");
+      await import("node:fs/promises").then((f) => f.mkdir(dirname(path), { recursive: true }));
+      await writeFile(path, m4a);
+      const att = await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [path] } });
+      expect(att.status, att.body).toBe(200);
+      expect(att.json.items[0], att.body).toMatchObject({ outcome: expect.stringMatching(/created|needs-review/u), sourceId: expect.any(String) });
+      expect(sent).toEqual([]);
+      const one = await call({ url: `/projects/${pid}/sources/${att.json.items[0].sourceId as string}` });
+      expect(one.json.source.title.variants[0].value).toBe("Interview about her eviction");
+    } finally {
+      setGlobalDispatcher(previous);
+      await agent.close();
+    }
+  });
+});
+
+describe("move/status says what is true after a lost connection (R379, FR-A19)", () => {
+  it("while a move runs, move/status says so; afterwards it does not", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inMove = new Promise<void>((r) => (entered = r));
+    await start({ beforeExecuteMove: async () => (entered(), gate) });
+    await openNewLibrary();
+    await newProject();
+    expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ pending: null, running: false, failed: null });
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), attempt: "a-1" } });
+    await inMove;
+    expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ pending: null, running: true });
+    release();
+    expect((await moving).body).toContain('"done":true');
+    expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ running: false, pending: { newRoot: join(tmp, "Moved") } });
+  });
+
+  it("a move that failed is kept with its attempt and destination, for 15 minutes or until the next move starts", async () => {
+    const clock = { now: new Date("2026-11-10T10:00:00Z") };
+    let fail = true;
+    await start({
+      now: () => clock.now,
+      beforeExecuteMove: async () => {
+        if (fail) throw new Error("the copy failed");
+      },
+    });
+    await openNewLibrary();
+    await newProject();
+    const dest = join(tmp, "Moved");
+    expect((await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-1" } })).body).toContain("error");
+    const st = (await call({ url: "/libraries/move/status" })).json;
+    expect(st).toMatchObject({ running: false, pending: null, failed: { newRoot: dest, attempt: "a-1", error: { code: expect.any(String), message: expect.any(String) } } });
+    expect(JSON.stringify(st.failed)).not.toContain(join(tmp, "Lib"));
+    clock.now = new Date(clock.now.getTime() + 16 * 60_000);
+    expect((await call({ url: "/libraries/move/status" })).json.failed).toBeNull();
+    // A new failure, then a new move: the failure is forgotten as the new move starts.
+    expect((await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-2" } })).body).toContain("error");
+    expect((await call({ url: "/libraries/move/status" })).json.failed).toMatchObject({ attempt: "a-2" });
+    fail = false;
+    expect((await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-3" } })).body).toContain('"done":true');
+    expect((await call({ url: "/libraries/move/status" })).json.failed).toBeNull();
+  });
+
+  it("a status asked in the same tick as the move request already says running (R399 b)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    await start({ beforeExecuteMove: async () => gate });
+    await openNewLibrary();
+    await newProject();
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), attempt: "a-1" } });
+    const st = call({ url: "/libraries/move/status" });
+    try {
+      expect((await st).json).toMatchObject({ pending: null, running: true });
+    } finally {
+      release();
+    }
+    expect((await moving).body).toContain('"done":true');
+    expect((await call({ url: "/libraries/move/status" })).json.running).toBe(false);
+  });
+
+  it("a move refused after it was asked for (background work that could not be paused) keeps its reason under its attempt (R399 c)", async () => {
+    let fail = true;
+    await start({
+      beforeExecuteMove: async () => {
+        if (fail) throw new Error("the copy failed");
+      },
+    });
+    await openNewLibrary();
+    await newProject();
+    const dest = join(tmp, "Moved");
+    // An earlier failure, kept.
+    await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-1" } });
+    expect((await call({ url: "/libraries/move/status" })).json.failed).toMatchObject({ attempt: "a-1" });
+    // A request refused with no attempt of its own does not erase it.
+    expect((await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: 7 } })).status).toBe(400);
+    expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ running: false, failed: { attempt: "a-1" } });
+    // Background work that could not be paused: the 409 before the stream, kept with its reason.
+    fail = false;
+    const quiesce = svc.state.quiesce.bind(svc.state);
+    svc.state.quiesce = async () => {
+      throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
+    };
+    const r = await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-2" } });
+    expect(r.status).toBe(409);
+    const st = (await call({ url: "/libraries/move/status" })).json;
+    expect(st).toMatchObject({ running: false, pending: null, failed: { newRoot: dest, attempt: "a-2", error: { code: "CONFLICT", message: expect.stringMatching(/^Some background work could not be paused/) } } });
+    svc.state.quiesce = quiesce;
+  });
+
+  it("an attempt that is not a short plain string is refused before anything starts", async () => {
+    await start();
+    await openNewLibrary();
+    const r = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), attempt: "x".repeat(200) } });
+    expect(r.status).toBe(400);
+    expect((await call({ url: "/libraries/move/status" })).json.running).toBe(false);
+  });
+
+  it("a finished move's warnings are kept with its status, as long as its token (R379, I2)", async () => {
+    let pid = "";
+    await start({ beforeExecuteMove: async () => void (repoSeams.failAuditAppendFor = pid) });
+    await openNewLibrary();
+    pid = await newProject();
+    const dest = join(tmp, "Moved");
+    let moved;
+    try {
+      moved = await call({ method: "POST", url: "/libraries/move", body: { dest } });
+    } finally {
+      repoSeams.failAuditAppendFor = undefined;
+    }
+    const done = JSON.parse(moved.body.trim().split("\n").at(-1)!);
+    expect(done.done, moved.body).toBe(true);
+    expect(done.result.warnings.join(" ")).toMatch(/library\.move audit event could not be recorded/);
+    const st = (await call({ url: "/libraries/move/status" })).json;
+    expect(st.pending).toMatchObject({ newRoot: dest, confirmToken: done.result.confirmToken, warnings: done.result.warnings });
+    expect(JSON.stringify(st.pending.warnings)).not.toContain(tmp);
   });
 });

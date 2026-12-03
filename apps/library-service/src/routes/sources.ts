@@ -5,13 +5,14 @@
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { BIBLIO_FIELDS, SourceType, evidenceSourceName, type FieldEvidence, type Source, type SourceFile } from "@ao/core";
+import { BIBLIO_FIELDS, SourceType, evidenceSourceName, type Asset, type FieldEvidence, type Source, type SourceFile } from "@ao/core";
 import {
   ASSET_TEXT_MAX_BYTES,
   addTranscriptVersion,
   confirmField,
   createAttach,
   ocrQueueFor,
+  missingAt,
   ProjectLockedError,
   proxyQueueFor,
   readTranscript,
@@ -20,11 +21,13 @@ import {
   transcriptVersions,
   type SourcePatch,
 } from "@ao/library";
+import { isReadablePdfAsset } from "@ao/shared";
 import type {
   EvidenceOrigin,
   FieldConfirmRequest,
   FieldReview,
   ProjectRecheckResponse,
+  ProjectRecheckState,
   RecheckProgressEvent,
   SourceRecordExtras,
   TranscriptListResponse,
@@ -34,6 +37,9 @@ import type {
 } from "@ao/shared";
 import { ApiError, badRequest, notFound } from "../errors.js";
 import { bodyAs, bodyOf, intParam, optStr, paramsOf, projectParam, queryOf, str, strArray, type Ctx, type Obj } from "./util.js";
+import { isLocalAbsolutePath } from "./local-path.js";
+
+/** A POSIX or Windows absolute path (the same test as routes/governance.ts and routes/fieldwork.ts). */
 
 /** Fields a PATCH may change (provenance, folder and ids never). */
 const EDITABLE = new Set<string>(["type", "title", "creators", "container", "publisher", "issued", "accessed", "identifiers", "caseAttributes", "availability", ...BIBLIO_FIELDS]);
@@ -82,6 +88,31 @@ export function sourceRecord(sf: SourceFile, roots: Iterable<string>): SourceFil
   };
 }
 
+/** R488 b: the longest the reachability check of one source read may take (ms); past it, nothing is marked missing. */
+export const SOURCE_REACH_MS = 2000;
+
+/**
+ * R480 e: each linked file of ONE source record marked `linked.missing: true` when it is missing now by the
+ * Missing files rule (`missingAt`, R503 f, R510: nothing at its path, any symbolic link there, or a folder; an error
+ * other than "nothing is there" — a file not readable for want of permission — counts as there). Only where one source is
+ * read (`GET /projects/:id/sources/:sid`), never on a list route. No path is added: the flag only.
+ */
+async function withReach<T extends { assets: Asset[] }>(root: string, rec: T): Promise<T> {
+  // R488 b: the whole check is bounded (a network drive that does not answer must not hold up the reader's opening);
+  // when it runs out no file is marked missing, as before R480 e. The timer is cleared whatever happens.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outOfTime = new Promise<null>((res) => {
+    timer = setTimeout(() => res(null), SOURCE_REACH_MS);
+  });
+  try {
+    const missing = await Promise.race([Promise.all(rec.assets.map((a) => (a.linked ? missingAt(root, a.path).catch(() => false) : Promise.resolve(false)))), outOfTime]);
+    if (!missing) return rec;
+    return { ...rec, assets: rec.assets.map((a, i) => (a.linked && missing[i] ? ({ ...a, linked: { ...a.linked, missing: true } } as typeof a) : a)) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Of `ids`, the sources with at least one pending entry in the project's review queue, of any kind
  * and whether or not it belongs to an import batch (R172, refining R137: that, and nothing else, is
@@ -101,11 +132,13 @@ function waitingForReview(db: { prepare(sql: string): { all(...p: unknown[]): un
 export interface RowAvailability {
   status: string;
   firstNoticedAt?: string;
+  /** Task Z5: why it is unavailable, when Zotero said so: deleted there, or in its bin. */
+  zotero?: "deleted" | "bin";
 }
 
-const rowAvailability = (src: Source): RowAvailability => {
+export const rowAvailability = (src: Source): RowAvailability => {
   const a = src.availability;
-  return { status: a.status, ...(a.firstNoticedAt ? { firstNoticedAt: a.firstNoticedAt } : {}) };
+  return { status: a.status, ...(a.firstNoticedAt ? { firstNoticedAt: a.firstNoticedAt } : {}), ...(a.zotero ? { zotero: a.zotero } : {}) };
 };
 
 /**
@@ -114,14 +147,14 @@ const rowAvailability = (src: Source): RowAvailability => {
  * and cannot raise an integrity warning while annotations are being written. A locked row, or a
  * record that cannot be read, gets none (the interface then shows nothing).
  */
-async function availabilityOf(repo: { getSourceRecord(projectId: string, id: string): Promise<Source> }, projectId: string, rows: Array<{ id: string; locked: boolean }>): Promise<Map<string, RowAvailability>> {
-  const out = new Map<string, RowAvailability>();
+async function availabilityOf(repo: { getSourceRecordWithAssets(projectId: string, id: string): Promise<{ source: Source; assets: Asset[] }> }, projectId: string, rows: Array<{ id: string; locked: boolean }>): Promise<Map<string, { availability: RowAvailability; hasReadablePdf: boolean }>> {
+  const out = new Map<string, { availability: RowAvailability; hasReadablePdf: boolean }>();
   await Promise.all(
     rows
       .filter((r) => !r.locked)
       .map(async (r) => {
-        const src = await repo.getSourceRecord(projectId, r.id).catch(() => undefined);
-        if (src) out.set(r.id, rowAvailability(src));
+        const rec = await repo.getSourceRecordWithAssets(projectId, r.id).catch(() => undefined);
+        if (rec) out.set(r.id, { availability: rowAvailability(rec.source), hasReadablePdf: rec.assets.some(isReadablePdfAsset) });
       }),
   );
   return out;
@@ -163,7 +196,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
         ...found,
         items: found.items.map((i) => {
           const a = avail.get(i.id);
-          return { ...i, needsReview: !i.locked && waiting.has(i.id), ...(a ? { availability: a } : {}) };
+          return { ...i, needsReview: !i.locked && waiting.has(i.id), ...(a ? { availability: a.availability, hasReadablePdf: a.hasReadablePdf } : {}) };
         }),
         ...index,
       };
@@ -173,14 +206,15 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const items = [];
     for (const id of s.repo.listSourceIds(projectId)) {
       // Only the record's own fields are needed: the light read (R186).
-      const src = await s.repo.getSourceRecord(projectId, id).catch(() => undefined);
-      if (!src) continue;
+      const rec = await s.repo.getSourceRecordWithAssets(projectId, id).catch(() => undefined);
+      if (!rec) continue;
+      const src = rec.source;
       const title = src.title.variants[0]?.value ?? "";
       if (q.text && !title.toLowerCase().includes(q.text.toLowerCase())) continue;
       if (q.type && src.type !== q.type) continue;
       if (q.collection && !src.collectionIds.includes(q.collection)) continue;
       if (q.tag && !src.tagIds.includes(q.tag)) continue;
-      items.push({ id, projectId, type: src.type, title, folder: src.folder, needsReview: false, locked: false, availability: rowAvailability(src) });
+      items.push({ id, projectId, type: src.type, title, folder: src.folder, needsReview: false, locked: false, availability: rowAvailability(src), hasReadablePdf: rec.assets.some(isReadablePdfAsset) });
     }
     // `limited`: only titles were searched (no full text, no annotations); the interface says so (Task 58 M6).
     return { total: items.length, items: items.slice(offset, offset + limit), limited: true, ...index };
@@ -190,7 +224,8 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
 
   app.get("/projects/:id/sources/:sid", async (req) => {
     const projectId = projectParam(ctx, req);
-    return record(await sourceOf(ctx, projectId, paramsOf(req).sid ?? ""));
+    const sf = await sourceOf(ctx, projectId, paramsOf(req).sid ?? "");
+    return withReach(state.requireSession().lib.root, record(sf));
   });
 
   app.patch("/projects/:id/sources/:sid", async (req) => {
@@ -216,6 +251,10 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const sid = paramsOf(req).sid ?? "";
     await sourceOf(ctx, projectId, sid);
     await s.repo.deleteSource(projectId, sid);
+    // R310 a: the deletion's own change resolved a file waiting for the researcher's check that was found for this
+    // record (the library cannot tell the runner): the entries waiting for a place go on — the light wake, nothing in
+    // flight touched; still at the limit, they go back to waiting having asked nothing.
+    await s.find?.wakeHeldFull(projectId);
     return { deleted: true };
   });
 
@@ -243,6 +282,22 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     return record(await s.repo.recheckSource(projectId, sid));
   });
 
+  /**
+   * FR-717: the project rechecks running now (by job id), with their progress as of their last event. An entry lives
+   * from the start until the job's last event, or until the job ends without one (the library closed). A job stopped
+   * for a move gives up its entry, so a library whose copy is never opened is not left showing it (R508 M5); its
+   * continuation, when it runs on the moved library, takes the entry up again.
+   */
+  const rechecks = new Map<string, { projectId: string; done: number; total: number }>();
+
+  app.get("/projects/:id/recheck", async (req): Promise<ProjectRecheckState> => {
+    const projectId = projectParam(ctx, req);
+    // A locked project is answered as every other read of a locked project (R508 M4): 423, nothing told.
+    if (!state.requireSession().repo.isUnlocked(projectId)) throw new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.");
+    for (const [jobId, r] of rechecks) if (r.projectId === projectId) return { running: { jobId, done: r.done, total: r.total } };
+    return { running: null };
+  });
+
   // Every source of the project, as a background job with progress (`job.progress`, kind "recheck").
   app.post("/projects/:id/recheck", async (req): Promise<ProjectRecheckResponse> => {
     const s = state.requireWritable();
@@ -252,13 +307,24 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const total = ids.length;
     const tally = { changed: 0, failed: 0 };
     // In the work registry: a move stops it between sources; it continues on the moved library (R106).
+    const entry = { projectId, done: 0, total };
+    rechecks.set(jobId, entry);
     const run = (from: number) =>
       state.startWork("recheck", async (ctl) => {
         let done = from;
         for (const id of ids.slice(from)) {
-          if (ctl.stopping) return () => run(done);
+          if (ctl.stopping) {
+            rechecks.delete(jobId);
+            return () => {
+              rechecks.set(jobId, entry);
+              void run(done);
+            };
+          }
           const cur = state.session;
-          if (!cur) return;
+          if (!cur) {
+            rechecks.delete(jobId);
+            return;
+          }
           try {
             const before = await cur.repo.getSource(projectId, id);
             const after = await cur.repo.recheckSource(projectId, id);
@@ -267,8 +333,10 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
             tally.failed++;
           }
           done++;
+          entry.done = done;
           state.events.publish("job.progress", { kind: "recheck", jobId, projectId, done, total, finished: false } satisfies RecheckProgressEvent);
         }
+        rechecks.delete(jobId);
         state.events.publish("job.progress", { kind: "recheck", jobId, projectId, done, total, changed: tally.changed, failed: tally.failed, finished: true } satisfies RecheckProgressEvent);
       });
     run(0);
@@ -280,8 +348,13 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const projectId = projectParam(ctx, req);
     const b = bodyOf(req);
     const paths = strArray(b, "paths", { max: 500 });
+    // Only paths the researcher chose: absolute, no NUL, as every other route that takes a path (R379, R96).
+    if (paths.some((p) => !isLocalAbsolutePath(p))) throw badRequest('"paths" must be absolute paths.');
     const toSourceId = optStr(b, "toSourceId", 64);
-    const attach = createAttach({ repo: s.repo, http: s.http, proxies: proxyQueueFor(s.repo) });
+    // FR-749 (R546 2): a close that begins while the files are looked up cancels those not yet written.
+    const attach = createAttach({ repo: s.repo, http: s.http, proxies: proxyQueueFor(s.repo), closing: s.closing.signal });
+    // FR-759 (as R600 I2; R30, R50): when the attach ends, its project no longer unlocked, nothing looked up for it stays
+    // in memory (attachFiles itself drops the sensitive answers: forgetSensitiveIfLocked).
     const items = await attach.attachFiles(projectId, paths, toSourceId ? { toSourceId } : {});
     // PDFs without a text layer are offered for OCR by the import flow; attach leaves that choice to the researcher.
     return { items };

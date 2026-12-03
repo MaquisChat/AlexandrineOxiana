@@ -6,8 +6,8 @@
  * Governance edits always name the version they were made from (`baseSha256`, the sha256 GET
  * returned; R99): the service answers 409 CONFLICT when the file changed elsewhere meanwhile.
  */
-import type { AttentionMarksResponse, LibraryAuditCheck, LibraryAuditPage, SetAsideResponse } from "@ao/shared";
-import { ApiClientError, type ApiClient } from "./client";
+import type { AttentionMarksResponse, AuditReasonView, GovernanceReadability, LibraryAuditCheck, LibraryAuditPage, SetAsideResponse } from "@ao/shared";
+import { ApiClientError, type ApiClient, type ServiceError } from "./client";
 
 /**
  * The client's error for a stream that ended unexpectedly: cut off in the middle of a line, or the
@@ -49,13 +49,15 @@ export interface Violation {
   profile: Profile;
 }
 
-export interface GovernanceFile {
+/** The rules as written, and whether the policy engine can read them (R379 FR-A18). */
+export interface GovernanceFile extends GovernanceReadability {
   yaml: string;
   sha256: string;
   violations: Violation[];
 }
 
-export interface GovernanceSaved {
+/** The answer to a save; its readability is that of the text just saved (R379 FR-A18). */
+export interface GovernanceSaved extends GovernanceReadability {
   violations: Violation[];
   loosened: string[];
   sha256: string;
@@ -100,6 +102,8 @@ export interface AuditEvent {
   entity?: { type: string; id: string };
   decision?: { result: "allow" | "deny" | "allow_with_conditions"; reason?: string };
   details?: Record<string, unknown>;
+  /** The reason the researcher typed, as the service reads it (R362 b): sealed reasons of an encrypted project included. */
+  reasonShown?: AuditReasonView;
 }
 
 export type { AttentionMarkView, AttentionMarksResponse, LibraryAuditCheck, LibraryAuditPage, SetAsideResponse } from "@ao/shared";
@@ -183,6 +187,18 @@ export interface PendingMove {
   newRoot: string;
   confirmToken: string;
   expiresAt: string;
+  /** The finished move's own warnings (R379, I2); absent from an older service. */
+  warnings?: string[];
+}
+
+/**
+ * GET /libraries/move/status (R379): whether a move runs now; the last finished move (its token);
+ * the last move that stopped with an error, under the `attempt` id its screen sent.
+ */
+export interface MoveStatus {
+  pending: PendingMove | null;
+  running?: boolean;
+  failed?: { newRoot: string; attempt: string | null; error: { code: string; message: string; reason?: string } } | null;
 }
 
 export interface RelinkResult {
@@ -218,11 +234,11 @@ const p = (projectId: string) => `/projects/${encodeURIComponent(projectId)}`;
 export function governanceApi(client: ApiClient) {
   const r = client.request;
   return {
-    projects: () => r<{ projects: ProjectSummary[] }>("GET", "/projects"),
+    projects: (o: { signal?: AbortSignal } = {}) => r<{ projects: ProjectSummary[] }>("GET", "/projects", o),
     /** Whether the open library may be changed here (its mode), for screens that say so before a change is refused. */
     libraryMode: async () => (await r<{ current?: { mode?: string } }>("GET", "/libraries")).current?.mode,
 
-    getGovernance: (projectId: string) => r<GovernanceFile>("GET", `${p(projectId)}/governance`),
+    getGovernance: (projectId: string, o: { signal?: AbortSignal } = {}) => r<GovernanceFile>("GET", `${p(projectId)}/governance`, o),
     /** Always sends the version the edit was made from (R99). */
     putGovernance: (projectId: string, yaml: string, baseSha256: string, reason?: string) =>
       r<GovernanceSaved>("PUT", `${p(projectId)}/governance`, { body: { yaml, baseSha256, ...(reason ? { reason } : {}) } }),
@@ -232,14 +248,17 @@ export function governanceApi(client: ApiClient) {
     addProtocolDocuments: (projectId: string, paths: string[]) =>
       r<{ results: ProtocolDocumentResult[]; documents: ProtocolDocument[] }>("POST", `${p(projectId)}/protocol/documents`, { body: { paths } }),
 
+    /** FR-754 (R641 C3): a backup of the project now (governed and audited by the service; R125, R551). `warnings`: the backup's own sentences (review I1). */
+    backUpNow: (projectId: string) => r<{ backup: { file: string; sha256: string; bytes: number; warnings?: string[] } }>("POST", `${p(projectId)}/backups`),
+
     retention: (projectId: string) => r<RetentionDue>("GET", `${p(projectId)}/retention`),
     /** Sets (an IANA zone name) or clears (null: UTC) the time zone the project's dates are read in (R93). */
     setTimeZone: (projectId: string, timeZone: string | null) => r<{ timeZone: string | null }>("PUT", `${p(projectId)}/time-zone`, { body: { timeZone } }),
     destroyRaw: (projectId: string, assetIds: string[]) =>
       r<{ certificate: DestructionCertificate; certificateFile: string }>("POST", `${p(projectId)}/retention/destroy`, { body: { assetIds, confirm: true } }),
 
-    audit: (projectId: string, opts: { limit?: number; before?: number } = {}) =>
-      r<AuditPage>("GET", `${p(projectId)}/audit`, { query: { limit: opts.limit, before: opts.before } }),
+    audit: (projectId: string, opts: { limit?: number; before?: number; signal?: AbortSignal } = {}) =>
+      r<AuditPage>("GET", `${p(projectId)}/audit`, { query: { limit: opts.limit, before: opts.before }, ...(opts.signal ? { signal: opts.signal } : {}) }),
     verifyAudit: (projectId: string) => r<AuditCheck>("GET", `${p(projectId)}/audit/verify`),
 
     /** The project's attention marks (Task 50, R154 b). */
@@ -251,9 +270,9 @@ export function governanceApi(client: ApiClient) {
     libraryAudit: (opts: { limit?: number; before?: number } = {}) => r<LibraryAuditPage>("GET", "/libraries/audit", { query: { limit: opts.limit, before: opts.before } }),
     verifyLibraryAudit: () => r<LibraryAuditCheck>("GET", "/libraries/audit/verify"),
 
-    participants: (projectId: string) => r<{ participants: Participant[]; complete: boolean }>("GET", `${p(projectId)}/participants`),
-    sessions: (projectId: string) => r<{ sessions: Session[]; complete: boolean }>("GET", `${p(projectId)}/sessions`),
-    consents: (projectId: string) => r<{ consents: ConsentRecord[]; complete: boolean }>("GET", `${p(projectId)}/consents`),
+    participants: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ participants: Participant[]; complete: boolean }>("GET", `${p(projectId)}/participants`, o),
+    sessions: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ sessions: Session[]; complete: boolean }>("GET", `${p(projectId)}/sessions`, o),
+    consents: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ consents: ConsentRecord[]; complete: boolean }>("GET", `${p(projectId)}/consents`, o),
     /** Without a code the service gives the next `P-NNN`. */
     createParticipant: (projectId: string, body: { code?: string; details?: Record<string, string>; legalBasis?: string }) =>
       r<Participant>("POST", `${p(projectId)}/participants`, { body }),
@@ -280,12 +299,28 @@ export function governanceApi(client: ApiClient) {
     movePlan: (dest: string) => r<MovePlan>("POST", "/libraries/move/plan", { body: { dest } }),
     /** Streams the move's progress; ends with `done` (verified and switched) or `error`. */
     /** `onOpen`: the service accepted the move (its answer's headers arrived); from then on a broken stream is not "not started". */
-    move: (dest: string, excludeProjectIds: string[], signal?: AbortSignal, onOpen?: () => void) =>
-      client.ndjson<MoveLine>("POST", "/libraries/move", { body: { dest, excludeProjectIds }, ...(signal ? { signal } : {}), ...(onOpen ? { onOpen } : {}) }),
-    moveStatus: () => r<{ pending: PendingMove | null }>("GET", "/libraries/move/status"),
+    /** `attempt`: the screen's own id for this request; a failure is kept under it in move/status (R379). */
+    move: (dest: string, excludeProjectIds: string[], signal?: AbortSignal, onOpen?: () => void, attempt?: string) =>
+      client.ndjson<MoveLine>("POST", "/libraries/move", { body: { dest, excludeProjectIds, ...(attempt ? { attempt } : {}) }, ...(signal ? { signal } : {}), ...(onOpen ? { onOpen } : {}) }),
+    moveStatus: () => r<MoveStatus>("GET", "/libraries/move/status"),
     deleteOldCopy: (token: string) => r<{ warnings: string[]; [k: string]: unknown }>("POST", "/libraries/move/delete-old", { body: { token } }),
 
     integrity: () => r<IntegrityAnswer>("GET", "/libraries/integrity"),
+    /**
+     * R641 D3: the same check, saying how far it is: `onProgress(checked, total)` for each progress line, then the
+     * answer. An abort of `signal` stops it (the service aborts the check) and the promise rejects as an abort. An error
+     * line is thrown in the service's words.
+     */
+    integrityProgress: async (o: { signal: AbortSignal; onProgress: (checked: number, total: number) => void }): Promise<IntegrityAnswer> => {
+      type Line = { progress?: { checked: number; total: number }; result?: IntegrityAnswer; error?: ServiceError };
+      for await (const line of client.ndjson<Line>("GET", "/libraries/integrity", { signal: o.signal })) {
+        if (line.error) throw new ApiClientError(200, line.error);
+        if (line.progress) o.onProgress(line.progress.checked, line.progress.total);
+        if (line.result) return line.result;
+      }
+      if (o.signal.aborted) throw new DOMException("The check was stopped.", "AbortError");
+      throw new ApiClientError(0, { code: "INTERNAL", message: "The library could not be checked." });
+    },
     relink: (searchDir: string) => r<RelinkResult>("POST", "/libraries/relink", { body: { searchDir } }),
     /** "Rebuild library from folder" (spec 4.3, D8). */
     rebuildIndex: () => r<{ indexed: number; lockedProjects: number; errors: number }>("POST", "/libraries/rebuild-index"),

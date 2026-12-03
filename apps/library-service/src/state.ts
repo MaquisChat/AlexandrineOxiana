@@ -4,6 +4,8 @@
  * batches), the media worker, the event bus and the daily backup scheduler (R96 carry-overs).
  * Everything that changes the library goes through `@ao/library`.
  */
+import { access, realpath } from "node:fs/promises";
+import { join as joinPath, resolve as resolvePath } from "node:path";
 import { userInfo } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -14,6 +16,13 @@ import {
   backupFailure,
   backupIfDue,
   backupsAwaitingRemoval,
+  PROVIDER_HOSTS,
+  dueLookUps,
+  keptNotBefore,
+  lookUpAgain,
+  type LookUpAgainResult,
+  oldCopiesAwaitingDeletion,
+  oldCopiesBehindWarning,
   resumeDestruction,
   createBulkImport,
   createIndexSink,
@@ -23,6 +32,7 @@ import {
   openRepo,
   projectWarnings,
   proxyQueueFor,
+  resumeZoteroWebImport,
   scrubPaths,
   startMediaWorker,
   startWatchedFolders,
@@ -31,10 +41,12 @@ import {
   type PendingRemoval,
   type BatchHandle,
   type BulkImport,
+  type ListedReviewEntry,
   type Deps,
   type FolderWatch,
   type BatchResult,
   type WatchDeps,
+  type WatchStatus,
   type Library,
   type Repo,
   type ToolsUpdate,
@@ -54,14 +66,38 @@ import {
   rebuildIndexIfNeeded,
   rememberLastOpenLibrary,
   type RebuildResult,
+  createFindRunner,
+  DEFAULT_SEARCH_SETTINGS,
+  type FindRunner,
+  type IndexDb,
+  // Task F12: "Search sources" — the settings file, the keys by host, the e-mail by host.
+  getSecret,
+  readSearchSettings,
+  searchContactEmail,
+  type SearchSettings,
+  type SearchSettingsRead,
+  writeQueueTurn,
+  finishMoveAt,
+  isClosed,
+  MOVE_JOURNAL,
+  MOVED_MARKER,
+  MoveNotAllowedError,
+  MoveFinishRefusedError,
 } from "@ao/library";
-import type { CaptureQueueProgressEvent, CaptureStartedBy, DeviceNotice } from "@ao/shared";
-import { AppSettingUnreadableError, readDeviceNotices } from "@ao/library";
+import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback } from "@ao/shared";
+import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
+import { AppSettingUnreadableError, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 
 import { ApiError } from "./errors.js";
+import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
+import { ZoteroSyncHolder } from "./routes/zotero-sync.js";
+import { readFindScreen } from "./find-screen.js";
 import { Transcriptions } from "./transcriptions.js";
+import { DownloadRunner, type DownloadSeams } from "./downloads.js";
+import { KeepAwake } from "./keep-awake.js";
+import { SpeedMeter, TranscriptionListRunner } from "./transcription-list.js";
 
 /** A running media worker, shared by every library the service opens. */
 export interface ServiceWorker {
@@ -104,6 +140,49 @@ export const defaultWorkerProvider = (onLog?: (line: string) => void): WorkerPro
 /** The session warning when this computer's watched folders could not be read at open (Rm4). */
 export const WATCHED_FOLDERS_UNREADABLE = "watched-folders-unreadable";
 
+/**
+ * FR-755 (R578): the session warnings of an opening that met this computer's own unfinished move at the library's new
+ * place: finished there, or not finished yet, by the plain cause (the page says each in words; the detail is never shown).
+ */
+export const MOVE_FINISHED_AT_OPENING = "move-finished-at-opening";
+export type MoveNotFinishedKind = "move-not-finished-disk-full" | "move-not-finished-not-writable" | "move-not-finished-in-use" | "move-not-finished";
+
+/**
+ * What an opening tells once (a session warning). `count` and `place` are for the screen only (R583 M5: how many files no
+ * longer match, and the old copy's place, which the researcher chose): never logged or recorded.
+ */
+export interface OpeningNote {
+  kind: string;
+  detail: string;
+  count?: number;
+  place?: string;
+}
+
+/** The note of a failed finishing: its kind by the plain cause, with what its words need. */
+function notFinishedNote(err: unknown, detail: string): OpeningNote {
+  if (err instanceof MoveFinishRefusedError && err.kind === "files-differ") {
+    return { kind: err.detail.oldWhole ? "move-not-finished-files-differ" : "move-not-finished-files-differ-old-unconfirmed", detail, count: err.detail.count ?? 0, place: err.detail.oldRoot ?? "" };
+  }
+  // R583 M4: what the app cannot finish, or not now, each in its own words.
+  if (err instanceof MoveFinishRefusedError && err.kind === "old-copy-unreachable") return { kind: "move-not-finished-old-copy-unreachable", detail, place: err.detail.oldRoot ?? "" };
+  if (err instanceof MoveFinishRefusedError && err.kind === "journal-damaged") return { kind: "move-cannot-finish-journal-damaged", detail };
+  if (err instanceof MoveFinishRefusedError && err.kind === "source-changed") return { kind: "move-cannot-finish-source-changed", detail };
+  // R590 N3: a mark the move recorded in its old copy was removed by hand.
+  if (err instanceof MoveFinishRefusedError && err.kind === "mark-missing") return { kind: "move-cannot-finish-mark-missing", detail };
+  if (err instanceof MoveNotAllowedError && err.code === "newer-format") return { kind: "move-not-finished-newer-format", detail };
+  return { kind: notFinishedKind(err), detail };
+}
+
+/** The plain cause of a failed finishing, as the kind of its session warning. */
+function notFinishedKind(err: unknown): MoveNotFinishedKind {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === "ENOSPC" || code === "EDQUOT") return "move-not-finished-disk-full";
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS" || (err instanceof MoveNotAllowedError && err.code === "read-only")) return "move-not-finished-not-writable";
+  if (err instanceof MoveNotAllowedError && (err.code === "old-copy-in-use" || err.code === "in-use")) return "move-not-finished-in-use";
+  return "move-not-finished";
+}
+const exists = (p: string) => access(p).then(() => true, () => false);
+
 export interface Session {
   lib: Library;
   repo: Repo;
@@ -112,6 +191,12 @@ export interface Session {
   index: IndexHandle | undefined;
   /** The one lookup client of this library (R96: shared by attach, Bulk Import and watched folders). */
   http: HttpClient;
+  /**
+   * FR-749 (R546 2, 3): aborted the moment a close of this library begins (the close route, the close inside opening
+   * or creating another library, the service's stop). An attach or a watched folder's bringing-in not yet in its store
+   * turn is then cancelled; with it the lookup client is stopped (`beginClosing`).
+   */
+  closing: AbortController;
   bulk: BulkImport | undefined;
   watches: Map<string, FolderWatch[]>;
   /** Batches started (or resumed) by this service, by id. */
@@ -130,7 +215,20 @@ export interface Session {
    * Warnings for this session only, shown with the library's integrity warnings (Task 68 fix round 2,
    * Rm4): e.g. this computer's watched folders could not be read at open, so none run now.
    */
-  sessionWarnings?: Array<{ kind: string; detail: string }>;
+  sessionWarnings?: OpeningNote[];
+  /** FR-720: the start of the watches that did not start at open, under way after the list could be read again. */
+  watchRestart?: Promise<void>;
+  /** R508 M3: each project's start of its watches under way (the opening's or a restart's): one per project at a time. */
+  watchStarting: Map<string, Promise<void>>;
+  /** Find and acquire's runner (Task F5): one per open read-write library, made at `activate`; see "Find and acquire" below. */
+  find?: FindRunner;
+  /** The index errors already seen when the index was last known good (Task F5): a new one means it cannot be trusted. */
+  findIndexErrors?: number;
+  /**
+   * Decision 31 (c), R600 I1: the services' holds carried over this opening (from the times kept on the entries), set on
+   * `http` before anything of this session asks them. Never rejects.
+   */
+  holdsCarried?: Promise<void>;
 }
 
 /**
@@ -156,6 +254,8 @@ export interface StateOptions {
   now: () => Date;
   /** How often the backup scheduler checks for due backups (default 1 hour). */
   backupCheckMs: number;
+  /** How often the automatic "Look up again" pass runs while a library is open (default LOOK_UP_AGAIN_CHECK_MS). */
+  lookUpAgainCheckMs?: number;
   log: { info(o: object, msg?: string): void; warn(o: object, msg?: string): void };
   watchStabilityMs?: number;
   /** How long an import may take to reach a safe point when paused (default SUSPEND_TIMEOUT_MS). */
@@ -168,19 +268,55 @@ export interface StateOptions {
   rebuildIndexIfNeeded?: typeof rebuildIndexIfNeeded;
   /** Test seam (a fake clock): starts the timer of GET /libraries' wait at start; returns its cancel. */
   startupTimer?: (fire: () => void, ms: number) => () => void;
+  /** Test seam: the tick of the automatic Zotero sync's scheduler (Task Z10; default 60,000 ms). Not an environment variable. */
+  zoteroTickMs?: number;
+  /** Test seams (honoured only when NODE_ENV is exactly "test", R47): the download runs' sleep and free-space reading. */
+  downloads?: DownloadSeams;
+  /** Test seam (honoured only when NODE_ENV is exactly "test", R47): keeping the Mac awake's platform, spawn and pid. */
+  keepAwake?: ConstructorParameters<typeof KeepAwake>[0];
+  /** Test seam (honoured only when NODE_ENV is exactly "test", R47): the transcription list's retry timer; returns its cancel. */
+  transcriptionListTimer?: (fire: () => void, ms: number) => () => void;
 }
+
+/** An entry's key for the look-ups under way. */
+const lookUpKey = (projectId: string, entryId: string) => JSON.stringify([projectId, entryId]);
+
+/**
+ * Decision 31 (c), R566 (3): the automatic "Look up again" pass takes at most this many entries, one after another; the
+ * next pass (the timer's, an unlock's, the next opening's) takes the rest.
+ */
+export const LOOK_UP_AGAIN_PASS_MAX = 20;
+/** Decision 31 (c): the automatic pass's quiet timer while a library is open (ten minutes). */
+export const LOOK_UP_AGAIN_CHECK_MS = 10 * 60_000;
 
 /** How long GET /libraries waits, once, for the reopen at start (D5, I1). */
 export const STARTUP_WAIT_MS = 30_000;
 
-/** A finished move whose old copy may still be deleted: its single-use token, for 15 minutes (R99). */
+/**
+ * A finished move whose old copy may still be deleted: its single-use token, for 15 minutes (R99),
+ * or until the old copy is deleted; with the move's own warnings (scrubbed), so that a screen that
+ * lost the move's stream shows them too (R379, I2).
+ */
 export interface PendingMove {
   oldRoot: string;
   newRoot: string;
   confirmToken: string;
   expiresAt: string;
+  warnings: string[];
 }
 export const MOVE_TOKEN_TTL_MS = 15 * 60_000;
+/**
+ * The last move that stopped with an error, for the screen that lost its connection to it (R379):
+ * kept for MOVE_TOKEN_TTL_MS or until a later move finishes or fails (a refused request without an
+ * attempt of its own never erases it, R399 c). `attempt` is the screen's own id for the request, so
+ * an earlier failure is never taken for this one; the message is scrubbed.
+ */
+export interface FailedMove {
+  newRoot: string;
+  attempt: string | null;
+  error: { code: string; message: string; reason?: string };
+  expiresAt: string;
+}
 /** How long a running batch may take to reach a safe point when it is paused for shutdown or a move. */
 export const SUSPEND_TIMEOUT_MS = 60_000;
 
@@ -193,10 +329,27 @@ export interface WorkControl {
    * and leaves its job pending, to run again at the next open.
    */
   interrupt?: () => void;
+  /** A rerun of pending jobs (`worker-resume`) whose job in hand is a transcription (R466 I1): a move stops it as it stops one. */
+  transcribing?: boolean;
+  /**
+   * Told when `stopping` is set by a move's drain (whole channels, R680): work that sleeps for long (a download
+   * run's gap or a two-hour wait) wakes at once instead of being found only at its next check.
+   */
+  onStopping?: () => void;
 }
+
+/** A transcription running now, whatever started it: one asked for here, or a rerun of a pending one (R466 I1). */
+const isTranscribing = (w: { kind: string; ctl: WorkControl }): boolean => w.kind === "transcription" || (w.kind === "worker-resume" && w.ctl.transcribing === true);
 
 /** How long a close waits for registered work before abandoning what can be (default; Task 62). */
 export const CLOSE_GRACE_MS = 30_000;
+/**
+ * F12 (R297 b, R298 g): the longest any request waits for the password store's first answer about OpenAlex's key
+ * (one read, shared by every caller, counted from when it started). Past it the request goes without the key.
+ */
+export const SEARCH_KEY_WAIT_MS = 1_500;
+/** A password store that failed (or a read that never answered) is not asked again for this long. */
+const SEARCH_STORE_RETRY_MS = 60_000;
 /** Work a close or shutdown asks to stop between its items, and abandons after the grace period (N-5). */
 const STOPPED_AT_CLOSE: ReadonlySet<string> = new Set(["worker-resume", "transcription"]);
 
@@ -222,24 +375,166 @@ export class ServiceState {
   readonly media = new MediaTickets(() => this.opts.now().getTime());
   /** Transcriptions as jobs (Task 62): live state over the projects' job journals. */
   readonly transcriptions = new Transcriptions(this);
+  /** Zotero account sync (Task Z8): the one run in progress, its abort and the back-off; stopped (with its record) before batches are suspended at a close or move. */
+  readonly zoteroSync = new ZoteroSyncHolder();
+  private downloadRunner: DownloadRunner | undefined;
+  /** The download runs this service holds (whole channels, R668, R669). */
+  get downloads(): DownloadRunner {
+    if (!this.downloadRunner) {
+      const runner = new DownloadRunner(this);
+      // A run with transcribe puts each stored video on the transcription list: its loop is started (Task 7).
+      runner.onQueuedForTranscription = (projectId) => {
+        const s = this.session;
+        if (s) this.transcriptionList.kick(s, projectId);
+      };
+      this.downloadRunner = runner;
+    }
+    return this.downloadRunner;
+  }
+  /** Told after every `background.progress` event (Task 7 keeps the Mac awake from here). */
+  readonly onBackground: Array<() => void> = [];
+  private listRunner: TranscriptionListRunner | undefined;
+  /** The projects' transcription lists, one loop per project (whole channels, Task 7). */
+  get transcriptionList(): TranscriptionListRunner {
+    return (this.listRunner ??= new TranscriptionListRunner(this));
+  }
+  /** Transcription speed measured on this Mac, per speech model (memory only). */
+  readonly speedMeter = new SpeedMeter();
+  private awake: KeepAwake | undefined;
+  /** `caffeinate` while downloads or transcriptions run (macOS only). */
+  get keepAwake(): KeepAwake {
+    return (this.awake ??= new KeepAwake({ log: this.opts.log, ...(this.opts.keepAwake ?? {}) }));
+  }
+  /** The researcher's setting "Keep this Mac awake while downloads or transcriptions run" (default on; background.json). */
+  private keepAwakeSetting = true;
+  /** Sets the keep-awake setting (as read or saved) and follows it at once. */
+  setKeepAwakeSetting(on: boolean): void {
+    this.keepAwakeSetting = on;
+    this.updateKeepAwake();
+  }
+  /** Keeps the Mac awake exactly while the setting is on and a list of any project is active. */
+  updateKeepAwake(): void {
+    const wanted = !this.shuttingDown && this.session !== undefined && this.keepAwakeSetting && (this.downloads.active() || this.transcriptionList.active());
+    this.keepAwake.update(wanted);
+  }
+
+  /**
+   * Publishes a `background.progress` event, only while the project is unlocked: nothing of a locked project's
+   * work goes out (R30, R50).
+   */
+  publishBackground(projectId: string, payload: Omit<BackgroundProgressEvent, "projectId">): void {
+    const s = this.session;
+    if (!s) return;
+    try {
+      if (!s.repo.isUnlocked(projectId)) return;
+    } catch {
+      return; // not a project of this library
+    }
+    this.events.publish("background.progress", { projectId, ...payload } satisfies BackgroundProgressEvent);
+    for (const fn of [...this.onBackground]) {
+      try {
+        fn();
+      } catch {
+        // one listener's failure never stops the others
+      }
+    }
+  }
   private worker: ServiceWorker | undefined;
   private workerStarting: Promise<ServiceWorker> | undefined;
   private readonly tasks = new Set<Promise<unknown>>();
   private backupTimer: ReturnType<typeof setInterval> | undefined;
+  /** Decision 31 (c): the automatic "Look up again" pass's timer (started in `activate`, stopped at close and quiesce). */
+  private lookUpTimer: ReturnType<typeof setInterval> | undefined;
+  /** The pass running now (one at a time), and whether another was asked for while it ran (an unlock, the timer). */
+  private lookUpPass: Promise<void> | undefined;
+  /** R600 m6: the projects unlocked while a pass ran: the next pass takes only their entries. */
+  private readonly lookUpPassFor = new Set<string>();
+  /** Look-ups take turns: the automatic pass's entries and the researcher's act, one at a time per service. */
+  private lookUpTurn: Promise<unknown> = Promise.resolve();
+  /** The entry (project and id) whose look-up runs in its turn now (R592: a press for it answers "under way"). */
+  private readonly lookUpRunning = new Set<string>();
+  /** R600 m1: the entries a researcher's press is waiting for, or running, its turn for. */
+  private readonly lookUpPressed = new Set<string>();
   /** Roots of libraries seen this run: paths inside them are shown library-relative in errors. */
   readonly roots = new Set<string>();
   readonly tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   private move: PendingMove | undefined;
-  /** A library move is running: every change is refused (503 MOVE_IN_PROGRESS), background work waits (R102 N2). */
+  private moveFailure: FailedMove | undefined;
+  /** A library move is running: every change is refused (503 MOVE_IN_PROGRESS) (R102 N2). */
   moving = false;
+  /**
+   * R513 M1: the running move is still waiting for changes in flight or taking its plan, and has stopped nothing yet:
+   * background work starts as at any other time (the stop that follows an accepted plan stops whatever runs then), so
+   * that a move refused at its plan has skipped nothing — a media worker that became ready meanwhile resumes its pending
+   * work at once, as it would without a move. From the plan's acceptance to the move's end no background work starts
+   * (R102 N2, R106 C1).
+   */
+  planningMove = false;
+  /** Background work waits for the move (see planningMove). */
+  get startsHeld(): boolean {
+    return this.moving && !this.planningMove;
+  }
+  /**
+   * Move requests asked for (marked in the move route's own onRequest hook) and not yet ended or
+   * refused: move/status says `running` from the earliest point of the request (R399 b).
+   */
+  movesAsked = 0;
   /** Shutdown has started: no library may be opened or adopted any more (R101 M7). */
   shuttingDown = false;
 
   /** Opens a library folder (honours the shutdown gate before and after the lock is taken). */
   async openLibrary(root: string): Promise<Library> {
     if (this.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+    const note = await this.finishUnfinishedMove(root);
     const open = this.opts.openLibrary ?? openLibrary;
-    return open(root, this.deps, { onLockLost: () => this.publishState() });
+    const lib = await open(root, this.deps, { onLockLost: () => this.publishState() });
+    if (note) this.noteOpening(lib, note);
+    return lib;
+  }
+
+  /** What an opening of a library found to tell once, by the handle it opened (taken up by `adopt`). */
+  private readonly openingNotes = new WeakMap<Library, OpeningNote>();
+  /** The finishing of an unfinished move under way, by folder: a second opening of the same folder waits for it. */
+  private readonly finishing = new Map<string, Promise<OpeningNote | undefined>>();
+
+  /** `note` is shown with the library opened as `lib`, for that session only (FR-755). */
+  noteOpening(lib: Library, note: OpeningNote): void {
+    this.openingNotes.set(lib, note);
+  }
+
+  /**
+   * FR-755 (R578): before a folder is opened (the open route, reconnect, the reopening at start), finishes this computer's
+   * own move into it whose switch did not finish (the engine's finishMoveAt: only at the place its record names, once the
+   * old copy is marked; otherwise it writes nothing). Says what to tell the researcher: finished, or not finished yet and
+   * why; nothing when there was no such move. Never throws: a failed finishing leaves the folder to open read-only as
+   * before. Two openings of one folder at once share one finishing; the second has nothing more to tell.
+   */
+  async finishUnfinishedMove(root: string): Promise<OpeningNote | undefined> {
+    // By what the folder is (R583 M1): an opening through a link and one by the real path share the finishing.
+    const key = await realpath(root).catch(() => resolvePath(root));
+    const running = this.finishing.get(key);
+    if (running) {
+      await running;
+      return undefined;
+    }
+    const run = (async () => {
+      if (!(await exists(joinPath(key, MOVE_JOURNAL))) || (await exists(joinPath(key, MOVED_MARKER)))) return undefined;
+      try {
+        const done = await finishMoveAt(key, this.deps, { tz: this.tz, actor: actor() });
+        if (!done) return undefined;
+        this.opts.log.info({}, "an unfinished move was finished at the library's new place");
+        return { kind: MOVE_FINISHED_AT_OPENING, detail: "" };
+      } catch (err) {
+        this.opts.log.warn({ err: this.describe(err) }, "an unfinished move could not be finished at the library's new place");
+        return notFinishedNote(err, this.describe(err));
+      }
+    })();
+    this.finishing.set(key, run);
+    try {
+      return await run;
+    } finally {
+      this.finishing.delete(key);
+    }
   }
 
   // ---- the work registry (R106 C1) -----------------------------------------------------
@@ -282,14 +577,35 @@ export class ServiceState {
     return [...this.work.values()].map((w) => w.kind);
   }
 
-  /** Asks every registered item to stop between items and waits for all to end; false if one did not in time. */
-  async drainWork(timeoutMs: number): Promise<boolean> {
-    const items = [...this.work.values()];
+  /** How many continuations of work stopped for a move are kept, waiting for their library (diagnostics, tests). */
+  stoppedWorkCount(): number {
+    return this.stoppedWork.length;
+  }
+
+  /** Asks every registered item (those `which` selects) to stop between items and waits for all to end; false if one did not in time. */
+  async drainWork(timeoutMs: number, which: (w: { kind: string; ctl: WorkControl }) => boolean = () => true): Promise<boolean> {
+    const items = [...this.work.values()].filter(which);
     for (const w of items) w.ctl.stopping = true;
+    for (const w of items) w.ctl.onStopping?.();
     const all = Promise.allSettled(items.map((w) => w.done)).then(() => true);
     const ok = (await withTimeout(all, timeoutMs).catch(() => undefined)) === true;
     if (!ok) for (const w of items) w.ctl.stopping = false; // rolled back: the rest carries on
     return ok;
+  }
+
+  /**
+   * After a move refused before anything was copied (FR-385): the transcriptions its quiesce stopped
+   * stay pending in their journals; once they have ended here, they run again in the library still
+   * open (not awaited by the refusal).
+   */
+  resumeStoppedTranscriptions(s: Session): void {
+    const stopped = [...this.work.values()].filter(isTranscribing).map((w) => w.done);
+    this.track(
+      Promise.allSettled(stopped).then(() => {
+        if (this.session === s && !this.startsHeld) this.resumeWorkerJobs(s);
+      }),
+      "resuming transcriptions after a refused move",
+    );
   }
 
   /** Continues the work stopped for a move, when it belongs to the library open now (R108); the rest waits for its own. */
@@ -359,13 +675,38 @@ export class ServiceState {
       this.captureAborts.get(queueId)?.abort();
       this.events.publish("capture.progress", { queueId, projectId, finished: true, error } satisfies CaptureQueueProgressEvent);
     };
+    let cut = 0;
     for (const [id, q] of this.captures) {
       if (q.projectId !== projectId) continue;
       if (q.finished) this.captures.delete(id);
-      else end(id);
+      else {
+        // The links not captured (the one in flight too: what it brings back is discarded), counted
+        // from the queue's counters before it is ended; no address is read (R464 b).
+        if (why === "lock" && !this.endedCaptures.has(id)) cut += Math.max(0, q.total - q.done);
+        end(id);
+      }
     }
+    if (cut > 0) this.cutByLock.set(projectId, (this.cutByLock.get(projectId) ?? 0) + cut);
     for (const [id, pid] of this.profileRuns) if (pid === projectId) end(id);
     this.captureQueues.forgetProject(projectId);
+  }
+
+  /**
+   * How many links a lock cut from each project's capture queues before they were captured (FR-370,
+   * FR-371; R464 b): a COUNT only, never an address (an encrypted project's addresses leave memory at
+   * its lock: R30, R50, R435), in memory only, until the desktop app's "Got it" or the service ends.
+   * Told with the project's queues, which a locked project does not answer (423).
+   */
+  private readonly cutByLock = new Map<string, number>();
+
+  /** The links a lock cut from `projectId`'s queues and not yet acknowledged, if any. */
+  capturesCutByLock(projectId: string): number | undefined {
+    return this.cutByLock.get(projectId);
+  }
+
+  /** The desktop app's "Got it": the count is forgotten. */
+  acknowledgeCapturesCutByLock(projectId: string): void {
+    this.cutByLock.delete(projectId);
   }
 
   /** Whether the queue or profile run was ended from outside (it then stores, records and publishes nothing). */
@@ -488,7 +829,9 @@ export class ServiceState {
     if (this.moving) throw new ApiError(503, "MOVE_IN_PROGRESS", "The library is being moved. Try again when the move has finished.");
   }
 
-  constructor(readonly opts: StateOptions) {}
+  constructor(readonly opts: StateOptions) {
+    this.onBackground.push(() => this.updateKeepAwake());
+  }
 
   get deps(): Deps {
     return this.opts.deps;
@@ -533,6 +876,9 @@ export class ServiceState {
   requireSession(): Session {
     const s = this.session;
     if (!s) throw new ApiError(503, "LIBRARY_OFFLINE", "No library is open.");
+    // R573 Minor 2: once a move has closed the old copy (its library and its index), until the service has switched to
+    // the new place, a read is refused as every change is, rather than meeting the closed index.
+    if (this.moving && (isClosed(s.lib) || s.index?.isOpen === false)) this.assertNotMoving();
     if (s.lib.mode === "read-only" && s.lib.readOnlyReason === "offline") throw new ApiError(503, "LIBRARY_OFFLINE", "The library's folder is not reachable.", "offline");
     return s;
   }
@@ -598,9 +944,17 @@ export class ServiceState {
       repo,
       ring,
       index,
-      http: new HttpClient({ libraryRoot: lib.root }),
+      // F12 (R290 a, e): OpenAlex's key and Crossref's e-mail by the request's host, from "Search sources".
+      http: new HttpClient({
+        libraryRoot: lib.root,
+        keyFor: (h) => this.searchKeyForHost(h),
+        keyReady: (h) => this.searchKeyReady(h),
+        contactEmailFor: (h) => this.searchEmailForHost(h),
+      }),
+      closing: new AbortController(),
       bulk: undefined,
       watches: new Map(),
+      watchStarting: new Map(),
       batches: new Map(),
       moveTokens: new Map(),
       workerClient: undefined,
@@ -614,9 +968,15 @@ export class ServiceState {
       index?.close();
       return unwanted();
     }
+    const note = this.openingNotes.get(lib);
+    if (note) {
+      this.openingNotes.delete(lib);
+      s.sessionWarnings = [...(s.sessionWarnings ?? []), note];
+    }
     this.session = s;
     this.notFound = undefined;
     this.activate(s);
+    await s.holdsCarried;
     if (index && !opts.newLibrary) this.startIndexRebuild(s, needsRebuild);
     await rememberLastOpenLibrary(lib.id, this.deps).catch((err: unknown) => this.opts.log.warn({ err: this.describe(err) }, "remembering the open library"));
     return s;
@@ -665,6 +1025,7 @@ export class ServiceState {
           s.indexStatus = undefined;
           if (r?.errors.length) this.opts.log.warn({ errors: r.errors.length }, "index rebuild: some folders could not be read");
           if (wasShown || r) this.publishState();
+          s.findIndexErrors = this.findIndexErrorCount(s);
         }
         return r;
       } catch (err) {
@@ -821,19 +1182,35 @@ export class ServiceState {
             // Awaited by the batch: one governed change per group, recorded before the batch moves on (R106).
             await ocr.enqueueMany(p, ids);
           },
+          debug: this.importLog,
         }) : undefined;
     s.unsubscribe.push(proxies.onResult((r) => this.events.publish("job.progress", { kind: "proxy", ...r })));
     s.unsubscribe.push(ocr.onResult((r) => this.events.publish("job.progress", { kind: "ocr", ...r })));
     if (s.lib.mode === "read-write") {
-      for (const p of s.repo.listProjects()) this.track(this.startWatches(s, p.id), "watched folders");
+      // Decision 31 (c), R600 I1: the holds the services named are carried over the reopening first (the opening's answer
+      // waits for that, in `adopt`, so that an attach or a press after it respects them). R608 n2: set before the watches
+      // start, which wait for it (`startWatches`), so that no bring-in asks a held service before its hold is carried.
+      s.holdsCarried = this.carryLookUpHolds(s);
+      void this.startProjectsWatches(
+        s,
+        s.repo.listProjects().map((p) => p.id),
+      );
       // A backup that came due while the app was closed is made now (R99 I7).
       this.startWork("backup", async () => {
         await this.runScheduledBackups();
       });
+      // Then the entries whose left-out lookups came due while the app was closed are looked up again, in the background.
+      this.startLookUpAgain();
     }
+    s.http.setDiskCache(true); // in use again (after a move that was not made)
+    this.startFind(s);
     if (this.worker) this.attachWorker(s, this.worker);
     else if (this.opts.autoStartWorker && this.opts.worker) this.track(this.ensureWorker(), "starting the media helper");
     this.startBackupScheduler();
+    this.startLookUpAgainTimer();
+    // Automatic Zotero syncs (Task Z10): the first no sooner than 2 minutes from now; read-write only. Stopped (awaited)
+    // before the sync's holder at close, switch, quiesce and shutdown, and started again here after a move or a reopen.
+    this.zoteroSync.startScheduler(this, s);
     this.publishState();
     // Opened at last after a move whose first open failed: what was paused for it resumes (R106).
     if (this.pendingResume && this.pendingResume.root === s.lib.root && s.lib.mode === "read-write") {
@@ -844,21 +1221,77 @@ export class ServiceState {
     }
   }
 
-  /** What every watched folder of the open library is started with (events included, R99). */
+  /** Receives each watched folder's status (set by routes/watched-folders.ts, which coalesces and publishes it; Task W7). */
+  onWatchStatus?: (s: Session, projectId: string, st: WatchStatus) => void;
+
+  /** What every watched folder of the open library is started with (its status included, R99, W7). */
   watchDeps(s: Session, projectId: string): WatchDeps & { onWarning: (w: string) => void } {
     return {
       repo: s.repo,
       http: s.http,
       lib: s.lib,
+      closing: s.closing.signal,
       proxies: proxyQueueFor(s.repo),
       ...(this.opts.watchStabilityMs !== undefined ? { stabilityMs: this.opts.watchStabilityMs, pollMs: Math.max(50, this.opts.watchStabilityMs) } : {}),
-      onEvent: (e) => this.events.publish("job.progress", { kind: "watch", projectId, event: JSON.parse(scrubPaths(JSON.stringify(e), this.roots)) as unknown }),
+      // Task W7: per-file events are no longer published; the folder's status is, as `watch.status` (routes/watched-folders.ts).
+      onStatus: (st) => this.onWatchStatus?.(s, projectId, st),
       onWarning: (w) => this.opts.log.warn({ warning: scrubPaths(w, this.roots) }, "watched folders"),
     };
   }
 
+  /**
+   * Starts the watched folders of these projects, each tracked as background work: at the library's opening (every
+   * project), and again for those that did not start then once this computer's list can be read (FR-720). True when
+   * every one started. A project whose start is still under way is not started beside it: that start is waited for and
+   * counts as this one (R508 M3), so a folder never gets two watches.
+   */
+  async startProjectsWatches(s: Session, projectIds: string[]): Promise<boolean> {
+    const runs = projectIds.map((id) => {
+      const under = s.watchStarting.get(id);
+      if (under) return under;
+      const run: Promise<void> = this.startWatches(s, id).finally(() => {
+        if (s.watchStarting.get(id) === run) s.watchStarting.delete(id);
+      });
+      s.watchStarting.set(id, run);
+      this.track(run, "watched folders");
+      return run;
+    });
+    return (await Promise.allSettled(runs)).every((r) => r.status === "fulfilled");
+  }
+
+  /**
+   * FR-720: this computer's list of watched folders was read successfully (the list route). When it could not be read
+   * at the opening, the watches that did not start then are started the opening's way, and once every one has, the
+   * warning that they were not started is taken away; a start that fails again leaves it. One at a time.
+   *
+   * R508 I1: never while a move or the service's stop is under way (nothing may write into a library being copied, R102
+   * N2; the move has stopped every watch), and only in a read-write library, as at the opening; the warning then stays and
+   * the next successful read afterwards starts them in the library open then. A locked project's list is refused before
+   * this is reached (423); a locked project's watch is started as the opening starts it, and waits until the unlock.
+   */
+  async watchedFoldersReadAgain(s: Session): Promise<void> {
+    if (this.moving || this.shuttingDown) return;
+    if (this.session !== s || s.lib.mode !== "read-write" || !s.sessionWarnings?.some((w) => w.kind === WATCHED_FOLDERS_UNREADABLE)) return;
+    if (s.watchRestart) return s.watchRestart;
+    const run = (async () => {
+      const ids = s.repo.listProjects().map((p) => p.id).filter((id) => !s.watches.has(id));
+      // A move or the stop that began meanwhile has stopped (or will stop) these watches: the warning stays (R515 N1).
+      if (!(await this.startProjectsWatches(s, ids)) || this.session !== s || this.moving || this.shuttingDown) return;
+      s.sessionWarnings = (s.sessionWarnings ?? []).filter((w) => w.kind !== WATCHED_FOLDERS_UNREADABLE);
+      this.publishState();
+    })().finally(() => {
+      if (s.watchRestart === run) s.watchRestart = undefined;
+    });
+    s.watchRestart = run;
+    return run;
+  }
+
   /** Starts the project's watched folders (all of them; replaces any running). */
   async startWatches(s: Session, projectId: string): Promise<void> {
+    // R608 n2: a bring-in attaches leaving a held service out, so nothing starts before the holds are carried (never
+    // rejects). A close that began meanwhile (the session gone, its closing signal set) starts nothing.
+    await s.holdsCarried;
+    if (this.session !== s || s.closing.signal.aborted) return;
     await this.stopWatches(s, projectId);
     let watches: FolderWatch[];
     try {
@@ -881,7 +1314,16 @@ export class ServiceState {
     s.watches.set(projectId, [...(s.watches.get(projectId) ?? []), ...watches]);
   }
 
+  /**
+   * Stops the project's watches, or every watch of the library. For the whole library (a move, a close), every start of
+   * watches still under way (`watchStarting`: the opening's or a restart's) is waited for first, so that none ends after
+   * this stop and leaves a watch running (R515 N1); the wait is bounded by the time the service gives background work to
+   * reach a safe point (`suspendTimeoutMs`). A start still under way after it stays in `watchStarting` (the move refuses).
+   */
   async stopWatches(s: Session, projectId?: string): Promise<void> {
+    if (projectId === undefined && s.watchStarting.size) {
+      await withTimeout(Promise.allSettled([...s.watchStarting.values()]), this.opts.suspendTimeoutMs ?? SUSPEND_TIMEOUT_MS).catch(() => {});
+    }
     const ids = projectId ? [projectId] : [...s.watches.keys()];
     await Promise.allSettled(ids.flatMap((id) => s.watches.get(id) ?? []).map((w) => w.stop()));
     for (const id of ids) s.watches.delete(id);
@@ -889,13 +1331,24 @@ export class ServiceState {
 
   // ---- import batches ------------------------------------------------------------------
 
+  /** R436 e: handles whose run has settled (each stays in `s.batches` until followBatch's end has run). */
+  private readonly settledHandles = new WeakSet<BatchHandle>();
+
+  /** R436 e: whether this handle's run has settled (it is then not running, though still kept for a moment). */
+  batchSettled(h: BatchHandle): boolean {
+    return this.settledHandles.has(h);
+  }
+
   /** Follows a running batch: progress and its end as `import.progress`; it leaves the registry when it ends (R99 I3). */
   followBatch(s: Session, projectId: string, h: BatchHandle): void {
+    const settled = () => void this.settledHandles.add(h);
+    h.done.then(settled, settled);
     s.batches.set(h.batchId, { projectId, handle: h });
     this.track(
       (async () => {
         try {
-          for await (const p of h.progress) this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "running", done: p.done, total: p.total });
+          // R392: `total` only when the source told one (never a guess).
+          for await (const p of h.progress) this.events.publish("import.progress", { batchId: h.batchId, projectId, state: "running", done: p.done, ...(p.total !== undefined ? { total: p.total } : {}) });
           const r = await h.done;
           this.events.publish("import.progress", { batchId: h.batchId, projectId, state: r.state, counts: r.counts });
         } catch (err) {
@@ -943,9 +1396,13 @@ export class ServiceState {
     this.media.revokeAll();
     // An index rebuild stops between sources (the library at its new place checks its index again).
     await this.stopIndexRebuild(s);
+    await this.zoteroSync.stopScheduler();
+    await this.zoteroSync.stop("library-closed");
     const ms = this.opts.suspendTimeoutMs ?? SUSPEND_TIMEOUT_MS;
     // Background work first: captures and rechecks stop between items, the rest finishes (R106 C1).
-    if (!(await this.drainWork(ms))) {
+    // A running transcription is not waited for here: it is stopped below, once nothing else refuses the move.
+    if (!(await this.drainWork(ms, (w) => !isTranscribing(w)))) {
+      this.zoteroSync.startScheduler(this, s);
       this.restartStoppedWork();
       throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
     }
@@ -965,14 +1422,33 @@ export class ServiceState {
         }
       }
       this.resumeBatches(paused);
+      this.zoteroSync.startScheduler(this, s);
       this.restartStoppedWork();
       throw new ApiError(409, "CONFLICT", "An import could not be paused in time, so the library was not moved; try again in a moment.");
     }
+    // The move goes ahead: every transcription running in the library is stopped at once, as at a close
+    // (N-5), whatever started it (FR-385; R466 I1, M1) — one asked for here, or a rerun of a pending one
+    // (after an unlock, a launch, or a move that carried it on). It stays pending in its project's journal;
+    // a write already under way finishes first (the worker client's guarded write). Then it is waited for.
+    for (const w of this.work.values()) if (isTranscribing(w)) w.ctl.interrupt?.();
+    if (!(await this.drainWork(ms))) {
+      this.resumeBatches(paused);
+      this.zoteroSync.startScheduler(this, s);
+      this.restartStoppedWork();
+      throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
+    }
     try {
       this.stopBackupScheduler();
+      this.stopLookUpAgainTimer();
       await this.stopWatches(s);
+      // A start of watches that did not end in time could still leave a watch running during the copy: refused (R515 N1).
+      if (s.watchStarting.size) throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
       await disposeProxyQueue(s.repo);
       await disposeOcrQueue(s.repo);
+      // Last, so that a rollback above leaves the queue running (R247 M6); `stopAll` always settles, never throws.
+      await this.endFind(s);
+      // Nothing is written into the folder being copied, the lookup cache included (R247 c).
+      s.http.setDiskCache(false);
     } catch (err) {
       this.activate(s);
       this.resumeBatches(paused);
@@ -990,11 +1466,23 @@ export class ServiceState {
   resumeBatches(list: Array<{ projectId: string; batchId: string }>): void {
     const s = this.session;
     const bulk = s?.bulk;
-    if (!s || !bulk) return;
+    const index = s?.index;
+    // Bulk Import exists only with an index (activate), so a Web batch never falls back to the generic resume (M10).
+    if (!s || !bulk || !index) return;
     for (const b of list) {
       if (!s.repo.listProjects().some((p) => p.id === b.projectId)) continue;
       this.startWork("resume-import", async () => {
-        const h = await bulk.resumeBatch(b.projectId, b.batchId);
+        // A Zotero Web batch finishes as every Web resume does: it records the library version (Z2, A5).
+        const listed = (await bulk.listBatches(b.projectId)).find((x) => x.batchId === b.batchId);
+        const kind = listed?.kind;
+        // R252: its Zotero library claimed in this same step; taken (or the batch is a sync's own), it stays paused.
+        const release = listed?.ref ? (listed.origin === "zotero-sync" ? undefined : this.zoteroSync.claim(listed.ref, s)) : () => {};
+        if (!release) return;
+        const h = await (kind === "zotero-web"
+          ? resumeZoteroWebImport({ repo: s.repo, http: s.http, index, proxies: proxyQueueFor(s.repo) }, b.projectId, b.batchId)
+          : bulk.resumeBatch(b.projectId, b.batchId)
+        ).catch((err: unknown) => (release(), Promise.reject(err)));
+        void h.done.then(release, release);
         this.followBatch(s, b.projectId, h);
       });
     }
@@ -1015,6 +1503,20 @@ export class ServiceState {
     this.move = undefined;
   }
 
+  recordMoveFailure(m: Omit<FailedMove, "expiresAt">): void {
+    this.moveFailure = { ...m, expiresAt: new Date(this.opts.now().getTime() + MOVE_TOKEN_TTL_MS).toISOString() };
+  }
+
+  /** The last move that stopped with an error, while it is kept (R379). */
+  failedMove(): FailedMove | undefined {
+    if (this.moveFailure && Date.parse(this.moveFailure.expiresAt) <= this.opts.now().getTime()) this.moveFailure = undefined;
+    return this.moveFailure;
+  }
+
+  forgetMoveFailure(): void {
+    this.moveFailure = undefined;
+  }
+
   /** Closes the open library: running batches cancelled, watches stopped, queues disposed of, lock released. */
   /**
    * Closes the open library. Every request that opens, creates, reconnects or closes a library calls
@@ -1029,7 +1531,17 @@ export class ServiceState {
     this.session = undefined;
     // An encrypted project's capture queues go with its key (R30, R50); a plain project's stay readable.
     for (const p of s.repo.listProjects()) if (p.encryption.enabled) this.endCaptures(p.id, "close");
+    // Every download run ends here and writes nothing more; nothing continues by itself after a quit (R668).
+    for (const p of s.repo.listProjects()) this.downloads.stopProject(p.id, "close");
+    // The transcription lists' loops end too; their transcription in hand stays pending and runs again at the next open.
+    this.transcriptionList.stopAll();
+    this.keepAwake.stop();
+    // Find and acquire stops for good, awaited (bounded): its own work and the researcher's acts already in their store
+    // turn end first, and any act still waiting for its turn is refused by the runner (R245). So none of its writes
+    // lands after the lock is released. Then the lookup client sends nothing more (FR-749, R546): see beginClosing.
+    await this.beginClosing(s);
     this.stopBackupScheduler();
+    this.stopLookUpAgainTimer();
     // N-5: the rerun of interrupted jobs starts no further job, and a transcription is asked to stop
     // too; what is still running when the grace period ends is abandoned below.
     const stoppable = [...this.work.values()].filter((w) => STOPPED_AT_CLOSE.has(w.kind));
@@ -1037,6 +1549,10 @@ export class ServiceState {
     // A live transcription is resumable: abandoned at once rather than after the grace period (M7).
     for (const w of stoppable) if (w.kind === "transcription") w.ctl.interrupt?.();
     await this.stopIndexRebuild(s);
+    // A Zotero sync stops first, with its record, its batch suspended (Task Z8): nothing of it is written after the lock goes.
+    // Its scheduler before it (Task Z10): no automatic run can start once the holder has stopped.
+    await this.zoteroSync.stopScheduler();
+    await this.zoteroSync.stop(this.shuttingDown ? "app-closed" : "library-closed");
     // Running imports are paused (resumable), never cancelled (R99 I4); one that cannot reach a safe
     // point in time is cancelled instead (state `cancelled`, still resumable) before the lock goes (R102 N3).
     const { stuck } = await this.suspendBatches(s).catch(() => ({ paused: [], stuck: [...s.batches.entries()].map(([batchId, b]) => ({ batchId, ...b })) }));
@@ -1060,15 +1576,312 @@ export class ServiceState {
     // ... and whatever has not ended writes nothing more: no journal line after the lock is released.
     await s.workerClient?.close?.().catch(() => {});
     this.transcriptions.forget(s.lib);
-    try {
-      s.index?.close();
-    } catch {
-      // already closed
-    }
     s.http.purgeSensitive();
+    // No late lookup answer writes into this library once its lock is released (R247 c).
+    s.http.setDiskCache(false);
+    // The engine's close waits for the change in its store turn (and a backup in flight) before the lock goes (R247 d);
+    // that change still needs its project's key and updates the index, so both go only after it (R551 M7) — the index
+    // before the lock is released (its file is in the library, R247 c), the keys once it is.
+    await s.lib
+      .close({
+        beforeRelease: () => {
+          try {
+            s.index?.close();
+          } catch {
+            // already closed
+          }
+        },
+      })
+      .catch(() => {});
     s.ring.clear();
-    await s.lib.close().catch(() => {});
     this.publishState();
+  }
+
+  // ---- Find and acquire (Task F5; R237, A3) ---------------------------------------------
+  //
+  // One runner per open read-write library, made at `activate`. `resume(projectId)` for each unlocked project at open
+  // and at unlock, whatever the index's state (R247 a): while the index is not ready the runner itself starts no entry
+  // and makes no record, and goes on by itself once it is; `stop(projectId)` at an encrypted project's lock, before
+  // its key is dropped (routes/projects.ts);
+  // `stopAll()` awaited (it is bounded) at close, at a library switch (both `closeLibrary`), before a move and at
+  // quiesce (R106, `quiesce`), so that no write of the runner lands after the library's lock is released.
+
+  /** "Check everything I have", as remembered on this computer (`find-screen.json`): read at open, set by PUT /find/screen. */
+  findCheckEverything = false;
+
+  /**
+   * Task F15 (R328 f): when the last hand-over through the library was (ms; -Infinity: none). Kept by the service, in
+   * memory only, so that the pause outlives a library's close and reopening; given to each runner.
+   */
+  private libraryHandOverAt = Number.NEGATIVE_INFINITY;
+
+  // ---- "Search sources" (Task F12; R290) ---------------------------------------------------
+  //
+  // The settings file is read anew for each entry and each GET; the copy kept here (`searchSettingsNow`) is what the
+  // lookup client's per-host e-mail follows between reads. Keys are read from the password store when needed and then
+  // held in memory only; a PUT or DELETE of the secret replaces what is held at once (no restart). A key is never
+  // logged, put in an error, an event, an audit line or a settings file.
+  //   - OpenAlex's key belongs to OpenAlex (R297 b), not to Find's switches: when one is saved it goes with every
+  //     request the app makes to api.openalex.org, imports included. It is read lazily, when the first such request
+  //     is about to be made (the client's `keyReady`): ONE read in flight, shared by every caller, and no request
+  //     waits for it beyond SEARCH_KEY_WAIT_MS from its start (R298 g); past that, or when the store fails, the
+  //     request goes without the key and the store is not asked again for a minute. An entry never waits or fails
+  //     because of it (the runner's settings step does not read it).
+  //   - Elicit's key is read only when the runner asks for it (Elicit on, allowed, about to be asked), or for a Test.
+
+  /** The "Search sources" settings as last read or saved. */
+  searchSettingsNow: SearchSettings = { record: DEFAULT_SEARCH_SETTINGS.record.map((x) => ({ ...x })), copies: (DEFAULT_SEARCH_SETTINGS.copies ?? []).map((x) => ({ ...x })) };
+  /** Keys read from the password store (null: none stored); a name absent has not been read yet. Memory only. */
+  private readonly searchKeys = new Map<"elicit-api-key" | "openalex-api-key", string | null>();
+  /** Bumped by every PUT or DELETE of a key: a read that started before it does not overwrite what it set. */
+  private readonly searchKeyGen = new Map<string, number>();
+  /** When the password store last failed to answer for a key (it is not asked again for a minute). */
+  private readonly searchStoreFailedAt = new Map<string, number>();
+  /** The read of a key in flight (one per key, shared by every caller), and when it started. */
+  private readonly searchKeyReads = new Map<string, { read: Promise<string | undefined>; startedAt: number }>();
+
+  /** Reads the settings file anew (never throws: an unreadable file gives the defaults and says so). */
+  async readSearchSources(): Promise<SearchSettingsRead> {
+    const r = await readSearchSettings(this.deps.appConfigDir);
+    this.searchSettingsNow = r.settings;
+    return r;
+  }
+
+  /** After a save: what the client follows from now on (no key is read here: OpenAlex's is read lazily). */
+  searchSourcesSaved(s: SearchSettings): void {
+    this.searchSettingsNow = s;
+  }
+
+  /**
+   * A key, read from the password store once and then held (undefined when none is stored or the store cannot be
+   * read). One read in flight per key, shared by every caller; a store that fails, or a read that has not answered in
+   * a minute, is not asked again for a minute.
+   */
+  searchKey(name: "elicit-api-key" | "openalex-api-key"): Promise<string | undefined> {
+    if (this.searchKeys.has(name)) return Promise.resolve(this.searchKeys.get(name) ?? undefined);
+    const now = Date.now();
+    if ((this.searchStoreFailedAt.get(name) ?? -Infinity) > now - SEARCH_STORE_RETRY_MS) return Promise.resolve(undefined);
+    const inFlight = this.searchKeyReads.get(name);
+    if (inFlight && inFlight.startedAt > now - SEARCH_STORE_RETRY_MS) return inFlight.read;
+    const gen = this.searchKeyGen.get(name) ?? 0;
+    const entry = { read: Promise.resolve<string | undefined>(undefined), startedAt: now };
+    entry.read = (async () => {
+      let v: string | null;
+      try {
+        v = await getSecret(name);
+      } catch {
+        // No password store (or a locked one): nothing held; asked again after a minute, or at once after a PUT.
+        this.searchStoreFailedAt.set(name, Date.now());
+        return undefined;
+      } finally {
+        if (this.searchKeyReads.get(name) === entry) this.searchKeyReads.delete(name);
+      }
+      if ((this.searchKeyGen.get(name) ?? 0) === gen) this.searchKeys.set(name, v);
+      return v ?? undefined;
+    })();
+    // Set before anything of the read has run past its first await (its own `finally` clears it).
+    this.searchKeyReads.set(name, entry);
+    return entry.read;
+  }
+
+  /**
+   * A key within the bound (R298 g, R304 a, b): what is held, or else the one shared read (started or joined), waited
+   * for at most until SEARCH_KEY_WAIT_MS after that read began — the same bound for both keys, so a hung store delays
+   * only the first caller of its minute. `unreadable` when the store failed or did not answer in that time (nothing is
+   * held then); `key` undefined and `unreadable` false: none is saved. Never rejects.
+   */
+  async searchKeyWithin(name: "elicit-api-key" | "openalex-api-key"): Promise<{ key?: string; unreadable: boolean }> {
+    const held = (): { key?: string; unreadable: boolean } => {
+      const v = this.searchKeys.get(name);
+      return { ...(v ? { key: v } : {}), unreadable: false };
+    };
+    if (this.searchKeys.has(name)) return held();
+    const read = this.searchKey(name);
+    const inFlight = this.searchKeyReads.get(name);
+    if (inFlight) {
+      const left = inFlight.startedAt + SEARCH_KEY_WAIT_MS - Date.now();
+      if (left > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([read.then(() => undefined), new Promise<void>((r) => (timer = setTimeout(r, left)))]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    } else {
+      await read;
+    }
+    return this.searchKeys.has(name) ? held() : { unreadable: true };
+  }
+
+  /**
+   * The lookup client's wait before a request to `host` (R297 b, R298 g): for api.openalex.org, `searchKeyWithin` its
+   * key (a request then goes with what is held, or without). Nothing for any other host.
+   */
+  async searchKeyReady(host: string): Promise<void> {
+    if (host !== "api.openalex.org") return;
+    await this.searchKeyWithin("openalex-api-key");
+  }
+
+  /** A key saved (`value`) or removed (null) through the secrets routes: used by the next request. */
+  searchKeyChanged(name: "elicit-api-key" | "openalex-api-key", value: string | null): void {
+    this.searchKeyGen.set(name, (this.searchKeyGen.get(name) ?? 0) + 1);
+    this.searchStoreFailedAt.delete(name);
+    this.searchKeys.set(name, value);
+  }
+
+  /**
+   * The lookup client's key for a host: OpenAlex's for api.openalex.org, whatever Find's switches say (R297 b);
+   * nothing for any other host. Only what is held: the read is `searchKeyReady`'s.
+   */
+  searchKeyForHost(host: string): string | undefined {
+    if (host !== "api.openalex.org") return undefined;
+    return this.searchKeys.get("openalex-api-key") ?? undefined;
+  }
+
+  /** The lookup client's contact e-mail for a host: Crossref's, to api.crossref.org only. */
+  searchEmailForHost(host: string): string | undefined {
+    return searchContactEmail(this.searchSettingsNow, host);
+  }
+
+  private findIndexErrorCount(s: Session): number {
+    // A compaction's note is not an index error (the queue store leaves its notes there too).
+    return s.repo.indexErrors.filter((e) => e.op !== "project.find.compact").length;
+  }
+
+  /**
+   * Whether the index can be trusted for Find and acquire's duplicate check: open, its check after the open has run,
+   * no rebuild running or failed, and no change that could not be indexed since it was last known good.
+   */
+  findIndexReady(s: Session): boolean {
+    return this.findIndexState(s) === "ready";
+  }
+
+  /**
+   * The index as Find and acquire sees it (R247 b): "rebuilding" while a rebuild (or the check after an open) really
+   * runs; "needs-rebuild" when it cannot be trusted and nothing runs: a change could not be indexed since it was last
+   * known good, or a rebuild failed. The index errors carry no project (`repo.indexErrors` holds an operation and an
+   * error only), so they are counted for the whole library.
+   */
+  findIndexState(s: Session): "ready" | "rebuilding" | "needs-rebuild" {
+    if (this.session !== s || !s.index || !s.index.isOpen) return "needs-rebuild";
+    if (s.stampHold.on || s.indexRebuild || s.indexStatus?.state === "rebuilding") return "rebuilding";
+    if (s.indexStatus !== undefined || this.findIndexErrorCount(s) > (s.findIndexErrors ?? 0)) return "needs-rebuild";
+    return "ready";
+  }
+
+  /** Makes the open library's runner (once) and resumes what may run now. */
+  private startFind(s: Session): void {
+    if (s.lib.mode !== "read-write" || !s.index || s.find) return;
+    void readFindScreen(this.deps.appConfigDir).then((v) => {
+      if (this.session === s) this.findCheckEverything = v.checkEverything;
+    });
+    // F12: the e-mail by host follows "Search sources" from the open on (imports' lookups included). OpenAlex's key is
+    // read lazily, by the first request to api.openalex.org (R297 b).
+    void this.readSearchSources();
+    const handle = s.index;
+    // Always the index's live connection: a rebuild swaps it.
+    const index = new Proxy({} as IndexDb, {
+      get: (_t, k) => {
+        const db = handle.db;
+        const v: unknown = Reflect.get(db, k, db);
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(db) : v;
+      },
+    });
+    s.findIndexErrors = this.findIndexErrorCount(s);
+    s.find = createFindRunner({
+      repo: s.repo,
+      index,
+      http: s.http,
+      // Task F12: "Search sources", read anew when each entry's work starts (a save takes effect for the next entry).
+      // No key is read here (R298 g): OpenAlex's is read lazily by its first request, within its own short bound.
+      settings: async () => (await this.readSearchSources()).settings,
+      // Asked by the runner only when Elicit is on and the project's rules allow it.
+      // Read as OpenAlex's is (R304 b): one shared read, bounded from its start; unreadable → the entry goes on without Elicit.
+      elicitKey: async () => (await this.searchKeyWithin("elicit-api-key")).key,
+      checkEverything: () => this.findCheckEverything,
+      onChange: (e) => {
+        if (this.session === s) this.events.publish("find.progress", { projectId: e.projectId, entryId: e.entryId, state: e.state } satisfies FindProgressEvent);
+      },
+      indexReady: () => this.findIndexReady(s),
+      // F15 (R328 f): the pause after a hand-over is the service's, not the runner's.
+      libraryHandOver: {
+        get: () => this.libraryHandOverAt,
+        set: (at) => {
+          this.libraryHandOverAt = at;
+        },
+      },
+      // Error kinds only (never what was typed, never an error's text: the runner's promise).
+      debug: (note) => this.opts.log.info({ note }, "find and acquire"),
+    });
+    this.resumeFind(s);
+  }
+
+  /**
+   * R393 b: the import's debug sink. Only the engine's own notes ("bulk import …": an unexpected error's kind, code and
+   * the program's stack frames, built without the error's message) are logged; other notes that reach the sink (a
+   * lookup's error text) are not, since they may hold a title or an address.
+   */
+  readonly importLog = (note: string): void => {
+    if (note.startsWith("bulk import")) this.opts.log.warn({ note }, "import");
+  };
+
+  /**
+   * Resumes the queue of every unlocked project (or of `projectId`), whatever the index's state (R247 a). R534 c: the
+   * opening's pass over the resting entries is background work `idle()` waits for (a lock or a close ends it).
+   */
+  resumeFind(s: Session, projectId?: string): void {
+    const r = s.find;
+    if (!r || this.startsHeld) return;
+    for (const p of s.repo.listProjects()) if ((projectId === undefined || p.id === projectId) && s.repo.isUnlocked(p.id)) this.track(r.resume(p.id), "find's opening");
+  }
+
+  /**
+   * R312 c (R297 c): an OpenAlex key was saved — in every unlocked project of the open library, the entries waiting for
+   * OpenAlex's spent allowance go on now (the runner's `wakeAllowance`: only those; nothing in flight is aborted).
+   */
+  wakeFindAllowance(): void {
+    const s = this.session;
+    const r = s?.find;
+    if (!s || !r || this.startsHeld) return;
+    for (const p of s.repo.listProjects()) if (s.repo.isUnlocked(p.id)) void r.wakeAllowance(p.id);
+  }
+
+  /**
+   * R326: the researcher's "Search sources" were saved — in every unlocked project of the open library, the entries
+   * resting "switched off" by the settings go on if the settings now allow it (the runner's `wakeSettings`: only those;
+   * nothing in flight is touched). The save does not wait for it.
+   */
+  wakeFindSettings(): void {
+    const s = this.session;
+    const r = s?.find;
+    if (!s || !r || this.startsHeld) return;
+    for (const p of s.repo.listProjects()) if (s.repo.isUnlocked(p.id)) void r.wakeSettings(p.id);
+  }
+
+  /** At an encrypted project's lock, before its key is dropped: nothing more is written for it until `resumeFind`. */
+  stopFind(s: Session, projectId: string): void {
+    s.find?.stop(projectId);
+  }
+
+  /** Stops the runner for good and waits for it (bounded: FIND_STOP_SETTLE_MS); `activate` makes a new one. */
+  /**
+   * FR-749 (R546 2, 3; R247 c): the start of every close of the library, and of the service's stop. At once, the session's
+   * closing signal: an attach or a watched folder's bringing-in that has written nothing yet is cancelled (its lookup's
+   * waits cut short; nothing of it is written), and none of their changes begins; a change in its store turn finishes.
+   * Then Find and acquire stops (its runner lets go of its own lookups and records nothing of them), and the session's
+   * lookup client is stopped: it sends nothing more, for any caller (Bulk Import, Find, whatever holds it). Idempotent.
+   */
+  async beginClosing(s: Session): Promise<void> {
+    s.closing.abort();
+    await this.endFind(s);
+    s.http.stop();
+  }
+
+  private async endFind(s: Session): Promise<void> {
+    const r = s.find;
+    s.find = undefined;
+    await r?.stopAll();
   }
 
   // ---- the media worker --------------------------------------------------------------
@@ -1106,10 +1919,12 @@ export class ServiceState {
     s.workerClient = client;
     proxyQueueFor(s.repo).setWorker(client);
     ocrQueueFor(s.repo).setWorker(client);
-    // During a move nothing is resumed: the library open after it resumes (R106 C1).
-    if (s.lib.mode !== "read-write" || this.moving) return;
+    // Once a move is stopping work for itself nothing is resumed: the library open after it resumes (R106 C1, R513 M1).
+    if (s.lib.mode !== "read-write" || this.startsHeld) return;
     this.resumeWorkerJobs(s);
     for (const p of s.repo.listProjects()) if (s.repo.isUnlocked(p.id)) this.resumeProject(s, p.id);
+    // The transcription lists carry on by themselves (whole channels, R668): each unlocked project's loop starts.
+    for (const p of s.repo.listProjects()) if (s.repo.isUnlocked(p.id)) this.transcriptionList.kick(s, p.id);
   }
 
   /**
@@ -1120,18 +1935,28 @@ export class ServiceState {
    */
   resumeWorkerJobs(s: Session, projectId?: string): void {
     const client = s.workerClient;
-    if (!client || s.lib.mode !== "read-write" || this.moving) return;
+    if (!client || s.lib.mode !== "read-write" || this.startsHeld) return;
     void this.startWork("worker-resume", async (ctl) => {
       // A close abandons the job in hand once its grace period ends (N-5): it stays pending.
       const ac = new AbortController();
-      ctl.interrupt = () => ac.abort(new JobInterruptedError());
+      let interrupted = false;
+      ctl.interrupt = () => {
+        interrupted = true;
+        ac.abort(new JobInterruptedError());
+      };
       await client.resumePending(projectId, {
         shouldStop: () => ctl.stopping,
         signal: ac.signal,
         // A pending transcription runs again with its finish step and is followed like a new one (Task 62).
-        prepare: (rec) => this.transcriptions.rerun(s, rec),
+        prepare: (rec) => {
+          ctl.transcribing = rec.kind === "audio.transcribe"; // the job in hand (R466 I1)
+          return this.transcriptions.rerun(s, rec);
+        },
       });
-      if (ctl.stopping) return (next: Session) => this.resumeWorkerJobs(next, projectId);
+      // Stopped between jobs: carried on in the library open next. Abandoned part-way (a close, a move: R466 I1):
+      // not carried on from here, since the library open next reruns every pending job when its worker is
+      // attached (or, after a refused move, resumeStoppedTranscriptions does), and two reruns at once would race.
+      if (ctl.stopping && !interrupted) return (next: Session) => this.resumeWorkerJobs(next, projectId);
     });
   }
 
@@ -1140,7 +1965,7 @@ export class ServiceState {
    * unlock (`workerJobs`) also its pending worker jobs.
    */
   resumeProject(s: Session, projectId: string, opts: { workerJobs?: boolean } = {}): void {
-    if (!s.workerClient || s.lib.mode !== "read-write" || this.moving) return;
+    if (!s.workerClient || s.lib.mode !== "read-write" || this.startsHeld) return;
     this.track(proxyQueueFor(s.repo).resumePending(projectId), "resuming viewing proxies");
     this.track(ocrQueueFor(s.repo).resumePending(projectId), "resuming OCR");
     if (opts.workerJobs) this.resumeWorkerJobs(s, projectId);
@@ -1159,6 +1984,11 @@ export class ServiceState {
       name: s.lib.name,
       mode: s.lib.mode,
       ...(s.lib.readOnlyReason ? { readOnlyReason: s.lib.readOnlyReason } : {}),
+      ...(s.lib.movedTo?.unfinished ? { moveUnfinishedTo: s.lib.movedTo.newRoot } : {}),
+      // R590 N5: the move's journal at the new place is damaged: the app cannot finish that move.
+      ...(s.lib.movedTo?.unfinished && s.lib.movedTo.journalDamaged ? { moveCannotFinish: true } : {}),
+      // FR-068 (R607 c): the copy of a move that stopped before its old copy was marked: where the library still is.
+      ...(s.lib.staleMoveOf ? { staleMoveOf: s.lib.staleMoveOf } : {}),
       ...(s.lib.lockedBy ? { lockedBy: s.lib.lockedBy } : {}),
       ...(s.indexStatus ? { index: s.indexStatus } : {}),
       integrityWarnings: this.integrityWarnings(s, names),
@@ -1168,6 +1998,11 @@ export class ServiceState {
       // What stands behind `destruction-backups-pending` (R147): which backups still wait to be
       // removed after a destruction, and why the app does not remove them by itself when it does not.
       destructionBackupsPending: this.cachedPendingRemovals,
+      // What stands behind `destruction-old-copies-pending` (R379, R409 d): the sentence that fits, for
+      // each destruction the old copies still holding its files (by the time of the move), and each
+      // old copy with its place from this computer's list — for the researcher's own screen only:
+      // the place is never written into the library, a certificate, an audit entry or an export.
+      destructionOldCopiesPending: this.cachedOldCopies,
       // This computer's own notices (Task 68, R154, R178): kind and time only; shown in the banner area.
       notices: this.cachedNotices,
     };
@@ -1200,16 +2035,54 @@ export class ServiceState {
   private cachedProjectWarnings: Record<string, string[]> = {};
   private cachedBackupFailures: Record<string, BackupFailure> = {};
   private cachedPendingRemovals: Record<string, PendingRemoval[]> = {};
+  private cachedOldCopies: Record<string, DestructionOldCopiesState> = {};
 
-  integrityWarnings(s: Session, names = new Map(s.repo.listProjects().map((p) => [p.id, p.name]))): Array<{ projectId: string; project: string; kind: string; detail: string }> {
+  /**
+   * What the researcher's screen is told of the old copies behind `destruction-old-copies-pending`
+   * (R409 d): each by the date of its move, its place when this computer's list knows it, and
+   * whether the app can still delete it (its offer is open AND this service holds its token).
+   */
+  private async oldCopiesState(s: Session, projectId: string): Promise<DestructionOldCopiesState> {
+    const behind = await oldCopiesBehindWarning(s.repo, projectId).catch(() => ({ destructions: [] as DestructionOldCopiesPending[], unchecked: true, oldCopies: [] }));
+    const move = this.pendingMove();
+    const oldCopies: DestructionOldCopy[] = behind.oldCopies.map((c) => ({
+      ...(c.movedOn ? { movedOn: c.movedOn } : {}),
+      ...(c.place ? { place: c.place } : {}),
+      canDelete: !!c.place && c.offerOpen && !!move && resolvePath(move.oldRoot) === c.place,
+    }));
+    const unchecked = behind.unchecked;
+    return { message: oldCopiesPendingText({ oldCopies, ...(unchecked ? { unchecked: true } : {}) }), destructions: behind.destructions, oldCopies, ...(unchecked ? { unchecked: true as const } : {}) };
+  }
+
+  /** The open library's way into its write queue, for a check that confirms a finding there (FR-420, R469 b). */
+  writeQueueTurn(s: Session): <T>(fn: () => Promise<T>) => Promise<T> {
+    return writeQueueTurn(s.repo);
+  }
+
+  integrityWarnings(
+    s: Session,
+    names = new Map(s.repo.listProjects().map((p) => [p.id, p.name])),
+  ): Array<{ projectId: string; project: string; kind: string; detail: string; state?: IncompleteRollback; keptId?: string; count?: number; place?: string }> {
     return [
       ...s.repo.integrityWarnings.map((w) => ({
         projectId: w.projectId,
         project: w.projectId === "*" ? "library" : (names.get(w.projectId) ?? "a project"),
         kind: w.kind,
         detail: scrubPaths(w.detail, this.roots),
+        // FR-736: an undo not complete says its state (never its paths here: those are for the list only, R503 d).
+        ...(w.rollback ? { state: w.rollback } : {}),
+        // FR-729: kept with the library until dismissed (POST /libraries/recovery-warnings/:id/dismiss).
+        ...(w.keptId ? { keptId: w.keptId } : {}),
       })),
-      ...(s.sessionWarnings ?? []).map((w) => ({ projectId: "*", project: "library", kind: w.kind, detail: scrubPaths(w.detail, this.roots) })),
+      ...(s.sessionWarnings ?? []).map((w) => ({
+        projectId: "*",
+        project: "library",
+        kind: w.kind,
+        detail: scrubPaths(w.detail, this.roots),
+        ...(w.count !== undefined ? { count: w.count } : {}),
+        // The old copy's place, for its sentence on the screen (R583 M5): the researcher's own path, shown as theirs.
+        ...(w.place !== undefined ? { place: w.place } : {}),
+      })),
     ];
   }
 
@@ -1218,16 +2091,21 @@ export class ServiceState {
     const out: Record<string, string[]> = {};
     const failures: Record<string, BackupFailure> = {};
     const waiting: Record<string, PendingRemoval[]> = {};
+    const copies: Record<string, DestructionOldCopiesState> = {};
     for (const p of s.repo.listProjects()) {
       out[p.id] = await projectWarnings(s.repo, p.id).catch(() => []);
       const f = out[p.id]!.includes("backup-failed") ? await backupFailure(s.repo, p.id).catch(() => undefined) : undefined;
       if (f) failures[p.id] = { ...f, reason: scrubPaths(f.reason, this.roots) };
       const w = out[p.id]!.includes("destruction-backups-pending") ? await this.pendingRemovals(s, p.id) : [];
       if (w.length) waiting[p.id] = w;
+      if (out[p.id]!.includes(DESTRUCTION_OLD_COPIES_PENDING_WARNING)) {
+        copies[p.id] = await this.oldCopiesState(s, p.id);
+      }
     }
     this.cachedProjectWarnings = out;
     this.cachedBackupFailures = failures;
     this.cachedPendingRemovals = waiting;
+    this.cachedOldCopies = copies;
     return out;
   }
 
@@ -1244,6 +2122,7 @@ export class ServiceState {
       this.cachedProjectWarnings = {};
       this.cachedBackupFailures = {};
       this.cachedPendingRemovals = {};
+      this.cachedOldCopies = {};
       this.events.publish("library.state", this.libraryState());
       return;
     }
@@ -1260,7 +2139,7 @@ export class ServiceState {
   /** One pass of the backup scheduler: every project whose automatic backup is due is backed up. */
   async runScheduledBackups(onlyProjectId?: string): Promise<BackupRun[]> {
     const s = this.session;
-    if (!s || s.lib.mode !== "read-write" || this.moving || this.shuttingDown) return [];
+    if (!s || s.lib.mode !== "read-write" || this.startsHeld || this.shuttingDown) return [];
     const out: BackupRun[] = [];
     let retried = false;
     for (const p of s.repo.listProjects()) {
@@ -1277,10 +2156,14 @@ export class ServiceState {
         // change what stands behind the warning: the interface is told whenever that is no longer
         // what it was last told.
         if (worked.length || !isDeepStrictEqual(await this.pendingRemovals(s, p.id), this.cachedPendingRemovals[p.id] ?? [])) retried = true;
+        // So may what stands behind `destruction-old-copies-pending` (R379: an old copy deleted by hand, a list read again).
+        const copies = await oldCopiesAwaitingDeletion(s.repo, p.id).catch((): DestructionOldCopiesPending[] => []);
+        if (!isDeepStrictEqual(copies, this.cachedOldCopies[p.id]?.destructions ?? [])) retried = true;
       }
       if (p.backups?.automatic === false) continue;
       try {
-        const r = await backupIfDue(s.repo, p.id, this.opts.now());
+        // R551 I2: a close that begins meanwhile cancels it: nothing made, nothing recorded (it could not run now).
+        const r = await backupIfDue(s.repo, p.id, this.opts.now(), { signal: s.closing.signal });
         out.push({ projectId: p.id, ok: true, backedUp: r !== null });
         if (r) this.events.publish("job.progress", { kind: "backup", projectId: p.id, ok: true });
       } catch (err) {
@@ -1311,11 +2194,219 @@ export class ServiceState {
     this.backupTimer = undefined;
   }
 
+  // ---- "Look up again" (decision 31 (c); R566 3, 4, 5; R577 i, iv) --------------------------
+
+  /**
+   * Starts the automatic pass as registered work of the session (`idle()` waits for it, a move's quiesce drains it): at
+   * the opening, at an unlock, and on the quiet timer. One pass at a time: asked for while one runs, another runs once
+   * that one has ended (so an unlock during a pass is not missed). Read-write libraries only.
+   */
+  startLookUpAgain(projectIds?: readonly string[]): void {
+    const s = this.session;
+    if (!s || s.lib.mode !== "read-write" || this.startsHeld || this.shuttingDown || s.closing.signal.aborted) return;
+    if (this.lookUpPass) {
+      // R600 m6: asked for while a pass runs — a timer tick is dropped (that pass is taking what is due); an unlock's
+      // project is taken by a pass of its own entries only, once this pass has ended.
+      for (const p of projectIds ?? []) this.lookUpPassFor.add(p);
+      return;
+    }
+    this.lookUpPass = this.startWork("lookup-again", async (ctl) => {
+      try {
+        await s.holdsCarried; // R600 I1: the holds carried over the opening first
+        await this.runLookUpAgain(ctl, projectIds);
+        while (this.lookUpPassFor.size && !ctl.stopping) {
+          const next = [...this.lookUpPassFor];
+          this.lookUpPassFor.clear();
+          await this.runLookUpAgain(ctl, next);
+        }
+      } finally {
+        this.lookUpPass = undefined;
+        this.lookUpPassFor.clear();
+      }
+    });
+  }
+
+  /**
+   * Decision 31 (c), R600 I1 (R411, choice 31c-3): the session's lookup client keeps a service's hold in memory only, so
+   * at an opening (and at an unlock, for that project) the hold is carried over from the entries: for each service, the
+   * latest time kept (the library's `keptNotBefore`: a wrong clock's time is not kept) among the readable projects'
+   * not-yet-answered asked-to-wait lookups that is still ahead; the client holds that service's host until then (capped
+   * at its longest hold; a hold it already has is never shortened). A project that cannot be read is skipped.
+   */
+  async carryLookUpHolds(s: Session, projectIds?: readonly string[]): Promise<void> {
+    if (s.lib.mode !== "read-write" || !s.bulk) return;
+    const now = this.opts.now().getTime();
+    const latest = new Map<string, number>();
+    for (const p of projectIds ?? s.repo.listProjects().map((x) => x.id)) {
+      if (!s.repo.isUnlocked(p)) continue;
+      let items: Awaited<ReturnType<BulkImport["listProjectReview"]>>["items"];
+      try {
+        items = (await s.bulk.listProjectReview(p)).items;
+      } catch (err) {
+        this.opts.log.warn({ err: this.describe(err) }, "looking up again: the review queue could not be read");
+        continue;
+      }
+      for (const e of items) {
+        for (const l of e.leftOut ?? []) {
+          // Asked to wait (not failed outright) and not answered ("found", "nothing").
+          if (l.why === "failed" || l.outcome === "found" || l.outcome === "nothing") continue;
+          const t = keptNotBefore(l, now);
+          if (t === undefined || t <= now) continue;
+          for (const svc of l.services) latest.set(svc, Math.max(latest.get(svc) ?? 0, t));
+        }
+      }
+    }
+    for (const [svc, t] of latest) {
+      const host = (PROVIDER_HOSTS as Record<string, string>)[svc];
+      if (host) s.http.holdUntil(host, t);
+    }
+  }
+
+  /**
+   * One automatic pass (R566 3): for each unlocked project of the open read-write library, the entries `dueLookUps`
+   * lists (oldest first), each looked up again by the library's `lookUpAgain` — strictly one after another, at most
+   * LOOK_UP_AGAIN_PASS_MAX entries in all. It stops at once when the library begins to close, when a move holds work
+   * back or asks the work to stop, or when another library is open. A service that asks to wait again is held by the
+   * session's lookup client, and `lookUpAgain` leaves a held service out without sending (R411), so the rest of the pass
+   * sends it nothing. A lookup that failed outright is never due (R577 iv): only the researcher's act asks it. Returns
+   * how many entries it took.
+   */
+  async runLookUpAgain(ctl: WorkControl = { stopping: false }, projectIds?: readonly string[]): Promise<number> {
+    const s = this.session;
+    let taken = 0;
+    const stop = () => ctl.stopping || this.startsHeld || this.shuttingDown || s?.closing.signal.aborted === true || this.session !== s;
+    if (!s || s.lib.mode !== "read-write" || stop()) return taken;
+    for (const p of s.repo.listProjects().filter((x) => !projectIds || projectIds.includes(x.id))) {
+      if (stop()) return taken;
+      // A locked project waits for its unlock (R566 4): nothing of it is read or asked.
+      if (!s.repo.isUnlocked(p.id)) continue;
+      let due: Awaited<ReturnType<typeof dueLookUps>>;
+      try {
+        due = await dueLookUps(s.repo, p.id, this.opts.now());
+      } catch (err) {
+        this.opts.log.warn({ err: this.describe(err) }, "looking up again: the review queue could not be read");
+        continue;
+      }
+      // R608 n3: while the client holds a service, the entries' lookups are read once for the project, and an entry whose
+      // every due lookup's every service is held is skipped without being taken (no queue read, nothing counted).
+      const held = due.length ? await this.heldEntries(s, p.id) : undefined;
+      for (const d of due) {
+        if (taken >= LOOK_UP_AGAIN_PASS_MAX || stop()) return taken;
+        if (held?.(d.entryId)) continue;
+        let r: LookUpAgainResult;
+        try {
+          r = await this.lookUpInTurn(p.id, d.entryId, () => lookUpAgain(s.repo, s.http, p.id, d.entryId, { by: "automatic", closing: s.closing.signal, now: this.opts.now() }));
+        } catch (err) {
+          // A refusal by the project's rules (audited by the library) or a failure of this one entry: the next goes on.
+          this.opts.log.warn({ err: this.describe(err) }, "looking up again: an entry was not looked up");
+          continue;
+        }
+        // R600 m6: the bound counts only the entries for which a request LEFT — not one every service of which is held,
+        // nor one the rules no longer allow, nor one under way (R585 3: nothing sent, nothing written).
+        if (r.done) {
+          if (r.sent > 0) taken++;
+          continue;
+        }
+        // The library began to close (or another opened): nothing more is sent or written.
+        if (r.why === "closing" || r.why === "cancelled" || r.why === "read-only") return taken;
+        // Locked meanwhile: the rest of this project waits for its unlock.
+        if (r.why === "locked") break;
+      }
+    }
+    return taken;
+  }
+
+  /**
+   * R608 n3: when the session's lookup client holds some service, whether the pass skips an entry of this project: every
+   * service of every one of its due lookups is held (the one rule the queue's `lookUp` applies, `lookupHeldUntil`). The
+   * project's entries are read once for the whole pass of it, not once per entry. The due lookups are taken as the
+   * asked-to-wait lookups with no outcome (the only ones the pass may take): when each of those waits for a hold, the
+   * engine would answer "not due". Undefined when no service is held, or the entries cannot be read (nothing is skipped).
+   */
+  private async heldEntries(s: Session, projectId: string): Promise<((entryId: string) => boolean) | undefined> {
+    if (!s.bulk || !Object.values(PROVIDER_HOSTS).some((h) => s.http.heldUntil(h) !== undefined)) return undefined;
+    let items: ListedReviewEntry[];
+    try {
+      items = (await s.bulk.listProjectReview(projectId)).items;
+    } catch {
+      return undefined;
+    }
+    const held = heldBy(s.http);
+    const skipped = new Set(
+      items
+        .filter((e) => {
+          const due = (e.leftOut ?? []).filter((l) => l.why !== "failed" && !l.outcome);
+          return due.length > 0 && due.every((l) => lookupHeldUntil(l, held) !== undefined);
+        })
+        .map((e) => e.id),
+    );
+    return (entryId) => skipped.has(entryId);
+  }
+
+  /**
+   * The researcher's "Look up again" (the route): takes its turn with the automatic pass's entries. R585 (3), R592: while
+   * a look-up of the SAME entry runs (the pass's, or an earlier press), it does not wait for its turn: it answers at once
+   * that one is under way — nothing audited, nothing sent, nothing written (the library's own refusal, by its name).
+   */
+  async lookUpAgainByHand(s: Session, projectId: string, entryId: string): Promise<LookUpAgainResult> {
+    await s.holdsCarried;
+    // R600 m1: a press already waiting for its turn counts as under way from the moment it was queued.
+    const key = lookUpKey(projectId, entryId);
+    if (this.lookUpRunning.has(key) || this.lookUpPressed.has(key)) return { done: false, why: "under-way" };
+    this.lookUpPressed.add(key);
+    try {
+      return await this.lookUpInTurn(projectId, entryId, () => lookUpAgain(s.repo, s.http, projectId, entryId, { by: "researcher", closing: s.closing.signal, now: this.opts.now() }));
+    } finally {
+      this.lookUpPressed.delete(key);
+    }
+  }
+
+  /** The service's clock (the entries' times and the pass's "now"). */
+  now(): Date {
+    return this.opts.now();
+  }
+
+  /**
+   * One look-up at a time (the pass's entries and the researcher's presses take turns): two look-ups of one entry at
+   * once would both send (the engine report's §9 item 6). The entry whose look-up runs now is known (`lookUpRunning`).
+   */
+  private lookUpInTurn<T>(projectId: string, entryId: string, fn: () => Promise<T>): Promise<T> {
+    const key = lookUpKey(projectId, entryId);
+    const go = async () => {
+      this.lookUpRunning.add(key);
+      try {
+        return await fn();
+      } finally {
+        this.lookUpRunning.delete(key);
+        // R600 I2 (R30, R50): locked while the look-up was in the air — its late answer was kept as sensitive after the
+        // lock route's purge: nothing looked up for an encrypted project stays in memory once it is locked.
+        const s = this.session;
+        if (s) forgetSensitiveIfLocked(s.repo, s.http, projectId);
+      }
+    };
+    const run = this.lookUpTurn.then(go, go);
+    this.lookUpTurn = run.catch(() => {});
+    return run;
+  }
+
+  private startLookUpAgainTimer(): void {
+    this.stopLookUpAgainTimer();
+    const t = setInterval(() => this.startLookUpAgain(), this.opts.lookUpAgainCheckMs ?? LOOK_UP_AGAIN_CHECK_MS);
+    t.unref?.();
+    this.lookUpTimer = t;
+  }
+
+  stopLookUpAgainTimer(): void {
+    if (this.lookUpTimer) clearInterval(this.lookUpTimer);
+    this.lookUpTimer = undefined;
+  }
+
   // ---- shutdown --------------------------------------------------------------------------
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     await this.closeLibrary();
+    this.keepAwake.stop();
     const w = this.worker ?? (await this.workerStarting?.catch(() => undefined));
     this.worker = undefined;
     await w?.stop().catch(() => {});

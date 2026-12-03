@@ -7,7 +7,8 @@
  *  - starts the service as its `start` script does (`node --max-old-space-size=512 --import tsx
  *    src/main.ts`), with a fresh random token written on its standard input as one line (R98: never
  *    in its environment or command line; standard input is left open), port 0, NODE_ENV=test,
- *    AO_CONFIG_DIR in the temporary folder, the recorded lookup answers (AO_LOOKUP_FIXTURES, honoured only in test mode) and the
+ *    AO_CONFIG_DIR in the temporary folder, the recorded lookup answers (AO_LOOKUP_FIXTURES, honoured only in test mode), 500 GB
+ *    of free space for the download runs (AO_TEST_FREE_BYTES, honoured only in test mode) and the
  *    fake yt-dlp / gallery-dl named in AO_YTDLP_BIN / AO_GALLERYDL_BIN (the worker would otherwise
  *    run the real gallery-dl from its venv) and first on PATH; it waits for
  *    `AO_SERVICE_READY port=<n>`. The service starts the real media worker itself when a library
@@ -19,7 +20,10 @@
  *    relaunch of the app), with a new port and token that the page is handed on its next load;
  *  - with `test.use({ fakeControl: true })`, `app.fakes` tells the fake downloaders what to answer
  *    (a synthetic profile, a held download) and speech recognition is a fake inside the real worker
- *    (FakeControl).
+ *    (FakeControl);
+ *  - `app.grantFolder(dir)` approves a folder for watching as the desktop shell does (a grant line on the
+ *    service's open standard input, R207); with `test.use({ shellStub: true })` the page believes it runs in the
+ *    shell, whose folder chooser is `app.chooser` (ShellChooser; see the end of this file).
  *
  * Per test, `page`: the built UI (packages/ui/dist) under the desktop shell's own origin,
  * http://tauri.localhost, answered from disk by Playwright (pushState paths fall back to index.html),
@@ -39,10 +43,11 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, extname, join, resolve, sep } from "node:path";
+import { basename, delimiter, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type Page, type Request } from "@playwright/test";
 import { FAKE_SPEECH, FAKE_TOOLS, LIBRARY_DIR, LOOKUP_FIXTURES, SERVICE_DIR, UI_DIST } from "./paths.js";
+import { QUIET_SETTLE_MS, QUIET_WAIT_MS, stillOutMessage } from "./quiet.js";
 
 /** The desktop shell's origin (apps/library-service/src/auth.ts SHELL_ORIGINS): the page is served here. */
 export const APP_ORIGIN = "http://tauri.localhost";
@@ -81,6 +86,15 @@ export interface AppHarness {
   onRestart(listener: () => Promise<void>): void;
   /** What the fake tools answer: only in a test that sets `test.use({ fakeControl: true })`, else undefined. */
   fakes: FakeControl | undefined;
+  /**
+   * Approves `dir` for watching exactly as the desktop shell does after its folder chooser closes (Task W10; R207,
+   * W6): one grant line, `{"type":"folder-grant","id":<32 hex>,"path":<absolute>}\n`, written on the running
+   * service's open standard input (the pipe that carried the token, kept open for the service's life). Returns the
+   * grant id, which is all the page is ever given. No route, variable or file of the service is involved.
+   */
+  grantFolder(dir: string): Promise<string>;
+  /** The stand-in for the shell's folder chooser: only in a test that sets `test.use({ shellStub: true })`, else undefined. */
+  chooser: ShellChooser | undefined;
 }
 
 /** The fake downloaders the worker runs. */
@@ -94,13 +108,28 @@ export type FakeTool = "yt-dlp" | "gallery-dl";
  * PYTHONPATH (through AO_WORKER_BIN, as the packaged app names its worker).
  */
 export interface FakeControl {
-  /** The synthetic profile the fake downloaders list and download (their FAKE_PROFILE_FILE); read at every run, so it can change between captures. */
+  /** The synthetic profile the fake downloaders list and download (their FAKE_PROFILE_FILE), or a list of them for fake yt-dlp (two channels at once); read at every run, so it can change between captures. */
   setProfile(profile: unknown): Promise<void>;
-  /** From now on every run of `tool` (but `--version`) waits before it starts, until `release(tool)`: a capture that is still running for as long as the test needs. */
-  hold(tool: FakeTool): Promise<void>;
+  /**
+   * From now on every run of `tool` (but `--version`) waits before it starts, until `release(tool)`: a capture that is
+   * still running for as long as the test needs. With `match`, only a run one of whose arguments contains it waits (one
+   * video of a channel, say), and every other run goes on.
+   */
+  hold(tool: FakeTool, match?: string): Promise<void>;
   release(tool: FakeTool): Promise<void>;
-  /** Runs of `tool` waiting at the hold now. */
+  /**
+   * Runs of `tool` waiting at the hold now: only those whose process is alive. A run waiting at the hold when
+   * `app.restart()` stopped the service leaves its marker behind; it is not counted (R697 M-c).
+   */
   held(tool: FakeTool): number;
+  /**
+   * From now on the fake speech recognition waits before it answers (each transcription stays running), until
+   * `releaseSpeech()`; it holds the transcriptions of a service started after a restart too, for as long as the hold is on.
+   */
+  holdSpeech(): Promise<void>;
+  releaseSpeech(): Promise<void>;
+  /** Transcriptions waiting at the speech hold now, in a worker that is alive. */
+  heldSpeech(): number;
   /** The arguments of every run of `tool` so far, oldest first. */
   runs(tool: FakeTool): string[][];
   /**
@@ -132,6 +161,9 @@ const CONTENT_TYPES: Record<string, string> = {
   ".otf": "font/otf",
   ".txt": "text/plain; charset=utf-8",
   ".wasm": "application/wasm",
+  // pdf.js's bundled data (Task R6, dist/pdfjs/): read with fetch as bytes, whatever their type.
+  ".bcmap": "application/octet-stream",
+  ".pfb": "application/x-font-type1",
 };
 
 /** The file in packages/ui/dist that answers `pathname`: a file when there is one, else index.html for an app path. */
@@ -263,7 +295,7 @@ function fakeWrapper(tool: FakeTool, control: string): string {
   return [
     "#!/usr/bin/env node",
     '"use strict";',
-    'const { appendFileSync, existsSync, rmSync, writeFileSync } = require("node:fs");',
+    'const { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } = require("node:fs");',
     'const { spawnSync } = require("node:child_process");',
     `const CONTROL = ${JSON.stringify(control)};`,
     `const TOOL = ${JSON.stringify(join(FAKE_TOOLS, tool))};`,
@@ -277,11 +309,21 @@ function fakeWrapper(tool: FakeTool, control: string): string {
     "  process.exit(r.status ?? 1);",
     "};",
     'const hold = CONTROL + "/hold-" + NAME;',
-    'if (!args.includes("--version") && existsSync(hold)) {',
+    "// The hold file holds what an argument must contain for this run to wait; empty, every run waits.",
+    "const holding = () => {",
+    "  let match;",
+    "  try {",
+    '    match = readFileSync(hold, "utf8");',
+    "  } catch {",
+    "    return false;",
+    "  }",
+    '  return match === "" || args.some((a) => a.includes(match));',
+    "};",
+    'if (!args.includes("--version") && holding()) {',
     '  const marker = CONTROL + "/held-" + NAME + "-" + process.pid;',
     "  writeFileSync(marker, JSON.stringify(args));",
     "  const timer = setInterval(() => {",
-    "    if (existsSync(hold)) return;",
+    "    if (holding()) return;",
     "    clearInterval(timer);",
     "    rmSync(marker, { force: true });",
     "    run();",
@@ -291,12 +333,25 @@ function fakeWrapper(tool: FakeTool, control: string): string {
   ].join("\n");
 }
 
+/**
+ * The hold markers in `dir` named `<prefix><pid>[-…]` whose process is still running. A marker of a process that is gone
+ * (a held run the restart killed) is not counted, so nothing that polls `held` after a restart passes on a stale marker.
+ */
+export function liveMarkers(dir: string, prefix: string): number {
+  return readdirSync(dir).filter((n) => {
+    if (!n.startsWith(prefix)) return false;
+    const pid = Number(n.slice(prefix.length).split("-")[0]);
+    return Number.isInteger(pid) && pid > 0 && running(pid);
+  }).length;
+}
+
 /** A `fakeControl` test's wrappers and its FakeControl (see FakeControl). */
 async function fakeControlFor(root: string): Promise<{ env: Record<string, string>; control: FakeControl }> {
   const dir = join(root, "fake-control");
   const bin = join(dir, "bin");
   await mkdir(bin, { recursive: true });
-  const env: Record<string, string> = { AO_WORKER_BIN: join(FAKE_SPEECH, "ao-worker") };
+  // AO_FAKE_SPEECH_CONTROL: where the fake speech recognition looks for its hold (the worker is given the AO_ variables).
+  const env: Record<string, string> = { AO_WORKER_BIN: join(FAKE_SPEECH, "ao-worker"), AO_FAKE_SPEECH_CONTROL: dir };
   for (const tool of ["yt-dlp", "gallery-dl"] as const) {
     const file = join(bin, tool);
     await writeFile(file, fakeWrapper(tool, dir), { mode: 0o755 });
@@ -304,9 +359,12 @@ async function fakeControlFor(root: string): Promise<{ env: Record<string, strin
   }
   const control: FakeControl = {
     setProfile: (profile) => writeFile(join(dir, "profile.json"), JSON.stringify(profile)),
-    hold: (tool) => writeFile(join(dir, `hold-${tool}`), ""),
+    hold: (tool, match) => writeFile(join(dir, `hold-${tool}`), match ?? ""),
     release: (tool) => rm(join(dir, `hold-${tool}`), { force: true }),
-    held: (tool) => readdirSync(dir).filter((n) => n.startsWith(`held-${tool}-`)).length,
+    held: (tool) => liveMarkers(dir, `held-${tool}-`),
+    holdSpeech: () => writeFile(join(dir, "hold-speech"), ""),
+    releaseSpeech: () => rm(join(dir, "hold-speech"), { force: true }),
+    heldSpeech: () => liveMarkers(dir, "held-speech-"),
     runs: (tool) => {
       const file = join(dir, `runs-${tool}.jsonl`);
       return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]) : [];
@@ -365,6 +423,8 @@ export async function startService(root: string, opts: StartOptions = {}): Promi
   const token = randomBytes(32).toString("hex");
   const env = serviceEnv({
     NODE_ENV: "test",
+    // Test-only (honoured only under NODE_ENV=test): the download runs see 500 GB free, so no scenario depends on this machine's disk (R687 D).
+    AO_TEST_FREE_BYTES: "500000000000",
     AO_SERVICE_PORT: "0",
     AO_CONFIG_DIR: join(root, "config"),
     AO_TOOLS_DIR: join(root, "tools"),
@@ -372,7 +432,7 @@ export async function startService(root: string, opts: StartOptions = {}): Promi
     AO_LOOKUP_FIXTURES: LOOKUP_FIXTURES,
     ...opts.env,
   });
-  const [cmd, ...args] = opts.command ?? [process.execPath, "--max-old-space-size=512", "--import", "tsx", "src/main.ts"];
+  const [cmd, ...args] = opts.command ?? [process.execPath, "--max-old-space-size=512", "scripts/dev.mjs"]; // 16 file threads, as the product runs (R233 M10)
   const child = spawn(cmd!, args, { cwd: SERVICE_DIR, env, stdio: ["pipe", "pipe", "pipe"] });
   opts.onSpawn?.(child);
   // The token is handed over on standard input, as the desktop shell will (R98). The pipe stays open;
@@ -439,11 +499,19 @@ async function stopService(child: ChildProcess): Promise<string[]> {
   return problems;
 }
 
-export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl: boolean }>({
+export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl: boolean; shellStub: boolean; serviceEnv: Record<string, string> }>({
   /** `test.use({ fakeControl: true })`: the test tells the fakes what to answer (app.fakes, FakeControl). */
   fakeControl: [false, { option: true }],
+  /** `test.use({ shellStub: true })`: the page believes it runs in the desktop app, whose folder chooser is `app.chooser` (ShellChooser). */
+  shellStub: [false, { option: true }],
+  /**
+   * Task Z11: more environment for every service this test starts (a restart included), on top of the harness's own,
+   * e.g. the test-only switches AO_SECRETS and AO_ZOTERO_API_ORIGIN (honoured only under
+   * NODE_ENV=test, which the harness sets). A spec may override it with a fixture that depends on its own (a stand-in's port).
+   */
+  serviceEnv: [{}, { option: true }],
 
-  app: async ({ fakeControl }, use, testInfo) => {
+  app: async ({ fakeControl, shellStub, serviceEnv }, use, testInfo) => {
     const root = await mkdtemp(join(tmpdir(), "ao-e2e-"));
     const configDir = join(root, "config");
     const librariesDir = join(root, "libraries");
@@ -454,7 +522,7 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
     const restartListeners: Array<() => Promise<void>> = [];
     const spawned = new SpawnedServices();
     let fakes: Awaited<ReturnType<typeof fakeControlFor>> | undefined;
-    const start = () => startService(root, { onSpawn: (c) => spawned.track(c), ...(fakes ? { env: fakes.env } : {}) });
+    const start = () => startService(root, { onSpawn: (c) => spawned.track(c), ...(fakes || Object.keys(serviceEnv).length ? { env: { ...fakes?.env, ...serviceEnv } } : {}) });
     try {
       await Promise.all([configDir, librariesDir, join(root, "tools"), join(root, "models")].map((d) => mkdir(d, { recursive: true })));
       if (fakeControl) fakes = await fakeControlFor(root);
@@ -501,7 +569,10 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
         },
         onRestart: (listener) => void restartListeners.push(listener),
         fakes: fakes?.control,
+        grantFolder: (dir) => writeGrantLine(svc, dir),
+        chooser: undefined,
       };
+      if (shellStub) harness.chooser = shellChooserFor(harness);
       await use(harness);
     } finally {
       try {
@@ -528,8 +599,9 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
     { auto: true },
   ],
 
-  page: async ({ page, app, blocked, browserName }, use) => {
+  page: async ({ page, app, blocked, browserName, shellStub }, use) => {
     const context = page.context();
+    if (shellStub) await installShellStub(page, app.chooser!);
     // Read at each request: a restart moves the service to another port (and the old one is refused).
     const service = () => new URL(app.baseUrl).host;
     // Chromium's Local Network Access treats a page Playwright answers itself as public, so its
@@ -579,10 +651,66 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
       },
       { origin: APP_ORIGIN },
     );
+    // FR-750 (R579): the page's requests to the service still in the air (the event stream, which never ends, aside),
+    // so that a screen is not opened by its address while the page before is still reading (`gotoWhenQuiet`).
+    const out = new Set<Request>();
+    /**
+     * A new document was asked for: once it is in the page, every request the page before still had out is gone
+     * (Chromium may not report their end). That holds also for requests the page before sent AFTER the new document was
+     * asked for and before it was in the page (R614: a screen between two of its reads) — the new document has sent
+     * nothing of its own yet at that moment, so all that is out then is the old page's.
+     */
+    let loading = false;
+    const settled = (r: Request) => void out.delete(r);
+    page.on("request", (r) => {
+      if (r.isNavigationRequest() && r.frame() === page.mainFrame()) loading = true;
+      const u = new URL(r.url());
+      if (u.host === service() && u.pathname !== "/events") out.add(r);
+    });
+    page.on("requestfinished", settled);
+    page.on("requestfailed", settled);
+    page.on("framenavigated", (f) => {
+      if (f !== page.mainFrame() || !loading) return;
+      out.clear();
+      loading = false;
+    });
+    inFlight.set(page, out);
     await page.goto(`${APP_ORIGIN}/`);
     await use(page);
   },
 });
+
+/** Per page, its requests to the service still in the air (the event stream aside); filled by the `page` fixture. */
+const inFlight = new WeakMap<Page, Set<Request>>();
+
+/**
+ * FR-750 (R579): opens `url` once the page before has no request to the service in the air — the true state of a page
+ * that has finished reading. Loading a new page while the one before still had requests out made WebKit fail the new
+ * page's first requests at once ("WebKit encountered an internal error"); no scenario is about that.
+ */
+export async function gotoWhenQuiet(page: Page, url: string): Promise<void> {
+  const out = inFlight.get(page);
+  if (out) {
+    try {
+      // R614: quiet means nothing out now AND nothing out a moment later — a screen between two of its reads (the list
+      // answered, the reads that depend on it not yet sent) has nothing out for a few milliseconds and is not quiet.
+      await expect
+        .poll(
+          async () => {
+            if (out.size > 0) return out.size;
+            await page.waitForTimeout(QUIET_SETTLE_MS);
+            return out.size;
+          },
+          { timeout: QUIET_WAIT_MS },
+        )
+        .toBe(0);
+    } catch {
+      // R586 M4: which requests were still out, by method and path (never a query).
+      throw new Error(stillOutMessage([...out].map((r) => ({ method: r.method(), url: r.url() }))));
+    }
+  }
+  await page.goto(url);
+}
 
 /**
  * Rules of a project without identifiable data and without online lookups: the default rules
@@ -608,7 +736,7 @@ export async function libraryWithProject(
   const encryption = o.passphrase ? { enabled: true, passphrase: o.passphrase } : { enabled: false };
   const created = await app.api<{ project: { id: string; folder: string } }>("POST", "/projects", { name: o.project, governanceYaml: o.governanceYaml ?? OPEN_RULES, encryption });
   expect(created.status, JSON.stringify(created.body)).toBe(200);
-  await page.goto(`${APP_ORIGIN}/?project=${encodeURIComponent(created.body.project.id)}`);
+  await gotoWhenQuiet(page, `${APP_ORIGIN}/?project=${encodeURIComponent(created.body.project.id)}`);
   await expect(page.getByRole("heading", { level: 1, name: o.library })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Projects" }).getByRole("button", { name: o.project })).toHaveAttribute("aria-current", "true");
   return { libraryPath, projectId: created.body.project.id, projectFolder: created.body.project.folder };
@@ -716,6 +844,96 @@ export function decryptStoredFile(app: AppHarness, o: { projectRoot: string; fil
   const env = { ...process.env, AO_E2E_DECRYPT: JSON.stringify({ keyFile: join(o.projectRoot, "keys", "project-key.json"), passphrase: o.passphrase, file: o.file, output: o.output }) };
   const r = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { cwd: LIBRARY_DIR, env, encoding: "utf8", timeout: 60_000 });
   if (r.status !== 0) throw new Error(`Decrypting a stored file failed (status ${r.status}): ${r.stderr}`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Watched folders (Task W10; R207, W6): the shell's grant line, and a stand-in for the shell's folder chooser.
+
+/**
+ * The stand-in for the desktop shell's folder chooser (`pick_watch_folder`), in a test that sets
+ * `test.use({ shellStub: true })`. The test says beforehand what the person picks; when the page opens the chooser,
+ * the harness writes the grant line for that folder (`app.grantFolder`, as the shell does once its chooser closes)
+ * and the page receives only `{ grantId, name }` — the folder's last name, never its path.
+ */
+export interface ShellChooser {
+  /** What the next opening of the chooser picks: `dir` (absolute), or null for "Cancel". Used once; after it the chooser is cancelled. */
+  willPick(dir: string | null): void;
+  /** The title the page gave each opening of the chooser, oldest first. */
+  readonly titles: string[];
+  /** The grant ids handed to the page, oldest first. */
+  readonly grants: string[];
+}
+
+/** One grant line on the running service's standard input, byte for byte as the shell writes it (grant.rs `grant_line`). */
+async function writeGrantLine(svc: { child: ChildProcess } | undefined, dir: string): Promise<string> {
+  if (!svc) throw new Error("No service is running to hand a folder to.");
+  if (!isAbsolute(dir)) throw new Error("A grant names an absolute folder, as the shell's chooser gives it.");
+  const stdin = svc.child.stdin!;
+  if (stdin.destroyed || stdin.writableEnded) throw new Error("The service's standard input is closed.");
+  const id = randomBytes(16).toString("hex");
+  const line = `${JSON.stringify({ type: "folder-grant", id, path: dir })}\n`;
+  await new Promise<void>((done, fail) => stdin.write(line, (err) => (err ? fail(err) : done())));
+  return id;
+}
+
+function shellChooserFor(app: AppHarness): ShellChooser & { pick(title: string): Promise<{ grantId: string; name: string } | null> } {
+  let next: string | null = null;
+  const titles: string[] = [];
+  const grants: string[] = [];
+  return {
+    willPick: (dir) => void (next = dir),
+    titles,
+    grants,
+    async pick(title) {
+      titles.push(String(title));
+      const dir = next;
+      next = null;
+      if (dir === null) return null;
+      const grantId = await app.grantFolder(dir);
+      grants.push(grantId);
+      return { grantId, name: basename(dir) };
+    },
+  };
+}
+
+/**
+ * Makes this test's page believe it runs in the desktop shell, before any app code: `isTauri`, and a
+ * `__TAURI_INTERNALS__.invoke` that answers ONLY `pick_watch_folder` (through `app.chooser`) and refuses every other
+ * command as the shell refuses one it does not know. The stand-in is set up in the app's own top-level document
+ * only. The page's channel to the harness (`__aoShellStubPick`, a Playwright binding) is visible in every frame, as
+ * bindings are, but it ANSWERS only a call from the page's main frame at the app's origin: from any other frame it
+ * refuses, opens no chooser and writes no grant. A test without `shellStub` never reaches here, so its page is a
+ * plain browser.
+ */
+async function installShellStub(page: Page, chooser: ShellChooser): Promise<void> {
+  const context = page.context();
+  await context.exposeBinding("__aoShellStubPick", (source, title: unknown) => {
+    let origin = "";
+    try {
+      origin = new URL(source.frame.url()).origin;
+    } catch {
+      origin = "";
+    }
+    if (source.frame !== source.page.mainFrame() || origin !== APP_ORIGIN) throw new Error("Command pick_watch_folder not found");
+    return (chooser as ReturnType<typeof shellChooserFor>).pick(String(title ?? ""));
+  });
+  await context.addInitScript(
+    ({ origin }) => {
+      if (window !== window.top || window.location.origin !== origin) return;
+      const w = window as unknown as Record<string, unknown> & { __aoShellStubPick: (title: string) => Promise<unknown> };
+      let callbacks = 0;
+      w.isTauri = true;
+      w.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args?: { title?: unknown }) => {
+          if (cmd === "pick_watch_folder") return w.__aoShellStubPick(String(args?.title ?? ""));
+          throw `Command ${cmd} not found`;
+        },
+        transformCallback: () => ++callbacks,
+        unregisterCallback: () => {},
+      };
+    },
+    { origin: APP_ORIGIN },
+  );
 }
 
 export { expect, type Page };

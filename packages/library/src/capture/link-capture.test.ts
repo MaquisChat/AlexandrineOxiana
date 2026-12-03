@@ -150,6 +150,11 @@ describe("stripSnapshot", () => {
     });
     expect(s).toEqual({ id: "x", title: "t", nested: { ok: 1, list: [{ keep: 2 }] } });
   });
+
+  it("an address in the metadata that cannot be decoded is kept without its query; the rest is stripped as usual (R379, WB1 I4)", () => {
+    const s = stripSnapshot({ uploader_url: "https://www.tiktok.com/@%ZZ?x=1", channel_url: "https://www.youtube.com/@%E0%A4%A", webpage_url: "https://www.tiktok.com/@%ZZ/video/123", title: "t" });
+    expect(s).toEqual({ uploader_url: "https://www.tiktok.com/@%ZZ", channel_url: "https://www.youtube.com/@%E0%A4%A", webpage_url: "https://www.tiktok.com/@%ZZ/video/123", title: "t" });
+  });
 });
 
 describe("captureUrl", () => {
@@ -272,7 +277,8 @@ describe("captureUrl", () => {
     const p = await project();
     process.env.FAKE_TOOL_MODE = "login";
     const out = await capture.captureUrl(p.id, YT, { transcribe: false });
-    expect(out).toEqual({ url: YT, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE });
+    // The stand-in gives the platform's own words as the worker does (R674 B), cut where yt-dlp speaks.
+    expect(out).toEqual({ url: YT, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE, platformReason: "Sign in to confirm you're not a bot." });
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
@@ -473,6 +479,10 @@ describe("with the real Python media worker", () => {
       await chmod(join(bin, "yt-dlp"), 0o755);
     };
     await wrap("ok");
+    // The better qualities need the video tools: a fake ffmpeg first on PATH, so the worker finds one
+    // on any machine (the fake yt-dlp never calls it).
+    await writeFile(join(bin, "ffmpeg"), "#!/bin/sh\nexit 0\n");
+    await chmod(join(bin, "ffmpeg"), 0o755);
     const w = await startWorker({ env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, AO_MODELS_DIR: join(tmp, "models"), AO_TOOLS_DIR: join(tmp, "tools") } });
     closers.push(() => w.stop());
     const real = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 20 }), index: handle });
@@ -567,6 +577,16 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect((sf.source.provenance.platformSnapshot as { author?: unknown }).author).toMatchObject({ uniqueId: "fake.dancer", nickname: "Fake Dancer" });
   });
 
+  it("a legal basis of invisible characters is no legal basis: LEGAL_BASIS_REQUIRED, not POLICY_DENIED (R391 c)", async () => {
+    const p = await project(GDPR_GOV(), true);
+    for (const legalBasis of ["\u200b", "\u2800", "\u0301"]) {
+      const out = await capture.captureUrl(p.id, YT, { transcribe: false, legalBasis });
+      expect(out, JSON.stringify(legalBasis)).toMatchObject({ status: "failed", errorCode: "LEGAL_BASIS_REQUIRED" });
+    }
+    expect(worker.submitted).toEqual([]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("I1: an identifiable GDPR project without a legal basis fails plainly before downloading; with the project default or an override it captures", async () => {
     const p = await project(GDPR_GOV(), true);
     const out = await capture.captureUrl(p.id, YT, { transcribe: false });
@@ -611,6 +631,45 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     await once(YT, { transcribe: false }, "failed");
   });
 
+  it("I2 per path (FR-101): needs review, incomplete (partial and no media) and a missing legal basis each leave exactly one audited capture decision", async () => {
+    const p = await project();
+    let before = 0;
+    const once = async (projectId: string, folder: string, url: string, status: string, errorCode?: string) => {
+      const out = await capture.captureUrl(projectId, url, { transcribe: false });
+      expect([url, out.status, out.errorCode]).toEqual([url, status, errorCode]);
+      const evs = await captureEvents(folder);
+      expect([status, errorCode, evs.length - before]).toEqual([status, errorCode, 1]);
+      before = evs.length;
+      const last = evs.at(-1)!;
+      expect(last.decision?.result).toBe("allow");
+      expect(last.details).toMatchObject({ op: "capture.link", platform: "youtube", cookies: false });
+      return out;
+    };
+    // Needs review: the source is stored with its review entry; still one capture decision.
+    const review = await once(p.id, p.folder, YT_CONFLICT, "needs-review");
+    expect((await repo.getSource(p.id, review.sourceId!)).verification["/issued"]!.status).toBe("conflict");
+    // Incomplete: media saved, then an error.
+    process.env.FAKE_TOOL_MODE = "partial";
+    const partial = await once(p.id, p.folder, YT, "incomplete", "RATE_LIMITED");
+    expect((await repo.getSource(p.id, partial.sourceId!)).source.availability.status).toBe("incomplete");
+    // Incomplete: the post's data without any media file.
+    await repo.deleteSource(p.id, partial.sourceId!);
+    process.env.FAKE_TOOL_MODE = "infoonly";
+    const noMedia = await once(p.id, p.folder, YT, "incomplete", "NO_MEDIA");
+    expect((await repo.getSource(p.id, noMedia.sourceId!)).source.availability.status).toBe("incomplete");
+    delete process.env.FAKE_TOOL_MODE;
+    // A missing legal basis: the capture decision (allowed) is audited once, the store's refusal once, and nothing is
+    // downloaded or stored.
+    const q = await project(GDPR_GOV(), true);
+    before = 0;
+    const submitted = worker.submitted.length;
+    await once(q.id, q.folder, YT, "failed", "LEGAL_BASIS_REQUIRED");
+    const denies = (await auditEvents(q.folder)).filter((e) => e.decision?.result === "deny");
+    expect(denies.map((e) => [e.action, e.details?.op])).toEqual([["store", "capture.link"]]);
+    expect(worker.submitted.length).toBe(submitted);
+    expect(repo.listSourceIds(q.id)).toEqual([]);
+  });
+
   it("I3: capture jobs are never resumed, leftovers are swept, and the work folder is private", async () => {
     const p = await project();
     // a capture.download job left running by a crash (its journal record, R31; the row was never written)
@@ -653,8 +712,11 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
   it("I5/M3: storing captions or the transcript can fail after the source exists; the outcome says what was saved", async () => {
     const p = await project();
     const spy = vi.spyOn(repo, "addDerivedAsset").mockRejectedValue(new Error("disk full"));
+    // The transcript's two files are stored in one change (FR-393): that store fails too.
+    const spyBoth = vi.spyOn(repo, "addDerivedAssets").mockRejectedValue(new Error("disk full"));
     const out = await capture.captureUrl(p.id, YT_CONFLICT, { transcribe: true, transcribeModel: "tiny" });
     spy.mockRestore();
+    spyBoth.mockRestore();
     expect(out.status).toBe("needs-review");
     expect(out.reason).toContain("Some details could not be confirmed, so the source is in the review queue.");
     expect(out.reason).toContain("The source was saved, but some captions could not be stored.");
@@ -847,5 +909,34 @@ describe("the speech model names in sentences (R158)", () => {
     const { readFile } = await import("node:fs/promises");
     const src = await readFile(new URL("./errors.ts", import.meta.url), "utf8");
     expect(src).not.toMatch(/large-v3|\btiny\b/);
+  });
+});
+
+describe("the requested quality and the platform's reason (whole channels, Task 3)", () => {
+  it("the requested quality is passed to the worker and recorded on the stored recording", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, YT, { transcribe: false, quality: "audio" });
+    expect(out).toMatchObject({ status: "created" });
+    const job = worker.submitted.find((j) => j.type === "capture.download");
+    expect(job?.params.quality).toBe("audio");
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    const media = sf.assets.filter((a) => a.role === "original" && (a.kind === "audio" || a.kind === "video"));
+    expect(media.map((a) => [a.kind, a.path.endsWith(".m4a")])).toEqual([["audio", true]]);
+    expect(media[0]!.metadata).toMatchObject({ requestedQuality: "audio" });
+    // Only the recording carries it: the thumbnail and the platform's data do not.
+    for (const a of sf.assets.filter((x) => x.kind !== "audio")) expect(a.metadata?.requestedQuality).toBeUndefined();
+
+    // Without a requested quality nothing is recorded.
+    const plain = await capture.captureUrl(p.id, YT_CONFLICT, { transcribe: false });
+    const sf2 = await repo.getSource(p.id, plain.sourceId!);
+    for (const a of sf2.assets) expect(a.metadata?.requestedQuality).toBeUndefined();
+  });
+
+  it("a worker failure's platform reason is carried on the outcome", async () => {
+    const p = await project();
+    const { WorkerJobError } = await import("../worker-client.js");
+    vi.spyOn(client, "submit").mockRejectedValue(new WorkerJobError("NOT_FOUND_OR_REMOVED", "the post was not found", undefined, "Video unavailable."));
+    const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+    expect(out).toEqual({ url: YT, status: "failed", errorCode: "NOT_FOUND_OR_REMOVED", reason: plainReason("NOT_FOUND_OR_REMOVED"), platformReason: "Video unavailable." });
   });
 });

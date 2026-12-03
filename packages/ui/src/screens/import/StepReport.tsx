@@ -9,23 +9,87 @@ import type { ImportApi, ImportReport, UndoResult } from "../../api/import";
 import { UserText } from "../../components/UserText";
 import { IMPORT_PATHS, inAppLink } from "../../navigation";
 import { count, ErrorNote, errorText, fmt, Section } from "./shared";
+import { ZOTERO_REPORT_ROWS } from "@ao/shared";
 
-/** What undo would remove and restore, from the report's counts. */
-export function undoCounts(r: ImportReport): { remove: number; restore: number; revert: number } {
-  return { remove: r.counts.created + r.counts.needsReview, restore: r.counts.merged, revert: r.counts.updated };
+/**
+ * What undo would remove and restore, from the report's counts. Zotero (Z5, R224): the sources this import marked
+ * gone from Zotero lose the mark (`unmark`); those it brought back without updating them get the mark again
+ * (`remark`; a back that also updated the item is an updated source, in `revert`). Sources already marked earlier
+ * and gone items with no source of their own here are not changed by the undo. Z6 (R236 e): the sources whose field
+ * changed in Zotero and here have Zotero's waiting value taken off (`unconflict`; the researcher's value stays).
+ */
+export function undoCounts(r: ImportReport): { remove: number; restore: number; revert: number; unmark: number; markBefore: number; remark: number; unconflict: number } {
+  const c = r.counts;
+  // R474 M7: a mark this import made over an earlier one still standing gets that one back (`markBefore`), not none.
+  const markBefore = Math.min(c.goneInZoteroMarkBefore ?? 0, c.goneInZotero ?? 0);
+  return {
+    remove: c.created + c.needsReview,
+    restore: c.merged,
+    revert: c.updated,
+    unmark: (c.goneInZotero ?? 0) - markBefore,
+    markBefore,
+    remark: Math.max(0, (c.backInZotero ?? 0) - (c.backInZoteroUpdated ?? 0)),
+    unconflict: c.conflicts ?? 0,
+  };
 }
 
-/** "Remove 1,284 imported sources, restore 3 merged sources and revert 2 updated sources?" */
+/** R393: a group of failures with more items than this is collapsed under its reason. */
+const GROUP_OPEN_MAX = 10;
+
+/** R393: failures by reason, in the order each reason first occurs, with their items in order. */
+export function failureGroups(failures: ImportReport["failures"]): Array<{ reason: string; items: string[] }> {
+  const groups = new Map<string, string[]>();
+  for (const f of failures) {
+    const items = groups.get(f.reason);
+    if (items) items.push(f.item);
+    else groups.set(f.reason, [f.item]);
+  }
+  return [...groups].map(([reason, items]) => ({ reason, items }));
+}
+
+/** Parts joined as a sentence: "a, b and c", its first letter a capital. */
+function sentence(parts: string[]): string {
+  const last = parts[parts.length - 1]!;
+  const s = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${last}` : last;
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** "Remove 1,284 imported sources, restore 3 merged sources and revert 2 updated sources?" — a part whose number is 0 is left out. */
 export function undoQuestion(r: ImportReport): string {
-  const { remove, restore, revert } = undoCounts(r);
-  const parts = [`Remove ${count(remove, "imported source")}`];
+  const { remove, restore, revert, unmark, markBefore, remark, unconflict } = undoCounts(r);
+  // A run that added or changed no source can still have written something small (for instance the order of
+  // highlights); undo stays available and puts that back, but the question does not call it a change to sources.
+  if (remove === 0 && restore === 0 && revert === 0 && unmark === 0 && markBefore === 0 && remark === 0 && unconflict === 0) return "This import added and changed no sources. Undo it anyway?";
+  const parts: string[] = [];
+  if (remove > 0) parts.push(`remove ${count(remove, "imported source")}`);
   if (restore > 0) parts.push(`restore ${count(restore, "merged source")}`);
   if (revert > 0) parts.push(`revert ${count(revert, "updated source")}`);
-  const last = parts.pop()!;
-  return `${parts.length ? `${parts.join(", ")} and ${last}` : last}?`;
+  if (unmark > 0) parts.push(`take the Zotero mark off ${count(unmark, "source")}`);
+  if (markBefore > 0) parts.push(`put back the Zotero mark ${count(markBefore, "source")} had before`);
+  if (remark > 0) parts.push(`mark ${count(remark, "source")} as gone from Zotero again`);
+  if (unconflict > 0) parts.push(`take the Zotero values waiting for your decision off ${count(unconflict, "source")} (your values stay as they are)`);
+  return `${sentence(parts)}?`;
 }
 
-const ROWS: Array<[keyof ImportReport["counts"], string]> = [
+/** What the undo did, in the question's terms (zeros left out); an older service's answer keeps the earlier sentence. */
+export function undoneText(u: UndoResult): string {
+  const r = u.reverted;
+  if (!r) return `Removed ${count(u.removedSources, "source")} and restored ${count(u.revertedMerges, "source")} that had been merged or updated.`;
+  const parts: string[] = [];
+  if (u.removedSources > 0) parts.push(`removed ${count(u.removedSources, "imported source")}`);
+  if (r.merged > 0) parts.push(`restored ${count(r.merged, "merged source")}`);
+  if (r.updated > 0) parts.push(`reverted ${count(r.updated, "updated source")}`);
+  if (r.unmarked > 0) parts.push(`took the Zotero mark off ${count(r.unmarked, "source")}`);
+  // FR-467: a deletion mark undone over an earlier bin mark gave that mark back; it did not take the mark off.
+  if ((r.restoredMarks ?? 0) > 0) parts.push(`put back the Zotero mark ${count(r.restoredMarks!, "source")} had before`);
+  if (r.remarked > 0) parts.push(`marked ${count(r.remarked, "source")} as gone from Zotero again`);
+  if ((r.conflicts ?? 0) > 0) parts.push(`took the waiting Zotero values off ${count(r.conflicts!, "source")}`);
+  return parts.length ? `${sentence(parts)}.` : "No source needed to be changed.";
+}
+
+type CountKey = "created" | "needsReview" | "merged" | "updated" | "duplicates" | "unchanged" | "deletedHere" | "failed";
+
+const ROWS: Array<[CountKey, string]> = [
   ["created", "Created"],
   ["needsReview", "Waiting for review"],
   ["merged", "Merged into existing sources"],
@@ -35,6 +99,42 @@ const ROWS: Array<[keyof ImportReport["counts"], string]> = [
   ["deletedHere", "Deleted here before, not imported again"],
   ["failed", "Failed"],
 ];
+
+/**
+ * The collections and tags the import created (R118), each only when not zero; an older report has
+ * none. They are not items, so they have a table of their own (FR-170, R468).
+ */
+function createdRows(r: ImportReport): Array<[string, number]> {
+  const rows: Array<[string, number]> = [
+    ["Collections created", r.created?.collectionIds.length ?? 0],
+    ["Tags created", r.created?.tagIds.length ?? 0],
+  ];
+  return rows.filter(([, n]) => n > 0);
+}
+
+/** Z5 (R224 a): the Zotero rows of the report table, each only when not zero (absent from an older report). */
+function zoteroRows(r: ImportReport): Array<[string, number]> {
+  const c = r.counts;
+  const bin = c.goneInZoteroBin ?? 0;
+  const rows: Array<[string, number]> = [
+    ["Marked as no longer in Zotero", Math.max(0, (c.goneInZotero ?? 0) - bin)],
+    ["In the Zotero bin", bin],
+    ["Back in Zotero", c.backInZotero ?? 0],
+    ["Still gone from Zotero (marked earlier)", c.goneAlready ?? 0],
+    // Z6 (R236 e): the account sync's own rows.
+    // R474 M4: the words of the report file, which say that these rows overlap others.
+    [ZOTERO_REPORT_ROWS.conflicts, c.conflicts ?? 0],
+    [ZOTERO_REPORT_ROWS.clearedInZoteroKept, c.clearedInZoteroKept ?? 0],
+  ];
+  return rows.filter(([, n]) => n > 0);
+}
+
+/** R224 f: the sources whose availability the undo left as it was, said once, with their number. */
+function keptAvailability(kept: UndoResult["kept"]): string | undefined {
+  const n = new Set(kept.filter((k) => k.kind === "availability").map((k) => k.sourceId ?? k.id)).size;
+  if (!n) return undefined;
+  return `${fmt(n)} ${n === 1 ? "source's" : "sources'"} availability was changed after this import, so it was left as it is.`;
+}
 
 const STATE_TEXT: Record<string, string> = {
   finished: "The import finished.",
@@ -124,6 +224,12 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
                   <td>{fmt(report.counts[k])}</td>
                 </tr>
               ))}
+              {zoteroRows(report).map(([label, n]) => (
+                <tr key={label}>
+                  <th scope="row">{label}</th>
+                  <td>{fmt(n)}</td>
+                </tr>
+              ))}
               {report.files && (
                 <>
                   <tr>
@@ -139,6 +245,42 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
             </tbody>
           </table>
 
+          {/* What the import created besides sources (R118, FR-170): the service reports their ids. */}
+          {createdRows(report).length > 0 && (
+            <Section level={3} title="Collections and tags created">
+              <table className="ao-import__table">
+                <caption className="ao-visually-hidden">Collections and tags created</caption>
+                <tbody>
+                  {createdRows(report).map(([label, n]) => (
+                    <tr key={label}>
+                      <th scope="row">{label}</th>
+                      <td>{fmt(n)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Section>
+          )}
+
+          {/* R393: the notes (where a stopped batch says why) right under the summary, so that they cannot be missed. */}
+          {report.notes.length > 0 && (
+            <ul className="ao-import__notes">
+              {report.notes.map((n, i) => (
+                <li key={`${i}:${n}`}>
+                  <UserText>{n}</UserText>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {(report.annotationsDeletedHere ?? 0) > 0 && (
+            <p>
+              {report.annotationsDeletedHere === 1
+                ? "1 highlight you deleted here was not added again."
+                : `${fmt(report.annotationsDeletedHere!)} highlights you deleted here were not added again.`}
+            </p>
+          )}
+
           {report.pendingReview.length > 0 && !undone && (
             <p>
               <a href={`${IMPORT_PATHS.review}?project=${encodeURIComponent(projectId)}&batch=${encodeURIComponent(batchId)}`} onClick={inAppLink}>
@@ -151,11 +293,35 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
             <details className="ao-import__details" open>
               <summary>Failures ({fmt(report.failures.length)})</summary>
               <ul>
-                {report.failures.map((f, i) => (
-                  <li key={`${i}:${f.item}`}>
-                    <UserText>{f.item}</UserText>: {f.reason}
-                  </li>
-                ))}
+                {failureGroups(report.failures).map((g) => {
+                  const label = `${g.reason} (${count(g.items.length, "item")})`;
+                  const items = (
+                    <ul>
+                      {g.items.map((item, i) => (
+                        <li key={`${i}:${item}`}>
+                          <UserText>{item}</UserText>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                  return (
+                    <li key={g.reason}>
+                      {g.items.length > GROUP_OPEN_MAX ? (
+                        <details className="ao-import__details">
+                          <summary>
+                            <UserText>{label}</UserText>
+                          </summary>
+                          {items}
+                        </details>
+                      ) : (
+                        <>
+                          <UserText>{label}</UserText>
+                          {items}
+                        </>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </details>
           )}
@@ -177,7 +343,7 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
               <ul>
                 {report.keptFields.map((f, i) => (
                   <li key={`${i}:${f.item}`}>
-                    <UserText>{f.item}</UserText>: {f.fields.join(", ")}
+                    <UserText>{f.item}</UserText>: <UserText>{f.fields.join(", ")}</UserText>
                   </li>
                 ))}
               </ul>
@@ -196,24 +362,21 @@ export function StepReport({ api, projectId, batchId, error: runError, focusOnAr
               </ul>
             </Section>
           )}
-          {report.notes.length > 0 && (
-            <ul className="ao-import__notes">
-              {report.notes.map((n, i) => (
-                <li key={`${i}:${n}`}>{n}</li>
-              ))}
-            </ul>
-          )}
 
           {undone ? (
             <div role="status">
               <p>
-                Removed {count(undone.removedSources, "source")} and restored {count(undone.revertedMerges, "source")} that had been merged or updated.
+                {undoneText(undone)}
               </p>
+              {undone.zoteroSync && <UserText as="p">{undone.zoteroSync.message}</UserText>}
               {undone.kept.length > 0 && (
                 <ul>
-                  {undone.kept.map((k) => (
-                    <li key={`${k.kind}-${k.sourceId ?? ""}-${k.id}`}>Kept: {k.reason}</li>
-                  ))}
+                  {undone.kept
+                    .filter((k) => k.kind !== "availability")
+                    .map((k) => (
+                      <li key={`${k.kind}-${k.sourceId ?? ""}-${k.id}`}>Kept: {k.reason}</li>
+                    ))}
+                  {keptAvailability(undone.kept) && <li>{keptAvailability(undone.kept)}</li>}
                 </ul>
               )}
             </div>

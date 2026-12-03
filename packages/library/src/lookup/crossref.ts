@@ -1,7 +1,7 @@
 /** Crossref REST API: `https://api.crossref.org/works/{doi}`. */
 import { biblioOf, toIsbn13, type Biblio, type Creator, type SourceType } from "@ao/core";
 import { clean } from "../extract/names.js";
-import { isSensitive, type LookupContext, type LookupResult } from "./context.js";
+import { requestRules, type LookupContext, type LookupResult } from "./context.js";
 
 interface CrossrefPerson {
   given?: string;
@@ -91,7 +91,7 @@ export function mapCrossref(w: CrossrefWork, doi: string): LookupResult | null {
   const issued = datePartsToEdtf(w.issued?.["date-parts"]) ?? datePartsToEdtf(w.published?.["date-parts"]);
   const container = clean(w["container-title"]?.[0] ?? "");
   return {
-    title: sub ? `${title}: ${sub}` : title,
+    title: sub ? (/[:?!]$/.test(title.trimEnd()) ? `${title.trimEnd()} ${sub}` : `${title}: ${sub}`) : title,
     creators: [...people(w.author, "author"), ...people(w.editor, "editor"), ...people(w.translator, "translator")],
     ...(issued ? { issued } : {}),
     ...(container ? { container } : {}),
@@ -110,7 +110,7 @@ export async function crossrefWork(doi: string, ctx: LookupContext): Promise<Loo
   const res = await ctx.http.getJson<{ message?: CrossrefWork }>(`https://api.crossref.org/works/${encodeDoi(doi)}`, {
     cacheKey: `crossref:doi:${doi}`,
     ttlDays: 30,
-    sensitive: isSensitive(ctx),
+    ...requestRules(ctx),
   });
   return res?.message ? mapCrossref(res.message, doi) : null;
 }

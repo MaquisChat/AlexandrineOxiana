@@ -41,13 +41,16 @@ export {
   NotALibraryError,
   WrongLibraryError,
   createLibrary,
+  isClosed,
   openLibrary,
 } from "./library.js";
 export type { Library, LibraryJson, OpenOptions } from "./library.js";
-export { HEARTBEAT_MS, STALE_MS, LockNotWritableError, acquireLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
+export { HEARTBEAT_MS, STALE_MS, LockNotWritableError, acquireLock, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 export type { LockInfo } from "./lock.js";
 export { classifyLocation, defaultLocationEnv, parseMacMount, parseProcMounts, parseWindowsDrives } from "./location.js";
 export type { Location, LocationEnv, MountInfo } from "./location.js";
+export { FOLDER_ROOM_LOOK_MS, LIBRARY_FOLDER_NAME, freeRoomFor, suggestedLibraryFolder } from "./library-place.js";
+export type { FolderState, PlaceLooks, RoomLooks } from "./library-place.js";
 export { OldCopiesUnreadableError } from "./old-copies.js";
 export { WatchedFoldersUnreadableError } from "./import/watch.js";
 export { ApprovedFoldersUnreadableError } from "./import/approved-folders.js";
@@ -58,13 +61,19 @@ export {
   MOVE_JOURNAL,
   MoveNotAllowedError,
   MoveVerificationError,
-  completeMove,
+  // completeMove is not exported (FR-068, R612 m-C): it resumes any switching journal without the move's judgement; the
+  // app finishes a move through executeMove (stoppedSwitch) and finishMoveAt.
   deleteOldCopy,
+  acceptMovePlan,
   executeMove,
+  finishMoveAt,
+  MoveFinishRefusedError,
+  oldCopyMarkedFor,
   listPendingOldCopies,
   listUnfinishedMoves,
   planMove,
 } from "./move.js";
+export { staleMoveCopyAt } from "./old-copies.js";
 export type {
   DeleteOldCopyResult,
   MoveOptions,
@@ -104,6 +113,8 @@ export type {
   RelinkSkipReason,
   WatchOptions,
 } from "./reconnect.js";
+// R480 e: the Missing files rule for one linked file, for the reader's source record.
+export { missingAt } from "./repo/linked-file.js";
 export { addKnownPath, forgetLastOpenLibrary, forgetLibrary, lastOpenLibrary, listLibraries, recordLocation, registerLibrary, rememberLastOpenLibrary, settleDamagedRegistry } from "./registry.js";
 export type { RegistryEntry } from "./registry.js";
 
@@ -120,6 +131,7 @@ export {
   WorkerToolsClient,
   WorkerUnavailableError,
   devWorkerPython,
+  jobRunningHere,
   startWorker,
 } from "./worker-client.js";
 export type {
@@ -137,6 +149,20 @@ export type {
 } from "./worker-client.js";
 export { ResourceMissingError } from "./resources.js";
 
+// Whole-channel capture and transcription (R668, R669): the lists' records in the job journal.
+export { DISCARDED_CODE, LIST_KINDS, isListKind } from "./job-journal.js";
+export type { CaptureItemData, CaptureRunData, JobStatus, TranscriptionEntryData, TranscriptionListData } from "./job-journal.js";
+export {
+  createRun, discardRun, readRun, readRunItems, readRuns, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle,
+} from "./lists/run-journal.js";
+export type { RunItemView, RunView } from "./lists/run-journal.js";
+export {
+  TRANSCRIPTION_LIST_ID, addToTranscriptionList, markTranscriptionEntry, readTranscriptionList, setTranscriptionListState, soundSecondsOf,
+  stopTranscriptionList,
+} from "./lists/transcription-list.js";
+export type { TranscriptionEntryView, TranscriptionListView } from "./lists/transcription-list.js";
+export { untranscribedSources } from "./untranscribed.js";
+
 export { classifyUrl, isCollectionLink, isPostLink } from "./capture/platforms.js";
 export type { ClassifiedUrl, LinkKind, Platform } from "./capture/platforms.js";
 export { AcknowledgementRequiredError, CaptureCancelledError, COOKIES_ACKNOWLEDGEMENT, incompleteReason, plainReason } from "./capture/errors.js";
@@ -146,17 +172,27 @@ export type { BrowserName, CaptureControl, CaptureOptions, CaptureOutcome, Captu
 export type { ProfileCaptureOptions, ProfileCaptureReport, ProfileContentType, ProfileRecord, ProfileRunStatus } from "./capture/profile-capture.js";
 export { CaptureQueueRegistry } from "./capture/queues.js";
 export type { CaptureQueueRegistryOptions } from "./capture/queues.js";
+// Whole channels: download runs, the disk and the estimate (Task 4).
+export { DOWNLOAD_GAP_MS, createDownloadRuns } from "./capture/download-run.js";
+export type { DownloadRuns, DownloadRunsDeps, RunControl, RunOptions } from "./capture/download-run.js";
+export { diskName, freeBytes } from "./capture/disk.js";
+export { estimateCapture } from "./capture/estimate.js";
 
 export * from "./extract/index.js";
 export { AUTO_ACCEPT_THRESHOLD, MAX_CANDIDATES, resolveItem } from "./import/resolve.js";
 export type { Resolution, ResolveContext, ResolveInput } from "./import/resolve.js";
 export { ACCEPTED_EXTENSIONS, FOLDER_REASON, LOCATION_REASON, createAttach } from "./import/attach.js";
 export type { Attach, AttachDeps, AttachOutcome, AttachStatus } from "./import/attach.js";
+// Decision 31 (c), "Look up again" (R566, R577): the act and the automatic pass's list, for the service (T3).
+export { LOOK_SEND_OP, LOOK_UP_AGAIN_OP, dueLookUps, lookUpAgain } from "./import/look-again.js";
+export type { DueLookUp, LookUpAgainOptions, LookUpAgainRefusal, LookUpAgainResult, LookUpBy } from "./import/look-again.js";
+export { LOOK_UP_AGAIN_BOUNDS, keptNotBefore, lookUpNow, lookUpStateOf } from "./import/look-up-state.js";
+export type { LookUpState, LookUpView } from "./import/look-up-state.js";
 export { DEVICE_EXTENSIONS, DEVICE_RESEARCHER_NOTE, RAW_JPEG_WINDOW_MS, deviceAdapter, groupDeviceFiles, importDeviceFolder } from "./import/device.js";
 export type { DeviceAdapterOptions, DeviceFile, DeviceGroup, DeviceImportOptions } from "./import/device.js";
 export { PROXY_ATTEMPTS, ProxyQueue, disposeProxyQueue, planProxies, proxyQueueFor, proxyTypeFor } from "./import/proxies.js";
 export type { ProxyFailure, ProxyPlan, ProxyQueueOptions, ProxyResult } from "./import/proxies.js";
-export { BULK_REASONS, BatchRefusedError, PATTERN_BUDGET_MS, adapterFor, createBulkImport, folderAdapter, zipAdapter } from "./import/bulk/index.js";
+export { BULK_REASONS, BatchRefusedError, DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, PATTERN_BUDGET_MS, RECOVERY_NOTE, adapterFor, bulkSpaceSeams, isDiskFull, createBulkImport, folderAdapter, zipAdapter } from "./import/bulk/index.js";
 export type {
   BatchCounts,
   BatchHandle,
@@ -185,12 +221,75 @@ export {
   ZOTERO_STORAGE_HOSTS,
   ZOTERO_WEB_FILE_NOTES,
   ZOTERO_WEB_REASONS,
+  finishZoteroWebRun,
+  resumeZoteroWebImport,
   startZoteroWebImport,
+  zoteroFileHostAllowed,
   zoteroWebAdapter,
   zoteroWebSince,
+  // Test-only switches, honoured under NODE_ENV=test only and read once at the service's start (Task Z11, R289).
+  ZOTERO_API_ORIGIN_ENV,
+  useZoteroApiOriginFromEnv,
+  zoteroApiOriginFromEnv,
 } from "./import/zotero-web.js";
 export type { ZoteroWebAdapter, ZoteroWebOptions, ZoteroWebScanResult } from "./import/zotero-web.js";
+export { clearZoteroWebVersion } from "./repo/repo.js";
+export {
+  ZOTERO_ACCOUNT_MAX_WAIT_MS,
+  ZOTERO_ACCOUNT_MESSAGES,
+  ZOTERO_KEY_CHECK_TIMEOUT_MS,
+  ZOTERO_UNCHANGED_TIMEOUT_MS,
+  ZoteroAccountError,
+  checkZoteroKey,
+  zoteroLibraryUnchanged,
+} from "./import/zotero-web-account.js";
+export type { ZoteroAccountReason, ZoteroKeyAccess } from "./import/zotero-web-account.js";
+export {
+  ZOTERO_SYNC_MAX_BACKOFF_MS,
+  ZOTERO_SYNC_ENDED_NOTE,
+  ZOTERO_SYNC_MIN_BACKOFF_MS,
+  syncZoteroLibrary,
+  zoteroImportRunning,
+  zoteroSyncBackoff,
+  zoteroSyncCounts,
+  zoteroSyncRunCounts,
+  zoteroSyncRunning,
+} from "./import/zotero-sync.js";
+export type { ZoteroSyncDeps, ZoteroSyncOptions } from "./import/zotero-sync.js";
+export {
+  DEFAULT_ZOTERO_SYNC_SETTINGS,
+  ZOTERO_SYNC_FILE,
+  ZOTERO_SYNC_HISTORY_FILE,
+  ZOTERO_SYNC_HISTORY_MAX,
+  ZOTERO_SYNC_INTERVALS,
+  ZOTERO_SYNC_MAX_LINKS,
+  ZOTERO_SYNC_NEWER_SENTENCE,
+  ZOTERO_SYNC_REASONS,
+  ZoteroSyncFileBusyError,
+  ZoteroSyncFileNewerError,
+  ZoteroSyncFileUnreadableError,
+  clearZoteroKeyPauses,
+  clearZoteroKeyPausesEverywhere,
+  pauseAllZoteroSyncLinks,
+  pauseLink,
+  readZoteroSyncHistory,
+  readZoteroSyncSettings,
+  updateZoteroSyncSettings,
+  writeZoteroSyncSettings,
+  zoteroHistoryBackoff,
+} from "./import/zotero-sync-settings.js";
+export type {
+  ZoteroSyncCounts,
+  ZoteroSyncFileOptions,
+  ZoteroSyncLink,
+  ZoteroSyncOutcome,
+  ZoteroSyncPause,
+  ZoteroSyncReason,
+  ZoteroSyncRun,
+  ZoteroSyncSettings,
+} from "./import/zotero-sync-settings.js";
 export { SECRET_NAMES, SECRET_SERVICE, SECRET_STORE_UNAVAILABLE, SecretStoreUnavailableError, deleteSecret, getSecret, setSecret } from "./secrets.js";
+export { SECRETS_ENV, secretsBackendFromEnv, useSecretsFromEnv } from "./secrets.js"; // test-only switch (Task Z11, R289)
 export type { SecretName } from "./secrets.js";
 export { DEIDENTIFIED_NOTE, REFMAN_FORMATS, exportRefman, writeRefmanExport } from "./export/refman-export.js";
 export type { RefmanExportOptions, RefmanExportResult, RefmanFormat } from "./export/refman-export.js";
@@ -203,6 +302,7 @@ export {
   BACKUP_INTERRUPTED,
   BACKUP_LIMITS,
   BackupNotRecordedError,
+  BackupCancelledError,
   DEFAULT_KEEP,
   DestructionRecordError,
   UnreadableBackupError,
@@ -217,9 +317,9 @@ export {
   setBackupSettings,
 } from "./export/backup.js";
 export type { BackupEntry, BackupFailure, BackupOptions, BackupResult, RestoreOptions, RestoreResult } from "./export/backup.js";
-export { ExportDestinationError, ExportFailedError, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
+export { ExportCancelledError, ExportDestinationError, ExportFailedError, escapeMarkdown, exportProjectOpenFormats } from "./export/project-export.js";
 export type { ProjectExportResult } from "./export/project-export.js";
-export { DESTRUCTION_NOTICE, backupsAwaitingRemoval, destroyRaw, listDestructions, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
+export { DESTRUCTION_NOTICE, backupsAwaitingRemoval, destroyRaw, listDestructions, oldCopiesAwaitingDeletion, oldCopiesBehindWarning, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
 export type { BackupsStepStatus, DestroyOptions, DestroyResult, DestructionAmendment, DestructionRecord, DueItem, PendingRemoval } from "./retention.js";
 export { addProtocolDocuments, listProtocolDocuments } from "./protocol-docs.js";
 export type { ProtocolDocument, ProtocolDocumentResult } from "./protocol-docs.js";
@@ -253,6 +353,15 @@ export {
   watchFolder,
 } from "./import/watch.js";
 export type { FolderWatch, WatchDeps, WatchEvent, WatchSettingsDeps } from "./import/watch.js";
+export { FolderNotAnsweringError, WatchFileNotLocalError, WatchStoppedError, bringInNewVersion, folderCallOutstanding, noteFolderCallOutstanding, settleWatchedFile } from "./import/watch.js";
+export { updateWatchedFolderEntry } from "./repo/repo.js";
+export { WHOLE_DRIVE_REASON, WINDOWS_CLOUD_REASON, folderRuleRefusal } from "./import/watch-local.js";
+export { WATCH_DOWNLOAD_CONFIRM_BYTES, WATCH_DOWNLOAD_RETRY_MS, WATCH_FETCH_TIMEOUT_MS, sizeText, withProvider, withService } from "./import/watch.js";
+export type { WatchFileKind, WatchFileProblem, WatchStatus } from "./import/watch.js";
+export { DEFAULT_WATCH_CHOICES, getWatchChoices, removeWatchChoices, setWatchChoices } from "./import/watch-choices.js";
+export type { WatchChoices } from "./import/watch-choices.js";
+export type { WatchRegisterEntry, WatchedFileState } from "./repo/watch-register.js";
+export type { AttachOpts } from "./import/attach.js";
 export { ARCHIVE_LIMITS } from "./extract/zip.js";
 export * from "./lookup/index.js";
 export {
@@ -282,8 +391,8 @@ export {
   readAssetText,
   transcriptVersions,
 } from "./source-actions.js";
-export { isMediaMime, isPictureMime, openAssetContent } from "./asset-content.js";
-export type { AssetContent } from "./asset-content.js";
+export { isMediaMime, isPdfMime, isPictureMime, openAssetContent, openHeldFileContent } from "./asset-content.js";
+export type { AssetContent, HeldFileContent, StoredContent } from "./asset-content.js";
 export { addTranscriptVersion, parseVtt, readTranscript } from "./transcript-segments.js";
 export { TRANSCRIBE_KIND, recordingOf, transcriptionJob, transcriptionRecords, transcriptionRerun } from "./transcription-jobs.js";
 export type { StoredTranscript, TranscriptionParams } from "./transcription-jobs.js";
@@ -295,6 +404,16 @@ export type { BrowserCaptureInput, BrowserCaptureResult, ExtractedPage } from ".
 export { startMediaWorker } from "./media-worker.js";
 export type { MediaWorker, ToolsUpdate } from "./media-worker.js";
 export { LinkedContentChangedError } from "./repo/sources.js";
+export {
+  ANNOTATION_CREATE_OP,
+  ANNOTATION_DELETE_OP,
+  ANNOTATION_UPDATE_OP,
+  AnnotationLimitError,
+} from "./repo/annotations.js";
+export type { AnnotationDraft, AnnotationPatch } from "./repo/annotations.js";
 
 // The speech models the app accepts and its default (R158), for the apps that do not import @ao/shared.
 export { DEFAULT_SPEECH_MODEL, SPEECH_MODELS, isSpeechModel, type SpeechModel } from "@ao/shared";
+
+// Find and acquire (Task F4): the queue, the runner and their types.
+export * from "./find/index.js";

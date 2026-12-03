@@ -24,7 +24,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { buildDoiPdf, buildPdf } from "../tests/fixtures/generate.mjs";
-import { APP_ORIGIN, expect, libraryWithProject, test, type AppHarness, type Page } from "./fixtures.js";
+import { APP_ORIGIN, expect, gotoWhenQuiet, libraryWithProject, test, type AppHarness, type Page } from "./fixtures.js";
 
 // ---------- shared ----------
 
@@ -171,8 +171,23 @@ test("scenario 1: a library and an IRB + GDPR project with encryption; the recov
   await test.step("on disk: the key file wraps the key with the passphrase and the recovery code; the change log is sealed; only project.json names the project", async () => {
     const keyFile = JSON.parse(readFileSync(join(projectRoot, "keys", "project-key.json"), "utf8")) as Record<string, unknown>;
     expect(Object.keys(keyFile).sort()).toEqual(["keyId", "passphrase", "recovery"]);
-    expect(keyFile.passphrase).toEqual(expect.objectContaining({}));
-    expect(keyFile.recovery).toEqual(expect.objectContaining({}));
+    // FR-235: each wrapping is the project key, wrapped as the library wraps it (crypto/keys.ts, ADR 0006): bound to the
+    // file's key id, scrypt with its own 16-byte salt, a 12-byte nonce, and 48 bytes (the 32-byte key and the GCM tag) —
+    // nothing more; a wrong or empty wrapping fails here. (That each opens with its own secret: the unlocks below.)
+    const bytes = (v: unknown) => (typeof v === "string" && /^[A-Za-z0-9+/]+={0,2}$/u.test(v) ? Buffer.from(v, "base64").length : -1);
+    for (const which of ["passphrase", "recovery"] as const) {
+      const w = keyFile[which] as Record<string, unknown>;
+      expect(Object.keys(w).sort(), which).toEqual(["kdf", "keyId", "nonce", "wrapped"]);
+      expect(w.keyId, which).toBe(keyFile.keyId);
+      const kdf = w.kdf as { name: unknown; N: number; r: unknown; p: unknown; salt: unknown };
+      expect(Object.keys(kdf).sort(), which).toEqual(["N", "name", "p", "r", "salt"]);
+      expect([kdf.name, kdf.r, kdf.p], which).toEqual(["scrypt", 8, 1]);
+      expect(Number.isInteger(Math.log2(kdf.N)) && kdf.N >= 2 ** 10 && kdf.N <= 2 ** 18, `${which}: scrypt N = ${kdf.N}`).toBe(true);
+      expect([bytes(kdf.salt), bytes(w.nonce), bytes(w.wrapped)], which).toEqual([16, 12, 48]);
+    }
+    const [byPassphrase, byRecovery] = [keyFile.passphrase, keyFile.recovery] as Array<{ kdf: { salt: string }; wrapped: string }>;
+    expect(byPassphrase!.kdf.salt).not.toBe(byRecovery!.kdf.salt);
+    expect(byPassphrase!.wrapped).not.toBe(byRecovery!.wrapped);
     // The project record is readable and says it is encrypted, with that key.
     const projectJson = JSON.parse(readFileSync(join(projectRoot, "project.json"), "utf8")) as { project: { name: string; encryption: { enabled: boolean; keyId?: string } } };
     expect(projectJson.project.encryption).toEqual({ enabled: true, keyId: keyFile.keyId });
@@ -477,3 +492,75 @@ test("scenario 7: delete library.sqlite while the service is stopped, start it a
   });
 });
 
+
+// FR-756 A: the opening screen does not wait for ever on a look at the libraries the browser never settles. The look is
+// held unanswered here (it stands for the request the test browser left unsettled at a reload, FR-750); the page gives
+// it up at its twenty-second limit. No seam shortens the limit: the scenario waits for it, with room for a busy machine.
+test("FR-756 A: opened while its look at the libraries is never answered, the opening screen says so within the limit and “Try again” opens the chooser", async ({ page, app }) => {
+  await expect(page.getByRole("heading", { level: 1, name: "Choose a library" })).toBeVisible();
+  // R602 I1: the chooser's own read of the list has been answered before the hold is set (the heading shows first).
+  await expect(page.getByText(/^No libraries yet/)).toBeVisible();
+  const isList = (url: URL) => url.origin === app.baseUrl && url.pathname === "/libraries";
+  let held = 0;
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  await page.route(isList, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    held++;
+    await released;
+    await route.abort().catch(() => {});
+  });
+  try {
+    await gotoWhenQuiet(page, `${APP_ORIGIN}/`);
+    await expect(page.getByText("Connecting to the library…")).toBeVisible();
+    const alert = page.getByRole("alert");
+    await expect(alert).toHaveText("The library service did not answer in time.", { timeout: 40_000 });
+    await expect(page.getByText("Connecting to the library…")).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1, name: "Choose a library" })).toHaveCount(0);
+    expect(held).toBe(1);
+  } finally {
+    await page.unroute(isList);
+    release();
+  }
+  // Answered again: the press looks again and the screen goes on (here, to the chooser: no library yet).
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Choose a library" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+// FR-754 (R641 C3): the project's settings offer "Back up now". Pressed, the real service makes the backup through its
+// governed route: the button reads "Backing up…" meanwhile, the screen says "A backup of this project was made.", the
+// file is in the library's Backups folder, and the project's audit log records it (its `backup.create` event).
+test("FR-754: “Back up now” in the project's settings makes a backup, says so, and the backup is in the Backups folder and the audit log", async ({ page, app }) => {
+  const { libraryPath, projectId } = await libraryWithProject(app, page, { library: "Backup library", project: "Harbour ledgers", governanceYaml: LOOKUP_RULES });
+  await gotoWhenQuiet(page, `${APP_ORIGIN}/governance?project=${encodeURIComponent(projectId)}`);
+  await expect(page.getByRole("heading", { level: 1, name: "Governance" })).toBeVisible();
+  const button = page.getByRole("button", { name: "Back up now" });
+  // The request is held in the browser until "Backing up…" has been seen, then sent on to the real service.
+  const backupsUrl = `${app.baseUrl}/projects/${projectId}/backups`;
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  await page.route(backupsUrl, async (route) => {
+    await released;
+    await route.continue();
+  });
+  const answered = page.waitForResponse((r) => r.url() === backupsUrl && r.request().method() === "POST");
+  try {
+    await button.click();
+    const working = page.getByRole("button", { name: "Backing up…" });
+    await expect(working).toBeVisible();
+    await expect(working).toHaveAttribute("aria-disabled", "true");
+  } finally {
+    release();
+  }
+  const response = await answered;
+  await page.unroute(backupsUrl);
+  expect(response.status()).toBe(200);
+  const made = ((await response.json()) as { backup: { file: string } }).backup.file;
+  await expect(page.getByRole("status").filter({ hasText: "A backup of this project was made." })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Back up now" })).not.toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(readdirSync(join(libraryPath, "Backups"))).toContain(made);
+  const audit = (await app.api<{ events: Array<{ action: string; details?: { file?: string } }> }>("GET", `/projects/${projectId}/audit?limit=100`)).body;
+  expect(audit.events.filter((e) => e.action === "backup.create").map((e) => e.details?.file)).toEqual([made]);
+});

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { CREDENTIAL_QUERY_KEYS } from "@ao/shared";
 import { DEFAULT_APPEARANCE } from "../theme/appearance";
-import { ApiClientError, SseParser, createClient } from "./client";
+import { ApiClientError, SERVICE_NO_ANSWER, STREAM_QUIET_TIMEOUT_MS, SseParser, createClient } from "./client";
 
 const TOKEN = "t".repeat(40) + "SECRET";
 const BASE = "http://127.0.0.1:4317";
@@ -244,6 +244,63 @@ describe("bytes() — a file's content, with the token in the header (R135 1, Ta
   });
 });
 
+describe("bytes() — a body cut off part-way (FR-350)", () => {
+  /** A body that sends one chunk and then fails, as a connection dropped mid-answer does. */
+  const brokenBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([1, 2, 3]));
+        c.error(new TypeError("network error"));
+      },
+    });
+  const cut = { status: 0, code: "INTERNAL", message: "The library service's answer was cut off before it finished." };
+
+  it.each([
+    ["with a limit (read in chunks)", { maxBytes: 100 }],
+    ["without a limit (read whole)", {}],
+  ])("%s: said as an answer cut off, not as a service that could not be reached", async (_n, opts) => {
+    const f = fakeFetch(() => new Response(brokenBody(), { status: 200, headers: { "content-type": "image/png" } }));
+    await expect(createClient(BASE, TOKEN, { fetch: f.fetch }).bytes("/x", opts)).rejects.toMatchObject(cut);
+  });
+});
+
+describe("byteRange() and ndjson() — an answer cut off part-way (FR-350, R467 M6)", () => {
+  /** One line, then the connection drops on the next read. */
+  const brokenBody = () => {
+    let n = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (n++ === 0) c.enqueue(new TextEncoder().encode('{"a":1}\n'));
+        else c.error(new TypeError("network error"));
+      },
+    });
+  };
+  const cut = { status: 0, code: "INTERNAL", message: "The library service's answer was cut off before it finished." };
+  const unreached = { status: 0, code: "UNAVAILABLE", message: "The library service could not be reached." };
+
+  it("byteRange: a 206 whose body breaks off is said cut off; a request that never got an answer is 'could not be reached'", async () => {
+    const f = fakeFetch(() => new Response(brokenBody(), { status: 206, headers: { "content-range": "bytes 0-99/1000" } }));
+    await expect(createClient(BASE, TOKEN, { fetch: f.fetch }).byteRange("/x", 0, 99)).rejects.toMatchObject(cut);
+    const down = createClient(BASE, TOKEN, { fetch: (() => Promise.reject(new TypeError("network error"))) as typeof fetch });
+    await expect(down.byteRange("/x", 0, 99)).rejects.toMatchObject(unreached);
+  });
+
+  it("ndjson: a stream whose read breaks off is said cut off (after its lines so far); one that never began is 'could not be reached'", async () => {
+    const f = fakeFetch(() => new Response(brokenBody(), { status: 200, headers: { "content-type": "application/x-ndjson" } }));
+    const got: unknown[] = [];
+    const run = async () => {
+      for await (const line of createClient(BASE, TOKEN, { fetch: f.fetch }).ndjson("POST", "/x")) got.push(line);
+    };
+    await expect(run()).rejects.toMatchObject(cut);
+    expect(got).toEqual([{ a: 1 }]);
+    const down = createClient(BASE, TOKEN, { fetch: (() => Promise.reject(new TypeError("network error"))) as typeof fetch });
+    const never = async () => {
+      for await (const _ of down.ndjson("POST", "/x")) void _;
+    };
+    await expect(never()).rejects.toMatchObject(unreached);
+  });
+});
+
 describe("mediaUrl() — the address a media element loads (R135)", () => {
   const TICKET = "Ab3_-".repeat(8) + "xyz"; // 43 base64url characters
   const B64_TOKEN = "Q".repeat(40); // a token that could sit inside a ticket-shaped path
@@ -357,6 +414,157 @@ describe("events() — SSE over fetch streaming (not EventSource)", () => {
     expect(got).toHaveLength(1);
   });
 
+  describe("FR-756 C (R586 M2): a stream that does not open within `openWithinMs`", () => {
+    /** A fetch the browser never settles: it ends only when its signal aborts. */
+    const neverOpens = () =>
+      fakeFetch(
+        (_u, init) =>
+          new Promise<Response>((_, reject) => {
+            init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          }),
+      );
+
+    it("is given up at the limit: its request is cancelled and the stream ends with “did not answer in time”", async () => {
+      const f = neverOpens();
+      const opened = vi.fn();
+      const it = createClient(BASE, TOKEN, { fetch: f.fetch }).events({ openWithinMs: 50, onOpen: opened });
+      await expect(it.next()).rejects.toMatchObject({ status: 0, code: "UNAVAILABLE", message: SERVICE_NO_ANSWER });
+      expect(f.calls[0]!.init.signal?.aborted).toBe(true);
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    it("that is open is never dropped by the limit, however quiet it is", async () => {
+      let sent: AbortSignal | undefined;
+      const f = fakeFetch((_u, init) => {
+        sent = init.signal ?? undefined;
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode("event: library.state\ndata: {}\n\n"));
+            init.signal?.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      });
+      const ac = new AbortController();
+      const opened = vi.fn();
+      const it = createClient(BASE, TOKEN, { fetch: f.fetch }).events({ signal: ac.signal, openWithinMs: 50, onOpen: opened });
+      expect((await it.next()).value).toEqual({ type: "library.state", data: {} });
+      expect(opened).toHaveBeenCalledTimes(1);
+      // Six times the limit with nothing on the stream: it is still open, still waiting for the next event.
+      const quiet = await Promise.race([it.next().then(() => "ended"), new Promise((r) => setTimeout(() => r("still open"), 300))]);
+      expect(quiet).toBe("still open");
+      expect(sent?.aborted).toBe(false);
+      // The researcher's own leaving still ends it, quietly.
+      ac.abort();
+      expect(sent?.aborted).toBe(true);
+    });
+
+    it("left before it opens ends quietly (the page's own abort is not an error)", async () => {
+      const f = neverOpens();
+      const ac = new AbortController();
+      const it = createClient(BASE, TOKEN, { fetch: f.fetch }).events({ signal: ac.signal, openWithinMs: 5_000 });
+      const next = it.next();
+      ac.abort();
+      await expect(next).resolves.toMatchObject({ done: true });
+    });
+
+    it("without `openWithinMs` waits as before (no limit unless asked)", async () => {
+      const f = neverOpens();
+      const ac = new AbortController();
+      const next = createClient(BASE, TOKEN, { fetch: f.fetch }).events({ signal: ac.signal }).next();
+      const r = await Promise.race([next.then(() => "settled"), new Promise((res) => setTimeout(() => res("waiting"), 200))]);
+      expect(r).toBe("waiting");
+      ac.abort();
+      await expect(next).resolves.toMatchObject({ done: true });
+    });
+  });
+
+  describe("R641 D2: a stream that opens and then delivers nothing is given up after a silence", () => {
+    /** A stream that sends `first`, then whatever `more(enqueue)` sends; it does NOT end when its request is cancelled. */
+    const quietStream = (first: string, more?: (send: (text: string) => void) => void) => {
+      const signals: AbortSignal[] = [];
+      const f = fakeFetch((_u, init) => {
+        if (init.signal) signals.push(init.signal);
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            const send = (t: string) => c.enqueue(new TextEncoder().encode(t));
+            send(first);
+            more?.(send);
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      });
+      return { f, signals };
+    };
+
+    it("an open stream silent for `quietWithinMs` is given up: its request cancelled, the stream ends with “did not answer in time”", async () => {
+      const { f, signals } = quietStream("event: library.state\ndata: {}\n\n");
+      const it = createClient(BASE, TOKEN, { fetch: f.fetch }).events({ quietWithinMs: 100 });
+      expect((await it.next()).value).toEqual({ type: "library.state", data: {} });
+      await expect(it.next()).rejects.toMatchObject({ status: 0, code: "UNAVAILABLE", message: SERVICE_NO_ANSWER });
+      expect(signals[0]!.aborted).toBe(true);
+    });
+
+    it("anything that arrives, the service's keep-alive comment included, starts the silence again", async () => {
+      // On a fake clock: the beats and the silence limit keep their order whatever the machine's load.
+      vi.useFakeTimers();
+      const timers: ReturnType<typeof setInterval>[] = [];
+      const { f, signals } = quietStream("event: library.state\ndata: {}\n\n", (send) => {
+        let beats = 0;
+        const t = setInterval(() => {
+          if (++beats <= 8) send(": keep-alive\n\n");
+          else {
+            clearInterval(t);
+            send("event: job.progress\ndata: {\"done\":1}\n\n");
+          }
+        }, 40);
+        timers.push(t);
+      });
+      const ac = new AbortController();
+      try {
+        const it = createClient(BASE, TOKEN, { fetch: f.fetch }).events({ signal: ac.signal, openWithinMs: 5_000, quietWithinMs: 150 });
+        await it.next();
+        // 360 ms with no event, but a beat every 40 ms: still open, and the next event is delivered.
+        const next = it.next();
+        await vi.advanceTimersByTimeAsync(400);
+        expect((await next).value).toEqual({ type: "job.progress", data: { done: 1 } });
+        expect(signals[0]!.aborted).toBe(false);
+      } finally {
+        timers.forEach(clearInterval);
+        ac.abort();
+        vi.useRealTimers();
+      }
+    });
+
+    it("STREAM_QUIET_TIMEOUT_MS is more than two of the service's keep-alives (every 25 s); without `quietWithinMs` an open stream is never given up for its silence, `openWithinMs` or not", async () => {
+      expect(STREAM_QUIET_TIMEOUT_MS).toBeGreaterThan(2 * 25_000);
+      vi.useFakeTimers();
+      try {
+        const limited = quietStream("event: library.state\ndata: {}\n\n");
+        const opening = quietStream("event: library.state\ndata: {}\n\n");
+        const ac = new AbortController();
+        const a = createClient(BASE, TOKEN, { fetch: limited.f.fetch }).events({ signal: ac.signal, quietWithinMs: STREAM_QUIET_TIMEOUT_MS });
+        const b = createClient(BASE, TOKEN, { fetch: opening.f.fetch }).events({ signal: ac.signal, openWithinMs: 5_000 });
+        await a.next();
+        await b.next();
+        let aEnded: unknown;
+        let bEnded: unknown;
+        a.next().then((r) => (aEnded = r), (e: unknown) => (aEnded = e));
+        b.next().then((r) => (bEnded = r), (e: unknown) => (bEnded = e));
+        await vi.advanceTimersByTimeAsync(STREAM_QUIET_TIMEOUT_MS - 1_000);
+        expect(aEnded).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(aEnded).toMatchObject({ status: 0, code: "UNAVAILABLE", message: SERVICE_NO_ANSWER });
+        await vi.advanceTimersByTimeAsync(10 * STREAM_QUIET_TIMEOUT_MS);
+        expect(bEnded).toBeUndefined();
+        expect(opening.signals[0]!.aborted).toBe(false);
+        ac.abort();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("a CRLF split across chunks is one line break, not a blank line (no event is cut short)", async () => {
     const f = fakeFetch(() => new Response(streamOf(["event: job.progress\r", "\ndata: {\"a\":1,\r", "\n", "data: \"b\":2}\r\n\r\n"])));
     const got = [];
@@ -429,5 +637,125 @@ describe("ndjson() — streamed NDJSON answers (Task 36: library move)", () => {
     const api = createClient(BASE, TOKEN, { fetch: f.fetch });
     const it = api.ndjson("POST", "/libraries/move", { body: {} });
     await expect(it.next()).rejects.toMatchObject({ status: 409, code: "CONFLICT" });
+  });
+});
+
+describe("byteRange() — a range of a stored file with the token in the header (Task R5)", () => {
+  const PATH = "/projects/p1/sources/s1/assets/a1/document";
+  /** A 206 answer as the service gives it. */
+  const partial = (body: Uint8Array, contentRange: string | null, status = 206, extra: Record<string, string> = {}) =>
+    new Response(body as BodyInit, { status, headers: { "content-type": "application/pdf", ...(contentRange !== null ? { "content-range": contentRange } : {}), ...extra } });
+  const bytesOf = (n: number, from = 0) => Uint8Array.from({ length: n }, (_, i) => (from + i) % 251);
+  /** A header as sent (jsdom's Headers drops Range, which browsers send with fetch). */
+  const sent = (init: RequestInit, name: string): string | undefined => Object.entries((init.headers ?? {}) as Record<string, string>).find(([k]) => k.toLowerCase() === name)?.[1];
+
+  it("byteRange sends the token in the header and returns the bytes and total", async () => {
+    const f = fakeFetch(() => partial(bytesOf(10, 5), "bytes 5-14/100"));
+    const api = createClient(BASE, TOKEN, { fetch: f.fetch });
+    const r = await api.byteRange(PATH, 5, 14);
+    expect(r.start).toBe(5);
+    expect(r.end).toBe(14);
+    expect(r.total).toBe(100);
+    expect(r.bytes).toBeInstanceOf(Uint8Array);
+    expect([...r.bytes]).toEqual([...bytesOf(10, 5)]);
+    expect(f.calls).toHaveLength(1);
+    const c = f.calls[0]!;
+    expect(c.url).toBe(`${BASE}${PATH}`);
+    expect(c.url).not.toContain(TOKEN);
+    expect(c.init.method).toBe("GET");
+    expect(header(c.init, "authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(sent(c.init, "range")).toBe("bytes=5-14");
+    expect(sent(c.init, "if-range")).toBeUndefined();
+  });
+
+  it("byteRange accepts an answer cut short by the service (its 4 MiB limit, or the end of the file)", async () => {
+    const f = fakeFetch((_url, init) => {
+      const asked = sent(init, "range");
+      return asked === "bytes=0-9999999" ? partial(bytesOf(4194304), "bytes 0-4194303/20000000") : partial(bytesOf(3, 97), "bytes 97-99/100");
+    });
+    const api = createClient(BASE, TOKEN, { fetch: f.fetch });
+    const big = await api.byteRange(PATH, 0, 9999999);
+    expect({ start: big.start, end: big.end, total: big.total, length: big.bytes.length }).toEqual({ start: 0, end: 4194303, total: 20000000, length: 4194304 });
+    const tail = await api.byteRange(PATH, 97, 500);
+    expect({ start: tail.start, end: tail.end, total: tail.total }).toEqual({ start: 97, end: 99, total: 100 });
+  });
+
+  it("byteRange refuses a mismatched Content-Range", async () => {
+    const cases: Array<[string, () => Response]> = [
+      ["another start", () => partial(bytesOf(10), "bytes 0-9/100")],
+      ["an end past what was asked", () => partial(bytesOf(11), "bytes 5-15/100")],
+      ["an end past the file", () => partial(bytesOf(10), "bytes 5-14/14")],
+      ["no Content-Range", () => partial(bytesOf(10), null)],
+      ["an unknown total", () => partial(bytesOf(10), "bytes 5-14/*")],
+      ["another unit", () => partial(bytesOf(10), "items 5-14/100")],
+      ["not a number", () => partial(bytesOf(10), "bytes 5-1e1/100")],
+      ["the whole file (200), not a range", () => partial(bytesOf(100), "bytes 5-14/100", 200)],
+      ["a shorter body", () => partial(bytesOf(9, 5), "bytes 5-14/100")],
+      ["a longer body", () => partial(bytesOf(11, 5), "bytes 5-14/100")],
+      ["a declared length that differs", () => partial(bytesOf(10, 5), "bytes 5-14/100", 206, { "content-length": "11" })],
+      ["cut short in the middle of the file without reason", () => partial(bytesOf(5, 5), "bytes 5-9/100")],
+    ];
+    for (const [what, respond] of cases) {
+      const api = createClient(BASE, TOKEN, { fetch: fakeFetch(respond).fetch });
+      const err = await api.byteRange(PATH, 5, 14).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err, what).toBeInstanceOf(ApiClientError);
+      expect((err as ApiClientError).code, what).toBe("INTERNAL");
+      // Not a success status: the answer was wrong, as a bad gateway's would be (review M5).
+      expect((err as ApiClientError).status, what).toBe(502);
+      expect((err as ApiClientError).message, what).not.toContain(TOKEN);
+    }
+  });
+
+  it("byteRange gives the service's own refusals as they are, and checks its arguments before sending", async () => {
+    const f = fakeFetch(() => json({ error: { code: "PROJECT_LOCKED", message: "This project is locked. Its passphrase is needed." } }, 423));
+    const api = createClient(BASE, TOKEN, { fetch: f.fetch });
+    await expect(api.byteRange(PATH, 0, 9)).rejects.toMatchObject({ status: 423, code: "PROJECT_LOCKED" });
+    const unsatisfiable = createClient(BASE, TOKEN, { fetch: fakeFetch(() => new Response(null, { status: 416, headers: { "content-range": "bytes */100" } })).fetch });
+    // A 416 has no error body: it is said in plain words, with the file's length when the service gave it (review M5).
+    await expect(unsatisfiable.byteRange(PATH, 200, 300)).rejects.toMatchObject({ status: 416, code: "VALIDATION", message: "The part of the file asked for is past its end.", reason: "100" });
+    const empty = createClient(BASE, TOKEN, { fetch: fakeFetch(() => new Response(null, { status: 416, headers: { "content-range": "bytes */0" } })).fetch });
+    await expect(empty.byteRange(PATH, 0, 9)).rejects.toMatchObject({ status: 416, reason: "0" });
+    const before = f.calls.length;
+    for (const [a, b] of [
+      [-1, 9],
+      [10, 9],
+      [0.5, 9],
+      [0, Number.NaN],
+      [0, 2 ** 53],
+    ] as Array<[number, number]>) {
+      await expect(api.byteRange(PATH, a, b)).rejects.toThrow();
+    }
+    await expect(api.byteRange(`${PATH}?token=${TOKEN}`, 0, 9)).rejects.toThrow();
+    await expect(api.byteRange(`/x/${TOKEN}`, 0, 9)).rejects.toThrow();
+    expect(f.calls.length).toBe(before);
+  });
+
+  it("byteRange passes its signal to the request", async () => {
+    const ctl = new AbortController();
+    const f = fakeFetch((_url, init) => {
+      expect(init.signal).toBe(ctl.signal);
+      return partial(bytesOf(2), "bytes 0-1/2");
+    });
+    const api = createClient(BASE, TOKEN, { fetch: f.fetch });
+    await api.byteRange(PATH, 0, 1, { signal: ctl.signal });
+    ctl.abort();
+    const g = fakeFetch((_url, init) => (init.signal?.aborted ? Promise.reject(new DOMException("aborted", "AbortError")) : partial(bytesOf(2), "bytes 0-1/2")));
+    await expect(createClient(BASE, TOKEN, { fetch: g.fetch }).byteRange(PATH, 0, 1, { signal: ctl.signal })).rejects.toMatchObject({ name: "AbortError" });
+    // Aborted once the body is read but before the bytes are handed back: no stale answer (review M5).
+    const late = new AbortController();
+    const h = fakeFetch(() => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.enqueue(bytesOf(2));
+          c.close();
+          late.abort();
+        },
+      });
+      return new Response(body, { status: 206, headers: { "content-range": "bytes 0-1/2" } });
+    });
+    await expect(createClient(BASE, TOKEN, { fetch: h.fetch }).byteRange(PATH, 0, 1, { signal: late.signal })).rejects.toMatchObject({ name: "AbortError" });
   });
 });

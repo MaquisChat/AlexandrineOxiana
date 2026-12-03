@@ -24,6 +24,11 @@ import { FIELD_LABELS, SourceDetail } from "./SourceDetail";
 
 useMockService();
 
+// Task W9: the details also ask where the source came from; by default it came from no watched folder.
+beforeEach(() => {
+  server.use(http.get(url("/projects/:id/sources/:sid/watch-origin"), () => HttpResponse.json({ origins: [] })));
+});
+
 const handlers = () => [http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(SOURCE_FILE)), http.get(url("/styles"), () => HttpResponse.json(STYLES))];
 
 // Task 69 (M2): the date is shown in the researcher's own time zone, so the expected day comes from
@@ -42,6 +47,44 @@ describe("SourceDetail", () => {
     expect(within(region).getByText("Smith, Jane")).toBeTruthy();
     expect(within(region).getByText("10.1000/xyz")).toBeTruthy();
     expect(within(region).getByText("smith-2019.pdf")).toBeTruthy();
+  });
+
+  it("shows where the source came from when it came from a watched folder (Task W9)", async () => {
+    server.use(
+      ...handlers(),
+      http.get(url("/projects/:id/sources/:sid/watch-origin"), () =>
+        HttpResponse.json({ origins: [{ watchId: "w1", folderLabel: "Fieldwork", folderRemoved: false, file: "smith-2019.pdf", state: "in-library", presence: "unknown" }] }),
+      ),
+    );
+    render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
+    const origin = await screen.findByRole("region", { name: "Watched folder" });
+    expect(origin.textContent).toContain("Came from the watched folder “Fieldwork” as “smith-2019.pdf”.");
+  });
+
+  it("after \"Bring in the new version\" the source's files are read again and the new file is in the list (R239 a)", async () => {
+    let added = false;
+    const withNew = { ...SOURCE_FILE, assets: [...SOURCE_FILE.assets, { ...SOURCE_FILE.assets[0]!, id: "a2", path: "Dissertation/Sources/s1/smith-2019-v2.pdf" }] };
+    server.use(
+      http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json(added ? withNew : SOURCE_FILE)),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+      http.get(url("/projects/:id/sources/:sid/watch-origin"), () =>
+        HttpResponse.json({ origins: [{ watchId: "w1", folderLabel: "Fieldwork", folderRemoved: false, file: "smith-2019.pdf", state: added ? "in-library" : "changed", presence: added ? "unknown" : "local" }] }),
+      ),
+      http.post(url("/projects/:id/sources/:sid/watch-origin/action"), () => {
+        added = true;
+        return HttpResponse.json({ done: "attached", sourceId: "s1" });
+      }),
+    );
+    const onChanged = vi.fn();
+    render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} onChanged={onChanged} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    const files = async () => (await within(region).findByRole("heading", { name: "Files" })).nextElementSibling as HTMLElement;
+    expect(within(await files()).getAllByRole("listitem")).toHaveLength(1);
+    await userEvent.click(await within(region).findByRole("button", { name: /^Bring in the new version/ }));
+    await waitFor(async () => expect(within(await files()).getAllByRole("listitem")).toHaveLength(2));
+    expect(within(region).getByText("smith-2019-v2.pdf")).toBeTruthy();
+    // The parent (the library list) is told once (N3).
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
   it("says in words that the source is no longer available at its source, with the date noticed; nothing while it is available (Task 69, D17)", async () => {
@@ -629,5 +672,132 @@ describe("SourceDetail: the transcript entry point", () => {
     render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
     await screen.findByRole("heading", { name: "Ethnography at Work" });
     expect(screen.queryByRole("link", { name: "Open the transcript" })).toBeNull();
+  });
+});
+
+// Task F18b (R340 e, R330 b): how a file was got, from the asset's `acquired` record as the service's answer carries it
+// (apps/library-service/src/routes/sources.ts `sourceRecord` passes each asset on as stored).
+describe("SourceDetail: how a file was got (F18b; R340 e)", () => {
+  const AT = "2026-11-14T12:00:00.000Z";
+  const ADDED = `Fetched on Nov ${new Date(AT).getDate()}, 2026.`;
+  const tool = { name: "find-and-acquire", version: "0" };
+  const asset = (id: string, acquired?: unknown) => ({ ...SOURCE_FILE.assets[0]!, id, path: `Dissertation/Sources/s1/${id}.pdf`, ...(acquired !== undefined ? { acquired } : {}) });
+  async function filesWith(assets: unknown[]) {
+    server.use(http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json({ ...SOURCE_FILE, assets })), http.get(url("/styles"), () => HttpResponse.json(STYLES)));
+    render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    const list = (await within(region).findByRole("heading", { name: "Files" })).nextElementSibling as HTMLElement;
+    return (id: string) => {
+      const li = [...list.querySelectorAll(":scope > li")].find((x) => x.textContent?.startsWith(`${id}.pdf`)) as HTMLElement | undefined;
+      if (!li) throw new Error(`no file ${id}`);
+      return li;
+    };
+  }
+  const how = (li: HTMLElement) => li.querySelector(".ao-source__acquired")?.textContent ?? undefined;
+
+  it("each method and each check result, in words", async () => {
+    const file = await filesWith([
+      asset("free-match", { method: "free_copy", via: "service", service: "arxiv", address: "https://arxiv.org/pdf/2101.00001", at: AT, tool, access: "public", check: { result: "match", by: "title" } }),
+      asset("free-no-service", { method: "free_copy", via: "service", address: "https://europepmc.org/articles/PMC1/pdf", at: AT, tool, access: "public", check: { result: "match", by: "doi" } }),
+      asset("free-doab", { method: "free_copy", via: "service", service: "doab", address: "https://library.oapen.org/bitstream/1/2.pdf", at: AT, tool, access: "public" }),
+      asset("library-doubt", { method: "library_access", via: "sign-in-window", address: "https://www.publisher.example/doi/pdf/10.5555/x", at: AT, tool, access: "signed-in-session", check: { result: "accepted-after-mismatch", why: "other-doi" } }),
+      asset("library-title", { method: "library_access", via: "sign-in-window", address: "https://www.publisher.example/doi/pdf/10.5555/y", at: AT, tool, access: "signed-in-session", check: { result: "accepted-after-mismatch", why: "title-absent" } }),
+      asset("later-method", { method: "some_later_way", via: "service", address: "https://files.example.org/a.pdf", at: AT, tool, access: "public" }),
+      asset("plain"),
+    ]);
+    expect(how(file("free-match"))).toBe(`A free copy from arxiv.org, found through arXiv. ${ADDED} The app's check had said it looked like the right file.`);
+    expect(how(file("free-no-service"))).toBe(`A free copy from europepmc.org. ${ADDED} The app's check had said it looked like the right file.`);
+    expect(how(file("free-doab"))).toBe(`A free copy from library.oapen.org, found through Directory of Open Access Books. ${ADDED}`);
+    expect(how(file("library-doubt"))).toBe(`Fetched through your library (www.publisher.example). ${ADDED} You used it although the app's check had a doubt: The file names another DOI as its own.`);
+    expect(how(file("library-title"))).toBe(`Fetched through your library (www.publisher.example). ${ADDED} You used it although the app's check had a doubt: The file does not show this record's title with its author.`);
+    expect(how(file("later-method"))).toBe(`Got through Find and acquire. ${ADDED}`);
+    // A file without such a record shows nothing new.
+    expect(how(file("plain"))).toBeUndefined();
+    expect(file("plain").textContent).toBe("plain.pdf pdf · 1 KB");
+  });
+
+  it("R347 c: a free copy fetched in the app's own window says where the window was opened, never \"A free copy from <host>\"; other ways read as before", async () => {
+    const window_ = { method: "free_copy", via: "sign-in-window", at: AT, tool, access: "signed-in-session" };
+    const file = await filesWith([
+      asset("window-host", { ...window_, address: "https://repository.example.edu/handle/1/2", check: { result: "match", by: "title" } }),
+      asset("window-doubt", { ...window_, address: "https://doi.org/10.5555/x", check: { result: "accepted-after-mismatch", why: "other-doi" } }),
+      asset("window-no-host", { ...window_, address: "" }),
+      asset("service", { method: "free_copy", via: "service", service: "arxiv", address: "https://arxiv.org/pdf/2101.00001", at: AT, tool, access: "public" }),
+      asset("later-via", { method: "free_copy", via: "from-a-later-build", address: "https://files.example.org/a.pdf", at: AT, tool, access: "public" }),
+      asset("no-via", { method: "free_copy", address: "https://files.example.org/b.pdf", at: AT, tool, access: "public" }),
+      asset("library", { method: "library_access", via: "sign-in-window", address: "https://ezproxy.example.edu/x.pdf", at: AT, tool, access: "signed-in-session" }),
+    ]);
+    expect(how(file("window-host"))).toBe(`Fetched in the app's own window, opened at repository.example.edu. ${ADDED} The app's check had said it looked like the right file.`);
+    expect(how(file("window-doubt"))).toBe(`Fetched in the app's own window, opened at doi.org. ${ADDED} You used it although the app's check had a doubt: The file names another DOI as its own.`);
+    expect(how(file("window-no-host"))).toBe(`Fetched in the app's own window. ${ADDED}`);
+    for (const id of ["window-host", "window-doubt", "window-no-host"]) expect(how(file(id))).not.toMatch(/free copy|library/iu);
+    // A service's free copy, and a free copy whose way this build does not know: as before, no service invented.
+    expect(how(file("service"))).toBe(`A free copy from arxiv.org, found through arXiv. ${ADDED}`);
+    expect(how(file("later-via"))).toBe(`A free copy from files.example.org. ${ADDED}`);
+    expect(how(file("no-via"))).toBe(`A free copy from files.example.org. ${ADDED}`);
+    expect(how(file("library"))).toBe(`Fetched through your library (ezproxy.example.edu). ${ADDED}`);
+    // The host is the record's, shown through UserText.
+    expect([...file("window-host").querySelectorAll(".ao-source__acquired [dir=auto]")].map((p) => p.textContent)).toEqual(["repository.example.edu", `Nov ${new Date(AT).getDate()}, 2026`]);
+  });
+
+  it("R348 g: a file got through the library in the researcher's own browser says so, with the tab's host; every other way reads as before", async () => {
+    const browser = { method: "library_access", via: "browser-extension", at: AT, tool, access: "signed-in-session" };
+    const file = await filesWith([
+      asset("browser-host", { ...browser, address: "https://www.publisher.example/doi/pdf/10.5555/z", check: { result: "match", by: "title" } }),
+      asset("browser-doubt", { ...browser, address: "https://someone:secret@ezproxy.example.edu:8443/x.pdf", check: { result: "accepted-after-mismatch", why: "other-version" } }),
+      asset("browser-no-host", { ...browser, address: "" }),
+      asset("browser-hostile", { ...browser, address: "javascript:alert(1)" }),
+      asset("window-library", { method: "library_access", via: "sign-in-window", address: "https://ezproxy.example.edu/x.pdf", at: AT, tool, access: "signed-in-session" }),
+      asset("library-later-via", { method: "library_access", via: "from-a-later-build", address: "https://ezproxy.example.edu/y.pdf", at: AT, tool, access: "signed-in-session" }),
+      asset("free-browser-via", { method: "free_copy", via: "browser-extension", address: "https://files.example.org/c.pdf", at: AT, tool, access: "public" }),
+    ]);
+    expect(how(file("browser-host"))).toBe(`Got through your library in your own browser, sent from www.publisher.example. ${ADDED} The app's check had said it looked like the right file.`);
+    expect(how(file("browser-doubt"))).toBe(
+      `Got through your library in your own browser, sent from ezproxy.example.edu:8443. ${ADDED} You used it although the app's check had a doubt: The file seems to be another volume, part or edition of this work.`,
+    );
+    expect(file("browser-doubt").textContent).not.toMatch(/someone|secret/u);
+    expect(how(file("browser-no-host"))).toBe(`Got through your library in your own browser. ${ADDED}`);
+    expect(how(file("browser-hostile"))).toBe(`Got through your library in your own browser. ${ADDED}`);
+    for (const id of ["browser-host", "browser-doubt", "browser-no-host"]) expect(how(file(id))).not.toMatch(/\badd(s|ed)?\b|window/iu);
+    // The host is the record's, through UserText.
+    expect([...file("browser-host").querySelectorAll(".ao-source__acquired [dir=auto]")].map((p) => p.textContent)).toEqual(["www.publisher.example", `Nov ${new Date(AT).getDate()}, 2026`]);
+    // Every other combination as before.
+    expect(how(file("window-library"))).toBe(`Fetched through your library (ezproxy.example.edu). ${ADDED}`);
+    expect(how(file("library-later-via"))).toBe(`Fetched through your library (ezproxy.example.edu). ${ADDED}`);
+    expect(how(file("free-browser-via"))).toBe(`A free copy from files.example.org. ${ADDED}`);
+  });
+
+  it("every service as the Search sources screen names it", async () => {
+    const names = { openalex: "OpenAlex", unpaywall: "Unpaywall", arxiv: "arXiv", europepmc: "Europe PMC", semanticscholar: "Semantic Scholar", doab: "Directory of Open Access Books", internetarchive: "Internet Archive" };
+    const file = await filesWith(Object.keys(names).map((s) => asset(s, { method: "free_copy", via: "service", service: s, address: "https://archive.org/download/x/x.pdf", at: AT, tool, access: "public" })));
+    for (const [s, name] of Object.entries(names)) expect(how(file(s))).toBe(`A free copy from archive.org, found through ${name}. ${ADDED}`);
+  });
+
+  it("the host is parsed from the recorded address, never taken as given; every part from the record through UserText; hostile values are text", async () => {
+    const file = await filesWith([
+      asset("userinfo", { method: "library_access", via: "sign-in-window", address: "https://someone:secret@ezproxy.example.edu:8443/x.pdf?token=abc#frag", at: AT, tool, access: "signed-in-session" }),
+      asset("markup", { method: "free_copy", via: "service", service: "<img src=x onerror=alert(1)>", address: "https://xn--bcher-kva.example/<b>bold</b>.pdf", at: AT, tool, access: "public", host: "<b>evil</b>" }),
+      asset("not-an-address", { method: "free_copy", via: "service", service: "arxiv", address: "javascript:alert(1)", at: AT, tool, access: "public" }),
+      asset("garbage", { method: "library_access", via: "sign-in-window", address: "not an address <i>x</i>", at: "not a date", tool, access: "signed-in-session", check: { result: "accepted-after-mismatch", why: "from-a-later-build" } }),
+      asset("looks-right-doubt", { method: "free_copy", via: "service", address: "https://arxiv.org/pdf/1", at: AT, tool, access: "public", check: { result: "accepted-after-mismatch", why: "looks-right" } }),
+      asset("later-check", { method: "free_copy", via: "service", address: "https://arxiv.org/pdf/1", at: AT, tool, access: "public", check: { result: "some-later-result" } }),
+      asset("not-an-object", "free_copy"),
+    ]);
+    expect(how(file("userinfo"))).toBe(`Fetched through your library (ezproxy.example.edu:8443). ${ADDED}`);
+    expect(file("userinfo").textContent).not.toMatch(/someone|secret|token|frag/u);
+    // An unknown service is no service; the host is the address's own; markup stays text.
+    expect(how(file("markup"))).toBe(`A free copy from xn--bcher-kva.example. ${ADDED}`);
+    expect(file("markup").querySelector("img, b")).toBeNull();
+    expect(file("markup").textContent).not.toContain("evil");
+    // No host can be read: said without one; no date: no "Fetched on"; a check this build does not know: no sentence.
+    expect(how(file("not-an-address"))).toBe(`A free copy, found through arXiv. ${ADDED}`);
+    expect(how(file("garbage"))).toBe("Fetched through your library.");
+    expect(file("garbage").querySelector("i")).toBeNull();
+    expect(how(file("looks-right-doubt"))).toBe(`A free copy from arxiv.org. ${ADDED}`);
+    expect(how(file("later-check"))).toBe(`A free copy from arxiv.org. ${ADDED}`);
+    expect(how(file("not-an-object"))).toBeUndefined();
+    // The parts from the record are outside text: bidi-isolated.
+    const parts = file("userinfo").querySelectorAll(".ao-source__acquired [dir=auto]");
+    expect([...parts].map((p) => p.textContent)).toEqual(["ezproxy.example.edu:8443", `Nov ${new Date(AT).getDate()}, 2026`]);
   });
 });

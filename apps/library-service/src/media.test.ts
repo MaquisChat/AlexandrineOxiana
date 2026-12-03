@@ -17,8 +17,9 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { deviceDeps, type Deps } from "@ao/library";
-import { MEDIA_TICKET_PATH, type MediaTicketResponse } from "@ao/shared";
+import { MEDIA_TICKET_IDLE_MS, MEDIA_TICKET_LIFETIME_MS, MEDIA_TICKET_PATH, type MediaTicketResponse } from "@ao/shared";
 import { tinyPng } from "../../../tests/fixtures/generate.mjs";
+import { MEDIA_TICKET_MARKS_MAX } from "./media.js";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -81,20 +82,20 @@ async function openLibrary(): Promise<void> {
   expect(r.status, r.body).toBe(200);
 }
 
-async function newProject(encrypted = false, name = "Study"): Promise<string> {
-  const r = await call({ method: "POST", url: "/projects", body: { name, governanceYaml: OPEN_GOV, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } } });
+async function newProject(encrypted = false, name = "Study", governanceYaml = OPEN_GOV): Promise<string> {
+  const r = await call({ method: "POST", url: "/projects", body: { name, governanceYaml, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } } });
   expect(r.status, r.body).toBe(200);
   return r.json.project.id as string;
 }
 
 /** A source with one original made from `file` (through the library, as an import would). */
-async function sourceWith(projectId: string, file: string, type = "audio"): Promise<{ sid: string; aid: string }> {
+async function sourceWith(projectId: string, file: string, type = "audio", identifiable = false): Promise<{ sid: string; aid: string }> {
   const repo = svc.state.session!.repo;
   const sf = await repo.createSource(
     projectId,
     { projectIds: [projectId], type: type as never, title: { variants: [{ lang: "en", kind: "original", value: "Recording" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
     [{ path: file, role: "original", handling: "copy" }],
-    { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false } },
+    { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable } },
   );
   return { sid: sf.source.id, aid: sf.assets[0]!.id };
 }
@@ -716,6 +717,53 @@ describe("pictures (R135 1)", () => {
     expect(r.status).toBe(413);
     expect(r.json.error.code).toBe("PAYLOAD_TOO_LARGE");
   });
+
+  it("FR-739 (1): a lock while a picture is being sent cuts it, as the document routes do — nothing read after the lock leaves, the later part never arrives, the next request answers as locked", async () => {
+    await start();
+    const port = await svc.listen(0);
+    hostHeader = { host: `127.0.0.1:${port}` };
+    await openLibrary();
+    const pid = await newProject(true);
+    // A large picture with a known marker in its later part: it arrives only if a read is made after the lock.
+    const png = Buffer.concat([tinyPng(), randomBytes(12 * CHUNK)]);
+    const MARKER = Buffer.from("FR739-the-later-part-of-the-picture-0123456789", "latin1");
+    const markerAt = png.length - 4096;
+    MARKER.copy(png, markerAt);
+    const { sid, aid } = await sourceWith(pid, await scratch("long.png", png), "image");
+    const url = contentUrl(pid, sid, aid);
+    const parts: Buffer[] = [];
+    let res: import("node:http").IncomingMessage | undefined;
+    let firstData: () => void = () => {};
+    const first = new Promise<void>((r) => (firstData = r));
+    let ended: (how: string) => void = () => {};
+    const done = new Promise<string>((r) => (ended = r));
+    const req = httpRequest({ host: "127.0.0.1", port, path: url, method: "GET", headers: { host: `127.0.0.1:${port}`, ...auth } }, (r) => {
+      res = r;
+      r.on("data", (d: Buffer) => {
+        parts.push(d);
+        if (parts.length === 1) {
+          r.pause();
+          firstData();
+        }
+      });
+      r.on("close", () => ended(r.complete ? "end" : "aborted"));
+    });
+    req.on("error", () => ended("aborted"));
+    req.end();
+    await first;
+    expect(res?.statusCode).toBe(200);
+    // Locked while the picture is under way (its reader paused after the first data): the key is wiped before going on.
+    await svc.state.session!.repo.lockProject(pid);
+    res!.resume();
+    // Cut: never complete — what the service had read before the lock may still arrive (it was in flight), nothing more.
+    expect(await done).toBe("aborted");
+    const got = Buffer.concat(parts);
+    expect(got.equals(png.subarray(0, got.length)), "only the picture's own bytes, in order").toBe(true);
+    expect(got.includes(MARKER), `the later part arrived (${got.length} of ${png.length} bytes)`).toBe(false);
+    expect(got.length).toBeLessThan(markerAt);
+    const again = await call({ url });
+    expect([again.status, again.json?.error?.code]).toEqual([423, "PROJECT_LOCKED"]);
+  });
 });
 
 describe("fix round 1 (R140): the token exemption belongs to the media route only", () => {
@@ -911,6 +959,31 @@ describe("fix round 1 (R140): an error before the first byte", () => {
     quietLogs();
   });
 
+  it("FR-739 (3): a picture or recording sealed under ANOTHER project's key, its project unlocked, is not 'locked': 409, the sentence for a file that cannot be decrypted", async () => {
+    await start();
+    await openLibrary();
+    const pid = await newProject(true, "One");
+    const other = await newProject(true, "Two");
+    const png = Buffer.concat([tinyPng(), randomBytes(5000)]);
+    const pic = await sourceWith(pid, await scratch("shot.png", png), "image");
+    const rec = await sourceWith(pid, await scratch("a.mp4", randomBytes(5000)), "video");
+    const theirs = await sourceWith(other, await scratch("theirs.png", png), "image");
+    const at = async (p: string, sid: string, aid: string) => join(tmp, "Lib", ...(await svc.state.session!.repo.getSource(p, sid)).assets.find((a) => a.id === aid)!.path.split("/"));
+    const foreign = await readFile(await at(other, theirs.sid, theirs.aid));
+    await writeFile(await at(pid, pic.sid, pic.aid), foreign);
+    await writeFile(await at(pid, rec.sid, rec.aid), foreign);
+    const CANNOT = "An encrypted file could not be read (damaged, or made with another key).";
+    const r = await call({ url: `/projects/${pid}/sources/${pic.sid}/assets/${pic.aid}/content` });
+    expect([r.status, r.json]).toEqual([409, { error: { code: "CONFLICT", message: CANNOT } }]);
+    const t = await call({ method: "POST", url: ticketUrl(pid, rec.sid, rec.aid) });
+    expect([t.status, t.json]).toEqual([409, { error: { code: "CONFLICT", message: CANNOT } }]);
+    expect(r.body).not.toContain(tmp);
+    quietLogs();
+    // The lock itself answers as before.
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect((await call({ url: `/projects/${pid}/sources/${pic.sid}/assets/${pic.aid}/content` })).status).toBe(423);
+  });
+
   it("a lock racing the start of a request: the service's error shape, no bytes", async () => {
     let pid = "";
     await start({
@@ -930,5 +1003,153 @@ describe("fix round 1 (R140): an error before the first byte", () => {
     expect(r.headers["content-range"]).toBeUndefined();
     expect(r.body).not.toContain(t.path.slice(7));
     quietLogs();
+  });
+});
+
+describe("a stored file found changed while it is played (FR-217, FR-219)", () => {
+  /** Flips a byte `fromEnd` bytes before the end of the stored (encrypted) file. */
+  async function tamperAt(pid: string, sid: string, aid: string, at: (size: number) => number): Promise<void> {
+    const sf = await svc.state.session!.repo.getSource(pid, sid);
+    const abs = join(tmp, "Lib", ...sf.assets.find((a) => a.id === aid)!.path.split("/"));
+    const raw = await readFile(abs);
+    const i = at(raw.length);
+    raw[i] = raw[i]! ^ 0xff;
+    await writeFile(abs, raw);
+  }
+  /** A whole-file GET on the real socket; resolves with the bytes received, however it ends. */
+  function getAll(port: number, path: string): Promise<number> {
+    return new Promise((resolve) => {
+      let got = 0;
+      const req = httpRequest({ host: "127.0.0.1", port, path, method: "GET", headers: { host: `127.0.0.1:${port}` } }, (res) => {
+        res.on("data", (d: Buffer) => (got += d.length));
+        res.on("end", () => resolve(got));
+        res.on("error", () => resolve(got));
+        res.on("aborted", () => resolve(got));
+      });
+      req.on("error", () => resolve(got));
+      req.end();
+    });
+  }
+  const revoke = (path: string) => call({ method: "POST", url: "/media-tickets/revoke", body: { path } });
+
+  it("a change found part-way through a stream: the cut ticket's revoke says FILE_CHANGED (a code, no sentence, no path)", async () => {
+    await start();
+    const port = await svc.listen(0);
+    hostHeader = { host: `127.0.0.1:${port}` };
+    await openLibrary();
+    const pid = await newProject(true);
+    const { sid, aid } = await sourceWith(pid, await scratch("a.mp4", randomBytes(3 * CHUNK)), "video");
+    const t = await ticket(pid, sid, aid);
+    await tamperAt(pid, sid, aid, (n) => n - 100); // in the last chunk: found after the first bytes were sent
+    const got = await getAll(port, t.path);
+    expect(got).toBeGreaterThan(0);
+    expect(got).toBeLessThan(3 * CHUNK);
+    // No wait (R467 M9): the ticket is marked before its stream is cut, and the cut is what ended `getAll`.
+    const r = await revoke(t.path);
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ revoked: true, ended: "FILE_CHANGED" });
+    expect(r.body).not.toContain(tmp);
+  });
+
+  it("a change found before the first byte: the same code; a ticket that ended normally carries none", async () => {
+    await start();
+    await openLibrary();
+    const pid = await newProject(true);
+    const { sid, aid } = await sourceWith(pid, await scratch("a.mp4", randomBytes(3 * CHUNK)), "video");
+    const good = await ticket(pid, sid, aid);
+    expect((await media(good.path, { range: "bytes=0-9" })).status).toBe(206);
+    expect((await revoke(good.path)).json).toEqual({ revoked: true });
+    const t = await ticket(pid, sid, aid);
+    await tamperAt(pid, sid, aid, () => 38 + 10);
+    expect((await media(t.path, { range: "bytes=10-20" })).status).toBe(409);
+    expect((await revoke(t.path)).json).toEqual({ revoked: true, ended: "FILE_CHANGED" });
+  });
+
+  it("a change in the file's header (its first bytes) is marked like a change in its body (M1, R467)", async () => {
+    await start();
+    await openLibrary();
+    const pid = await newProject(true);
+    const { sid, aid } = await sourceWith(pid, await scratch("a.mp4", randomBytes(3 * CHUNK)), "video");
+    const t = await ticket(pid, sid, aid);
+    await tamperAt(pid, sid, aid, () => 0);
+    const r = await media(t.path, { range: "bytes=0-9" });
+    expect(r.status).toBe(409);
+    const v = await revoke(t.path);
+    expect(v.json).toEqual({ revoked: false, ended: "FILE_CHANGED" });
+    expect(v.body).not.toContain(tmp);
+  });
+  it("a recording the app destroys while it streams is not 'changed outside the app': its stream ends and the revoke says FILE_DESTROYED (M3, R467)", async () => {
+    await start();
+    const port = await svc.listen(0);
+    hostHeader = { host: `127.0.0.1:${port}` };
+    await openLibrary();
+    // An interview due for destruction under the project's retention rule.
+    const gov = `${OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: true\n  pseudonymizeFileNames: false")}retention:\n  rawDataDestroyAfter: 2020-01-01\n`;
+    const pid = await newProject(true, "Study", gov);
+    const { sid, aid } = await sourceWith(pid, await scratch("a.mp4", randomBytes(16 * CHUNK)), "video", true);
+    const t = await ticket(pid, sid, aid);
+    let destroyed: { status: number; body: string } | undefined;
+    const got = await new Promise<number>((resolve) => {
+      let n = 0;
+      const req = httpRequest({ host: "127.0.0.1", port, path: t.path, method: "GET", headers: { host: `127.0.0.1:${port}` } }, (res) => {
+        res.on("data", (d: Buffer) => {
+          n += d.length;
+          if (!destroyed) {
+            destroyed = { status: 0, body: "" };
+            // The raw data is destroyed (on the researcher's order) while the recording streams.
+            res.pause();
+            void call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [aid], confirm: true } }).then((r) => {
+              destroyed = { status: r.status, body: r.body };
+              res.resume();
+            });
+          }
+        });
+        res.on("end", () => resolve(n));
+        res.on("error", () => resolve(n));
+        res.on("aborted", () => resolve(n));
+      });
+      req.on("error", () => resolve(n));
+      req.end();
+    });
+    expect(destroyed?.status, destroyed?.body).toBe(200);
+    expect(got).toBeLessThan(16 * CHUNK);
+    const v = await revoke(t.path);
+    expect(v.json).toEqual({ revoked: false, ended: "FILE_DESTROYED" });
+    expect(v.body).not.toContain(tmp);
+  });
+
+  it("the mark outlives the ticket's idle sweep long enough to be read once; it is bounded in time and in number (M2, R467)", async () => {
+    await start();
+    await openLibrary();
+    const pid = await newProject(true);
+    const { sid, aid } = await sourceWith(pid, await scratch("a.mp4", randomBytes(3 * CHUNK)), "video");
+    const t = await ticket(pid, sid, aid);
+    await tamperAt(pid, sid, aid, () => 38 + 10);
+    expect((await media(t.path, { range: "bytes=10-20" })).status).toBe(409);
+    clock.ms += MEDIA_TICKET_IDLE_MS + 60_000;
+    expect(svc.state.media.live()).toBe(0);
+    expect((await revoke(t.path)).json).toEqual({ revoked: false, ended: "FILE_CHANGED" });
+    // Read once.
+    expect((await revoke(t.path)).json).toEqual({ revoked: false });
+    // In time: no ticket lives longer than its lifetime, so neither does its mark.
+    const late = await ticket(pid, sid, aid);
+    expect((await media(late.path, { range: "bytes=10-20" })).status).toBe(409);
+    clock.ms += MEDIA_TICKET_LIFETIME_MS + 60_000;
+    expect(svc.state.media.live()).toBe(0);
+    expect((await revoke(late.path)).json).toEqual({ revoked: false });
+    // In number: the oldest marks give way.
+    // (Each is swept as idle before the next, so no more than one is live at once.)
+    const first = await ticket(pid, sid, aid);
+    expect((await media(first.path, { range: "bytes=10-20" })).status).toBe(409);
+    let last = first;
+    for (let i = 0; i < MEDIA_TICKET_MARKS_MAX; i++) {
+      clock.ms += MEDIA_TICKET_IDLE_MS + 1000;
+      last = await ticket(pid, sid, aid);
+      expect((await media(last.path, { range: "bytes=10-20" })).status).toBe(409);
+    }
+    clock.ms += MEDIA_TICKET_IDLE_MS + 1000;
+    expect(svc.state.media.live()).toBe(0);
+    expect((await revoke(first.path)).json).toEqual({ revoked: false });
+    expect((await revoke(last.path)).json).toEqual({ revoked: false, ended: "FILE_CHANGED" });
   });
 });

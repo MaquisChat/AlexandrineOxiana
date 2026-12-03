@@ -26,9 +26,21 @@ tauri-plugin-dialog = { version = "=2.8.4" }
 tauri-plugin-single-instance = { version = "=2.5.5" }
 serde_json = { version = "=1.0.154" }
 getrandom = { version = "=0.3.4" }
+# The sign-in window's own fetch of a PDF (Task F16, R225 ruling 7, R325 e): the system's TLS only
+# (Security.framework on macOS, OpenSSL on Linux), never rustls/aws-lc-rs/ring (R218). No proxy,
+# cookie store, cache, HTTP/2 or decompression feature: the request goes to the address the shell
+# checked, with the cookies the shell worked out.
+reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "=0.2.177" }
+
+# R457: WebKit is started on the main thread before the sign-in window's stores are listed or removed
+# (library_window.rs, `start_webkit`). Both crates are already in the build through wry (the same
+# versions and features); named here because the shell calls `+[WKWebsiteDataStore defaultDataStore]`.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "=0.6.5" }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebsiteDataStore"] }
 
 [profile.release]
 codegen-units = 1

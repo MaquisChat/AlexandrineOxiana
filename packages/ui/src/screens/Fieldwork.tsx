@@ -6,36 +6,44 @@
  * nothing is deleted. A participant or session can be deleted only when nothing links to it (asked
  * first); otherwise the service says what still does.
  */
-import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { ConsentRecord, GovernanceApi, Participant, Session } from "../api/governance";
 import { ApiClientError } from "../api/client";
+import { allOrCancel, FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { FileDrop } from "../components/FileDrop";
+import { useLatestRead } from "../components/leaveSignals";
+import { usePageRead } from "../components/PageReads";
+import { TryAgain } from "../components/TryAgain";
+import { READABLE_SCOPE_TEXT, useReadableNote } from "../components/ReadableNameNote";
 import { ChoiceDialog, ReasonOptionalDialog } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
 import { inAppLink, PATHS } from "../navigation";
 import "./GovernanceScreens.css";
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+/** `headingRef`: the heading can take focus (tabIndex -1), e.g. after what had it was deleted. */
+function Section({ title, children, headingRef }: { title: string; children: ReactNode; headingRef?: RefObject<HTMLHeadingElement | null> }) {
   const id = useId();
   return (
     <section className="ao-card" aria-labelledby={id}>
-      <h2 id={id}>{title}</h2>
+      <h2 id={id} ref={headingRef} tabIndex={headingRef ? -1 : undefined}>
+        {title}
+      </h2>
       {children}
     </section>
   );
 }
 
-function Field({ label, value, onChange, type = "text", required }: { label: string; value: string; onChange: (v: string) => void; type?: "text" | "date"; required?: boolean }) {
+function Field({ label, value, onChange, type = "text", required, describedBy }: { label: string; value: string; onChange: (v: string) => void; type?: "text" | "date"; required?: boolean; describedBy?: string | undefined }) {
   const id = useId();
   return (
     <>
       <label htmlFor={id}>{label}</label>
-      <input id={id} type={type} required={required} value={value} onChange={(e) => onChange(e.target.value)} />
+      <input id={id} type={type} required={required} value={value} aria-describedby={describedBy} onChange={(e) => onChange(e.target.value)} />
     </>
   );
 }
 
-function SessionEditor({ s, onSave, onCancel }: { s: Session; onSave: (patch: { date: string; place: string | null; notes: string | null }) => void; onCancel: () => void }) {
+function SessionEditor({ s, onSave, onCancel, busy }: { s: Session; onSave: (patch: { date: string; place: string | null; notes: string | null }) => void; onCancel: () => void; busy: boolean }) {
   const [v, setV] = useState({ date: s.date, place: s.place ?? "", notes: s.notes ?? "" });
   return (
     <form
@@ -48,7 +56,7 @@ function SessionEditor({ s, onSave, onCancel }: { s: Session; onSave: (patch: { 
       <Field type="date" label="Date of this session" required value={v.date} onChange={(date) => setV({ ...v, date })} />
       <Field label="Place of this session" value={v.place} onChange={(place) => setV({ ...v, place })} />
       <Field label="Notes on this session" value={v.notes} onChange={(notes) => setV({ ...v, notes })} />
-      <button type="submit" disabled={!v.date}>
+      <button type="submit" disabled={busy || !v.date}>
         Save session
       </button>
       <button type="button" onClick={onCancel}>
@@ -58,8 +66,10 @@ function SessionEditor({ s, onSave, onCancel }: { s: Session; onSave: (patch: { 
   );
 }
 
-function ConsentEditor({ c, onSave, onCancel }: { c: ConsentRecord; onSave: (patch: { scope: string; date: string; expires: string | null }) => void; onCancel: () => void }) {
+function ConsentEditor({ c, onSave, onCancel, encrypted, busy }: { c: ConsentRecord; onSave: (patch: { scope: string; date: string; expires: string | null }) => void; onCancel: () => void; encrypted?: boolean | undefined; busy: boolean }) {
   const [v, setV] = useState({ scope: c.scope, date: c.date, expires: c.expires ?? "" });
+  // R362 h: in an encrypted project the scope is kept where it can be read without the passphrase.
+  const readable = useReadableNote(encrypted, READABLE_SCOPE_TEXT);
   return (
     <form
       className="ao-field"
@@ -68,10 +78,11 @@ function ConsentEditor({ c, onSave, onCancel }: { c: ConsentRecord; onSave: (pat
         onSave({ scope: v.scope.trim(), date: v.date, expires: v.expires || null });
       }}
     >
-      <Field label="Scope of this consent" required value={v.scope} onChange={(scope) => setV({ ...v, scope })} />
+      <Field label="Scope of this consent" required value={v.scope} describedBy={readable.describedBy} onChange={(scope) => setV({ ...v, scope })} />
+      {readable.note}
       <Field type="date" label="Date of this consent" required value={v.date} onChange={(date) => setV({ ...v, date })} />
       <Field type="date" label="Expiry of this consent" value={v.expires} onChange={(expires) => setV({ ...v, expires })} />
-      <button type="submit" disabled={!v.scope.trim() || !v.date}>
+      <button type="submit" disabled={busy || !v.scope.trim() || !v.date}>
         Save consent
       </button>
       <button type="button" onClick={onCancel}>
@@ -81,43 +92,130 @@ function ConsentEditor({ c, onSave, onCancel }: { c: ConsentRecord; onSave: (pat
   );
 }
 
-export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: string }) {
+/** `encrypted`: the project is encrypted (R362 h: a consent's scope typed here says it can be read without the passphrase). */
+/** The last part of a dropped file's path: its name, never the folders it is in (FR-168). */
+const fileName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+/** R463 M4: why a signed form cannot be detached here. */
+export const DETACH_READ_ONLY = "This library is open read-only here, so a signed form cannot be detached.";
+
+/**
+ * `readOnly`: the library is open read-only here; the detach is then not offered (R463 M4). `firstReadMs` (FR-756,
+ * R579): how long the records are waited for before the read is given up (smaller in tests).
+ */
+export function Fieldwork({ api, projectId, encrypted, readOnly, firstReadMs = FIRST_READ_TIMEOUT_MS }: { api: GovernanceApi; projectId: string; encrypted?: boolean | undefined; readOnly?: boolean; firstReadMs?: number }) {
+  const readableScope = useReadableNote(encrypted, READABLE_SCOPE_TEXT);
   const [participants, setParticipants] = useState<Participant[] | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [consents, setConsents] = useState<ConsentRecord[]>([]);
   const [complete, setComplete] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * FR-756: the records' last read got no answer (none in time, or the service could not be reached): its sentence, with
+   * "Try again". Kept apart from `error` (R605 M5): a re-read after an act, given up, never replaces the act's message.
+   */
+  const [unanswered, setUnanswered] = useState<string | null>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const [result, setResult] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Participant | null>(null);
+  /** The session whose deletion is asked about (R379, I4: never deleted at one press). */
+  const [deletingSession, setDeletingSession] = useState<Session | null>(null);
+  const sessionsHeading = useRef<HTMLHeadingElement>(null);
+  /** Bumped after a session was deleted: focus goes to the Sessions heading (its button is gone). */
+  const [sessionGone, setSessionGone] = useState(0);
+  useEffect(() => {
+    if (sessionGone) sessionsHeading.current?.focus();
+  }, [sessionGone]);
+  /** The same after a participant was deleted, and after a consent was withdrawn (its button goes) (R467 I2). */
+  const participantsHeading = useRef<HTMLHeadingElement>(null);
+  const [participantGone, setParticipantGone] = useState(0);
+  useEffect(() => {
+    if (participantGone) participantsHeading.current?.focus();
+  }, [participantGone]);
+  const consentsHeading = useRef<HTMLHeadingElement>(null);
+  const [consentWithdrawn, setConsentWithdrawn] = useState(0);
+  useEffect(() => {
+    if (consentWithdrawn) consentsHeading.current?.focus();
+  }, [consentWithdrawn]);
   const [busy, setBusy] = useState(false);
   const [withdrawing, setWithdrawing] = useState<ConsentRecord | null>(null);
+  /** FR-160: the consent record whose signed form the researcher asked to detach (asked in a dialog, with a reason). */
+  const [detaching, setDetaching] = useState<ConsentRecord | null>(null);
+  /** R463 M3: the record whose form was just detached: once its drop zone is back, focus goes to the control that attaches a form. */
+  const [detachedFrom, setDetachedFrom] = useState<string | null>(null);
+  const attachAreas = useRef(new Map<string, HTMLDivElement>());
   /** A dropped form the service refused because it was detached from this record before (R119): offered for an explicit re-attach. */
   const [reattach, setReattach] = useState<{ consentId: string; path: string } | null>(null);
+  /** FR-168: the re-attach offer takes focus when it appears, so that it is not missed (a screen reader reads it). */
+  const reattachOffer = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (reattach) reattachOffer.current?.focus();
+  }, [reattach]);
   const [session, setSession] = useState({ date: "", place: "", notes: "", participantIds: [] as string[] });
   const [consent, setConsent] = useState({ participantId: "", scope: "", date: "", expires: "" });
   const ids = useId();
 
   /** The last change put sources in the review queue: the result links to it (Task 67). */
   const [flagged, setFlagged] = useState(false);
+  /** R605 M3: one read at a time (a newer one replaces it), cancelled when the screen is left. */
+  const reads = useLatestRead();
   const load = useCallback(async () => {
+    const outer = reads.begin();
     try {
-      const [p, s, c] = await Promise.all([api.participants(projectId), api.sessions(projectId), api.consents(projectId)]);
+      // FR-756: the three reads are given up together after `firstReadMs` when they have not all settled; the failure of
+      // one cancels the others at once (R605 M6).
+      const [p, s, c] = await readWithin(
+        (signal) => allOrCancel(signal, [(sg) => api.participants(projectId, { signal: sg }), (sg) => api.sessions(projectId, { signal: sg }), (sg) => api.consents(projectId, { signal: sg })]),
+        firstReadMs,
+        outer,
+      );
+      if (!reads.settled(outer)) return;
       setParticipants(p.participants);
       setSessions(s.sessions);
       setConsents(c.consents);
       setComplete(p.complete && s.complete && c.complete);
+      setUnanswered(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "The fieldwork records could not be loaded.");
+      if (!reads.settled(outer)) return;
+      // A pending focus target must never fire later, by surprise (n2).
+      setDetachedFrom(null);
+      if (isUnreachable(err)) setUnanswered((err as Error).message);
+      else {
+        setUnanswered(null);
+        setError(err instanceof Error ? err.message : "The fieldwork records could not be loaded.");
+      }
     }
-  }, [api, projectId]);
+  }, [api, projectId, firstReadMs, reads]);
   useEffect(() => {
     void load();
   }, [load]);
+  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
+  const { yields, retryAll } = usePageRead("fieldwork", {
+    sentence: unanswered ?? undefined,
+    out: reads.out,
+    retry: () => {
+      setUnanswered(null);
+      void load();
+    },
+  });
 
-  /** Runs a change, shows its error (if any) and reloads the records. */
+  /** A request of this screen is running (R379, I3): a second press, a doubled submit or a held key is not taken. */
+  const busyRef = useRef(false);
+  /** Where focus was when the request started: it goes back there once the controls are enabled again. */
+  const focusBack = useRef<HTMLElement | null>(null);
+
+  /**
+   * Runs a change, shows its error (if any) and reloads the records — one at a time (R379, I3): a
+   * call while one runs is ignored (a consent record can never be deleted, a participant's code is
+   * used up for good), and every control that starts a request is disabled meanwhile.
+   */
   const run = async (fn: () => Promise<string | void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    focusBack.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
     setError(null);
+    setUnanswered(null);
     setResult(null);
     setFlagged(false);
     setBusy(true);
@@ -127,37 +225,79 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
     } catch (err) {
       setError(err instanceof Error ? err.message : "That could not be done.");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
     await load();
   };
+
+  // The request ended and the controls are back: focus returns to where it was (disabling a focused
+  // button drops focus in the browsers). A control still disabled (an emptied form) hands it to its
+  // form's first field; one that is gone (a dialog closed meanwhile) is left to the dialog.
+  useEffect(() => {
+    if (busy) return;
+    const el = focusBack.current;
+    focusBack.current = null;
+    if (!el || !el.isConnected) return;
+    const lost = document.activeElement === null || document.activeElement === document.body || document.activeElement === el;
+    if (!lost) return;
+    if (!(el as HTMLButtonElement).disabled) {
+      if (document.activeElement !== el) el.focus();
+      return;
+    }
+    const first = el.closest("form")?.querySelector<HTMLElement>("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+    first?.focus();
+  }, [busy]);
+
+  useEffect(() => {
+    if (!detachedFrom || busy) return;
+    const area = attachAreas.current.get(detachedFrom);
+    if (!area) return;
+    setDetachedFrom(null);
+    area.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled)")?.focus();
+  }, [detachedFrom, busy, consents]);
 
   const codeOf = (id: string) => participants?.find((p) => p.id === id)?.code ?? "(removed participant)";
 
   if (!participants) {
     return (
       <main className="ao-screen">
-        <h1>Fieldwork</h1>
+        <h1 ref={headingRef} tabIndex={-1}>
+          Fieldwork
+        </h1>
         {error ? (
           <p role="alert" className="ao-warning">
             {error}
           </p>
-        ) : (
-          <p role="status">Loading…</p>
-        )}
+        ) : null}
+        {unanswered && !yields ? (
+          <p role="alert" className="ao-warning">
+            {unanswered}
+          </p>
+        ) : null}
+        {!error && !unanswered && <p role="status">Loading…</p>}
+        {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
       </main>
     );
   }
 
   return (
     <main className="ao-screen">
-      <h1>Fieldwork</h1>
+      <h1 ref={headingRef} tabIndex={-1}>
+        Fieldwork
+      </h1>
       {!complete ? <p className="ao-hint">This project is locked: identifying details, places and notes are hidden until it is unlocked.</p> : null}
       {error ? (
         <p role="alert" className="ao-warning">
           {error}
         </p>
       ) : null}
+      {unanswered && !yields ? (
+        <p role="alert" className="ao-warning">
+          {unanswered}
+        </p>
+      ) : null}
+      {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
       {result ? (
         <p role="status" aria-label="Fieldwork result" className="ao-ok">
           {result}
@@ -171,31 +311,32 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
         </p>
       ) : null}
 
-      <Section title="Participants">
+      <Section title="Participants" headingRef={participantsHeading}>
         <ul className="ao-list">
           {participants.map((p) => (
             <li key={p.id} className="ao-field">
               <UserText>{p.code}</UserText>
               <span className="ao-hint">{p.consentIds.length === 1 ? "1 consent record" : `${p.consentIds.length} consent records`}</span>
-              <button type="button" aria-label={`Delete ${p.code}`} onClick={() => setDeleting(p)}>
+              <button type="button" aria-label={`Delete ${p.code}`} disabled={busy} onClick={() => setDeleting(p)}>
                 Delete
               </button>
             </li>
           ))}
         </ul>
-        <button type="button" onClick={() => void run(async () => void (await api.createParticipant(projectId, {})))}>
+        <button type="button" disabled={busy} onClick={() => void run(async () => void (await api.createParticipant(projectId, {})))}>
           Add participant
         </button>
         <p className="ao-hint">Each participant gets the next code (P-001, P-002, …). A code is never changed or given to anyone else; identifying details stay out of citations and file names.</p>
       </Section>
 
-      <Section title="Sessions">
+      <Section title="Sessions" headingRef={sessionsHeading}>
         <ul className="ao-list">
           {sessions.map((s) =>
             editing === s.id ? (
               <li key={s.id}>
                 <SessionEditor
                   s={s}
+                  busy={busy}
                   onCancel={() => setEditing(null)}
                   onSave={(patch) => {
                     setEditing(null);
@@ -215,7 +356,7 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
                 <button type="button" aria-label={`Edit the session of ${s.date}`} onClick={() => setEditing(s.id)}>
                   Edit
                 </button>
-                <button type="button" aria-label={`Delete the session of ${s.date}`} onClick={() => void run(async () => void (await api.deleteSession(projectId, s.id)))}>
+                <button type="button" aria-label={`Delete the session of ${s.date}`} disabled={busy} onClick={() => setDeletingSession(s)}>
                   Delete
                 </button>
               </li>
@@ -264,18 +405,20 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
             Notes
             <textarea rows={2} value={session.notes} onChange={(e) => setSession({ ...session, notes: e.target.value })} />
           </label>
-          <button type="submit" disabled={!session.date}>
+          <button type="submit" disabled={busy || !session.date}>
             Add session
           </button>
         </form>
       </Section>
 
-      <Section title="Consent records">
+      <Section title="Consent records" headingRef={consentsHeading}>
         <ul className="ao-list">
           {consents.map((c) => (
             <li key={c.id}>
               {editing === c.id ? (
                 <ConsentEditor
+                  busy={busy}
+                  encrypted={encrypted}
                   c={c}
                   onCancel={() => setEditing(null)}
                   onSave={(patch) => {
@@ -302,7 +445,7 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
                       <button type="button" aria-label={`Edit consent of ${codeOf(c.participantId)}`} onClick={() => setEditing(c.id)}>
                         Edit
                       </button>
-                      <button type="button" className="ao-danger" aria-label={`Withdraw consent of ${codeOf(c.participantId)}`} onClick={() => setWithdrawing(c)}>
+                      <button type="button" className="ao-danger" aria-label={`Withdraw consent of ${codeOf(c.participantId)}`} disabled={busy} onClick={() => setWithdrawing(c)}>
                         Withdraw
                       </button>
                     </>
@@ -310,33 +453,56 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
                 </div>
               )}
               {c.documentAssetId ? (
-                <p className="ao-hint">Signed form attached.</p>
+                <p className="ao-hint">
+                  Signed form attached.
+                  {!c.withdrawn && readOnly ? (
+                    <>
+                      {" "}
+                      <span>{DETACH_READ_ONLY}</span>
+                    </>
+                  ) : !c.withdrawn ? (
+                    <>
+                      {" "}
+                      <button type="button" aria-label={`Detach the signed form of ${codeOf(c.participantId)}…`} disabled={busy} onClick={() => setDetaching(c)}>
+                        Detach the form…
+                      </button>
+                    </>
+                  ) : null}
+                </p>
               ) : !c.withdrawn ? (
-                <FileDrop
-                  prompt="Drop the signed consent form here (a PDF or an image, up to 100 MB)."
-                  fieldLabel="Or add the form by its full path"
-                  single={{ message: "Drop one signed form at a time: each consent record holds one form. Nothing was added." }}
-                  onPaths={(paths) =>
-                    void run(async () => {
-                      setReattach(null);
-                      try {
-                        const r = await api.attachConsentDocument(projectId, c.id, paths[0]!);
-                        return r.note ? `Signed form attached. ${r.note}` : undefined;
-                      } catch (err) {
-                        if (err instanceof ApiClientError && err.reason === "detached-form") {
-                          setReattach({ consentId: c.id, path: paths[0]! });
-                          return;
+                <div
+                  ref={(el) => {
+                    if (el) attachAreas.current.set(c.id, el);
+                    else attachAreas.current.delete(c.id);
+                  }}
+                >
+                  <FileDrop
+                    prompt="Drop the signed consent form here (a PDF or an image, up to 100 MB)."
+                    fieldLabel="Or add the form by its full path"
+                    single={{ message: "Drop one signed form at a time: each consent record holds one form. Nothing was added." }}
+                    disabled={busy}
+                    onPaths={(paths) =>
+                      void run(async () => {
+                        setReattach(null);
+                        try {
+                          const r = await api.attachConsentDocument(projectId, c.id, paths[0]!);
+                          return r.note ? `Signed form attached. ${r.note}` : undefined;
+                        } catch (err) {
+                          if (err instanceof ApiClientError && err.reason === "detached-form") {
+                            setReattach({ consentId: c.id, path: paths[0]! });
+                            return;
+                          }
+                          throw err;
                         }
-                        throw err;
-                      }
-                    })
-                  }
-                />
+                      })
+                    }
+                  />
+                </div>
               ) : null}
               {reattach?.consentId === c.id && !c.documentAssetId && (
-                <div role="group" aria-label={`Re-attach the signed form of ${codeOf(c.participantId)}?`} className="ao-field">
+                <div ref={reattachOffer} tabIndex={-1} role="group" aria-label={`Re-attach the signed form of ${codeOf(c.participantId)}?`} className="ao-field">
                   <span>
-                    This form was detached from this consent record before. Re-attach it? Re-attaching is recorded in the project&apos;s audit log.
+                    “<UserText>{fileName(reattach.path)}</UserText>” was detached from this consent record before. Re-attach it? Re-attaching is recorded in the project&apos;s audit log.
                   </span>
                   <button
                     type="button"
@@ -381,7 +547,8 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
               ))}
             </select>
             <label htmlFor={`${ids}-cs`}>Scope</label>
-            <input id={`${ids}-cs`} type="text" required value={consent.scope} onChange={(e) => setConsent({ ...consent, scope: e.target.value })} />
+            <input id={`${ids}-cs`} type="text" required value={consent.scope} aria-describedby={readableScope.describedBy} onChange={(e) => setConsent({ ...consent, scope: e.target.value })} />
+            {readableScope.note}
           </div>
           <div className="ao-field">
             <label htmlFor={`${ids}-cd`}>Consent date</label>
@@ -389,7 +556,7 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
             <label htmlFor={`${ids}-ce`}>Expires</label>
             <input id={`${ids}-ce`} type="date" value={consent.expires} onChange={(e) => setConsent({ ...consent, expires: e.target.value })} />
           </div>
-          <button type="submit" disabled={!consent.participantId || !consent.scope.trim() || !consent.date}>
+          <button type="submit" disabled={busy || !consent.participantId || !consent.scope.trim() || !consent.date}>
             Add consent record
           </button>
         </form>
@@ -403,9 +570,14 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
           onCancel={() => setDeleting(null)}
           onConfirm={() => {
             const p = deleting;
+            let gone = false;
             void run(async () => {
               await api.deleteParticipant(projectId, p.id);
-            }).finally(() => setDeleting(null));
+              gone = true;
+            }).finally(() => {
+              setDeleting(null);
+              if (gone) setParticipantGone((n) => n + 1);
+            });
           }}
         >
           <p>
@@ -413,6 +585,78 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
             pseudonym map refer to cannot be deleted; withdraw their consent instead.
           </p>
         </ChoiceDialog>
+      ) : null}
+
+      {deletingSession ? (
+        <ChoiceDialog
+          title={
+            // The place is the researcher's text: isolated, so that its direction marks cannot reorder the heading (R399 e).
+            <>
+              Delete the session of {deletingSession.date}
+              {deletingSession.place ? (
+                <>
+                  , <UserText>{deletingSession.place}</UserText>
+                </>
+              ) : null}
+            </>
+          }
+          action="Delete session"
+          busy={busy}
+          onCancel={() => setDeletingSession(null)}
+          onConfirm={() => {
+            const s = deletingSession;
+            let gone = false;
+            void run(async () => {
+              await api.deleteSession(projectId, s.id);
+              gone = true;
+            }).finally(() => {
+              setDeletingSession(null);
+              if (gone) setSessionGone((n) => n + 1);
+            });
+          }}
+        >
+          <p>
+            The session of <UserText>{deletingSession.date}</UserText>
+            {deletingSession.place ? (
+              <>
+                {" "}
+                in <UserText>{deletingSession.place}</UserText>
+              </>
+            ) : null}{" "}
+            will be deleted, with its date, place and notes. A session that sources refer to cannot be deleted.
+          </p>
+        </ChoiceDialog>
+      ) : null}
+
+      {detaching ? (
+        <ReasonOptionalDialog
+          title="Detach the signed form"
+          label="Reason (kept in the project's audit log, sealed in encrypted projects)"
+          action="Detach the form"
+          required
+          onCancel={() => setDetaching(null)}
+          onConfirm={(reason) => {
+            const c = detaching;
+            setDetaching(null);
+            // A governed, audited change in the library (updateConsent: `consent.document-detach`, R117 I3); the form stays a source of the project.
+            void run(async () => {
+              try {
+                await api.updateConsent(projectId, c.id, { documentAssetId: null, detachReason: reason });
+              } catch (err) {
+                // n1: the form was already detached elsewhere: the reload shows the attach control, so focus goes there too.
+                if (err instanceof Error && /no longer attached/.test(err.message)) setDetachedFrom(c.id);
+                throw err;
+              }
+              setDetachedFrom(c.id);
+              return "The signed form was detached. It stays in the project; you can now attach the right form to this consent record.";
+            });
+          }}
+        >
+          <p>
+            The signed form attached to the consent record of <UserText>{codeOf(detaching.participantId)}</UserText> (“<UserText>{detaching.scope}</UserText>”, <UserText>{detaching.date}</UserText>) will be detached
+            from it. The form itself stays in the project; only its link to this record is removed. Detaching it needs a reason.
+          </p>
+        </ReasonOptionalDialog>
       ) : null}
 
       {withdrawing ? (
@@ -424,11 +668,15 @@ export function Fieldwork({ api, projectId }: { api: GovernanceApi; projectId: s
           onConfirm={(reason) => {
             const c = withdrawing;
             setWithdrawing(null);
+            let done = false;
             void run(async () => {
               const r = await api.withdrawConsent(projectId, c.id, reason || undefined);
               const n = r.flaggedSourceIds.length;
               setFlagged(n > 0);
+              done = true;
               return `Consent withdrawn. ${n === 1 ? "1 source was" : `${n} sources were`} flagged for review; nothing was deleted.`;
+            }).finally(() => {
+              if (done) setConsentWithdrawn((n) => n + 1);
             });
           }}
         >

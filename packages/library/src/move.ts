@@ -20,12 +20,13 @@ import { createReadStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { dateRuleZone, evaluate, newId, parseGovernance, type PolicyDecision, type ResidencyKind } from "@ao/core";
+import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT } from "@ao/shared";
 import { scrubPaths } from "./app-settings.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { MOVED_MARKER, MOVE_JOURNAL, isClosed, openLibraryInternal, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, isClosed, openLibraryInternal, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, peekLock, readLock, releaseLock } from "./lock.js";
 import {
@@ -33,11 +34,13 @@ import {
   addPendingOldCopy,
   getPendingOldCopy,
   isExpired,
+  moveFinished,
   listPendingOldCopies,
   listUnfinishedMoves,
   markPendingComplete,
   readVerifiedHashes,
-  removePendingOldCopy,
+  markPendingDeleted,
+  sameFolder,
   type PendingOldCopy,
 } from "./old-copies.js";
 import { addKnownPath, registerLibrary } from "./registry.js";
@@ -77,6 +80,12 @@ export type MoveRefusal =
   | "unreadable-project"
   | "name-collision"
   | "old-copy-in-use"
+  /** finishMoveAt: the library's new place is open on another computer. */
+  | "in-use"
+  /** deleteOldCopy: the move of this old copy has not finished (its journal is still at the new place, R583 M2). */
+  | "move-unfinished"
+  /** finishMoveAt: the library at the new place was saved by a newer version of the app. */
+  | "newer-format"
   | "nothing-to-complete";
 
 /** The move may not start (or the old copy may not be deleted now); nothing was changed. */
@@ -164,7 +173,10 @@ export interface MoveOptions extends Omit<PlanOptions, "now"> {
   excludeProjectIds?: string[];
   /** Called as work progresses; throwing (or rejecting) aborts the move like an interruption. */
   onProgress?: (p: MoveProgress) => void | Promise<void>;
-  /** The library's open index; it is checkpointed so `library.sqlite` is complete without its WAL. */
+  /**
+   * The library's open index. It is checkpointed before the copy, so `library.sqlite` is complete without its WAL, and
+   * the move closes it together with the source library, before the source's lock is released (R570 b).
+   */
   index?: IndexHandle;
   /** An already-open repo on the destination library (rare); otherwise the move opens the destination itself. */
   destRepo?: Repo;
@@ -220,8 +232,28 @@ interface Journal {
   switch?: SwitchPlan;
 }
 
-/** Test seams: simulate a crash right after a switch step. */
-export const moveSeams: { crashAfter?: SwitchStep; /** deleteOldCopy: reading this old-copy folder fails. */ unreadableDir?: string } = {};
+/**
+ * Test seams: simulate a crash right after a switch step. Only tests set them (by a deep import of this module: the
+ * package's index does not export them); unset, which they are in the app, they do nothing.
+ */
+export const moveSeams: {
+  /** `"switching-journal"`: right after the switching journal is written, before the old copy is marked (FR-068, R607). */
+  crashAfter?: SwitchStep | "switching-journal";
+  /** deleteOldCopy: reading this old-copy folder fails. */
+  unreadableDir?: string;
+  /**
+   * One write of the switch fails as on a full disk (once): the journal's write after step `after`, the marking of the
+   * old copy's record as complete, or the removal of the journal (FR-755).
+   */
+  fail?: { at: "journal"; after: SwitchStep } | { at: "mark-complete" } | { at: "unlink" } | { at: "split-mark"; afterFolders: number } | { at: "mark-old"; code: string };
+} = {};
+/** Throws the seam's simulated "no space left" once, when it names `at` (and `after`: the step, or how many moved folders a split has marked). */
+function failSeam(at: "journal" | "mark-complete" | "unlink" | "split-mark", after?: SwitchStep | number): void {
+  const f = moveSeams.fail;
+  if (!f || f.at !== at || (f.at === "journal" && f.after !== after) || (f.at === "split-mark" && f.afterFolders !== after)) return;
+  moveSeams.fail = undefined;
+  throw Object.assign(new Error("no space left on device (simulated)"), { code: "ENOSPC" });
+}
 export class SimulatedMoveCrash extends Error {
   override name = "SimulatedMoveCrash";
 }
@@ -314,13 +346,27 @@ async function markerFiles(root: string): Promise<number> {
   return names.filter((n) => /^txn-.*\.json$/i.test(n)).length;
 }
 
-/** Shared refusals of planMove and executeMove. Returns the journal of an interrupted move, if any. */
-async function preflight(lib: Library, destRoot: string, repo?: Repo): Promise<Journal | null> {
+/**
+ * acceptMovePlan met a write-ahead marker: a change still being written by work that runs until the move stops it, or a
+ * change interrupted earlier — it cannot tell which while that work runs. It judges nothing more (R513 M2): the move's
+ * own plan, after the stop, answers in the old order ("pending writes" before the destination and any project's rules).
+ */
+class PlanAfterStop extends Error {}
+
+/**
+ * Shared refusals of planMove and executeMove. Returns the journal of an interrupted move, if any. `checkPending` false
+ * (acceptMovePlan, while work may still be writing): a project left refusing changes by an interrupted change (the
+ * open repo's own state, which running work does not change) still refuses at once, as "pending writes"; a write-ahead
+ * marker ends the early plan with nothing judged (PlanAfterStop), so that no later check is answered before it.
+ */
+async function preflight(lib: Library, destRoot: string, repo?: Repo, checkPending = true): Promise<Journal | null> {
   if (lib.mode !== "read-write") {
     throw new MoveNotAllowedError("read-only", `The library is open read-only${lib.readOnlyReason ? ` (${lib.readOnlyReason})` : ""}; it cannot be moved`);
   }
-  const pending = (await markerFiles(lib.root)) > 0 || (repo !== undefined && recoveryPendingProjects(repo).length > 0);
-  if (pending) {
+  const markers = (await markerFiles(lib.root)) > 0;
+  const recovering = repo !== undefined && recoveryPendingProjects(repo).length > 0;
+  if (markers && !recovering && !checkPending) throw new PlanAfterStop();
+  if (markers || recovering) {
     throw new MoveNotAllowedError("pending-writes", "Some changes were interrupted and are not resolved yet; finish or resolve pending writes first (reopen the library)");
   }
   const src = await realish(lib.root);
@@ -332,7 +378,7 @@ async function preflight(lib: Library, destRoot: string, repo?: Repo): Promise<J
   try {
     const st = await fsp.stat(destRoot);
     if (!st.isDirectory()) throw new MoveNotAllowedError("destination-not-empty", "The destination exists and is not a folder");
-    names = await fsp.readdir(destRoot);
+    names = await entriesBesidesFinderFiles(destRoot); // the Finder's own files count as empty (FR-047)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
@@ -341,8 +387,91 @@ async function preflight(lib: Library, destRoot: string, repo?: Repo): Promise<J
   if (names.some((n) => sameName(n, MOVE_JOURNAL))) {
     const j = await readJournal(destRoot);
     if (j?.libraryId === lib.id && j.phase !== "switching") return j;
+    // FR-068 (R607 a): a stopped move's switch. One that may be resumed is finished by the move before its plan
+    // (finishesSwitch); its folder is still not empty to a plan. Any other is refused in words of its own.
+    // R612 I-A: in the words the judgement chose: the delete-words only where the folder is provably a stale copy.
+    const judged = j?.phase === "switching" ? await stoppedSwitch(lib, destRoot, j) : "resume";
+    if (judged === "stale") throw new MoveNotAllowedError("destination-not-empty", MOVE_FOLDER_STALE_COPY_TEXT);
+    if (judged === "unfinished") throw new MoveNotAllowedError("destination-not-empty", MOVE_FOLDER_UNFINISHED_TEXT);
   }
   throw new MoveNotAllowedError("destination-not-empty", "The destination folder is not empty; choose an empty folder");
+}
+
+/**
+ * FR-068 (R607 a): THE one judgement of a move into the folder `dest` whose journal `j` is in its switching phase. The
+ * switch is resumed ("resume") only where all of these hold: (i) the library being moved IS that move's old place (its
+ * real path, and its library id); (ii) this computer's record of that very move (the journal's `pendingId`) exists and
+ * names both places; (iii) the old copy's mark of THAT move is recorded in the journal as made, or is seen at the old
+ * place carrying that move's id (oldCopyShowsMark: a mark without an id, written by an older build, counts here only
+ * where the journal records it). In every other case "refuse": the old copy may have gone on as the library and changed
+ * since the copy was verified, or the folder is another move's or another copy's. Reads only; writes nothing. The plan
+ * (preflight) and the move (finishesSwitch, also when asked without a plan) both decide by it.
+ *
+ * R612 I-A: a refusal is "stale" ONLY where the folder is provably a stale copy — this computer's record of that move
+ * exists and its old place is seen to be the living, unmarked library of the move's library id, or is marked by a mark
+ * that names another library or carries another move's id (that move never marked it, and the finishing at an opening
+ * refuses the folder). Every other refusal is "unfinished" (that move's mark recorded or seen, a mark without a move's
+ * id, an unreadable mark, the old place out of reach or holding another library, the record missing): the folder may
+ * then hold the library itself.
+ *
+ * FR-760 (1), R641 B1: "occupied" for the library that stayed behind after that very split: the plan refuses it in the
+ * ordinary "not empty" words, and the move never resumes for it.
+ */
+async function stoppedSwitch(lib: Pick<Library, "id" | "root" | "appConfigDir">, dest: string, j: Journal): Promise<"resume" | "stale" | "unfinished" | "occupied"> {
+  const sw = j.switch;
+  if (j.phase !== "switching" || !sw) return "unfinished";
+  // FR-760 (1), R641 B1: the library that stayed behind after this very split (its id is the one the split made) is not
+  // the library this move moved: the folder is the other library's new place, and to it it holds something like any
+  // other ("not empty"). Resuming here finished the other library's split and answered "done" for a move never made.
+  if (sw.remainingLibraryId !== undefined && lib.id === sw.remainingLibraryId) return "occupied";
+  const rec = await getPendingOldCopy({ appConfigDir: lib.appConfigDir, clock: () => new Date() }, sw.pendingId).catch(() => undefined);
+  if (!rec || rec.libraryId !== j.libraryId || rec.moveId !== sw.moveId) return "unfinished";
+  const recorded = sw.done.includes("mark-old");
+  const seen = recorded ? "this-move" : await oldPlaceShows(rec, j);
+  const isOldPlace =
+    lib.id === j.libraryId &&
+    (await sameFolder(rec.oldRoot, lib.root)) &&
+    (await sameFolder(rec.newRoot, dest));
+  if (isOldPlace && seen === "this-move") return "resume";
+  return seen === "living" || seen === "another" ? "stale" : "unfinished";
+}
+
+/**
+ * R612 I-A: what the old place of the move `j` (this computer's record `rec`) is seen to show, read once: "this-move" (a
+ * mark of this move: the top's MOVED.json, or for a split a moved project's, naming the library and carrying this move's
+ * id, or the old folder's library.json rewritten as this split's remaining library), "no-id" (a mark naming the library
+ * without a move's id: an older build's, which may be this move's), "unclear" (a mark that cannot be read), "another" (a
+ * mark naming another library or carrying another move's id), "living" (no mark at all, and the library.json of the
+ * move's library id), "other" (no mark, and another or no library there), "unreachable". In that order of precedence.
+ * A folder named MOVED.json is no mark (as staleMoveCopyAt reads it). Reads only.
+ */
+async function oldPlaceShows(rec: PendingOldCopy, j: Journal): Promise<"this-move" | "no-id" | "unclear" | "another" | "living" | "other" | "unreachable"> {
+  if (!(await fsp.stat(rec.oldRoot).then((st) => st.isDirectory(), () => false))) return "unreachable";
+  const sw = j.switch!;
+  const marks = [join(rec.oldRoot, MOVED_MARKER), ...(rec.split ? sw.movedFolders.map((f) => join(rec.oldRoot, ...f.split("/"), MOVED_MARKER)) : [])];
+  const found = new Set<string>();
+  for (const p of marks) {
+    const there = await fsp.lstat(p).then((st) => !st.isDirectory(), (err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? false : null));
+    if (there === false) continue;
+    try {
+      if (there === null) throw new Error("cannot be looked at");
+      const m = JSON.parse(await fsp.readFile(p, "utf8")) as { libraryId?: unknown; moveId?: unknown };
+      if (m.libraryId !== j.libraryId) found.add("another");
+      else if (m.moveId === undefined) found.add("no-id");
+      else found.add(m.moveId === sw.moveId ? "this-move" : "another");
+    } catch {
+      found.add("unclear");
+    }
+  }
+  let metaId: unknown;
+  try {
+    metaId = (JSON.parse(await fsp.readFile(join(rec.oldRoot, "library.json"), "utf8")) as Partial<LibraryJson>).libraryId;
+  } catch {
+    metaId = undefined;
+  }
+  if (rec.split && sw.remainingLibraryId !== undefined && metaId === sw.remainingLibraryId) found.add("this-move");
+  for (const k of ["this-move", "no-id", "unclear", "another"] as const) if (found.has(k)) return k;
+  return metaId === j.libraryId ? "living" : "other";
 }
 
 const isFile = (p: string) => fsp.lstat(p).then((s) => s.isFile(), () => false);
@@ -406,6 +535,9 @@ function skipper(excludedFolders: string[], split: boolean): (rel: string) => bo
   };
 }
 
+/** The verification's words, before the paths it names. */
+const VERIFICATION_FAILED = "Verification failed; nothing was switched or deleted";
+
 function abortOnOdd(w: Walked): void {
   if (w.odd.length > 0) {
     throw new MoveVerificationError(w.odd.slice(0, MAX_LISTED), w.odd.length, "The library contains symbolic links or special files, which are not moved");
@@ -460,7 +592,12 @@ export function candidates(destinations: Location[]): Array<{ loc: Location; gue
  * MoveVerificationError for symbolic links in the library.
  */
 export async function planMove(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions = {}): Promise<MovePlan> {
-  await preflight(lib, destRoot, opts.sourceRepo);
+  return planWith(lib, destRoot, env, opts, true);
+}
+
+/** planMove, with or without its check for interrupted changes (see preflight). */
+async function planWith(lib: Library, destRoot: string, env: LocationEnv, opts: PlanOptions, checkPending: boolean): Promise<MovePlan> {
+  await preflight(lib, destRoot, opts.sourceRepo, checkPending);
   const { destination, destinations } = await locate(destRoot, env);
   const now = (opts.now ?? new Date()).toISOString();
   const { projects, movedAway } = await readProjects(lib.root);
@@ -477,10 +614,11 @@ export async function planMove(lib: Library, destRoot: string, env: LocationEnv,
           now,
           // The project's zone when set, else the computer's (R160 as amended).
           tz: dateRuleZone(p, "protocol", opts.tz),
-          move: { destination: loc.kind, ...(loc.cloudFolderId ? { cloudFolderId: loc.cloudFolderId } : {}) },
+          // A guessed kind is refused in words that say it may be that kind (R473 M4).
+          move: { destination: loc.kind, ...(loc.cloudFolderId ? { cloudFolderId: loc.cloudFolderId } : {}), ...(guessed ? { uncertain: true } : {}) },
         });
         if (d.result === "deny") {
-          decision = guessed ? denyOf(`Destination type could not be determined (it may be ${loc.kind}): ${d.reason}`, d.warnings) : d;
+          decision = d;
           break;
         }
         decision ??= d;
@@ -501,30 +639,20 @@ export async function planMove(lib: Library, destRoot: string, env: LocationEnv,
 const tokens = new Map<string, { pendingId: string; deps: Deps; tz?: string; actor?: string }>();
 
 /**
- * Copies the library to `destRoot`, verifies every file, and switches to it.
- * Resumable: `<dest>/.move-journal.json` records the files copied so far, and
- * a rerun skips those whose destination copy still matches the source. A rerun
- * after a crash during the switch finishes the switch (see completeMove).
+ * A switch interrupted at `dest` that the move finishes, taking no plan: only that very move's, once its old copy is
+ * marked (stoppedSwitch, R607 a). Any other switching journal there is refused by the move's plan.
  */
-export async function executeMove(lib: Library, destRoot: string, opts: MoveOptions): Promise<MoveResult> {
-  const { deps, env } = opts;
-  const dest = resolve(destRoot);
-  const progress = async (p: MoveProgress) => {
-    await opts.onProgress?.(p);
-  };
-
-  // A switch interrupted by a crash: finish it (the source is closed as the move would have).
+async function finishesSwitch(lib: Library, dest: string): Promise<boolean> {
   const prior = await readJournal(dest);
-  if (prior?.phase === "switching") {
-    const rec = await getPendingOldCopy(deps, prior.switch!.pendingId);
-    if (prior.libraryId === lib.id || rec?.oldRoot === resolve(lib.root)) {
-      return completeMove(dest, deps, env, { source: lib, tz: opts.tz, actor: opts.actor, destRepo: opts.destRepo });
-    }
-  }
+  return prior?.phase === "switching" && (await stoppedSwitch(lib, dest, prior)) === "resume";
+}
 
-  const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
-  const plan = await planMove(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor });
-  await progress({ phase: "plan", filesDone: 0, fileCount: plan.fileCount, bytesDone: 0, totalBytes: plan.totalBytes });
+/**
+ * The move's refusals of its plan: a project to exclude that is not here; projects whose rules deny it, each audited.
+ * Accepted, the projects moved.
+ */
+async function refuseUnaccepted(lib: Library, dest: string, plan: MovePlan, exclude: string[], opts: MoveOptions): Promise<ProjectPlan[]> {
+  const { deps } = opts;
   const known = new Set(plan.perProject.map((p) => p.projectId));
   const unknown = exclude.filter((id) => !known.has(id));
   if (unknown.length > 0) throw new MoveNotAllowedError("unknown-project", `No such project in this library: ${unknown.join(", ")}`);
@@ -551,9 +679,67 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
       `Some projects may not be moved there (exclude them or choose another destination): ${why}${unrecorded ? " (this refusal could not be recorded in the audit log)" : ""}`,
     );
   }
+  return moved;
+}
+
+/**
+ * R503 l (FR-733): the move's own plan, accepted or refused, for a caller that must stop work still writing in the
+ * library (a running transcription) only once the move is accepted. The same code as executeMove's first steps — a
+ * switch already decided is accepted (the move finishes it); otherwise the plan is taken and refused as executeMove
+ * refuses it (each policy refusal audited in its project), in executeMove's order — and nothing is written at the
+ * destination. Two things it leaves to executeMove, which takes its plan again once that work has stopped: a write-ahead
+ * marker in the library (a change still being written by the running work, or one interrupted earlier: it judges
+ * nothing after it, so that "pending writes" is still answered before the destination and any project's rules, unaudited,
+ * R513 M2), and any failure that is not one of the move's refusals (a file that changed under the plan's walk). A project
+ * left refusing changes by an interrupted change is refused here at once, as executeMove refuses it. Nothing of this
+ * plan is used by executeMove.
+ */
+export async function acceptMovePlan(lib: Library, destRoot: string, opts: MoveOptions): Promise<void> {
+  const { deps, env } = opts;
+  const dest = resolve(destRoot);
+  try {
+    if (await finishesSwitch(lib, dest)) return;
+    const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
+    const plan = await planWith(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor }, false);
+    await refuseUnaccepted(lib, dest, plan, exclude, opts);
+  } catch (err) {
+    // PlanAfterStop: an interrupted change may be there; the plan after the stop judges it first, as before (R513 M2).
+    if (err instanceof PlanAfterStop) return;
+    if (err instanceof MoveNotAllowedError || err instanceof MoveVerificationError) throw err;
+  }
+}
+
+/**
+ * Copies the library to `destRoot`, verifies every file, and switches to it.
+ * Resumable: `<dest>/.move-journal.json` records the files copied so far, and
+ * a rerun skips those whose destination copy still matches the source. A rerun
+ * after a crash during the switch finishes the switch (see completeMove).
+ */
+export async function executeMove(lib: Library, destRoot: string, opts: MoveOptions): Promise<MoveResult> {
+  const { deps, env } = opts;
+  const dest = resolve(destRoot);
+  const progress = async (p: MoveProgress) => {
+    await opts.onProgress?.(p);
+  };
+
+  // A switch interrupted by a crash, its old copy marked: finish it (the source is closed as the move would have).
+  if (await finishesSwitch(lib, dest)) {
+    return completeMove(dest, deps, env, { source: lib, index: opts.index, tz: opts.tz, actor: opts.actor, destRepo: opts.destRepo });
+  }
+
+  const exclude = [...new Set(opts.excludeProjectIds ?? [])].sort();
+  const plan = await planMove(lib, dest, env, { sourceRepo: opts.sourceRepo, now: deps.clock(), tz: opts.tz, actor: opts.actor });
+  await progress({ phase: "plan", filesDone: 0, fileCount: plan.fileCount, bytesDone: 0, totalBytes: plan.totalBytes });
+  const moved = await refuseUnaccepted(lib, dest, plan, exclude, opts);
   const excludedFolders = plan.perProject.filter((p) => exclude.includes(p.projectId)).map((p) => p.folder);
   const { movedAway } = await readProjects(lib.root);
   const journal = await preflight(lib, dest, opts.sourceRepo);
+  // FR-068 (R607 b): a resumed copy writes nothing before the destination is walked: a symbolic link or special file
+  // there (one in place of a folder would take the copy outside the folder) refuses, in the verification's words.
+  if (journal) {
+    const odd = (await walk(dest, () => false)).odd;
+    if (odd.length > 0) throw new MoveVerificationError(odd.slice(0, MAX_LISTED), odd.length, VERIFICATION_FAILED);
+  }
 
   if (opts.index?.isOpen) checkpointTruncate(opts.index.db);
   const split = excludedFolders.length > 0;
@@ -650,12 +836,13 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   }
   const dirSet = new Set([...src.dirs.map((d) => d.rel), ...LIBRARY_DIRS]);
   const atDest = await walk(dest, (rel) => rel === MOVE_JOURNAL || rel === ".tmp");
-  for (const f of atDest.files) if (!expected.has(f.rel)) bad.push(f.rel);
+  // The Finder's own files at the destination's top (there before the move, which counted the folder as empty; FR-047) are left.
+  for (const f of atDest.files) if (!expected.has(f.rel) && !FINDER_FILES.has(f.rel)) bad.push(f.rel);
   for (const d of atDest.dirs) if (!dirSet.has(d.rel)) bad.push(d.rel);
   bad.push(...atDest.odd);
   if (bad.length > 0) {
     const uniq = [...new Set(bad)];
-    throw new MoveVerificationError(uniq.slice(0, MAX_LISTED), uniq.length, "Verification failed; nothing was switched or deleted");
+    throw new MoveVerificationError(uniq.slice(0, MAX_LISTED), uniq.length, VERIFICATION_FAILED);
   }
 
   // Switch: plan every step, record it, then run the steps.
@@ -712,16 +899,26 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
     },
   };
   await writeJournal(dest, j);
-  const res = await runSwitch(dest, j, rec, deps, { source: lib, tz: opts.tz, actor: opts.actor, destRepo: opts.destRepo });
+  if (moveSeams.crashAfter === "switching-journal") {
+    moveSeams.crashAfter = undefined;
+    throw new SimulatedMoveCrash("simulated crash after the switching journal was written");
+  }
+  const res = await runSwitch(dest, j, rec, deps, { source: lib, index: opts.index, tz: opts.tz, actor: opts.actor, destRepo: opts.destRepo });
   return { ...res, filesCopied };
 }
 
 interface SwitchContext {
   /** The source library handle, when this process still has it open. */
   source?: Library;
+  /** The source's open index: closed with the source, before its lock is released (R570 b). */
+  index?: IndexHandle;
   tz?: string;
   actor?: string;
   destRepo?: Repo;
+  /** finishMoveAt holds the old copy's lock already (taken before the destination was opened). */
+  oldLockHeld?: boolean;
+  /** Called once the old copy is marked (finishMoveAt releases its lock then). */
+  afterMarkOld?: () => Promise<void>;
 }
 
 /**
@@ -739,7 +936,281 @@ export async function completeMove(destRoot: string, deps: Deps, _env?: Location
   if (!rec) {
     throw new MoveNotAllowedError("nothing-to-complete", "This move was started on another device or its record is missing; finish it on that device");
   }
+  // Only at the place this computer's record names, for the library it names (R578): a copy of the destination made by
+  // hand, journal and all, is not that move's destination.
+  if (!(await sameFolder(rec.newRoot, dest)) || rec.libraryId !== j.libraryId) {
+    throw new MoveNotAllowedError("nothing-to-complete", "This folder is not the destination this computer recorded for that move");
+  }
   return runSwitch(dest, j, rec, deps, ctx);
+}
+
+/**
+ * R583: why finishMoveAt did not finish a move that is this computer's own: the journal at the new place cannot be read;
+ * the old copy cannot be reached when its marks must be looked at; files at the new place no longer match the move's
+ * check (`count`, and whether the old copy at `oldRoot` still matches it: `oldWhole`); a split's projects not yet marked
+ * were changed in the library they came from after they were copied; a mark the journal records as made in the old copy
+ * is no longer there (removed by hand, R590 N3). Its message carries no path.
+ */
+export class MoveFinishRefusedError extends Error {
+  override name = "MoveFinishRefusedError";
+  constructor(
+    readonly kind: "journal-damaged" | "old-copy-unreachable" | "files-differ" | "source-changed" | "mark-missing",
+    message: string,
+    readonly detail: { count?: number; oldRoot?: string; oldWhole?: boolean } = {},
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * FR-755 (R578, R583): finishes, at an opening of `destRoot`, a move whose switch did not finish — only when it is this
+ * computer's own move and `destRoot` is the folder its record names, and only once the old copy was marked as moved (the
+ * journal records the step, or the old copy shows the marks: its top's MOVED.json, or for a split a moved project's mark
+ * or its rewritten library.json). Returns undefined, writing nothing, when there is nothing this computer may finish here
+ * (no journal; a move still copying; no record of the move here, as for a library brought from another computer; another
+ * folder than the record's, as for a copy made by hand; the old copy not yet marked, so it is still the library).
+ *
+ * Before anything is written it checks the new place again against the checksums the move recorded (every file present;
+ * the same content, except library.json and the projects' audit logs, which the switch's own steps may have written:
+ * present), and for a split whose marking stopped part-way, that the moved projects not yet marked are unchanged in the
+ * library they came from. Either failing, it refuses (MoveFinishRefusedError) and writes nothing.
+ *
+ * It holds the destination's lock for every step (the destination is opened read-write, ignoring the journal; held by
+ * another, it refuses) and, when the old copy must be marked again, that copy's own lock for that step. A step that fails
+ * throws; the journal then records only the steps that completed, and the next opening tries again.
+ */
+export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: string; actor?: string } = {}): Promise<MoveResult | undefined> {
+  const dest = resolve(destRoot);
+  const j = await readJournal(dest);
+  if (!j) {
+    if (await fsp.lstat(join(dest, MOVE_JOURNAL)).then(() => true, () => false)) throw new MoveFinishRefusedError("journal-damaged", "The move's journal at the new place cannot be read");
+    return undefined;
+  }
+  if (j.phase !== "switching" || !j.switch) return undefined;
+  const sw = j.switch;
+  const rec = await getPendingOldCopy(deps, sw.pendingId).catch(() => undefined);
+  if (!rec || !(await sameFolder(rec.newRoot, dest)) || rec.libraryId !== j.libraryId) return undefined;
+  const markAgain = !sw.done.includes("mark-old");
+  // FR-068 (R607 a): as the move judges (stoppedSwitch), never over an old copy not marked by THIS move; a mark without a
+  // move's id (written by an older build, which a move it left half-switched must still be finished by) counts here.
+  if (markAgain && !(await oldCopyShowsMark(rec, j, "id-or-none"))) return undefined;
+  // R590 N3: every mark the journal records as made is still there (one removed by hand would let the old copy take
+  // changes the finishing leaves behind). An old copy that cannot be reached is not looked at (R583 M4: finished without it).
+  if (!markAgain && (await fsp.stat(rec.oldRoot).then((st) => st.isDirectory(), () => false))) {
+    const marks = rec.split ? sw.movedFolders.map((f) => join(rec.oldRoot, ...f.split("/"), MOVED_MARKER)) : [join(rec.oldRoot, MOVED_MARKER)];
+    for (const m of marks) {
+      if (!(await markNames(m, j.libraryId))) throw new MoveFinishRefusedError("mark-missing", "A mark the move recorded in its old copy is no longer there", { oldRoot: rec.oldRoot });
+    }
+  }
+
+  // R583 M5: the new place checked again against the move's own record of every file it verified. R590 N2: each audit
+  // log (a project's, and the library's own, R599 M-1) must begin with exactly what was verified, followed only by the
+  // finishing's own lines; and the new place's audit logs must show no fault to a check that writes nothing (empty,
+  // shortened, chain broken, head not anchored).
+  const verified = (await readVerifiedHashes(rec)).files;
+  const differ = await notMatching(dest, verified, (rel) => (rel === "library.json" ? "present" : AUDIT_LOG.test(rel) ? "begins" : "same"));
+  for (const where of await auditFaultsAt(dest, deps)) if (!differ.some((rel) => rel.startsWith(where))) differ.push(where);
+  if (differ.length > 0) {
+    const oldWhole =
+      (await fsp.stat(rec.oldRoot).then(() => true, () => false)) &&
+      (await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE ? "present" : "same"))).length === 0;
+    throw new MoveFinishRefusedError("files-differ", `${differ.length} file(s) at the new place no longer match the move's check`, { count: differ.length, oldRoot: rec.oldRoot, oldWhole });
+  }
+  // A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library.
+  if (markAgain && rec.split) {
+    const unmarked: string[] = [];
+    for (const f of sw.movedFolders) if (!(await markNames(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId))) unmarked.push(f);
+    const theirs = Object.fromEntries(Object.entries(verified).filter(([rel]) => unmarked.some((f) => rel.startsWith(`${f}/`))));
+    if ((await notMatching(rec.oldRoot, theirs, () => "same")).length > 0) {
+      throw new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
+    }
+  }
+
+  // The old copy's lock first, when it is to be marked again: refused before anything is written anywhere; released as
+  // soon as it is marked.
+  let oldLocked = false;
+  const releaseOld = async () => {
+    if (!oldLocked) return;
+    oldLocked = false;
+    await releaseLock(rec.oldRoot, deps);
+  };
+  if (markAgain) {
+    await takeOldCopyLock(rec.oldRoot, deps);
+    oldLocked = true;
+  }
+  let lib: Library | undefined;
+  try {
+    lib = await openLibraryInternal(dest, deps, {}, { ignoreMoveJournal: true });
+    if (lib.readOnlyReason === "locked-by-other-device") throw new MoveNotAllowedError("in-use", "The library's new place is open elsewhere");
+    if (lib.readOnlyReason === "newer-format") throw new MoveNotAllowedError("newer-format", "The library at the new place was saved by a newer version of the app");
+    if (lib.mode !== "read-write" || lib.id !== j.libraryId) {
+      throw new MoveNotAllowedError("read-only", `The library's new place could not be opened for writing (${lib.readOnlyReason ?? "another library"})`);
+    }
+    const repo = await openRepo(lib, new KeyRing(), { clock: deps.clock, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
+    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLockHeld: markAgain, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
+  } finally {
+    await lib?.close();
+    await releaseOld();
+  }
+}
+
+/** An audit log: a project's (appended by the switch's own audit steps) or the library's own (R599 M-1: the same rule). */
+const AUDIT_LOG = /^(?:Projects\/[^/]+\/)?audit\/[^/]+\.jsonl$/u;
+
+/**
+ * The files of `expected` (library-relative path → SHA-256, the move's own verification record) that are missing under
+ * `root` or, where `rule` says "same", differ from what was verified. Read as the move's verification reads (sha256File).
+ */
+async function notMatching(root: string, expected: Record<string, string>, rule: (rel: string) => "same" | "present" | "begins"): Promise<string[]> {
+  const bad: string[] = [];
+  for (const [rel, hash] of Object.entries(expected)) {
+    const p = abs(root, rel);
+    const st = await fsp.lstat(p).catch(() => null);
+    const r = rule(rel);
+    if (!st?.isFile()) bad.push(rel);
+    else if (r === "same" && (await sha256File(p).catch(() => "")) !== hash) bad.push(rel);
+    else if (r === "begins" && !(await beginsWithVerified(p, hash).catch(() => false))) bad.push(rel);
+  }
+  return bad;
+}
+
+/**
+ * What the finishing itself may append to an audit log at the new place: the switch's own event (audit-move), and the
+ * record its own writable opening makes when this computer's anchor of the log was lost (R599 M-1: a fact about this
+ * computer, not a change of the library). `audit.anchor-mismatch` is not among them: it is refused.
+ */
+const SWITCH_OWN_ACTIONS = new Set(["library.move", "audit.anchor-missing"]);
+
+/**
+ * R590 N2: the audit log at `p` begins with exactly what the move verified, and goes on only with the switch's own lines.
+ * The move's record holds each file's SHA-256 and no size, so the verified beginning is found by its hash: the log is
+ * read once, and the hash of every beginning that ends a line (or is empty, or is the whole file) is compared with the
+ * recorded one. Every complete line after it must be an audit event the switch writes; a last line cut off by a crash
+ * (no line end) is not a record and is left to the opening's own repair.
+ */
+async function beginsWithVerified(p: string, hash: string): Promise<boolean> {
+  const buf = await fsp.readFile(p);
+  const h = createHash("sha256");
+  let end = h.copy().digest("hex") === hash ? 0 : -1;
+  for (let from = 0; end < 0 && from < buf.length; ) {
+    const nl = buf.indexOf(0x0a, from);
+    const to = nl < 0 ? buf.length : nl + 1;
+    h.update(buf.subarray(from, to));
+    from = to;
+    if (h.copy().digest("hex") === hash) end = to;
+  }
+  if (end < 0) return false;
+  const rest = buf.subarray(end).toString("utf8").split("\n");
+  rest.pop(); // what follows the last line end: nothing, or a line cut off by a crash
+  return rest.every((line) => {
+    try {
+      return SWITCH_OWN_ACTIONS.has((JSON.parse(line) as { action?: unknown }).action as string);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** R590 N2: the faults of the new place's audit logs that the finishing refuses over. */
+const AUDIT_FAULTS = new Set(["empty", "truncated", "chain-broken", "head-mismatch"]);
+
+/**
+ * R590 N2: the new place's audit logs with a fault (`Projects/<n>/audit/`, or `audit/` for the library's own log), found
+ * by the library's own check, opened read-only so that nothing is written and no fault is recorded over (a writable
+ * opening records a fault in the log and anchors it anew, after which no later opening reports it).
+ */
+async function auditFaultsAt(dest: string, deps: Deps): Promise<string[]> {
+  const lib = await openLibraryInternal(dest, deps, {}, {});
+  try {
+    // With its journal, the new place opens read-only (no lock, nothing written); any other state is refused later.
+    if (lib.readOnlyReason !== "move-incomplete") return [];
+    const repo = await openRepo(lib, new KeyRing(), { clock: deps.clock, noHeal: true });
+    const out: string[] = [];
+    for (const w of repo.integrityWarnings) {
+      if (!AUDIT_FAULTS.has(w.kind)) continue;
+      const where = w.projectId === "*" ? "audit/" : `${(await projectFolderOf(dest, w.projectId)) ?? `Projects/${w.projectId}`}/audit/`;
+      if (!out.includes(where)) out.push(where);
+    }
+    return out;
+  } finally {
+    await lib.close();
+  }
+}
+
+/**
+ * R583 I1, FR-068 (R607 a): what the old copy demonstrably shows of THIS move's marking: the top's MOVED.json, or for a
+ * split any moved project's MOVED.json, naming the library and carrying this move's id; or the old folder's library.json
+ * already rewritten as this move's remaining library. A mark carrying another move's id never counts; one without an id
+ * (written by an older build) counts only with `unnamed` "id-or-none". The old copy cannot be reached at all: it cannot be
+ * told (MoveFinishRefusedError "old-copy-unreachable").
+ */
+async function oldCopyShowsMark(rec: PendingOldCopy, j: Journal, unnamed: "id-only" | "id-or-none"): Promise<boolean> {
+  if (!(await fsp.stat(rec.oldRoot).then((st) => st.isDirectory(), () => false))) {
+    throw new MoveFinishRefusedError("old-copy-unreachable", "The old copy cannot be reached to see whether it is marked as moved", { oldRoot: rec.oldRoot });
+  }
+  const sw = j.switch!;
+  // FR-760 (2), R641 B2: a mark without an id counts only where the folder's own record of the move (its journal) agrees
+  // on where that move went: the mark's toHint is the journal's (every build wrote the mark's toHint from it). An older
+  // build's later move to another folder marked the old copy too; that mark is not this move's.
+  const ofThisMove = (p: string) => markOfMove(p, j.libraryId, sw.moveId, unnamed === "id-or-none" ? sw.details.toHint : undefined);
+  if (!rec.split) return ofThisMove(join(rec.oldRoot, MOVED_MARKER));
+  for (const f of sw.movedFolders) if (await ofThisMove(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER))) return true;
+  try {
+    const meta = JSON.parse(await fsp.readFile(join(rec.oldRoot, "library.json"), "utf8")) as Partial<LibraryJson>;
+    return sw.remainingLibraryId !== undefined && meta.libraryId === sw.remainingLibraryId;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The moved marker at `p` names the library `libraryId` and carries the move's id `moveId` (or, with `unnamedTo` given,
+ * no move id and the destination hint `unnamedTo`).
+ */
+async function markOfMove(p: string, libraryId: string, moveId: string, unnamedTo: unknown): Promise<boolean> {
+  try {
+    const m = JSON.parse(await fsp.readFile(p, "utf8")) as { libraryId?: unknown; moveId?: unknown; toHint?: unknown };
+    return m.libraryId === libraryId && (m.moveId === undefined ? unnamedTo !== undefined && m.toHint === unnamedTo : m.moveId === moveId);
+  } catch {
+    return false;
+  }
+}
+
+/** The moved marker at `p` names the library `libraryId`. */
+async function markNames(p: string, libraryId: string): Promise<boolean> {
+  try {
+    return (JSON.parse(await fsp.readFile(p, "utf8")) as { libraryId?: unknown }).libraryId === libraryId;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * R583 I1 (R581): after a move failed, whether its old copy is marked as moved — then it must take no more changes. Read
+ * from the journal at the destination (the step recorded) and, where the journal's write was what failed or a split's
+ * marking stopped part-way, from what the old copy shows. False when there is no switching journal of this computer's
+ * for that old copy, or the old copy cannot be reached.
+ */
+export async function oldCopyMarkedFor(destRoot: string, oldRoot: string, deps: Deps): Promise<boolean> {
+  const j = await readJournal(resolve(destRoot));
+  if (j?.phase !== "switching" || !j.switch) return false;
+  const rec = await getPendingOldCopy(deps, j.switch.pendingId).catch(() => undefined);
+  if (!rec || rec.oldRoot !== resolve(oldRoot)) return false;
+  if (j.switch.done.includes("mark-old")) return true;
+  return oldCopyShowsMark(rec, j, "id-or-none").catch(() => false);
+}
+
+/**
+ * Takes the old copy's lock for this process, to mark it (R247 c). Refused when another computer or process holds it, and
+ * when this process already holds it (a library still open here: taking it over would end that hold at its release).
+ */
+async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<void> {
+  const held = await readLock(oldRoot);
+  if (held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid) {
+    throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is still open, so the move cannot be finished now");
+  }
+  const got = await acquireLock(oldRoot, deps);
+  if (!got.acquired) throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now");
 }
 
 async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: Deps, ctx: SwitchContext): Promise<MoveResult> {
@@ -753,7 +1224,10 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     if (!sw.steps.includes(name) || sw.done.includes(name)) return;
     await fn();
     sw.done.push(name);
-    if (name !== "finalize") await writeJournal(dest, j);
+    if (name !== "finalize") {
+      failSeam("journal", name);
+      await writeJournal(dest, j);
+    }
     if (moveSeams.crashAfter === name) {
       moveSeams.crashAfter = undefined;
       throw new SimulatedMoveCrash(`simulated crash after ${name}`);
@@ -768,26 +1242,56 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
   };
 
   // The old copy is marked first, so it can never be opened read-write after the switch began.
+  // Written only under the old copy's lock (R247 c): the source's, when this process has it open; otherwise its own,
+  // taken for this step and released after it (refused when another holds it).
   await step("mark-old", async () => {
-    const marker = JSON.stringify({ libraryId: j.libraryId, movedAt: deps.clock().toISOString(), toHint: sw.details.toHint }, null, 2);
+    if (ctx.oldLockHeld || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
+    await takeOldCopyLock(oldRoot, deps);
+    try {
+      await markOld();
+    } finally {
+      await releaseLock(oldRoot, deps);
+    }
+  });
+  await ctx.afterMarkOld?.();
+  async function markOld(): Promise<void> {
+    // R612 m-A (test seam): the first write of the mark into the old folder fails with this code, before anything is written there.
+    const f = moveSeams.fail;
+    if (f?.at === "mark-old") {
+      moveSeams.fail = undefined;
+      throw Object.assign(new Error(`writing the mark failed (simulated ${f.code})`), { code: f.code });
+    }
+    // FR-068 (R607 a): the mark carries the move's id, so that a mark is known to be this move's. Every reader keeps working
+    // with marks that lack it (older builds wrote them), and older builds read this one (they need libraryId and movedAt).
+    const marker = JSON.stringify({ libraryId: j.libraryId, movedAt: deps.clock().toISOString(), toHint: sw.details.toHint, moveId: sw.moveId }, null, 2);
     if (!rec.split) {
       await oldWrite(MOVED_MARKER, marker);
       return;
     }
     // Moved project folders first (valid while library.json still names this library), then the
     // old folder becomes a separate library with its own id, remembering the one it was split from.
-    for (const f of sw.movedFolders) await oldWrite(`${f}/${MOVED_MARKER}`, marker);
+    for (const [i, f] of sw.movedFolders.entries()) {
+      await oldWrite(`${f}/${MOVED_MARKER}`, marker);
+      failSeam("split-mark", i + 1);
+    }
     const meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as LibraryJson;
     const restName = meta.libraryId === sw.remainingLibraryId ? meta.name : `${sw.libraryName} (remaining projects)`;
     if (meta.libraryId !== sw.remainingLibraryId) {
       await oldWrite("library.json", JSON.stringify({ ...meta, libraryId: sw.remainingLibraryId, name: restName, splitFrom: j.libraryId }, null, 2));
     }
     await registerLibrary({ libraryId: sw.remainingLibraryId!, name: restName, path: oldRoot }, deps);
-  });
+  }
   await step("register", () => registerLibrary({ libraryId: j.libraryId, name: sw.libraryName, path: dest }, deps));
   await step("close-source", async () => {
     // The source repo, if any, is never written after this: its library handle is closed.
-    if (ctx.source && resolve(ctx.source.root) === oldRoot) await ctx.source.close();
+    // Its index goes with it, before the lock is released (R551 M7, R570 b): a later close of the same library (the
+    // service's closeLibrary) only gets this close's promise, so its own step that closes the index never runs.
+    // On a fresh move it was checkpointed before the copy and not written since (the verify compared it), so it closes
+    // without changing library.sqlite; only its working files (never copied) go. On a RESUMED switch (executeMove →
+    // completeMove after a restart) nothing checkpointed it first: what the reopened service wrote into it since is folded
+    // into the old copy's library.sqlite as it closes, which may then differ from the new place's, and deleteOldCopy keeps
+    // that one file (it fails closed).
+    if (ctx.source && resolve(ctx.source.root) === oldRoot) await ctx.source.close({ beforeRelease: () => ctx.index?.close() });
   });
   await step("audit-split", async () => {
     const details = { moveId: sw.moveId, fromHint: sw.details.fromHint, toHint: sw.details.toHint, projectsMoved: sw.movedProjectIds, projectsRemaining: sw.excludedProjectIds };
@@ -797,7 +1301,9 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     auditIn(dest, deps, { ...ctx, repo: ctx.destRepo }, sw.movedProjectIds, "library.move", sw.details, warnings, { expectId: j.libraryId, ignoreMoveJournal: true }),
   );
   await step("finalize", async () => {
+    failSeam("mark-complete");
     await markPendingComplete(deps, rec.id);
+    failSeam("unlink");
     await fsp.unlink(join(dest, MOVE_JOURNAL)).catch((err: NodeJS.ErrnoException) => {
       if (err.code !== "ENOENT") throw err;
     });
@@ -1017,6 +1523,17 @@ export async function deleteOldCopy(
   }
   if (!rec.complete) throw new InvalidConfirmTokenError("unknown");
   if (root !== rec.oldRoot) throw new InvalidConfirmTokenError("wrong-root");
+  // R583 M2, R590 N4: not while the move is unfinished, nor while that cannot be told (the new place cannot be read).
+  const finished = await moveFinished(rec);
+  if (finished === "cannot-tell") {
+    throw new MoveNotAllowedError(
+      "move-unfinished",
+      "The old copy cannot be deleted now: the library's new place cannot be reached, so the app cannot tell whether its move has finished. Connect the drive the new place is on and try again.",
+    );
+  }
+  if (finished !== "finished") {
+    throw new MoveNotAllowedError("move-unfinished", "The move of this library has not finished, so its old copy cannot be deleted yet. Open the library at its new place first; the move is finished then.");
+  }
   if (isExpired(rec, deps)) throw new InvalidConfirmTokenError("expired");
   if (!rec.split) {
     const meta = await fsp.readFile(join(root, "library.json"), "utf8").then((t) => JSON.parse(t) as Partial<LibraryJson>, () => null);
@@ -1112,7 +1629,13 @@ export async function deleteOldCopy(
     if (acquired) await releaseLock(root, deps).catch(() => {});
   }
   if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
-  await removePendingOldCopy(deps, rec.id);
+  // The record is not dropped while anything of the library stays at the old place (R409 a): it is
+  // marked deleted (with `remains` when a file was kept or left, or the place still holds data of
+  // the moved projects), so a destruction under the retention rule that names this copy goes on
+  // looking there. (Imported when needed: retention.ts imports backups, which import this module.)
+  const { oldPlaceLook, pruneDeletedOldCopy, recordOldCopyDeleted } = await import("./retention.js");
+  const remains = kept.length > 0 || leftovers.length > 0 || (await oldPlaceLook(rec)) !== "none";
+  await markPendingDeleted(deps, rec.id, remains);
 
   await auditIn(
     rec.newRoot,
@@ -1124,5 +1647,18 @@ export async function deleteOldCopy(
     warnings,
     { expectId: rec.libraryId },
   );
+  // A destruction under the retention rule that named this old copy as not destroyed records it as
+  // removed once none of its files is left there, and its warning ends (R379), in the library open
+  // here. Elsewhere, the next retry pass there looks at the place.
+  const dest = opts.destRepo && repoLibrary(opts.destRepo).id === rec.libraryId ? opts.destRepo : undefined;
+  if (dest) {
+    for (const p of dest.listProjects()) {
+      await recordOldCopyDeleted(dest, p.id, rec.id).catch((err: unknown) => {
+        warnings.push(`That the old copy was deleted could not be recorded for a destruction in project ${p.id} yet (${msg(err)}); it is recorded when the library is next opened`);
+      });
+    }
+  }
+  // Dropped now when nothing of the library is left there and no destruction names it.
+  await pruneDeletedOldCopy(deps, rec.libraryId, rec.id, join(dest ? repoLibrary(dest).root : rec.newRoot, "Backups")).catch(() => {});
   return { filesDeleted, kept: kept.sort(), leftovers, movedAwayKept, rootRemoved, warnings };
 }

@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { Readable } from "node:stream";
 import type { AuditEvent, Provenance, SourceDraft } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
@@ -389,6 +390,20 @@ describe("reconnect", () => {
     expect(r.rebuilt).toBe(false);
   });
 
+  it("R599 M-3: an unfinished move out of this folder is found by the folder's real path: reconnected through a symbolic link, it is reported", async () => {
+    const { lib } = await fixture();
+    await lib.close();
+    await addPendingOldCopy(
+      mkDeps(),
+      { oldRoot: lib.root, newRoot: join(tmp, "New"), libraryId: lib.id, split: false, movedFolders: [], movedProjectIds: [], moveId: "m1" },
+      { files: {}, dirs: [] },
+    );
+    await symlink(lib.root, join(tmp, "LibLink"));
+    const r = await reconnect(join(tmp, "LibLink"), lib.id, mkDeps(), { keyRing: ring });
+    expect(r.moveIncomplete).toEqual({ completeWith: "completeMove", destRoot: join(tmp, "New") });
+    await r.library.close();
+  });
+
   it("opens a newer-format library read-only and skips the integrity check", async () => {
     const { lib } = await fixture();
     await lib.close();
@@ -431,6 +446,56 @@ describe("checkIntegrity", () => {
     expect(pickSample(ids, "lib-1", 0.25)).toEqual(pickSample([...ids].reverse(), "lib-1", 0.25));
     expect(pickSample(ids, "lib-1", 0.25)).toHaveLength(10);
     expect(pickSample(ids, "lib-1", 0.25)).not.toEqual(pickSample(ids, "lib-2", 0.25));
+  });
+
+  it("R641 D3: says how far it is — `onProgress(checked, total)` before the first file, after each, and ends at the total; a stopped check ends at its signal", async () => {
+    const { lib } = await fixture();
+    const seen: Array<[number, number]> = [];
+    const r = await checkIntegrity(lib, "full", { onProgress: (n, m) => seen.push([n, m]) });
+    const total = r.checked;
+    expect(total).toBeGreaterThan(0);
+    expect(seen[0]).toEqual([0, total]);
+    expect(seen.at(-1)).toEqual([total, total]);
+    expect(seen.map(([n]) => n)).toEqual(Array.from({ length: total + 1 }, (_, i) => i));
+    const ac = new AbortController();
+    const stopped = checkIntegrity(lib, "full", { signal: ac.signal, onProgress: (n) => n === 1 && ac.abort() });
+    await expect(stopped).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("review M2: a stop while a large file is being hashed abandons that file: the check ends at once, the file's read is closed, nothing is reported", async () => {
+    const { lib } = await fixture();
+    const ac = new AbortController();
+    const reads: Readable[] = [];
+    // The first file hashed is "large": one chunk comes, then the rest never does until the read is closed.
+    const openRead = (p: string) => {
+      if (reads.length) return createReadStream(p);
+      const r = new Readable({ read() {} });
+      r.push(Buffer.alloc(64 * 1024));
+      reads.push(r);
+      queueMicrotask(() => ac.abort());
+      return r;
+    };
+    await expect(checkIntegrity(lib, "full", { openRead, signal: ac.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.destroyed).toBe(true);
+  });
+
+  it("review M2: a stop that comes while the confirming turn is waited for: the turn does nothing (no file looked at again) and the check ends stopped", async () => {
+    const { lib, assets } = await fixture();
+    await unlink(join(lib.root, assets[0]!.path));
+    const ac = new AbortController();
+    let lookedAfterStop = 0;
+    const statFn = async (p: string) => {
+      if (ac.signal.aborted) lookedAfterStop++;
+      return stat(p);
+    };
+    // The stop comes after the turn was asked for and before it runs.
+    const confirm = async <T,>(fn: () => Promise<T>) => {
+      ac.abort();
+      return fn();
+    };
+    await expect(checkIntegrity(lib, "full", { stat: statFn, confirm, signal: ac.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(lookedAfterStop).toBe(0);
   });
 
   it("finds same-size content changes when hashing, and size changes always", async () => {
@@ -711,6 +776,80 @@ describe("relinkMissing", () => {
     const ro = await openLibrary(lib.root, mkDeps());
     const roRepo = await openTestRepo(ro, ring, { clock: () => now, tz: "UTC" });
     await expect(relinkMissing(ro, tmp, roRepo)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+describe("R503 f (FR-727): the Missing files list counts every missing kind of linked file, by the shared rule", () => {
+  /** A source of P whose only original is linked in place at `Exports/linked/scan.pdf` (inside the library). */
+  async function linkedFixture() {
+    const fx = await fixture();
+    await mkdir(join(fx.lib.root, "Exports", "linked"), { recursive: true });
+    const linkedFile = join(fx.lib.root, "Exports", "linked", "scan.pdf");
+    await writeFile(linkedFile, "linked body");
+    const sf = await fx.repo.createSource(fx.pid, draft("Linked"), [{ path: linkedFile, role: "original", handling: "link" }], { provenance: provenance() });
+    const asset = sf.assets[0]!;
+    expect(asset.linked).toBeDefined();
+    return { ...fx, linkedFile, sf, entry: { assetId: asset.id, path: asset.path } };
+  }
+  const KINDS: Array<[string, (linkedFile: string) => Promise<void>]> = [
+    ["a symbolic link that leads nowhere", async (f) => {
+      await rename(f, `${f}.away`);
+      await symlink(join(tmp, "Unplugged", "scan.pdf"), f);
+    }],
+    ["a folder where the file is recorded", async (f) => {
+      await rename(f, `${f}.away`);
+      await mkdir(f);
+    }],
+    ["a link to a folder", async (f) => {
+      await rename(f, `${f}.away`);
+      await mkdir(join(tmp, "AFolder"));
+      await symlink(join(tmp, "AFolder"), f);
+    }],
+    // R510: the app reads nothing through a link, so a link to a file that is there is missing too.
+    ["a link to a file that is there", async (f) => {
+      await mkdir(join(tmp, "Elsewhere"), { recursive: true });
+      await rename(f, join(tmp, "Elsewhere", "scan.pdf"));
+      await symlink(join(tmp, "Elsewhere", "scan.pdf"), f);
+    }],
+  ];
+
+  for (const [kind, make] of KINDS) {
+    it(`${kind} is listed as missing (and not as mismatched), with and without the confirming turn`, async () => {
+      const { lib, linkedFile, entry } = await linkedFixture();
+      await make(linkedFile);
+      for (const o of [{}, { confirm: <T,>(fn: () => Promise<T>) => fn() }]) {
+        const r = await checkIntegrity(lib, "full", { keyRing: ring, ...o });
+        expect(r.missing).toEqual([entry]);
+        expect(r.mismatched).toEqual([]);
+        expect(r.errors).toEqual([]);
+      }
+    });
+
+    it(`${kind}: "Search a folder" relinks the record to the file found, and leaves what is at the old path as it is`, async () => {
+      const { lib, repo, pid, linkedFile, sf } = await linkedFixture();
+      await make(linkedFile);
+      await mkdir(join(lib.root, "Exports", "moved"));
+      await writeFile(join(lib.root, "Exports", "moved", "scan.pdf"), "linked body");
+      const r = await relinkMissing(lib, join(lib.root, "Exports", "moved"), repo, { keyRing: ring });
+      expect(r).toMatchObject({ relinked: 1, stillMissing: 0, relinkedPaths: ["Exports/moved/scan.pdf"], skipped: [] });
+      expect((await repo.getSource(pid, sf.source.id)).assets[0]!.path).toBe("Exports/moved/scan.pdf");
+      // The person's link or folder at the old path is never removed.
+      const { lstat } = await import("node:fs/promises");
+      const old = await lstat(linkedFile);
+      expect(old.isSymbolicLink() || old.isDirectory()).toBe(true);
+      expect((await checkIntegrity(lib, "full", { keyRing: ring })).missing).toEqual([]);
+    });
+  }
+
+  it("R510 (M6): a linked file's status is asked through the check's own stat seam", async () => {
+    const { lib, linkedFile, entry } = await linkedFixture();
+    const { lstat } = await import("node:fs/promises");
+    const asked: string[] = [];
+    const r = await checkIntegrity(lib, "full", { keyRing: ring, stat: (p) => (asked.push(p), lstat(p)) });
+    expect(asked).toContain(linkedFile);
+    expect(r.missing).toEqual([]);
+    expect(entry.path).toBe("Exports/linked/scan.pdf");
   });
 });
 

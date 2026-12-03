@@ -1,6 +1,6 @@
 /** Sources: create (capture + store), read, update, delete; source.json / source.json.enc and manifest.json. */
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
@@ -30,11 +30,14 @@ import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe
 import { runMutation, type RefuseHook, type MutateRequest, type Tx } from "./mutate.js";
 import { readFullData, writeProjectData } from "./projects.js";
 import { assignableWorkspaceTags, refuseUnknownTags } from "./collections.js";
-import { assignCodes, loadPseudonyms, savePseudonyms } from "./pseudonyms.js";
+import { assignCodes, loadPseudonyms, participantNames, savePseudonyms } from "./pseudonyms.js";
 import { flagIfWithdrawn } from "./withdrawn.js";
 import { appendReviewEntry, queueUnlistedConflicts, resolveCaptureEntriesAfterEdit, resolveEntriesOfRemovedSource, resolveSettledCaptureEntries, type QueuedConflicts, type ReexaminedBy, type ReviewInput } from "./review.js";
+import { mendFindQueueTail } from "../find/queue-store.js";
 import { recordDeletion } from "./tombstones.js";
 import type { Manifest, ManifestEntry, ProjectState, RepoCore } from "./state.js";
+import { isClosed } from "../library.js";
+import { SOURCE_CHANGE_UNFINISHED, SOURCE_CHANGE_UNFINISHED_READ_ONLY } from "@ao/shared";
 
 
 export interface SourceInputFile {
@@ -144,13 +147,104 @@ const annotationsRel = (folder: string, encrypted: boolean) => `${folder}/${encr
 type AnnotationProblem = { file: string; kind: "annotations-unreadable" | "annotations-hash-mismatch"; detail: string };
 
 export async function readSourceFile(core: RepoCore, st: ProjectState, id: string): Promise<SourceFile> {
-  let read = await readSourcePair(core, st, id);
+  const read = await readSourcePair(core, st, id);
+  // A source whose change did not finish and could not be undone (its folder named by a pending marker) is read as
+  // it is, with the true thing said, never as changed outside the app; nothing there to confirm (R473 I1).
+  if (unfinishedHere(core, st, sourceFolderOf(st, id))) return read.sf;
+  if (!read.problem) return read.sf;
+  // Inside a turn no write is in progress: the problem is recorded as found.
+  if (core.holdsTurn()) {
+    recordProblem(core, st, read.problem);
+    return read.sf;
+  }
   // A read outside the write queue can fall between the two files a write updates (the annotations
   // file, then source.json): a problem is confirmed in the queue's turn, after any write in progress,
-  // and recorded only if it is still there (D21). Inside a turn no write is in progress.
-  if (read.problem && !core.holdsTurn()) read = await core.serial(() => readSourcePair(core, st, id));
-  if (read.problem) annotationWarning(core, st, read.problem.file, read.problem.kind, read.problem.detail);
-  return read.sf;
+  // and recorded only if it is still there (D21). The read waits for that turn at most CONFIRM_WAIT_MS
+  // (FR-423, R469 c): a long write (a restore) holds the queue for its whole length. If the turn has
+  // not come by then, the read answers without the warning (nothing unconfirmed is reported) and the
+  // confirmation goes on in the queue, recording the warning when its turn comes.
+  const confirmed = await withinConfirmWait(confirmProblem(core, st, id));
+  return confirmed === undefined ? read.sf : confirmed.sf;
+}
+
+/** How long a read waits for the write queue's turn to confirm a problem it found (FR-423, R469 c). */
+export const CONFIRM_WAIT_MS = 2_000;
+
+/** Test seam (R47): `onRun` is called when a confirmation runs in its turn, only while NODE_ENV is "test". */
+export const confirmationSeams: { onRun?: (sourceId: string) => void } = {};
+
+/** The confirmations waiting for their turn, per repository, by project and source: one per source at a time. */
+const confirmations = new WeakMap<RepoCore, Map<string, Promise<{ sf: SourceFile; problem?: AnnotationProblem } | undefined>>>();
+
+/**
+ * One confirmation of a source's annotation problem, in the write queue's turn: the pair read again there, and a
+ * problem still there recorded there. It ends, recording nothing, when by its turn the library was closed (as a
+ * move closes it), the project is no longer this one, or a lock was asked since it was made (the key may be gone:
+ * reading then refuses, which also records nothing). A refusal reaches the readers still waiting for it, as before;
+ * with none waiting it ends as `undefined`, and the confirmation always has a handler: never an unhandled rejection.
+ */
+function confirmProblem(core: RepoCore, st: ProjectState, id: string): Promise<{ sf: SourceFile; problem?: AnnotationProblem } | undefined> {
+  let mine = confirmations.get(core);
+  if (!mine) confirmations.set(core, (mine = new Map()));
+  const key = `${st.project.id}\0${id}`;
+  const waiting = mine.get(key);
+  if (waiting) return waiting;
+  const asks = core.lockAsks.get(st.project.id) ?? 0;
+  const run = core
+    .serial(async () => {
+      if (confirmationSeams.onRun && process.env.NODE_ENV === "test") confirmationSeams.onRun(id);
+      if (isClosed(core.library) || core.projects.get(st.project.id) !== st || (core.lockAsks.get(st.project.id) ?? 0) !== asks) return undefined;
+      const again = await readSourcePair(core, st, id);
+      if (!unfinishedHere(core, st, sourceFolderOf(st, id)) && again.problem) recordProblem(core, st, again.problem);
+      return again;
+    })
+    .catch((err: unknown) => {
+      // A lock (the key gone), or the source deleted meanwhile: nothing to record. A refusal while a reader still
+      // waits reaches that reader, as before.
+      if (waitingReaders.get(run) ?? 0) throw err;
+      return undefined;
+    })
+    .finally(() => mine.delete(key));
+  run.catch(() => {});
+  mine.set(key, run);
+  return run;
+}
+
+/** Readers still waiting for a confirmation (within their bound). */
+const waitingReaders = new WeakMap<Promise<unknown>, number>();
+
+/** The confirmation's outcome, or `undefined` when it has not come within CONFIRM_WAIT_MS. */
+async function withinConfirmWait<T>(p: Promise<T>): Promise<T | undefined> {
+  waitingReaders.set(p, (waitingReaders.get(p) ?? 0) + 1);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), CONFIRM_WAIT_MS)))]);
+  } finally {
+    clearTimeout(timer);
+    waitingReaders.set(p, (waitingReaders.get(p) ?? 1) - 1);
+  }
+}
+
+/** Records a confirmed problem of a source no pending marker names (those are said by `unfinishedHere`). */
+function recordProblem(core: RepoCore, st: ProjectState, problem: AnnotationProblem): void {
+  annotationWarning(core, st, problem.file, problem.kind, problem.detail);
+}
+
+/**
+ * R473 I1 (replacing FR-425's project-wide silence): whether a marker of this project that is not finished or rolled
+ * back yet names a path in this source folder. Those files may be the change's own leftovers, so they are not called
+ * changed outside the app; instead the true thing is said, once per source, for as long as the roll-back waits: it
+ * is done at the next open for changes (R26), which also records a file someone changed meanwhile. Every other
+ * source of the project keeps its outside-change warning.
+ */
+function unfinishedHere(core: RepoCore, st: ProjectState, folder: string): boolean {
+  if (![...(st.unfinished ?? [])].some((p) => p === folder || p.startsWith(`${folder}/`))) return false;
+  const readOnly = core.library.mode !== "read-write" || core.noHeal;
+  const kind = readOnly ? "source-change-unfinished-read-only" : "source-change-unfinished";
+  if (!core.integrityWarnings.some((w) => w.kind === kind && w.file === folder)) {
+    core.integrityWarnings.push({ projectId: st.project.id, kind, detail: readOnly ? SOURCE_CHANGE_UNFINISHED_READ_ONLY : SOURCE_CHANGE_UNFINISHED, file: folder });
+  }
+  return true;
 }
 
 /** Reads source.json and its annotations file; a problem with the pair is returned, not recorded. */
@@ -478,17 +572,9 @@ async function writeNewSource(
       await writeProjectData(core, tx, data);
     }
     creator = codes.find((c) => c !== undefined) ?? (draft.creators.length ? "Unknown" : undefined);
-    // Every name form of each creator (handle with and without "@", literal, family, given,
-    // "given family") maps to its code; pseudonymize() matches the longest first.
-    const text = new Map(map);
-    draft.creators.forEach((c, i) => {
-      const code = codes[i];
-      if (!code) return;
-      const bare = c.handle?.replace(/^@+/, "");
-      for (const n of [c.handle, bare, c.literal, c.family, c.given, [c.given, c.family].filter(Boolean).join(" ")]) {
-        if (n?.trim() && !text.has(n.trim())) text.set(n.trim(), code);
-      }
-    });
+    // The project's participant names (the map, the participants' name details) and every name
+    // form of each creator, the list citations use too (R387 d); pseudonymize() matches the longest first.
+    const text = participantNames(map, data.participants, draft.creators.map((c, i) => ({ creator: c, code: codes[i] })));
     title = pseudonymize(title, text);
   }
   const folderBase = sourceFolderName({ dateOrYear: folderDate(draft, provenance), primaryCreator: creator, shortTitle: title, shortId: short });
@@ -612,6 +698,14 @@ export async function getSource(core: RepoCore, projectId: string, id: string): 
  * row while annotations are being written. For anything that needs the annotations, use getSource.
  */
 export async function getSourceRecord(core: RepoCore, projectId: string, id: string): Promise<Source> {
+  return (await getSourceRecordWithAssets(core, projectId, id)).source;
+}
+
+/**
+ * The same light read (R186), keeping the assets that `source.json` holds and that the read already
+ * parses: a list row can say what kind of files its source has without reading anything more (R222).
+ */
+export async function getSourceRecordWithAssets(core: RepoCore, projectId: string, id: string): Promise<{ source: Source; assets: Asset[] }> {
   const st = core.state(projectId);
   core.assertUnlocked(st);
   const folder = sourceFolderOf(st, id);
@@ -623,7 +717,25 @@ export async function getSourceRecord(core: RepoCore, projectId: string, id: str
     const { key, keyId } = core.key(st);
     text = (await decryptBytes((k) => (k === keyId ? key : undefined), raw)).toString("utf8");
   } else text = raw.toString("utf8");
-  return SourceFile.parse(JSON.parse(text)).source;
+  const sf = SourceFile.parse(JSON.parse(text));
+  return { source: sf.source, assets: sf.assets };
+}
+
+/**
+ * Task F15 (R328 e): a stamp of a source's record file — its inode, size, and modification and change times — or null
+ * when the record is not (or no longer) there. It reads nothing of the file (one `stat`), so a list may ask it for
+ * every row to know whether what it read before still stands: a write by the app (atomic, so a new file) and a change
+ * made outside the app both change it. Refused for a locked project, as a read is.
+ */
+export function sourceRecordStamp(core: RepoCore, projectId: string, id: string): string | null {
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  const folder = st.sources.get(id);
+  if (!folder) return null;
+  // Synchronous on purpose: one `stat` is a few microseconds, far less than a promise through the thread pool, and a
+  // list asks it for every row.
+  const s = statSync(core.abs(core.encrypted(st) ? `${folder}/source.json.enc` : `${folder}/source.json`), { bigint: true, throwIfNoEntry: false });
+  return s ? `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : null;
 }
 
 export function listSourceIds(core: RepoCore, projectId: string): string[] {
@@ -799,6 +911,9 @@ export async function deleteSource(core: RepoCore, projectId: string, id: string
   const st = core.state(projectId);
   core.assertUnlocked(st);
   sourceFolderOf(st, id);
+  // The removal may write a queue entry's line (a file held for this source): a torn last line is cut first, by a
+  // change of its own, so that line is always written (R503 a, R505 b).
+  await mendFindQueueTail(core, projectId);
   await runMutation(
     core,
     projectId,

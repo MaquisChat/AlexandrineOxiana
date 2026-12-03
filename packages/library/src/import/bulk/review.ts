@@ -13,10 +13,10 @@
  */
 import { join } from "node:path";
 import { BIBLIO_FIELDS, biblioOf, newId, primary, recheckSourceFile, type FieldEvidence, type LookupEvidence, type SourceDraft, type SourceFile, type SourceType } from "@ao/core";
-import { NotFoundError } from "../../repo/errors.js";
+import { NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import type { ReviewEntry } from "../../repo/review.js";
 import { storeRequest } from "../../repo/sources.js";
-import { importChange, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
+import { importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
 import type { LookupResult } from "../../lookup/index.js";
 import { PRIVATE_MODE, appendJournal, fileName, findBatch, readJournal, runListeners, type JournalEntry } from "./batch.js";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
@@ -82,7 +82,8 @@ async function withTitles(repo: Repo, projectId: string, entries: ReviewEntry[])
       try {
         const title = primary((await repo.getSource(projectId, e.sourceId)).source.title);
         if (title) e.title = title;
-      } catch {
+      } catch (err) {
+        if (isLockedRefusal(err)) throw err; // locked, not a list without titles (R404)
         // a source that cannot be read is listed without its title
       }
     }
@@ -156,6 +157,9 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
   const projectRel = repo.getProject(projectId).folder;
   const root = repoLibrary(repo).root;
   let journaled: JournalEntry | undefined;
+  // "merge" and "skip" remove the item's source, which may write a queue entry's line: a torn last line of the
+  // queue is cut first, by a change of its own (R503 a, R505 b).
+  if (d.action === "merge" || d.action === "skip") await mendFindQueue(repo, projectId);
   await importChange(
     repo,
     projectId,

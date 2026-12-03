@@ -13,6 +13,10 @@ const onDragDropEvent = vi.fn(async (h: (e: { payload: unknown }) => void) => {
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => open(...a) }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent }) }));
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a) }));
+const listen = vi.fn();
+vi.mock("@tauri-apps/api/event", () => ({ listen: (...a: unknown[]) => listen(...a) }));
 
 async function load() {
   vi.resetModules();
@@ -23,6 +27,8 @@ const g = globalThis as { isTauri?: unknown };
 
 beforeEach(() => {
   open.mockReset();
+  invoke.mockReset();
+  listen.mockReset();
   onDragDropEvent.mockClear();
   dragHandler = undefined;
 });
@@ -142,5 +148,182 @@ describe("desktopShell", () => {
     expect(h.onOver.mock.calls).toEqual([[true], [false]]);
     dragHandler!({ payload: { type: "drop", paths: [], position: { x: 1, y: 1 } } });
     expect(h.onPaths).not.toHaveBeenCalled();
+  });
+});
+
+describe("pickWatchFolder (Task W6, R207): the shell's chooser hands the service a grant; the page gets only its id and the folder's name", () => {
+  const GRANT = "0123456789abcdef0123456789abcdef";
+
+  it("pickWatchFolder returns the grant and the name", async () => {
+    g.isTauri = true;
+    const m = await load();
+    invoke.mockResolvedValueOnce({ grantId: GRANT, name: "Fieldwork <b>2026</b>" });
+    expect(await m.desktopShell()!.pickWatchFolder("Choose a folder to watch")).toEqual({ grantId: GRANT, name: "Fieldwork <b>2026</b>" });
+    expect(invoke).toHaveBeenLastCalledWith("pick_watch_folder", { title: "Choose a folder to watch" });
+    // The same through the module's own function.
+    invoke.mockResolvedValueOnce({ grantId: GRANT, name: "x" });
+    expect(await m.pickWatchFolder("t")).toEqual({ grantId: GRANT, name: "x" });
+    // The plain dialog is not used: a path never reaches the page.
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("answers null when cancelled, when the shell fails, or when the answer is not exactly a grant and a name", async () => {
+    g.isTauri = true;
+    const m = await load();
+    for (const answer of [null, undefined, "/Users/r/x", { grantId: GRANT }, { grantId: GRANT.toUpperCase(), name: "x" }, { grantId: "abc", name: "x" }, { grantId: GRANT, name: "" }, { grantId: GRANT, name: 3 }, [GRANT, "x"]]) {
+      invoke.mockResolvedValueOnce(answer);
+      expect(await m.pickWatchFolder("t"), JSON.stringify(answer)).toBeNull();
+    }
+    invoke.mockRejectedValueOnce(new Error("pick_watch_folder not allowed"));
+    expect(await m.pickWatchFolder("t")).toBeNull();
+    // Only the grant and the name are passed on, whatever else the answer carries.
+    invoke.mockResolvedValueOnce({ grantId: GRANT, name: "x", path: "/Users/r/x" });
+    expect(await m.pickWatchFolder("t")).toEqual({ grantId: GRANT, name: "x" });
+  });
+
+  it("answers null in a plain browser, without throwing and without loading Tauri", async () => {
+    const m = await load();
+    expect(await m.pickWatchFolder("Choose a folder to watch")).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("sends a bounded title", async () => {
+    g.isTauri = true;
+    const m = await load();
+    invoke.mockResolvedValueOnce(null);
+    await m.pickWatchFolder("t".repeat(5000));
+    expect((invoke.mock.calls.at(-1)![1] as { title: string }).title.length).toBeLessThanOrEqual(200);
+  });
+
+  it("cuts the title by characters, never inside one (250 emoji)", async () => {
+    g.isTauri = true;
+    const m = await load();
+    invoke.mockResolvedValueOnce(null);
+    await m.pickWatchFolder("📁".repeat(250));
+    const sent = (invoke.mock.calls.at(-1)![1] as { title: string }).title;
+    expect(sent).toBe("📁".repeat(200));
+    // No lone surrogate (which serde_json would refuse).
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(sent)).toBe(false);
+  });
+});
+
+describe("the library sign-in window (Task F16): six commands and one event, through the shell only", () => {
+  const TICKET = "0123456789abcdef0123456789abcdef";
+  const URL_ = "https://ezproxy.lib.example/login?url=https://doi.org/10.1038/171737a0";
+
+  it("openLibraryWindow passes ticket, url and the kind of start (R347 a) only", async () => {
+    g.isTauri = true;
+    const m = await load();
+    for (const from of ["library", "link"] as const) {
+      invoke.mockClear();
+      invoke.mockResolvedValueOnce(true);
+      expect(await m.openLibraryWindow(TICKET, URL_, from)).toBe(true);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).toHaveBeenLastCalledWith("open_library_window", { ticket: TICKET, url: URL_, from });
+      expect(Object.keys(invoke.mock.calls[0]![1] as object)).toEqual(["ticket", "url", "from"]);
+      // The same through the shell object.
+      invoke.mockResolvedValueOnce(true);
+      expect(await m.desktopShell()!.openLibraryWindow(TICKET, URL_, from)).toBe(true);
+      expect(invoke).toHaveBeenLastCalledWith("open_library_window", { ticket: TICKET, url: URL_, from });
+      expect(Object.keys(invoke.mock.calls[1]![1] as object)).toEqual(["ticket", "url", "from"]);
+    }
+  });
+
+  it("each command is invoked by its own name with only its own arguments, and only `true` counts as done", async () => {
+    g.isTauri = true;
+    const m = await load();
+    const calls: Array<[() => Promise<unknown>, string, Record<string, unknown>]> = [
+      [() => m.libraryWindowTakePdf(), "library_window_take_pdf", {}],
+      [() => m.signOutOfLibrary(), "sign_out_of_library", {}],
+      [() => m.setStaySignedIn(true), "set_stay_signed_in", { on: true }],
+      [() => m.setStaySignedIn(false), "set_stay_signed_in", { on: false }],
+      [() => m.openInBrowser("https://doi.org/10.1038/171737a0"), "open_in_browser", { url: "https://doi.org/10.1038/171737a0" }],
+    ];
+    for (const [call, name, args] of calls) {
+      invoke.mockResolvedValueOnce(true);
+      expect(await call(), name).toBe(true);
+      expect(invoke).toHaveBeenLastCalledWith(name, args);
+      for (const answer of [false, null, undefined, "true", 1, {}]) {
+        invoke.mockResolvedValueOnce(answer);
+        expect(await call(), `${name} ${JSON.stringify(answer)}`).toBe(false);
+      }
+      invoke.mockRejectedValueOnce(new Error(`${name} not allowed`));
+      expect(await call()).toBe(false);
+    }
+    invoke.mockResolvedValueOnce(null);
+    await m.closeLibraryWindow();
+    expect(invoke).toHaveBeenLastCalledWith("close_library_window", {});
+    // R477 b: a ticket goes with the close only when it is a non-empty string; never `{ ticket: undefined }` or null.
+    invoke.mockResolvedValueOnce(null);
+    await m.closeLibraryWindow(TICKET);
+    expect(invoke).toHaveBeenLastCalledWith("close_library_window", { ticket: TICKET });
+    for (const none of [undefined, ""]) {
+      invoke.mockResolvedValueOnce(null);
+      await m.closeLibraryWindow(none);
+      expect(invoke.mock.lastCall).toEqual(["close_library_window", {}]);
+      expect(Object.keys(invoke.mock.lastCall![1] as object)).toEqual([]);
+    }
+    invoke.mockRejectedValueOnce(new Error("x"));
+    await expect(m.closeLibraryWindow()).resolves.toBeUndefined();
+    invoke.mockResolvedValueOnce(false);
+    expect(await m.openLibraryWindow(TICKET, URL_, "library")).toBe(false);
+  });
+
+  it("outside the desktop shell nothing is available: false, nothing invoked, no Tauri module loaded", async () => {
+    const m = await load();
+    expect(await m.openLibraryWindow(TICKET, URL_, "library")).toBe(false);
+    expect(await m.libraryWindowTakePdf()).toBe(false);
+    expect(await m.closeLibraryWindow()).toBeUndefined();
+    expect(await m.signOutOfLibrary()).toBe(false);
+    expect(await m.setStaySignedIn(true)).toBe(false);
+    expect(await m.openInBrowser("https://doi.org/x")).toBe(false);
+    const handler = vi.fn();
+    const stop = await m.onLibraryWindow(handler);
+    stop();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(listen).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("onLibraryWindow hears the window's state, typed, and drops anything else", async () => {
+    g.isTauri = true;
+    const m = await load();
+    const handler = vi.fn();
+    const unlisten = vi.fn();
+    let deliver: ((e: { payload: unknown }) => void) | undefined;
+    listen.mockImplementationOnce(async (name: string, h: (e: { payload: unknown }) => void) => {
+      expect(name).toBe("library-window");
+      deliver = h;
+      return unlisten;
+    });
+    const stop = await m.onLibraryWindow(handler);
+    const states = ["opened", "fetching", "handed-over", "not-a-pdf", "failed", "closed"];
+    for (const state of states) deliver!({ payload: { ticket: TICKET, state } });
+    deliver!({ payload: { ticket: null, state: "failed", reason: "no-ticket" } });
+    deliver!({ payload: { ticket: TICKET, state: "failed", reason: "pause" } });
+    // R347 d: the shell's two refusals of a page reach the row with their reason.
+    deliver!({ payload: { ticket: TICKET, state: "not-a-pdf", reason: "sign-in-address" } });
+    deliver!({ payload: { ticket: TICKET, state: "not-a-pdf", reason: "not-https" } });
+    expect(handler.mock.calls.map((c) => c[0])).toEqual([
+      ...states.map((state) => ({ ticket: TICKET, state })),
+      { ticket: null, state: "failed", reason: "no-ticket" },
+      { ticket: TICKET, state: "failed", reason: "pause" },
+      { ticket: TICKET, state: "not-a-pdf", reason: "sign-in-address" },
+      { ticket: TICKET, state: "not-a-pdf", reason: "not-https" },
+    ]);
+    handler.mockClear();
+    for (const payload of [null, "opened", { state: "opened" }, { ticket: "x", state: "opened" }, { ticket: TICKET.toUpperCase(), state: "opened" }, { ticket: TICKET, state: "added" }, [TICKET, "opened"]]) {
+      deliver!({ payload });
+    }
+    expect(handler).not.toHaveBeenCalled();
+    // An unknown reason is left out; the rest is kept.
+    deliver!({ payload: { ticket: TICKET, state: "failed", reason: "because", extra: "x" } });
+    expect(handler.mock.calls.map((c) => c[0])).toEqual([{ ticket: TICKET, state: "failed" }]);
+    stop();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    // A listener that cannot be registered gives a stop that does nothing.
+    listen.mockRejectedValueOnce(new Error("event.listen not allowed"));
+    const none = await m.onLibraryWindow(handler);
+    expect(() => none()).not.toThrow();
   });
 });

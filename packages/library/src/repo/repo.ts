@@ -1,14 +1,17 @@
 /** `openRepo` and the `Repo` facade: one per open library. */
+import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND } from "@ao/shared";
 import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
-import type { Asset, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
+import type { Annotation, Asset, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
+import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
 import type { Library } from "../library.js";
 import { acknowledge, type AcknowledgementKind } from "./acknowledge.js";
-import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord } from "./import-settings.js";
-import { addDerivedAsset, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type OriginalAssetInput } from "./assets.js";
+import { createAnnotation, deleteAnnotation, listAnnotations, updateAnnotation, type AnnotationDraft, type AnnotationPatch } from "./annotations.js";
+import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord, resetZoteroWebVersion, updateWatchedFolderOptions, type WatchedFolderOptionsPatch } from "./import-settings.js";
+import { addDerivedAsset, addDerivedAssets, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type OriginalAssetInput } from "./assets.js";
 import { AnchorsUnreadableError, AuditStore, checkAnchor, type AnchorProblemKind, type IntegrityWarning } from "./audit-store.js";
 import {
   createCollection,
@@ -46,6 +49,8 @@ import {
 } from "./fieldwork.js";
 import { scanIncompleteLines, type IncompleteLine } from "./incomplete-lines.js";
 import { foldName, readMaybe } from "./io.js";
+import { AUDIT_REASONS_FILE, LIBRARY_AUDIT_REASONS_FILE, auditedReason, auditedReasonIn, hasSealedReason, openLibraryReason, readLibraryReasonLines, readProjectReasons, reasonKey, reasonMatches, reasonView } from "./audit-reasons.js";
+import { type AuditReasonView, type ProjectAutomation } from "@ao/shared";
 import { authorizeOnly, decide, runMutation, type InternalMutateOptions, type MutateOptions, type MutateRequest, type RefuseHook, type Tx } from "./mutate.js";
 import {
   RECOVERY_CODE_UNSHOWN_WARNING,
@@ -53,7 +58,9 @@ import {
   createProject,
   isUnlocked,
   issueRecoveryCode,
+  lockAsksOf,
   lockProject,
+  lockStopOf,
   readFullData,
   recoveryCodeUnshown,
   unlockProject,
@@ -65,8 +72,10 @@ import {
   deleteSource,
   getSource,
   getSourceRecord,
+  getSourceRecordWithAssets,
   listSourceIds,
   relinkLinkedAsset as relinkLinkedAssetIn,
+  sourceRecordStamp,
   updateSource,
   type CreateInTx,
   type CreateSourceOptions,
@@ -76,15 +85,19 @@ import {
 } from "./sources.js";
 import type { InternalOptions } from "./seams.js";
 import { runImportChange, type ImportOps } from "./import-ops.js";
-import { hasSettledCaptureEntries, hasUnlistedConflicts, readReviewEntries, reviewedAfterWithdrawal, type ReviewEntry } from "./review.js";
+import { hasSettledCaptureEntries, hasUnlistedConflicts, heldFileToLook, heldWaitingCount, holdMismatchedFile, readReviewEntries, removeFindEntryWithHeld, resolveHeldFile, reviewedAfterWithdrawal, type HoldInput, type ReviewEntry } from "./review.js";
+import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegisterEntry } from "./watch-register.js";
+import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
+import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, loadProjects, type RepoOptions } from "./state.js";
-import { loadPseudonyms } from "./pseudonyms.js";
+import { RepoCore, loadProjects, pendingReason, type ProjectState, type RepoOptions } from "./state.js";
+import { loadPseudonyms, participantCodeOf } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
-import { InvalidInputError, NotFoundError, PolicyDeniedError, RecoveryPendingError } from "./errors.js";
-import { completeRecordedResolves, pendingWrites, resolvePendingWrite, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
-import { isOrphanBackup, pendingMarkers, recoverTransactions, type RecoveryOutcome } from "./txn.js";
+import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
+import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
+import { closePendingWrite, completeRecordedResolves, incompleteDetail, pendingWrites, resolvePendingWrite, stateOf, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
+import { inspectMarkers, isOrphanBackup, markerPaths, pendingMarkers, recoverTransactions, type RecoveryOutcome } from "./txn.js";
 import {
   adoptRestoredProject as adoptRestoredIn,
   authorizeRestoreIn,
@@ -97,7 +110,8 @@ import {
 import { amendDestruction, destroyAssets, type AmendInput, type DestroyInput } from "./destroy.js";
 import { setBackupSettings as setBackupSettingsIn, type BackupSettings } from "./backup-settings.js";
 import { setTimeZone as setTimeZoneIn } from "./time-zone.js";
-import { readGovernance, setGovernance as setGovernanceIn, type GovernanceEditResult } from "./governance-edit.js";
+import { setProjectAutomation as setProjectAutomationIn } from "./automation.js";
+import { readGovernance, readGovernanceFile, setGovernance as setGovernanceIn, type GovernanceEditResult, type GovernanceFileState } from "./governance-edit.js";
 import {
   AUDIT_WAITING_WARNING,
   attentionWarnings,
@@ -117,7 +131,7 @@ import {
   type AttentionRecord,
 } from "./attention.js";
 import { SimulatedCrash, maybeCrash } from "./seams.js";
-import { LIBRARY_AUDIT_DIR, appendLibraryAudit, checkLibraryAudit, libraryAnchorKey, readLibraryAudit } from "./library-audit.js";
+import { LIBRARY_AUDIT_DIR, appendLibraryAudit, appendLibraryAuditWithReason, checkLibraryAudit, libraryAnchorKey, readLibraryAudit } from "./library-audit.js";
 
 /** Package-internal: run after a project is unlocked (best effort; failures never undo the unlock). */
 const unlockHooks: Array<(repo: Repo, projectId: string) => Promise<void>> = [];
@@ -165,11 +179,11 @@ export class Repo {
   }
 
   /** A page of the library's own audit log, newest first (like `readAudit`). */
-  async readLibraryAuditPage(opts: { limit?: number; beforeSeq?: number } = {}): Promise<{ events: AuditEvent[]; total: number }> {
+  async readLibraryAuditPage(opts: { limit?: number; beforeSeq?: number } = {}): Promise<{ events: ShownAuditEvent[]; total: number }> {
     const { events: all } = await readLibraryAudit(this.core.root);
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 1000));
     const older = opts.beforeSeq === undefined ? all : all.filter((e) => e.seq < opts.beforeSeq!);
-    return { events: older.slice(-limit).reverse(), total: all.length };
+    return { events: await withLibraryReasons(this.core, older.slice(-limit).reverse()), total: all.length };
   }
 
   /** Checks the library's own audit log against its anchor, like `verifyAudit` for a project (R154 a). Reads only. */
@@ -212,8 +226,9 @@ export class Repo {
   createProject(input: CreateProjectInput): Promise<{ project: Project; recoveryCode?: string }> {
     return createProject(this.core, input);
   }
-  async unlockProject(projectId: string, passphraseOrRecovery: string): Promise<void> {
-    await unlockProject(this.core, projectId, passphraseOrRecovery);
+  /** `lockAsksAtRequest` (R443 a): the count `lockAsksOf` gave when the request arrived; every later lock overtakes this unlock. */
+  async unlockProject(projectId: string, passphraseOrRecovery: string, lockAsksAtRequest?: number): Promise<void> {
+    await unlockProject(this.core, projectId, passphraseOrRecovery, lockAsksAtRequest);
     // Work that waited for the key (e.g. sealed backups the backups manifest could not read, R94).
     for (const h of unlockHooks) await h(this, projectId).catch(() => {});
   }
@@ -225,11 +240,19 @@ export class Repo {
   issueRecoveryCode(projectId: string, passphrase: string): Promise<{ recoveryCode: string }> {
     return issueRecoveryCode(this.core, projectId, passphrase);
   }
-  lockProject(projectId: string): void {
-    lockProject(this.core, projectId);
+  lockProject(projectId: string): Promise<void> {
+    return lockProject(this.core, projectId);
   }
   isUnlocked(projectId: string): boolean {
     return isUnlocked(this.core, projectId);
+  }
+  /** FR-769: the stop a project's running imports and attaches carry in their lookups; aborted at its lock. */
+  lockStopOf(projectId: string): AbortSignal {
+    return lockStopOf(this.core, projectId);
+  }
+  /** The project's count of locks asked so far (read-only): noted by an unlock when its request arrives (R443 a). */
+  lockAsksOf(projectId: string): number {
+    return lockAsksOf(this.core, projectId);
   }
 
   /** The governed write path; see mutate.ts for the ordering guarantees. */
@@ -248,6 +271,10 @@ export class Repo {
   /** The source's own record (source.json alone; no annotations, no integrity check: R186). */
   getSourceRecord(projectId: string, id: string): Promise<Source> {
     return getSourceRecord(this.core, projectId, id);
+  }
+  /** The light read with the assets `source.json` holds (no annotations, no integrity check: R186, R222). */
+  getSourceRecordWithAssets(projectId: string, id: string): Promise<{ source: Source; assets: Asset[] }> {
+    return getSourceRecordWithAssets(this.core, projectId, id);
   }
   listSourceIds(projectId: string): string[] {
     return listSourceIds(this.core, projectId);
@@ -273,8 +300,28 @@ export class Repo {
   deleteSource(projectId: string, id: string): Promise<void> {
     return deleteSource(this.core, projectId, id);
   }
+  /** One source's annotations, as stored (the full read: source.json and its annotations file). */
+  listAnnotations(projectId: string, sourceId: string): Promise<Annotation[]> {
+    return listAnnotations(this.core, projectId, sourceId);
+  }
+  /** Adds a highlight or a page note on a PDF of the source: one governed, audited change (Task R3). */
+  createAnnotation(projectId: string, sourceId: string, draft: AnnotationDraft): Promise<Annotation> {
+    return createAnnotation(this.core, projectId, sourceId, draft);
+  }
+  /** Recolours an annotation, or sets or removes its note: one governed, audited change. */
+  updateAnnotation(projectId: string, sourceId: string, annotationId: string, patch: AnnotationPatch): Promise<Annotation> {
+    return updateAnnotation(this.core, projectId, sourceId, annotationId, patch);
+  }
+  /** Deletes an annotation (an imported one's key is remembered, so a re-import does not bring it back). */
+  deleteAnnotation(projectId: string, sourceId: string, annotationId: string): Promise<{ id: string; external: boolean }> {
+    return deleteAnnotation(this.core, projectId, sourceId, annotationId);
+  }
   addDerivedAsset(projectId: string, sourceId: string, input: DerivedAssetInput): Promise<Asset> {
     return addDerivedAsset(this.core, projectId, sourceId, input);
+  }
+  /** Several derived assets of one source in one governed change: all of them or none (FR-393, R464 c). */
+  addDerivedAssets(projectId: string, sourceId: string, inputs: DerivedAssetInput[]): Promise<Asset[]> {
+    return addDerivedAssets(this.core, projectId, sourceId, inputs);
   }
   /** Adds a further original (e.g. a refreshed, dated platform-metadata snapshot); originals are never replaced. */
   addOriginalAsset(projectId: string, sourceId: string, input: OriginalAssetInput): Promise<Asset> {
@@ -317,13 +364,13 @@ export class Repo {
    * A page of the project's audit events, newest first: at most `limit` events with a sequence
    * number below `beforeSeq` (default: from the newest). Reads only.
    */
-  async readAudit(projectId: string, opts: { limit?: number; beforeSeq?: number } = {}): Promise<{ events: AuditEvent[]; total: number }> {
+  async readAudit(projectId: string, opts: { limit?: number; beforeSeq?: number } = {}): Promise<{ events: ShownAuditEvent[]; total: number }> {
     const st = this.core.state(projectId);
     const all = (await AuditStore.read(st.audit.dir)).filter((e): e is AuditEvent => !!e);
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 1000));
     const before = opts.beforeSeq;
     const older = before === undefined ? all : all.filter((e) => e.seq < before);
-    return { events: older.slice(-limit).reverse(), total: all.length };
+    return { events: await withProjectReasons(this.core, st, older.slice(-limit).reverse()), total: all.length };
   }
 
   /** Records (and audits) that the researcher acknowledged a one-time capture explanation (spec 5.1). */
@@ -373,6 +420,18 @@ export class Repo {
   resolvePendingWrite(txn: string, choice: PendingWriteChoice): Promise<{ txn: string; choice: PendingWriteChoice; projectId: string }> {
     return resolvePendingWrite(this.core, txn, choice);
   }
+  /**
+   * R509 (FR-736): closes, as it is, an interrupted change of `projectId` whose undo can never complete (the kept copy
+   * of a file it removed is gone): decided by the project's rules, audited as `txn.resolve` (choice `close`), nothing
+   * deleted; the project takes changes again. Writable libraries only.
+   */
+  closePendingWrite(txn: string, projectId: string): Promise<{ txn: string; projectId: string }> {
+    return closePendingWrite(this.core, txn, projectId);
+  }
+  /** FR-729: dismisses, for good, a warning kept with the library (its `keptId`). Writable libraries only. */
+  dismissRecoveryWarning(id: string): Promise<void> {
+    return dismissKeptWarning(this.core, id);
+  }
   listWorkspaceTags(): Promise<Tag[]> {
     return workspaceTags(this.core);
   }
@@ -389,6 +448,18 @@ export class Repo {
   }
   setMembership(projectId: string, sourceId: string, m: { collectionIds?: string[]; tagIds?: string[] }): Promise<void> {
     return setMembership(this.core, projectId, sourceId, m);
+  }
+  /** A watched folder's register, folded by key (Task W3; sealed in encrypted projects: refused while locked). */
+  watchRegister(projectId: string, watchId: string): Promise<Map<string, WatchRegisterEntry>> {
+    return readWatchRegister(this.core, projectId, watchId);
+  }
+  /** Appends entries to a watched folder's register: one governed, audited change (counts only in the audit). */
+  recordWatchedFiles(projectId: string, watchId: string, entries: WatchRegisterEntry[]): Promise<void> {
+    return recordWatchedFiles(this.core, projectId, watchId, entries);
+  }
+  /** Which watched folders, and which file in each, a source came from. */
+  watchOrigins(projectId: string, sourceId: string): Promise<Array<{ watchId: string; entry: WatchRegisterEntry }>> {
+    return readWatchOrigins(this.core, projectId, sourceId);
   }
 
   createParticipant(projectId: string, input: ParticipantInput): Promise<Participant> {
@@ -444,9 +515,12 @@ export class Repo {
   async getGovernanceText(projectId: string): Promise<string> {
     return (await readGovernance(this.core, projectId)).yaml;
   }
-  /** The governance.yaml text and its SHA-256 (the `baseSha256` of an edit). */
-  getGovernance(projectId: string): Promise<{ yaml: string; sha256: string }> {
-    return readGovernance(this.core, projectId);
+  /**
+   * The governance.yaml text, its SHA-256 (the `baseSha256` of an edit), and whether the file is there
+   * at all (R397 a) or something that cannot be opened is in its place (R397 e: the empty text).
+   */
+  getGovernance(projectId: string): Promise<{ yaml: string; sha256: string; file: GovernanceFileState }> {
+    return readGovernanceFile(this.core, projectId);
   }
   /**
    * Replaces the project's governance.yaml (governed and audited). A change that loosens a control
@@ -494,10 +568,12 @@ const RECOVERY_WARNINGS: Partial<Record<RecoveryOutcome, { kind: IntegrityWarnin
     kind: "rolled-back-incomplete-write",
     text: "a change interrupted before it was audited could only be partly rolled back; the marker is kept and recovery is retried on the next open",
   },
+  // FR-736: the detail of an incomplete undo says its state (the command line prints it); see `incompleteDetail` (pending-writes.ts).
   invalid: { kind: "invalid-txn-marker", text: "a write-ahead marker is unreadable or points outside its project; it was kept and nothing was changed" },
   "skipped-audit-unverifiable": {
     kind: "txn-recovery-skipped-audit-unverifiable",
-    text: "an interrupted change was not rolled back because the audit log cannot be trusted to show it was uncommitted; the marker is kept",
+    // R529: as the banner says it: never retried with any other outcome; a backup made before the change is the way.
+    text: "an interrupted change was not rolled back because the audit log cannot be trusted to show it was uncommitted; the marker is kept, and restoring the project from a backup made before the change is the way to undo it",
   },
   "resolve-incomplete": {
     kind: "incomplete-write-pending",
@@ -556,7 +632,12 @@ export async function openRepoInternal(
 ): Promise<Repo> {
   const core = new RepoCore(library, keyRing, opts);
   const writable = library.mode === "read-write" && !opts.noHeal;
-  const anchors = await readAnchors(core, writable);
+  // FR-068 (R607 c): the stale copy of a move that stopped before its old copy was marked (read-only; the library still
+  // at its old place) is not compared with this computer's record of the audit logs' heads: its logs are only older than
+  // the living library's. Their chains are still checked.
+  // R612 m-B: also for any copy of this computer's move whose own mark is neither recorded nor seen (anchorsNotCompared).
+  const compareAnchors = library.staleMoveOf === undefined && library.anchorsNotCompared !== true;
+  const anchors = compareAnchors ? await readAnchors(core, writable) : {};
   // Projects with a marker that is still unresolved: no writes, no audit appends and no trimming
   // until it is resolved. An invalid marker may name one project and point into another's folder,
   // so both its projectId and its projectFolder count.
@@ -564,6 +645,9 @@ export async function openRepoInternal(
   const pendingFolders = new Set<string>();
   /** A marker is unresolved and cannot be tied to a project: no file of any project is trimmed. */
   let unattributed = false;
+  /** The paths each project's unresolved (readable) markers name: half changed until resolved (R473 I1). */
+  const unfinished = new Map<string, string[]>();
+  const noteUnfinished = (projectId: string, paths: readonly string[]) => unfinished.set(projectId, [...(unfinished.get(projectId) ?? []), ...paths]);
   if (writable) {
     // Choices the researcher recorded but a crash or failed audit append left unfinished are
     // completed and audited first (R131 c); recovery never acts on a recorded choice itself.
@@ -576,19 +660,37 @@ export async function openRepoInternal(
         if (r.projectId !== "*") pendingIds.add(r.projectId);
         if (folder !== null) pendingFolders.add(folder);
         if (r.projectId === "*" || folder === null) unattributed = true;
+        if (r.paths) noteUnfinished(r.projectId, r.paths);
       }
       const w = RECOVERY_WARNINGS[r.outcome];
+      // FR-736: an undo not complete, at this opening or for a choice to roll back recorded earlier (its latest attempt
+      // was made just now, by completeRecordedResolves), carries its state; the list of interrupted changes its causes.
+      if (r.outcome === "rollback-incomplete") {
+        core.rollbackAttempts.set(r.txn, { causes: r.causes ?? [], stepFailed: r.stepFailed === true, ...(r.copyKept ? { copyKept: true as const } : {}) });
+      }
+      const attempt = r.outcome === "rollback-incomplete" || r.outcome === "resolve-incomplete" ? core.rollbackAttempts.get(r.txn) : undefined;
+      const rollback = attempt ? stateOf(attempt) : undefined;
       if (w) {
+        const text = r.outcome === "rollback-incomplete" && rollback ? incompleteDetail(rollback, "open") : w.text;
         core.integrityWarnings.push({
           projectId: r.projectId,
           kind: w.kind,
-          detail: `${w.text} (transaction ${r.txn}${r.detail ? `: ${r.detail}` : ""})`,
+          detail: `${text} (transaction ${r.txn}${r.detail ? `: ${r.detail}` : ""})`,
+          // R519: what kept the roll-back from completing, path by path (the list of interrupted changes shows them).
+          ...(attempt?.causes.length ? { causes: attempt.causes } : {}),
+          ...(rollback ? { rollback } : {}),
         });
       }
     }
     await sweep(core);
+    // FR-729: what recovery did is said until dismissed, at this opening and every later one.
+    await keepRecoveryWarnings(core, true, core.integrityWarnings.slice());
   } else {
     const markers = await pendingMarkers(core.root);
+    // Not acted on here (no writes): the changes they name stay half done until a writable open (R473 I1).
+    for (const i of await inspectMarkers(core.root, (pid) => anchors[core.anchorKey(pid)]).catch(() => [])) {
+      if (i.marker && (i.status === "uncommitted" || i.status === "unverifiable")) noteUnfinished(i.projectId, markerPaths(i.marker));
+    }
     if (markers > 0) {
       core.integrityWarnings.push({
         projectId: "*",
@@ -596,6 +698,8 @@ export async function openRepoInternal(
         detail: `${markers} interrupted change(s) will be finished or rolled back when the library is opened read-write`,
       });
     }
+    // FR-729: the warnings kept from earlier openings are shown; nothing is written here.
+    await keepRecoveryWarnings(core, false, []);
   }
   const isPending = (p: { id: string; rel: string }) => pendingIds.has(p.id) || pendingFolders.has(folderKey(p.rel) ?? "");
 
@@ -610,6 +714,7 @@ export async function openRepoInternal(
     anchors[libraryAnchorKey(core)],
     writable,
     rootLines.filter((l) => l.trimmed && l.file.startsWith(`${LIBRARY_AUDIT_DIR}/`)),
+    compareAnchors,
   );
   const incomplete = new Map<string, IncompleteLine[]>();
   const loaded = await loadProjects(core, async (p) => {
@@ -624,10 +729,15 @@ export async function openRepoInternal(
     // An unresolved marker blocks writes. Its integrity findings are kept in memory only: appending
     // an event or moving the anchor could change what recovery decides on a later open. A line that
     // is still incomplete blocks them too: nothing can be appended after it.
-    const blocked = isPending({ id: st.project.id, rel: st.rel }) || (writable && lines.some((l) => !l.trimmed));
+    const pending = isPending({ id: st.project.id, rel: st.rel });
+    const blocked = pending || (writable && lines.some((l) => !l.trimmed));
     if (blocked) st.recoveryPending = true;
+    // R532 M5 (a): held only by a line whose trim failed here (no interrupted change holds it): the next opening tries
+    // again, and a refused write says so (its warning says the line is tidied up when the library is next opened).
+    if (blocked && !pending && !unattributed && lines.some((l) => !l.trimmed && l.error !== undefined)) st.reopenToResume = true;
+    if (unfinished.has(st.project.id)) st.unfinished = new Set(unfinished.get(st.project.id));
     const anchor = anchors[core.anchorKey(st.project.id)];
-    const problem = checkAnchor(events, verify, anchor, core.device);
+    const problem = checkAnchor(events, verify, anchor, compareAnchors ? core.device : undefined);
     const at = core.clock().toISOString();
     if (problem) core.integrityWarnings.push({ projectId: st.project.id, ...problem });
     if (!verify.ok) st.auditUnverified = true;
@@ -687,6 +797,7 @@ export async function openRepoInternal(
     } catch (err) {
       if (err instanceof SimulatedCrash) throw err; // test seam: the process died here
       st.recoveryPending = true;
+      st.reopenToResume = true;
       core.integrityWarnings.push({
         projectId: st.project.id,
         kind: "audit-append-failed-at-open",
@@ -761,7 +872,7 @@ export async function appendLibraryEvent(
   return core.serial(async () => {
     core.assertWritable();
     const st = core.state(projectId);
-    if (st.recoveryPending) throw new RecoveryPendingError(projectId);
+    if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
     // Idempotent per move: a move completed after a crash does not record the same step twice.
     if (details.moveId !== undefined) {
       const events = await AuditStore.read(st.audit.dir);
@@ -788,7 +899,7 @@ export async function appendRefusalEvent(repo: Repo, projectId: string, action: 
   return core.serial(async () => {
     core.assertWritable();
     const st = core.state(projectId);
-    if (st.recoveryPending) throw new RecoveryPendingError(projectId);
+    if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
     const at = core.clock().toISOString();
     await core.auditNow(st, {
       ...core.auditBase(st, at),
@@ -1056,9 +1167,18 @@ export function importChange<T>(
   projectId: string,
   reqs: MutateRequest | MutateRequest[],
   fn: (ops: ImportOps) => Promise<T>,
-  opts: { op: string; entity?: { type: "source" | "project" | "asset"; id: string }; refuse?: RefuseHook },
+  opts: { op: string; entity?: { type: "source" | "project" | "asset"; id: string }; refuse?: RefuseHook; auditDetails?: Record<string, unknown> },
 ): Promise<T> {
   return runImportChange(cores.get(repo)!, projectId, reqs, fn, opts);
+}
+
+/**
+ * Package-internal (Bulk Import): before a change that may remove a source holding a found file (a duplicate's
+ * "merge" or "skip", an undo's removal), the Find queue's torn last line is cut by a change of its own, so the
+ * removal's line for the queue entry is always written (R503 a, R505 b).
+ */
+export function mendFindQueue(repo: Repo, projectId: string): Promise<void> {
+  return mendFindQueueTail(cores.get(repo)!, projectId);
 }
 
 /** Package-internal (Bulk Import): the project's collections and tags (project.json). */
@@ -1131,8 +1251,16 @@ export const BACKUP_AUDIT_PENDING_WARNING = "backup-audit-pending";
 export const DESTRUCTION_BACKUPS_PENDING_WARNING = "destruction-backups-pending";
 
 /**
+ * Noted in `Backups/backups-state.json` (`oldCopiesUndestroyed`) while an old copy of the library
+ * left by a move, which this computer lists, still holds files a destruction under the retention
+ * rule destroyed, or while that list could not be checked (R379). Rewritten from the audit log at
+ * every retry pass, as the backups' note is; its sentences are in @ao/shared (oldCopiesPendingText).
+ */
+export { DESTRUCTION_OLD_COPIES_PENDING_WARNING } from "@ao/shared";
+
+/**
  * The project's standing warnings (persisted ones: 'deleted-records-unreadable', R74 I2;
- * 'backup-failed', R92; 'backup-audit-pending', R125; 'destruction-backups-pending', R147;
+ * 'backup-failed', R92; 'backup-audit-pending', R125; 'destruction-backups-pending', R147; 'destruction-old-copies-pending', R379;
  * 'recovery-code-unshown', R141 b; 'audit-unrecorded' and 'permissions-not-set', Task 50).
  */
 export async function projectWarnings(repo: Repo, projectId: string): Promise<string[]> {
@@ -1152,6 +1280,11 @@ export async function projectWarnings(repo: Repo, projectId: string): Promise<st
     // Per destruction certificate (R2-I2): the warning stands while any of them has a backup left.
     const lists = Array.isArray(stuck) ? [stuck] : stuck && typeof stuck === "object" ? Object.values(stuck as Record<string, unknown>) : [];
     if (lists.some((l) => Array.isArray(l) && l.length > 0)) out.push(DESTRUCTION_BACKUPS_PENDING_WARNING);
+    // Old copies of the library left by a move (R379), per certificate: a copy listed, or a list not checked.
+    const copies = (m as { oldCopiesUndestroyed?: Record<string, unknown> } | undefined)?.oldCopiesUndestroyed;
+    const mine = copies && typeof copies === "object" && Object.hasOwn(copies, projectId) ? copies[projectId] : undefined;
+    const noted = mine && typeof mine === "object" ? Object.values(mine as Record<string, { copies?: unknown; unchecked?: unknown } | null>) : [];
+    if (noted.some((n) => (Array.isArray(n?.copies) && n.copies.length > 0) || n?.unchecked === true)) out.push(DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND);
     const pending = m?.pending && typeof m.pending === "object" ? Object.values(m.pending) : [];
     if (pending.some((op) => (op as { kind?: unknown; projectId?: unknown; auditFailed?: unknown } | null)?.kind === "prune" && (op as { projectId?: unknown }).projectId === projectId && (op as { auditFailed?: unknown }).auditFailed === true)) {
       out.push(BACKUP_AUDIT_PENDING_WARNING);
@@ -1215,16 +1348,21 @@ export function updateSourceRechecked(
 }
 
 /**
- * Package-internal (profile capture): the participant code the project's pseudonym map gives one
- * of `names` (compared case-insensitively), if any. Needs the unlocked project key.
+ * Package-internal (profile capture): the participant code the project's pseudonym map gives the
+ * first of `names` that names one, each looked up by `participantCodeOf` (as written, then the strict
+ * key; R427 a), if any. It decides nothing about which spellings to try: the profile capture passes
+ * exactly one, the `creatorKey` of the creator its source will carry, so the answer is the record
+ * `assignCodes` links that source to (R437 b). Needs the unlocked project key.
  */
 export async function pseudonymCodeFor(repo: Repo, projectId: string, names: string[]): Promise<string | undefined> {
   const core = cores.get(repo)!;
   const st = core.state(projectId);
   if (!core.encrypted(st)) return undefined;
   const map = await loadPseudonyms(core, st);
-  const wanted = new Set(names.filter(Boolean).map((n) => n.normalize("NFC").toLowerCase()));
-  for (const [k, code] of map) if (wanted.has(k.normalize("NFC").toLowerCase())) return code;
+  for (const n of names) {
+    const code = n?.trim() ? participantCodeOf(map, n) : undefined;
+    if (code) return code;
+  }
   return undefined;
 }
 
@@ -1243,9 +1381,22 @@ export async function lookupPolicyInfo(
   return { policy, actor: core.actor, tz: core.zoneOf(st.project), clock: core.clock, sensitive: core.encrypted(st) };
 }
 
+/** Package-internal (Task F15, R328 e): a stamp of a source's record file (one `stat`, nothing read), or null when it is gone. */
+export function sourceRecordStampIn(repo: Repo, projectId: string, id: string): string | null {
+  return sourceRecordStamp(cores.get(repo)!, projectId, id);
+}
+
 /** Package-internal (Zotero Web import): records the library version a finished import saw (governed, audited). */
 export function recordZoteroWebLibraryVersion(repo: Repo, projectId: string, ref: string, version: number): Promise<void> {
   return recordZoteroWebVersion(cores.get(repo)!, projectId, ref, version);
+}
+
+/**
+ * Task Z5 (R206 4): forgets the Zotero library version recorded for `ref` (op
+ * `project.import-settings.zotero-web.reset`), so the next Web import of that library is a full one.
+ */
+export function clearZoteroWebVersion(repo: Repo, projectId: string, ref: string): Promise<void> {
+  return resetZoteroWebVersion(cores.get(repo)!, projectId, ref);
 }
 
 /** Package-internal (watched folders): adds a watch's id + options to project.json (governed, audited). */
@@ -1253,9 +1404,57 @@ export function addWatchedFolderEntry(repo: Repo, projectId: string, options: un
   return addWatchedFolderRecord(cores.get(repo)!, projectId, options);
 }
 
+/** Package-internal (watched folders, W7 round 2): changes a watch's label and/or collection in project.json (governed, audited by field names only). */
+export function updateWatchedFolderEntry(repo: Repo, projectId: string, id: string, patch: WatchedFolderOptionsPatch): Promise<WatchedFolder> {
+  return updateWatchedFolderOptions(cores.get(repo)!, projectId, id, patch);
+}
+
 /** Package-internal (watched folders): removes a watch's record from project.json (governed, audited). */
 export function removeWatchedFolderEntry(repo: Repo, projectId: string, id: string): Promise<void> {
   return removeWatchedFolderRecord(cores.get(repo)!, projectId, id);
+}
+
+/** Package-internal (Find and acquire, R237 e): the project's queue, its live entries (see find/queue-store.ts). */
+export function readFindQueueIn(repo: Repo, projectId: string): Promise<Map<string, FindEntry>> {
+  return readFindQueue(cores.get(repo)!, projectId);
+}
+
+/** Package-internal (Find and acquire): the live entries and how many lines could not be read. */
+export function readFindQueueDetailedIn(repo: Repo, projectId: string): Promise<{ entries: Map<string, FindEntry>; unreadableLines: number }> {
+  return readFindQueueDetailed(cores.get(repo)!, projectId);
+}
+
+/**
+ * Package-internal (Find and acquire): one governed change of the queue (`project.find.add|update|remove`); with an
+ * add, `alongside` are new lines of live entries written in the same change (F8: the author's entry whose works are added).
+ */
+export function appendFindEntriesIn(repo: Repo, projectId: string, entries: FindEntry[], op: "add" | "update" | "remove" | "library-start", alongside: FindEntry[] = [], method: "library_access" | "free_copy" = "library_access"): Promise<void> {
+  return appendFindEntries(cores.get(repo)!, projectId, entries, op, alongside, method);
+}
+
+/** Package-internal (Find and acquire F11): the held file, its review entry and the entry's line, in one change (review.ts). */
+export function holdMismatchedFileIn(repo: Repo, projectId: string, input: HoldInput): Promise<{ reviewId: string; held: string }> {
+  return holdMismatchedFile(cores.get(repo)!, projectId, input);
+}
+
+/** Package-internal (F11, R296 d): how many files wait for the researcher's check in the project (one read; review.ts). */
+export function heldWaitingCountIn(repo: Repo, projectId: string): Promise<number> {
+  return heldWaitingCount(cores.get(repo)!, projectId);
+}
+
+/** Package-internal (R470 b): where a held file is, to be looked at; one read, nothing written (review.ts). */
+export function heldFileToLookIn(repo: Repo, projectId: string, reviewId: string): Promise<{ rel: string; kind: "pdf" | "epub"; encrypted: boolean }> {
+  return heldFileToLook(cores.get(repo)!, projectId, reviewId);
+}
+
+/** Package-internal (F11): "Use this file" / "Not this file" on a held file, one change each (review.ts). */
+export function resolveHeldFileIn(repo: Repo, projectId: string, reviewId: string, decision: "attach" | "discard"): Promise<{ entry: FindEntry | null; asset?: Asset }> {
+  return resolveHeldFile(cores.get(repo)!, projectId, reviewId, decision);
+}
+
+/** Package-internal (F11, R277 c): removes a queue entry, its held file and its review entry in one change (review.ts). */
+export function removeFindEntryIn(repo: Repo, projectId: string, entry: FindEntry): Promise<void> {
+  return removeFindEntryWithHeld(cores.get(repo)!, projectId, entry);
 }
 
 /**
@@ -1285,6 +1484,12 @@ export function repoLibrary(repo: Repo): Library {
 /** Package-internal: ids of projects that refuse writes until the library is reopened. */
 export function recoveryPendingProjects(repo: Repo): string[] {
   return [...cores.get(repo)!.projects.values()].filter((s) => s.recoveryPending).map((s) => s.project.id);
+}
+
+/** R528 M3: why a project refuses changes (see `RecoveryPendingError.reason`); undefined when it takes them. */
+export function recoveryPendingReason(repo: Repo, projectId: string): "interrupted-change" | "reopen" | undefined {
+  const st = cores.get(repo)!.projects.get(projectId);
+  return st?.recoveryPending ? pendingReason(st) : undefined;
 }
 
 /** Package-internal (backups, R90 b): what a backup sees of its project while it holds the write queue. */
@@ -1322,7 +1527,7 @@ export function withProjectQueue<T>(repo: Repo, projectId: string, fn: (ctx: Pro
   return core.serial(async () => {
     core.assertWritable();
     const st = core.state(projectId);
-    if (st.recoveryPending) throw new RecoveryPendingError(projectId);
+    if (st.recoveryPending) throw new RecoveryPendingError(projectId, pendingReason(st));
     core.assertUnlocked(st);
     return fn({
       root: core.root,
@@ -1346,6 +1551,16 @@ export function withProjectQueue<T>(repo: Repo, projectId: string, fn: (ctx: Pro
       },
     });
   });
+}
+
+/**
+ * A way into the repository's write queue for a read that confirms what it found (FR-420, R469 b): `fn` runs in
+ * a turn of the queue, after any change in progress, so nothing is half written while it reads. Called from inside
+ * a turn, `fn` runs there and then (the queue is not re-entrant: a second turn would wait for the first forever).
+ */
+export function writeQueueTurn(repo: Repo): <T>(fn: () => Promise<T>) => Promise<T> {
+  const core = cores.get(repo)!;
+  return <T>(fn: () => Promise<T>) => (core.holdsTurn() ? fn() : core.serial(fn));
 }
 
 /** Package-internal (restore): a key in the repo's key ring, if unlocked. */
@@ -1413,6 +1628,20 @@ export async function auditEventsMentioning(repo: Repo, projectId: string, needl
 }
 
 /**
+ * Package-internal (retention, FR-420): `fn` runs in a turn of the write queue, given the project's audit events whose
+ * line contains one of `needles`, read in that turn (nothing is appended meanwhile), so what `fn` reads from disk is
+ * taken together with them. A locked project is refused (ProjectLockedError) before anything is read.
+ */
+export function inTurnWithAuditEventsMentioning<T>(repo: Repo, projectId: string, needles: readonly string[], fn: (events: AuditEvent[]) => Promise<T>): Promise<T> {
+  const core = cores.get(repo)!;
+  return writeQueueTurn(repo)(async () => {
+    const st = core.state(projectId);
+    core.assertUnlocked(st);
+    return fn((await AuditStore.readMatching(st.audit.dir, needles)).events);
+  });
+}
+
+/**
  * Package-internal (retention, R147): every audit event of the project, only when its chain of
  * hashes verifies and it ends at the head this process holds; otherwise `ok: false` (the log is not
  * what the app wrote, so nothing may be removed on its word). Read and verified outside the write
@@ -1451,6 +1680,14 @@ const endsAt = (last: { seq: number; hash: string } | null, head: { seq: number;
 /** Sets a project's backup settings (daily automatic backup, how many to keep); governed and audited. */
 export function setProjectBackupSettings(repo: Repo, projectId: string, settings: BackupSettings): Promise<Project> {
   return setBackupSettingsIn(cores.get(repo)!, projectId, settings);
+}
+
+/**
+ * Sets the project's automation (whole channels, Task 7): `transcribeNewMedia`, the switch "Transcribe captured audio
+ * and video automatically"; governed and audited (op `project.automation`).
+ */
+export function setProjectAutomation(repo: Repo, projectId: string, a: ProjectAutomation): Promise<Project> {
+  return setProjectAutomationIn(cores.get(repo)!, projectId, a);
 }
 
 /**
@@ -1496,6 +1733,83 @@ export function noteIntegrityWarning(repo: Repo, w: IntegrityWarning): void {
 
 const SET_ASIDE_OP = "attention.set-aside";
 
+/** An audit event as the audit screen reads it: with the reason the researcher typed, when it carries one (R362 b). */
+export type ShownAuditEvent = AuditEvent & { reasonShown?: AuditReasonView };
+
+/** The project's key, or "locked". */
+function keyOrLocked(core: RepoCore, st: ProjectState): { key: Uint8Array; keyId: string } | "locked" {
+  try {
+    return core.key(st);
+  } catch {
+    return "locked";
+  }
+}
+
+/**
+ * R362 b: each event of a project's log with the reason it carries: as typed; or, sealed, read with the project key
+ * (from the review entry for "Reviewed after the withdrawal", R177 b; else from the store of reasons, by the entry's
+ * seq and hash), shown only when it matches the entry's digest (keyed, R369 b; or SHA-256 in earlier entries). Locked:
+ * the sentence; nothing is read without the key.
+ */
+async function withProjectReasons(core: RepoCore, st: ProjectState, events: AuditEvent[]): Promise<ShownAuditEvent[]> {
+  const sealed = events.filter(hasSealedReason);
+  let k: { key: Uint8Array; keyId: string } | "locked" = "locked";
+  // A read that fails is said as such (R369 d), never as a text that is no longer there.
+  let store: Map<string, { text: string }> | "unreadable" = new Map();
+  let review: ReviewEntry[] | "unreadable" = [];
+  if (sealed.length && core.encrypted(st)) {
+    k = keyOrLocked(core, st);
+    if (k !== "locked") {
+      const key = k.key;
+      // A read a lock cut short (a wiped key) is "locked", never "unreadable" (R386 a).
+      const failed = (e: unknown): "unreadable" => {
+        if (e instanceof KeyNotAvailableError || e instanceof ProjectLockedError) throw new ProjectLockedError(st.project.id);
+        return "unreadable";
+      };
+      if (sealed.some((e) => typeof e.details?.reviewEntry !== "string")) store = await readProjectReasons(core.abs(`${st.rel}/${AUDIT_REASONS_FILE}`), key, st.project.id).catch(failed);
+      if (sealed.some((e) => typeof e.details?.reviewEntry === "string")) review = await readReviewEntries(core, st).catch(failed);
+      // The digests below are checked with this key: wiped meanwhile, the read is refused as locked.
+      if (key.every((b) => b === 0)) throw new ProjectLockedError(st.project.id);
+    }
+  }
+  return events.map((e) => {
+    const shown = reasonView(e, () => {
+      if (k === "locked") return "locked";
+      const key = k.key;
+      const entry = e.details?.reviewEntry;
+      if (typeof entry === "string") {
+        if (review === "unreadable") return "unreadable";
+        // A restored copy gives its review entries new ids (R92) while its audit log keeps the old: then the entry
+        // resolved by this decision at this entry's time, with the text whose digest the entry records.
+        const byId = review.find((r) => r.id === entry);
+        if (byId) return { key, text: byId.reason };
+        return { key, text: review.find((r) => r.decision === "reviewed-after-withdrawal" && r.resolvedAt === e.at && typeof r.reason === "string" && reasonMatches(e.details, r.reason, key))?.reason };
+      }
+      if (store === "unreadable") return "unreadable";
+      return { key, text: store.get(reasonKey(e.seq, e.hash))?.text };
+    });
+    return shown ? { ...e, reasonShown: shown } : e;
+  });
+}
+
+/** R362 b: the library's log: a sealed reason is read with the key of the project the entry names. */
+async function withLibraryReasons(core: RepoCore, events: AuditEvent[]): Promise<ShownAuditEvent[]> {
+  // A read that fails is said as such (R369 d), never as a text that is no longer there.
+  const lines = events.some(hasSealedReason) ? await readLibraryReasonLines(join(core.root, LIBRARY_AUDIT_REASONS_FILE)).catch(() => "unreadable" as const) : [];
+  return events.map((e) => {
+    const shown = reasonView(e, () => {
+      const st = e.projectId ? core.projects.get(e.projectId) : undefined;
+      if (!st) return { key: new Uint8Array(0), text: undefined };
+      const k = keyOrLocked(core, st);
+      if (k === "locked") return "locked";
+      if (lines === "unreadable") return "unreadable";
+      const line = lines.find((l) => l.seq === e.seq && l.hash === e.hash && l.projectId === e.projectId);
+      return { key: k.key, text: line ? openLibraryReason(line.sealed, k.key, st.project.id)?.text : undefined };
+    });
+    return shown ? { ...e, reasonShown: shown } : e;
+  });
+}
+
 async function setAsideMarkIn(core: RepoCore, projectId: string, markId: string, reason: string): Promise<{ recordedIn: "project" | "library" }> {
   core.assertWritable();
   // The policy engine decides on the reason itself (N7): a blank one is refused there, and audited.
@@ -1508,18 +1822,32 @@ async function setAsideMarkIn(core: RepoCore, projectId: string, markId: string,
     const m = await markForSetAside(core, st, markId);
     if (!m) throw new NotFoundError("Mark", markId);
     // Decided and audited in the project's log (a deny is audited there and thrown).
-    await authorizeOnly(
-      core,
-      projectId,
-      { action: "set-aside", setAside: { reason: why } },
-      { op: SET_ASIDE_OP, entity: { type: "project", id: projectId }, auditAllow: { details: { reason: why, mark: m.summary } } },
-    );
+    if (core.encrypted(st)) {
+      // R362 b: the entry records the reason's SHA-256; its text is sealed in the same change, under the marker (R26).
+      await runMutation(core, projectId, { action: "set-aside", setAside: { reason: why } }, async () => undefined, {
+        op: SET_ASIDE_OP,
+        entity: { type: "project", id: projectId },
+        // Keyed with the project's key, known once the change runs (a locked project is refused there).
+        auditDetails: () => ({ ...auditedReasonIn(core, st, why), mark: m.summary }),
+        sealedReason: why,
+      });
+    } else {
+      await authorizeOnly(
+        core,
+        projectId,
+        { action: "set-aside", setAside: { reason: why } },
+        { op: SET_ASIDE_OP, entity: { type: "project", id: projectId }, auditAllow: { details: { reason: why, mark: m.summary } } },
+      );
+    }
     await core.serial(() => m.remove());
     return { recordedIn: "project" };
   }
   // The project's log cannot take it: decided against the project's governance, recorded in the library's log.
   return core.serial(async () => {
     core.assertWritable();
+    // R362 b: an encrypted project's reason is sealed with its key; locked, nothing is written.
+    const encrypted = core.encrypted(st);
+    if (encrypted) core.assertUnlocked(st);
     const m = await markForSetAside(core, st, markId);
     if (!m) throw new NotFoundError("Mark", markId);
     const at = core.clock().toISOString();
@@ -1533,16 +1861,18 @@ async function setAsideMarkIn(core: RepoCore, projectId: string, markId: string,
       // Never an error message here: it can name an absolute path (N5).
       decision = { result: "deny", reason: `Policy could not be evaluated (${reasonOf(e)})` };
     }
-    await appendLibraryAudit(core, {
+    const input = {
       at,
       actor: core.actor,
       device: core.device,
       projectId,
       action: "set-aside",
-      entity: { type: "project", id: projectId },
+      entity: { type: "project" as const, id: projectId },
       decision,
-      details: { op: SET_ASIDE_OP, reason: why, mark: m.summary, projectLogNotIntact: true },
-    });
+      details: { op: SET_ASIDE_OP, ...(encrypted && why === "" ? {} : auditedReason(encrypted ? core.key(st).key : undefined, why)), mark: m.summary, projectLogNotIntact: true },
+    };
+    if (encrypted && why !== "") await appendLibraryAuditWithReason(core, input, core.key(st), why);
+    else await appendLibraryAudit(core, input);
     if (decision.result === "deny") throw new PolicyDeniedError(decision.reason, "set-aside");
     await m.remove();
     return { recordedIn: "library" as const };

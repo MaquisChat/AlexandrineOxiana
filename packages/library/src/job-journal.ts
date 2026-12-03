@@ -21,13 +21,14 @@
  * such row into its project's journal once (migration 0003 marks a database that had rows).
  */
 import * as fsp from "node:fs/promises";
-import { join } from "node:path";
-import type { EntityType } from "@ao/core";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { LibraryRelativePath, type EntityType } from "@ao/core";
 import { writeFileAtomic } from "./fs/atomic.js";
 import type { KeyRing } from "./crypto/keys.js";
 import { getMeta, setMeta, type IndexDb } from "./index/db.js";
 import { listProjectEntries, projectKey } from "./index/changes.js";
 import { appendDurable, assertContained, decryptBytes, incompleteTail, openLine, readMaybe, sealLine, truncateDurable } from "./repo/io.js";
+import { KeyNotAvailableError } from "./crypto/format.js";
 
 export const JOBS_FILE = "jobs/journal.jsonl";
 const PURPOSE = "ao-jobs";
@@ -42,11 +43,20 @@ export const UNFINISHED: ReadonlySet<JobStatus> = new Set(["queued", "running"])
 /** The error of a job cancelled because its project was locked before it started (R142): it runs again at the next unlock. */
 export const LOCKED_CODE = "PROJECT_LOCKED";
 
-/** What is needed to submit the job again. */
+/**
+ * What is needed to submit the job again. No absolute path is stored (R379): `input` and `output`
+ * are relative to the library root ("/"-separated, no ".."), resolved against the root of the
+ * moment the job runs (`fromLibraryPath`). A capture's `input` is its URL. An input that is a file
+ * linked in place from outside the library is not stored as a path: `input` is "" and
+ * `inputAsset` names the asset, whose record holds the file's path. Lines written before R379 hold
+ * absolute paths; they are read as they are (see `fromLibraryPath`).
+ */
 export interface StoredJob {
   type: WorkerJobType;
   input: string;
   inputEncrypted?: boolean;
+  /** The input is this asset's file (a file linked in place, R379); `input` is then "". */
+  inputAsset?: JobInputAsset;
   output: string;
   params: Record<string, unknown>;
   entity?: { type: EntityType; id: string };
@@ -76,6 +86,104 @@ export interface JobRecord {
    * reload or a restart. Older lines have none (they are read as before).
    */
   about?: JobAbout;
+  /** A `capture.run` record (R668, R669): one download run of a channel, playlist or profile. */
+  run?: CaptureRunData;
+  /** A `capture.item` record: one video (or post) of a run. Its id is `<runId>/<index>`. */
+  item?: CaptureItemData;
+  /** The `transcription.list` record: the project's transcription list (id `transcription-list`). */
+  list?: TranscriptionListData;
+  /** A `transcription.entry` record: one source on the transcription list. */
+  entry?: TranscriptionEntryData;
+}
+
+// ---- the lists (R668, R669) ------------------------------------------------------------------------
+
+/**
+ * The record kinds of the two lists of whole-channel capture: the download runs with their videos, and the
+ * transcription list with its entries. They live in the job journal beside the worker's jobs, sealed the same
+ * way, but they are not worker jobs: never pending (no resubmission, no cancel of a pending job), never cached
+ * as job rows. What they lead to (each stored video, each stored transcript) is governed and audited as ever.
+ */
+export const LIST_KINDS = ["capture.run", "capture.item", "transcription.list", "transcription.entry"] as const;
+const LIST_KIND_SET: ReadonlySet<string> = new Set(LIST_KINDS);
+
+export function isListKind(kind: string): boolean {
+  return LIST_KIND_SET.has(kind);
+}
+
+/**
+ * A download run. Its record's status is `running` while downloading or waiting, `done` when finished with no
+ * failure, `cancelled` (error DISCARDED) once discarded, and `queued` otherwise. "Interrupted" is never written:
+ * a run that says downloading or waiting and that no service holds is shown so.
+ */
+export interface CaptureRunData {
+  url: string;
+  title: string;
+  platform: "youtube" | "instagram" | "tiktok";
+  /** The run's options as given; checked with assertNoSecrets. */
+  options: Record<string, unknown>;
+  state: "queued" | "downloading" | "waiting" | "paused" | "paused-disk" | "paused-rate-limited" | "paused-tool" | "stopped" | "finished" | "failed";
+  total: number;
+  done: number;
+  failed: number;
+  wait?: { ms: number; why: "rate-limited" | "connection" };
+  tool?: string;
+  errorCode?: string;
+  reason?: string;
+  startedBy: "desktop";
+}
+
+/** One video (or post) of a run. Its record's status is queued (not reached, or to retry), running, done or failed. */
+export interface CaptureItemData {
+  runId: string;
+  index: number;
+  postId: string;
+  url: string;
+  title?: string;
+  durationSec?: number;
+  sourceId?: string;
+  errorCode?: string;
+  platformReason?: string;
+}
+
+/** The project's transcription list (its record's status is always queued). */
+export interface TranscriptionListData {
+  state: "running" | "paused";
+  total: number;
+  done: number;
+  failed: number;
+  /** A paused list waits for this tool to be installed (e.g. `speech-medium`) (R692). */
+  tool?: string;
+  /** A paused list: its loop failed twice (R692). */
+  stalled?: boolean;
+}
+
+/** One source on the transcription list. Its record's status is queued, running, done, failed or cancelled. */
+export interface TranscriptionEntryData {
+  sourceId: string;
+  model: string;
+  jobId?: string;
+  soundSec?: number;
+  title?: string;
+}
+
+/** The error of a run the researcher discarded. */
+export const DISCARDED_CODE = "DISCARDED";
+
+/**
+ * R672 (I4): an older build that opens this journal takes every queued or running list record for a worker job it
+ * cannot resume and claims it as failed with this error, keeping the data. This build reads such a record as it
+ * was before (run-journal.ts, transcription-list.ts) and compaction keeps it.
+ */
+export const OLDER_BUILD_CLAIM_CODE = "UNRECOVERABLE";
+
+/**
+ * A list record an older build claimed (see OLDER_BUILD_CLAIM_CODE). Its claim always carries an `attempt` (the
+ * worker client's `claim` writes `attempt: randomUUID()`), which this build never writes on a list record (R676):
+ * a list record this build itself failed is never read as a claim.
+ */
+export function claimedByOlderBuild(r: JobRecord): boolean {
+  return isListKind(r.kind) && r.status === "failed" && r.error === OLDER_BUILD_CLAIM_CODE && typeof r.attempt === "string";
 }
 
 /** What a job is for (see JobRecord.about): ids and a model name only, nothing identifying. */
@@ -85,6 +193,44 @@ export interface JobAbout {
 }
 
 export type ProjectKey = { key: Uint8Array; keyId: string } | null;
+
+/** Which asset a job's input is: ids only (R379). */
+export interface JobInputAsset {
+  sourceId: string;
+  assetId: string;
+}
+
+// ---- paths (R379) ------------------------------------------------------------------------------
+
+/** A control character (C0, DEL, C1; NUL among them): never part of a path a job may use (R400 c). */
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * `abs` as a journal stores it: relative to `root`, "/"-separated, no ".." (R379). Undefined when
+ * `abs` is not an absolute path strictly inside `root`, or holds a control character (R400 c).
+ */
+export function toLibraryPath(root: string, abs: string): string | undefined {
+  if (!isAbsolute(abs) || CONTROL.test(abs)) return undefined;
+  const r = relative(resolve(root), resolve(abs));
+  if (!r || isAbsolute(r) || r === ".." || r.startsWith(`..${sep}`)) return undefined;
+  const rel = r.split(sep).join("/");
+  return LibraryRelativePath.safeParse(rel).success ? rel : undefined;
+}
+
+/**
+ * A stored path as an absolute path under the library's current root (R379). A relative path is
+ * joined to `root` (undefined unless it is a plain library-relative path: no "..", no empty or "."
+ * segment, no control character: R400 c). An absolute path (a line written before R379) is used as it is when it lies inside
+ * `root`; outside it (the library was moved or copied) it is undefined: the old place is not
+ * this library's.
+ */
+export function fromLibraryPath(root: string, stored: string): string | undefined {
+  if (CONTROL.test(stored)) return undefined; // R400 (c)
+  if (isAbsolute(stored)) return toLibraryPath(root, stored) !== undefined ? resolve(stored) : undefined;
+  if (!LibraryRelativePath.safeParse(stored).success || stored.split("/").some((s) => s === "" || s === ".")) return undefined;
+  return join(root, ...stored.split("/"));
+}
 
 // ---- secrets ---------------------------------------------------------------------------------
 
@@ -139,11 +285,17 @@ export interface ParsedJournal {
   lines: number;
   /** An incomplete last line was ignored. */
   torn: boolean;
+  /** Some readable line (superseded or not) holds an absolute path: written before R379 (R400 e). */
+  absolutePaths: boolean;
 }
+
+/** Whether a stored job names a file by an absolute path (a line written before R379). */
+const holdsAbsolutePath = (j: StoredJob | undefined): boolean =>
+  !!j && ((j.type !== "capture.download" && typeof j.input === "string" && isAbsolute(j.input)) || (typeof j.output === "string" && isAbsolute(j.output)));
 
 /** Parses a journal's text. `key` opens sealed lines (encrypted projects). */
 export function parseJobJournal(text: string, projectId: string, key: Uint8Array | null): ParsedJournal {
-  const out: ParsedJournal = { records: new Map(), latestLines: new Map(), unreadable: [], lines: 0, torn: false };
+  const out: ParsedJournal = { records: new Map(), latestLines: new Map(), unreadable: [], lines: 0, torn: false, absolutePaths: false };
   const parts = text.split("\n");
   for (const [i, line] of parts.entries()) {
     if (i === parts.length - 1) {
@@ -158,7 +310,10 @@ export function parseJobJournal(text: string, projectId: string, key: Uint8Array
       out.records.delete(o.id); // keep insertion order = order of the newest line
       out.records.set(o.id, o);
       out.latestLines.set(o.id, line);
-    } catch {
+      if (holdsAbsolutePath(o.job)) out.absolutePaths = true;
+    } catch (err) {
+      // A wiped key: the read was cut short by a lock; nothing is decided (or rewritten) from it (R386 a).
+      if (err instanceof KeyNotAvailableError) throw err;
       out.unreadable.push(line);
     }
   }
@@ -232,6 +387,7 @@ export async function appendJobRecords(root: string, projectRel: string, key: Pr
 
 /** The append itself; callers hold the file's turn in `serialize`. */
 async function appendNow(root: string, projectRel: string, key: ProjectKey, recs: JobRecord[]): Promise<void> {
+  if (recs.length === 0) return;
   const text = recs.map((r) => `${encode(r, key)}\n`).join("");
   const path = await prepare(root, projectRel);
   const torn = await incompleteTail(path);
@@ -276,6 +432,41 @@ export async function appendNewJobRecord(root: string, projectRel: string, key: 
   });
 }
 
+/**
+ * Reads the journal, asks `fn` for the records to append, and appends them, all in the file's turn: of two
+ * calls at once, the second reads what the first appended. Returns the records as they stand after the append
+ * (newest per id). `fn` may throw: nothing is appended then. Callers check that the library is writable.
+ */
+export async function updateJobRecords(
+  root: string,
+  projectRel: string,
+  projectId: string,
+  key: ProjectKey,
+  fn: (records: ReadonlyMap<string, JobRecord>) => JobRecord[],
+): Promise<ReadonlyMap<string, JobRecord>> {
+  return serialize(journalPath(root, projectRel), async () => {
+    const parsed = await readJobJournal(root, projectRel, projectId, key);
+    const records = parsed.records;
+    const next = fn(records);
+    await appendNow(root, projectRel, key, next);
+    for (const r of next) {
+      records.delete(r.id);
+      records.set(r.id, r);
+    }
+    // R672: a whole channel must not make every write read tens of thousands of dead lines.
+    const lines = parsed.lines + next.length;
+    const superseded = lines - records.size - parsed.unreadable.length;
+    if (lines > UPDATE_COMPACT_LINES && superseded * 2 > lines) {
+      const dropped = await compactNow(root, projectRel, projectId, key, UPDATE_COMPACT_LINES, Date.now());
+      for (const id of dropped ?? []) records.delete(id);
+    }
+    return records;
+  });
+}
+
+/** `updateJobRecords` compacts in its own turn a journal of more than this many lines, more than half superseded (R672). */
+export const UPDATE_COMPACT_LINES = 2000;
+
 /** Lines beyond which a journal is compacted. */
 const COMPACT_MIN_LINES = 64;
 /** R142: succeeded (done) jobs are dropped at compaction once older than this many days ... */
@@ -287,19 +478,42 @@ export const MAX_FAILED_KEPT = 500;
 
 /** A record that will run again: unfinished, or cancelled because its project was locked before it started (R142). */
 export function isPending(r: JobRecord): boolean {
+  if (isListKind(r.kind)) return false; // the lists' records are not worker jobs: nothing resubmits them
   return UNFINISHED.has(r.status) || (r.status === "cancelled" && r.error === LOCKED_CODE && r.job !== undefined);
 }
 
-/** The ids compaction drops (R142): see the constants above. Pending records are never dropped. */
+const cancelledEntry = (r: JobRecord) => r.kind === "transcription.entry" && r.status === "cancelled";
+/** A run compaction keeps whatever the caps (R676): one neither discarded nor finished with nothing left to do. */
+const liveRun = (r: JobRecord) =>
+  r.kind === "capture.run" && !!r.run && !(r.status === "cancelled" && r.error === DISCARDED_CODE) && !(r.run.state === "finished" && r.run.done === r.run.total);
+
+/**
+ * The ids compaction drops (R142): see the constants above. Pending records are never dropped. The lists'
+ * records: a `capture.item` is dropped exactly when its run's record is absent, done, or discarded (the age and
+ * count rules never apply to items, so a live run keeps every video); the `transcription.list` record is never
+ * dropped; runs and transcription entries follow the rules of finished jobs, except that a cancelled
+ * `transcription.entry` is always dropped and never counts toward MAX_FAILED_KEPT (R672: one Stop of a long list
+ * must not push out the worker's failed jobs). Never dropped, whatever the caps and its record status (R672, I4,
+ * R676): a `capture.run` that is neither discarded nor finished with nothing left to do (`done === total`), and a `transcription.entry` an older build claimed (it is still pending).
+ */
 function prunable(records: Map<string, JobRecord>, now: number): Set<string> {
   const drop = new Set<string>();
   const newestFirst = (a: JobRecord, b: JobRecord) => (a.updatedAt === b.updatedAt ? 0 : a.updatedAt < b.updatedAt ? 1 : -1);
-  const done = [...records.values()].filter((r) => r.status === "done").sort(newestFirst);
+  const all = [...records.values()].filter(
+    (r) => r.kind !== "capture.item" && r.kind !== "transcription.list" && !cancelledEntry(r) && !liveRun(r) && !(r.kind === "transcription.entry" && claimedByOlderBuild(r)),
+  );
+  for (const r of records.values()) {
+    if (cancelledEntry(r)) drop.add(r.id);
+    if (r.kind !== "capture.item") continue;
+    const run = r.item ? records.get(r.item.runId) : undefined;
+    if (!run || run.kind !== "capture.run" || run.status === "done" || (run.status === "cancelled" && run.error === DISCARDED_CODE)) drop.add(r.id);
+  }
+  const done = all.filter((r) => r.status === "done").sort(newestFirst);
   const oldest = new Date(now - SUCCEEDED_MAX_AGE_DAYS * 86_400_000).toISOString();
   done.forEach((r, i) => {
     if (i >= MAX_SUCCEEDED_KEPT || r.updatedAt < oldest) drop.add(r.id);
   });
-  const failed = [...records.values()].filter((r) => (r.status === "failed" || r.status === "cancelled") && !isPending(r)).sort(newestFirst);
+  const failed = all.filter((r) => (r.status === "failed" || r.status === "cancelled") && !isPending(r)).sort(newestFirst);
   failed.slice(MAX_FAILED_KEPT).forEach((r) => drop.add(r.id));
   return drop;
 }
@@ -309,7 +523,8 @@ function prunable(records: Map<string, JobRecord>, now: number): Set<string> {
  * the finished jobs R142 lets go (succeeded ones older than SUCCEEDED_MAX_AGE_DAYS or beyond the
  * MAX_SUCCEEDED_KEPT most recent; failed and cancelled ones beyond the MAX_FAILED_KEPT most
  * recent), plus any unreadable lines (kept verbatim). Runs when the journal has more than
- * `minLines` lines and either half of them are superseded or some record can be dropped. Returns
+ * `minLines` lines and either half of them are superseded or some record can be dropped, and
+ * whenever a line holds an absolute path (R400 e: such paths inside the root are written relative). Returns
  * true when it was rewritten. Bound: MAX_SUCCEEDED_KEPT + MAX_FAILED_KEPT lines plus the pending
  * jobs after compaction; between compactions at most three more lines per job (queued, running,
  * final). A job's result lives in its source's files: a dropped record loses only history.
@@ -322,20 +537,42 @@ export async function compactJobJournal(
   minLines = COMPACT_MIN_LINES,
   now = Date.now(),
 ): Promise<boolean> {
+  return serialize(journalPath(root, projectRel), async () => (await compactNow(root, projectRel, projectId, key, minLines, now)) !== undefined);
+}
+
+/** The compaction itself; callers hold the file's turn in `serialize`. Returns the ids dropped, or undefined when not rewritten. */
+async function compactNow(root: string, projectRel: string, projectId: string, key: ProjectKey, minLines: number, now: number): Promise<Set<string> | undefined> {
   const path = journalPath(root, projectRel);
-  return serialize(path, async () => {
-    await sweepCompactionTemps(root, projectRel);
-    const raw = await readMaybe(path);
-    if (!raw) return false;
-    const parsed = parseJobJournal(raw.toString("utf8"), projectId, key ? key.key : null);
-    const drop = prunable(parsed.records, now);
-    const kept = parsed.latestLines.size - drop.size + parsed.unreadable.length;
-    if (parsed.lines <= minLines || (drop.size === 0 && kept * 2 > parsed.lines)) return false;
-    await prepare(root, projectRel);
-    const lines = [...parsed.unreadable, ...[...parsed.latestLines].filter(([id]) => !drop.has(id)).map(([, l]) => l)];
-    await writeFileAtomic(path, lines.map((l) => `${l}\n`).join(""), { mode: FILE_MODE });
-    return true;
-  });
+  await sweepCompactionTemps(root, projectRel);
+  const raw = await readMaybe(path);
+  if (!raw) return undefined;
+  const parsed = parseJobJournal(raw.toString("utf8"), projectId, key ? key.key : null);
+  const drop = prunable(parsed.records, now);
+  const kept = parsed.latestLines.size - drop.size + parsed.unreadable.length;
+  // R400 (e): a journal that still holds a line with an absolute path is compacted whatever its size.
+  if (!parsed.absolutePaths && (parsed.lines <= minLines || (drop.size === 0 && kept * 2 > parsed.lines))) return undefined;
+  await prepare(root, projectRel);
+  const lines = [
+    ...parsed.unreadable,
+    ...[...parsed.latestLines].filter(([id]) => !drop.has(id)).map(([id, l]) => relativeLine(root, parsed.records.get(id)!, key) ?? l),
+  ];
+  await writeFileAtomic(path, lines.map((l) => `${l}\n`).join(""), { mode: FILE_MODE });
+  return drop;
+}
+
+/**
+ * R400 (e): a newest line whose job names its files by absolute paths inside `root`, written again
+ * with the same record and those paths library-relative (R379). Undefined (the line is kept as it
+ * is) when it holds none, or one outside `root`: that job fails as a missing input when resumed,
+ * and the next compaction drops the superseded line.
+ */
+function relativeLine(root: string, rec: JobRecord, key: ProjectKey): string | undefined {
+  const j = rec.job;
+  if (!j || !holdsAbsolutePath(j)) return undefined;
+  const input = j.type === "capture.download" || !isAbsolute(j.input) ? j.input : toLibraryPath(root, j.input);
+  const output = isAbsolute(j.output) ? toLibraryPath(root, j.output) : j.output;
+  if (input === undefined || output === undefined) return undefined;
+  return encode({ ...rec, job: { ...j, input, output } }, key);
 }
 
 /**
@@ -360,8 +597,9 @@ export async function refreshJobRows(
 
 // ---- the cache -----------------------------------------------------------------------------------
 
-/** Writes a job's cache row from its record (nothing identifying: see the module comment). */
+/** Writes a job's cache row from its record (nothing identifying: see the module comment). The lists' records have none. */
 export function upsertJobRow(db: IndexDb, rec: JobRecord): void {
+  if (isListKind(rec.kind)) return;
   db.prepare(
     `INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, kind = excluded.kind, status = excluded.status,
@@ -369,11 +607,12 @@ export function upsertJobRow(db: IndexDb, rec: JobRecord): void {
   ).run(rec.id, rec.projectId, rec.kind, rec.status, rec.error ? JSON.stringify({ error: rec.error }) : "{}", rec.createdAt);
 }
 
-/** Makes the project's job rows match its journal (the file wins). */
+/** Makes the project's job rows match its journal (the file wins). The lists' records are never cached. */
 export function syncJobRows(db: IndexDb, projectId: string, records: Iterable<JobRecord>): void {
   db.transaction(() => {
     const seen = new Set<string>();
     for (const r of records) {
+      if (isListKind(r.kind)) continue;
       upsertJobRow(db, r);
       seen.add(r.id);
     }
@@ -406,7 +645,11 @@ export interface LegacyUpgrade {
   errors: Array<{ folder: string; message: string }>;
 }
 
-async function legacyJob(row: LegacyRow, key: ProjectKey): Promise<StoredJob | undefined> {
+/**
+ * A legacy row's job with its paths made library-relative (R379); `null` when a path lies outside
+ * the library (it cannot run here: recorded failed as a missing input).
+ */
+async function legacyJob(row: LegacyRow, key: ProjectKey, root: string): Promise<StoredJob | null | undefined> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(row.payload_json);
@@ -420,7 +663,10 @@ async function legacyJob(row: LegacyRow, key: ProjectKey): Promise<StoredJob | u
   }
   const j = parsed as Partial<StoredJob> | null;
   if (!j || typeof j.type !== "string" || typeof j.input !== "string" || typeof j.output !== "string") return undefined;
-  return { ...(j as StoredJob), params: j.params ?? {} };
+  const input = j.type === "capture.download" ? j.input : toLibraryPath(root, j.input);
+  const output = toLibraryPath(root, j.output);
+  if (input === undefined || output === undefined) return null;
+  return { ...(j as StoredJob), input, output, params: j.params ?? {} };
 }
 
 /**
@@ -465,18 +711,19 @@ export async function upgradeLegacyJobs(db: IndexDb, root: string, keyRing: Pick
       for (const r of list) {
         if (journal.records.has(r.id)) continue;
         const status = (STATUSES.has(r.status) ? r.status : "failed") as JobStatus;
-        const job = UNFINISHED.has(status) ? await legacyJob(r, k).catch(() => undefined) : undefined;
+        const job = UNFINISHED.has(status) ? await legacyJob(r, k, root).catch(() => undefined) : undefined;
         recs.push({
           v: 1,
           id: r.id,
           projectId,
           kind: r.kind,
-          // An unfinished row whose job cannot be read can never run again: recorded as failed.
+          // An unfinished row whose job cannot be read can never run again: recorded as failed; one
+          // whose paths lie outside this library (R379) fails as a missing input would.
           status: UNFINISHED.has(status) && !job ? "failed" : status,
           createdAt: r.created_at,
           updatedAt: r.created_at,
           ...(job ? { job } : {}),
-          ...(UNFINISHED.has(status) && !job ? { error: "UNRECOVERABLE" } : {}),
+          ...(UNFINISHED.has(status) && !job ? { error: job === null ? "INPUT_NOT_FOUND" : "UNRECOVERABLE" } : {}),
         });
       }
       await appendJobRecords(root, entry.rel, k, recs);

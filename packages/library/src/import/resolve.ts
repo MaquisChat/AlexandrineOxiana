@@ -30,7 +30,9 @@
  * With no local title, an identifier found only in the file's text is never the item's own (R57):
  * even when its work's title appears in the text (a citation names its title too), the lookup's
  * values are only offered for review, without the identifier, and the confidence is capped at
- * 0.6. A reference identifier with no reference title needs its work's title in the text.
+ * 0.6; the review says they came from that lookup, no title search is made with their title, and
+ * they are never offered beside an identifier of the item's own reference metadata (FR-123, FR-124).
+ * A reference identifier with no reference title needs its work's title in the text.
  * Title searches (steps 5 and 6) never give identifiers.
  *
  * R55: an identifier taken from the file is written to the draft (and so used for duplicate
@@ -39,7 +41,13 @@
  * metadata or a sidecar file are trusted as given.
  *
  * Lookups run only through the LookupContext the caller built with `lookupContextFor` (policy per
- * provider, sensitive for encrypted projects); `null` means no lookups at all.
+ * provider, sensitive for encrypted projects); `null` means no lookups at all. Title searches (steps
+ * 5 and 6) are made only when the context allows them (`titleSearchAllowed`: the project holds no
+ * identifiable data) and never for an audio, video or image file (R379).
+ *
+ * Decision 31 (b), R556 (2): when the lookup context leaves out a service that asks to wait (`askedToWait:
+ * "leave-out"`), a lookup none of whose services gave the item and some of whose services were left out is recorded in
+ * `leftOut` (which services, and which identifier or title search): resolution goes on at once with what is known.
  */
 import { basename, extname } from "node:path";
 import {
@@ -71,7 +79,9 @@ import {
 } from "@ao/core";
 import { extractMetadata, type Extracted } from "../extract/index.js";
 import { parseName } from "../extract/names.js";
-import { LookupHttpError, lookupDoi, lookupIsbn, searchTitle, type LookupContext, type LookupResult } from "../lookup/index.js";
+import { LookupHttpError, LookupLeftOutError, failedServicesOf, lookupDoi, lookupIsbn, searchTitle, type LookupContext, type LookupResult } from "../lookup/index.js";
+import { candidateKeyOf } from "./look-up-state.js";
+import type { LeftOutLookup } from "../repo/review.js";
 import { readSidecar, type SidecarMetadata } from "./sidecar.js";
 
 /**
@@ -85,7 +95,61 @@ export const MAX_CANDIDATES = 3;
 const MAX_IDENTIFIER_LOOKUPS = 3;
 /** Confidence of an identifier lookup whose title disagrees with the file's own title (R49e). */
 const CONFLICT_CONFIDENCE = 0.6;
+
+/**
+ * The review's sentence for an item whose title and details were looked up from an identifier found
+ * in the file — its text or its metadata fields, never its reference metadata (R57): they may be a
+ * cited work's, so the review says where they came from (FR-123; "in the file", R473 M7).
+ */
+export const LOOKED_UP_FROM_TEXT =
+  "The title and other details shown were looked up from an identifier found in the file, which may belong to a work the file cites rather than to the file itself. Check them against the document before accepting them; the identifier was not recorded.";
 const AGREE = 0.9;
+/** Small words: they do not count towards the three real words a running head or a cut-off title needs (R410 a iii). */
+const SMALL_WORDS = new Set(["a", "an", "the", "of", "in", "on", "at", "by", "for", "from", "to", "and", "or", "with", "de", "la", "le", "les", "du", "des", "el", "los", "las", "y", "e", "der", "die", "das", "und", "il", "lo", "di"]);
+/** What begins a subtitle, looked at in the original text right after the shorter title's last word (R410 a ii, iv). */
+const SUBTITLE_MARK = /^(?:\s*[:–—?!]|\s+-\s|\s*\.\s)/u;
+
+/** The folded words of a title (normalizeTitle per white-space-separated chunk) and, for each, where its last letter or digit ends in the original. */
+function foldedWords(title: string): Array<{ word: string; end: number }> {
+  const out: Array<{ word: string; end: number }> = [];
+  for (const m of title.matchAll(/\S+/gu)) {
+    const word = normalizeTitle(m[0]);
+    if (!word || word.includes(" ")) continue;
+    const tail = /[\p{L}\p{M}\p{N}][^\p{L}\p{M}\p{N}]*$/u.exec(m[0]);
+    out.push({ word, end: m.index + (tail ? tail.index + 1 : m[0].length) });
+  }
+  return out;
+}
+
+/** `short` is a prefix of `long` ending at a word, and what follows in `long`'s original text begins a subtitle. */
+function withoutSubtitle(short: string, long: string): boolean {
+  const s = normalizeTitle(short).split(" ");
+  const l = foldedWords(long);
+  if (!s[0] || s.length >= l.length || !s.every((w, i) => l[i]!.word === w)) return false;
+  return SUBTITLE_MARK.test(long.slice(l[s.length - 1]!.end));
+}
+
+/** `part` is a run of whole words inside `whole` (anywhere), with at least three words that are not small words. */
+function runOfRealWords(part: string, whole: string): boolean {
+  const p = normalizeTitle(part).split(" ");
+  const w = normalizeTitle(whole).split(" ");
+  if (!p[0] || p.length >= w.length || p.filter((x) => !SMALL_WORDS.has(x)).length < 3) return false;
+  for (let k = 0; k + p.length <= w.length; k++) if (p.every((x, i) => w[k + i] === x)) return true;
+  return false;
+}
+
+/**
+ * R410 a: how the file's embedded title stands to the reference manager's title. "same": equal after folding case,
+ * accents, punctuation and white space, or a similarity at or above the import's threshold (AGREE). "part": the same
+ * work's title in part — the title without its subtitle, a running head or a title cut off at a word (three real words
+ * or more), or the reference without the subtitle the embedded title carries. "other": anything else, another work's
+ * title (a conflict, as before R394: the wrong file may be attached).
+ */
+function embeddedAgainstReference(reference: string, embedded: string): "same" | "part" | "other" {
+  if (normalizeTitle(reference) === normalizeTitle(embedded) || titleSimilarity(reference, embedded) >= AGREE) return "same";
+  if (withoutSubtitle(embedded, reference) || runOfRealWords(embedded, reference) || withoutSubtitle(reference, embedded)) return "part";
+  return "other";
+}
 
 export interface ResolveInput {
   /** The file; absent for a metadata-only item (reference metadata, no file): nothing is extracted. */
@@ -96,6 +160,8 @@ export interface ResolveInput {
   /** The evidence kind of the reference metadata (default refman; Zotero items: zotero, R72). */
   referenceSource?: FieldEvidence["source"];
   sidecarPaths?: string[];
+  /** Asked immediately before each sidecar is read; false: that sidecar is not used (a watched folder's check, Task W2/A6). */
+  sidecarReadable?: (path: string) => Promise<boolean>;
   /** The name file-name patterns are matched against (default: the path's base name). */
   fileName?: string;
   /**
@@ -103,6 +169,11 @@ export interface ResolveInput {
    * runs them under a watchdog, R49d). Given: used instead of the user patterns in `ctx.patterns`.
    */
   userParsedName?: ParsedFileName;
+  /**
+   * Doubts about the reference metadata as its source gave it (ScanItem.doubts, R362 g): the item
+   * goes to review with them as reasons. A sidecar that is used adds its own (SidecarMetadata.doubt).
+   */
+  doubts?: string[];
 }
 
 export interface ResolveContext {
@@ -135,6 +206,14 @@ export interface Resolution {
   hasLocation: boolean;
   /** The document could not be parsed at all (a damaged or password-protected PDF). */
   unreadable: boolean;
+  /**
+   * Decision 31 (b), R556 (2) iv: lookups left out because their services asked to wait and none of whose services gave
+   * the item — enough to ask again later. An identifier here is one found in the file, as a hint ("doi:10.1/x"): never on
+   * the record unless a lookup confirmed it (R55). A title search names its title (and creator). Decision 31 (c), R577 iv:
+   * with them, where the context leaves out services that ask to wait, lookups that failed outright (`why: "failed"`, no
+   * `notBefore`) — those never make the item read as waiting (`isAskedToWait`).
+   */
+  leftOut: LeftOutLookup[];
 }
 
 interface Fields extends Biblio {
@@ -233,7 +312,7 @@ const firstCreatorName = (cs: Creator[] | undefined) => {
 };
 
 /** arXiv id → its DataCite DOI (version dropped), e.g. 2401.12345v2 → 10.48550/arxiv.2401.12345. */
-const arxivDoi = (id: string) => `10.48550/arxiv.${id.replace(/v\d+$/u, "").toLowerCase()}`;
+export const arxivDoi = (id: string) => `10.48550/arxiv.${id.replace(/v\d+$/u, "").toLowerCase()}`;
 
 export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Promise<Resolution> {
   const at = (ctx.clock?.() ?? new Date()).toISOString();
@@ -256,8 +335,29 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   const hints: string[] = [];
   /** The item's identity rests on an unconfirmed identifier: it goes to review. */
   let unconfirmed = false;
+  /** Doubts about the metadata as its source gave it (R362 g): it goes to review with them. */
+  const doubts = [...(input.doubts ?? [])];
   /** Upper bound on the final confidence (R58 near match). */
   let cap = 1;
+  /** The title offered from a lookup of an identifier found only in the text (R57; FR-123), if any. */
+  let textLookupTitle: string | undefined;
+  /** The evidence source of that lookup's values (FR-124). */
+  let textLookupSource: EvidenceSource | undefined;
+  /**
+   * FR-124 (R473 I3): once a later step brings the item's own title, every field whose value only
+   * that lookup gave (journal, volume, publisher...) is taken out of the draft: two works are never
+   * mixed in one record. The lookup stays a candidate; its title stays evidence (R49e).
+   */
+  const dropTextLookup = () => {
+    if (!textLookupSource || values.title === textLookupTitle) return;
+    for (const k of KEYS) {
+      if (k === "title") continue;
+      const ev = evidence.get(k);
+      if (!ev?.length || !ev.every((e) => e.source === textLookupSource)) continue;
+      delete (values as Record<string, unknown>)[k];
+      evidence.delete(k);
+    }
+  };
   const done = () => confidence >= AUTO_ACCEPT_THRESHOLD;
 
   const record = (k: keyof Fields, value: unknown, source: EvidenceSource) => {
@@ -288,26 +388,51 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
       method = e;
     }
   };
+  // Decision 31 (c): the one key, shared with "Look up again"'s appending (`candidateKeyOf`).
   const addCandidate = (r: LookupResult) => {
-    const key = `${r.provider}|${r.identifiers.doi ?? ""}|${r.title.toLowerCase()}`;
-    if (!candidates.some((c) => `${c.provider}|${c.identifiers.doi ?? ""}|${c.title.toLowerCase()}` === key)) candidates.push(r);
+    const key = candidateKeyOf(r);
+    if (!candidates.some((c) => candidateKeyOf(c) === key)) candidates.push(r);
   };
-  const ask = async <T>(fn: () => Promise<T>, empty: T): Promise<T> => {
+  const leftOut: LeftOutLookup[] = [];
+  /**
+   * Decision 31 (c), R577 iv: a lookup none of whose services answered because they failed outright (no network, a 500)
+   * is kept too, with `why: "failed"` and no time — only where services that ask to wait are left out (the attach and a
+   * watched folder: `askedToWait: "leave-out"`); Bulk Import, Zotero and Find are not changed (R556 v).
+   */
+  const keepFailed = lookup?.askedToWait === "leave-out";
+  const ask = async <T>(fn: () => Promise<T>, empty: T, what: Pick<LeftOutLookup, "identifier" | "title" | "creator">): Promise<T> => {
     try {
       return await fn();
     } catch (e) {
+      if (e instanceof LookupLeftOutError) {
+        // R556 (2): not waited for; kept for a later "look up again".
+        leftOut.push({ services: [...e.services], ...what, notBefore: new Date(e.notBefore).toISOString() });
+        const failed = failedServicesOf(e);
+        if (keepFailed && failed.length) leftOut.push({ services: [...failed], ...what, why: "failed" });
+        return empty;
+      }
       if (!(e instanceof LookupHttpError)) throw e;
       lookup?.debug?.(`metadata lookup failed: ${e.message}`);
+      const failed = failedServicesOf(e);
+      if (keepFailed && failed.length) leftOut.push({ services: [...failed], ...what, why: "failed" });
       return empty;
     }
   };
   const searched = new Set<string>();
+  /**
+   * R379 (i): an audio, video or image file is never searched for by title (steps 5 and 6): its
+   * name and embedded title may name a participant, and a bibliographic search means nothing for
+   * it. Decided by the sniffed type; an item with no file (mime "") is not a media file.
+   * R379 (ii): nor is any item searched for by title unless the lookup context allows it (the
+   * project's rules say it holds no identifiable data). Identifier look-ups (step 3) stay.
+   */
+  const titleSearch = lookup?.titleSearchAllowed === true && !LOCATED_MEDIA.test(mime);
   /** Title search; returns the best result and its similarity (results kept as candidates, best first). */
   const search = async (title: string, creator: string | undefined): Promise<{ best?: LookupResult; sim: number }> => {
     const q = `${title}\u0000${creator ?? ""}`.toLowerCase();
-    if (!lookup || searched.has(q)) return { sim: 0 };
+    if (!lookup || !titleSearch || searched.has(q)) return { sim: 0 };
     searched.add(q);
-    const rs = await ask(() => searchTitle(title, creator, lookup), [] as LookupResult[]);
+    const rs = await ask(() => searchTitle(title, creator, lookup), [] as LookupResult[], { title, ...(creator ? { creator } : {}) });
     const ranked = rs.map((r) => ({ r, sim: titleSimilarity(title, r.title) })).sort((a, b) => b.sim - a.sim);
     for (const { r } of ranked) addCandidate(r);
     return ranked[0] ? { best: ranked[0].r, sim: ranked[0].sim } : { sim: 0 };
@@ -326,7 +451,10 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
       ...(extracted.issued ? { issued: extracted.issued } : {}),
     }, { kind: "embedded" });
   } else if (done() && extracted.title) {
-    record("title", extracted.title, { kind: "embedded" });
+    // R394 c, R410 a: agreement before conflict. An embedded title that is the same as the reference title is recorded
+    // (it corroborates); one that is only a part of the same work's title agrees and is not recorded (core's checks
+    // would call it a conflict; R406 a); any other is recorded and stays a conflict, worth the researcher's look.
+    if (!refFields.title || embeddedAgainstReference(refFields.title, extracted.title) !== "part") record("title", extracted.title, { kind: "embedded" });
   }
 
   // 3. Identifiers (+ lookup). An identifier from the file (metadata fields or the first pages'
@@ -362,7 +490,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     let nearMatch: Hit | undefined;
     if (lookup) {
       for (const id of ids.slice(0, MAX_IDENTIFIER_LOOKUPS)) {
-        const r = await ask(() => (id.kind === "doi" ? lookupDoi(id.id, lookup) : lookupIsbn(id.id, lookup)), null);
+        const r = await ask(() => (id.kind === "doi" ? lookupDoi(id.id, lookup) : lookupIsbn(id.id, lookup)), null, { identifier: id.arxiv ? `arxiv:${id.arxiv}` : `${id.kind}:${id.id}` });
         if (!r) continue;
         lookups.push({ provider: r.provider, matchedIdentifier: id.id, title: r.title, ...(r.creators.length ? { creators: r.creators } : {}), ...(r.issued ? { issued: r.issued } : {}) });
         addCandidate(r);
@@ -415,9 +543,19 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
       });
     } else if (ungrounded) {
       // Nothing of the file's own backs the lookup: its values are offered for review, without its
-      // identifiers (unconfirmed), and the confidence is capped at 0.6.
-      const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(ungrounded.r);
-      offer(ungrounded.id.trusted ? idFields(ungrounded, rest) : rest, { kind: "lookup", provider: ungrounded.r.provider }, true);
+      // identifiers (unconfirmed), and the confidence is capped at 0.6. A text identifier's values are
+      // not offered beside an identifier of the item's own reference metadata (whose lookup gave
+      // nothing): they would mix two works in one record; they stay a candidate (FR-124).
+      const mixed = !ungrounded.id.trusted && ids.some((i) => i.trusted);
+      if (!mixed) {
+        const { doi: _d, isbn: _i, issn: _s, ...rest } = fromLookup(ungrounded.r);
+        const source: EvidenceSource = { kind: "lookup", provider: ungrounded.r.provider };
+        offer(ungrounded.id.trusted ? idFields(ungrounded, rest) : rest, source, true);
+        if (!ungrounded.id.trusted) {
+          textLookupTitle = values.title;
+          textLookupSource = source;
+        }
+      }
       confidence = CONFLICT_CONFIDENCE;
       method = { method: "identifier+lookup" };
       unconfirmed = true;
@@ -442,9 +580,11 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
   // 4. Sidecar files.
   if (!done() && !titleConflict) {
     for (const p of input.sidecarPaths ?? []) {
+      if (input.sidecarReadable && !(await input.sidecarReadable(p).catch(() => false))) continue;
       const m = await readSidecar(p);
       if (!m) continue;
       step(scoreConfidence({ method: "sidecar" }), { method: "sidecar" }, fromSidecar(m), { kind: "refman", ref: `sidecar${extname(p).toLowerCase()}` });
+      if (m.doubt) doubts.push(m.doubt);
       break;
     }
   }
@@ -469,8 +609,11 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     }
   }
 
-  // 6. Title search with the best title known so far.
-  if (!done() && !titleConflict && values.title) {
+  dropTextLookup();
+
+  // 6. Title search with the best title known so far; not with a title looked up from a text
+  //    identifier, which would only find the cited work again (FR-123).
+  if (!done() && !titleConflict && values.title && values.title !== textLookupTitle) {
     const { best, sim } = await search(values.title, firstCreatorName(values.creators));
     if (best && sim >= AGREE) {
       const e: Evidence = { method: "lookup-title-match", titleSimilarity: sim };
@@ -523,11 +666,16 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     report.reasons.push(reason);
   }
   if (titleConflict || unconfirmed) report.overall = "needs-review";
-  if (unconfirmed && !titleConflict) {
+  if (textLookupTitle !== undefined && values.title === textLookupTitle) {
+    // The details shown came from that lookup: the review says so first (FR-123).
+    report.reasons.unshift(LOOKED_UP_FROM_TEXT);
+  } else if (unconfirmed && !titleConflict) {
     report.reasons.push(
       "An identifier found in the file could not be confirmed as this item's own (it may belong to a cited work), so it was not recorded.",
     );
   }
+  for (const d of new Set(doubts)) if (!report.reasons.includes(d)) report.reasons.push(d);
+  if (doubts.length) report.overall = "needs-review";
   return {
     draft,
     confidence: Math.min(applyVerification(confidence, report), cap),
@@ -540,6 +688,7 @@ export async function resolveItem(input: ResolveInput, ctx: ResolveContext): Pro
     identifierHints: hints.slice(0, 10),
     hasLocation: mayHaveLocation(mime, extracted),
     unreadable: extracted.readFailed === true,
+    leftOut,
   };
 }
 

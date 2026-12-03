@@ -77,6 +77,12 @@ export interface ServiceSetup {
   collections?: Array<{ id: string; name: string }>;
   tags?: Array<{ id: string; name: string; color?: string }>;
   batches?: unknown[];
+  /** GET /projects/:id/imports is refused (as in a read-only library, where the service asks for a writable one). */
+  batchesRefused?: boolean;
+  /** GET /projects/:id/imports waits for this before it answers. */
+  batchesHeld?: Promise<void>;
+  /** Called as GET /projects/:id/imports answers. */
+  onBatchesAnswered?: () => void;
   participants?: unknown[];
   sessions?: unknown[];
   workspaceTags?: Array<{ id: string; name: string; color?: string }>;
@@ -89,6 +95,8 @@ export interface ServiceSetup {
   dryRunDelayMs?: number;
   /** Delay (ms) before the governance answers. */
   governanceDelayMs?: number;
+  /** The service says it cannot read the project's rules (`readable: false`, R379 FR-A18). */
+  governanceUnreadable?: boolean;
   /** Source ids whose first request fails (HTTP 500). */
   failSourcesOnce?: string[];
   /** The Zotero key in the password store (Task 57): stored at the start, or no store at all. */
@@ -116,6 +124,7 @@ export const server = setupServer();
 export function mockService(o: ServiceSetup = {}): ServiceMock {
   const calls: Recorded[] = [];
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const held: Request[] = [];
   const enc = new TextEncoder();
 
   const rec = async (request: Request, path: string) => {
@@ -169,7 +178,15 @@ export function mockService(o: ServiceSetup = {}): ServiceMock {
     http.get(url("/projects/:id/governance"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/governance`);
       await wait(o.governanceDelayMs);
-      return HttpResponse.json({ yaml: o.governance ?? OPEN_GOVERNANCE, sha256: "0".repeat(64), violations: [] });
+      const unreadable = o.governanceUnreadable ?? false;
+      return HttpResponse.json({
+        yaml: o.governance ?? OPEN_GOVERNANCE,
+        sha256: "0".repeat(64),
+        violations: [],
+        readable: !unreadable,
+        issues: unreadable ? ["residencey: unknown key (check spelling) in governance.yaml"] : [],
+        warnings: [],
+      });
     }),
     http.post(url("/projects/:id/import/dry-run"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/import/dry-run`);
@@ -186,6 +203,9 @@ export function mockService(o: ServiceSetup = {}): ServiceMock {
     }),
     http.get(url("/projects/:id/imports"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/imports`);
+      if (o.batchesHeld) await o.batchesHeld;
+      queueMicrotask(() => o.onBatchesAnswered?.());
+      if (o.batchesRefused) return HttpResponse.json({ error: { code: "READ_ONLY", message: "This library is read-only." } }, { status: 409 });
       return HttpResponse.json({ batches });
     }),
     http.get(url("/projects/:id/participants"), async ({ request, params }) => {
@@ -336,6 +356,9 @@ export function mockService(o: ServiceSetup = {}): ServiceMock {
           streams.delete(ctl);
         },
       });
+      // The request is kept: Node's Request passes the caller's abort on through a weak reference, so a listener on the
+      // signal of a request no longer held can miss it.
+      held.push(request);
       request.signal.addEventListener("abort", () => streams.delete(ctl));
       return new HttpResponse(stream, { headers: { "Content-Type": "text/event-stream" } });
     }),

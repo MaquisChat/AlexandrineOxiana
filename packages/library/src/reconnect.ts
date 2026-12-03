@@ -31,7 +31,7 @@ import {
 import type { LocationEnv } from "./location.js";
 import { listUnfinishedMoves, movedToFor } from "./old-copies.js";
 import { recordLocation } from "./registry.js";
-import { ReadOnlyLibraryError } from "./repo/errors.js";
+import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError, isLockedRefusal } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
 import { holdsLock, newAttentionId, projectFolders, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import {
@@ -46,6 +46,8 @@ import {
   type Repo,
 } from "./repo/repo.js";
 import { SimulatedCrash } from "./repo/seams.js";
+// The Missing files rule (what "missing" means for a file of the library), shared with Find and acquire (R470 a).
+import { absIn, isGone, linkedNotThere, missingAt } from "./repo/linked-file.js";
 import { LinkedContentChangedError } from "./repo/sources.js";
 import { LockNotWritableError } from "./lock.js";
 import type { Manifest } from "./repo/state.js";
@@ -57,8 +59,6 @@ type StatFn = (p: string) => Promise<Stats>;
 type OpenReadFn = (p: string) => Readable;
 
 const msg = (err: unknown) => (err instanceof Error ? err.message : String(err));
-const isGone = (err: unknown) => ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
-const absIn = (root: string, rel: string) => join(root, ...rel.split("/"));
 
 async function pathExists(p: string): Promise<boolean> {
   try {
@@ -75,25 +75,38 @@ export function encryptedSize(bytes: number): number {
   return HEADER_LEN + bytes + Math.max(1, Math.ceil(bytes / CHUNK_SIZE)) * TAG_LEN;
 }
 
-/** SHA-256 of a file's content (decrypted first when `key` is given), streamed. */
+/**
+ * SHA-256 of a file's content (decrypted first when `key` is given), streamed. An aborted `signal` abandons the file
+ * at once (its read closed) and rejects with the signal's reason (review M2: "Stop" ends a large file's hash too).
+ */
 async function hashStream(
   file: string,
   openRead: OpenReadFn,
   key?: { key: Uint8Array; keyId: string },
+  signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted();
   const h = createHash("sha256");
-  let src: Readable = openRead(file);
+  const raw: Readable = openRead(file);
+  let src: Readable = raw;
   if (key) {
-    const raw = src;
     const dec = decryptStream((id) => (id === key.keyId ? key.key : undefined));
     raw.on("error", (err) => dec.destroy(err));
     src = raw.pipe(dec);
   }
+  const stop = () => {
+    src.destroy(signal!.reason);
+    raw.destroy();
+  };
+  signal?.addEventListener("abort", stop, { once: true });
   try {
     for await (const chunk of src as AsyncIterable<Buffer>) h.update(chunk);
   } finally {
+    signal?.removeEventListener("abort", stop);
     src.destroy();
+    raw.destroy();
   }
+  signal?.throwIfAborted();
   return h.digest("hex");
 }
 
@@ -343,6 +356,18 @@ export interface IntegrityOptions {
   stat?: StatFn;
   openRead?: OpenReadFn;
   signal?: AbortSignal;
+  /**
+   * A way into the library's write queue (FR-420, R469 b): `fn` runs in the queue's turn. Given, each entry the check
+   * found missing or mismatched is read again there, against a fresh read of its source, and only what is still wrong
+   * is reported: a change in progress (an import, a destruction) can make a file look missing for a moment. Without
+   * it (reconnect's own check, where nothing else writes) the findings stand as found.
+   */
+  confirm?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /**
+   * R641 D3: how far the check is: called with 0 and the number of files to check once they are listed, then after
+   * each file. A check made again (a project locked meanwhile, see `checkIntegrity`) starts again from 0.
+   */
+  onProgress?: (checked: number, total: number) => void;
 }
 
 export type IntegritySample = number | "full";
@@ -367,6 +392,8 @@ interface ExpectedFile {
   /** Full asset record; absent for files from a locked project's manifest. */
   asset?: Asset;
   sourceId?: string;
+  /** Library-relative folder of the source (asset entries). */
+  folder?: string;
   identifiable?: boolean;
   /** Unlocked project key (encrypted projects only). */
   key?: { key: Uint8Array; keyId: string };
@@ -436,11 +463,13 @@ async function expectedFiles(
             path: a.path,
             asset: a,
             sourceId: sf.source.id,
+            folder,
             identifiable: sf.source.provenance.identifiable,
             ...(k ? { key: k, keyId: k.keyId } : {}),
           });
         }
       } catch (err) {
+        if (isLockedRefusal(err)) throw err; // locked during the walk: the caller decides (R404), never an error row
         errors.push({ path: folder, message: msg(err) });
       }
     }
@@ -470,13 +499,34 @@ export async function checkIntegrity(lib: Pick<Library, "id" | "root">, sample: 
   if (sample !== "full" && !(typeof sample === "number" && sample >= 0 && sample <= 1)) {
     throw new TypeError("sample must be a fraction between 0 and 1, or 'full'");
   }
+  // A project locked while it is checked (its key wiped mid-read) is never reported "mismatched" or in error
+  // (R404): the check is made again, that project now checked as a locked project is (presence only). Retries are
+  // bounded; then the refusal stands.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await checkOnce(lib, sample, opts);
+    } catch (err) {
+      if (!isLockedRefusal(err) || attempt >= 3) throw err;
+    }
+  }
+}
+
+async function checkOnce(lib: Pick<Library, "id" | "root">, sample: IntegritySample, opts: IntegrityOptions): Promise<IntegrityReport> {
   const stat: StatFn = opts.stat ?? ((p) => fsp.lstat(p));
   const openRead = opts.openRead ?? defaultOpenRead;
   const report = emptyReport();
   const files = await expectedFiles(lib.root, opts.keyRing ?? new KeyRing(), report.errors);
   const chosen = new Set(pickSample(files.flatMap((f) => (f.asset ? [f.asset.id] : [])), lib.id, sample));
+  /** What was found missing or mismatched, to be confirmed in the queue's turn (FR-420); `hashed`: the file's status when it was hashed. */
+  const flagged = new Map<IntegrityEntry, { f: ExpectedFile; hashed?: Stats }>();
+  const flag = (list: IntegrityEntry[], entry: IntegrityEntry, f: ExpectedFile, hashed?: Stats) => {
+    list.push(entry);
+    flagged.set(entry, { f, ...(hashed ? { hashed } : {}) });
+  };
 
-  for (const f of files) {
+  opts.onProgress?.(0, files.length);
+  for (const [i, f] of files.entries()) {
+    if (i > 0) opts.onProgress?.(i, files.length);
     opts.signal?.throwIfAborted();
     const entry: IntegrityEntry = { assetId: f.asset?.id ?? null, path: f.path };
     const abs = absIn(lib.root, f.path);
@@ -485,12 +535,17 @@ export async function checkIntegrity(lib: Pick<Library, "id" | "root">, sample: 
     try {
       st = await stat(abs);
     } catch (err) {
-      if (isGone(err)) report.missing.push(entry);
+      if (isGone(err)) flag(report.missing, entry, f);
       else report.errors.push({ path: f.path, message: msg(err) });
       continue;
     }
+    // R503 f, R510: at a linked file's path, a symbolic link (whatever it leads to) or a folder is missing (the shared rule).
+    if (f.asset?.linked && linkedNotThere(st)) {
+      flag(report.missing, entry, f);
+      continue;
+    }
     if (!st.isFile()) {
-      report.mismatched.push(entry);
+      flag(report.mismatched, entry, f);
       continue;
     }
     if (await isPlaceholder(abs, { stat: async () => st })) {
@@ -503,20 +558,162 @@ export async function checkIntegrity(lib: Pick<Library, "id" | "root">, sample: 
       continue;
     }
     if (st.size !== (a.encrypted ? encryptedSize(a.bytes) : a.bytes)) {
-      report.mismatched.push(entry);
+      flag(report.mismatched, entry, f);
       continue;
     }
     if (!chosen.has(a.id)) continue;
     report.hashed++;
     report.hashedAssetIds.push(a.id);
     try {
-      if ((await hashStream(abs, openRead, a.encrypted ? f.key : undefined)) !== a.sha256) report.mismatched.push(entry);
+      if ((await hashStream(abs, openRead, a.encrypted ? f.key : undefined, opts.signal)) !== a.sha256) flag(report.mismatched, entry, f, st);
     } catch (err) {
-      if (isGone(err)) report.missing.push(entry);
-      else report.mismatched.push(entry); // unreadable or fails to decrypt
+      opts.signal?.throwIfAborted(); // stopped: the file was abandoned, not found wrong
+      if (isLockedRefusal(err)) throw err; // locked meanwhile: checked again (see checkIntegrity)
+      if (isGone(err)) flag(report.missing, entry, f, st);
+      else flag(report.mismatched, entry, f, st); // unreadable or fails to decrypt
     }
   }
+  if (files.length) opts.onProgress?.(files.length, files.length);
+  if (opts.confirm && flagged.size) await confirmFindings(lib, report, flagged, opts.keyRing ?? new KeyRing(), stat, opts.confirm, opts.signal);
   return report;
+}
+
+/** At most this many flagged sources are confirmed in one turn of the write queue (R484 e). */
+export const CONFIRM_BATCH_SOURCES = 200;
+
+/** A flagged entry's record as it is in the queue's turn: its source read again, or its locked project's manifest. */
+type FreshRecord = { sf: Awaited<ReturnType<typeof readSource>> } | { manifest: Manifest } | { error: string };
+
+/**
+ * R484 e: the library was closed (as a move closes the old handle) since the check began: the check ends with the
+ * error such a library gives, as a change asked of it does, never with its findings dropped as unconfirmed.
+ */
+async function endIfClosed(lib: Pick<Library, "id" | "root">): Promise<void> {
+  if (!isClosed(lib as Library)) return;
+  const moved = await fsp.lstat(join(lib.root, MOVED_MARKER)).then(
+    (st) => st.isFile(),
+    () => false,
+  );
+  throw new ReadOnlyLibraryError(moved ? "moved" : (lib as Partial<Library>).readOnlyReason);
+}
+
+/**
+ * FR-420 (R469 b, R484 e): the flagged entries read again in the write queue's turn, each against a fresh read of its
+ * source (or of its locked project's manifest), and only what is still wrong is kept in the report. Each source is
+ * read once, however many of its files were flagged; at most CONFIRM_BATCH_SOURCES sources are confirmed per turn,
+ * and the queue is left between batches, so a lock or a write asked meanwhile waits for one batch only. The request's
+ * `signal` is honoured between batches; a library closed or moved meanwhile ends the check (endIfClosed). Only
+ * flagged entries are read, and no file is hashed again in the turn: a hash finding stands when the record and the
+ * file are both as they were when it was hashed, and is dropped otherwise (unconfirmed, it is not reported). A project
+ * locked before the turn throws its locked refusal, so checkIntegrity checks again with that project locked (R404).
+ */
+async function confirmFindings(
+  lib: Pick<Library, "id" | "root">,
+  report: IntegrityReport,
+  flagged: ReadonlyMap<IntegrityEntry, { f: ExpectedFile; hashed?: Stats }>,
+  keyRing: KeyRing,
+  stat: StatFn,
+  confirm: <T>(fn: () => Promise<T>) => Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  type Still = "missing" | "mismatched" | "placeholder" | { error: string } | undefined;
+  /** The flagged entries of each source (by folder), or of each locked project (by its manifest). */
+  const bySource = new Map<string, Array<[IntegrityEntry, { f: ExpectedFile; hashed?: Stats }]>>();
+  for (const [entry, x] of flagged) {
+    const key = x.f.asset ? `source\0${x.f.folder}` : `manifest\0${x.f.projectRel}`;
+    bySource.set(key, [...(bySource.get(key) ?? []), [entry, x]]);
+  }
+  const groups = [...bySource.values()];
+  const verdicts = new Map<IntegrityEntry, Still>();
+  for (let i = 0; i < groups.length; i += CONFIRM_BATCH_SOURCES) {
+    signal?.throwIfAborted();
+    await endIfClosed(lib);
+    const batch = groups.slice(i, i + CONFIRM_BATCH_SOURCES);
+    const got = await confirm(async () => {
+      // Stopped while this turn was waited for: the turn does nothing (review M2).
+      signal?.throwIfAborted();
+      await endIfClosed(lib);
+      const out = new Map<IntegrityEntry, Still>();
+      for (const list of batch) {
+        const fresh = await freshRecord(lib.root, list[0]![1].f, keyRing);
+        for (const [entry, x] of list) out.set(entry, await stillWrong(lib.root, x.f, x.hashed, fresh, stat));
+      }
+      return out;
+    }).catch(async (err: unknown) => {
+      // FR-749 (R546 1, R570 a): a library closed while the check waited for its turn refuses that turn; the check
+      // still ends with the closed or the moved library's error, as when the close comes between two batches.
+      if (err instanceof LibraryClosedError) await endIfClosed(lib);
+      throw err;
+    });
+    for (const [entry, v] of got) verdicts.set(entry, v);
+  }
+  // Every missing or mismatched entry was flagged; each now goes where its confirmation puts it, in check order.
+  const order = [...flagged.keys()];
+  report.missing = order.filter((e) => verdicts.get(e) === "missing");
+  report.mismatched = order.filter((e) => verdicts.get(e) === "mismatched");
+  for (const entry of order) {
+    const v = verdicts.get(entry);
+    if (v === "placeholder") report.placeholders.push(entry);
+    else if (typeof v === "object") report.errors.push({ path: entry.path, message: v.error });
+  }
+}
+
+/** A flagged entry's source read again (once for all its flagged files), or its locked project's manifest. */
+async function freshRecord(root: string, f: ExpectedFile, keyRing: KeyRing): Promise<FreshRecord> {
+  if (f.asset) {
+    let k: { key: Uint8Array; keyId: string } | null = null;
+    if (f.keyId) {
+      const key = keyRing.get(f.keyId);
+      if (!key) throw new ProjectLockedError(f.projectId);
+      k = { key, keyId: f.keyId };
+    }
+    try {
+      return { sf: await readSource(absIn(root, f.folder!), k, { annotations: false }) };
+    } catch (err) {
+      if (isLockedRefusal(err)) throw err;
+      return { error: msg(err) };
+    }
+  }
+  try {
+    return { manifest: JSON.parse(await fsp.readFile(absIn(root, `${f.projectRel}/manifest.json`), "utf8")) as Manifest };
+  } catch (err) {
+    return { error: msg(err) };
+  }
+}
+
+/** One flagged entry, as it is in the queue's turn, against its fresh record (see confirmFindings). */
+async function stillWrong(
+  root: string,
+  f: ExpectedFile,
+  hashed: Stats | undefined,
+  record: FreshRecord,
+  stat: StatFn,
+): Promise<"missing" | "mismatched" | "placeholder" | { error: string } | undefined> {
+  if ("error" in record) return { error: record.error };
+  let path = f.path;
+  let fresh: Asset | undefined;
+  if ("sf" in record) {
+    fresh = record.sf?.assets.find((a) => a.id === f.asset!.id && a.status !== "destroyed");
+    if (!fresh) return undefined; // the source or the asset is gone, or it was destroyed: nothing is expected there now
+    path = fresh.path;
+  } else if (!(record.manifest.sources ?? []).some((m) => (m.files ?? []).includes(f.path))) return undefined;
+  let st: Stats;
+  try {
+    st = await stat(absIn(root, path));
+  } catch (err) {
+    return isGone(err) ? "missing" : { error: msg(err) };
+  }
+  // R503 f, R510: a linked file by the shared rule, as checkOnce judged it.
+  if (fresh?.linked && linkedNotThere(st)) return "missing";
+  if (!st.isFile()) return "mismatched";
+  if (await isPlaceholder(absIn(root, path), { stat: async () => st })) return "placeholder";
+  if (!fresh) return undefined; // a locked project's file, present
+  if (st.size !== (fresh.encrypted ? encryptedSize(fresh.bytes) : fresh.bytes)) return "mismatched";
+  if (!hashed) return undefined; // flagged for its presence, type or size, which are now as recorded
+  // A hash finding: still so only when neither the record nor the file changed since it was hashed.
+  const sameRecord = path === f.path && fresh.sha256 === f.asset!.sha256 && fresh.bytes === f.asset!.bytes && fresh.encrypted === f.asset!.encrypted;
+  const sameFile = st.ino === hashed.ino && st.size === hashed.size && st.mtimeMs === hashed.mtimeMs;
+  return sameRecord && sameFile ? "mismatched" : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -583,8 +780,7 @@ export async function reconnect(p: string, expectedId: string, deps: Deps, opts:
       result.moveIncomplete = { completeWith: "completeMove", destRoot: root };
     } else {
       // The switch of a move out of this folder began (this device's record) but did not finish.
-      const here = resolve(root);
-      const rec = (await listUnfinishedMoves(deps).catch(() => [])).find((m) => m.libraryId === meta.libraryId && (m.oldRoot === here || m.newRoot === here));
+      const [rec] = await listUnfinishedMoves(deps, { libraryId: meta.libraryId, folder: root }).catch(() => []);
       if (rec) result.moveIncomplete = { completeWith: "completeMove", destRoot: rec.newRoot };
     }
 
@@ -836,9 +1032,11 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
   const missing: ExpectedFile[] = [];
   for (const f of files) {
     try {
-      await fsp.lstat(absIn(lib.root, f.path));
-    } catch (err) {
-      if (isGone(err)) missing.push(f);
+      // R503 f, R510: a linked file is missing by the shared rule (nothing there, a symbolic link, a folder); what is at its
+      // old path is never touched — a relink only points the record at the file found.
+      if (f.asset?.linked ? await missingAt(lib.root, f.path) : !(await pathExists(absIn(lib.root, f.path)))) missing.push(f);
+    } catch {
+      // Neither missing nor known to be there (it cannot be read): not searched for, as before.
     }
   }
   result.stillMissing = missing.length;
@@ -854,7 +1052,11 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
     const k = `${key?.keyId ?? ""}:${c.abs}`;
     let h = memo.get(k);
     if (!h) {
-      h = hashStream(c.abs, openRead, key).catch(() => null);
+      // A key a lock wiped mid-read is "locked", not a candidate that does not match (R404).
+      h = hashStream(c.abs, openRead, key).catch((err: unknown) => {
+        if (isLockedRefusal(err)) throw err;
+        return null;
+      });
       memo.set(k, h);
     }
     return h;
@@ -958,7 +1160,11 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
         if (placeholderOfSize(size)) result.skipped.push({ path: f.path, reason: "placeholder" });
         continue;
       }
-      const verify = async (staged: string) => (await hashStream(staged, defaultOpenRead, key).catch(() => null)) === a.sha256;
+      const verify = async (staged: string) =>
+        (await hashStream(staged, defaultOpenRead, key).catch((err: unknown) => {
+          if (isLockedRefusal(err)) throw err; // locked, not "verify-failed" (R404)
+          return null;
+        })) === a.sha256;
       const mode = f.identifiable || a.encrypted || f.keyId ? 0o600 : undefined;
       // Nothing is copied into a project that cannot first be marked (fail closed). The record
       // names this file before it is copied (M8), so a crash right after the copy still counts it.
@@ -997,7 +1203,9 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
         }
       }
     } catch (err) {
-      result.warnings.push(`${f.path}: ${msg(err)}`);
+      // Its project was locked meanwhile: skipped as a locked project's file is (R35), never a warning (R404).
+      if (isLockedRefusal(err)) result.skipped.push({ path: f.path, reason: "project-locked" });
+      else result.warnings.push(`${f.path}: ${msg(err)}`);
     }
   }
   result.stillMissing = missing.length - result.relinked;

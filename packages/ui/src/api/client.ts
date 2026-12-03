@@ -16,7 +16,7 @@
  * Typed methods exist for what the UI uses so far (appearance); later screens add theirs on top of
  * `request()` (Tasks 33+).
  */
-import { isCredentialQueryKey, isMediaTicketPath, type ServiceErrorCode } from "@ao/shared";
+import { DOCUMENT_RANGE_MAX_BYTES, isCredentialQueryKey, isMediaTicketPath, type ServiceErrorCode } from "@ao/shared";
 import type { AppearancePatch, AppearanceSettings } from "../theme/appearance";
 
 /** The codes the service answers with: its own list, declared once in @ao/shared (Task 47). */
@@ -43,7 +43,7 @@ export class ApiClientError extends Error {
   }
 }
 
-export type EventType = "library.state" | "job.progress" | "import.progress" | "capture.progress";
+export type EventType = "library.state" | "job.progress" | "import.progress" | "capture.progress" | "watch.status";
 export interface ServiceEvent {
   type: EventType | (string & {});
   data: unknown;
@@ -60,7 +60,8 @@ export interface ApiClient {
   /** Any route; `path` starts with "/". Prefer the typed methods. */
   request<T>(method: Method, path: string, opts?: RequestOptions): Promise<T>;
   appearance: {
-    get(): Promise<AppearanceSettings>;
+    /** `opts.signal` (FR-756): cancels the read (the appearance settings' read is given up at its time limit). */
+    get(opts?: { signal?: AbortSignal }): Promise<AppearanceSettings>;
     put(patch: AppearancePatch): Promise<AppearanceSettings>;
   };
   /**
@@ -71,8 +72,11 @@ export interface ApiClient {
   /**
    * Server-sent events from GET /events, until the stream ends or `signal` aborts. `onOpen` is
    * called once the service has accepted the stream (events published from then on arrive).
+   * `openWithinMs` (FR-756 C, R586 M2): a stream not opened (no answer yet) after that long is given up — its request
+   * is cancelled and the stream ends with "The library service did not answer in time." — so that the caller's own
+   * reconnect makes a fresh try. A stream that has opened is never ended by it. Without it, no limit (as before).
    */
-  events(opts?: { signal?: AbortSignal; onOpen?: () => void }): AsyncGenerator<ServiceEvent, void, undefined>;
+  events(opts?: EventsOptions): AsyncGenerator<ServiceEvent, void, undefined>;
   /**
    * The address a media element loads for a media ticket (R135): the base URL plus the ticket path
    * the service gave (`/media/<ticket>`), nothing added. Only that exact form is accepted: no query,
@@ -87,7 +91,43 @@ export interface ApiClient {
    * request(); a bad path throws before anything is sent.
    */
   bytes(path: string, opts?: { signal?: AbortSignal; maxBytes?: number }): Promise<Blob>;
+  /**
+   * Bytes `start` to `end` (inclusive) of a stored file, e.g. a PDF for the reader (Task R5): one
+   * GET with `Range: bytes=start-end` and the token in the Authorization header (never a media
+   * ticket, never anything in the URL). The answer must be 206 with `Content-Range` starting at
+   * `start` and ending at `end`, or earlier only where the service may cut it (the file's last byte,
+   * or DOCUMENT_RANGE_MAX_BYTES), and a body of exactly that length; anything else is refused
+   * (status 502, INTERNAL) and never handed on. The service's own refusals (404, 413, 423…) are
+   * thrown as they are; a 416 (no body) as VALIDATION with the file's length as `reason`. An answer
+   * whose signal was aborted meanwhile is never returned (AbortError). Same path rules as
+   * request(); bad arguments throw before anything is sent. `onAnswer` (FR-756) is called once the service's answer has
+   * begun (its headers arrived), before its body is read.
+   */
+  byteRange(path: string, start: number, end: number, opts?: { signal?: AbortSignal; onAnswer?: () => void }): Promise<{ bytes: Uint8Array; start: number; end: number; total: number }>;
 }
+
+/** The options of `events()`. */
+export interface EventsOptions {
+  signal?: AbortSignal;
+  onOpen?: () => void;
+  openWithinMs?: number;
+  /** R641 D2: how long an open stream may stay silent before it is given up (no limit unless asked; see STREAM_QUIET_TIMEOUT_MS). */
+  quietWithinMs?: number;
+}
+
+/**
+ * FR-756 C (R586 M2): how long the event stream is waited for to open before it is given up and tried afresh. The
+ * service answers it at once, with the library's state, from the same machine; twenty seconds is long.
+ */
+export const STREAM_OPEN_TIMEOUT_MS = 20_000;
+
+/**
+ * R641 D2: how long an OPEN event stream may deliver nothing before it is taken as lost and given up ("did not answer
+ * in time"), so the caller's own reconnect opens it afresh. The service writes a keep-alive comment every 25 seconds
+ * (routes/libraries.ts), so a minute of silence is more than two missed beats. Like the opening limit (R597), it is
+ * turned on consumer by consumer (`quietWithinMs`), each with its own test, and only where a reconnect follows.
+ */
+export const STREAM_QUIET_TIMEOUT_MS = 60_000;
 
 /** `onOpen` is called once the service has answered with a stream (its headers arrived), before any line. */
 export type NdjsonOptions = RequestOptions & { onOpen?: () => void };
@@ -114,7 +154,18 @@ function checkToken(token: string): void {
   }
 }
 
-const unreachable = (): ApiClientError => new ApiClientError(0, { code: "UNAVAILABLE", message: "The library service could not be reached." });
+/** Said when the library service could not be reached (no answer at all). */
+export const SERVICE_UNREACHABLE = "The library service could not be reached.";
+/** R586 M5: said where a read was given up at its time limit (it neither answered nor failed). */
+export const SERVICE_NO_ANSWER = "The library service did not answer in time.";
+/** The error of a request that got no answer at all (status 0, UNAVAILABLE). */
+export const unreachable = (): ApiClientError => new ApiClientError(0, { code: "UNAVAILABLE", message: SERVICE_UNREACHABLE });
+/** The error of a read given up at its time limit (status 0, UNAVAILABLE): the service may only have been slow. */
+export const noAnswerInTime = (): ApiClientError => new ApiClientError(0, { code: "UNAVAILABLE", message: SERVICE_NO_ANSWER });
+/** Said of an answer that began and then broke off (FR-350); also said by the reader (R481 a). */
+export const ANSWER_CUT_OFF = "The library service's answer was cut off before it finished.";
+/** An answer that began and then broke off: the service was reached, so it is not said to be out of reach (FR-350). */
+const cutOff = (): ApiClientError => new ApiClientError(0, { code: "INTERNAL", message: ANSWER_CUT_OFF });
 const unexpected = (status: number): ApiClientError =>
   new ApiClientError(status, { code: "INTERNAL", message: `The library service answered with something unexpected (HTTP ${status}).` });
 
@@ -337,7 +388,8 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
           chunk = await Promise.race([reader.read(), aborted]);
         } catch (err) {
           if (o.signal?.aborted) return;
-          throw err instanceof ApiClientError ? err : unreachable();
+          // The answer had begun (R467 M6): a read that breaks off is a cut-off, as in bytes().
+          throw err instanceof ApiClientError ? err : cutOff();
         }
         if (chunk === "aborted" || o.signal?.aborted) return;
         if (chunk.done) break;
@@ -355,7 +407,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
       }
       buf += decoder.decode();
       if (buf.trim()) {
-        throw new ApiClientError(0, { code: "INTERNAL", message: "The library service's answer was cut off before it finished." });
+        throw cutOff();
       }
     } finally {
       if (onAbort) o.signal?.removeEventListener("abort", onAbort);
@@ -363,31 +415,74 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
     }
   }
 
-  async function* events(o: { signal?: AbortSignal; onOpen?: () => void } = {}): AsyncGenerator<ServiceEvent, void, undefined> {
+  async function* events(o: EventsOptions = {}): AsyncGenerator<ServiceEvent, void, undefined> {
     const init: RequestInit = { method: "GET", headers: { ...auth, Accept: "text/event-stream" } };
     if (o.signal) init.signal = o.signal;
+    // FR-756 C: with a limit, the request has a signal of its own, aborted by the caller's or at the limit (until open).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let gaveUp = false;
+    let unlink = () => {};
+    const quietMs = o.quietWithinMs;
+    let silence: (() => void) | undefined;
+    if (o.openWithinMs !== undefined || quietMs !== undefined) {
+      const ac = new AbortController();
+      const stop = () => ac.abort();
+      if (o.signal?.aborted) ac.abort();
+      else o.signal?.addEventListener("abort", stop, { once: true });
+      unlink = () => o.signal?.removeEventListener("abort", stop);
+      init.signal = ac.signal;
+      if (o.openWithinMs !== undefined) {
+        timer = setTimeout(() => {
+          gaveUp = true;
+          ac.abort();
+        }, o.openWithinMs);
+      }
+      silence = () => {
+        gaveUp = true;
+        ac.abort();
+      };
+    }
     let res: Response;
     try {
       res = await doFetch(urlFor("/events"), init);
     } catch {
+      unlink();
       if (o.signal?.aborted) return;
-      throw unreachable();
+      throw gaveUp ? noAnswerInTime() : unreachable();
+    } finally {
+      clearTimeout(timer);
     }
+    if (!res.ok || !res.body) unlink();
     if (!res.ok) throw await errorFrom(res);
     o.onOpen?.();
     if (!res.body) return;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const parser = new SseParser();
+    // R641 D2: each wait for the next piece of the stream (an event or a keep-alive) is limited by `quietMs`; at the
+    // limit the request is cancelled (and the read too, should the body not end with it) and the stream given up.
+    let quiet: ReturnType<typeof setTimeout> | undefined;
     try {
       for (;;) {
         let chunk: ReadableStreamReadResult<Uint8Array>;
+        if (quietMs !== undefined && silence) {
+          const giveUp = silence;
+          quiet = setTimeout(() => {
+            giveUp();
+            reader.cancel().catch(() => {});
+          }, quietMs);
+        }
         try {
           chunk = await reader.read();
         } catch (err) {
           if (o.signal?.aborted) return;
+          if (gaveUp) throw noAnswerInTime();
           throw err;
+        } finally {
+          clearTimeout(quiet);
         }
+        // R659: StepRun reads "opened, then this error" as "open and silent to the quiet limit": change the two together.
+        if (gaveUp && !o.signal?.aborted) throw noAnswerInTime();
         if (chunk.done) break;
         for (const e of parser.push(decoder.decode(chunk.value, { stream: true }))) {
           yield e;
@@ -396,6 +491,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
       }
       // Whatever is left is an event the stream ended in the middle of: discarded.
     } finally {
+      unlink();
       reader.cancel().catch(() => {});
     }
   }
@@ -433,7 +529,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
           blob = await res.blob();
         } catch (err) {
           if (o.signal?.aborted) throw err;
-          throw unreachable();
+          throw cutOff();
         }
         if (o.maxBytes !== undefined && blob.size > o.maxBytes) throw tooLarge();
         return blob;
@@ -456,17 +552,83 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
         }
       } catch (err) {
         if (err instanceof ApiClientError || o.signal?.aborted) throw err;
-        throw unreachable();
+        throw cutOff();
       }
       return new Blob(parts as BlobPart[], { type });
     })();
   }
 
+  async function byteRange(path: string, start: number, end: number, o: { signal?: AbortSignal; onAnswer?: () => void } = {}): Promise<{ bytes: Uint8Array; start: number; end: number; total: number }> {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+      throw new Error("A byte range needs whole numbers with 0 ≤ start ≤ end.");
+    }
+    const url = urlFor(path); // throws on a bad path or a credential in the URL
+    const mismatch = () => new ApiClientError(502, { code: "INTERNAL", message: "The library service answered with another part of the file than was asked for." });
+    const init: RequestInit = { method: "GET", headers: { ...auth, Accept: "*/*", Range: `bytes=${start}-${end}` }, cache: "no-store" };
+    if (o.signal) init.signal = o.signal;
+    let res: Response;
+    try {
+      res = await doFetch(url, init);
+    } catch (err) {
+      if (o.signal?.aborted) throw err;
+      throw unreachable();
+    }
+    o.onAnswer?.();
+    if (res.status === 416) {
+      // No error body: said in plain words, with the file's length (`bytes */<total>`) as the reason.
+      res.body?.cancel().catch(() => {});
+      const total = /^bytes \*\/(\d{1,16})$/.exec(res.headers.get("content-range") ?? "")?.[1];
+      throw new ApiClientError(416, { code: "VALIDATION", message: "The part of the file asked for is past its end.", ...(total !== undefined ? { reason: total } : {}) });
+    }
+    if (!res.ok) throw await errorFrom(res);
+    const refuse = (): never => {
+      res.body?.cancel().catch(() => {});
+      throw mismatch();
+    };
+    if (res.status !== 206) refuse();
+    const m = /^bytes (\d{1,16})-(\d{1,16})\/(\d{1,16})$/.exec(res.headers.get("content-range") ?? "");
+    if (!m) return refuse();
+    const [a, b, total] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    // The start asked; an end no later than asked and inside the file; cut short only where the service may cut.
+    if (a !== start || b < a || b > end || b >= total || !Number.isSafeInteger(total)) refuse();
+    const length = b - a + 1;
+    if (b < end && b !== total - 1 && length !== DOCUMENT_RANGE_MAX_BYTES) refuse();
+    const declared = res.headers.get("content-length");
+    if (declared !== null && Number(declared) !== length) refuse();
+    // Read into exactly `length` bytes; a body longer or shorter than that is refused.
+    const bytes = new Uint8Array(length);
+    let got = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (got + value.byteLength > length) {
+            reader.cancel().catch(() => {});
+            throw mismatch();
+          }
+          bytes.set(value, got);
+          got += value.byteLength;
+        }
+      } catch (err) {
+        if (err instanceof ApiClientError || o.signal?.aborted) throw err;
+        // The 206 had begun (R467 M6): a body that breaks off is a cut-off, as in bytes().
+        throw cutOff();
+      }
+    }
+    if (got !== length) throw mismatch();
+    // Aborted while the body was being read: the answer is stale, never handed back.
+    if (o.signal?.aborted) throw o.signal.reason instanceof Error ? o.signal.reason : new DOMException("The range was no longer wanted.", "AbortError");
+    return { bytes, start: a, end: b, total };
+  }
+
   return {
     request,
     bytes,
+    byteRange,
     appearance: {
-      get: () => request<AppearanceSettings>("GET", "/settings/appearance"),
+      get: (opts = {}) => request<AppearanceSettings>("GET", "/settings/appearance", opts.signal ? { signal: opts.signal } : {}),
       put: (patch) => request<AppearanceSettings>("PUT", "/settings/appearance", { body: patch }),
     },
     ndjson,

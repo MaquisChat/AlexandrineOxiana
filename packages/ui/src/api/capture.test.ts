@@ -162,6 +162,22 @@ describe("capture: links", () => {
     expect(previewLink("https://example.org/a").label).not.toMatch(/cannot capture/);
     expect(previewLink("nonsense").label).toMatch(/not a web address/);
   });
+
+  it("never throws on a malformed link, even half typed (R379, WB1 I4)", () => {
+    const bad = [
+      "https://www.tiktok.com/@%",
+      "https://www.tiktok.com/@%ZZ",
+      "https://www.youtube.com/@%E0%A4%A",
+      "https://www.tiktok.com/@%ZZ/video/123",
+      "https://www.youtube.com/@%ZZ/videos",
+      "%",
+      "\u0000",
+      "x".repeat(10_000),
+      "@",
+    ];
+    for (const s of bad) expect(() => previewLink(s), s).not.toThrow();
+    expect(previewLink("https://www.tiktok.com/@%ZZ").label).toBe("TikTok — kind not recognised here; the app will check it");
+  });
 });
 describe("capture: reasons in plain words", () => {
   it("LOGIN_REQUIRED says to use the browser session", () => {
@@ -173,6 +189,13 @@ describe("capture: reasons in plain words", () => {
     expect(t).toBe(UNKNOWN_OUTCOME_TEXT);
     expect(t).not.toMatch(/SOMETHING_NEW/);
     expect(outcomeText(undefined)).toBe(UNKNOWN_OUTCOME_TEXT);
+  });
+
+  it("a tool download refused for an unverifiable certificate has its own sentence (R476 b)", () => {
+    expect(outcomeText("TOOL_DOWNLOAD_UNTRUSTED")).toBe(
+      "A tool could not be downloaded because the secure connection to its publisher could not be verified. A VPN, a security program or a network that inspects secure connections can cause this: try again without it, or on another network, from the Optional tools screen.",
+    );
+    expect(KNOWN_OUTCOME_CODES).toContain("TOOL_DOWNLOAD_UNTRUSTED");
   });
 
   it("an unknown code keeps the service's own sentence when it sent one", () => {

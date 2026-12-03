@@ -1,8 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
+import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { CURRENT_RW, libraryHandlers, PROJECTS, server, SOURCES, serviceError, testApi, url, useMockService } from "../test/service";
+import { LOOKUP_WAITING_TEXT, attachClosedSentence } from "@ao/shared";
+import { CURRENT_RW, libraryHandlers, PROJECTS, server, SOURCES, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
+import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
 import { Library } from "./Library";
 
 useMockService();
@@ -17,6 +20,53 @@ function drop(zone: HTMLElement, paths: string[]) {
 }
 
 describe("Library screen", () => {
+  it("the work lines are shown for the open project", async () => {
+    const run = exampleRun({ projectId: "p1", state: "interrupted" });
+    const m = mockBackground({ runs: [run, exampleRun({ projectId: "p2", runId: "run-9", title: "Locked Channel" })], lists: { p1: idleList("p1", { state: "paused", total: 412, done: 14 }) }, noEvents: true });
+    server.use(...m.handlers, ...libraryHandlers());
+    renderLibrary();
+    const lines = await screen.findByRole("region", { name: "Downloads and transcriptions" });
+    expect(await within(lines).findByText((_c, el) => el?.textContent === "The capture of 'Example Channel' was interrupted: 120 of 412 done." && el.tagName === "P")).toBeTruthy();
+    expect(within(lines).getByText("Transcriptions paused: 14 of 412 done.", { ignore: ".ao-visually-hidden" })).toBeTruthy();
+    expect(within(lines).getByRole("button", { name: "Resume downloads (292 did not complete) The capture of 'Example Channel' was interrupted: 120 of 412 done." })).toBeTruthy();
+    expect(within(lines).queryByText(/Locked Channel/)).toBeNull();
+    expect(m.count("GET /projects/p1/downloads")).toBeGreaterThan(0);
+    expect(m.count("GET /projects/p2/downloads")).toBe(0);
+  });
+
+  it("an event on the screen's own stream shows its line in the work lines (R679 A2)", async () => {
+    // The screen's one /events stream is the background fake's, so a test can publish on it.
+    const m = mockBackground({});
+    server.use(...m.handlers, ...libraryHandlers());
+    renderLibrary();
+    await waitFor(() => expect(m.count("GET /projects/p1/downloads")).toBeGreaterThan(0));
+    await waitFor(() => expect(m.streams()).toBe(1));
+    expect(screen.queryByRole("region", { name: "Downloads and transcriptions" })).toBeNull();
+    act(() => m.emit({ projectId: "p1", downloads: exampleRun({ projectId: "p1", state: "queued", total: 0, done: 0 }) }));
+    const lines = await screen.findByRole("region", { name: "Downloads and transcriptions" });
+    expect(await within(lines).findByText((_c, el) => el?.textContent === '"Example Channel" is waiting its turn. It starts by itself when the downloads before it have finished, paused or stopped.' && el.tagName === "P", { ignore: ".ao-visually-hidden" })).toBeTruthy();
+    expect(m.count("GET /events")).toBe(1);
+  });
+
+  it("Transcribe everything without a transcript is offered above the sources list, and its list reaches the work lines (Task 9)", async () => {
+    const m = mockBackground({ untranscribed: { p1: { count: 12, soundSeconds: 3.5 * 3600, unknownLengths: 0 } } });
+    server.use(...m.handlers, ...libraryHandlers());
+    renderLibrary();
+    const button = await screen.findByRole("button", { name: "Transcribe everything without a transcript" });
+    const table = await screen.findByRole("table", { name: "Sources" });
+    // Above the sources list, in reading order.
+    expect(button.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await waitFor(() => expect(m.streams()).toBe(1));
+    await userEvent.click(button);
+    await userEvent.click(await screen.findByRole("button", { name: "Transcribe them" }));
+    expect(await screen.findByText("12 sources were put on the transcription list.")).toBeTruthy();
+    // The service publishes the list's change; the screen's own stream brings the line (R679): nothing is read again for it.
+    const lines = await screen.findByRole("region", { name: "Downloads and transcriptions" });
+    expect(await within(lines).findByText("Transcribing: 0 of 12", { ignore: ".ao-visually-hidden" })).toBeTruthy();
+    expect(m.count("POST /projects/p1/transcription-list")).toBe(1);
+    expect(m.count("GET /events")).toBe(1);
+  });
+
   it("lists projects with their compliance profile badges, and marks locked ones", async () => {
     server.use(...libraryHandlers());
     renderLibrary();
@@ -109,6 +159,45 @@ describe("Library screen", () => {
     expect(items[2]!.textContent).toMatch(/c\.pdf.*The file could not be read\./);
   });
 
+  it("decision 31 (b), R556 (2) iii: a file stored while a lookup service asked to wait reads, in the owner's words, \"Stored; it needs review: Waiting for lookup service response.\"", async () => {
+    server.use(
+      ...libraryHandlers(),
+      http.post(url("/projects/:id/attach"), () =>
+        HttpResponse.json({ items: [{ path: "/home/r/tide-line-notes.pdf", outcome: "needs-review", sourceId: "s10", reason: LOOKUP_WAITING_TEXT }] }),
+      ),
+    );
+    renderLibrary();
+    await screen.findByText("Ethnography at Work");
+    drop(screen.getByRole("region", { name: /attach files/i }), ["/home/r/tide-line-notes.pdf"]);
+    const list = await screen.findByRole("list", { name: "Attached files" });
+    const [item] = within(list).getAllByRole("listitem");
+    expect(item!.textContent).toBe("tide-line-notes.pdf — Stored; it needs review: Waiting for lookup service response.");
+    expect(within(item!).getByRole("link", { name: "needs review" }).getAttribute("href")).toBe("/import/review?project=p1&source=s10");
+    // The file name and the service's sentence are shown as outside text (UserText); the line is not a failure.
+    expect([...item!.querySelectorAll('[dir="auto"]')].map((e) => e.textContent)).toEqual(["tide-line-notes.pdf", LOOKUP_WAITING_TEXT]);
+    expect(item!.className).toBe("");
+  });
+
+  it("FR-749 (R546; R551 M5): a file whose attach the library's closing cancelled says so in one sentence, its name as the researcher's own text", async () => {
+    server.use(
+      ...libraryHandlers(),
+      http.post(url("/projects/:id/attach"), () =>
+        HttpResponse.json({ items: [{ path: "/home/r/דוח.pdf", outcome: "cancelled", reason: attachClosedSentence("דוח.pdf") }] }),
+      ),
+    );
+    renderLibrary();
+    await screen.findByText("Ethnography at Work");
+    drop(screen.getByRole("region", { name: /attach files/i }), ["/home/r/דוח.pdf"]);
+    const list = await screen.findByRole("list", { name: "Attached files" });
+    const [item] = within(list).getAllByRole("listitem");
+    expect(item!.textContent).toBe(attachClosedSentence("דוח.pdf"));
+    expect(item!.textContent).toBe("The library was closed or went offline before דוח.pdf was attached, so nothing was changed. Attach it again when the library is open.");
+    // The name is isolated as the researcher's own text; nothing else of the line is.
+    const isolated = item!.querySelectorAll('[dir="auto"]');
+    expect([...isolated].map((e) => e.textContent)).toEqual(["דוח.pdf"]);
+    expect(item!.className).toBe("ao-outcome--failed");
+  });
+
   it("links the project's review queue beside its other actions, with the count of waiting entries (Task 67)", async () => {
     const asked: Array<string | null> = [];
     server.use(
@@ -196,6 +285,45 @@ describe("Library screen", () => {
     expect(screen.queryByRole("link", { name: "Capture from the web" })).toBeNull();
   });
 
+  it("the Library screen links to Find and acquire beside Capture, under the same conditions (Task F6, R253)", async () => {
+    server.use(...libraryHandlers());
+    const view = renderLibrary();
+    const user = userEvent.setup();
+    const capture = await screen.findByRole("link", { name: "Capture from the web" });
+    const find = screen.getByRole("link", { name: "Find and acquire" });
+    expect(find.getAttribute("href")).toBe("/find?project=p1");
+    // Directly after Capture: the same element in the same row, next in the tab order.
+    expect(capture.nextElementSibling).toBe(find);
+    expect(find.tagName).toBe(capture.tagName);
+    expect(find.className).toBe(capture.className);
+    capture.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(find);
+    // The locked project p2: no link until it is unlocked.
+    await user.click(screen.getByRole("button", { name: /Clinic interviews/ }));
+    await screen.findByRole("heading", { name: /is locked/ });
+    expect(screen.queryByRole("link", { name: "Find and acquire" })).toBeNull();
+    view.unmount();
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "not-writable" };
+    server.use(...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    await screen.findByRole("link", { name: "Governance and records" });
+    expect(screen.queryByRole("link", { name: "Find and acquire" })).toBeNull();
+  });
+
+  it("a read-only library offers Transcribe everything without a transcript switched off, as its other edit buttons, with the banner saying why (R684)", async () => {
+    const ro = { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "locked-by-other-device" };
+    const m = mockBackground({ untranscribed: { p1: { count: 12, soundSeconds: 3.5 * 3600, unknownLengths: 0 } } });
+    server.use(...m.handlers, ...libraryHandlers({ current: ro }));
+    renderLibrary(ro);
+    const button = (await screen.findByRole("button", { name: "Transcribe everything without a transcript" })) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "New collection" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((await screen.findByText(/Read-only \(locked by another device\)/)).closest("[role=status]")).toBeTruthy();
+    await userEvent.click(button);
+    expect(m.count("GET /projects/p1/untranscribed")).toBe(0);
+  });
+
   it("a read-only library offers no new project", async () => {
     server.use(...libraryHandlers({ current: { libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "not-writable" } }));
     renderLibrary({ libraryId: "lib-1", name: "Thesis library", mode: "read-only", readOnlyReason: "not-writable" });
@@ -218,7 +346,8 @@ describe("Library screen", () => {
   it("the library state event's warnings appear in plain language", async () => {
     server.use(...libraryHandlers({ state: { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: { p1: ["backup-failed"] } } }));
     renderLibrary();
-    expect(await screen.findByText(/last automatic backup of Dissertation failed/)).toBeTruthy();
+    // The project's name is its own element inside the sentence (FR-158): the banner's whole text is read.
+    await waitFor(() => expect(screen.getAllByRole("status").some((el) => /last automatic backup of Dissertation failed/.test(el.textContent ?? ""))).toBe(true));
   });
 
   it("N3: when an index rebuild finishes the sources are read again, so the 'needs rebuilding' note goes", async () => {
@@ -453,10 +582,63 @@ describe("Library screen", () => {
     const field = screen.getByLabelText("New name for methods");
     await user.clear(field);
     await user.type(field, "method{Enter}");
+    await user.click(within(screen.getByRole("dialog", { name: "Rename the workspace tag methods to method?" })).getByRole("button", { name: "Rename" }));
     await waitFor(() => expect(calls).toEqual(['PATCH w1 {"name":"method"}']));
     await user.click(screen.getByRole("button", { name: "Delete workspace tag methods" }));
     await user.click(within(screen.getByRole("group", { name: "Delete workspace tag methods?" })).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(calls).toEqual(['PATCH w1 {"name":"method"}', "DELETE w1"]));
+  });
+
+  it("a workspace tag change refused because a project is locked says why in plain words, and the tags are read again (FR-165)", async () => {
+    let tagReads = 0;
+    server.use(
+      http.get(url("/projects/:id/tags"), () => {
+        tagReads++;
+        return HttpResponse.json(TAGS);
+      }),
+      http.delete(url("/workspace-tags/:tid"), () =>
+        HttpResponse.json({ error: { code: "CONFLICT", message: "Unlock every encrypted project first (Clinic interviews is locked): a workspace tag can be on sources in any project, so each one records the change." } }, { status: 409 }),
+      ),
+      ...libraryHandlers(),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+    await screen.findByText("Ethnography at Work");
+    await waitFor(() => expect(tagReads).toBe(1));
+    await user.click(screen.getByRole("button", { name: "Delete workspace tag methods" }));
+    await user.click(within(screen.getByRole("group", { name: "Delete workspace tag methods?" })).getByRole("button", { name: "Delete" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "Deleting the workspace tag could not be done. Unlock every encrypted project first (Clinic interviews is locked): a workspace tag can be on sources in any project, so each one records the change.",
+    );
+    await waitFor(() => expect(tagReads).toBe(2));
+  });
+
+  it("after a workspace tag's rename is refused, focus is on that tag's Rename button (FR-165, R468)", async () => {
+    let tagReads = 0;
+    server.use(
+      http.get(url("/projects/:id/tags"), () => {
+        tagReads++;
+        return HttpResponse.json(TAGS);
+      }),
+      http.patch(url("/workspace-tags/:tid"), () =>
+        HttpResponse.json({ error: { code: "CONFLICT", message: "Unlock every encrypted project first (Clinic interviews is locked): a workspace tag can be on sources in any project, so each one records the change." } }, { status: 409 }),
+      ),
+      ...libraryHandlers(),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+    await screen.findByText("Ethnography at Work");
+    await waitFor(() => expect(tagReads).toBe(1));
+    await user.click(screen.getByRole("button", { name: "Rename workspace tag methods" }));
+    const field = screen.getByLabelText("New name for methods");
+    await user.clear(field);
+    await user.type(field, "method{Enter}");
+    await user.click(within(screen.getByRole("dialog", { name: "Rename the workspace tag methods to method?" })).getByRole("button", { name: "Rename" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/^Renaming the workspace tag could not be done\. Unlock every encrypted project first/);
+    await waitFor(() => expect(tagReads).toBe(2));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Rename workspace tag methods" }));
   });
 
   it("Resolve… on an interrupted-change banner lists the changes and resolves one by the researcher's choice (R27)", async () => {
@@ -616,6 +798,70 @@ describe("Library screen", () => {
       expect(screen.getByText("Zebra one")).toBeTruthy();
     });
 
+    it("Load more is off between a new search and its first page, so no page is asked for at the old list's offset (FR-152)", async () => {
+      const asked: string[] = [];
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      server.use(
+        http.get(url("/projects/:id/sources"), async ({ request }) => {
+          const q = new URL(request.url).searchParams;
+          asked.push(`${q.get("text") ?? ""}@${q.get("offset") ?? "0"}`);
+          if (q.get("text") === "zebra") {
+            await released;
+            return HttpResponse.json({ total: 4, items: [row(9, "Zebra one"), row(10, "Zebra two")] });
+          }
+          return HttpResponse.json({ total: 3, items: [row(1), row(2)] });
+        }),
+        ...libraryHandlers(),
+      );
+      const user = userEvent.setup();
+      renderLibrary();
+      await screen.findByText("Source 2");
+      await user.type(screen.getByRole("searchbox", { name: "Search sources" }), "zebra");
+      await waitFor(() => expect(asked).toContain("zebra@0"));
+      const more = screen.getByRole("button", { name: "Load more sources" }) as HTMLButtonElement;
+      expect(more.disabled).toBe(true);
+      await user.click(more);
+      expect(asked.filter((a) => a.startsWith("zebra@") && a !== "zebra@0")).toEqual([]);
+      await act(async () => release());
+      expect(await screen.findByText("Zebra one")).toBeTruthy();
+      expect((screen.getByRole("button", { name: "Load more sources" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // R468 (M5): the guard inside the handler, apart from the button's `disabled` (a click on a
+    // disabled button never reaches the handler, so the handler is called here as React holds it:
+    // a click that arrives before the button is turned off, as one can in a real browser).
+    it("Load more's handler itself asks nothing between a new search and its first page (FR-152, R468)", async () => {
+      const asked: string[] = [];
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      server.use(
+        http.get(url("/projects/:id/sources"), async ({ request }) => {
+          const q = new URL(request.url).searchParams;
+          asked.push(`${q.get("text") ?? ""}@${q.get("offset") ?? "0"}`);
+          if (q.get("text") === "zebra") {
+            await released;
+            return HttpResponse.json({ total: 4, items: [row(9, "Zebra one"), row(10, "Zebra two")] });
+          }
+          return HttpResponse.json({ total: 3, items: [row(1), row(2)] });
+        }),
+        ...libraryHandlers(),
+      );
+      const user = userEvent.setup();
+      renderLibrary();
+      await screen.findByText("Source 2");
+      await user.type(screen.getByRole("searchbox", { name: "Search sources" }), "zebra");
+      await waitFor(() => expect(asked).toContain("zebra@0"));
+      const more = screen.getByRole("button", { name: "Load more sources" });
+      const propsKey = Object.keys(more).find((k) => k.startsWith("__reactProps$"))!;
+      const onClick = (more as unknown as Record<string, { onClick: () => void }>)[propsKey]!.onClick;
+      await act(async () => onClick());
+      expect(asked.filter((a) => a.startsWith("zebra@") && a !== "zebra@0")).toEqual([]);
+      await act(async () => release());
+      expect(await screen.findByText("Zebra one")).toBeTruthy();
+      expect(asked.filter((a) => a.startsWith("zebra@") && a !== "zebra@0")).toEqual([]);
+    });
+
     it("after the project was locked: no decrypted rows come back", async () => {
       slowPages();
       const user = userEvent.setup();
@@ -645,5 +891,40 @@ describe("Library screen", () => {
     const onClosed = vi.fn();
     render(<Library api={testApi()} current={CURRENT_RW as never} onClosed={onClosed} />);
     await waitFor(() => expect(onClosed).toHaveBeenCalled());
+  });
+});
+
+describe("R362 h: the library screen tells its collection and tag fields when the project is encrypted", () => {
+  const NAME_NOTE = "In an encrypted project this name can be read without the passphrase. Do not put a person's name in it.";
+  for (const encrypted of [true, false]) {
+    it(`${encrypted ? "an encrypted (unlocked) project: the note" : "a project that is not encrypted: nothing"} on the new collection's and the new tag's name`, async () => {
+      server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: [{ ...PROJECTS.projects[0], encrypted, unlocked: true }] })), ...libraryHandlers());
+      renderLibrary();
+      const user = userEvent.setup();
+      await screen.findByRole("tree", { name: "Collections" });
+      await user.click(screen.getByRole("button", { name: "New collection" }));
+      await user.click(screen.getByRole("button", { name: "New tag" }));
+      expect(screen.queryAllByText(NAME_NOTE)).toHaveLength(encrypted ? 2 : 0);
+    });
+  }
+});
+
+describe("FR-762: under strict mode (mounted, cleaned up, mounted again) the screen still reads", () => {
+  it("the list read again as the new-project dialog closes is shown", async () => {
+    server.use(...libraryHandlers());
+    render(
+      <StrictMode>
+        <Library api={testApi()} current={CURRENT_RW as never} />
+      </StrictMode>,
+    );
+    const user = userEvent.setup();
+    const nav = await screen.findByRole("navigation", { name: "Projects" });
+    await within(nav).findByRole("button", { name: /Dissertation/ });
+    const third = { id: "p3", name: "Field diary", folder: "Field diary", encrypted: false, unlocked: true, profiles: [] };
+    server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: [...PROJECTS.projects, third] })));
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    const dialog = await screen.findByRole("dialog", { name: "New project" });
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(await within(nav).findByRole("button", { name: /Field diary/ })).toBeTruthy();
   });
 });

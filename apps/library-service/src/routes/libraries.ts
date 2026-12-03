@@ -14,19 +14,31 @@ import {
   deleteOldCopy,
   executeMove,
   findLibrary,
+  freeRoomFor,
   listLibraries,
   settleDamagedRegistry,
+  suggestedLibraryFolder,
   planMove,
   reconnect,
   relinkMissing,
+  LibraryClosedError,
+  ReadOnlyLibraryError,
+  acceptMovePlan,
+  isClosed,
+  oldCopyMarkedFor,
+  staleMoveCopyAt,
   scrubPaths,
   type IntegritySample,
   type Library,
 } from "@ao/library";
+import type { LibraryFolderRoomRequest, LibraryFolderRoomResponse, LibrarySuggestedFolderResponse } from "@ao/shared";
+import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchReason, moveStoppedBeforeSwitchText, type OldFolderNotWritable } from "@ao/shared";
 import { ApiError, badRequest, errorBody, toApiError } from "../errors.js";
 import { sseFrame } from "../events.js";
+import { cheapLocationEnv } from "./watched-folders.js";
 import { ndjsonWriter, sseWriter } from "../streams.js";
-import { bodyOf, queryOf, str, strArray, type Ctx } from "./util.js";
+import { bodyAs, bodyOf, optStr, queryOf, str, strArray, type Ctx } from "./util.js";
+import { isLocalAbsolutePath } from "./local-path.js";
 
 function libraryView(ctx: Ctx): Record<string, unknown> | undefined {
   const s = ctx.state.session;
@@ -36,6 +48,12 @@ function libraryView(ctx: Ctx): Record<string, unknown> | undefined {
     name: s.lib.name,
     mode: s.lib.mode,
     ...(s.lib.readOnlyReason ? { readOnlyReason: s.lib.readOnlyReason } : {}),
+    // FR-755 (R578 (2)): the old copy of a move that has not finished: where to open the library to finish it.
+    ...(s.lib.movedTo?.unfinished ? { moveUnfinishedTo: s.lib.movedTo.newRoot } : {}),
+    // R590 N5: and where the move's journal at the new place is damaged, that the app cannot finish it.
+    ...(s.lib.movedTo?.unfinished && s.lib.movedTo.journalDamaged ? { moveCannotFinish: true } : {}),
+    // FR-068 (R607 c): the copy of a move that stopped before its old copy was marked: where the library still is.
+    ...(s.lib.staleMoveOf ? { staleMoveOf: s.lib.staleMoveOf } : {}),
     // Only the holding device's name (R118): never its id, process or a user name.
     ...(s.lib.lockedBy ? { lockedBy: s.lib.lockedBy } : {}),
     // Being rebuilt, failed, or not writable (read-only): absent when the index is ready (D8).
@@ -59,16 +77,34 @@ function ndjson(reply: FastifyReply): (value: unknown) => Promise<void> {
 
 const ndjsonError = (ctx: Ctx, err: unknown) => errorBody(toApiError(err), ctx.state.roots);
 
-const isAbsolute = (p: string) => /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(p);
+/**
+ * R612 m-A: a write refused for want of space or permission, by its code or one it wraps, grouped as the move's other
+ * failures are (state.ts, notFinishedKind): ENOSPC, EDQUOT a full disk; EACCES, EPERM refused permission; EROFS a disk
+ * that can only be read. Undefined for any other cause.
+ */
+function oldFolderNotWritable(err: unknown): OldFolderNotWritable | undefined {
+  for (let e: unknown = err, depth = 0; e && typeof e === "object" && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (code === "ENOSPC" || code === "EDQUOT") return "disk-full";
+    if (code === "EACCES" || code === "EPERM") return "permission";
+    if (code === "EROFS") return "read-only-disk";
+  }
+  return undefined;
+}
+
 function absPath(o: Record<string, unknown>, key: string): string {
   const p = str(o, key, 4096);
-  if (!isAbsolute(p) || p.includes("\0")) throw badRequest(`"${key}" must be an absolute path.`);
+  if (!isLocalAbsolutePath(p)) throw badRequest(`"${key}" must be an absolute path.`);
   return p;
 }
 
 /** A rebuild the researcher asked for, stopped because the library was closed or moved meanwhile (M4). */
 const stoppedByClose = () =>
   new ApiError(409, "CONFLICT", "The rebuild stopped because the library was closed or moved. Open the library and choose \"Rebuild library from folder\" again if it is still needed.");
+
+/** The integrity check, ended because the library was closed or moved while it confirmed its findings (R491 C b). */
+const checkStoppedByClose = () =>
+  new ApiError(409, "CONFLICT", "The check was stopped because the library was closed or moved. Open the library again and run the check again.");
 
 export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   const { state } = ctx;
@@ -108,6 +144,20 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     return libraryView(ctx);
   });
 
+  // R447: for "Choose a library", shown before any library is open. The folder to offer for a new library (nothing is
+  // created; only whether the few candidate folders in the home folder exist and are empty is read), and the free room on
+  // the disk under a folder the researcher has typed or picked (the path in the body; only the room is read).
+  app.get("/libraries/suggested-folder", async (): Promise<LibrarySuggestedFolderResponse> => {
+    const folder = await suggestedLibraryFolder(cheapLocationEnv()).catch(() => undefined);
+    return folder ? { folder } : {};
+  });
+
+  app.post("/libraries/folder-room", async (req): Promise<LibraryFolderRoomResponse> => {
+    const path = absPath(bodyAs<LibraryFolderRoomRequest>(req), "path");
+    const freeBytes = await freeRoomFor(path);
+    return freeBytes === undefined ? {} : { freeBytes };
+  });
+
   app.post("/libraries/open", async (req) => {
     const path = absPath(bodyOf(req), "path");
     state.roots.add(path);
@@ -128,7 +178,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   app.post("/libraries/locate", async (req: FastifyRequest, reply: FastifyReply) => {
     const b = bodyOf(req);
     const libraryId = str(b, "libraryId", 64);
-    const given = b.roots === undefined ? undefined : strArray(b, "roots", { max: 50 }).map((r) => (isAbsolute(r) ? r : (() => { throw badRequest('"roots" must be absolute paths.'); })()));
+    const given = b.roots === undefined ? undefined : strArray(b, "roots", { max: 50 }).map((r) => (isLocalAbsolutePath(r) ? r : (() => { throw badRequest('"roots" must be absolute paths.'); })()));
     let roots = given;
     if (!roots) {
       const known = (await listLibraries(state.deps).catch(() => [])).find((e) => e.libraryId === libraryId);
@@ -153,7 +203,10 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     state.roots.add(path);
     await state.closeLibrary();
     if (state.shuttingDown) throw new ApiError(503, "UNAVAILABLE", "The library service is shutting down.");
+    // FR-755 (R578): this computer's own unfinished move into this folder is finished first.
+    const note = await state.finishUnfinishedMove(path);
     const r = await reconnect(path, libraryId, state.deps, { tz: state.tz, onLockLost: () => state.publishState() });
+    if (note) state.noteOpening(r.library, note);
     await state.adopt(r.library);
     return {
       ...libraryView(ctx),
@@ -182,21 +235,123 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   // the new copy. Nothing writes to the library meanwhile (R99 I5): imports are paused (the move is
   // refused if one cannot be), watches, queues and the backup scheduler stopped; afterwards they
   // start on the library now open, and the paused imports resume there.
-  app.post("/libraries/move", async (req: FastifyRequest, reply: FastifyReply) => {
+  //
+  // A move is marked as ASKED FOR at the earliest point of its request (R399 b): this route's own
+  // onRequest hook, which runs right after the global one (host, origin and token checks: nothing
+  // that has not passed them may change what move/status says) and before the body is read or
+  // anything waits. Fastify has no earlier per-route point. The mark ends when the handler ends
+  // (the move ran or was refused); a request refused before its handler (its body unreadable, the
+  // global 409) ends it when its answer is sent or the connection closes.
+  const asked = new Map<FastifyRequest, { handling: boolean }>();
+  const endAsked = (req: FastifyRequest) => {
+    if (asked.delete(req)) state.movesAsked--;
+  };
+  /** The destination and the screen's attempt id of a move request, when its body carries both. */
+  const askedFor = (req: FastifyRequest): { dest: string; attempt: string } | undefined => {
+    const b = req.body as Record<string, unknown> | null | undefined;
+    if (!b || typeof b !== "object" || typeof b.dest !== "string" || typeof b.attempt !== "string") return undefined;
+    if (!b.attempt || b.attempt.length > 64) return undefined;
+    return { dest: b.dest, attempt: b.attempt };
+  };
+  /** A move refused after it was marked keeps its reason under its attempt, as executeMove's failures are (R399 c). */
+  const recordRefusal = (req: FastifyRequest, error: { code: string; message: string; reason?: string }) => {
+    const a = askedFor(req);
+    if (a) state.recordMoveFailure({ newRoot: a.dest, attempt: a.attempt, error });
+  };
+  app.post(
+    "/libraries/move",
+    {
+      onRequest: async (req: FastifyRequest, reply: FastifyReply) => {
+        const mark = { handling: false };
+        asked.set(req, mark);
+        state.movesAsked++;
+        reply.raw.once("close", () => {
+          if (!mark.handling) endAsked(req);
+        });
+      },
+      // A refusal answered before the handler ran (the global 409 while another move runs, a body
+      // that could not be read): recorded before its answer goes out, so the mark never ends first.
+      onSend: async (req: FastifyRequest, reply: FastifyReply, payload: unknown) => {
+        if (asked.get(req)?.handling === false && reply.statusCode >= 400 && typeof payload === "string") {
+          try {
+            const body = JSON.parse(payload) as { error?: { code: string; message: string; reason?: string } };
+            if (body.error) recordRefusal(req, body.error);
+          } catch {
+            // not an error body: nothing to keep
+          }
+        }
+        return payload;
+      },
+    },
+    async (req: FastifyRequest, reply: FastifyReply) => {
+      const mark = asked.get(req);
+      if (mark) mark.handling = true;
+      let finished = false;
+      try {
+        await runMove(req, reply, () => (finished = true));
+      } catch (err) {
+        // Refused or failed before the move finished: its reason is kept before the mark ends.
+        if (!finished) recordRefusal(req, errorBody(toApiError(err), state.roots).error);
+        throw err;
+      } finally {
+        endAsked(req);
+      }
+    },
+  );
+  const runMove = async (req: FastifyRequest, reply: FastifyReply, onFinished: () => void) => {
     if (state.moving) throw new ApiError(409, "CONFLICT", "A move of this library is already running.");
     const s = state.requireWritable();
     const b = bodyOf(req);
     const dest = absPath(b, "dest");
     const excludeProjectIds = strArray(b, "excludeProjectIds", { optional: true, max: 10_000, itemMax: 64 });
-    // From here every change is refused (503 MOVE_IN_PROGRESS) and background work waits (R102 N2).
+    // The screen's own id for this request: a failure is kept under it, so that a screen that lost
+    // its connection can tell its own move's failure from an earlier one (R379).
+    const attempt = optStr(b, "attempt", 64) ?? null;
+    // From here every change is refused (503 MOVE_IN_PROGRESS, R102 N2); background work waits once the plan is
+    // accepted and the move starts stopping work for itself (planningMove, R513 M1).
+    // An earlier failure is kept until this move has its own outcome (R399 c).
     state.moving = true;
+    state.planningMove = true;
     try {
       // Changes already being made finish first (this request is one of the in-flight ones, R106 I1).
       for (let waited = 0; state.inFlightMutating() > 1; waited += 25) {
         if (waited >= 60_000) throw new ApiError(409, "CONFLICT", "Some changes are still being made. Try the move again in a moment.");
         await new Promise((r) => setTimeout(r, 25));
       }
-      const paused = await state.quiesce(s); // 409 before the stream starts when work cannot pause
+      const moveOpts = { deps: state.deps, excludeProjectIds, sourceRepo: s.repo, tz: state.tz };
+      // R503 l (FR-733): the move accepts its own plan BEFORE anything is stopped for it, a running transcription
+      // included: a move refused at its plan (a destination that is not empty, a project whose rules forbid the place…)
+      // leaves every piece of work as it was, and is answered as executeMove's refusals are (a line of the stream, kept as
+      // the last failed move). executeMove takes its plan again after the stop below, so what the work changed meanwhile
+      // (a transcription that finished and stored its transcript) is what is copied. Planning twice walks the library once
+      // more: one to two seconds for 50,000 files on a local disk, more on a network disk — accepted (R513 M3), since a
+      // move of that size takes minutes and the second plan is what keeps the copy list true after the stop.
+      try {
+        await ctx.beforeMovePlan?.();
+        await acceptMovePlan(s.lib, dest, { ...moveOpts, env: await defaultLocationEnv() });
+      } catch (err) {
+        state.moving = false;
+        state.roots.add(dest);
+        const write = ndjson(reply);
+        const body = ndjsonError(ctx, err);
+        state.recordMoveFailure({ newRoot: dest, attempt, error: body.error });
+        await write(body);
+        reply.raw.end();
+        return;
+      }
+      await ctx.afterMovePlan?.();
+      // R513 M1: accepted — from here no background work starts until the move ends (nothing was skipped before).
+      state.planningMove = false;
+      let paused: Awaited<ReturnType<typeof state.quiesce>>;
+      try {
+        paused = await state.quiesce(s); // 409 before the stream starts when work cannot pause
+      } catch (err) {
+        // Refused before anything was copied: a transcription the move stopped (FR-385) runs again
+        // now, in the library still open, rather than at its next open.
+        state.moving = false;
+        state.resumeStoppedTranscriptions(s);
+        throw err;
+      }
       state.roots.add(dest);
       // Lines are dropped once the client is gone: the move itself always runs to its end (R102 N1).
       const write = ndjson(reply);
@@ -205,15 +360,33 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       try {
         await ctx.beforeExecuteMove?.();
         moved = await executeMove(s.lib, dest, {
-          deps: state.deps,
+          ...moveOpts,
           env: await defaultLocationEnv(),
-          excludeProjectIds,
-          sourceRepo: s.repo,
           ...(s.index ? { index: s.index } : {}),
-          tz: state.tz,
           onProgress: (p) => write({ progress: p }),
         });
       } catch (err) {
+        // FR-755 (R573, R578): failed once the old copy was marked as moved or closed (a later step of the switch: the
+        // journal's write at the destination, the record's marking, the journal's removal). The old library cannot carry
+        // on: it is closed in the service, as by "Close library", and opening the library at its new place finishes the
+        // move. What the move paused waits there, as after a move whose new place could not be opened.
+        // Marked: from the journal's record of the steps done, or what the old copy shows — its top's mark, or for a split
+        // any moved project's mark (R583 I1).
+        if (state.session === s && (isClosed(s.lib) || (await oldCopyMarkedFor(dest, oldRoot, state.deps)))) {
+          state.resumeWhenOpened(dest, paused, oldRoot);
+          await state.closeLibrary();
+          state.moving = false;
+          state.opts.log.warn({ err: state.describe(err) }, "the move did not finish after the old copy was closed");
+          const split = (excludeProjectIds?.length ?? 0) > 0;
+          const body = errorBody(
+            split ? new ApiError(503, "UNAVAILABLE", moveNotFinishedSplitText(), MOVE_NOT_FINISHED_SPLIT_REASON) : new ApiError(503, "UNAVAILABLE", moveNotFinishedText(), MOVE_NOT_FINISHED_REASON),
+            state.roots,
+          );
+          state.recordMoveFailure({ newRoot: dest, attempt, error: body.error });
+          await write(body);
+          reply.raw.end();
+          return;
+        }
         // Not moved: the old library carries on as before.
         state.moving = false;
         if (state.session === s) {
@@ -221,12 +394,28 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
           state.resumeBatches(paused);
           state.restartStoppedWork();
         }
-        await write(ndjsonError(ctx, err));
+        // FR-068 (R607 d): stopped after its switch began and before any mark of it (the switching journal at the new
+        // place, this computer's record of it, the old place unmarked and still this library): the library was not
+        // switched, and the copy there is not used; a move into that folder is refused from now on. Said in its own
+        // sentence (no path: it is recorded), in place of the failure's own words.
+        // R612 m-A: in that state the step that failed is the mark's write into the old folder (nothing else is written
+        // between the switching journal and the mark); for want of space or permission there, the sentence names that
+        // cause, since another folder would only meet the same failure.
+        const stopped = await staleMoveCopyAt(state.deps, dest, s.lib.id).catch(() => undefined);
+        const cause = stopped ? oldFolderNotWritable(err) : undefined;
+        const body = stopped
+          ? errorBody(new ApiError(409, "CONFLICT", moveStoppedBeforeSwitchText(undefined, cause), moveStoppedBeforeSwitchReason(cause)), state.roots)
+          : ndjsonError(ctx, err);
+        state.recordMoveFailure({ newRoot: dest, attempt, error: body.error });
+        await write(body);
         reply.raw.end();
         return;
       }
       const r = moved;
-      const pending = state.recordMove({ oldRoot, newRoot: r.newRoot, confirmToken: r.confirmToken });
+      const warnings = r.warnings.map((w) => scrubPaths(w, state.roots));
+      const pending = state.recordMove({ oldRoot, newRoot: r.newRoot, confirmToken: r.confirmToken, warnings });
+      state.forgetMoveFailure();
+      onFinished();
       // The library now lives at the destination (the move closed the old copy): open it there, retrying once.
       // If it still cannot be opened, what was paused resumes once it is (R106).
       state.resumeWhenOpened(r.newRoot, paused, oldRoot);
@@ -253,18 +442,23 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       await state.adopt(lib);
       await write({
         done: true,
-        result: { newRoot: r.newRoot, confirmToken: r.confirmToken, expiresAt: pending.expiresAt, fileCount: r.fileCount, totalBytes: r.totalBytes, filesCopied: r.filesCopied, projectsMovedAway: r.projectsMovedAway, warnings: r.warnings.map((w) => scrubPaths(w, state.roots)) },
+        result: { newRoot: r.newRoot, confirmToken: r.confirmToken, expiresAt: pending.expiresAt, fileCount: r.fileCount, totalBytes: r.totalBytes, filesCopied: r.filesCopied, projectsMovedAway: r.projectsMovedAway, warnings },
       });
       reply.raw.end();
     } finally {
       state.moving = false;
+      state.planningMove = false;
+      state.transcriptionList.afterMove(); // what was kicked during the move starts now (R692 M9)
     }
-  });
+  };
 
-  // The last move's token (single use, 15 minutes), e.g. after the move's stream was cut off.
+  // What is true of the moves, for a screen whose connection to its move was lost (R379): whether
+  // one is running now (or was asked for and has not yet ended or been refused, R399 b); the last finished move's token (single use, 15 minutes); the last move that
+  // stopped with an error (15 minutes, or until the next move starts).
   app.get("/libraries/move/status", async () => {
     const m = state.pendingMove();
-    return { pending: m ?? null };
+    const f = state.failedMove();
+    return { pending: m ?? null, running: state.moving || state.movesAsked > 0, failed: f ? { newRoot: f.newRoot, attempt: f.attempt, error: f.error } : null };
   });
 
   app.post("/libraries/move/delete-old", async (req) => {
@@ -282,7 +476,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     return { ...r, warnings: r.warnings.map((w) => scrubPaths(w, state.roots)) };
   });
 
-  app.get("/libraries/integrity", async (req) => {
+  app.get("/libraries/integrity", async (req, reply) => {
     const s = state.requireSession();
     const q = queryOf(req).sample;
     let sample: IntegritySample = 0.05;
@@ -292,13 +486,46 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       if (!(n > 0 && n <= 1)) throw badRequest('"sample" must be a fraction above 0 and at most 1, or "full".');
       sample = n;
     }
-    const report = await checkIntegrity(s.lib, sample, { keyRing: s.ring });
-    const projectWarnings = await state.projectWarnings(s);
-    return {
-      report: { ...report, errors: report.errors.map((e) => ({ path: e.path, message: scrubPaths(e.message, state.roots) })) },
-      integrityWarnings: state.integrityWarnings(s),
-      projectWarnings,
+    const check = async (more: { signal?: AbortSignal; onProgress?: (checked: number, total: number) => void } = {}) => {
+      // A finding is read again in the write queue's turn: a change in progress is not reported (FR-420).
+      let report: Awaited<ReturnType<typeof checkIntegrity>>;
+      try {
+        report = await checkIntegrity(s.lib, sample, { keyRing: s.ring, confirm: state.writeQueueTurn(s), ...more });
+      } catch (err) {
+        // Ended by a close or a move (its session is gone or replaced): said as such; a library that really is open
+        // read-only keeps its own answer (R491 C b).
+        // FR-749: a closed library's write queue refuses the turn with LibraryClosedError (R546 1).
+        if ((err instanceof ReadOnlyLibraryError || err instanceof LibraryClosedError) && state.session !== s) throw checkStoppedByClose();
+        throw err;
+      }
+      const projectWarnings = await state.projectWarnings(s);
+      return {
+        report: { ...report, errors: report.errors.map((e) => ({ path: e.path, message: scrubPaths(e.message, state.roots) })) },
+        integrityWarnings: state.integrityWarnings(s),
+        projectWarnings,
+      };
     };
+    // R641 D3: asked for NDJSON (the missing-files screen), the check says how far it is — `{progress:{checked,total}}`
+    // at the start, at most every 250 ms and at the end — then `{result}` (the plain answer) or `{error}`. A client
+    // that goes away aborts it (it only reads, so nothing is left behind). No time limit (R601). Every other caller
+    // gets the plain answer, unchanged.
+    if (!String(req.headers.accept ?? "").includes("application/x-ndjson")) return check();
+    const ac = new AbortController();
+    const write = ndjson(reply);
+    reply.raw.on("close", () => ac.abort());
+    let last = 0;
+    const onProgress = (checked: number, total: number) => {
+      const now = Date.now();
+      if (checked !== 0 && checked !== total && now - last < 250) return;
+      last = now;
+      void write({ progress: { checked, total } }).catch(() => {});
+    };
+    try {
+      await write({ result: await check({ signal: ac.signal, onProgress }) });
+    } catch (err) {
+      if (!ac.signal.aborted) await write(ndjsonError(ctx, err)).catch(() => {});
+    }
+    reply.raw.end();
   });
 
   // ---- interrupted changes recovery could not settle (R27): listed, and resolved by the researcher's choice ----
@@ -306,8 +533,21 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const s = state.requireSession();
     const names = new Map(s.repo.listProjects().map((p) => [p.id, p.name]));
     const list = await s.repo.pendingWrites();
+    /** The source's title, where it can be read (a locked project's titles cannot: then none). */
+    const titleOf = async (projectId: string, sourceId: string | undefined): Promise<string | undefined> => {
+      if (!sourceId) return undefined;
+      const sf = await s.repo.getSource(projectId, sourceId).catch(() => null);
+      return sf?.source.title.variants[0]?.value;
+    };
+    const lostOf = async (p: (typeof list)[number]) =>
+      Promise.all(
+        (p.lost ?? []).map(async (l) => {
+          const source = await titleOf(p.projectId, l.sourceId);
+          return { path: l.path, now: l.now, ...(source !== undefined ? { source } : {}) };
+        }),
+      );
     return {
-      pendingWrites: list.map((p) => ({
+      pendingWrites: await Promise.all(list.map(async (p) => ({
         txn: p.txn,
         projectId: p.projectId,
         project: p.projectId === "*" ? "library" : (names.get(p.projectId) ?? "a project"),
@@ -316,8 +556,33 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         canRollBack: p.canRollBack,
         steps: p.steps,
         ...(p.detail ? { detail: scrubPaths(p.detail, state.roots) } : {}),
-      })),
+        // FR-736: what keeps its undo from completing, with the library-relative path (R503 d: shown in this list only).
+        ...(p.rollback ? { rollback: p.rollback, causes: (p.causes ?? []).map((c) => ({ kind: c.kind, path: c.path, ...(c.somethingThere ? { somethingThere: true } : {}), ...(c.copyUnread ? { copyUnread: true } : {}) })) } : {}),
+        // R509: it can be closed as it is; what that leaves lost, where, and what is there now.
+        canClose: p.canClose,
+        ...(p.canClose ? { lost: await lostOf(p) } : {}),
+      }))),
     };
+  });
+
+  // R509 (FR-736): an interrupted change whose undo can never complete, closed as it is by the researcher's choice. The
+  // app's own token only (the extension's reaches none of these routes); named with the project the screen showed.
+  app.post("/libraries/pending-writes/:txn/close", async (req) => {
+    const s = state.requireWritable();
+    const txn = (req.params as { txn?: string }).txn ?? "";
+    const projectId = str(bodyOf(req), "projectId", 64);
+    let r: Awaited<ReturnType<typeof s.repo.closePendingWrite>>;
+    try {
+      r = await s.repo.closePendingWrite(txn, projectId);
+    } catch (err) {
+      // R528 I2: a refused attempt changed the warnings too (they follow the latest attempt): the banner says what the list says.
+      state.publishState();
+      throw err;
+    }
+    // The index was built with the change half there: rebuilt in the background, as after a roll-back.
+    state.startIndexRebuild(s, true);
+    state.publishState();
+    return r;
   });
 
   app.post("/libraries/pending-writes/:txn/resolve", async (req) => {
@@ -325,11 +590,28 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     const txn = (req.params as { txn?: string }).txn ?? "";
     const choice = str(bodyOf(req), "choice", 16);
     if (choice !== "roll-back" && choice !== "keep") throw badRequest('"choice" must be "roll-back" or "keep".');
-    const r = await s.repo.resolvePendingWrite(txn, choice);
+    let r: Awaited<ReturnType<typeof s.repo.resolvePendingWrite>>;
+    try {
+      r = await s.repo.resolvePendingWrite(txn, choice);
+    } catch (err) {
+      // R528 I2: a refused attempt changed the warnings too (they follow the latest attempt): the banner says what the list says.
+      state.publishState();
+      throw err;
+    }
     // The index was built with the change half there (or, kept, without it): rebuild it in the background.
     state.startIndexRebuild(s, true);
     state.publishState();
     return r;
+  });
+
+  // FR-729: a warning recovery raised, kept with the library until the researcher dismisses it; dismissed for good. Not
+  // in a read-only library (it writes nothing there).
+  app.post("/libraries/recovery-warnings/:id/dismiss", async (req) => {
+    const s = state.requireWritable();
+    const id = (req.params as { id?: string }).id ?? "";
+    await s.repo.dismissRecoveryWarning(id);
+    state.publishState();
+    return { dismissed: true };
   });
 
   app.post("/libraries/relink", async (req) => {

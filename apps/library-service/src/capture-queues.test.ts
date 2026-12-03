@@ -4,11 +4,11 @@
  * queue's items, for the desktop app only (R96, R116); a second capture of an address still waiting
  * or being captured in the same project is refused in plain words.
  */
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { WorkerJobError, WorkerToolError, deviceDeps, type Deps, type JobResult, type WorkerClient, type WorkerJob } from "@ao/library";
 import type { CaptureQueueDetail, CaptureQueueListResponse } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
@@ -175,7 +175,9 @@ describe("GET /projects/:id/captures and /captures/:queueId", () => {
     expect(d.finished).toBe(true);
     expect(d.urls).toBeUndefined();
     expect(d.report).toBeDefined();
-    expect(d.report!.status).toBe("failed");
+    // A profile run is a download run now (whole channels, Task 5): a missing tool pauses it, naming the tool,
+    // rather than failing it (Review Focus 3); Resume downloads takes it up once the tool is installed.
+    expect(d.report!.status).toBe("paused-tool");
     expect(d.report).toMatchObject({ errorCode: "TOOL_NOT_INSTALLED", tool: "video-downloader" });
     expect(typeof d.report!.reason).toBe("string");
     expect(d.report).not.toHaveProperty("items");
@@ -193,6 +195,23 @@ describe("GET /projects/:id/captures and /captures/:queueId", () => {
     expect(list.queues.map((q) => [q.queueId, q.startedBy])).toEqual([[r.json.queueId, "extension"]]);
     worker.release();
     await svc.state.idle();
+  });
+
+  it("a link whose handle cannot be decoded is refused like any unrecognised link, never 500 (R379, WB1 I4)", async () => {
+    const worker = gatedWorker();
+    await start({ worker, autoStartWorker: false });
+    await openLibrary();
+    const pid = await project();
+    const ext = await extensionToken();
+    const send = (urls: string[]) => call({ method: "POST", url: "/capture/browser/links", noAuth: true, headers: { authorization: `Bearer ${ext}`, origin: EXT }, body: { projectId: pid, urls } });
+    const unrecognised = await send(["https://www.tiktok.com/@someone/followers"]);
+    expect(unrecognised.status).toBe(400);
+    for (const u of ["https://www.tiktok.com/@%ZZ", "https://www.youtube.com/@%E0%A4%A", "https://www.tiktok.com/@%ZZ/video/123"]) {
+      const r = await send([u]);
+      expect(r.status, u).toBe(400);
+      expect(r.json.error, u).toEqual(unrecognised.json.error);
+    }
+    expect(worker.calls).toHaveLength(0);
   });
 
   describe("refusals", () => {
@@ -413,9 +432,9 @@ describe("a locked project (Task 63 fix round 1: I1, I2; R30, R50, R142)", () =>
     expect(mine.at(-1)?.data).toMatchObject({ finished: true });
     expect(mine.at(-1)?.data.error).toMatch(/^ProjectLockedError/);
     expect(svc.state.captureQueues.detail(plain, plainQueue)).toMatchObject({ finished: true, done: 1 });
-    // After the unlock the screen reads what the service has: nothing of before.
+    // After the unlock the screen reads what the service has: nothing of before, but the count of the links it cut.
     expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
-    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [] });
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [], cutByLock: 3 }); // only the count of the links it cut (R464 b)
   });
 
   it("I2: a finished queue of a project is forgotten when the project is locked", async () => {
@@ -451,9 +470,9 @@ describe("a locked project (Task 63 fix round 1: I1, I2; R30, R50, R142)", () =>
 });
 
 describe("a lock ends a project's running captures for good (fix round 2: I3, R116)", () => {
-  async function running(encrypted = true): Promise<{ pid: string; queueId: string; worker: ReturnType<typeof gatedWorker>; events: Array<{ type: string; data: any }> }> {
+  async function running(encrypted = true, over: Partial<ServiceOptions> = {}): Promise<{ pid: string; queueId: string; worker: ReturnType<typeof gatedWorker>; events: Array<{ type: string; data: any }> }> {
     const worker = gatedWorker();
-    await start({ worker, autoStartWorker: false });
+    await start({ worker, autoStartWorker: false, ...over });
     await openLibrary();
     const pid = await project(encrypted ? "Secret" : "Plain", encrypted);
     const events: Array<{ type: string; data: any }> = [];
@@ -475,7 +494,7 @@ describe("a lock ends a project's running captures for good (fix round 2: I3, R1
     expect(again.status).toBe(409);
     expect(again.json.error).toMatchObject({ code: "CONFLICT", reason: "CAPTURE_STOPPING" });
     expect(again.json.error.message).not.toMatch(/https?:/);
-    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [] });
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [], cutByLock: 3 }); // only the count of the links it cut (R464 b)
     worker.release();
     await svc.state.idle();
     // Only the download in flight at the lock ran; nothing of the queue was published after its end.
@@ -485,7 +504,7 @@ describe("a lock ends a project's running captures for good (fix round 2: I3, R1
     expect(mine[0]!.data).toMatchObject({ finished: true });
     expect(mine[0]!.data.error).toMatch(/^ProjectLockedError/);
     expect(svc.state.captureQueue(queueId)).toBeUndefined();
-    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [] });
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [], cutByLock: 3 });
     // Now a new capture of the same address is accepted, and visible.
     const fresh = await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: [YT] } });
     expect(fresh.status).toBe(200);
@@ -597,23 +616,73 @@ describe("a lock ends a project's running captures for good (fix round 2: I3, R1
     await svc.state.idle();
   });
 
-  it("a move ends an encrypted project's queue; it is not continued on the moved library", async () => {
-    const { pid, queueId, worker, events } = await running();
-    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
-    worker.release();
-    const moved = await moving;
+  it("a move ends an encrypted project's queue; it is not continued on the moved library (R534 b: nothing of it begins after the move's stop)", async () => {
+    // Since FR-733 (R503 l, R513 M1) a queue may go on while the move's plan is taken; what must hold is that nothing of it
+    // begins after the move stops running work, nothing of it reports during the copy, and it is ended, not carried on.
+    // The first link is held so that it is still downloading when the plan is accepted and when the stop reaches it.
+    let atPlan: number | undefined;
+    let atStop: number | undefined;
+    let atCopy: number | undefined;
+    const mine = () => events.filter((e) => e.type === "capture.progress" && e.data.queueId === queueId);
+    const { pid, queueId, worker, events } = await running(true, {
+      afterMovePlan: async () => void (atPlan = worker.calls.length),
+      beforeExecuteMove: async () => void (atCopy = mine().length),
+    });
+    // The stop: the move's drain marks running work to stop before it returns; the held download is let go only then.
+    const drain = svc.state.drainWork.bind(svc.state);
+    const spy = vi.spyOn(svc.state, "drainWork").mockImplementation((ms, which) => {
+      const drained = drain(ms, which);
+      if (atStop === undefined) {
+        atStop = worker.calls.length;
+        worker.release();
+      }
+      return drained;
+    });
+    onTestFinished(() => spy.mockRestore());
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
     expect(moved.body).toContain('"done":true');
+    // The first link was still downloading when the plan was accepted and when the stop came.
+    expect(atPlan).toBe(1);
+    expect(atStop).toBe(1);
+    expect(atCopy).toBeDefined();
+    // During the copy and the switch nothing of the queue reported but its end at the close.
+    expect(mine().slice(atCopy).map((e) => e.data.error)).toEqual([expect.stringMatching(/^LibraryClosedError/)]);
     expect((await unlock(pid)).status).toBe(200);
     await svc.state.idle();
+    // No download began after the stop, and none on the moved library.
+    expect(worker.calls).toHaveLength(atStop!);
     expect(worker.calls).toHaveLength(1);
-    const mine = events.filter((e) => e.type === "capture.progress" && e.data.queueId === queueId);
-    // At most the link that was downloading when the move began reports its outcome (before the close).
-    expect(mine.filter((e) => e.data.outcome).length).toBeLessThanOrEqual(1);
-    expect(mine.at(-1)!.data.error).toMatch(/^LibraryClosedError/);
+    // At most the link that was downloading when the move stopped work reports its outcome (before the close).
+    expect(mine().filter((e) => e.data.outcome).length).toBeLessThanOrEqual(1);
+    expect(mine().at(-1)!.data.error).toMatch(/^LibraryClosedError/);
     expect(svc.state.captureQueue(queueId)).toBeUndefined();
     expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [] });
     expect((await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: [YT2] } })).status).toBe(200);
     await svc.state.idle();
+  });
+
+  it("R503 l (FR-733): a move refused at its plan stops nothing: an encrypted project's queue captures its remaining links in the library still open", async () => {
+    let planned = false;
+    const { pid, queueId, worker, events } = await running(true, { afterMovePlan: async () => void (planned = true) });
+    const drain = vi.spyOn(svc.state, "drainWork");
+    onTestFinished(() => drain.mockRestore());
+    // A destination that already holds someone else's file: the move is refused at its plan.
+    const dest = join(tmp, "Full");
+    await mkdir(dest, { recursive: true });
+    await writeFile(join(dest, "notes.txt"), "someone else's file");
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest } });
+    expect(JSON.parse(refused.body.trim().split("\n").at(-1)!)).toHaveProperty("error");
+    expect(refused.body).not.toContain('"done":true');
+    expect(planned).toBe(false);
+    // Nothing was stopped: the queue is still running, its first link still downloading.
+    expect(drain).not.toHaveBeenCalled();
+    expect(svc.state.captureQueues.detail(pid, queueId)).toMatchObject({ finished: false });
+    worker.release();
+    await svc.state.idle();
+    expect(worker.calls).toHaveLength(3);
+    expect(svc.state.captureQueues.detail(pid, queueId)).toMatchObject({ finished: true, done: 3 });
+    expect(events.filter((e) => e.type === "capture.progress" && e.data.queueId === queueId && e.data.error)).toHaveLength(0);
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Lib"));
   });
 
   it("N5: the lock asks the in-flight download to stop; the project's captures are accepted again without waiting for it; nothing of it is published", async () => {
@@ -662,5 +731,86 @@ describe("a lock ends a project's running captures for good (fix round 2: I3, R1
     expect(r.json.error.message).not.toMatch(/locked/);
     worker.release();
     await svc.state.idle();
+  });
+});
+
+describe("what a lock cut from a project's capture queue: only its COUNT is kept, to remind after the unlock (FR-370, FR-371; R464 b)", () => {
+  const ACK = (pid: string) => `/projects/${pid}/captures/cut-by-lock/acknowledge`;
+  const ADDRESSES = [YT, YT2, IG];
+  /** Every address of the cut queue, and the part of each that names the post (without the site). */
+  const held = (text: string) => ADDRESSES.some((u) => text.includes(u) || text.includes(new URL(u).pathname + new URL(u).search));
+
+  it("after the lock no address of the cut links is held anywhere the service can reach; the count is told only after the unlock, until 'Got it'", async () => {
+    const worker = gatedWorker();
+    let logs = "";
+    await start({ worker, autoStartWorker: false, logStream: new Writable({ write: (c, _e, cb) => ((logs += c.toString()), cb()) }) });
+    await openLibrary();
+    const pid = await project("Secret", true);
+    const events: Array<{ type: string; data: any }> = [];
+    const q = await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: ADDRESSES } });
+    expect(q.status, q.body).toBe(200);
+    const queueId = q.json.queueId as string;
+    await until(() => worker.calls.length > 0);
+    svc.state.events.subscribe((e) => events.push(e));
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+
+    // The count's record is a number, and the queue's what remains holds counters only.
+    expect(svc.state.capturesCutByLock(pid)).toBe(3);
+    const reachable = () => [JSON.stringify(svc.state.captureQueue(queueId) ?? null), JSON.stringify(svc.state.captureQueues.list(pid)), JSON.stringify(svc.state.capturesCutByLock(pid)), JSON.stringify(events), logs];
+    for (const text of reachable()) expect(held(text), text.slice(0, 300)).toBe(false);
+
+    // While the project is locked the count is not told: the queues' route refuses as it did, and so does the acknowledgement.
+    const whileLocked = await call({ url: `/projects/${pid}/captures` });
+    expect(whileLocked.status).toBe(423);
+    expect(whileLocked.body).not.toMatch(/cut|3/i);
+    expect((await call({ method: "POST", url: ACK(pid) })).status).toBe(423);
+    expect(svc.state.capturesCutByLock(pid)).toBe(3);
+
+    // The download in flight returns; still nothing of the addresses, an error included.
+    worker.release();
+    await svc.state.idle();
+    for (const text of reachable()) expect(held(text), text.slice(0, 300)).toBe(false);
+
+    // After the unlock the capture state the screen reads carries the count.
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [], cutByLock: 3 });
+
+    // The acknowledgement is the desktop app's own: the extension's token does not reach it.
+    const ext = await extensionToken();
+    const fromExt = await call({ method: "POST", url: ACK(pid), noAuth: true, headers: { authorization: `Bearer ${ext}`, origin: EXT } });
+    expect(fromExt.status).toBe(403);
+    expect((await call({ method: "POST", url: ACK(pid), noAuth: true })).status).toBe(401);
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [], cutByLock: 3 });
+
+    // "Got it": the count is gone, and another lock with nothing running brings nothing back.
+    expect((await call({ method: "POST", url: ACK(pid) })).status).toBe(200);
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [] });
+    expect(svc.state.capturesCutByLock(pid)).toBeUndefined();
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    expect((await call({ url: `/projects/${pid}/captures` })).json).toEqual({ queues: [] });
+  });
+
+  it("only the links not reached are counted; another project and a project not encrypted count nothing", async () => {
+    const worker = gatedWorker();
+    await start({ worker, autoStartWorker: false });
+    await openLibrary();
+    const pid = await project("Secret", true);
+    const other = await project("Other", true);
+    const plain = await project("Plain");
+    const q = await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: [YT, YT2] } });
+    expect(q.status, q.body).toBe(200);
+    const p = await call({ method: "POST", url: `/projects/${plain}/capture`, body: { urls: [IG] } });
+    expect(p.status, p.body).toBe(200);
+    await until(() => worker.calls.length > 1);
+    expect((await call({ method: "POST", url: `/projects/${plain}/lock` })).status).toBe(200);
+    expect((await call({ method: "POST", url: `/projects/${other}/lock` })).status).toBe(200);
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(svc.state.capturesCutByLock(pid)).toBe(2);
+    expect(svc.state.capturesCutByLock(other)).toBeUndefined();
+    expect(svc.state.capturesCutByLock(plain)).toBeUndefined();
+    worker.release();
+    await svc.state.idle();
+    expect((await call({ url: `/projects/${plain}/captures` })).json.cutByLock).toBeUndefined();
   });
 });

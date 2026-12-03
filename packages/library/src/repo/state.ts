@@ -1,5 +1,5 @@
 /** Repository state: the open library, its projects, and helpers every repo module uses. */
-import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -15,11 +15,12 @@ import {
   type AuditEvent,
 } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
-import { projectMovedAway, type Library } from "../library.js";
+import { closingSignal, isClosed, onClose, projectMovedAway, type Library } from "../library.js";
 import { AnchorStore, AuditStore, type AuditInput, type IntegrityWarning } from "./audit-store.js";
-import { NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
+import { LibraryClosedError, NotFoundError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
 import { absPath, readMaybe } from "./io.js";
 import type { InternalOptions } from "./seams.js";
+import type { UndoCause } from "./txn.js";
 import type { ReviewItemRow } from "./review.js";
 
 /** Search-index port (Task 12). Called last in a mutation, after files, change log and audit. */
@@ -121,16 +122,61 @@ export interface ProjectState {
    * audit or change-log line could not be trimmed, or an audit append failed while opening.
    */
   recoveryPending?: boolean;
+  /**
+   * R528 M3: what holds it besides an interrupted change is lifted only by opening the library again (an audit append
+   * that failed at the opening; a resolve held at a mismatch of the audit anchor, R131 d). Said only when no marker of
+   * the project is left (`unfinished` empty): an interrupted change is said first.
+   */
+  reopenToResume?: boolean;
+  /**
+   * Library-relative paths named by a marker of this project that is not finished or rolled back yet (R473 I1): a
+   * change whose roll-back failed here, or a marker found pending at open. Until it is, those files are half changed.
+   */
+  unfinished?: Set<string>;
   /** The project's audit log did not verify when opened: marks cannot be recorded in it (Task 50). */
   auditUnverified?: boolean;
 }
 
-/** The repo whose write-queue turn the current code runs in, if any. */
-const inTurn = new AsyncLocalStorage<RepoCore>();
+/** One turn of a repo's write queue. */
+interface Turn {
+  readonly core: RepoCore;
+}
+/**
+ * The write-queue turn the current code runs in, if any. A timer or callback started inside a turn carries the
+ * turn's context with it, even after the turn has ended.
+ */
+const inTurn = new AsyncLocalStorage<Turn>();
+
+/**
+ * Run when a project is locked, in the lock's own turn (and when the lock is asked): each module that keeps a
+ * project's decrypted content in memory drops it there (R386 a: the watched-folders register, the Find queue).
+ */
+export const lockPurges: Array<(core: RepoCore, st: ProjectState) => void> = [];
+
+/**
+ * An attempt to undo an interrupted change that did not complete: its causes, whether a step failed for no cause the undo
+ * could name, and whether a copy of the change is still kept where that chooses the state (R528: `copyKeptOf`).
+ */
+export interface RollbackAttempt {
+  causes: UndoCause[];
+  stepFailed: boolean;
+  copyKept?: true;
+}
+
+/** R528 M3: why a project refuses changes (`recoveryPending`), as the refusal says it. */
+export function pendingReason(st: Pick<ProjectState, "reopenToResume" | "unfinished">): "interrupted-change" | "reopen" {
+  return st.reopenToResume === true && !st.unfinished?.size ? "reopen" : "interrupted-change";
+}
 
 export class RepoCore {
   readonly projects = new Map<string, ProjectState>();
   readonly integrityWarnings: IntegrityWarning[] = [];
+  /**
+   * FR-736: the latest attempt to undo each interrupted change whose undo is not complete, by transaction (at the
+   * opening, a choice recorded earlier, "Roll it back", or the change's own undo in this process): what kept it from
+   * completing. The list of interrupted changes says it; a complete undo takes its entry away.
+   */
+  readonly rollbackAttempts = new Map<string, RollbackAttempt>();
   /** Index failures after a committed mutation (the index is rebuildable; the mutation stands). */
   readonly indexErrors: Array<{ op: string; error: unknown }> = [];
   readonly anchors: AnchorStore;
@@ -146,7 +192,26 @@ export class RepoCore {
   libraryAuditLast?: AuditEvent | null;
   /** The library log's entries of its latest day, for dropping a repeated refusal (N6). */
   libraryAuditRecent?: AuditEvent[];
-  private queue: Promise<unknown> = Promise.resolve();
+  /** The write queue: turns waiting, those asked to go next (`serialNext`) ahead of the rest. */
+  private readonly waiting: Array<() => void> = [];
+  private readonly urgent: Array<() => void> = [];
+  /** A turn is running or about to start. */
+  private writing = false;
+  /** Called once the queue is empty (no turn running or waiting): the handle's `close()` waits for this (R546 1). */
+  private idleWaiters: Array<() => void> = [];
+  /** The turn running now, if any. */
+  private running: Turn | undefined;
+  /** Locks asked and not yet done (the key is wiped when the turn in progress ends), by project id (R386 b). */
+  readonly pendingLocks = new Map<string, Promise<void>>();
+  /** Unlocks in progress, per project: a lock asked meanwhile is a new lock after them (R404 c). */
+  readonly pendingUnlocks = new Map<string, Promise<void>>();
+  /** Locks asked so far, per project: an unlock that sees this change while it runs was overtaken by a lock (R435 a). */
+  readonly lockAsks = new Map<string, number>();
+  /**
+   * FR-769 (R641 A1): per project, the stop its running imports and attaches carry in their lookup context
+   * (`lockStopOf`): aborted at the project's lock, then dropped, so the next one given after an unlock is fresh.
+   */
+  readonly lockStops = new Map<string, AbortController>();
 
   constructor(
     readonly library: Library,
@@ -162,6 +227,24 @@ export class RepoCore {
     this.device = opts.device ?? library.deviceId;
     this.scryptN = opts.scryptN;
     this.auditSegmentSize = opts.auditSegmentSize;
+    // FR-749 (R546 1, R247 d): the handle's close() waits for the change in its store turn before the lock goes; the
+    // turns still waiting are refused as they come up (`enqueue`), so the queue empties without writing.
+    onClose(library, { drain: () => this.whenIdle(), holdsTurn: () => this.inRunningTurn() });
+  }
+
+  /** Resolves when no turn is running or waiting. */
+  private whenIdle(): Promise<void> {
+    if (!this.writing) return Promise.resolve();
+    return new Promise<void>((r) => this.idleWaiters.push(r));
+  }
+
+  /**
+   * FR-749 (R546 1, 2): true when a change may not begin now — the library's handle has been closed, or the session the
+   * asking work runs for has begun to close it (`whileOpen`). Only a change already in its turn (begun before) goes on;
+   * every other is refused with LibraryClosedError.
+   */
+  private refusesNewChanges(): boolean {
+    return isClosed(this.library) || closingSignal(this.library)?.aborted === true;
   }
 
   get root(): string {
@@ -184,20 +267,91 @@ export class RepoCore {
   readonly noHeal: boolean;
 
   assertWritable(): void {
+    // A closed library refuses every write (R546 1); the change in its store turn when it was closed finishes (R247 d).
+    if (this.refusesNewChanges() && !this.holdsTurn()) throw new LibraryClosedError();
     if (this.library.mode !== "read-write" || this.noHeal) throw new ReadOnlyLibraryError(this.noHeal ? "not-writable" : this.library.readOnlyReason);
   }
 
   /** Runs write operations one at a time, so audit sequence numbers and files never interleave. */
   serial<T>(fn: () => Promise<T>): Promise<T> {
-    const turn = () => inTurn.run(this, fn);
-    const run = this.queue.then(turn, turn);
-    this.queue = run.catch(() => {});
-    return run;
+    return this.enqueue(fn, false);
+  }
+
+  /**
+   * Runs `fn` as the next turn of the write queue: after the turn in progress, ahead of the turns already waiting.
+   * Locking a project (and unlocking an unlocked one) goes here (R379): it never lands inside a change being saved,
+   * and it waits only for that change, not for the queue behind it (each change of a long import is one turn).
+   */
+  serialNext<T>(fn: () => Promise<T>): Promise<T> {
+    return this.enqueue(fn, true);
+  }
+
+  /** No turn is running or about to start. */
+  queueIdle(): boolean {
+    return !this.writing;
+  }
+
+  /**
+   * A test that admits only the turn running now (none, when none is running) and the code that runs in its
+   * context: what still gets a project's key between a lock being asked and the key being wiped (R386 b).
+   * A later turn, and any code outside the write queue, is not admitted. A timer or callback started inside the
+   * running turn is (it carries that turn's context), until the key is wiped when the turn ends.
+   */
+  admitsOnlyRunningTurn(): () => boolean {
+    const turn = this.running;
+    return () => turn !== undefined && inTurn.getStore() === turn;
+  }
+
+  private enqueue<T>(fn: () => Promise<T>, next: boolean): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      // Bound to the caller's async context, as a promise reaction would be.
+      const start = AsyncResource.bind(() => {
+        // A turn that had not begun when the library was closed never begins (R546 1): refused, nothing run.
+        if (this.refusesNewChanges()) {
+          reject(new LibraryClosedError());
+          this.startNext();
+          return;
+        }
+        const turn: Turn = { core: this };
+        this.running = turn;
+        let run: Promise<T>;
+        try {
+          run = Promise.resolve(inTurn.run(turn, fn));
+        } catch (err) {
+          run = Promise.reject(err);
+        }
+        run.then(resolve, reject).finally(() => {
+          if (this.running === turn) this.running = undefined;
+          this.startNext();
+        });
+      });
+      (next ? this.urgent : this.waiting).push(start);
+      if (!this.writing) {
+        this.writing = true;
+        queueMicrotask(() => this.startNext());
+      }
+    });
+  }
+
+  private startNext(): void {
+    const start = this.urgent.shift() ?? this.waiting.shift();
+    this.writing = start !== undefined;
+    if (!start) for (const w of this.idleWaiters.splice(0)) w();
+    start?.();
   }
 
   /** True while running in a turn of this repo's write queue (`serial`): no other write is in progress. */
   holdsTurn(): boolean {
-    return inTurn.getStore() === this;
+    return inTurn.getStore()?.core === this;
+  }
+
+  /**
+   * R555 2: true only inside the turn that is RUNNING now. A callback set up inside a turn carries that turn's context
+   * after it ended (see `inTurn`); it is not inside a change, so it may close the library.
+   */
+  inRunningTurn(): boolean {
+    const t = inTurn.getStore();
+    return t !== undefined && t.core === this && t === this.running;
   }
 
   state(projectId: string): ProjectState {

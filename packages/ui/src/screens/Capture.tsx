@@ -12,6 +12,13 @@
  * earlier or from the browser extension are shown, and outcomes missed while the connection was
  * down are replaced by the truth.
  *
+ * A profile, channel or playlist is not captured at once (whole channels, Task 8): "Capture profile" asks the
+ * service for an estimate (the platform is asked only for the list) and shows it in place of the form's buttons
+ * (CaptureEstimate), with the quality and the Transcribe box; "Start" captures it. The box starts from the
+ * Transcription choice, where "Use the project's setting" is the project's automation switch (read beside the estimate;
+ * untouched, Start leaves transcription out and the service applies the switch, R683 C). The estimate belongs to the
+ * form as it was when "Capture profile" was pressed: any change closes it (R683 B).
+ *
  * Stale answers are dropped: the screen is keyed by its project, every answer and event is checked
  * against `live` (unmount), a read is used only if the connection it was asked on is still the
  * current one (and only the latest read), and events of other projects are never applied. A capture
@@ -20,8 +27,18 @@
  */
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { CAPTURE_RUNNING, CAPTURE_STOPPING } from "@ao/shared";
-import { ApiClientError, type ApiClient } from "../api/client";
+import {
+  AUTOMATION_TEXT,
+  CAPTURE_RULES_UNREADABLE_TEXT,
+  CAPTURE_RUNNING,
+  CAPTURE_STOPPING,
+  estimateText,
+  type CaptureEstimate as Estimate,
+  type CapturePlatform,
+  type DownloadQuality,
+} from "@ao/shared";
+import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
+import { FIRST_READ_TIMEOUT_MS, isUnreachable, oneNoAnswerSentence, readWithin } from "../api/firstRead";
 import {
   applyProgress,
   BROWSERS,
@@ -53,8 +70,11 @@ import {
 } from "../api/capture";
 import { isValidId } from "../api/import";
 import { errorText } from "../api/library";
+import { CaptureEstimate, initialQuality } from "../components/CaptureEstimate";
 import { CaptureQueue } from "../components/CaptureQueue";
-import { modelOptionLabel, SpeechModelNotice, ToolsLink, useSpeechModels } from "../components/MissingToolNotice";
+import { useEventFeed, WorkLines } from "../components/WorkLines";
+import { PageReads, usePageHost, usePageRead } from "../components/PageReads";
+import { MissingToolNotice, modelOptionLabel, SpeechModelNotice, ToolsLink, useSpeechModels } from "../components/MissingToolNotice";
 import { DEFAULT_SPEECH_MODEL, toolsApi } from "../api/tools";
 import { useTrap } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
@@ -85,6 +105,12 @@ function hasCredentials(u: string): boolean {
  * internal (a read-only reason word, the media helper's start-up text, which can name shell commands
  * or paths) and is left out. A media helper that is not running gets one sentence of what to do.
  */
+/** What a lock cut from this project's capture queues: only the count is known (R464 b), the link in flight at the lock included (R480 c). */
+const cutByLockText = (n: number): string =>
+  n === 1
+    ? "A lock stopped 1 link in this project from being captured. The link was not kept while the project was locked: add it again to capture it."
+    : `A lock stopped ${n} links in this project from being captured. The links were not kept while the project was locked: add them again to capture them.`;
+
 function plainError(err: unknown, fallback: string): string {
   if (!(err instanceof ApiClientError)) return fallback;
   if (err.code === "WORKER_UNAVAILABLE") return `${fallback} The media helper is not running. Restart the app and try again.`;
@@ -107,6 +133,18 @@ function profileHint(url: string): string {
 
 type Transcribe = "project" | "yes" | "no";
 
+/** The platforms whose list the estimate can name ("Asking YouTube for the list of videos…"). */
+const LISTED: readonly string[] = ["youtube", "instagram", "tiktok"] satisfies CapturePlatform[];
+
+/** An estimate on show: what it was asked for (sent again at Start), and the researcher's choices in it. */
+interface ShownEstimate {
+  estimate: Estimate;
+  url: string;
+  options: ProfileCaptureOptions;
+  /** The profile form it was asked for (R683 B). */
+  form: string;
+}
+
 const LEGAL_MISSING = "Enter the legal basis for this capture. This project's rules need one for social-media data that can identify people, and they give no default.";
 const COMMENTS_LEGAL_MISSING = "Enter the legal basis for this capture. Comments are other people's personal data, so saving them always needs one.";
 
@@ -118,7 +156,9 @@ function AckDialog({ busy, error, onConfirm, onCancel }: { busy: boolean; error:
   // What had focus before the dialog, read while rendering: before the background is made inert,
   // which in a browser can move focus to <body> before useTrap's passive effect reads it (review M9).
   const [before] = useState(() => document.activeElement as HTMLElement | null);
-  const { ref, onKeyDown } = useTrap(onCancel, busy);
+  // First focus on the heading (R376 c): a held or repeated key on the opener must not acknowledge.
+  const heading = useRef<HTMLHeadingElement>(null);
+  const { ref, onKeyDown } = useTrap(onCancel, busy, heading);
   // Declared after useTrap: its cleanup runs after useTrap's, so this restore is the one that stays.
   useEffect(() => () => before?.focus?.(), [before]);
   const [host] = useState(() => document.createElement("div"));
@@ -135,7 +175,9 @@ function AckDialog({ busy, error, onConfirm, onCancel }: { busy: boolean; error:
   return createPortal(
     <div className="ao-capture-dialog-backdrop">
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={`${id}-t`} aria-describedby={`${id}-d`} aria-busy={busy || undefined} className="ao-capture-dialog" onKeyDown={onKeyDown}>
-        <h2 id={`${id}-t`}>Use your browser session?</h2>
+        <h2 id={`${id}-t`} ref={heading} tabIndex={-1}>
+          Use your browser session?
+        </h2>
         <p id={`${id}-d`}>{COOKIES_ACKNOWLEDGEMENT}</p>
         <p>You are asked this once for this project.</p>
         {error && (
@@ -300,9 +342,18 @@ function FieldError({ id, error }: { id: string; error: string | null }) {
 export interface CaptureProps {
   client: ApiClient;
   projectId: string;
+  /** FR-756: how long each first read (the project, its rules) is waited for. */
+  firstReadMs?: number;
+  /** FR-756 (R597): how long the event stream is waited for to open before it is closed and tried afresh. */
+  streamOpenMs?: number;
+  /** R641 D2: how long an open event stream may deliver nothing (not even the service's keep-alive) before it is closed and tried afresh. */
+  streamQuietMs?: number;
 }
 
-export function Capture({ client, projectId }: CaptureProps) {
+/** FR-756: the first reads that "Try again" (and a new opening of the event stream) can make again. */
+type FirstRead = "project" | "policy";
+
+export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: CaptureProps) {
   const api = useMemo(() => captureApi(client), [client]);
   const installedModels = useSpeechModels(useMemo(() => toolsApi(client), [client]));
   const id = useId();
@@ -313,6 +364,18 @@ export function Capture({ client, projectId }: CaptureProps) {
   const [policy, setPolicy] = useState<CapturePolicy | undefined>();
   const [loadError, setLoadError] = useState<string | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
+  /**
+   * FR-756: the first reads that got no answer (none in time, or the service could not be reached), each with the
+   * error's own sentence — "did not answer in time" or "could not be reached", never both run together (R586 M5).
+   */
+  const [unanswered, setUnanswered] = useState<Partial<Record<FirstRead, string>>>({});
+  const unansweredRef = useRef(unanswered);
+  unansweredRef.current = unanswered;
+  /** The first reads now in the air (one may never settle). */
+  const out = useRef(new Set<FirstRead>());
+  /** Bumped to make one first read again ("Try again", or a new opening of the stream). */
+  const [tries, setTries] = useState<Record<FirstRead, number>>({ project: 0, policy: 0 });
+  const headingRef = useRef<HTMLHeadingElement>(null);
 
   // Links.
   const [text, setText] = useState("");
@@ -336,12 +399,42 @@ export function Capture({ client, projectId }: CaptureProps) {
   const [metadataOnly, setMetadataOnly] = useState(false);
   const [comments, setComments] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const profileRef = useRef<HTMLInputElement>(null);
+  // The estimate before a profile is captured (whole channels, Task 8).
+  /** The profile form's status: the listing, or why an estimate was closed. The region is always there (R683 M5). */
+  const [estStatus, setEstStatus] = useState("");
+  const [shown, setShown] = useState<ShownEstimate | null>(null);
+  /**
+   * The estimate open or still being read, and the profile form as it was when "Capture profile" was pressed (R683 B):
+   * the address and every option. Whenever the form differs from it, the estimate is closed (one comparison, below).
+   */
+  const estimateOf = useRef<{ form: string; ac: AbortController } | null>(null);
+  const [quality, setQuality] = useState<DownloadQuality>("720p");
+  const [estTranscribe, setEstTranscribe] = useState(false);
+  /** Whether the researcher has touched the box: then it is sent as it shows, and a late read never changes it (R688 N1). */
+  const estTouched = useRef(false);
+  /** Beside the box when the project's switch could not be read (R683 C2). */
+  const [switchNote, setSwitchNote] = useState<string | undefined>();
+  /** The project this screen is for now: an estimate asked for another one is dropped. */
+  const projectNow = useRef(projectId);
+  projectNow.current = projectId;
   // Starting, queues and the acknowledgement.
   const [submitting, setSubmitting] = useState(false);
   const busy = useRef(false);
   const [formError, setFormError] = useState<string | null>(null);
+  /** The refusal behind `formError` where a missing tool is named from it (an estimate refused, R683 D3). */
+  const [formErrorFrom, setFormErrorFrom] = useState<unknown>();
+  /** The profile form's own "busy" (R683 D2): while an estimate is read or started, the links form stays usable. */
+  const profileBusy = useRef(false);
+  const [profileSubmitting, setProfileSubmitting] = useState(false);
+  /** The list is being asked for: its status and Cancel are shown (R683 D1). */
+  const [listing, setListing] = useState(false);
+  /** A Start is on its way: it was sent with the form as it was, so a change now closes nothing yet (R688 N3). */
+  const [startOut, setStartOut] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [queues, setQueues] = useState<CaptureQueueState[]>([]);
+  /** The work lines follow this screen's own event stream (R679 A2). */
+  const feed = useEventFeed();
   const queuesNow = useRef(queues);
   queuesNow.current = queues;
   /** Queues in the list (started here, or read from the service). */
@@ -359,6 +452,28 @@ export function Capture({ client, projectId }: CaptureProps) {
   const [ackError, setAckError] = useState<string | null>(null);
   const [lost, setLost] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  /** Links a lock of this project cut before they were captured, as the service counts them (R464 b). */
+  const [cutByLock, setCutByLock] = useState(0);
+  const [cutAckError, setCutAckError] = useState<string | null>(null);
+  const cutAcking = useRef(false);
+  const linksRef = useRef<HTMLTextAreaElement>(null);
+
+  /** "Got it": one request; the reminder goes once the service has forgotten the count. */
+  const acknowledgeCut = async () => {
+    if (cutAcking.current) return;
+    cutAcking.current = true;
+    setCutAckError(null);
+    try {
+      await api.acknowledgeCutByLock(projectId);
+      if (!live.current) return;
+      setCutByLock(0);
+      linksRef.current?.focus(); // where the links are added again
+    } catch (err) {
+      if (live.current) setCutAckError(plainError(err, "This could not be recorded."));
+    } finally {
+      cutAcking.current = false;
+    }
+  };
 
   useEffect(() => {
     live.current = true;
@@ -367,26 +482,90 @@ export function Capture({ client, projectId }: CaptureProps) {
     };
   }, []);
 
+  // Another project: an estimate shown or asked for this one goes.
   useEffect(() => {
-    api.projects().then(
+    dropEstimate();
+    setEstStatus("");
+  }, [projectId]);
+
+  // The project; given up after `firstReadMs` as a read that got no answer (FR-756).
+  useEffect(() => {
+    const ac = new AbortController();
+    out.current.add("project");
+    readWithin((signal) => api.projects({ signal }), firstReadMs, ac.signal).then(
       (list) => {
+        if (ac.signal.aborted) return;
+        out.current.delete("project");
         if (!live.current) return;
+        // R602 (a): an answered read takes away its earlier give-up sentence.
+        setUnanswered(({ project: _p, ...u }) => u);
         const p = list.find((x) => x.id === projectId) ?? null;
         setProject(p);
         setAcknowledged(!!p?.acknowledgements?.includes("cookies"));
       },
-      (err: unknown) => live.current && setLoadError(plainError(err, "The project could not be read.")),
-    );
-    api.policy(projectId).then(
-      (p) => live.current && setPolicy(p),
       (err: unknown) => {
+        if (ac.signal.aborted) return;
+        out.current.delete("project");
+        if (!live.current) return;
+        if (isUnreachable(err)) setUnanswered((u) => ({ ...u, project: (err as ApiClientError).message }));
+        else {
+          setUnanswered(({ project: _p, ...u }) => u);
+          setLoadError(plainError(err, "The project could not be read."));
+        }
+      },
+    );
+    return () => {
+      ac.abort();
+      out.current.delete("project");
+    };
+  }, [api, projectId, firstReadMs, tries.project]);
+  // Its rules, likewise.
+  useEffect(() => {
+    const ac = new AbortController();
+    out.current.add("policy");
+    readWithin((signal) => api.policy(projectId, { signal }), firstReadMs, ac.signal).then(
+      (p) => {
+        if (ac.signal.aborted) return;
+        out.current.delete("policy");
+        if (!live.current) return;
+        setUnanswered(({ policy: _p, ...u }) => u);
+        setPolicy(p);
+      },
+      (err: unknown) => {
+        if (ac.signal.aborted) return;
+        out.current.delete("policy");
         if (!live.current) return;
         // Unreadable rules are read strictly (the service then refuses everything anyway).
         setPolicy({ legalBasisRequired: true, defaultLegalBasis: undefined, downloaderAllowed: false, readable: false });
-        setLoadError(plainError(err, "This project's rules could not be read."));
+        if (isUnreachable(err)) setUnanswered((u) => ({ ...u, policy: (err as ApiClientError).message }));
+        else {
+          setUnanswered(({ policy: _p, ...u }) => u);
+          setLoadError(plainError(err, "This project's rules could not be read."));
+        }
       },
     );
-  }, [api, projectId]);
+    return () => {
+      ac.abort();
+      out.current.delete("policy");
+    };
+  }, [api, projectId, firstReadMs, tries.policy]);
+
+  /**
+   * FR-756: makes again each first read that got no answer, and (`stillOut`) each still in the air — after the event
+   * stream was lost, one may never settle. Meanwhile its words go and the rules are unknown again (the loading words).
+   */
+  const readAgain = useCallback((stillOut: boolean) => {
+    const again = new Set<FirstRead>([...(Object.keys(unansweredRef.current) as FirstRead[]), ...(stillOut ? out.current : [])]);
+    if (!again.size) return;
+    if (again.has("policy") && unansweredRef.current.policy !== undefined) setPolicy(undefined);
+    setUnanswered((u) => Object.fromEntries(Object.entries(u).filter(([r]) => !again.has(r as FirstRead))));
+    setTries((t) => ({ project: t.project + (again.has("project") ? 1 : 0), policy: t.policy + (again.has("policy") ? 1 : 0) }));
+  }, []);
+  /** FR-756, R602 M1: one sentence for the first reads that got no answer ("could not be reached" wins). */
+  const noAnswer = oneNoAnswerSentence(Object.values(unanswered));
+  // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects); "Try again" makes
+  // again every first read unanswered or still out.
+  const { yields, retryAll } = usePageRead("capture", { sentence: noAnswer, out: () => out.current.size > 0, retry: () => readAgain(true) });
 
   /** A LEGAL_BASIS_REQUIRED refusal of a queue this screen started opens the legal-basis field (review M7). */
   const noteRefusal = (e: CaptureProgress) => {
@@ -427,8 +606,11 @@ export function Capture({ client, projectId }: CaptureProps) {
     const gen = conn.current;
     const seq = ++readSeq.current;
     try {
-      const list = await api.queues(projectId);
+      const answer = await api.queues(projectId);
       if (!current(gen, seq)) return;
+      const list = answer.queues;
+      const cut = answer.cutByLock;
+      setCutByLock(typeof cut === "number" && Number.isInteger(cut) && cut > 0 ? cut : 0);
       const listed = new Set(list.map((q) => q.queueId));
       const missed = queuesNow.current.filter((q) => q.gap && !listed.has(q.queueId)).map((q) => q.queueId);
       const ids = [...listed, ...missed].filter((id) => looked.current.get(id) !== gen);
@@ -491,23 +673,31 @@ export function Capture({ client, projectId }: CaptureProps) {
     let stop = false;
     (async () => {
       let tries = 0;
+      let attempts = 0;
       while (!stop) {
+        // FR-756: at an opening after a try that failed, dropped or did not open in time, the first reads still out or
+        // unanswered are made again, without waiting for an event.
+        const again = attempts++ > 0;
         try {
           const onOpen = () => {
+            feed.opened();
             connected.current = true;
             conn.current++;
             tries = 0; // a working connection starts the count again (review M4)
             if (live.current) setLost(false);
             // Read the queues now: with the stream open, nothing published from here on is missed.
             void readQueues();
+            if (again && live.current) readAgain(true);
           };
-          for await (const ev of client.events({ signal: ctl.signal, onOpen })) {
+          // FR-756 (R597): a stream not opened within `streamOpenMs` is closed and tried afresh below.
+          for await (const ev of client.events({ signal: ctl.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
             if (stop) return;
+            feed.event(ev);
             const e = captureProgress(ev, projectId);
             if (e) onProgress(e);
           }
         } catch {
-          // ended or failed: try again below
+          // ended, failed, or did not open in time (FR-756): try again below
         }
         if (stop || ctl.signal.aborted) return;
         // The stream ended: whatever is published until it is back is missed by every running queue.
@@ -528,7 +718,7 @@ export function Capture({ client, projectId }: CaptureProps) {
       conn.current++;
       ctl.abort();
     };
-  }, [client, projectId, onProgress, readQueues, attempt]);
+  }, [client, projectId, onProgress, readQueues, attempt, streamOpenMs, readAgain, streamQuietMs, feed]);
 
   /** A queue the service has started: its early events are applied now. */
   const addQueue = (q: CaptureQueueState) => {
@@ -578,7 +768,7 @@ export function Capture({ client, projectId }: CaptureProps) {
   };
 
   /** A refusal of a start, in plain words; the service asking for the acknowledgement opens it. */
-  const refused = (err: unknown, fallbackText: string) => {
+  const refused = (err: unknown, fallbackText: string, namesTool = false) => {
     if (err instanceof ApiClientError && err.code === "ACKNOWLEDGEMENT_REQUIRED") {
       setAcknowledged(false);
       setAckError(null);
@@ -586,6 +776,8 @@ export function Capture({ client, projectId }: CaptureProps) {
       return;
     }
     setFormError(plainError(err, fallbackText));
+    // The error as the service sent it, with its `reason` (the tool's id), so the notice can name the tool.
+    setFormErrorFrom(namesTool ? err : undefined);
     // The same link is still being captured: make sure that capture is in the list.
     if (err instanceof ApiClientError && err.code === "CONFLICT" && err.reason === CAPTURE_RUNNING) void readQueues();
   };
@@ -595,12 +787,29 @@ export function Capture({ client, projectId }: CaptureProps) {
     busy.current = true;
     setSubmitting(true);
     setFormError(null);
+    setFormErrorFrom(undefined);
     setNotice(null);
     try {
       await run();
     } finally {
       busy.current = false;
       if (live.current) setSubmitting(false);
+    }
+  };
+
+  /** As `start`, for the profile form: its own synchronous guard and busy, so the links form is never held (R683 D2). */
+  const startProfileWork = async (run: () => Promise<void>) => {
+    if (profileBusy.current) return;
+    profileBusy.current = true;
+    setProfileSubmitting(true);
+    setFormError(null);
+    setFormErrorFrom(undefined);
+    setNotice(null);
+    try {
+      await run();
+    } finally {
+      profileBusy.current = false;
+      if (live.current) setProfileSubmitting(false);
     }
   };
 
@@ -634,8 +843,30 @@ export function Capture({ client, projectId }: CaptureProps) {
 
   const maxNumber = maxItems.trim() === "" ? undefined : Number(maxItems);
 
+  /** The profile form as it is now: the address and every option that goes into the request (R683 B1). */
+  const profileForm = JSON.stringify([profileUrl.trim(), since, until, maxItems, types, metadataOnly, comments, legalBasis.trim(), useSession, browser, transcribe, model, refresh]);
+  const profileUrlNow = useRef(profileUrl);
+  profileUrlNow.current = profileUrl;
+
+  /** The estimate goes: a request still out is cancelled (its answer dropped), an open one is closed. */
+  function dropEstimate() {
+    estimateOf.current?.ac.abort();
+    estimateOf.current = null;
+    setShown(null);
+    setListing(false);
+  }
+
+  // One place (R683 B1): the form no longer as it was when "Capture profile" was pressed closes the estimate, said once.
+  // While a Start is out it waits: a refused Start then closes an estimate the form no longer matches (R688 N3).
+  useEffect(() => {
+    if (startOut || !estimateOf.current || estimateOf.current.form === profileForm) return;
+    dropEstimate();
+    setEstStatus(estimateText.settingsChanged);
+  }, [profileForm, startOut]);
+
+  /** "Capture profile": the form checked as before, then the estimate is asked for and shown (nothing is captured yet). */
   const captureProfile = () =>
-    start(async () => {
+    startProfileWork(async () => {
       const url = profileUrl.trim();
       if (!url) return setProfileError("Paste the link of a profile, channel or playlist.");
       if (!isWebAddress(url)) return setProfileError("This is not a web address. It must start with https:// or http://.");
@@ -653,15 +884,111 @@ export function Capture({ client, projectId }: CaptureProps) {
       if (types.length) options.contentTypes = CONTENT_TYPES.map((t) => t.value).filter((t) => types.includes(t));
       if (metadataOnly) options.metadataOnly = true;
       if (comments) options.includeComments = true;
+      const asked = projectId;
+      const mine = { form: profileForm, ac: new AbortController() };
+      estimateOf.current?.ac.abort();
+      estimateOf.current = mine;
+      // Only the estimate of the form as it still is, for this project, is shown.
+      const stillHere = () => live.current && projectNow.current === asked && estimateOf.current === mine;
+      const platform = previewLink(url).platform;
+      const listed = LISTED.includes(platform) ? (platform as CapturePlatform) : undefined;
+      setEstStatus(listed ? estimateText.listing(listed) : estimateText.listingAny);
+      setListing(true);
+      // No hard limit (a large channel takes minutes), but past the first-read limit it says it is still asking.
+      const slow = setTimeout(() => stillHere() && setEstStatus(listed ? estimateText.listingSlow(listed) : estimateText.listingSlowAny), firstReadMs);
+      // The Transcribe box starts from the Transcription choice; "Use the project's setting" is the project's switch,
+      // read beside the estimate with the first-read limit, never holding it back (R683 C2).
+      estTouched.current = false;
+      setEstTranscribe(transcribe === "yes");
+      setSwitchNote(undefined);
+      if (transcribe === "project") {
+        readWithin((signal) => api.automation(projectId, { signal }), firstReadMs, mine.ac.signal).then(
+          (a) => {
+            if (!stillHere() || estTouched.current) return;
+            setEstTranscribe(a.transcribeNewMedia === true);
+          },
+          () => {
+            // Not read: the box stays unticked, said beside it; untouched, the service applies the switch.
+            if (stillHere()) setSwitchNote(estimateText.switchNotRead);
+          },
+        );
+      }
       try {
-        const { queueId } = await api.captureProfile(projectId, url, options);
-        if (!live.current) return;
-        addQueue(profileQueue(queueId, url));
-        setProfileUrl("");
+        const estimate = await api.estimate(projectId, url, options, { signal: mine.ac.signal }).finally(() => clearTimeout(slow));
+        if (!stillHere()) return;
+        setEstStatus("");
+        setListing(false);
+        setQuality(initialQuality(estimate));
+        setShown({ estimate, url, options, form: mine.form });
       } catch (err) {
-        if (live.current) refused(err, "The profile capture could not be started.");
+        if (!stillHere()) return;
+        estimateOf.current = null;
+        setEstStatus("");
+        setListing(false);
+        refused(err, "The profile capture could not be started.", true);
       }
     });
+
+  /** "Start": the estimated profile with the chosen quality and an explicit transcription choice. */
+  const startProfile = () =>
+    startProfileWork(async () => {
+      if (!shown) return;
+      const asked = projectId;
+      const { url, estimate } = shown;
+      // By assignment to the shared request type, as baseOptions (R184).
+      const options: ProfileCaptureOptions = { ...shown.options };
+      // Explicit only when chosen above ("Transcribe", "Do not transcribe") or changed in the box (R683 C1); else left
+      // out, and the service applies the project's switch as it stands then.
+      // Once touched, the box is always sent as it shows (R688 N1).
+      const explicit = shown.options.transcribe !== undefined || estTouched.current;
+      if (estimate.metadataOnly) {
+        // Nothing to transcribe: never sent as true (R683 C3).
+        delete options.transcribeModel;
+        if (options.transcribe !== undefined) options.transcribe = false;
+      } else if (explicit) {
+        options.transcribe = estTranscribe;
+        // The model the box names (R683 C3).
+        if (estTranscribe) options.transcribeModel = estimate.speechModel;
+        else delete options.transcribeModel;
+      } else {
+        delete options.transcribe;
+        if (options.transcribeModel !== undefined) options.transcribeModel = estimate.speechModel;
+      }
+      if (!estimate.metadataOnly) options.quality = quality;
+      setStartOut(true);
+      try {
+        const { queueId } = await api.captureProfile(projectId, url, options);
+        if (!live.current || projectNow.current !== asked) return;
+        addQueue(profileQueue(queueId, url));
+        // An address typed since Start was pressed is not wiped.
+        if (profileUrlNow.current.trim() === url) setProfileUrl("");
+        if (estimateOf.current?.form === shown.form) {
+          estimateOf.current = null;
+          setShown(null);
+        }
+        profileRef.current?.focus();
+      } catch (err) {
+        // A missing tool is named as for a refused estimate; the estimate stays, so another quality can be chosen (R685).
+        if (live.current && projectNow.current === asked) refused(err, "The profile capture could not be started.", true);
+      } finally {
+        if (live.current) setStartOut(false);
+      }
+    });
+
+  /** "Cancel": the estimate goes and the profile field takes focus. */
+  const cancelEstimate = () => {
+    if (profileBusy.current) return;
+    dropEstimate();
+    setEstStatus("");
+    profileRef.current?.focus();
+  };
+
+  /** "Cancel" while the list is asked for: the request is cancelled, its answer dropped, focus on the profile field. */
+  const cancelListing = () => {
+    dropEstimate();
+    setEstStatus("");
+    profileRef.current?.focus();
+  };
 
   // ---- the acknowledgement ----
   const onSessionChange = (checked: boolean) => {
@@ -713,7 +1040,9 @@ export function Capture({ client, projectId }: CaptureProps) {
 
   return (
     <main className="ao-page ao-capture" aria-labelledby={`${id}-title`}>
-      <h1 id={`${id}-title`}>Capture</h1>
+      <h1 id={`${id}-title`} ref={headingRef} tabIndex={-1}>
+        Capture
+      </h1>
       {project && (
         <p>
           Project: <UserText>{project.name}</UserText>
@@ -723,6 +1052,25 @@ export function Capture({ client, projectId }: CaptureProps) {
       {loadError && (
         <p className="ao-capture__error" role="alert">
           {loadError}
+        </p>
+      )}
+      {noAnswer !== undefined && !yields && (
+        <p className="ao-capture__error" role="alert">
+          {noAnswer}
+        </p>
+      )}
+      {noAnswer !== undefined && !yields && (
+        <p>
+          <button
+            type="button"
+            onClick={() => {
+              // The button goes while the reads are made again: focus waits on the heading, never the page.
+              headingRef.current?.focus();
+              retryAll();
+            }}
+          >
+            Try again
+          </button>
         </p>
       )}
       {project === null && (
@@ -735,6 +1083,18 @@ export function Capture({ client, projectId }: CaptureProps) {
           This project is locked. <a href={libraryHref(projectId)} onClick={inAppLink}>Unlock it in the library</a>, then capture.
         </p>
       )}
+      {/* Always mounted, so the reminder that arrives with the queues' read is announced (R464 b). */}
+      <div className={cutByLock > 0 ? "ao-capture__note" : undefined}>
+        <p role="status">{cutByLock > 0 ? cutByLockText(cutByLock) : ""}</p>
+        {cutByLock > 0 && (
+          <button type="button" onClick={() => void acknowledgeCut()}>
+            Got it
+          </button>
+        )}
+        {cutByLock > 0 && cutAckError && <p role="alert">{cutAckError}</p>}
+      </div>
+      {/* Rules the engine cannot read: every capture is refused; say why (R379 FR-A18). A failed read is said above. */}
+      {policy && !policy.readable && !loadError && !unanswered.policy && <p className="ao-capture__note">{CAPTURE_RULES_UNREADABLE_TEXT}</p>}
       {policy?.readable && !policy.downloaderAllowed && (
         <p className="ao-capture__note">
           This project&apos;s rules do not allow capture with the downloader, so links will be refused. Whoever manages the project&apos;s rules can allow it under Governance.
@@ -748,6 +1108,9 @@ export function Capture({ client, projectId }: CaptureProps) {
             onClick={() => {
               setLost(false);
               setAttempt((n) => n + 1);
+              // R605 M7: the first reads still out (or unanswered) are made again too, not only at the stream's opening;
+              // on the route, its list of projects too (the page's reads, R605 I2).
+              retryAll();
             }}
           >
             Reconnect
@@ -770,6 +1133,7 @@ export function Capture({ client, projectId }: CaptureProps) {
         </label>
         <textarea
           id={ids.links}
+          ref={linksRef}
           rows={5}
           value={text}
           spellCheck={false}
@@ -851,7 +1215,7 @@ export function Capture({ client, projectId }: CaptureProps) {
             ))}
           </select>
           {transcribe !== "no" && <SpeechModelNotice model={model} installed={installedModels} />}
-          <Hint id={`${id}-transcribe-hint`}>A profile capture transcribes only when “Transcribe” is chosen.</Hint>
+          <Hint id={`${id}-transcribe-hint`}>{`“Use the project's setting” follows the project's switch “${AUTOMATION_TEXT.label}”, on the Governance screen.`}</Hint>
         </fieldset>
         <label>
           <input type="checkbox" checked={refresh} aria-describedby={ids.refresh} onChange={(e) => setRefresh(e.target.checked)} /> Refresh existing
@@ -900,7 +1264,7 @@ export function Capture({ client, projectId }: CaptureProps) {
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          void captureProfile();
+          if (!shown) void captureProfile();
         }}
       >
         <h2 id={`${id}-profile-h`}>Capture profile</h2>
@@ -910,6 +1274,7 @@ export function Capture({ client, projectId }: CaptureProps) {
         </label>
         <input
           id={ids.profile}
+          ref={profileRef}
           type="text"
           inputMode="url"
           spellCheck={false}
@@ -968,17 +1333,43 @@ export function Capture({ client, projectId }: CaptureProps) {
           Off unless you need them. Comments are other people&apos;s personal data: saving them always needs a legal basis, and they are kept as a separate file of each post.
         </Hint>
         <FieldError id={ids.profileError} error={profileError} />
+        {shown && (
+          <CaptureEstimate
+            estimate={shown.estimate}
+            quality={quality}
+            onQuality={setQuality}
+            transcribe={estTranscribe}
+            onTranscribe={(v) => {
+              estTouched.current = true;
+              setEstTranscribe(v);
+            }}
+            {...(switchNote ? { transcribeNote: switchNote } : {})}
+            onStart={() => void startProfile()}
+            onCancel={cancelEstimate}
+            busy={profileSubmitting}
+          />
+        )}
         <div className="ao-capture__actions">
-          <button type="submit" className="ao-capture__primary" disabled={submitting || !ready}>
-            Capture profile
-          </button>
+          {!shown && (
+            <button type="submit" className="ao-capture__primary" disabled={profileSubmitting || !ready}>
+              Capture profile
+            </button>
+          )}
+          <span role="status">{estStatus}</span>
+          {listing && (
+            <button type="button" onClick={cancelListing}>
+              {estimateText.cancel}
+            </button>
+          )}
         </div>
       </form>
 
       {formError && (
         <div className="ao-capture__error" role="alert">
-          {/* It carries the service's message and a rule's own reason (review M6). */}
-          <UserText as="p">{formError}</UserText>
+          {/* It carries the service's message and a rule's own reason (review M6); a missing tool is named (R683 D3). */}
+          <MissingToolNotice from={formErrorFrom} as="p">
+            <UserText as="p">{formError}</UserText>
+          </MissingToolNotice>
         </div>
       )}
       {notice && <p role="status">{notice}</p>}
@@ -986,6 +1377,7 @@ export function Capture({ client, projectId }: CaptureProps) {
       <p className="ao-capture__hint">
         Captures started earlier or from the browser extension are shown here too, for as long as the library service runs; a finished capture stays listed for up to an hour.
       </p>
+      {!locked && <WorkLines client={client} projectId={projectId} events={feed.events} />}
       <CaptureQueue queues={queues} />
 
       <CaptureTools api={api} />
@@ -1008,27 +1400,58 @@ export function Capture({ client, projectId }: CaptureProps) {
 // ---------------------------------------------------------------------------------------------
 // The route: the project named in the address (`?project=<id>`), else the first one
 
-export function CaptureRoute({ client, loc }: { client: ApiClient; loc: AppLocation }) {
+/** `firstReadMs` (FR-756): how long the list of projects, and the screen's own first reads, are waited for. */
+export function CaptureRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS }: { client: ApiClient; loc: AppLocation; firstReadMs?: number }) {
   const api = useMemo(() => captureApi(client), [client]);
   const id = useId();
   const path = normalisePath(loc.pathname);
   const asked = new URLSearchParams(loc.search).get("project") ?? "";
   const [projects, setProjects] = useState<CaptureProject[] | undefined>();
   const [error, setError] = useState<string | null>(null);
+  /** FR-756: the list got no answer (none in time, or the service could not be reached): "Try again" is offered. */
+  const [unanswered, setUnanswered] = useState(false);
+  const [tries, setTries] = useState(0);
+  const pickerRef = useRef<HTMLSelectElement>(null);
+  /** The list's read is in the air (it may never settle). */
+  const listOut = useRef(false);
   useEffect(() => {
     let live = true;
-    api.projects().then(
-      (list) => live && setProjects(list),
+    const ac = new AbortController();
+    listOut.current = true;
+    readWithin((signal) => api.projects({ signal }), firstReadMs, ac.signal).then(
+      (list) => {
+        if (!live) return;
+        listOut.current = false;
+        setProjects(list);
+      },
       (err: unknown) => {
         if (!live) return;
-        setProjects([]);
-        setError(plainError(err, "The projects could not be read."));
+        listOut.current = false;
+        // R605 I1: a list not read (given up at the limit, or failed) is never taken for an empty one: the project named
+        // in the address stays shown (its working Capture screen, links being typed are not lost), and nothing says it
+        // is not one of the library's projects.
+        // A read with no answer says only its own sentence (never "could not be reached" and "did not answer" together).
+        setUnanswered(isUnreachable(err));
+        setError(isUnreachable(err) ? (err as ApiClientError).message : plainError(err, "The projects could not be read."));
       },
     );
     return () => {
       live = false;
+      listOut.current = false;
+      ac.abort();
     };
-  }, [api]);
+  }, [api, firstReadMs, tries]);
+  // R605 I2: the list and the Capture screen's own first reads are one page: one sentence and one "Try again".
+  const { page, sentence: pageSentence, screenSays, retryAll } = usePageHost({
+    sentence: error !== null && unanswered ? error : undefined,
+    out: () => listOut.current,
+    retry: () => {
+      setError(null);
+      setUnanswered(false);
+      setProjects(undefined);
+      setTries((n) => n + 1);
+    },
+  });
   const list = projects ?? [];
   // A name that is not one of the library's selects none (never another project's screen).
   const unknown = !!asked && (!isValidId(asked) || (!!projects && !list.some((p) => p.id === asked)));
@@ -1037,7 +1460,7 @@ export function CaptureRoute({ client, loc }: { client: ApiClient; loc: AppLocat
     <>
       <nav className="ao-capture__picker" aria-label="Capture project">
         <label htmlFor={`${id}-project`}>Project</label>
-        <select id={`${id}-project`} value={projectId} onChange={(e) => e.target.value && navigate(`${path}?project=${encodeURIComponent(e.target.value)}`)}>
+        <select id={`${id}-project`} ref={pickerRef} value={projectId} onChange={(e) => e.target.value && navigate(`${path}?project=${encodeURIComponent(e.target.value)}`)}>
           {!projectId && <option value="">Choose a project</option>}
           {list.map((p) => (
             <option key={p.id} value={p.id} dir="auto">
@@ -1046,9 +1469,24 @@ export function CaptureRoute({ client, loc }: { client: ApiClient; loc: AppLocat
           ))}
         </select>
       </nav>
-      {error && (
+      {/* R617 N2: where the screen's alert already says the page's sentence, the list's no-answer is said by it. */}
+      {(pageSentence ?? (screenSays ? undefined : error)) && (
         <p className="ao-capture__error" role="alert">
-          {error}
+          {pageSentence ?? error}
+        </p>
+      )}
+      {pageSentence !== undefined && (
+        <p>
+          <button
+            type="button"
+            onClick={() => {
+              // The button goes while the reads are made again: focus waits on the project choice, never the page.
+              pickerRef.current?.focus();
+              retryAll();
+            }}
+          >
+            Try again
+          </button>
         </p>
       )}
       {unknown && (
@@ -1056,7 +1494,7 @@ export function CaptureRoute({ client, loc }: { client: ApiClient; loc: AppLocat
           The project in this address is not one of this library&apos;s projects. Choose a project.
         </p>
       )}
-      {projectId && isValidId(projectId) && <Capture key={projectId} client={client} projectId={projectId} />}
+      <PageReads value={page}>{projectId && isValidId(projectId) && <Capture key={projectId} client={client} projectId={projectId} firstReadMs={firstReadMs} />}</PageReads>
     </>
   );
 }

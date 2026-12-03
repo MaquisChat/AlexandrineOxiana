@@ -3,10 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { makeApi, server, url, useMsw } from "../test/msw-governance";
+import { BASE, lockedAutomation, makeApi, server, TOKEN, url, useMsw } from "../test/msw-governance";
+import { backgroundApi } from "../api/background";
+import { createClient } from "../api/client";
+import { mockBackground } from "../test/backgroundService";
 import { CAPTURE_METHODS } from "@ao/core/governance/schema";
 import { GovernanceSettings } from "./GovernanceSettings";
 import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
+import { ACQUIRE_LABEL } from "./governanceModel";
 
 useMsw();
 
@@ -105,6 +109,20 @@ describe("Governance settings", () => {
     expect(within(card("Audit log")).getByText(/Required by .*HIPAA/)).toBeTruthy();
   });
 
+  it("FR-156: a profile toggled at once after a raw edit works from the text as typed, not from the rules parsed before it", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    const raw = screen.getByRole("textbox", { name: "governance.yaml" }) as HTMLTextAreaElement;
+    // Typed in the editor, then HIPAA ticked before the editor's text is parsed again (300 ms).
+    fireEvent.change(raw, { target: { value: `profiles: [gdpr]\n${YAML}` } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "HIPAA" }));
+    const now = parse(raw.value);
+    expect(now.profiles).toEqual(["gdpr", "hipaa"]);
+    expect(now.encryption.atRest).toBe("required");
+  });
+
   it("setting encryption Optional under HIPAA asks for a reason, and the PUT carries the exception, the reason and the base version", async () => {
     const cap = serve();
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
@@ -136,6 +154,48 @@ describe("Governance settings", () => {
     expect(await screen.findByText("Saved.")).toBeTruthy();
   });
 
+  describe("an exception's reason and approver are kept in the rules file, which an encrypted project does not seal (R369 a)", () => {
+    const NOTE = "In an encrypted project this reason and the approver's name are kept in the project's rules file, which can be read without the passphrase. Do not put a participant's name in them.";
+    const exceptionDialog = async (encrypted: boolean | undefined) => {
+      serve();
+      render(<GovernanceSettings api={makeApi()} projectId={PID} {...(encrypted === undefined ? {} : { encrypted })} />);
+      await loaded();
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("checkbox", { name: "HIPAA" }));
+      await user.selectOptions(within(card("Encryption")).getByRole("combobox", { name: "Encryption at rest" }), "optional");
+      return screen.getByRole("dialog", { name: "Record a reason" });
+    };
+
+    it("encrypted: the dialog for an exception says so, tied to its reason and approver fields", async () => {
+      const dialog = await exceptionDialog(true);
+      const note = within(dialog).getByText(NOTE);
+      expect(note.textContent).toBe(NOTE);
+      expect(note.id).not.toBe("");
+      for (const name of ["Reason", "Approved by"]) expect(within(dialog).getByRole("textbox", { name }).getAttribute("aria-describedby")?.split(" ")).toContain(note.id);
+    });
+
+    it.each([
+      ["not encrypted", false],
+      ["encryption not known", undefined],
+    ])("%s: nothing is said", async (_what, encrypted) => {
+      const dialog = await exceptionDialog(encrypted);
+      expect(within(dialog).queryByText(NOTE)).toBeNull();
+      expect(dialog.textContent).not.toMatch(/passphrase/);
+      for (const name of ["Reason", "Approved by"]) expect(within(dialog).getByRole("textbox", { name }).getAttribute("aria-describedby")).toBeNull();
+    });
+
+    it("encrypted: a loosening that is not an exception writes no reason into the rules file, so the note is not shown", async () => {
+      serve();
+      render(<GovernanceSettings api={makeApi()} projectId={PID} encrypted />);
+      await loaded();
+      const user = userEvent.setup();
+      await user.click(within(card("Capture methods")).getByRole("checkbox", { name: CAPTURE_LABEL.browser_capture }));
+      const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+      expect(dialog.textContent).toMatch(/loosens the project's rules/);
+      expect(within(dialog).queryByText(NOTE)).toBeNull();
+    });
+  });
+
   it("cancelling the reason leaves the stricter value", async () => {
     serve({ yaml: "profiles: [hipaa]\nencryption:\n  atRest: required\n" });
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
@@ -159,6 +219,23 @@ describe("Governance settings", () => {
     expect(alert.textContent).toMatch(/changed elsewhere — reload/);
     expect(within(alert).getByRole("button", { name: "Reload" })).toBeTruthy();
     expect((within(card("Protocol record")).getByRole("textbox", { name: "Protocol number" }) as HTMLInputElement).value).toBe("IRB-2026-200");
+  });
+
+  it("R555 3: a save refused because the library was closed shows that answer's own sentence, never “changed elsewhere”, and keeps the edits", async () => {
+    const closed = "That library has been closed, so nothing was changed.";
+    serve({ put: () => HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: closed } }, { status: 409 }) });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const num = within(card("Protocol record")).getByRole("textbox", { name: "Protocol number" });
+    await user.clear(num);
+    await user.type(num, "IRB-2026-201");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(closed);
+    expect(alert.textContent).not.toMatch(/changed elsewhere/);
+    expect(within(alert).queryByRole("button", { name: "Reload" })).toBeNull();
+    expect((within(card("Protocol record")).getByRole("textbox", { name: "Protocol number" }) as HTMLInputElement).value).toBe("IRB-2026-201");
   });
 
   it("shows violations from the save inline on their control's card", async () => {
@@ -272,6 +349,41 @@ describe("Governance settings", () => {
     expect(cert.textContent).toMatch(/overwritten with zeros/);
     expect(cert.textContent).toMatch(/destruction-2026-11-11 0930\.json/);
   });
+
+  // FR-751 (R641 B4, second round): the backups line is a sentence for each status, never the raw code.
+  for (const [status, sentence] of [
+    ["none", "Backups holding them: no listed backup held these files."],
+    ["pending", "Backups holding them: at least one listed backup is still to be removed; the app will try again."],
+    ["unknown-pending", "Backups holding them: at least one listed backup that may still hold them is still there."],
+    ["deleted", "Backups holding them: none is left that holds them; the app removed each one that did."],
+    ["no-longer-present", "Backups holding them: none is left. At least one listed backup is no longer there, and the app has no record of removing it."],
+    ["something-new", "Backups holding them: the app cannot tell how they stand."],
+  ] as const) {
+    it(`the certificate's backups line for "${status}" is a sentence, not the code`, async () => {
+      serve();
+      server.use(
+        http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: "2026-01-01", due: [{ sourceId: "s1", title: "Interview", assetIds: ["a1"] }] })),
+        http.post(url(`/projects/${PID}/retention/destroy`), () =>
+          HttpResponse.json({
+            certificateFile: "Projects/Field/retention/destruction-2026-11-11 0930.json",
+            certificate: { kind: "destruction-certificate", at: "2026-11-11T09:30:00.000Z", actor: "ana", assets: [{ assetId: "a1" }], backups: { status, containing: [], deleted: [] }, notice: "Done." },
+          }),
+        ),
+      );
+      render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const ret = card("Retention and destruction");
+      await within(ret).findByText("Interview");
+      const user = userEvent.setup();
+      await user.click(within(ret).getByRole("button", { name: "Destroy raw data" }));
+      const dialog = screen.getByRole("dialog", { name: "Destroy raw data" });
+      await user.type(within(dialog).getByRole("textbox", { name: /Type destroy to confirm/ }), "destroy");
+      await user.click(within(dialog).getByRole("button", { name: "Destroy permanently" }));
+      const cert = await screen.findByRole("region", { name: "Destruction certificate" });
+      expect(within(cert).getByText(sentence)).toBeTruthy();
+      expect(cert.textContent).not.toContain(`Backups holding them: ${status}.`);
+    });
+  }
 
   it("the project's time zone (R93, R160): defaults explained, set once per click, refused in plain words tied to the field, cleared", async () => {
     serve();
@@ -471,7 +583,7 @@ describe("capture methods (D11)", () => {
 
   it("a locked or read-only project shows the methods but cannot change them, and says why", async () => {
     const cap = serve({ yaml: "captureMethods: [manual_upload, browser_capture]\n" });
-    const why = "This project is locked. Unlock it in the library to change its rules.";
+    const why = "This project is locked, so its rules cannot be changed until it is unlocked.";
     render(<GovernanceSettings api={makeApi()} projectId={PID} readOnlyReason={why} />);
     await loaded();
     expect(box(CAPTURE_LABEL.browser_capture).checked).toBe(true);
@@ -488,7 +600,7 @@ describe("capture methods (D11)", () => {
 });
 
 describe("a locked project or a read-only library: nothing on the screen offers a change (Task 64 review M1)", () => {
-  const REASONS = ["This project is locked. Unlock it in the library to change its rules.", "This library is open read-only here, so its rules cannot be changed."];
+  const REASONS = ["This project is locked, so its rules cannot be changed until it is unlocked.", "This library is open read-only here, so its rules cannot be changed."];
   it.each(REASONS)("“%s”: approval documents, time zone and destruction are off, the reason is shown once, and no request is sent", async (why) => {
     const sent: string[] = [];
     serve();
@@ -602,6 +714,78 @@ describe("capture methods, smaller points (Task 64 review)", () => {
     expect((screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  // R468 (I2, by its reason): the legal-basis fields go back WITHOUT a remount, so focus stays on the same element.
+  it("a cancelled reason puts the web legal basis back, and focus on the same field (R468)", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const field = within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for captures from the web/ }) as HTMLInputElement;
+    await user.type(field, "Public task{Enter}");
+    await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for captures from the web/ })).toBe(field);
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("a cancelled reason puts the typed-references legal basis back, and focus on the same field (R468)", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const find = () => within(card("How Find and acquire may get works")).getByRole("textbox", { name: /Default legal basis for records made from typed references/ }) as HTMLInputElement;
+    const field = find();
+    await user.type(field, "Legitimate interest{Enter}");
+    await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(field.value).toBe(""));
+    expect(find()).toBe(field);
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("a comma-separated list whose reason is cancelled goes back to the saved value (FR-390)", async () => {
+    serve({ yaml: "protocol:\n  platforms: [youtube]\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const field = () => within(card("Protocol record")).getByRole("textbox", { name: "Platforms" }) as HTMLInputElement;
+    expect(field().value).toBe("youtube");
+    await user.type(field(), ", vimeo");
+    await user.tab();
+    await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(field().value).toBe("youtube"));
+    expect((screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  // R468 (I2): the draft goes back WITHOUT the field being remounted, so focus comes back to the
+  // same element the dialog was opened from (Enter) or that Tab had moved to (the next field).
+  it("a cancelled reason puts the list back and focus on the same field it was opened from, by Enter (FR-390, R468)", async () => {
+    serve({ yaml: "protocol:\n  platforms: [youtube]\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const field = within(card("Protocol record")).getByRole("textbox", { name: "Platforms" }) as HTMLInputElement;
+    await user.type(field, ", vimeo{Enter}");
+    await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(field.value).toBe("youtube"));
+    expect(within(card("Protocol record")).getByRole("textbox", { name: "Platforms" })).toBe(field);
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("a cancelled reason puts the list back and focus on the field Tab had moved to (FR-390, R468)", async () => {
+    serve({ yaml: "protocol:\n  platforms: [youtube]\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const field = within(card("Protocol record")).getByRole("textbox", { name: "Platforms" }) as HTMLInputElement;
+    const next = within(card("Protocol record")).getByRole("textbox", { name: "Populations" });
+    await user.type(field, ", vimeo");
+    await user.tab();
+    await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(field.value).toBe("youtube"));
+    expect(within(card("Protocol record")).getByRole("textbox", { name: "Platforms" })).toBe(field);
+    expect(document.activeElement).toBe(next);
+  });
+
   it("the reason dialog shows the typed legal basis as the person's own text, with its own direction (M7)", async () => {
     serve();
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
@@ -620,5 +804,603 @@ describe("capture methods, smaller points (Task 64 review)", () => {
     const note = within(card("Capture methods")).getByRole("note", { name: /What a capture from the web also needs/ });
     expect(note.textContent).toMatch(/platforms the protocol approves/);
     expect(note.textContent).not.toMatch(/Nothing else/);
+  });
+});
+
+describe("How Find and acquire may get works (Find and acquire Task F13; R301, R302 b; plan Amendment A3)", () => {
+  const FIND = "How Find and acquire may get works";
+  const ELICIT = "Elicit (a commercial service; it receives the words you type and nothing about this project)";
+  const findCard = () => within(card(FIND));
+  const way = (label: string) => findCard().getByRole("checkbox", { name: label }) as HTMLInputElement;
+  const lookups = () => within(card("Processing location")).getByRole("textbox", { name: "Metadata lookups" }) as HTMLInputElement;
+  const reason = async (user: ReturnType<typeof userEvent.setup>, text: string) => {
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), text);
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Dr Ana Souza");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+  };
+
+  it("the three ways, ticked by default, and the one line R301 fixed for good", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    for (const m of ["reference_lookup", "free_copy", "library_access"] as const) expect(way(ACQUIRE_LABEL[m]).checked, m).toBe(true);
+    expect(card(FIND).textContent).toContain("A file found for a record is never added without your confirmation.");
+    expect(way(ELICIT).checked).toBe(false);
+    expect(card(FIND).textContent).not.toMatch(/free_copy|reference_lookup|library_access/);
+  });
+
+  it("unticking free copies writes acquireMethods without free_copy, with no reason asked", async () => {
+    const cap = serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(way(ACQUIRE_LABEL.free_copy));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(way(ACQUIRE_LABEL.free_copy).checked).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    const saved = parse(cap.puts[0]!.body.yaml);
+    expect(saved.acquireMethods).toEqual(["reference_lookup", "library_access"]);
+    expect(cap.puts[0]!.body.reason).toBeUndefined();
+    expect(cap.puts[0]!.body.yaml).toMatch(/^# Rules reviewed by the IRB office/);
+  });
+
+  it("ticking it asks for a reason, as the other loosenings do, and the PUT carries it", async () => {
+    const cap = serve({ yaml: "acquireMethods: [reference_lookup, library_access]\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    expect(way(ACQUIRE_LABEL.free_copy).checked).toBe(false);
+    await user.click(way(ACQUIRE_LABEL.free_copy));
+    expect(screen.getByRole("dialog", { name: "Record a reason" }).textContent).toMatch(/loosens the project's rules/);
+    await reason(user, "Open-access copies are fine here");
+    expect(way(ACQUIRE_LABEL.free_copy).checked).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(parse(cap.puts[0]!.body.yaml).acquireMethods).toEqual(["reference_lookup", "free_copy", "library_access"]);
+    expect(cap.puts[0]!.body.reason).toBe("Open-access copies are fine here (Dr Ana Souza)");
+  });
+
+  it("the Elicit box and the vendors field agree both ways; ticking asks for a reason and declares the vendor", async () => {
+    const cap = serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    // Tick the box: the field shows it.
+    await user.click(way(ELICIT));
+    await reason(user, "Elicit is in the protocol");
+    expect(way(ELICIT).checked).toBe(true);
+    expect(lookups().value).toBe("crossref, openalex, openlibrary, loc, elicit");
+    // Edit the field: the box follows.
+    await user.clear(lookups());
+    await user.type(lookups(), "crossref, openalex");
+    await user.tab();
+    expect(way(ELICIT).checked).toBe(false);
+    await user.clear(lookups());
+    await user.type(lookups(), "crossref, elicit");
+    await user.tab();
+    // Through the field it is the same loosening, with the same reason asked.
+    await reason(user, "Elicit is in the protocol");
+    expect(way(ELICIT).checked).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    const saved = parse(cap.puts[0]!.body.yaml);
+    expect(saved.processing.metadata_lookup).toEqual(["crossref", "elicit"]);
+    expect(saved.vendors).toEqual([{ id: "elicit" }]);
+  });
+
+  it("unticking Elicit removes it from metadata lookups and nothing else; the vendors stay byte for byte; no reason asked", async () => {
+    const vendors = "vendors:\n  - id: deepl # translation, DPA signed 2026-03\n    dpa: true\n  - id: elicit\n    dpa: true\n";
+    const yaml = `${YAML}processing:\n  metadata_lookup: [crossref, elicit, openalex]\n  translation: [deepl]\n${vendors}`;
+    const cap = serve({ yaml });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    expect(way(ELICIT).checked).toBe(true);
+    await user.click(way(ELICIT));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(lookups().value).toBe("crossref, openalex");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    const text: string = cap.puts[0]!.body.yaml;
+    expect(parse(text).processing).toEqual({ metadata_lookup: ["crossref", "openalex"], translation: ["deepl"] });
+    expect(text).toContain(vendors);
+  });
+
+  it("ticking Elicit where a vendor of that name is already declared keeps its declaration as it is", async () => {
+    const vendors = "vendors:\n  - id: elicit # DPA signed\n    dpa: true\n";
+    const cap = serve({ yaml: `${YAML}${vendors}` });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(way(ELICIT));
+    await reason(user, "Approved");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    const text: string = cap.puts[0]!.body.yaml;
+    expect(text).toContain(vendors);
+    expect(parse(text).vendors).toEqual([{ id: "elicit", dpa: true }]);
+    expect(parse(text).processing.metadata_lookup).toEqual(["crossref", "openalex", "openlibrary", "loc", "elicit"]);
+  });
+
+  it("the reference-lookup legal basis is there: set in the form (a governed loosening) and written under its category", async () => {
+    const cap = serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    const field = findCard().getByRole("textbox", { name: /Default legal basis for records made from typed references/ });
+    const hint = document.getElementById(field.getAttribute("aria-describedby") ?? "");
+    expect(hint?.textContent).toMatch(/For records made from references you type into Find and acquire/);
+    await user.type(field, "Legitimate interest, GDPR Art. 6(1)(f)");
+    await user.tab();
+    await reason(user, "Bibliographic records only");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(parse(cap.puts[0]!.body.yaml).consent.defaultLegalBasis).toEqual({ "reference-lookup": "Legitimate interest, GDPR Art. 6(1)(f)" });
+  });
+
+  it("a locked project shows the boxes but cannot change them", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} readOnlyReason="This project is locked, so its rules cannot be changed until it is unlocked." />);
+    await loaded();
+    for (const b of findCard().getAllByRole("checkbox") as HTMLInputElement[]) expect(b.disabled).toBe(true);
+    expect((findCard().getByRole("textbox", { name: /Default legal basis/ }) as HTMLInputElement).disabled).toBe(true);
+  });
+});
+
+describe("The Elicit box says what the rules in force say (R314 a, e, f)", () => {
+  const FIND = "How Find and acquire may get works";
+  const ELICIT = "Elicit (a commercial service; it receives the words you type and nothing about this project)";
+  const findCard = () => within(card(FIND));
+  const elicitBox = () => findCard().getByRole("checkbox", { name: ELICIT }) as HTMLInputElement;
+  const described = (el: HTMLElement) =>
+    (el.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" | ");
+  const DEFAULT_LOOKUPS = ["crossref", "openalex", "openlibrary", "loc"];
+  /** The service's own violation for a vendor dropped by a profile (core merge.ts), as GET /governance gives it. */
+  const dropped = (profile: "gdpr" | "hipaa") => ({ control: "processing.metadata_lookup", required: DEFAULT_LOOKUPS, actual: [...DEFAULT_LOOKUPS, "elicit"], profile });
+  const file = (profile: string, agreement: string) =>
+    `profiles: [${profile}]\nprocessing:\n  metadata_lookup: [crossref, openalex, openlibrary, loc, elicit]\nvendors:\n  - id: elicit\n${agreement}`;
+  const NOT_ALLOWED = /Named, but NOT allowed:/;
+  const ALLOWED = "Allowed by this project's rules.";
+
+  it("GDPR, Elicit named without dpa: ticked, Named, but NOT allowed, with the reason, tied to the box; the violation is on this card too", async () => {
+    serve({ yaml: file("gdpr", ""), violations: [dropped("gdpr")] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(elicitBox().checked).toBe(true);
+    const said = described(elicitBox());
+    expect(said).toMatch(NOT_ALLOWED);
+    expect(said).toContain("Named, but NOT allowed: under GDPR, a data processing agreement must be recorded for Elicit under vendors (dpa: true).");
+    expect(said).not.toContain(ALLOWED);
+    expect(card(FIND).textContent).toMatch(/processing\.metadata_lookup: GDPR requires/);
+  });
+
+  it("GDPR with dpa: true: Allowed by this project's rules.", async () => {
+    serve({ yaml: file("gdpr", "    dpa: true\n"), violations: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain(ALLOWED);
+    expect(described(elicitBox())).not.toMatch(NOT_ALLOWED);
+  });
+
+  it("HIPAA without baa: not allowed, with its reason; with baa: true: allowed", async () => {
+    serve({ yaml: file("hipaa", ""), violations: [dropped("hipaa")] });
+    const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain("Named, but NOT allowed: under HIPAA, a business associate agreement must be recorded for Elicit under vendors (baa: true).");
+    view.unmount();
+    serve({ yaml: file("hipaa", "    baa: true\n"), violations: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain(ALLOWED);
+  });
+
+  it("no profile: allowed; unticked: neither sentence", async () => {
+    serve({ yaml: file("", ""), violations: [] });
+    const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain(ALLOWED);
+    view.unmount();
+    serve({ violations: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(elicitBox().checked).toBe(false);
+    expect(card(FIND).textContent).not.toContain(ALLOWED);
+    expect(card(FIND).textContent).not.toMatch(NOT_ALLOWED);
+  });
+
+  it("R314 e: ticking then unticking in one draft removes the vendor entry the draft added; one the saved file had stays byte for byte", async () => {
+    const cap = serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(elicitBox());
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Trying");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Dr Ana Souza");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    await user.click(elicitBox());
+    await user.click(within(card("Protocol record")).getByRole("checkbox", { name: "A protocol record is required before capture" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    const saved = parse(cap.puts[0]!.body.yaml);
+    expect(saved.vendors).toBeUndefined();
+    expect(saved.processing.metadata_lookup).not.toContain("elicit");
+  });
+
+  it("R316 a: a violation with no profile, or one the screen has no words for, says only that the rules in force do not allow it; the GDPR and HIPAA reasons are as built", async () => {
+    const bare = { control: "processing.metadata_lookup", required: DEFAULT_LOOKUPS, actual: [...DEFAULT_LOOKUPS, "elicit"] };
+    serve({ yaml: file("", ""), violations: [bare] });
+    const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain("Named, but NOT allowed by the rules in force.");
+    expect(described(elicitBox())).not.toMatch(/undefined|profile/);
+    expect(described(elicitBox())).not.toContain(ALLOWED);
+    view.unmount();
+    serve({ yaml: file("", ""), violations: [{ ...bare, profile: "ferpa" }] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain("Named, but NOT allowed by the rules in force.");
+    expect(described(elicitBox())).not.toMatch(/ferpa|profile does not allow/);
+  });
+
+  it("R316 b: ticked while the project may not look references up: says Elicit is not asked, tied to the box; with looking up allowed: Allowed", async () => {
+    const NOT_ASKED = "Named, but Find and acquire may not look references up in this project, so Elicit is not asked.";
+    serve({ yaml: `acquireMethods: [free_copy, library_access]\nprocessing:\n  metadata_lookup: [crossref, elicit]\nvendors:\n  - id: elicit\n`, violations: [] });
+    const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(elicitBox().checked).toBe(true);
+    expect(described(elicitBox())).toContain(NOT_ASKED);
+    expect(described(elicitBox())).not.toContain(ALLOWED);
+    view.unmount();
+    serve({ yaml: `acquireMethods: [reference_lookup]\nprocessing:\n  metadata_lookup: [crossref, elicit]\nvendors:\n  - id: elicit\n`, violations: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain(ALLOWED);
+    expect(described(elicitBox())).not.toContain(NOT_ASKED);
+  });
+
+  it("R316 b: a violation still comes first when lookups are not allowed either", async () => {
+    serve({ yaml: `profiles: [gdpr]\nacquireMethods: [free_copy]\nprocessing:\n  metadata_lookup: [crossref, openalex, openlibrary, loc, elicit]\nvendors:\n  - id: elicit\n`, violations: [dropped("gdpr")] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(described(elicitBox())).toContain("Named, but NOT allowed: under GDPR");
+    expect(described(elicitBox())).not.toContain(ALLOWED);
+  });
+
+  it("R316 b: ticked but not yet saved, the sentence says it will be said once the changes are saved", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(elicitBox());
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Trying");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Dr Ana Souza");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    expect(elicitBox().checked).toBe(true);
+    expect(described(elicitBox())).toContain("What this project's rules allow for Elicit is said here once the changes are saved.");
+    expect(described(elicitBox())).not.toContain(ALLOWED);
+  });
+
+  it("R316 c: an entry the researcher typed for Elicit in the same draft (an agreement, a comment) stays when the box is unticked; nothing typed: nothing left of the box's entry", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(elicitBox());
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Trying");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Dr Ana Souza");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    const raw = screen.getByRole("textbox", { name: "governance.yaml" }) as HTMLTextAreaElement;
+    expect(raw.value).toContain("- id: elicit\n");
+    fireEvent.change(raw, { target: { value: raw.value.replace("- id: elicit\n", "- id: elicit # DPA signed 2026-10\n    dpa: true\n") } });
+    await user.click(elicitBox());
+    expect(elicitBox().checked).toBe(false);
+    const text = (screen.getByRole("textbox", { name: "governance.yaml" }) as HTMLTextAreaElement).value;
+    expect(text).toContain("vendors:");
+    expect(text).toContain("- id: elicit # DPA signed 2026-10\n    dpa: true\n");
+    expect(parse(text).vendors).toEqual([{ id: "elicit", dpa: true }]);
+    expect(parse(text).processing.metadata_lookup).not.toContain("elicit");
+  });
+
+  it("R316 c: a comment alone on the box's entry also keeps it", async () => {
+    serve();
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(elicitBox());
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Trying");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Dr Ana Souza");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    const raw = screen.getByRole("textbox", { name: "governance.yaml" }) as HTMLTextAreaElement;
+    fireEvent.change(raw, { target: { value: raw.value.replace("- id: elicit\n", "- id: elicit # to be agreed\n") } });
+    await user.click(elicitBox());
+    const text = (screen.getByRole("textbox", { name: "governance.yaml" }) as HTMLTextAreaElement).value;
+    expect(text).toContain("# to be agreed");
+    expect(parse(text).vendors).toEqual([{ id: "elicit" }]);
+  });
+
+  it("R314 f: ways the rules file names that this version does not know are kept as written when a box is ticked or unticked", async () => {
+    const cap = serve({ yaml: "acquireMethods: [reference_lookup, a_later_way]\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const user = userEvent.setup();
+    await user.click(findCard().getByRole("checkbox", { name: ACQUIRE_LABEL.reference_lookup }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(findCard().getByRole("checkbox", { name: ACQUIRE_LABEL.library_access }));
+    const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Library access agreed");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Dr Ana Souza");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(parse(cap.puts[0]!.body.yaml).acquireMethods).toEqual(["library_access", "a_later_way"]);
+  });
+});
+
+describe("rules the engine cannot read are said (R379 FR-A18, R58)", () => {
+  const PROBE = "encryption: {atRest: optional}\nresidencey: {allowed: [local]}\n";
+  const FIXED = "encryption: {atRest: optional}\nresidency: {allowed: [device]}\n";
+  const ALERT = "The app cannot read this project's rules. Until they are corrected it refuses every capture, import, change and export in this project.";
+
+  function serveRead(get: Record<string, unknown>, put?: Record<string, unknown>) {
+    const puts: any[] = [];
+    server.use(
+      http.get(url(`/projects/${PID}/governance`), () => HttpResponse.json({ sha256: SHA, violations: [], ...get })),
+      http.put(url(`/projects/${PID}/governance`), async ({ request }) => {
+        puts.push(await request.json());
+        return HttpResponse.json({ violations: [], loosened: [], sha256: "b".repeat(64), readable: true, issues: [], warnings: [], ...put });
+      }),
+      http.get(url(`/projects/${PID}/protocol/documents`), () => HttpResponse.json({ documents: [] })),
+      http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, due: [] })),
+    );
+    return puts;
+  }
+
+  it("readable false: the alert and the issues; the cards still render; a corrected text saves and the alert goes; focus is not moved", async () => {
+    const puts = serveRead({ yaml: PROBE, readable: false, issues: ["residencey: unknown key (check spelling) in governance.yaml"], warnings: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const alert = screen.getAllByRole("alert").find((a) => a.textContent?.includes(ALERT))!;
+    expect(alert).toBeTruthy();
+    expect(alert.className).toContain("ao-warning");
+    expect(within(alert).getByRole("listitem").textContent).toBe("residencey: unknown key (check spelling) in governance.yaml");
+    expect(document.activeElement).toBe(document.body);
+    // The cards still show what the file says, so it can be corrected.
+    expect((within(card("Encryption")).getByRole("combobox", { name: "Encryption at rest" }) as HTMLSelectElement).value).toBe("optional");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "governance.yaml" }), { target: { value: FIXED } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(puts[0].yaml).toBe(FIXED);
+    expect(screen.queryByText(ALERT)).toBeNull();
+    expect(screen.queryByText(/residencey: unknown key/)).toBeNull();
+  });
+
+  it("readable with warnings: a note (not an alert) and the list; gone after a save that has none", async () => {
+    const w = 'consent.defaultLegalBasis.manual_upload: ignored, "manual-upload" is set (the old spelling of the same category)';
+    serveRead({ yaml: YAML, readable: true, issues: [], warnings: [w] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const lead = screen.getByText("The rules were read, with these notes:");
+    const note = lead.closest("div")!;
+    expect(note.getAttribute("role")).not.toBe("alert");
+    expect(within(note).getByRole("listitem").textContent).toBe(w);
+    expect(screen.queryByText(ALERT)).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "governance.yaml" }), { target: { value: `${YAML}audit:\n  enabled: true\n` } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(screen.queryByText("The rules were read, with these notes:")).toBeNull();
+  });
+
+  it("R397 a: a missing file: the alert with its issue; a save asks for a reason and an approver, then puts the rules back", async () => {
+    const MISSING = "The rules file (governance.yaml) is missing from this project's folder.";
+    const puts: any[] = [];
+    server.use(
+      http.get(url(`/projects/${PID}/governance`), () => HttpResponse.json({ yaml: "", sha256: SHA, violations: [], readable: false, issues: [MISSING], warnings: [] })),
+      http.put(url(`/projects/${PID}/governance`), async ({ request }) => {
+        const b = (await request.json()) as { reason?: string };
+        puts.push(b);
+        if (!b.reason) return HttpResponse.json({ error: { code: "VALIDATION", message: "The project's rules file is missing, so putting rules back needs a reason: audit.enabled is looser than the strictest rules" } }, { status: 400 });
+        return HttpResponse.json({ violations: [], loosened: [], sha256: "b".repeat(64), readable: true, issues: [], warnings: [] });
+      }),
+      http.get(url(`/projects/${PID}/protocol/documents`), () => HttpResponse.json({ documents: [] })),
+      http.get(url(`/projects/${PID}/retention`), () => HttpResponse.json({ destroyAfter: null, due: [] })),
+    );
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const alert = screen.getAllByRole("alert").find((a) => a.textContent?.includes(ALERT))!;
+    expect(within(alert).getByRole("listitem").textContent).toBe(MISSING);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "governance.yaml" }), { target: { value: FIXED } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const dialog = await screen.findByRole("dialog", { name: "Record a reason" });
+    expect(dialog.textContent).toMatch(/is missing, so putting rules back needs a reason/);
+    await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), "Putting the rules back");
+    await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Ana");
+    await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    await screen.findByText("Saved.");
+    expect(puts).toHaveLength(2);
+    expect(puts[1].reason).toBe("Putting the rules back (Ana)");
+    expect(puts[1].yaml).toBe(FIXED);
+    expect(screen.queryByText(ALERT)).toBeNull();
+  });
+
+  it("R397 d: an issue quoting markup is shown as text, never as markup", async () => {
+    const issue = "<img src=x onerror=alert(1)>: unknown key (check spelling) in governance.yaml";
+    serveRead({ yaml: PROBE, readable: false, issues: [issue], warnings: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    const alert = screen.getAllByRole("alert").find((a) => a.textContent?.includes(ALERT))!;
+    expect(within(alert).getByRole("listitem").textContent).toBe(issue);
+    expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("readable without warnings: nothing new is shown", async () => {
+    serveRead({ yaml: YAML, readable: true, issues: [], warnings: [] });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(screen.queryByText(ALERT)).toBeNull();
+    expect(screen.queryByText("The rules were read, with these notes:")).toBeNull();
+    expect(screen.queryAllByRole("alert")).toHaveLength(0);
+  });
+});
+
+describe("Automatic transcription, on the Governance screen (whole channels, Task 9)", () => {
+  const LABEL = "Transcribe captured audio and video automatically";
+  const background = () => backgroundApi(createClient(BASE, TOKEN));
+
+  it('the Governance screen shows "Transcribe captured audio and video automatically" and saves it once', async () => {
+    serve();
+    const m = mockBackground({ noEvents: true, holdSwitches: true }, BASE);
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} />);
+    const section = await screen.findByRole("region", { name: "Automatic transcription" });
+    const box = (await within(section).findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(box.checked).toBe(false);
+    expect(
+      within(section).getByText(
+        "Applies to captures from links, channels, playlists and profiles. Files you import or drop in are not transcribed by this switch; “Transcribe everything without a transcript” in the sources list covers them.",
+      ),
+    ).toBeTruthy();
+    await userEvent.click(box);
+    await waitFor(() => expect(m.count(`PUT /projects/${PID}/automation`)).toBe(1));
+    // Disabled while saving: a second press sends nothing.
+    expect(box.disabled).toBe(true);
+    expect(box.checked).toBe(true);
+    await userEvent.click(box);
+    m.release();
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(box.checked).toBe(true);
+    expect(m.bodies(`PUT /projects/${PID}/automation`)).toEqual([{ transcribeNewMedia: true }]);
+    // The governance rules themselves are not saved by the switch.
+    expect(screen.getByRole("button", { name: "Save changes" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("a failed save puts the switch back and says so", async () => {
+    serve();
+    const m = mockBackground(
+      {
+        noEvents: true,
+        automation: { [PID]: { transcribeNewMedia: true } },
+        automationAnswer: () => HttpResponse.json({ error: { code: "READ_ONLY", message: "This library is read-only." } }, { status: 409 }),
+      },
+      BASE,
+    );
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} />);
+    const box = (await screen.findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+    await waitFor(() => expect(box.checked).toBe(true));
+    await userEvent.click(box);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("This library is read-only, so nothing was changed.");
+    expect(box.checked).toBe(true);
+    expect(box.disabled).toBe(false);
+    expect(m.count(`PUT /projects/${PID}/automation`)).toBe(1);
+  });
+
+  it("the project's switch is off on a read-only library, with the screen's reason", async () => {
+    serve();
+    const m = mockBackground({ noEvents: true }, BASE);
+    server.use(...m.handlers);
+    const why = "This library is read-only, so its rules cannot be changed here.";
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} readOnlyReason={why} />);
+    const box = (await screen.findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+    await waitFor(() => expect(m.count(`GET /projects/${PID}/automation`)).toBe(1));
+    expect(box.disabled).toBe(true);
+    const described = (box.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "");
+    expect(described).toContain(why);
+    await userEvent.click(box);
+    expect(m.count(`PUT /projects/${PID}/automation`)).toBe(0);
+  });
+
+  it("a failed first read of the project's switch says so, with Try again; pressed, it reads again and the switch is shown (R684)", async () => {
+    serve();
+    const m = mockBackground(
+      { noEvents: true, extra: [http.get(`${BASE}/projects/:id/automation`, () => HttpResponse.json({ error: { code: "INTERNAL", message: "Something went wrong." } }, { status: 500 }), { once: true })] },
+      BASE,
+    );
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} />);
+    const section = await screen.findByRole("region", { name: "Automatic transcription" });
+    const alert = await within(section).findByRole("alert");
+    expect(alert.textContent).toBe("This setting could not be read.Try again");
+    const box = within(section).getByRole("checkbox", { name: LABEL }) as HTMLInputElement;
+    expect(box.disabled).toBe(true);
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(within(section).queryByRole("alert")).toBeNull();
+    expect(m.count(`GET /projects/${PID}/automation`)).toBe(1);
+    expect(document.activeElement).toBe(within(section).getByRole("heading", { level: 2, name: "Automatic transcription" }));
+  });
+
+  it("a first read of the project's switch that never answers is given up at the screen's first-read limit, with Try again (R684)", async () => {
+    serve();
+    const m = mockBackground({ noEvents: true, holdReads: true }, BASE);
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} firstReadMs={300} />);
+    const section = await screen.findByRole("region", { name: "Automatic transcription" });
+    const alert = await within(section).findByRole("alert", {}, { timeout: 5000 });
+    expect(alert.textContent).toBe("This setting could not be read.Try again");
+    m.release();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    const box = within(section).getByRole("checkbox", { name: LABEL }) as HTMLInputElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(m.count(`GET /projects/${PID}/automation`)).toBe(2);
+  });
+
+  it("two changes of the project's switch in the same moment send one request (R684)", async () => {
+    serve();
+    const m = mockBackground({ noEvents: true }, BASE);
+    server.use(...m.handlers);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} background={background()} />);
+    const box = (await screen.findByRole("checkbox", { name: LABEL })) as HTMLInputElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+    act(() => {
+      fireEvent.click(box);
+      fireEvent.click(box);
+    });
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(m.bodies(`PUT /projects/${PID}/automation`)).toEqual([{ transcribeNewMedia: true }]);
+    expect(box.checked).toBe(true);
+  });
+
+  it("on a locked project the section is not shown and nothing is read for it; unlocked, it appears with the read value (R686)", async () => {
+    serve();
+    // The service refuses a locked project's switch (423), as it refuses the project's other routes.
+    server.use(...lockedAutomation());
+    const m = mockBackground({ noEvents: true, automation: { [PID]: { transcribeNewMedia: true } }, locked: [PID] }, BASE);
+    server.use(...m.handlers);
+    const why = "This project is locked, so its rules cannot be changed until it is unlocked.";
+    const api = makeApi();
+    const bg = background();
+    const view = render(<GovernanceSettings api={api} projectId={PID} background={bg} readOnlyReason={why} projectLocked />);
+    // The screen's other sections have been read and shown: the switch has had every chance to read.
+    await screen.findByText("Nothing is due for destruction.");
+    expect(screen.queryByRole("heading", { name: "Automatic transcription" })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: LABEL })).toBeNull();
+    expect(m.count(`GET /projects/${PID}/automation`)).toBe(0);
+    expect(screen.queryAllByRole("alert")).toHaveLength(0);
+    // Unlocked: the section appears and reads the project's value.
+    server.use(...mockBackground({ noEvents: true, automation: { [PID]: { transcribeNewMedia: true } } }, BASE).handlers);
+    view.rerender(<GovernanceSettings api={api} projectId={PID} background={bg} />);
+    const section = await screen.findByRole("region", { name: "Automatic transcription" });
+    const box = within(section).getByRole("checkbox", { name: LABEL }) as HTMLInputElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(box.checked).toBe(true);
   });
 });

@@ -5,9 +5,11 @@
  * over to the report.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApiClient } from "../../api/client";
+import { STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient, type ApiClientError } from "../../api/client";
+import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } from "../../api/firstRead";
 import { isProgressFor, type BatchState, type ImportApi } from "../../api/import";
 import { ErrorNote, errorText, fmt, Section } from "./shared";
+import { useLeaveSignal } from "../../components/leaveSignals";
 
 const ENDED: ReadonlySet<BatchState> = new Set(["finished", "cancelled", "failed", "undone"]);
 
@@ -19,13 +21,19 @@ export interface StepRunProps {
   onEnded(state: BatchState, error?: string): void;
   /** Focus the heading once shown: the researcher arrived on this run from an address (D1, R145). */
   focusOnArrival?: boolean;
+  /** FR-756: how long each read of the batch's state is waited for (a read given up is one that failed: silent). */
+  firstReadMs?: number;
+  /** FR-756 (R597): how long the event stream is waited for to open before it is closed and tried afresh. */
+  streamOpenMs?: number;
+  /** R641 D2: how long an open event stream may deliver nothing (not even the service's keep-alive) before it is closed and tried afresh. */
+  streamQuietMs?: number;
 }
 
 /** Reconnects after the event stream ends before the batch does (then a message and a manual check). */
 const RECONNECTS = 2;
 const RECONNECT_DELAY_MS = 300;
 
-export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArrival = false }: StepRunProps) {
+export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArrival = false, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: StepRunProps) {
   const heading = useRef<HTMLHeadingElement>(null);
   /** Focus the heading once, when the researcher arrived on this run from an address (D1, R145). */
   const arrival = useRef(focusOnArrival);
@@ -51,9 +59,13 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
   }, []);
 
   /** The batch's state as the service records it; ends the run screen if the batch has ended. */
+  /** R605 M3: the checks are cancelled when the step is left. */
+  const leaving = useLeaveSignal();
   const recheck = useCallback(async (): Promise<boolean> => {
     try {
-      const b = (await api.batches(projectId)).find((x) => x.batchId === batchId);
+      // FR-756: given up after `firstReadMs` (the check on arrival comes before listening: one that never settled kept
+      // the step from ever following the run).
+      const b = (await readWithin((signal) => api.batches(projectId, { signal }), firstReadMs, leaving())).find((x) => x.batchId === batchId);
       if (!b) return false;
       if (ENDED.has(b.state)) {
         end(b.state);
@@ -64,7 +76,7 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
       // the stream or the next check will tell
     }
     return false;
-  }, [api, projectId, batchId, end]);
+  }, [api, projectId, batchId, end, firstReadMs, leaving]);
 
   useEffect(() => {
     const ctl = new AbortController();
@@ -72,12 +84,24 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
     (async () => {
       // On arrival: the batch may already be paused or over (R115 minor).
       if (await recheck()) return;
-      for (let tries = 0; !stop && !over.current; tries++) {
+      // R658, R659: the tries in a row that did not prove themselves. A connection proves itself by delivering a progress
+      // event of this batch, or by staying open and silent to its quiet limit. Any other event (the service's opening
+      // `library.state`, another batch's) proves nothing; nor does a stream that closes at once, or never opens.
+      let tries = 0;
+      while (!stop && !over.current) {
         let failure: unknown;
+        let opened = false;
+        let proved = false;
         try {
-          // A batch that ended before the stream opened would never send its last event: check once open.
-          for await (const e of client.events({ signal: ctl.signal, onOpen: () => void recheck() })) {
+          // A batch that ended before the stream opened would never send its last event: check once open. FR-756 (R597):
+          // a stream not opened within `streamOpenMs` is closed and tried afresh below.
+          const onOpen = () => {
+            opened = true;
+            void recheck();
+          };
+          for await (const e of client.events({ signal: ctl.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
             if (!isProgressFor(batchId, e)) continue;
+            proved = true;
             const d = e.data;
             if (typeof d.done === "number") setDone(d.done);
             if (typeof d.total === "number") setTotal(d.total);
@@ -91,13 +115,17 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
           }
         } catch (err) {
           failure = err;
+          // Once open, the client's "did not answer in time" is only its quiet limit: the stream was open and silent to it.
+          if (opened && isNoAnswerInTime(err)) proved = true;
         }
         if (stop || ctl.signal.aborted || over.current) return;
         // The stream ended while the batch had not: check, then follow it again.
         if (await recheck()) return;
-        if (tries >= RECONNECTS) {
+        if (proved) tries = 0;
+        else if (tries++ >= RECONNECTS) {
           setLost(true);
-          if (failure) setError(errorText(failure));
+          // A stream that got no answer says only its own sentence ("did not answer in time" or "could not be reached").
+          if (failure) setError(isUnreachable(failure) ? (failure as ApiClientError).message : errorText(failure));
           return;
         }
         await new Promise((r) => setTimeout(r, RECONNECT_DELAY_MS));
@@ -107,7 +135,7 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
       stop = true;
       ctl.abort();
     };
-  }, [client, batchId, recheck, end, attempt]);
+  }, [client, batchId, recheck, end, attempt, streamOpenMs, streamQuietMs]);
 
   const checkAgain = async () => {
     setError(null);
@@ -137,11 +165,12 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
       </p>
       <label className="ao-import__progress">
         <span>Import progress</span>
-        <progress value={done} {...(total !== undefined ? { max: total } : {})} />
+        {/* R392: with a total, a bar of that maximum; without one, an open-ended bar (no value, no maximum). */}
+        <progress {...(total !== undefined ? { value: done, max: total } : {})} />
       </label>
       <p role="status">
         {paused ? "Paused. " : ""}
-        {total !== undefined ? `${fmt(done)} of ${fmt(total)} items` : done > 0 ? `${fmt(done)} items` : "Starting…"}
+        {total !== undefined ? `${fmt(done)} of ${fmt(total)} items` : done > 0 ? `${fmt(done)} ${done === 1 ? "item" : "items"} so far` : "Starting…"}
       </p>
       {lost && (
         <div className="ao-import__warning" role="alert">

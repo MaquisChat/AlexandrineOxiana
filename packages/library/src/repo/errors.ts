@@ -1,10 +1,33 @@
 import type { PolicyAction } from "@ao/core";
+import { KeyWipedError } from "../crypto/format.js";
 
 /** The library is open read-only; nothing was evaluated or written. */
 export class ReadOnlyLibraryError extends Error {
   override name = "ReadOnlyLibraryError";
   constructor(readonly reason?: string) {
     super(`The library is open read-only${reason ? ` (${reason})` : ""}; changes are not allowed`);
+  }
+}
+
+/**
+ * FR-749 (R546 1): the library has been closed (or the session that asked is closing it), so nothing more is written
+ * through it; nothing was evaluated or written, and nothing of this change is in the library's folder.
+ */
+export class LibraryClosedError extends Error {
+  override name = "LibraryClosedError";
+  constructor() {
+    super("The library has been closed; nothing more can be changed through it");
+  }
+}
+
+/**
+ * R551 M2: a change asked its own library to close. The close would wait for that change for ever, so it is refused:
+ * the library stays open and the change's turn ends as it would have.
+ */
+export class CloseInsideChangeError extends Error {
+  override name = "CloseInsideChangeError";
+  constructor() {
+    super("A change cannot close its own library; the library was left open");
   }
 }
 
@@ -27,6 +50,16 @@ export class ProjectLockedError extends Error {
   }
 }
 
+/**
+ * A refusal because the project is locked: `ProjectLockedError`, or `KeyWipedError` from an opening whose key a lock
+ * wiped mid-read (R386 a). A reader that tolerates what it cannot read lets these through: a lock is "locked", never
+ * "damaged", "not found" or a shorter result (R404). A file sealed under a key id that is not the project's (a
+ * KeyNotAvailableError that is not a wiped key) stays damage.
+ */
+export function isLockedRefusal(err: unknown): boolean {
+  return err instanceof ProjectLockedError || err instanceof KeyWipedError;
+}
+
 /** Provenance is immutable once captured (spec 3.2). */
 export class ImmutableProvenanceError extends Error {
   override name = "ImmutableProvenanceError";
@@ -45,12 +78,23 @@ export class GovernanceViolationError extends Error {
  * could not be undone or whose marker is unresolved, or an audit log that could not be repaired
  * or appended to when the library was opened. The library's integrity warnings say which.
  */
+export type RecoveryPendingReason = "interrupted-change" | "reopen";
+
 export class RecoveryPendingError extends Error {
   override name = "RecoveryPendingError";
-  constructor(readonly projectId: string) {
+  constructor(
+    readonly projectId: string,
+    /**
+     * R528 M3: what holds the project: an interrupted change not resolved yet (`interrupted-change`), or a problem that
+     * is recorded, and writes resume, only when the library is opened again (`reopen`: an audit append that failed at the
+     * opening, or a change resolved past an audit log that does not match this computer's record of it, R131 d).
+     */
+    readonly reason: RecoveryPendingReason = "interrupted-change",
+  ) {
     super(
-      `Project ${projectId} refuses changes: an earlier change could not be fully undone, or its audit log could not be repaired when the library was opened. ` +
-        "Check the library's integrity warnings, then reopen the library",
+      // FR-736: no advice to reopen, which cannot help while what holds the project stands; the warnings say what does.
+      `Project ${projectId} refuses changes until an interrupted change is resolved or its audit log is repaired. ` +
+        "The library's integrity warnings say which, and what to do.",
     );
   }
 }
@@ -81,6 +125,8 @@ export class PendingWriteIncompleteError extends Error {
   constructor(
     readonly txn: string,
     message: string,
+    /** What kept each path from being undone, when known (R519): a cause and the library-relative path. */
+    readonly causes: ReadonlyArray<{ kind: string; path: string }> = [],
   ) {
     super(message);
   }

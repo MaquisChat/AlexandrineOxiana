@@ -12,23 +12,37 @@
  * from the record's field checks: a cleared review item does not make them say "confirmed by you"
  * (R137). Every answer is dropped when the source changed, the screen closed or the project locked
  * in the meantime.
+ *
+ * Task F18b (R340 e, R330 b): a file got by Find and acquire says, under its line, how it was got — where from (a free
+ * copy and the service that found it, as the Search sources screen names it; or through the researcher's library), when
+ * it was fetched ("Fetched on <date>.", R342 g: the record's time is the fetch's, not when the file was used), and what
+ * the app's check had said when the researcher used it — from the file's own `acquired` record. The host is parsed
+ * from the recorded address (never taken as given); every part from the record is shown through UserText. A file
+ * without such a record shows nothing new.
  */
+import { HELD_FILE_WHY_TEXT } from "@ao/shared";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText, isProjectLocked, type Asset, type Creator, type LibraryApi, type SourcePatch } from "../api/library";
 import { isShowablePicture, type FieldReview, type PendingJob, type VerifiedSource } from "../api/verification";
 import { AvailabilityMark, availabilityText } from "../components/AvailabilityMark";
 import { CitePanel } from "../components/CitePanel";
 import { SourceToolNotice } from "../components/MissingToolNotice";
 import { typeLabel } from "../components/SourceTable";
+import { ReaderLink } from "../components/ReaderLink";
+import { WatchOrigin } from "../components/WatchOrigin";
 import { TranscriptLink } from "../components/TranscriptLink";
+import { usePageRead } from "../components/PageReads";
+import { TryAgain } from "../components/TryAgain";
 import { UserText } from "../components/UserText";
 import { FieldCheck } from "../components/VerificationBadge";
 import { valueText } from "../components/FieldEvidencePopover";
 import "../components/library.css";
 import "../components/verification.css";
+import { COPY_NAME } from "./SearchSources";
 
 export interface SourceDetailProps {
-  api: Pick<LibraryApi, "sources" | "citations" | "verification">;
+  api: Pick<LibraryApi, "sources" | "citations" | "verification" | "watchedFolders">;
   projectId: string;
   sourceId: string;
   readOnly: boolean;
@@ -40,6 +54,8 @@ export interface SourceDetailProps {
   refreshKey?: number;
   /** How long to wait between reads of the record after "Try again" (tests shorten it). */
   retryPollMs?: number;
+  /** FR-756: how long a read of the record is waited for before it is given up (smaller in tests). */
+  firstReadMs?: number;
 }
 
 const IDENTIFIER_LABELS: Record<string, string> = { doi: "DOI", isbn: "ISBN", issn: "ISSN", pmid: "PubMed ID", pmcid: "PubMed Central ID", arxiv: "arXiv", url: "Web address" };
@@ -75,6 +91,67 @@ export const FIELD_LABELS: Record<string, string> = {
   "/identifiers/isbn": "ISBN",
 };
 const fieldLabel = (pointer: string) => FIELD_LABELS[pointer] ?? pointer.replace(/^\//, "").replace(/\//g, " ");
+
+/** The date form this screen already uses (the availability mark's): "Nov 14, 2026". */
+const ACQUIRED_DATE = new Intl.DateTimeFormat("en", { dateStyle: "medium" });
+/** The check's doubts a record may name (`AcquiredFrom.check.why`): each in the review queue's own words. */
+const DOUBTS: ReadonlySet<string> = new Set(["other-doi", "title-absent", "no-text", "other-version", "other-kind"]);
+
+/** Words with the parts that come from the record marked: those are shown through UserText. */
+type AcquiredWords = Array<string | { user: string }>;
+
+/**
+ * How a file was got, in words (R340 e), from its `acquired` record read defensively; undefined for a file without one.
+ * `<host>` is parsed from the recorded address, never taken from anything else in the record. A free copy fetched in
+ * the app's own window (`via` "sign-in-window", R347 c) says where the window was opened, never "A free copy from". A
+ * file got through the library in the researcher's own browser (`library_access` with `via` "browser-extension", R348 g)
+ * says so, with the host of the tab it was sent from.
+ */
+export function acquiredWords(a: Asset): AcquiredWords | undefined {
+  const r: unknown = a.acquired;
+  if (!r || typeof r !== "object" || Array.isArray(r)) return undefined;
+  const { method, via, service, address, at, check } = r as Record<string, unknown>;
+  let host: string | undefined;
+  try {
+    const u = new URL(typeof address === "string" ? address : "");
+    if ((u.protocol === "https:" || u.protocol === "http:") && u.host) host = u.host;
+  } catch {
+    host = undefined;
+  }
+  const out: AcquiredWords = [];
+  if (method === "free_copy" && via === "sign-in-window") {
+    // R347 c: a link opened in the app's own window — the host it was opened at, which need not have served the file.
+    out.push(...(host ? ["Fetched in the app's own window, opened at ", { user: host }, "."] : ["Fetched in the app's own window."]));
+  } else if (method === "free_copy") {
+    const svc = typeof service === "string" && Object.hasOwn(COPY_NAME, service) ? COPY_NAME[service as keyof typeof COPY_NAME] : undefined;
+    out.push("A free copy");
+    if (host) out.push(" from ", { user: host });
+    if (svc) out.push(", found through ", svc);
+    out.push(".");
+  } else if (method === "library_access" && via === "browser-extension") {
+    // R348 g: sent by the paired extension from the researcher's own browser — the host is the tab's, as recorded.
+    out.push(...(host ? ["Got through your library in your own browser, sent from ", { user: host }, "."] : ["Got through your library in your own browser."]));
+  } else if (method === "library_access") {
+    out.push(...(host ? ["Fetched through your library (", { user: host }, ")."] : ["Fetched through your library."]));
+  } else out.push("Got through Find and acquire.");
+  const when = typeof at === "string" ? new Date(at) : undefined;
+  if (when && !Number.isNaN(when.getTime())) out.push(" Fetched on ", { user: ACQUIRED_DATE.format(when) }, ".");
+  const c = check && typeof check === "object" ? (check as Record<string, unknown>) : undefined;
+  if (c?.result === "match") out.push(" The app's check had said it looked like the right file.");
+  else if (c?.result === "accepted-after-mismatch" && typeof c.why === "string" && DOUBTS.has(c.why))
+    out.push(` You used it although the app's check had a doubt: ${HELD_FILE_WHY_TEXT[c.why as keyof typeof HELD_FILE_WHY_TEXT]}`);
+  return out;
+}
+
+function AcquiredLine({ asset }: { asset: Asset }) {
+  const words = acquiredWords(asset);
+  if (!words) return null;
+  return (
+    <p className="ao-muted ao-source__acquired">
+      {words.map((w, i) => (typeof w === "string" ? <span key={i}>{w}</span> : <UserText key={i}>{w.user}</UserText>))}
+    </p>
+  );
+}
 
 function formatBytes(n: number | undefined): string {
   if (n === undefined) return "";
@@ -131,9 +208,15 @@ type RetryState = { state: "idle"; error?: string } | { state: "running" } | { s
 /** Reads of the record after "Try again" before the screen stops following the work. */
 const RETRY_READS = 60;
 
-export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, retryPollMs = 2000 }: SourceDetailProps) {
+export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
   const [file, setFile] = useState<VerifiedSource | undefined>();
   const [error, setError] = useState<string | undefined>();
+  /** FR-756: the record's last read got no answer (none in time, or none at all): its sentence, with "Try again". */
+  const [unanswered, setUnanswered] = useState<string | undefined>();
+  /** "Try again" moves it on; `recordOut`: a read of the record is in the air (it may never settle). */
+  const [tries, setTries] = useState(0);
+  const recordOut = useRef(false);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({ title: "", issued: "", publisher: "" });
   const [saving, setSaving] = useState(false);
@@ -141,6 +224,8 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   const [recheckNote, setRecheckNote] = useState<string | undefined>();
   const [pictures, setPictures] = useState<Record<string, Picture>>({});
   const [retry, setRetry] = useState<RetryState>({ state: "idle" });
+  /** Bumped when a file was added to this source from its watched folder: the record is read again (R239 a). */
+  const [reloads, setReloads] = useState(0);
   const id = useId();
 
   // Read again only when the source changes (not when the parent re-renders with a new api object).
@@ -181,6 +266,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       gen.current++;
       setFile(undefined);
       setError(undefined);
+      setUnanswered(undefined);
       setEditing(false);
       setRechecking(false);
       setRecheckNote(undefined);
@@ -188,19 +274,48 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     }
     const g = gen.current;
     let live = true;
-    api.sources
-      .get(projectId, sourceId)
+    // FR-756: given up after `firstReadMs` (its request cancelled), and cancelled when the panel is closed.
+    const ac = new AbortController();
+    recordOut.current = true;
+    readWithin((signal) => api.sources.get(projectId, sourceId, { signal }), firstReadMs, ac.signal)
       .then((f) => {
-        if (live && g === gen.current) showFile(f as VerifiedSource);
+        if (!live || g !== gen.current) return;
+        recordOut.current = false;
+        setUnanswered(undefined);
+        showFile(f as VerifiedSource);
       })
       .catch((err: unknown) => {
         if (!live || g !== gen.current) return;
+        recordOut.current = false;
+        // No answer: its own sentence alone, with "Try again"; an answer the panel handles as before. R623 (Minor 1): the
+        // alert of the read before (a refusal) is replaced when this read settles, as a failure replaced it before.
+        if (isUnreachable(err)) {
+          setError(undefined);
+          setUnanswered((err as Error).message);
+          return;
+        }
+        setUnanswered(undefined);
         setError(failed(err, "This source could not be read."));
       });
     return () => {
       live = false;
+      recordOut.current = false;
+      ac.abort();
     };
-  }, [projectId, sourceId, refreshKey, failed]);
+  }, [projectId, sourceId, refreshKey, reloads, failed, firstReadMs, tries]);
+  // R605 I2: inside a page that says one sentence (the library screen), the panel yields its own.
+  const { yields, retryAll, handFocus } = usePageRead("source", {
+    sentence: unanswered,
+    out: () => recordOut.current,
+    retry: () => {
+      setUnanswered(undefined);
+      setTries((n) => n + 1);
+    },
+  });
+
+  /** R641 C2: the panel's "Try again" gave way to the page's (the panel yields now), not to a closed panel or an answer. */
+  const yieldsRef = useRef(yields);
+  yieldsRef.current = yields;
 
   const src = file?.source;
   const variants = src?.title?.variants ?? [];
@@ -410,7 +525,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   return (
     <section aria-label="Source details" className="ao-detail">
       <div className="ao-row">
-        <button type="button" onClick={onClose}>
+        <button type="button" ref={closeRef} onClick={onClose}>
           Close
         </button>
         <button type="button" disabled={readOnly || !src} onClick={startEdit} aria-expanded={editing}>
@@ -420,7 +535,9 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
           {rechecking ? "Rechecking…" : "Recheck"}
         </button>
         {file && src && <TranscriptLink projectId={projectId} assets={file.assets} sourceId={sourceId} />}
+        {file && src && <ReaderLink projectId={projectId} sourceId={sourceId} assets={file.assets} />}
       </div>
+      {file && src && <WatchOrigin api={api.watchedFolders} projectId={projectId} sourceId={sourceId} readOnly={readOnly} onChanged={() => { setReloads((n) => n + 1); changedRef.current?.(); }} />}
       {error && (
         <p role="alert" className="ao-error">
           {error}
@@ -429,7 +546,15 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       <p role="status" className="ao-muted">
         {recheckNote}
       </p>
-      {!src && !error && <p aria-live="polite">Loading…</p>}
+      {unanswered && !yields && (
+        <>
+          <p role="alert" className="ao-error">
+            {unanswered}
+          </p>
+          <TryAgain focusTo={closeRef} onPress={retryAll} onGoneWithFocus={() => yieldsRef.current && handFocus?.()} />
+        </>
+      )}
+      {!src && !error && !unanswered && <p aria-live="polite">Loading…</p>}
       {src && (
         <>
           <div className="ao-row">
@@ -599,6 +724,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
               {file.assets.map((a) => (
                 <li key={a.id}>
                   <UserText>{baseName(a.path)}</UserText> <span className="ao-muted">{[a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
+                  <AcquiredLine asset={a} />
                 </li>
               ))}
             </ul>

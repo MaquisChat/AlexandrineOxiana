@@ -4,6 +4,11 @@
  * (never moved or deleted), encrypted at rest in encrypted projects by the repository's asset APIs.
  *
  * Per dropped path:
+ *   0. a path whose real path lies inside the open library's own folder → `failed`, IN_LIBRARY_TEXT.file, before
+ *      anything is read (R362 c; a found file held for the researcher's check comes in only through the review queue).
+ *      The real path is resolved ONCE and every later open (the stat, the sniff, the hash, the metadata, the copy) goes
+ *      through it (R368 c), so a link re-pointed after the check changes nothing; the file's name as the researcher
+ *      dropped it (a link's own name) is what names the item;
  *   1. a folder → `failed`, "Use Bulk Import for folders" (Task 23 handles folders);
  *   2. the type is sniffed from the content with `file-type` (the extension is never trusted);
  *      only PDF, EPUB, MOBI/AZW, DOCX, images, audio and video are accepted;
@@ -19,6 +24,11 @@
  *      `duplicate`; a likely one (fuzzy) → created and queued for review with the candidate; an item
  *      below AUTO_ACCEPT_THRESHOLD or whose verification needs review → created and queued
  *      (`review/pending.jsonl`, sealed in encrypted projects, R31); else `created`.
+ *
+ * Decision 31 (b), R556 (2): the lookups never wait for a metadata service that asks to wait (a 429, or a 503 with a
+ * wait asked): that service is left out for the file (and, until the time it named, for every file of the session),
+ * and the file is stored at once. A file in review while a lookup was left out has the reason ITEM_REASONS.waiting
+ * (the owner's "Waiting for lookup service response.") and its review entry keeps what was left out (`leftOut`).
  *
  * Identifiers found in a file but not confirmed by a lookup are never recorded or used to find
  * duplicates (R55): they go on the review entry as `hints`. Media (images, video, audio) with GPS,
@@ -38,15 +48,22 @@
  * locked (`HttpClient.purgeSensitive`); the Repo has no lock hook or event yet (carried to Task 30).
  */
 import * as fsp from "node:fs/promises";
+import { basename } from "node:path";
 import { libraryVersion } from "../resources.js";
 import { fileTypeFromFile } from "file-type";
 import { findDuplicate, type DupKey, type FileNamePattern, type SourceFile } from "@ao/core";
 import { UnsafeFileError, extractMetadata } from "../extract/index.js";
-import { lookupContextFor, type HttpClient, type LookupContext } from "../lookup/index.js";
-import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { forgetSensitiveIfLocked, lookupContextFor, type HttpClient, type LookupContext } from "../lookup/index.js";
+import { LibraryClosedError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { whileOpen } from "../library.js";
+import { LookupCancelledError } from "../lookup/http.js";
 import { kindFor, mimeFor } from "../repo/io.js";
 import { storeRequest } from "../repo/sources.js";
-import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, type Repo } from "../repo/repo.js";
+import { addCapturedOriginal, authorizeProcessing, createSourceRefusing, projectCollectionsAndTags, repoLibrary, type Repo } from "../repo/repo.js";
+import { IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
+import { realInsideLibrary, realOrNearest } from "../fs/inside-library.js";
+import type { CreateInTx } from "../repo/sources.js";
+import { isAskedToWait } from "./look-up-state.js";
 import { ITEM_REASONS, LOCATION_REASON, candidateKey, dupKey, itemProvenance, locationRule, reviewFor, sha256File, storeInputs as sharedStoreInputs } from "./common.js";
 import { pendingFor, proxyQueueFor, proxyTypeFor, type ProxyPlan, type ProxyQueue } from "./proxies.js";
 import { serialStore, storeTurn } from "./project-queue.js";
@@ -57,7 +74,12 @@ export { LOCATION_REASON };
 
 const VERSION: string = libraryVersion();
 
-export type AttachStatus = "created" | "attached" | "duplicate" | "needs-review" | "failed";
+/**
+ * `cancelled` (FR-749, R546 2): the library began to close before anything of the file was written (it was still being
+ * looked up, or waiting for its turn); nothing was changed and the file is untouched. Its reason is the one sentence
+ * `attachClosedSentence`.
+ */
+export type AttachStatus = "created" | "attached" | "duplicate" | "needs-review" | "failed" | "cancelled";
 
 export interface AttachOutcome {
   /** The path as given. */
@@ -67,7 +89,25 @@ export interface AttachOutcome {
   reason?: string;
   /** Stored, but something is still to come: e.g. LOCATION_REASON (its location-safe viewing copy waits for the media worker, R83). */
   note?: string;
+  /** A watched folder's collection (`AttachOpts.collectionId`) no longer exists: the new source came in without one (Task W3). */
+  noCollection?: true;
 }
+
+/**
+ * Per call (Task W3). `toSourceId`: the files become further originals of that source. `collectionId`: new sources
+ * get this collection in the same change that creates them, when it exists at that moment (otherwise none, and
+ * the outcome says `noCollection`). `origin`: the file comes from a watched folder; the new source's provenance
+ * says so (`tool: { name: "watched-folder" }`, `externalKeys["watched-folder"] = watchId`), set at creation and never
+ * changed afterwards. Without these, attach behaves exactly as before (drag-and-drop, Bulk Import).
+ */
+export interface AttachOpts {
+  toSourceId?: string;
+  collectionId?: string;
+  origin?: { watchId: string };
+}
+
+/** The tool name a watched folder's sources carry in their provenance, and the external key that names the watch. */
+export const WATCHED_FOLDER_TOOL = "watched-folder";
 
 export interface AttachDeps {
   repo: Repo;
@@ -79,14 +119,31 @@ export interface AttachDeps {
   debug?: (note: string) => void;
   /** Viewing proxies of located photos and videos (R83); default: the library's queue (proxyQueueFor, R85). */
   proxies?: ProxyQueue;
+  /**
+   * A watched folder (Task W2): asked for each file (the item, then each sidecar beside it) before a byte of
+   * it is read; false means its content is not on this computer, and reading it would download it. The item
+   * then fails with NOT_DOWNLOADED_REASON before its type is sniffed, and a sidecar is left out. Absent (drag
+   * and drop, Bulk Import): every file is read as before.
+   */
+  readable?: (path: string) => Promise<boolean>;
+  /**
+   * FR-749 (R546 2): the library session's closing signal, aborted when the library begins to close (the close, the
+   * close inside opening or creating another library, the service's stop). From then on a file not yet in its store
+   * turn is `cancelled`: its lookup's waits are cut short, and nothing of it is written. A file already in its store
+   * turn finishes. Absent: attach behaves as before (the closed library itself still refuses every write).
+   */
+  closing?: AbortSignal;
 }
 
 export interface Attach {
-  attachFiles(projectId: string, paths: string[], opts?: { toSourceId?: string }): Promise<AttachOutcome[]>;
+  attachFiles(projectId: string, paths: string[], opts?: AttachOpts): Promise<AttachOutcome[]>;
 }
 
 export const FOLDER_REASON = "Use Bulk Import for folders";
-const REASONS = {
+/** A file `readable` refused: its content is not on this computer (a cloud drive's online-only file). */
+export const NOT_DOWNLOADED_REASON = "Not downloaded to this Mac. It comes in once it is downloaded.";
+/** The plain reasons attach gives (callers tell them apart, e.g. the watched folder's file kinds). */
+export const ATTACH_REASONS = {
   missing: "The file could not be found or read.",
   notAFile: "Only files can be attached.",
   unsupported: "This kind of file cannot be attached. Attach PDFs, EPUB or Kindle books, Word documents, images, audio or video.",
@@ -96,6 +153,7 @@ const REASONS = {
   failed: "The file could not be attached.",
   ...ITEM_REASONS,
 };
+const REASONS = ATTACH_REASONS;
 
 /**
  * The sniffed (`file-type`) extensions attach accepts: documents and books, images (incl. camera
@@ -122,6 +180,11 @@ export function acceptedType(type: { ext: string; mime: string }): { ext: string
 }
 
 const failed = (path: string, reason: string): AttachOutcome => ({ path, outcome: "failed", reason });
+/** FR-749 (R546 2): nothing of the file was written because the library began to close; the file's name is the last part of its path. */
+const cancelled = (path: string): AttachOutcome => ({ path, outcome: "cancelled", reason: attachClosedSentence(basename(path)) });
+
+/** Thrown inside the creating change when the collection was deleted meanwhile: that change is taken back. */
+class CollectionGone extends Error {}
 
 /** A short label for an added original's file name: its kind and when it was added (no user file name). */
 function addedLabel(kind: string, at: Date): string {
@@ -130,6 +193,8 @@ function addedLabel(kind: string, at: Date): string {
 
 export function createAttach(deps: AttachDeps): Attach {
   const { repo, http } = deps;
+  /** The library has begun to close (R546 2): nothing more of a file is begun. */
+  const closingNow = () => deps.closing?.aborted === true;
   const patterns = deps.patterns ?? [];
 
   /** Per call: the target source, the policy decision, the lookup context and the duplicate keys, each made once. */
@@ -176,7 +241,11 @@ export function createAttach(deps: AttachDeps): Attach {
             throw err;
           }
         })()),
-      lookup: () => (lookup ??= lookupContextFor(repo, projectId, http, deps.debug ? { debug: deps.debug } : {})),
+      // Decision 31 (b), R556 (2) i: an attach (and so a watched folder's bringing-in) never waits for a service that asks
+      // to wait: that service is left out for the file, which comes in at once.
+      // FR-769 (R641 A1): the project's lock ends the attach's lookups at once; its file ends as locked.
+      lookup: () =>
+        (lookup ??= lookupContextFor(repo, projectId, http, deps.debug ? { debug: deps.debug } : {}).then((c): LookupContext => ({ ...c, askedToWait: "leave-out", signal: repo.lockStopOf(projectId) }))),
       /** Inside a queue turn: forget the cached duplicate keys if anyone else stored since this call's last turn. */
       refreshKeys: () => {
         const t = storeTurn(repo, projectId);
@@ -205,22 +274,33 @@ export function createAttach(deps: AttachDeps): Attach {
   }
   type Session = ReturnType<typeof session>;
 
+  /** True when `readable` is given and refuses `path` now (each open of the file asks it again). */
+  const notReadable = async (path: string) => !!deps.readable && !(await deps.readable(path).catch(() => false));
+
   const storeInputs = (projectId: string) => sharedStoreInputs(repo, projectId, undefined, deps.debug);
 
   type Stored = { ext: string; mime: string; kind: string };
 
-  async function ontoSource(projectId: string, path: string, sf: SourceFile, mime: string, stored: Stored, sha256: string): Promise<AttachOutcome> {
+  /** A dropped file: `path` as given (it names the outcome and the item), `real` what is read (R368 c). */
+  type Dropped = { path: string; real: string };
+
+  async function ontoSource(projectId: string, { path, real }: Dropped, sf: SourceFile, mime: string, stored: Stored, sha256: string): Promise<AttachOutcome> {
     const sourceId = sf.source.id;
     // Files added in this call count too.
     const current = await repo.getSource(projectId, sourceId);
     if (current.assets.some((a) => a.sha256 === sha256)) return { path, outcome: "duplicate", sourceId };
     // Media with GPS: location governance applies to the store (R54a).
     // Unreadable metadata counts as located (fail closed, R57); a thrown error is not swallowed.
-    const hasLocation = LOCATED_MEDIA.test(mime) && mayHaveLocation(mime, await extractMetadata(path, mime));
+    let hasLocation = false;
+    if (LOCATED_MEDIA.test(mime)) {
+      if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the metadata read
+      hasLocation = mayHaveLocation(mime, await extractMetadata(real, mime));
+    }
     const plan = locatedPlan(hasLocation, mime);
     const rule = locationRule();
     const { ext, kind } = stored;
-    await addCapturedOriginal(repo, projectId, sourceId, { fromPath: path, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()) }, "manual_upload", {
+    if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy
+    await addCapturedOriginal(repo, projectId, sourceId, { fromPath: real, kind, ext, mime: stored.mime, label: addedLabel(kind, new Date()) }, "manual_upload", {
       hasLocation,
       refuse: rule.hook,
       pendingProxies: (asset) => pendingFor(plan, [asset], rule.mode()),
@@ -245,12 +325,20 @@ export function createAttach(deps: AttachDeps): Attach {
     return { note: LOCATION_REASON };
   }
 
-  async function ontoLibrary(projectId: string, path: string, mime: string, stored: Stored, sha256: string, s: Session): Promise<AttachOutcome> {
+  async function ontoLibrary(projectId: string, { path, real }: Dropped, mime: string, stored: Stored, sha256: string, s: Session, opts: AttachOpts): Promise<AttachOutcome> {
     const keys = await s.keys();
     const same = keys.find((k) => k.sha256s.includes(sha256));
     if (same) return { path, outcome: "duplicate", sourceId: same.sourceId };
 
-    const r = await resolveItem({ path, mime, sidecarPaths: await findSidecars(path) }, { projectId, patterns, lookup: await s.lookup() });
+    const sidecarPaths = await findSidecars(path, deps.readable);
+    if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the metadata read (resolveItem's first step)
+    const r = await resolveItem(
+      { path: real, fileName: basename(path), mime, sidecarPaths, ...(deps.readable ? { sidecarReadable: deps.readable } : {}) },
+      { projectId, patterns, lookup: await s.lookup() },
+    );
+    // Closed during the lookups (their waits cut short, R546 2): the record would rest on lookups that were let go, and
+    // nothing of it is written.
+    if (closingNow()) return cancelled(path);
     const dup = findDuplicate(candidateKey(r, [sha256]), keys);
     if (dup?.certainty === "certain") return { path, outcome: "duplicate", sourceId: dup.sourceId };
     const reviewItem = reviewFor(r, dup);
@@ -259,37 +347,92 @@ export function createAttach(deps: AttachDeps): Attach {
     const { identifiable, legalBasis } = await storeInputs(projectId);
     const provenance = itemProvenance(r, {
       captureMethod: "manual_upload",
-      tool: { name: "drag-and-drop", version: VERSION },
+      tool: { name: opts.origin ? WATCHED_FOLDER_TOOL : "drag-and-drop", version: VERSION },
       identifiable,
       ...(legalBasis ? { legalBasis } : {}),
+      ...(opts.origin ? { externalKeys: { [WATCHED_FOLDER_TOOL]: opts.origin.watchId } } : {}),
     });
     // createSource evaluates capture and store again, right before writing (R42). Under a location
     // condition (coarsen/strip) the viewing proxy is queued in the same change (R83).
     const plan = locatedPlan(r.hasLocation, mime);
     const rule = locationRule();
-    const sf = await createSourceRefusing(repo, projectId, r.draft, [{ path, role: "original", handling: "copy", ext: stored.ext, mime: stored.mime, kind: stored.kind }], {
-      provenance,
-      fieldEvidence: r.fieldEvidence,
-      verification: r.verification.fields,
-      ...(r.hasLocation ? { hasLocation: true } : {}),
-      ...(reviewItem ? { reviewItem } : {}),
-      pendingProxies: (assets) => pendingFor(plan, assets, rule.mode()),
-    }, rule.hook);
+    if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy, perhaps long after the lookups
+    const create = (collectionIds: string[], inTx?: CreateInTx) =>
+      createSourceRefusing(
+        repo,
+        projectId,
+        { ...r.draft, collectionIds },
+        [{ path: real, role: "original", handling: "copy", ext: stored.ext, mime: stored.mime, kind: stored.kind, ...(!deps.readable ? { noFollow: true } : {}) }],
+        {
+          provenance,
+          fieldEvidence: r.fieldEvidence,
+          verification: r.verification.fields,
+          ...(r.hasLocation ? { hasLocation: true } : {}),
+          ...(reviewItem ? { reviewItem } : {}),
+          pendingProxies: (assets) => pendingFor(plan, assets, rule.mode()),
+        },
+        rule.hook,
+        inTx,
+      );
+    // The collection is given in the change that creates the source, and checked inside it (no other change runs
+    // meanwhile): one deleted since is not written; that change is taken back and the source made without it.
+    let noCollection = false;
+    let sf: SourceFile;
+    if (!opts.collectionId) sf = await create(r.draft.collectionIds);
+    else if (!(await collectionExists(projectId, opts.collectionId))) {
+      noCollection = true;
+      sf = await create(r.draft.collectionIds);
+    } else {
+      const wanted = opts.collectionId;
+      try {
+        sf = await create([...new Set([...r.draft.collectionIds, wanted])], async () => {
+          if (!(await collectionExists(projectId, wanted))) throw new CollectionGone();
+        });
+      } catch (err) {
+        if (!(err instanceof CollectionGone)) throw err;
+        noCollection = true;
+        if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy again
+        sf = await create(r.draft.collectionIds);
+      }
+    }
     keys.push(dupKey(sf));
-    const note = proxyNote(projectId, sf.source.id, plan, rule.mode());
+    const note = { ...proxyNote(projectId, sf.source.id, plan, rule.mode()), ...(noCollection ? { noCollection: true as const } : {}) };
     if (!needsReview) return { path, outcome: "created", sourceId: sf.source.id, ...note };
-    return { path, outcome: "needs-review", sourceId: sf.source.id, reason: dup ? REASONS.likelyDuplicate : REASONS.review, ...note };
+    // R556 (2) iii: a record in review while a service it would have asked had asked to wait says so, in the owner's words.
+    // Decision 31 (c), R577 iv: only a lookup whose service asked to wait says so; one that failed outright keeps today's sentence.
+    const reason = dup ? REASONS.likelyDuplicate : reviewItem?.leftOut?.some(isAskedToWait) ? REASONS.waiting : REASONS.review;
+    return { path, outcome: "needs-review", sourceId: sf.source.id, reason, ...note };
   }
 
-  async function attachOne(projectId: string, path: string, toSourceId: string | undefined, s: Session, freshKeys = false): Promise<AttachOutcome> {
+  async function collectionExists(projectId: string, id: string): Promise<boolean> {
+    return (await projectCollectionsAndTags(repo, projectId)).collections.some((c) => c.id === id);
+  }
+
+  async function attachOne(projectId: string, path: string, opts: AttachOpts, s: Session, freshKeys = false): Promise<AttachOutcome> {
+    const toSourceId = opts.toSourceId;
+    if (closingNow()) return cancelled(path); // R546 2: its turn came after the library began to close
     if (freshKeys) s.refreshKeys();
-    const st = await fsp.stat(path).catch(() => null);
+    // R362 c (defect D27): nothing inside the library's own folder (by real path) is attached — not a project's file,
+    // not a found file held for the researcher's check (it comes in only through "Use this file"). Before anything is
+    // read. A watched folder (`readable` given) is not asked here: its folder is refused when it is inside the library
+    // or holds it, and a link in it to anywhere else is refused, both by real path (watch.ts); and every call it makes
+    // on its folder goes through that folder's one gate, which a call made here would bypass.
+    // R368 c: resolved once; checked; read through (a watched folder reads `path` itself, through its gate).
+    const real = deps.readable ? path : await realOrNearest(path);
+    if (!deps.readable && (await realInsideLibrary(real, repoLibrary(repo)))) return failed(path, IN_LIBRARY_TEXT.file);
+    const st = await fsp.stat(real).catch(() => null);
     if (!st) return failed(path, REASONS.missing);
     if (st.isDirectory()) return failed(path, FOLDER_REASON);
     if (!st.isFile()) return failed(path, REASONS.notAFile);
+    // Before the first byte is read (the type sniff below), and again before EACH later open (the hash, the
+    // metadata, the copy): a file that is not on this computer, or no longer as it was checked, is not read (A6).
+    // Every open goes through `real`, the path checked above (no link on the way when it was resolved); a watched
+    // folder's opens follow a link and rely on the comparison made immediately before each (a link swapped in fails
+    // it); only the watched folder's own hash refuses a link outright (O_NOFOLLOW).
+    if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON);
     let type: { ext: string; mime: string } | undefined;
     try {
-      type = await fileTypeFromFile(path);
+      type = await fileTypeFromFile(real);
     } catch {
       return failed(path, REASONS.missing);
     }
@@ -299,22 +442,59 @@ export function createAttach(deps: AttachDeps): Attach {
     if (toSourceId && !target) return failed(path, REASONS.noSource);
     const denied = await s.policy();
     if (denied) return failed(path, denied);
-    const sha256 = await sha256File(path);
-    if (target) return ontoSource(projectId, path, target, type.mime, stored, sha256);
-    return ontoLibrary(projectId, path, type.mime, stored, sha256, s);
+    if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the hash
+    const sha256 = await sha256File(real);
+    const file = { path, real };
+    if (target) return ontoSource(projectId, file, target, type.mime, stored, sha256);
+    return ontoLibrary(projectId, file, type.mime, stored, sha256, s, opts);
   }
 
-  async function attachFiles(projectId: string, paths: string[], opts: { toSourceId?: string } = {}): Promise<AttachOutcome[]> {
+  async function attachFiles(projectId: string, paths: string[], opts: AttachOpts = {}): Promise<AttachOutcome[]> {
+    try {
+      return await attachEach(projectId, paths, opts);
+    } finally {
+      // FR-759, FR-767: the attach route and a watched folder's bring-in alike: locked while a lookup was in the air,
+      // its late answer is not kept in memory.
+      forgetSensitiveIfLocked(repo, http, projectId);
+    }
+  }
+
+  async function attachEach(projectId: string, paths: string[], opts: AttachOpts): Promise<AttachOutcome[]> {
     repo.getProject(projectId); // NotFoundError for an unknown project
     const s = session(projectId, opts.toSourceId);
     const out: AttachOutcome[] = [];
+    /**
+     * One file in its project's store turn. A file still waiting for that turn (behind another file, a watched folder's
+     * or an import's) is answered `cancelled` as soon as the library begins to close (R546 2); when its turn comes it
+     * finds the library closing and writes nothing. Once its turn has begun it is awaited: what is in its store turn
+     * finishes (its lookups' waits are cut short, and a change already being written completes).
+     */
+    const one = (path: string): Promise<AttachOutcome> => {
+      let started = false;
+      const run = serialStore(repo, projectId, () => {
+        started = true;
+        return attachOne(projectId, path, opts, s, true);
+      });
+      const sig = deps.closing;
+      if (!sig) return run;
+      return new Promise<AttachOutcome>((resolve, reject) => {
+        const stop = () => {
+          if (!started) resolve(cancelled(path));
+        };
+        sig.addEventListener("abort", stop, { once: true });
+        if (sig.aborted) stop();
+        run.then(resolve, reject).finally(() => sig.removeEventListener("abort", stop));
+      });
+    };
     for (const path of paths) {
       try {
         // One file at a time per project, across attach, watched folders and Bulk Import (R81 I4);
         // the duplicate keys are read afresh inside the turn.
-        out.push(await serialStore(repo, projectId, () => attachOne(projectId, path, opts.toSourceId, s, true)));
+        out.push(await whileOpen(repoLibrary(repo), deps.closing, () => one(path)));
       } catch (err) {
-        if (err instanceof PolicyDeniedError) out.push(failed(path, err.reason));
+        // The library closed (or began to close) before the file's change began: nothing of it was written (R546).
+        if (err instanceof LibraryClosedError || err instanceof LookupCancelledError) out.push(cancelled(path));
+        else if (err instanceof PolicyDeniedError) out.push(failed(path, err.reason));
         else if (err instanceof ProjectLockedError) out.push(failed(path, REASONS.locked));
         else if (err instanceof UnsafeFileError) out.push(failed(path, REASONS.unsafe));
         else {
