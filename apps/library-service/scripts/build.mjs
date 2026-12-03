@@ -13,7 +13,8 @@
 //   service.mjs                    the entry point (scripts/launcher.mjs): refuses a redirecting
 //                                  environment or a mismatched Node/platform, then loads main.mjs
 //   main.mjs                       the service, bundled by esbuild (our code and every pure-JS dependency)
-//   workers/                       worker-thread scripts: the citation style sandbox, the web page cleaner
+//   workers/                       worker-thread scripts: the citation style sandbox, the web page cleaner,
+//                                  the saved page's text (jsdom and Readability, loaded from node_modules/)
 //   migrations/                    the index's SQL migrations
 //   csl/                           the citation styles and locales, with their CC BY-SA 3.0 licence and
 //                                  NOTICE (R86), and the CPAL-1.0 text for citeproc-js (R124, R129)
@@ -47,6 +48,7 @@ const CSL = join(CORE, "csl");
 const LAYOUT = {
   sandboxWorker: "workers/citation-sandbox-worker.mjs",
   htmlStripWorker: "workers/html-strip-worker.mjs",
+  pageTextWorker: "workers/page-text-worker.mjs",
   migrations: "migrations",
   csl: "csl",
 };
@@ -69,18 +71,23 @@ const NATIVE = ["better-sqlite3", "@napi-rs/keyring"];
  *   citeproc           CPAL-1.0 (R124): shipped as the unmodified package, with its LICENSE; the
  *                      citation sandbox worker loads it with require("citeproc") from the folder
  *   file-type          imports strtok3 at run time through a computed specifier (a bundler cannot see it)
+ *   jsdom              the saved page's text worker (stage 2, R833): shipped as the unmodified package (MIT), with its
+ *                      dependencies; it finds a file of its own by path (require.resolve of its synchronous-XHR worker)
+ *   @mozilla/readability  the same worker's article finder, unmodified, with its LICENSE (Apache-2.0)
  * The build fails if a bundle still contains an import() or require() of a computed specifier.
  */
-const KEPT = ["pdfjs-dist", "exiftool-vendored", "citeproc", "file-type"];
+const KEPT = ["pdfjs-dist", "exiftool-vendored", "citeproc", "file-type", "jsdom", "@mozilla/readability"];
 const EXTERNAL = [...NATIVE, ...KEPT];
 /** Where each kept package is a dependency (its version is that workspace package's). */
-const KEPT_FROM = { "better-sqlite3": LIBRARY, "@napi-rs/keyring": LIBRARY, "pdfjs-dist": LIBRARY, "exiftool-vendored": LIBRARY, "file-type": LIBRARY, citeproc: CORE };
+const KEPT_FROM = { "better-sqlite3": LIBRARY, "@napi-rs/keyring": LIBRARY, "pdfjs-dist": LIBRARY, "exiftool-vendored": LIBRARY, "file-type": LIBRARY, jsdom: LIBRARY, "@mozilla/readability": LIBRARY, citeproc: CORE };
 /** Dependencies only needed to install a package, never at run time. */
 const INSTALL_ONLY = { "better-sqlite3": ["prebuild-install"] };
 /** What of a package to copy (default: everything but source maps and tests). */
 const KEEP_ONLY = {
   "better-sqlite3": ["package.json", "LICENSE", "lib", "build/Release/better_sqlite3.node"],
   "pdfjs-dist": ["package.json", "LICENSE", "legacy/build"],
+  // Not its linting set-up (eslint.config.mjs names packages that are never installed).
+  "@mozilla/readability": ["package.json", "LICENSE.md", "index.js", "Readability.js", "Readability-readerable.js", "JSDOMParser.js"],
 };
 
 function args() {
@@ -113,7 +120,9 @@ function forThisMachine(pkg) {
 
 /** The real folder of package `name` as Node would find it from `fromDir`, or undefined. */
 function packageDir(name, fromDir) {
-  const paths = createRequire(join(fromDir, "package.json")).resolve.paths(name) ?? [];
+  // A package named as a Node builtin (`punycode`, which tr46 loads as "punycode/"): Node gives no search paths for the
+  // bare name, so ask for those of the name with a slash, the way its user loads it.
+  const paths = createRequire(join(fromDir, "package.json")).resolve.paths(isBuiltin(name) ? `${name}/` : name) ?? [];
   for (const p of paths) {
     const dir = join(p, name);
     if (existsSync(join(dir, "package.json"))) return realpathSync(dir);
@@ -144,18 +153,27 @@ function record(dir, how) {
   if (!packages.has(key)) packages.set(key, { dir, pkg, how });
 }
 
-function copyPackage(name, fromDir, out, copied) {
+/** Packages copied in a second version into the node_modules of the package that needs it ("a/node_modules/b@1.0.0"). */
+const nestedCopies = [];
+/**
+ * Copies package `name` (as Node finds it from `fromDir`) and its runtime dependencies into `<out>/node_modules`. A
+ * package needed in a second version (jsdom's whatwg-mimetype 4 beside data-urls' 5) is copied into the node_modules of
+ * the package that needs it (`parentDest`), where Node's resolution from that package finds it first.
+ */
+function copyPackage(name, fromDir, out, copied, parentDest) {
   const dir = packageDir(name, fromDir);
   if (!dir) return false;
   const pkg = readJson(join(dir, "package.json"));
   if (!forThisMachine(pkg)) return false;
   const prior = copied.get(name);
+  let dest = join(out, "node_modules", name);
   if (prior) {
-    if (prior !== pkg.version) fail(`${name} is needed in two versions (${prior} and ${pkg.version}); the flat node_modules cannot hold both.`);
-    return true;
-  }
-  copied.set(name, pkg.version);
-  const dest = join(out, "node_modules", name);
+    if (prior === pkg.version) return true;
+    if (!parentDest) fail(`${name} is needed in two versions (${prior} and ${pkg.version}); the flat node_modules cannot hold both.`);
+    dest = join(parentDest, "node_modules", name);
+    if (existsSync(join(dest, "package.json"))) return true;
+    nestedCopies.push(`${relative(join(out, "node_modules"), dest).split(sep).join("/")}@${pkg.version}`);
+  } else copied.set(name, pkg.version);
   const keep = KEEP_ONLY[name];
   const wanted = (src) => {
     const rel = relative(dir, src).split(sep).join("/");
@@ -176,10 +194,10 @@ function copyPackage(name, fromDir, out, copied) {
   const skip = new Set(INSTALL_ONLY[name] ?? []);
   for (const dep of Object.keys(pkg.dependencies ?? {})) {
     if (skip.has(dep) || dep.startsWith("@types/")) continue; // type declarations never run
-    if (!copyPackage(dep, dir, out, copied)) fail(`${name} needs ${dep}, which is not installed.`);
+    if (!copyPackage(dep, dir, out, copied, dest)) fail(`${name} needs ${dep}, which is not installed.`);
   }
   // Optional dependencies: those installed and made for this machine (platform-specific binaries).
-  for (const dep of Object.keys(pkg.optionalDependencies ?? {})) copyPackage(dep, dir, out, copied);
+  for (const dep of Object.keys(pkg.optionalDependencies ?? {})) copyPackage(dep, dir, out, copied, dest);
   return true;
 }
 
@@ -224,6 +242,7 @@ async function main() {
     }),
     await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "citation", "sandbox-worker.mjs")], outfile: join(out, LAYOUT.sandboxWorker) }),
     await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "capture", "html-strip-worker.mjs")], outfile: join(out, LAYOUT.htmlStripWorker) }),
+    await esbuild.build({ ...common, entryPoints: [join(LIBRARY, "src", "capture", "page-text-worker.mjs")], outfile: join(out, LAYOUT.pageTextWorker) }),
   ];
   // A module loaded through a computed specifier cannot be bundled and would be looked for at run
   // time beside the bundle: refuse it here (keep that package outside the bundle instead).
@@ -273,6 +292,31 @@ async function main() {
     }
   }
 
+  // The saved page's text worker, run from the folder (stage 2, Task 2; Ruling R847 (2)): once on a small article (its
+  // first run: jsdom and Readability from the folder's own node_modules), and once in its second run's mode, which makes
+  // only the whole page's text (markupToText, bundled with it). A build whose worker cannot do either fails here.
+  const pageTextProbe = (message) => `import { Worker } from "node:worker_threads";
+import { join } from "node:path";
+const w = new Worker(join(process.cwd(), ${JSON.stringify(LAYOUT.pageTextWorker)}), { stdout: true, stderr: true, execArgv: [] });
+w.once("message", (m) => { process.stdout.write(JSON.stringify(m)); void w.terminate(); });
+w.once("error", () => process.exit(2));
+w.postMessage(${JSON.stringify(message)});`;
+  const probes = [
+    { mode: "article", method: "readability", html: `<article><h1>Probe</h1><p>${"Probewordqb sits among ordinary words. ".repeat(30)}</p></article>` },
+    { mode: "whole", method: "whole-page", html: `<html><body><ul><li>Probewholeqb &amp; its list</li><li>${"ordinary words ".repeat(10)}</li></ul></body></html>` },
+  ];
+  for (const probe of probes) {
+    try {
+      const answer = JSON.parse(
+        execFileSync(process.execPath, ["--input-type=module", "-e", pageTextProbe({ html: probe.html, mode: probe.mode, minChars: 500, maxChars: 1000000 })], { cwd: out, stdio: "pipe", timeout: 60_000 }).toString("utf8"),
+      );
+      const word = probe.mode === "article" ? "Probewordqb" : "Probewholeqb & its list";
+      if (answer.ok !== true || answer.method !== probe.method || typeof answer.text !== "string" || !answer.text.includes(word)) fail(`the saved page's text worker does not answer from the built folder (${probe.mode}).`);
+    } catch (err) {
+      fail(`the saved page's text worker does not run from the built folder (${probe.mode}): ${String(err.stderr ?? err).slice(0, 500)}`);
+    }
+  }
+
   writeLicences(out);
 
   writeFileSync(join(out, "package.json"), `${JSON.stringify({ name: "ao-library-service", version: servicePkg.version, private: true, type: "module", main: "service.mjs" }, null, 2)}\n`);
@@ -297,6 +341,8 @@ async function main() {
         libraryVersion,
         nativeModules: nativeFiles.sort(),
         packages: [...copied].map(([n, v]) => `${n}@${v}`).sort(),
+        // Second versions, each inside the package that needs it.
+        nestedPackages: [...nestedCopies].sort(),
         // R153: the only packages left outside the bundle (with their dependencies, in packages).
         external: EXTERNAL,
         // Names some shipped file may load that are not part of this build: each is a stub in
@@ -338,6 +384,9 @@ async function main() {
 const STUBS = [
   { test: (n) => /^@napi-rs\/(canvas|keyring)-/.test(n), why: "the native binary of another platform or architecture (the napi-rs loader names every one)" },
   { test: (n) => n === "supports-color", why: "optional colour support of `debug` (it carries on without it)" },
+  { test: (n) => n === "canvas", why: "jsdom's optional canvas (it carries on without it: no image is drawn; a saved page's text needs none)" },
+  { test: (n) => n === "bufferutil" || n === "utf-8-validate", why: "optional speed-ups of `ws`, jsdom's WebSocket (it carries on without them; no page script runs, so no socket opens)" },
+  { test: (n) => n === "@noble/hashes", why: "an optional peer of `@exodus/bytes`, loaded only by its base58check, which jsdom never loads (it loads encoding.js)" },
 ];
 /**
  * Names that appear in the bundle only inside the text of code that Ajv and fast-json-stringify

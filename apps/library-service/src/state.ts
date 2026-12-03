@@ -29,6 +29,7 @@ import {
   withStoredAddress,
   createIndexSink,
   disposeOcrQueue,
+  disposePageText,
   disposeProxyQueue,
   ocrQueueFor,
   openRepo,
@@ -1622,6 +1623,8 @@ export class ServiceState {
       if (s.watchStarting.size) throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
       await disposeProxyQueue(s.repo);
       await disposeOcrQueue(s.repo);
+      // Ruling R847 (1): a saved page's text in work is ended at once (as at a close), not waited for.
+      await disposePageText(s.repo);
       // Last, so that a rollback above leaves the queue running (R247 M6); `stopAll` always settles, never throws.
       await this.endFind(s);
       // Nothing is written into the folder being copied, the lookup cache included (R247 c).

@@ -186,6 +186,17 @@ export class ProxyRecordRefusedError extends Error {
   }
 }
 
+/**
+ * Ruling R847 (5): a derived text made in memory (`addDerivedText`) that is empty, or longer than DERIVED_TEXT_MAX_CHARS
+ * UTF-16 units (it is refused, never cut: the caller cuts). Nothing was written and nothing audited.
+ */
+export class DerivedTextRefusedError extends Error {
+  override name = "DerivedTextRefusedError";
+  constructor(readonly code: "EMPTY" | "TOO_LONG") {
+    super(`the derived text was not stored (${code})`);
+  }
+}
+
 /** A derived asset names a parent asset the source no longer has (R85 I1). */
 export class MissingParentError extends Error {
   override name = "MissingParentError";

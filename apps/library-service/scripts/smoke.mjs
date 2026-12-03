@@ -386,6 +386,30 @@ async function main() {
     check(!/<script/i.test(snap) && !/onclick|onerror|alert\(/i.test(snap), `the stored snapshot was not cleaned: ${snap.slice(0, 500)}`);
     step("HTML snapshot cleaned and stored");
 
+    // The saved page's text (stage 2, Task 2): Readability's article, made by the text worker from the folder (jsdom and
+    // Readability in its node_modules, under the guard), stored as a derived text named after its method.
+    const article = `<!doctype html><html><body><nav>Menu</nav><article><h1>Smoke article</h1><p>${"Pagetextsmoke sits among ordinary words of a paragraph. ".repeat(20)}</p></article></body></html>`;
+    const capturedText = await call("POST", "/capture/browser", { projectId: project.id, url: "https://example.org/smoke-article", html: article });
+    check(capturedText.sourceId, `the article page was not captured: ${JSON.stringify(capturedText).slice(0, 500)}`);
+    const texts = [];
+    const findText = (d) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) findText(p);
+        else if (/readability[^/]*\.txt$/i.test(e.name)) texts.push(readFileSync(p, "utf8"));
+      }
+    };
+    // Ruling R847 (1): the text is made after the answer, in the service's background; the engine's awaitable
+    // (`pageTextIdle`) is not reachable from here over HTTP, so its file is looked for until it is there (at most 30 s).
+    for (let i = 0; i < 150; i++) {
+      texts.length = 0;
+      findText(join(tmp, "library"));
+      if (texts.some((t) => t.includes("Pagetextsmoke"))) break;
+      await new Promise((r2) => setTimeout(r2, 200));
+    }
+    check(texts.some((t) => t.includes("Pagetextsmoke") && !t.includes("<")), "the saved page's text was not made by Readability from the folder");
+    step("saved page's text made (Readability in its worker, from the folder)");
+
     let found;
     for (let i = 0; i < 50 && !found; i++) {
       const r = await call("GET", `/projects/${project.id}/sources?text=${WORD}`);

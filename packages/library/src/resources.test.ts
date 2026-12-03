@@ -13,6 +13,7 @@ import {
   libraryVersion,
   mediaWorkerSourceDir,
   migrationsUrl,
+  pageTextWorkerUrl,
   resourceRoots,
   sandboxWorkerUrl,
   sourceResolver,
@@ -53,6 +54,7 @@ describe("resources: running from the source tree", () => {
   it("finds each worker-thread script, the migrations and the citation bundle where they are today", () => {
     expect(fileURLToPath(sandboxWorkerUrl())).toBe(join(PKG_DIR, "src", "citation", "sandbox-worker.mjs"));
     expect(fileURLToPath(htmlStripWorkerUrl())).toBe(join(PKG_DIR, "src", "capture", "html-strip-worker.mjs"));
+    expect(fileURLToPath(pageTextWorkerUrl())).toBe(join(PKG_DIR, "src", "capture", "page-text-worker.mjs"));
     expect(existsSync(new URL("0001.sql", migrationsUrl()))).toBe(true);
     expect(cslBundleDir()).toBe(join(REPO, "packages", "core", "csl"));
     expect(existsSync(citeprocRequireFrom())).toBe(true);
@@ -76,6 +78,7 @@ describe("resources: running from a built folder", () => {
   };
   make(BUNDLE_LAYOUT.sandboxWorker);
   make(BUNDLE_LAYOUT.htmlStripWorker);
+  make(BUNDLE_LAYOUT.pageTextWorker);
   make(join(BUNDLE_LAYOUT.migrations, "0001.sql"), "-- sql");
   make(join(BUNDLE_LAYOUT.csl, "styles.zip"));
   make(join(BUNDLE_LAYOUT.csl, "locales", "locales-en-US.xml"));
@@ -87,6 +90,8 @@ describe("resources: running from a built folder", () => {
     const inside = (p: string) => expect(p.startsWith(root + sep)).toBe(true);
     inside(fileURLToPath(r.sandboxWorkerUrl()));
     inside(fileURLToPath(r.htmlStripWorkerUrl()));
+    inside(fileURLToPath(r.pageTextWorkerUrl()));
+    expect(BUNDLE_LAYOUT.pageTextWorker).toBe("workers/page-text-worker.mjs");
     inside(fileURLToPath(r.migrationsUrl()));
     expect(statSync(fileURLToPath(r.migrationsUrl())).isDirectory()).toBe(true);
     inside(r.cslBundleDir());
@@ -105,6 +110,7 @@ describe("resources: running from a built folder", () => {
     const cases: Array<[() => unknown, RegExp]> = [
       [() => e.sandboxWorkerUrl(), /citation style sandbox/],
       [() => e.htmlStripWorkerUrl(), /web page cleaner/],
+      [() => e.pageTextWorkerUrl(), /saved page's text reader/],
       [() => e.migrationsUrl(), /index database/],
       [() => e.citeprocRequireFrom(), /citation processor/],
     ];
