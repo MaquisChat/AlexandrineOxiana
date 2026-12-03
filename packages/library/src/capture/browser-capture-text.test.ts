@@ -23,7 +23,7 @@ import { INDEX_FILE, IndexHandle, createIndexSink, search } from "../index/index
 import { ProjectLockedError } from "../repo/errors.js";
 import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
 import type { LinkCapture } from "./link-capture.js";
-import { PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, pageTextIdle, pageTextNeeded, pageTextOf, pageTextStats, pageTextTuning } from "./page-text.js";
+import { PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, pageTextIdle, pageTextJob, pageTextNeeded, pageTextOf, pageTextStats, pageTextTuning } from "./page-text.js";
 import { holdPageTextWorkers, type HeldPageTextWorker } from "./page-text-testing.js";
 
 /** Ruling R847 (2): every call of markupToText on the main thread is counted; none is allowed in any test here. */
@@ -372,7 +372,10 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
       // Nothing starts once the library is closed.
       const before = pageTextStats().started;
       await captureBrowserPage(kit.repo, p.id, input).catch(() => undefined);
+      const run = vi.fn(async () => {});
+      pageTextJob(kit.repo, undefined, run);
       await pageTextIdle(kit.repo);
+      expect(run).not.toHaveBeenCalled();
       expect(pageTextStats().started).toBe(before);
       await new Promise((r) => setTimeout(r, 50));
       expect(unhandled).toEqual([]);
