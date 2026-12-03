@@ -115,7 +115,10 @@ export class DueCore<I extends DueItem> {
     this.arm();
   }
 
-  /** Stopped: no timer is left, a pass in flight starts nothing more and is waited for; a run already started is not. */
+  /**
+   * Stopped: no timer is left, a pass in flight starts nothing more and ends at once; it is waited for, but not a read
+   * of `items()`, a question to `obstacle` or a run already started (it returns even if one of those never settles).
+   */
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer !== undefined) clearTimeout(this.timer);
@@ -149,9 +152,9 @@ export class DueCore<I extends DueItem> {
     this.started.set(item.key, { group: item.group, mark: this.mark() });
   }
 
-  /** The wall time (ms) from which the item is due; Infinity when paused, stopped or never. */
+  /** The wall time (ms) from which the item is due; Infinity when paused, stopped or never. A query: it writes nothing. */
   dueAt(item: I): number {
-    return this.parts(item, this.mark()).due;
+    return this.parts(item, this.mark(), false).due;
   }
 
   /** What the core remembers, by group and key (tests: nothing of a forgotten group). */
@@ -187,8 +190,8 @@ export class DueCore<I extends DueItem> {
 
   private async pass(): Promise<void> {
     try {
-      await this.passOnce();
-      this.failing = false;
+      // A pass ended by stop counts nothing.
+      if (await this.passOnce()) this.failing = false;
     } catch {
       if (!this.failing) this.o.debug?.("due core: the items could not be read; nothing was started");
       this.failing = true;
@@ -197,55 +200,83 @@ export class DueCore<I extends DueItem> {
     }
   }
 
-  private async passOnce(): Promise<void> {
-    let obstacleFailed = false;
+  /** One pass; false when stop ended it (it then counts nothing). */
+  private async passOnce(): Promise<boolean> {
+    const told = { obstacleFailed: false };
+    let stoppedIt = false;
     try {
       for (;;) {
         const forgets = this.forgets;
-        const read = await this.o.items();
-        if (this.stopped) return;
-        if (!read) throw new Error("no items");
-        // A lock came while the items were read: read them again.
-        if (forgets !== this.forgets) continue;
-        const now = this.mark();
-        const due = read
-          .filter((i) => !this.tried.has(i.key))
-          .map((i) => ({ i, ...this.parts(i, now) }))
-          .filter((d) => d.due <= now.wall)
-          .sort((a, b) => a.natural - b.natural);
-        let picked: I | undefined;
-        let again = false;
-        for (const { i } of due) {
-          let ob: DueObstacle | undefined;
-          try {
-            ob = await this.o.obstacle(i);
-          } catch {
-            // It cannot be told whether the item may start: it waits, as held.
-            obstacleFailed = true;
-            ob = { kind: "held", why: "unknown" };
-          }
-          if (this.stopped) return;
-          if (forgets !== this.forgets) {
-            again = true;
-            break;
-          }
-          if (ob) {
-            this.tried.set(i.key, i.group);
-            continue;
-          }
-          picked = i;
-          break;
+        // The choice is made in a frame of its own, so that while the run goes on the pass holds the picked item only:
+        // nothing else `items()` answered (a forgotten group's items among them) stays reachable from here (R30, R50).
+        const choice = await this.choose(forgets, told);
+        if (choice === "stopped") {
+          stoppedIt = true;
+          return false;
         }
-        if (again) continue;
-        if (!picked) return;
+        if (choice === "again") continue;
+        if (choice === "none") return true;
+        const picked = choice.picked;
         const end = await this.runOne(picked);
-        if (this.stopped || !end) return;
-        if (end.attempted && end.endedByLock) return;
+        if (this.stopped || !end) {
+          stoppedIt = true;
+          return false;
+        }
+        if (end.attempted && end.endedByLock) return true;
         if (!end.attempted && this.forgets === forgets) this.tried.set(picked.key, picked.group);
       }
     } finally {
-      if (obstacleFailed && !this.obstacleFailing) this.o.debug?.("due core: whether an item may start could not be told; it waits");
-      this.obstacleFailing = obstacleFailed;
+      // Said once, until a pass that could tell; a pass ended by stop changes nothing.
+      if (!stoppedIt) {
+        if (told.obstacleFailed && !this.obstacleFailing) this.o.debug?.("due core: whether an item may start could not be told; it waits");
+        this.obstacleFailing = told.obstacleFailed;
+      }
+    }
+  }
+
+  /** Reads the items and picks the first due one that may start; nothing it read outlives it but the picked item. */
+  private async choose(forgets: number, told: { obstacleFailed: boolean }): Promise<{ picked: I } | "none" | "again" | "stopped"> {
+    const answer = await this.orStop(this.o.items());
+    if (!answer || this.stopped) return "stopped";
+    const read = answer.value;
+    if (!read) throw new Error("no items");
+    // A lock came while the items were read: read them again.
+    if (forgets !== this.forgets) return "again";
+    const now = this.mark();
+    const due = read
+      .filter((i) => !this.tried.has(i.key))
+      .map((i) => ({ i, ...this.parts(i, now, true) }))
+      .filter((d) => d.due <= now.wall)
+      .sort((a, b) => a.natural - b.natural);
+    for (const { i } of due) {
+      let ob: DueObstacle | undefined;
+      try {
+        const asked = await this.orStop(this.o.obstacle(i));
+        if (!asked) return "stopped";
+        ob = asked.value;
+      } catch {
+        // It cannot be told whether the item may start: it waits, as held.
+        told.obstacleFailed = true;
+        ob = { kind: "held", why: "unknown" };
+      }
+      if (this.stopped) return "stopped";
+      if (forgets !== this.forgets) return "again";
+      if (ob) {
+        this.tried.set(i.key, i.group);
+        continue;
+      }
+      return { picked: i };
+    }
+    return "none";
+  }
+
+  /** Waits for `p`, unless the core is stopped first or meanwhile (undefined then); a rejection of `p` is thrown. */
+  private async orStop<T>(p: Promise<T>): Promise<{ value: T } | undefined> {
+    if (this.stopped) return undefined;
+    try {
+      return await Promise.race([p.then((value) => ({ value })), new Promise<undefined>((r) => (this.wake = () => r(undefined)))]);
+    } finally {
+      this.wake = undefined;
     }
   }
 
@@ -269,13 +300,14 @@ export class DueCore<I extends DueItem> {
         return { attempted: true };
       },
     );
-    const end = await Promise.race([ran, new Promise<undefined>((r) => (this.wake = () => r(undefined)))]);
-    this.wake = undefined;
-    return end;
+    return (await this.orStop(ran))?.value;
   }
 
-  /** The item's due time (the rules above) and its own due time without the start floors (to order due items). */
-  private parts(item: I, now: Mark): { due: number; natural: number } {
+  /**
+   * The item's due time (the rules above) and its own due time without the start floors (to order due items). Only a
+   * pass (`pin`) records a base dated in the future; a query answers as if it were first seen now, and writes nothing.
+   */
+  private parts(item: I, now: Mark, pin: boolean): { due: number; natural: number } {
     const never = { due: Infinity, natural: Infinity };
     if (item.paused || this.stopped || !this.activated) return never;
     const every = item.everyMs;
@@ -291,10 +323,10 @@ export class DueCore<I extends DueItem> {
       // Still the item's base: taken as now when first seen, also once the wall clock has passed its time.
       natural = Math.max(natural, after(pinned.seen, every));
     } else if (base > now.wall) {
-      this.future.set(item.key, { group: item.group, at: base, seen: now });
+      if (pin) this.future.set(item.key, { group: item.group, at: base, seen: now });
       natural = Math.max(natural, after(now, every));
     } else {
-      this.future.delete(item.key);
+      if (pin) this.future.delete(item.key);
       if (base > -Infinity) natural = Math.max(natural, base + every);
     }
     let due = Math.max(natural, after(this.activated, this.o.firstRunMs));

@@ -4,6 +4,8 @@
  * (wall and monotonic), as the Zotero scheduler's own harness — never a real wait. A sleep (or a clock set) is
  * `vi.setSystemTime(now + ms)` with no timer fired: the wall clock jumps and the monotonic clock stands.
  */
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CHECK_FIRST_RUN_MS,
@@ -20,6 +22,18 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const WEEK = 7 * DAY;
+
+// A garbage collector got at run time (no Vitest configuration is changed for it).
+setFlagsFromString("--expose_gc");
+const gc = runInNewContext("gc") as () => void;
+/** Collects, lets pending jobs run, and collects again (a WeakRef's target is let go only after its job ends). */
+const collect = async () => {
+  gc();
+  await new Promise<void>((r) => setImmediate(r));
+  gc();
+  await new Promise<void>((r) => setImmediate(r));
+  gc();
+};
 
 describe("the timing core (fake timers, the fake clock)", () => {
   const T0 = new Date("2027-03-12T09:00:00.000Z").getTime();
@@ -418,7 +432,7 @@ describe("the timing core (fake timers, the fake clock)", () => {
     expect(starts).toEqual([]);
     expect(core!.dueAt(items[0]!)).toBe(Infinity);
 
-    // A pass reading the items when stop is called: stop waits for it, and it starts nothing.
+    // A pass reading the items when stop is called: stop does not wait for the read (R1), and nothing starts after it.
     items = [item("a", { lastAttemptAt: iso(T0 - 30 * DAY) }), item("b", { lastAttemptAt: iso(T0 - 30 * DAY) })];
     let letItems!: () => void;
     let reading = false;
@@ -435,9 +449,10 @@ describe("the timing core (fake timers, the fake clock)", () => {
     let stopped = false;
     const stopping = core!.stop().then(() => (stopped = true));
     await advance(0);
-    expect(stopped).toBe(false);
+    expect(stopped).toBe(true);
     letItems();
     await stopping;
+    await advance(0);
     expect(starts).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
 
@@ -465,5 +480,139 @@ describe("the timing core (fake timers, the fake clock)", () => {
     await minutes(60);
     expect(keys()).toEqual(["a"]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a forgotten group's items are let go while another group's run goes on", async () => {
+    items = [item("a", { group: "A", lastAttemptAt: iso(T0 - 10 * DAY) }), item("b", { group: "B", lastAttemptAt: iso(T0 - 30 * DAY) })];
+    /** Weak references to every object of group A that `items()` handed to the core. */
+    const refsOfA: WeakRef<DueItem>[] = [];
+    gate = new Map();
+    make({
+      tickMs: MIN,
+      items: async () =>
+        items
+          ?.filter((i) => !locked.has(i.group))
+          .map((i) => {
+            const copy = { ...i };
+            if (copy.group === "A") refsOfA.push(new WeakRef(copy));
+            return copy;
+          }),
+    }).start();
+    await minutes(2);
+    // B's run is held open; A was read with it.
+    expect(keys()).toEqual(["b"]);
+    expect(refsOfA.length).toBeGreaterThan(0);
+    locked.add("A");
+    core!.forget("A");
+    await collect();
+    expect(refsOfA.filter((r) => r.deref() !== undefined)).toHaveLength(0);
+    expect(core!.memory()).toEqual({ groups: ["B"], keys: ["b"] });
+  });
+
+  it("stop returns even if items() never settles; no timer is left and nothing starts", async () => {
+    items = [item("a", { lastAttemptAt: iso(T0 - 30 * DAY) })];
+    make({ tickMs: MIN, items: () => new Promise<never>(() => {}) }).start();
+    await minutes(2);
+    let stopped = false;
+    void core!.stop().then(() => (stopped = true));
+    await advance(0);
+    expect(stopped).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(DAY);
+    expect(starts).toEqual([]);
+    expect(notes).toEqual([]);
+    expect(core!.memory()).toEqual({ groups: [], keys: [] });
+  });
+
+  it("stop returns even if obstacle never settles; no timer is left and nothing starts or is counted", async () => {
+    items = [item("a", { lastAttemptAt: iso(T0 - 30 * DAY) })];
+    make({
+      tickMs: MIN,
+      obstacle: (i) => {
+        obstacleAsks.push(i.key);
+        return new Promise<never>(() => {});
+      },
+    }).start();
+    await minutes(2);
+    expect(obstacleAsks).toEqual(["a"]);
+    let stopped = false;
+    void core!.stop().then(() => (stopped = true));
+    await advance(0);
+    expect(stopped).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(DAY);
+    expect(starts).toEqual([]);
+    expect(obstacleAsks).toEqual(["a"]);
+    expect(notes).toEqual([]);
+    expect(core!.memory()).toEqual({ groups: [], keys: [] });
+  });
+
+  it("dueAt is a query: it puts nothing of a forgotten group back into memory()", async () => {
+    // Dated in the future (a clock set back).
+    const a = item("a", { group: "A", lastAttemptAt: iso(T0 + 2 * HOUR) });
+    const b = item("b", { group: "B", lastAttemptAt: iso(T0 + 2 * HOUR) });
+    items = [a, b];
+    make({ tickMs: MIN }).start();
+    // The pass pins the future base when first seen, one minute after the start.
+    await minutes(1);
+    expect(core!.memory()).toEqual({ groups: ["A", "B"], keys: ["a", "b"] });
+    const seen = T0 + MIN + DAY;
+    await minutes(10);
+    // For an item the pass has seen, the answer is as before.
+    expect(core!.dueAt(b)).toBe(seen);
+    locked.add("A");
+    core!.forget("A");
+    expect(core!.memory()).toEqual({ groups: ["B"], keys: ["b"] });
+    // A query on the forgotten item answers (from now, as the pass would) and writes nothing.
+    expect(core!.dueAt(a)).toBe(Date.now() + DAY);
+    expect(core!.memory()).toEqual({ groups: ["B"], keys: ["b"] });
+    // Nor does a query on an item no pass has seen.
+    expect(core!.dueAt(item("c", { group: "C", lastAttemptAt: iso(T0 + 3 * HOUR) }))).toBe(Date.now() + DAY);
+    expect(core!.memory()).toEqual({ groups: ["B"], keys: ["b"] });
+    expect(core!.dueAt(b)).toBe(seen);
+  });
+
+  it("an obstacle that throws counts as held: no run, asked again at the next tick, one debug note", async () => {
+    items = [item("a", { lastAttemptAt: iso(T0 - 30 * DAY) })];
+    make({
+      tickMs: MIN,
+      obstacle: async (i) => {
+        obstacleAsks.push(i.key);
+        throw new Error("EACCES /Users/someone/project-a3");
+      },
+    }).start();
+    await minutes(2);
+    obstacleAsks = [];
+    await minutes(10);
+    expect(starts).toEqual([]);
+    expect(obstacleAsks).toEqual(Array(10).fill("a"));
+    expect(notes).toEqual(["due core: whether an item may start could not be told; it waits"]);
+  });
+
+  it("a run that throws counts as an attempt: the item waits its interval", async () => {
+    // The run fails before the holder records anything: only the core's own count holds it.
+    items = [item("a", { lastAttemptAt: iso(T0 - 30 * DAY) })];
+    make({
+      tickMs: MIN,
+      run: async (i) => {
+        starts.push({ key: i.key, at: Date.now(), mono: performance.now() });
+        throw new Error("boom");
+      },
+    }).start();
+    await minutes(2);
+    expect(starts.map((s) => s.at)).toEqual([T0 + 2 * MIN]);
+    expect(core!.dueAt(items[0]!)).toBe(T0 + 2 * MIN + DAY);
+    await advance(DAY - MIN);
+    expect(starts).toHaveLength(1);
+    await minutes(1);
+    expect(starts.map((s) => s.at)).toEqual([T0 + 2 * MIN, T0 + 2 * MIN + DAY]);
+  });
+
+  it("dueAt on a stopped core answers Infinity", async () => {
+    items = [item("a", { lastAttemptAt: iso(T0 - 30 * DAY) })];
+    make({ tickMs: MIN }).start();
+    expect(core!.dueAt(items[0]!)).toBe(T0 + 2 * MIN);
+    await core!.stop();
+    expect(core!.dueAt(items[0]!)).toBe(Infinity);
   });
 });
