@@ -16,7 +16,8 @@ import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, type DownloadRu
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunEnd } from "./downloads.js";
 import { ApiError } from "./errors.js";
-import { ProfileChecks, SIGN_IN_WAIT_MS, scheduledRunOptions, type ProfileCheckDeps } from "./profile-checks.js";
+import * as profileChecksModule from "./profile-checks.js";
+import { ProfileChecks, scheduledRunOptions, type ProfileCheckDeps } from "./profile-checks.js";
 import type { ServiceState, Session } from "./state.js";
 
 const MIN = 60_000;
@@ -465,8 +466,10 @@ describe("a started check", () => {
   });
 
   it("a run that is listing or downloading after 15 minutes is NOT stopped by the sign-in wait", async () => {
-    // Ruling R827 (6): no stop is built (the journal cannot tell an unanswered prompt from a long listing; see the report).
-    expect(SIGN_IN_WAIT_MS).toBe(900_000);
+    // Ruling R827 (6), R834 (2): no stop is built (the journal cannot tell an unanswered prompt from a long listing), and
+    // the unused SIGN_IN_WAIT_MS is gone.
+    expect("SIGN_IN_WAIT_MS" in profileChecksModule).toBe(false);
+    const SIGN_IN_WAIT_MS = 15 * MIN;
     schedules.set("p1", [sch("s1", { options: { cookiesFromBrowser: "firefox" } })]);
     begin();
     await minutes(2);
@@ -600,6 +603,17 @@ describe("locks, memory and settling", () => {
     expect(holder.nextDueAt(sch("s1", { setAt: iso(T0 - 9 * DAY), resumedAt: iso(T0 - HOUR) }), "p1")).toBe(iso(T0 - HOUR + DAY));
     locked.add("p1");
     expect(holder.nextDueAt(s, "p1")).toBeUndefined();
+  });
+
+  it("nextDueAt: the project is required; left out, no due time is answered (Ruling R834 (1))", async () => {
+    const s = sch("s1", { lastAttempt: { at: iso(T0 - 2 * HOUR), trigger: "scheduled" } });
+    begin();
+    locked.add("p1");
+    // @ts-expect-error the project is required: a schedule carries none, and the lock and the unlock's wait need it
+    expect(holder.nextDueAt(s)).toBeUndefined();
+    locked.clear();
+    expect((holder.nextDueAt as (sch: ProfileSchedule, projectId?: string) => string | undefined)(s)).toBeUndefined();
+    expect(holder.nextDueAt(s, "p1")).toBe(iso(T0 - 2 * HOUR + DAY));
   });
 
   it("one scheduled check at a time in the whole library, whichever core started it", async () => {

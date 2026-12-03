@@ -24,10 +24,10 @@
  * - **Memory** (R30, R50): the holder keeps no schedule of its own; the core holds what its pass read. A lock
  *   (`forgetProject`) leaves the project out of every later read, makes the core forget it, drops the holder's entries
  *   of it and settles its check's wait at once. A NEW core for each opened library (`startScheduler`).
- * - **The sign-in wait (R827 (6))**: not built. A run leaves `queued` for `downloading` before its listing, and the
+ * - **The sign-in wait (R827 (6), R834)**: not built. A run leaves `queued` for `downloading` before its listing, and the
  *   listing (where the browser's sign-in is read, and the computer may ask for permission) writes nothing to the run's
  *   journal until it has come back whole: the journal cannot tell an unanswered prompt from a long channel's listing.
- *   `SIGN_IN_WAIT_MS` is kept for the plan's interface; nothing uses it.
+ *   A Stop asked during the listing ends the run (Ruling R837).
  *
  * Every note is fixed text: no address, handle, project, title or engine reason (R775).
  */
@@ -51,9 +51,6 @@ import { CHECK_FIRST_RUN_MS, CHECK_STEADY_FLOOR_MS, DueCore, type DueItem, type 
 import { ApiError, kindNote } from "./errors.js";
 import { requireUnlocked, startProfileRun } from "./routes/capture.js";
 import type { ServiceState, Session } from "./state.js";
-
-/** How long a run's browser sign-in may wait for the computer's permission (R827 (6): not built; see the head). */
-export const SIGN_IN_WAIT_MS = 900_000;
 
 /** Why a check waits (nothing is written): the library cannot be changed, a run waits for Resume, another run goes, the rules. */
 export type CheckHold = "read-only" | "run-waiting" | "busy" | "rules-unreadable";
@@ -252,14 +249,14 @@ export class ProfileChecks {
   /**
    * The "not before" instant of a schedule (ISO), the core's waits counted (the first 2 minutes after the library was
    * opened or the project unlocked, its own last start); undefined while the scheduler is stopped, for a paused schedule,
-   * or for a locked project. The project is needed for the wait after its unlock and for its lock (see the report).
+   * or for a locked project. The project is required (Ruling R834): a schedule carries none, and the wait after its
+   * unlock and its lock need it; a call without it answers nothing.
    */
-  nextDueAt(sch: ProfileSchedule, projectId?: string): string | undefined {
+  nextDueAt(sch: ProfileSchedule, projectId: string): string | undefined {
     const core = this.core;
     const s = this.stateOf?.session;
-    if (!core || sch.paused) return undefined;
-    if (projectId !== undefined && (!s || this.lockedNow(s, projectId))) return undefined;
-    const due = core.dueAt(itemOf(projectId ?? "", sch));
+    if (!core || sch.paused || typeof projectId !== "string" || !s || this.lockedNow(s, projectId)) return undefined;
+    const due = core.dueAt(itemOf(projectId, sch));
     return Number.isFinite(due) ? new Date(due).toISOString() : undefined;
   }
 
