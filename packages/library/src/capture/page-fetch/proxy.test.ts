@@ -1415,3 +1415,282 @@ describe("an upstream cannot ask for the proxy's credentials (M4)", () => {
     expect(up.connections).toBe(4);
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// The second look's round (Ruling R865).
+
+/** `work`, or "late" when it has not settled within `ms` (a bound on the wait, not a sleep). */
+function within<T>(ms: number, work: Promise<T>): Promise<T | "late"> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">((r) => (timer = setTimeout(() => r("late"), ms)));
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+/** Runs `fn` with `Object.prototype[name]` set to `value` (as a polluted prototype would carry it), removed afterwards. */
+async function withPrototype<T>(name: string, value: unknown, fn: () => Promise<T>): Promise<T> {
+  Object.defineProperty(Object.prototype, name, { value, configurable: true, writable: true, enumerable: false });
+  try {
+    return await fn();
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)[name];
+  }
+}
+
+/** Options without some of their fields, as a caller that left them out (so that a prototype's could show through). */
+function without(o: Parameters<typeof startFetchProxy>[0], ...names: string[]): Parameters<typeof startFetchProxy>[0] {
+  const copy: Record<string, unknown> = { ...o };
+  for (const n of names) delete copy[n];
+  return copy as unknown as Parameters<typeof startFetchProxy>[0];
+}
+
+/** `net.connect` mocked for one host: a socket that never connects (nothing leaves this machine); the calls recorded. */
+function stallConnectsTo(host: string): unknown[] {
+  const realConnect = net.connect.bind(net) as (...a: unknown[]) => net.Socket;
+  const outward: unknown[] = [];
+  vi.spyOn(net, "connect").mockImplementation(((...a: unknown[]) => {
+    const first = a[0] as { host?: string } | number;
+    if (typeof first === "object" && first.host === host) {
+      outward.push(first);
+      return new net.Socket();
+    }
+    return realConnect(...a);
+  }) as typeof net.connect);
+  onTestFinished(() => void vi.restoreAllMocks());
+  return outward;
+}
+
+describe("an upstream that closes before any answer head was written (R865, M1)", () => {
+  it("an upstream 101 with Upgrade sent to a plain request reaches the client as the fixed 502 within a second, the idle time-out at its real value", async () => {
+    const faults = processFaults();
+    const up = await rawUpstream(() => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
+    expect(await within(1_000, get(p, `http://site.example:${up.port}/plain`))).toBe(FIXED_502);
+    expect(up.connections).toBe(1);
+    // The proxy still serves.
+    const f = await fixture();
+    const q = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    expect(statusOf(await get(q, `http://site.example:${f.port}/`))).toBe(200);
+    expect(statusOf(await get(p, `http://site.example:${up.port}/again`))).toBe(502);
+    await new Promise((res) => setImmediate(res));
+    expect(faults).toEqual([]);
+  });
+});
+
+describe("the options are read once, and nothing through a prototype (R865, M3)", () => {
+  it("testOnlyPublicLoopbackPorts on Object.prototype, NODE_ENV=production: the loopback target is refused", async () => {
+    const f = await fixture();
+    const outward = stallConnectsTo("127.0.0.1");
+    const r = table({ "site.example": ["127.0.0.1"] });
+    await inProduction(() =>
+      withPrototype("testOnlyPublicLoopbackPorts", [f.port, 80], async () => {
+        const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve });
+        expect(statusOf(await get(p, `http://site.example:${f.port}/`))).toBe(403);
+        expect(statusOf(await get(p, "http://site.example/"))).toBe(403);
+        expect(p.stats().refused).toEqual([
+          { reason: "port", mainFrame: false },
+          { reason: "private-address", mainFrame: false },
+        ]);
+      }),
+    );
+    expect(f.connections).toBe(0);
+    expect(outward).toEqual([]);
+  });
+
+  it("testOnlyExtraPorts on Object.prototype, NODE_ENV=production: the extra port is refused", async () => {
+    const f = await fixture();
+    const r = table({ "site.example": ["127.0.0.1"] });
+    await inProduction(() =>
+      withPrototype("testOnlyExtraPorts", [f.port], async () => {
+        const p = await proxyOf({ allowLoopback: true, ...LIMITS, resolve: r.resolve });
+        expect(statusOf(await get(p, `http://site.example:${f.port}/`))).toBe(403);
+        expect(p.stats().refused).toEqual([{ reason: "port", mainFrame: false }]);
+      }),
+    );
+    expect(f.connections).toBe(0);
+  });
+
+  it("testOnlyTimeouts on Object.prototype, NODE_ENV=production: the real time-outs are armed", async () => {
+    const servers = vi.spyOn(http, "createServer");
+    onTestFinished(() => void vi.restoreAllMocks());
+    await inProduction(() =>
+      withPrototype("testOnlyTimeouts", { connectMs: 5, idleMs: 5, resolveMs: 5, headerMs: 5 }, async () => {
+        await proxyOf({ allowLoopback: false, ...LIMITS });
+        const server = servers.mock.results.at(-1)!.value as http.Server;
+        expect(server.timeout).toBe(PROXY_IDLE_TIMEOUT_MS);
+        expect(server.headersTimeout).toBe(PROXY_HEADER_TIMEOUT_MS);
+      }),
+    );
+  });
+
+  it("testOnlyConnect on Object.prototype, NODE_ENV=production: the seam is not called", async () => {
+    const outward = stallConnectsTo("93.184.216.34");
+    const seam = vi.fn(() => new net.Socket());
+    await inProduction(() =>
+      withPrototype("testOnlyConnect", seam, async () => {
+        const p = await proxyOf({ allowLoopback: false, ...LIMITS });
+        const pending = tunnel(p, "93.184.216.34:443");
+        await until(() => outward.length > 0 || seam.mock.calls.length > 0);
+        expect(seam).not.toHaveBeenCalled();
+        p.close();
+        await pending;
+      }),
+    );
+  });
+
+  it("allowLoopback, maxBytes and maxRequests on Object.prototype, NODE_ENV=production: none of them counts", async () => {
+    const outward = stallConnectsTo("127.0.0.1");
+    await inProduction(async () => {
+      // allowLoopback left out by the caller, true on the prototype: loopback still refused.
+      await withPrototype("allowLoopback", true, async () => {
+        const p = await proxyOf(without({ allowLoopback: false, ...LIMITS }, "allowLoopback"));
+        expect(statusOf(await get(p, "http://127.0.0.1/"))).toBe(403);
+        expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
+      });
+      // maxRequests 0 on the prototype: the request is refused for its address, not as one too many.
+      await withPrototype("maxRequests", 0, async () => {
+        const p = await proxyOf(without({ allowLoopback: false, ...LIMITS }, "maxRequests"));
+        expect(statusOf(await get(p, "http://10.0.0.1/"))).toBe(403);
+        expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
+      });
+      // maxBytes 1 on the prototype: the first request's bytes do not end everything.
+      await withPrototype("maxBytes", 1, async () => {
+        const p = await proxyOf(without({ allowLoopback: false, ...LIMITS }, "maxBytes"));
+        expect(statusOf(await get(p, "http://10.0.0.1/"))).toBe(403);
+        expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
+      });
+    });
+    expect(outward).toEqual([]);
+  });
+
+  it("a caller that changes its options object after the start changes nothing", async () => {
+    const f = await fixture();
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const o = { allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyExtraPorts: [f.port] };
+    const p = await proxyOf(o);
+    o.allowLoopback = true;
+    o.testOnlyExtraPorts = [];
+    expect(statusOf(await get(p, `http://site.example:${f.port}/`))).toBe(403);
+    expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
+    expect(f.connections).toBe(0);
+
+    // The limits: maxRequests raised and maxBytes lowered after the start count for nothing.
+    const q0 = { allowLoopback: false, maxBytes: LIMITS.maxBytes, maxRequests: 1, resolve: r.resolve };
+    const q = await proxyOf(q0);
+    q0.maxRequests = 1_000;
+    q0.maxBytes = 1;
+    expect(statusOf(await get(q, "http://10.0.0.1/one"))).toBe(403);
+    expect(statusOf(await get(q, "http://10.0.0.1/two"))).toBe(403);
+    expect(q.stats().refused).toEqual([
+      { reason: "private-address", mainFrame: false },
+      { reason: "too-many-requests", mainFrame: false },
+    ]);
+  });
+});
+
+/** Every key the proxy records a refusal under while `fn` runs: the per-address record and `stats().refused`. */
+async function recordedKeys(fn: () => Promise<void>): Promise<{ perKey: Map<string, number>; refusedKeys: string[] }> {
+  const reasons = new Set(["private-address", "port", "unresolved", "too-many-requests", "too-much-data", "scheme"]);
+  const perKey = new Map<string, number>();
+  const refusedKeys: string[] = [];
+  const realSet = Map.prototype.set;
+  const realPush = Array.prototype.push;
+  // Wrapped by hand (a spy would record every call of the whole process); restored in finally.
+  Map.prototype.set = function (this: Map<unknown, unknown>, k: unknown, v: unknown) {
+    if (this !== perKey && typeof k === "string" && typeof v === "string" && reasons.has(v)) realSet.call(perKey, k, k.length);
+    return realSet.call(this, k, v);
+  } as typeof Map.prototype.set;
+  Array.prototype.push = function (this: unknown[], ...items: unknown[]) {
+    if (this !== refusedKeys) {
+      for (const it of items) {
+        if (typeof it === "object" && it !== null && "reason" in it && "key" in it && typeof (it as { key: unknown }).key === "string") {
+          realPush.call(refusedKeys, (it as { key: string }).key);
+        }
+      }
+    }
+    return realPush.apply(this, items);
+  };
+  try {
+    await fn();
+  } finally {
+    Map.prototype.set = realSet;
+    Array.prototype.push = realPush;
+  }
+  return { perKey, refusedKeys };
+}
+
+describe("the record of refusals is bounded in characters (R865, point 3)", () => {
+  const LONG = 2_048;
+  const SHORTENED = LONG + 1 + 64;
+
+  it("a long pasted address answers its own refusal; two long keys that differ only after character 2,048 stay apart", async () => {
+    const p = await proxyOf({ allowLoopback: false, maxBytes: LIMITS.maxBytes, maxRequests: 2 });
+    const a = `http://10.0.0.1/${"a".repeat(3_000)}1`;
+    const b = `http://10.0.0.1/${"a".repeat(3_000)}2`;
+    const c = `http://10.0.0.1/${"a".repeat(3_000)}3`;
+    expect(statusOf(await get(p, a))).toBe(403);
+    expect(statusOf(await get(p, b))).toBe(403);
+    // The third request is one too many: recorded under b only.
+    expect(statusOf(await get(p, b))).toBe(403);
+    expect(p.isMainRefused(a)).toBe("private-address");
+    expect(p.isMainRefused(b)).toBe("too-many-requests");
+    expect(p.isMainRefused(c)).toBeUndefined();
+    expect(p.isMainRefused(`${a}#fragment`)).toBe("private-address");
+    expect(p.stats().refused).toEqual([
+      { reason: "private-address", mainFrame: true },
+      { reason: "private-address", mainFrame: true },
+      { reason: "too-many-requests", mainFrame: true },
+    ]);
+    // A long CONNECT authority too.
+    const host = `${"h".repeat(60)}.`.repeat(40) + "example";
+    const q = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: table({ [host]: ["10.0.0.1"] }).resolve });
+    const t = await tunnel(q, `${host}:443`);
+    expect(t.status).toBe(403);
+    await closed(t.socket);
+    expect(q.isMainRefused(`https://${host}/`)).toBe("private-address");
+  });
+
+  it("the worst case (maxRequests 50, keys of 48,000 characters) holds at most 50 × (2,048 + 65) characters in the per-address record", async () => {
+    const p = await proxyOf({ allowLoopback: false, maxBytes: LIMITS.maxBytes, maxRequests: 50 });
+    // `<` is let in by the parser and percent-encoded by the URL serializer: 16,000 of them make 48,000 characters.
+    const address = (i: number): string => `http://10.0.0.1/${i}/${"<".repeat(16_000)}`;
+    const { perKey, refusedKeys } = await recordedKeys(async () => {
+      for (let i = 0; i < 60; i++) expect(statusOf(await get(p, address(i))), String(i)).toBe(403);
+    });
+    expect(Math.min(...[...perKey.keys()].map((k) => k.length))).toBe(SHORTENED);
+    expect(perKey.size).toBe(50);
+    expect([...perKey.values()].reduce((s, n) => s + n, 0)).toBeLessThanOrEqual(50 * SHORTENED);
+    // stats().refused: the 50 refused for their address and the first one too many (counted once).
+    expect(refusedKeys).toHaveLength(51);
+    expect(refusedKeys.every((k) => k.length === SHORTENED)).toBe(true);
+    expect(p.isMainRefused(address(0))).toBe("private-address");
+    expect(p.isMainRefused(address(49))).toBe("private-address");
+    expect(p.isMainRefused(address(50))).toBeUndefined();
+    expect(p.stats().refused).toHaveLength(51);
+  });
+});
+
+describe("two test gaps of the second look (R865, M5)", () => {
+  it("an upstream 407 WITHOUT Proxy-Authenticate gets the fixed 502, plain and upgrade", async () => {
+    const answers: Record<string, string> = {
+      "/407": "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+      "/ws407": "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+    };
+    const up = await rawUpstream((path) => answers[path] ?? "");
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
+    expect(await get(p, `http://site.example:${up.port}/407`)).toBe(FIXED_502);
+    expect(await ws(p, `http://site.example:${up.port}/ws407`)).toBe(FIXED_502);
+    expect(up.connections).toBe(2);
+  });
+
+  it("the head of a request answered 407 (wrong credentials) and of one answered 403 (a refused target) is counted", async () => {
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS });
+    const wrong = `GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\nProxy-Authorization: Basic eDp5\r\nConnection: close\r\n\r\n`;
+    expect(statusOf(await exchange(p, wrong))).toBe(407);
+    expect(p.stats().bytes).toBe(Buffer.byteLength(wrong));
+    const refusedTarget = `GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n${auth(p)}Connection: close\r\n\r\n`;
+    expect(statusOf(await exchange(p, refusedTarget))).toBe(403);
+    expect(p.stats().bytes).toBe(Buffer.byteLength(wrong) + Buffer.byteLength(refusedTarget));
+  });
+});

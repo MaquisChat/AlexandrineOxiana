@@ -49,7 +49,8 @@ export interface FetchProxyOptions {
   /** Requests and CONNECTs; the ones after it are refused. */
   maxRequests: number;
   // Every option named `testOnly…` is IGNORED unless `process.env.NODE_ENV === "test"` when `startFetchProxy` is
-  // called (R853, point 2): nothing a product passes by mistake can weaken the rule.
+  // called (R853, point 2): nothing a product passes by mistake can weaken the rule. Every option is read once, at
+  // that call, from the caller's own fields only (R865).
   /** TESTS ONLY: loopback addresses on these ports count as public, and these ports as page ports. */
   testOnlyPublicLoopbackPorts?: readonly number[];
   /** TESTS ONLY: these ports count as page ports (their addresses are checked as any other). */
@@ -159,6 +160,39 @@ function absoluteTarget(raw: string): { target: Target; url: URL } | undefined {
   return { target: { host, port: url.port === "" ? 80 : Number(url.port) }, url };
 }
 
+/**
+ * The options as the proxy uses them, copied ONCE when it starts (R865, M3) into an object with no prototype: only
+ * the caller's own fields (`Object.hasOwn`), never a value found on a prototype, so that neither a polluted
+ * `Object.prototype` nor a later change of the caller's object changes the rule. The `testOnly…` fields are copied
+ * only when `process.env.NODE_ENV === "test"` at that call (R853, point 2).
+ */
+function settingsOf(o: FetchProxyOptions): Partial<FetchProxyOptions> {
+  const s = Object.create(null) as Record<string, unknown>;
+  const from = o as unknown as Record<string, unknown>;
+  const copy = (name: keyof FetchProxyOptions): void => {
+    if (Object.hasOwn(from, name)) s[name] = from[name];
+  };
+  for (const name of ["allowLoopback", "resolve", "maxBytes", "maxRequests"] as const) copy(name);
+  if (process.env.NODE_ENV === "test") {
+    for (const name of ["testOnlyPublicLoopbackPorts", "testOnlyExtraPorts", "testOnlyConnect"] as const) copy(name);
+    const timeouts = from.testOnlyTimeouts;
+    if (Object.hasOwn(from, "testOnlyTimeouts") && typeof timeouts === "object" && timeouts !== null) {
+      const t = Object.create(null) as Record<string, unknown>;
+      for (const name of ["connectMs", "idleMs", "resolveMs", "headerMs"]) if (Object.hasOwn(timeouts, name)) t[name] = (timeouts as Record<string, unknown>)[name];
+      s.testOnlyTimeouts = t;
+    }
+  }
+  return s as Partial<FetchProxyOptions>;
+}
+
+/** A recorded key longer than this is kept as its first `KEY_CHARS` characters, `#` and the SHA-256 of the whole (hex). */
+const KEY_CHARS = 2_048;
+
+/** The key as it is recorded and looked up (R865, point 3): bounded in characters, still distinct per address. */
+function boundedKey(key: string): string {
+  return key.length > KEY_CHARS ? `${key.slice(0, KEY_CHARS)}#${createHash("sha256").update(key, "utf8").digest("hex")}` : key;
+}
+
 function keyOfUrl(url: URL): string {
   const u = new URL(url.href);
   u.hash = "";
@@ -175,12 +209,15 @@ function connectKey(host: string, port: number): string {
 }
 
 export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy> {
-  // The test-only options count only in a test run, read now (not when the module was loaded) (R853, point 2).
-  const t: Partial<FetchProxyOptions> = process.env.NODE_ENV === "test" ? o : {};
+  // Read once, now (not when the module was loaded); the test-only options only in a test run (R853, point 2; R865).
+  const t = settingsOf(o);
+  const allowLoopback = t.allowLoopback === true;
+  const maxBytes = t.maxBytes;
+  const maxRequests = t.maxRequests;
   const username = randomBytes(16).toString("hex");
   const password = randomBytes(16).toString("hex");
   const expected = createHash("sha256").update(`${username}:${password}`, "utf8").digest();
-  const resolve = o.resolve ?? systemResolve;
+  const resolve = t.resolve ?? systemResolve;
   const connectUpstream = t.testOnlyConnect ?? defaultConnect;
   const publicLoopbackPorts = new Set(t.testOnlyPublicLoopbackPorts ?? []);
   const ports = new Set([...PAGE_FETCH_PORTS, ...publicLoopbackPorts, ...(t.testOnlyExtraPorts ?? [])]);
@@ -248,7 +285,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     counted.set(s, now);
     if (overflowed) return;
     bytes += now - before;
-    if (bytes >= o.maxBytes) {
+    if (bytes >= maxBytes!) {
       overflowed = true;
       refused.push({ reason: "too-much-data", key: undefined });
       destroyAll();
@@ -257,10 +294,11 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
 
   /**
    * Records a refusal under its address (the most recent one wins; a new address only while fewer than
-   * `maxRequests` are held) and, when `count`, in `stats().refused`.
+   * `maxRequests` are held) and, when `count`, in `stats().refused`; a long key in both as `boundedKey` makes it.
    */
-  function decide(key: string | undefined, outcome: Refusal, count: boolean): void {
-    if (key !== undefined && (lastRefusal.has(key) || lastRefusal.size < o.maxRequests)) lastRefusal.set(key, outcome);
+  function decide(address: string | undefined, outcome: Refusal, count: boolean): void {
+    const key = address === undefined ? undefined : boundedKey(address);
+    if (key !== undefined && (lastRefusal.has(key) || lastRefusal.size < maxRequests!)) lastRefusal.set(key, outcome);
     if (count) refused.push({ reason: outcome, key });
   }
 
@@ -302,7 +340,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   }
 
   function allowed(ip: string, port: number): boolean {
-    if (addressAllowed(ip, o.allowLoopback)) return true;
+    if (addressAllowed(ip, allowLoopback)) return true;
     // TESTS ONLY: a loopback address on one of these ports counts as public.
     return publicLoopbackPorts.has(port) && addressAllowed(ip, true);
   }
@@ -319,7 +357,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
       decide(key, "too-much-data", false);
       return "too-much-data";
     }
-    if (requests > o.maxRequests) {
+    if (requests > maxRequests!) {
       decide(key, "too-many-requests", !tooMany);
       tooMany = true;
       return "too-many-requests";
@@ -460,12 +498,12 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
           const { url, target } = parsed!;
           const up = openUpstream(a.ip, target.port, client);
           x.up = up;
-          let connected = false;
+          // An upstream that closes before any answer head was written ends the exchange at once (R865, M1): a failed
+          // connect, and an answer Node's client swallows without an event (a 101 with Upgrade to a plain request).
           up.once("close", shield(x.fail, () => {
-            if (!connected) answer(502);
+            if (!res.headersSent) x.fail();
           }));
           up.once("connect", shield(x.fail, () => {
-            connected = true;
             if (closed || client.destroyed) {
               up.destroy();
               return;
@@ -668,6 +706,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
       if (url.protocol === "https:") key = connectKey(url.hostname.replace(/^\[(.*)\]$/u, "$1"), url.port === "" ? 443 : Number(url.port));
       else if (url.protocol === "http:") key = keyOfUrl(url);
       else return undefined;
+      key = boundedKey(key);
       mainKeys.add(key);
       return lastRefusal.get(key);
     },
