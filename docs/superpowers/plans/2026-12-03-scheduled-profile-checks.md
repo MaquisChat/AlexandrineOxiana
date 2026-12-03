@@ -17,7 +17,7 @@
 - A scheduled check always reads the whole profile: `until` and `maxItems` are never stored in a schedule; `since` is kept (design point 1).
 - A check uses the legal basis confirmed when the schedule was set, and may use the browser's sign-in as a capture by hand does (decision 2 a); the project's one-time sign-in acknowledgement is still required.
 - Due time counts from the last attempt (ran, failed, refused or stopped); a held check is not an attempt and writes nothing (R274 a; design point 3, 4).
-- One scheduled check at a time in the library; never queued behind another run of its project (held instead).
+- One scheduled check at a time in the library, meaning one UNATTENDED start at a time (a "Check now" in another project is the person's own act and may run beside it, Ruling R837); never queued behind another run of its project (held instead). A run halted by a library move has not ended: the guard stands until its continuation ends or is dropped.
 - First check after the library opens, or after a project is unlocked: no sooner than 2 minutes (`CHECK_FIRST_RUN_MS = 120_000`, the Zotero scheduler's own wait; Ruling R827). Tick 60 s (`CHECK_TICK_MS = 60_000`). Steady floor between two attempts of one schedule by this process: 1 hour (`CHECK_STEADY_FLOOR_MS = 3_600_000`). Unanswered sign-in: 15 minutes (`SIGN_IN_WAIT_MS = 900_000`). None of these is an environment variable; the service options take the tick for tests only (R274 f, R289).
 - Every schedule change and every recorded outcome is one governed, audited change through `runMutation` (R26). An audit entry names the schedule id, platform, interval and outcome kind only: never an address, handle, title, legal basis or reason text (as annotations, R177).
 - Nothing about a locked project's schedules is in memory, on screen or in logs (R30, R50): the list answers 423, the core and the holder forget the project at the lock, the notice is not shown.
@@ -224,7 +224,7 @@ export class ProfileChecks {
 
 Decisions (design points 1–5, 7a):
 - **Held** (nothing written, `run` answers `{ attempted: false }`): library not read-write (read-only, or its folder gone: `s.lib.mode` offline), `startsHeld`, shutting down, the project locked, any run of the project held by the runner (`busy`), any run of the project whose summary state is `interrupted`, `paused`, `paused-rate-limited`, `paused-disk` or `paused-tool` (`run-waiting`), the project's rules cannot be read (`rules-unreadable`, Ruling R829: asked BEFORE the door, with the read a capture uses, so that no refused decision is written to the audit log at every tick), and the door's own 423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING`, `RUN_ALREADY_RUNNING`.
-- **Refused** (outcome `refused`, `reason` = the engine's text, with `attempt`): `PolicyDeniedError` at the door's `checkCaptureAllowed`; `ACKNOWLEDGEMENT_REQUIRED`; a run ending `failed` with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED_RUN` or `POLICY_DENIED` (`reason` = `plainReason(code)` or the report's `reason`).
+- **Refused** (outcome `refused`, `reason` = the engine's text, with `attempt`): `PolicyDeniedError` at the door's `checkCaptureAllowed`; `ACKNOWLEDGEMENT_REQUIRED`; a run ending `failed` with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED` (the engine's code; `POLICY_CHANGED_RUN` is only the key of its reason text: corrected by Ruling R837) or `POLICY_DENIED`, the last also when the run's own start or a store is refused after the door (`reason` = `plainReason(code)` or the report's `reason`).
 - **Failed** (outcome `failed`, `code`): `WorkerUnavailableError` / 503, `TOOL_NOT_INSTALLED`, a run ending `failed` with any other code, the sign-in wait (`SIGN_IN_NOT_ANSWERED`).
 - **Started**: `recordScheduleAttempt` right after `startProfileRun` answered (so the attempt counts even if the app quits mid-run); at the end `onEnd` → `finished` = `completed` with counts from the report (`created`, `newlyUnavailable` → `removed`, `reappeared` → `back`, `edited`, `failed + incomplete` → `notSaved`); `paused*` = `paused`; `stopped` = `stopped`; `cut: true` (lock, close) = nothing written.
 - **Sign-in wait (7a):** with `cookiesFromBrowser`, if the run's journal has not left `queued` within `SIGN_IN_WAIT_MS`, the holder asks `downloads.request(..., "stop")` and records `failed` / `SIGN_IN_NOT_ANSWERED`. The worker's listing must honour the run's stop; if the test shows it does not, the defect is reported, not worked around (as R289 d).
@@ -464,6 +464,15 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 - `CaptureRunData.startedBy` is `"desktop"` only (`packages/library/src/job-journal.ts:133`); see ruling 9.
 - The recon's "a gone folder also reads held; no test names it" (Zotero): Task 3 names it for checks; the Zotero gap stays.
 - R274 f / R289 a: no environment switch is added; the tick is a service option for unit tests only, and the scenario waits on the product's own tick.
+
+**Rulings by the coordinator on Task 3's adversarial review (Ruling R837)**
+
+- A refusal by the rules after the door, and rules changed during a run (code `POLICY_CHANGED`), are recorded as `refused` with the engine's reason.
+- `RunEnd` is told once per run: when it truly ends, is left waiting for a person, or is dropped. A run halted by a library move is none of these; its `onEnd` goes on to its continuation.
+- A Stop asked during the listing ends the run as `stopped` (a capture by hand too). The design's 7a (giving up by itself after a time) stays unbuilt (FR-822).
+- `nextDueAt(sch, projectId)`: the project is required.
+- "Check now" in one project beside a scheduled check of another project is allowed.
+- `RunEnd` may carry an optional `reason`. Task 4 reads the recorded outcome, not `RunEnd`, and is not affected.
 
 ## Self-review
 
