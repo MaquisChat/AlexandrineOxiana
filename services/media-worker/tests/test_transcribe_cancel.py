@@ -145,6 +145,33 @@ def test_cancel_after_the_last_window_stops_before_the_flagging_and_writes_nothi
     assert not out.exists()
 
 
+def test_cancel_in_the_last_flagging_call_stops_before_anything_is_written(monkeypatch, tmp_path):
+    """R866 5 (M-4): a cancel that arrives inside the LAST segment of the flagging, after its own per-segment check, is
+    seen by the check before the output folder is made: no output folder, no output file."""
+    mgr_box: dict = {}
+    real_flag = hallucination.flag_segments
+    seen = {"checks": 0, "segments": 0}
+
+    def spy(segments, regions, check_cancelled=None):
+        seen["segments"] = len(segments)
+
+        def check():
+            if check_cancelled is not None:
+                check_cancelled()  # the per-segment check passes ...
+            seen["checks"] += 1
+            if seen["checks"] == len(segments):
+                cancel_all(mgr_box["mgr"])  # ... and the cancel arrives inside the last segment, after it
+
+        return real_flag(segments, regions, check)
+
+    monkeypatch.setattr(transcribe, "flag_segments", spy)
+    model = StandInModel()
+    job, out = run_job(monkeypatch, tmp_path, model, on_decode=lambda m: mgr_box.setdefault("mgr", m))
+    assert seen["segments"] > 0 and seen["checks"] == seen["segments"]  # the flagging ran to its end
+    assert job.status == "cancelled"
+    assert not out.exists()  # no output folder, so no output file
+
+
 def test_flagging_checks_for_a_cancel_between_segments():
     segs = [{"start": float(i), "end": float(i + 1), "text": f"w{i}", "avgLogprob": -0.1, "noSpeechProb": 0.0, "compressionRatio": 1.0} for i in range(10)]
     calls = {"n": 0}
