@@ -411,8 +411,9 @@ describe("FR-832: a destruction whose plan is not stale is as it was", () => {
       assets: [row(original), row(proxy)],
       trashedCopies: [],
       backups: { status: "pending", containing: [`Backups/${baseName(old.path)}`], deleted: [] },
-      oldCopies: r.original.oldCopies,
-      notice: r.original.notice,
+      oldCopies: { status: "none", notDestroyed: [], note: "Old copies of the library left by a move: none known to this computer." },
+      notice:
+        "Each file was overwritten with zeros and then deleted. This is a best effort: on solid-state drives (SSD), on copy-on-write file systems (such as APFS, Btrfs or ZFS) and in file system snapshots, and wherever cloud sync or backup software outside this app copied the library, earlier copies of the data may still exist. This certificate covers the copies this app manages.",
     });
     expect(Object.keys(r.original.assets as object[])).toHaveLength(2);
     expect(await statusOf(p, sf.source.id, ocr.id)).toBeUndefined();
