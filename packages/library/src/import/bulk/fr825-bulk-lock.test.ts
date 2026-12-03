@@ -1,9 +1,9 @@
 /**
- * FR-825 probe (no product change), Bulk Import's lock case (FR-824 P7): a ZIP imported into an ENCRYPTED project is
- * unpacked in the clear into `<library>/.tmp/batch-<id>/`. The run is held at its first store of an item (the archive
- * is unpacked by then); the project is locked; every file under the library's folder is read when the lock has
- * answered, and again once the run has ended. These tests state what IS today; where something of the locked project
- * is still readable on disk after the lock has answered (R30, R50), the assertion carries `FR-825: this is the fault`.
+ * FR-825 (ruling 6), Bulk Import's lock case (FR-824 P7): a ZIP imported into an ENCRYPTED project is unpacked in the
+ * clear into `<library>/.tmp/batch-<id>/`. The run is held at its first store of an item (the archive is unpacked by
+ * then); the project is locked; every file under the library's folder is read when the lock has answered, and again
+ * once the run has ended. The run's work folder is removed at the lock itself (its lock stop), not when the run next
+ * notices the lock; the run then ends as it does for a lock. A project that is not encrypted keeps its folder.
  */
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -37,6 +37,14 @@ vi.mock("../../repo/repo.js", async (orig) => {
 });
 
 const FAST = 2 ** 10;
+const PLAIN_GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+captureMethods: [manual_upload]
+processing:
+  metadata_lookup: []
+`;
 const MARK = "FR825-archive-entry-Rk5Nw1";
 const ENC_GOV = `identifiability:
   containsIdentifiable: false
@@ -122,8 +130,8 @@ afterAll(async () => {
   await shutdownExtractors();
 });
 
-describe("FR-825 probe, Bulk Import: a lock during a run that has unpacked an archive", () => {
-  it("5. the unpacked entry lies plain in .tmp/batch-<id>/ when the lock has answered; the folder goes only when the run itself ends", async () => {
+describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive", () => {
+  it("5. the batch's work folder, with the unpacked entry, is gone when the lock has answered; the run then ends as at a lock", async () => {
     const { project: p } = await repo.createProject({ name: "Enc", governanceYaml: ENC_GOV, encryption: { enabled: true, passphrase: "pw" } });
     const src = join(tmp, "src");
     await mkdir(src, { recursive: true });
@@ -148,11 +156,13 @@ describe("FR-825 probe, Bulk Import: a lock during a run that has unpacked an ar
     const during = await plainFiles();
     expect(during).toEqual([".tmp/batch-<id>/zip-1/notes.pdf"]);
 
-    await repo.lockProject(p.id);
+    const locking = repo.lockProject(p.id);
+    // FR-825: gone as soon as lockProject has returned, while the run is still held.
+    expect(await plainFiles()).toEqual([]);
+    expect(await batchDirs()).toEqual([]);
+    await locking;
     expect(repo.isUnlocked(p.id)).toBe(false);
-    // FR-825: this is the fault — the lock has answered and the archive's entry lies plain in the batch's work folder.
-    expect(await plainFiles()).toEqual(during);
-    expect(await batchDirs()).toHaveLength(1);
+    expect(await plainFiles()).toEqual([]);
     expect(ended).toBe(false);
 
     release();
@@ -161,5 +171,31 @@ describe("FR-825 probe, Bulk Import: a lock during a run that has unpacked an ar
     expect(r.counts.failed).toBe(0);
     expect(await batchDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
+  });
+
+  it("5b. a project that is NOT encrypted (ruling 4): a lock call leaves the batch's work folder in place; the run goes on to its end as before", async () => {
+    const { project: p } = await repo.createProject({ name: "Plain", governanceYaml: PLAIN_GOV, encryption: { enabled: false } });
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    const pdf = Buffer.concat([await buildPdf({ title: "Field notes", lines: ["page"] }), Buffer.from(`\n% ${MARK}\n`)]);
+    await writeFile(join(src, "x.zip"), buildZip([{ name: "notes.pdf", data: pdf }]));
+    let reached!: () => void;
+    const atStore = new Promise<void>((r) => (reached = r));
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    storeSeam.before = async () => {
+      reached();
+      await held;
+    };
+    const h = await bulk.startBatch(p.id, zipAdapter(join(src, "x.zip")));
+    await atStore;
+    await repo.lockProject(p.id);
+    expect(await plainFiles()).toEqual([expect.stringMatching(/^\.tmp\/batch-<id>\/zip-\d+\/notes\.pdf$/)]);
+    expect(await batchDirs()).toHaveLength(1);
+    release();
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.failed).toBe(0);
+    expect(await batchDirs()).toEqual([]);
   });
 });

@@ -53,6 +53,7 @@
  * requires encryption at rest or that are encrypted. Files unpacked from archives are always copied.
  */
 import { randomBytes } from "node:crypto";
+import { rmSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { libraryVersion } from "../../resources.js";
@@ -1015,6 +1016,23 @@ class Run {
     return dir;
   }
 
+  /**
+   * FR-825 (ruling 6): at the lock of an encrypted project, inside `lockProject` (its lock stop's abort runs this at
+   * once), the run's work folder (unpacked archive entries, copied databases, downloaded attachments: all plain) is
+   * removed, as `cleanup` removes it, but synchronously: when the lock has returned nothing of it is left. The run then
+   * ends as at any lock (its `cleanup` finds nothing more to remove).
+   */
+  private readonly cleanupAtLock = (): void => {
+    activeTemp.delete(this.workName);
+    if (this.workDir) {
+      try {
+        rmSync(this.workDir, { recursive: true, force: true });
+      } catch {
+        // (on Windows a file still open cannot be removed: the run's own cleanup tries again at its end)
+      }
+    }
+  };
+
   private async cleanup(): Promise<void> {
     // R729 N2: the name is dropped BEFORE the folder is removed, so that an unpacking given up and answering late (it
     // may write into this folder after this removal) removes what it wrote, and the folder once empty, itself.
@@ -1099,6 +1117,8 @@ class Run {
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
       const lockStop = this.repo.lockStopOf(this.projectId);
       this.lockStop = lockStop;
+      // FR-825 (ruling 6): the work folder goes at the lock itself, not when the run next notices the lock.
+      lockStop.addEventListener("abort", this.cleanupAtLock, { once: true });
       await this.buildLookup();
       // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
       const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
@@ -1286,6 +1306,7 @@ class Run {
       // FR-767: Bulk Import, the Zotero Web import, its resume and the Zotero sync alike: locked while a lookup of the
       // run was in the air, its late answer is not kept in memory.
       forgetSensitiveIfLocked(this.repo, this.deps.http, this.projectId);
+      this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
       await watchdog.close();
     }
     if (state === "paused" && this.suspending) {
