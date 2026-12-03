@@ -1,6 +1,6 @@
 # Phase 2, first part: "Capture more, and on a schedule" — the design
 
-3 December 2026. For the owner's approval; nothing is built before it. The facts behind it are in `2026-12-03-capture-more-recon.md` (same folder); the scope the owner read is `2026-11-25-phase-2-capture-and-media-scope.md`.
+3 December 2026. **APPROVED by the owner on 3 December with these answers to its decisions: 1 (a) the app downloads a browser once; 2 (a) a scheduled check may use the browser's sign-in as a capture by hand does; 3 (a) checks run only while the app is open, "for now" — running while the app is closed is to be developed later in Phase 2; 4 (a) pasted pages need their own legal basis from the start, the extension keeps working on the borrowed one with a warning; and the lighter process (Ruling R826).** Written for the owner's approval; nothing was built before it. The facts behind it are in `2026-12-03-capture-more-recon.md` (same folder); the scope the owner read is `2026-11-25-phase-2-capture-and-media-scope.md`.
 
 ## What you get
 
@@ -14,7 +14,7 @@ Following a channel should not depend on remembering to press a button every wee
 
 ## What it will not do (this part)
 
-- **Run while the app is closed.** Closing the window quits the app, as today. A check that fell due while it was closed runs once, a few minutes after you next open the library. (The specification asks for exactly this in Phase 2. A helper that runs in the background is a separate, larger piece that can only be tested on your Mac.)
+- **Run while the app is closed — not in this part; the owner wants it developed later in Phase 2.** Closing the window quits the app, as today. A check that fell due while it was closed runs once, a few minutes after you next open the library. (The specification asks for exactly this in Phase 2. A helper that runs in the background is a separate, larger piece that can only be tested on your Mac.)
 - **Rebuild a saved page with its pictures inside the app.** The faithful copy is the picture and the PDF. The page's HTML is still stored with its scripts removed, as today, but not displayed.
 - **Zotero's site-by-site detail readers** and the **Internet Archive save request** (both in the specification; both can follow).
 - **Watches, the Research Inbox, whole-site archives** (later parts of Phase 2). The "common way to plug in search services" from the scope's groundwork moves to the part that needs it ("finding new material").
