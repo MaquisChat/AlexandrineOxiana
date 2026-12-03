@@ -133,3 +133,89 @@ M-5, one re-offer per project, and S18.
 - The mutation helper is in my own folder `/tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad/fr825-fix2/mut.py`.
 - Every mutation and the base check were restored with `git checkout --`, and so was the temporary probe edit of `job-journal.test.ts`.
 - pytest makes folders under `/tmp/pytest-of-root/`. I left them, because they are shared.
+
+## Follow-up (Ruling R869)
+
+**Head 7bbfe9f.** Not pushed. `git status --short` is empty.
+
+Commits:
+- e041713 `fix(library): a close never cuts a lock-cut job's pending send or its one cancel (FR-825)`.
+- 7bbfe9f: the test-only fix (R869 2).
+
+### 1. A close never cuts the pending send or the one cancel
+**Built** in `packages/library/src/worker-client.ts`:
+- **The tail** (`:866-918`):
+  - It no longer aborts a pending send at a close. The `onEnd`/`postStop.abort()` listener is gone.
+  - Its one cancel always carries `AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)` alone (`:885`), in every order. A close never cuts it.
+  - After the cancel, `if (ending.aborted) return;` (`:888`): if the client was closed, nothing more is asked and the place stays held.
+  - The polling is unchanged, and a close still ends it at once (`:893-895`).
+- **The POST's `postStop` controller** (in `runClaimed`) is removed. Only the tail ever aborted it, so the send now carries no signal.
+  - A worker that never answers a send leaves that fetch pending. `close()` does not wait for it.
+- **How the tail is moved:**
+  - A tail starts in `lateTails` (`:912`), which `close()` never waits for.
+  - It moves to `tails` (`:889-890`) only once its send has answered and its cancel is done, and only if the client is not closed. That is the start of its polling, which `close()` ends at once and waits for.
+  - So a tail is "late" for the whole time it waits for its send or its cancel. This covers both a close before the tail starts (R866) and a close after it (R869).
+  - `await null` (`:871`) makes sure the promise handle is set before the move.
+  - `finally` removes the tail from both sets.
+  - The comments on `lateTails` (`:343-347`) and on `tail()` say so.
+- No key, no logging, and no unhandled rejection (`.catch`).
+
+**Tests** (`fr825-worker-lock.test.ts`):
+- The stand-in gained a `cancelAnswerMs` option (a slow cancel answer). It records `cancelOutcomes` (`"answered"`, or `"cut"` when the client closed the request before the answer).
+- A helper `sendHeldOpen` holds the send open until the test answers it.
+- **27** (`:1518`): the lock lands while the job is being sent; the bound passes and the tail begins; then `client.close()`; the send is answered 1 s later.
+  - `close()` had returned before the send was answered (`worker.jobs` was empty).
+  - Exactly `["POST /jobs/h1/cancel"]`, no GET, the place `held`, the late write fails, nothing plain, `heldKeys` 0.
+  - Nothing unhandled and nothing logged.
+  - **Failed first:** it timed out waiting for the cancel.
+- **27b** (`:1543`): the same order, but the send fails after the close. No cancel, no GET, the place `held`, and quiet.
+  - It **passed before the change** as well. The old close also ended in "no cancel", by aborting the send.
+  - It pins the new path, where the send is not aborted and fails on its own. Mutation P3 fails it.
+- **27c** (`:1566`): the send is answered after the bound. The tail's cancel is answered 1 s late by the stand-in (the only request in flight), and `client.close()` lands 100 ms into it.
+  - `close()` returned while the cancel was still unanswered.
+  - The stand-in saw the cancel complete (`["answered"]`).
+  - There was one cancel, no GET, and the place stays `held`.
+  - **Failed first:** `["cut"]`.
+
+**Mutations** (each alone, restored with `git checkout --`; run on tests 12, 13, 14, 14b, 14c, 23, 24, 24b, 25, 25b, 25c, 25d, 26, 27, 27b, 27c):
+
+| # | Mutation | Result |
+|---|---|---|
+| P1 | the pending send given up at close as before (the tail stops waiting for the send at the close) | killed: 25, 25d, 27 |
+| P2 | the cancel tied to the client's closing again (`AbortSignal.any([ending, timeout])`) | killed: 25, 25d, 27, 27c |
+| P3 | `close()` waits for the tail with the pending send (it starts in `tails`) | killed: 25d, 27, 27b, 27c |
+| P4 | a second cancel when the close lands between the send's answer and the end of the cancel | killed: 25, 25d, 27, 27c |
+| P5 | the tail moved to `tails` before its cancel (`close()` waits for the cancel) | killed: 27c |
+| P6 | the place freed after the cancel when closed | killed: 25, 25d, 27, 27c |
+
+**Changed lines of existing tests.** One line was widened: `heldWorker`'s `opts` type gained `cancelAnswerMs?: number`. Otherwise there are additions only: the `cancelOutcomes` record and its branch (off by default), and the three new tests with their helper.
+
+### 2. `job-journal.test.ts` "unlock, lock, unlock in quick succession" (test only)
+- **At `:626-632`:** after the last `resumePending`, the test waits until the stand-in records job 0's rerun (not cancelled) and the journal shows both jobs `done`, then asserts.
+  - The wait checks every 5 ms and gives up after 10 s, with no fixed sleep. It then makes the same asserts as before, unchanged (`[0, 1]`, `["done", "done"]`).
+  - Waiting on the journal too keeps the second assert from racing the rerun's `done` line.
+- **Before:** it failed four times in a row today, at head and with eaa590c's client.
+- **After:** **ten separate runs of `-t "quick succession"`**, one after another: 10 passed in a row (load average about 2).
+- No product change.
+
+**Other tests that assert right after an unlock**, checked for a re-offer race in `job-journal.test.ts`, `worker-client.test.ts` and the three `fr825-*` files:
+- The re-offer fires only when a job the lock cut ends, or its tail frees the place, while the project is unlocked.
+- In these tests the cut job has settled while the project is still locked, and its worker confirmed within the bound (no tail). So no re-offer comes:
+  - `job-journal.test.ts:194`, `:369`, `:437`, `:467`;
+  - `worker-client.test.ts:598`, `:626`, `:736`;
+  - `fr825-worker-lock.test.ts` 7, 8, 13 (the tails free the places while it is locked again), 20.
+- The ones that unlock before the cut job's end already wait for the offer: `fr825-worker-lock.test.ts` 18 (`tailsEnded` and a spy), 19 (`until` on the spy), 21 (closed: no offer), 22 (`until` on the spy).
+- 12 unlocks another project only.
+- `fr825-bulk-lock.test.ts:308` (5f): Bulk Import has no re-offer.
+- Service 3g waits for its rerun.
+- I found none failing, so none were changed.
+
+### Runs (foreground, `nice -n 10`, one at a time)
+- `@ao/library src/fr825-worker-lock.test.ts`: 42 passed (42), three times. One more full run right after the change also gave 42/42.
+- `src/job-journal.test.ts`: 28 passed (28).
+- `src/worker-client.test.ts`: 30 passed, 2 skipped (32).
+- `@ao/library-service src/fr825-service-lock.test.ts`: 8 passed (8).
+- `@ao/library` typecheck: clean.
+
+### Uncertain
+- The send no longer has an abort signal. A worker that takes a send and never answers it leaves one pending fetch, and its tail, for the life of the process. The place stays held. Nothing waits for it, and it holds no key.

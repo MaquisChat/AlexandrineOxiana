@@ -256,3 +256,72 @@ Only its two index rows were run: `rebuildIndex — index/rebuild.ts:83` and `in
 - `RUNNING_REBUILDS` covers rebuilds in this process only. A rebuild in another process (for example, the CLI's rebuild-index on a library the app has open) is not protected, but the library lock should prevent that case.
 - `IndexHandle.close()` now always makes a TRUNCATE checkpoint. If another connection is reading, this can wait up to the connection's 1 s busy timeout.
 - While the index is rebuilt for this mark, the library state still says `{state:"rebuilding"}`. Any interface indicator other than the two sentences (for example, a status line) was not examined.
+
+## Second follow-up (Ruling R871)
+
+Commits: 580c4f7 (the fix and its tests) and d2ddc76 (a test seam plus a sharper other-order test). Head **d2ddc76**; not pushed; `git status --short` is empty.
+
+### What was built
+- **The registry.** It is now a map (rebuild.ts:64): each running pass's new file → `{ root, overtaken, swapping? }`.
+- **The mark.** `markRebuildsOvertaken(root)` (rebuild.ts:77) marks every pass of that library that has not yet claimed its swap.
+  - destroy.ts:115 calls it through `tx.onCommit`. Commit hooks run synchronously after the audit commit point and the anchor update, before any index hook (mutate.ts:608–611), so the mark is set before the destruction's own re-index.
+  - destroy.ts:116 adds a first index hook, `rebuildSwapsSettled(root)` (rebuild.ts:87). It waits for any swap of this library that is under way.
+- **The check at the end of a pass** (rebuild.ts:225–237), after `beforeRename`:
+  - If the pass is overtaken, it shreds its new file with `shredPath` (and `-wal`, `-shm`, `-journal`) and returns `{ ...result, overtaken: true }`. This is a new optional field on `RebuildResult` (rebuild.ts:31).
+  - The old index stays. `rebuildIndexIfNeeded` builds again because the live index still carries its mark, and `isIndexStale` is true while a mark is set. At the pass limit, the last result carries `overtaken` and the old index stays, still marked.
+  - Otherwise, `running.swapping` is set in the same synchronous step as the check. It is resolved after the reopen (:237), or in the `finally` (:268) when a failed swap has reopened the old index.
+- Two test seams, honoured only under NODE_ENV=test (R47): `rebuildSeams.onOvertaken` and `rebuildSeams.onSwapWait`.
+
+### Why there is no gap
+- The check of `overtaken` and the setting of `swapping` happen in one synchronous step (rebuild.ts:225–229).
+- **A destruction whose commit hook ran before that step** has marked the pass. The pass destroys its file and never renames it, and the live index stays the old file, which that destruction's re-index (with its explicit text) and its checkpoint clear.
+- **A destruction whose commit hook runs after that step** does not mark (the pass is swapping). Its first index hook waits for the swap to end, so its re-index and checkpoint write into the new file once it is in place, and the words go.
+- In both orders the words are gone before `destroyRaw` returns, because the index hooks run inside the change, before it returns.
+- There is no third case. A pass that started after the commit read the sources after the destruction.
+
+### How long the overtaken file can hold the words
+From the destruction's commit until the pass reaches its check: the rest of that pass's walk plus building its file (up to minutes in a large library). Then it is overwritten and removed. No rename ever gives it the index's name.
+
+If the app quits in between, the file stays as a `library.sqlite.rebuild-*` leftover:
+- it is shredded at the next destruction (R868 3);
+- it is removed, by a plain `rm`, at the next rebuild's start (rebuild.ts, start of `rebuildOnce`; not changed).
+
+### Tests (destroyed-text.test.ts)
+
+**Existing running-rebuild test.** It gained checks right after the destruction: no word found and no byte. These **passed before the change**, because the live index at that moment is still the old file, which is already cleared. The fault shows only once the pass swaps its file in, so the new tests below cover it.
+
+**New tests**, each failed on dd655a5 unless said otherwise:
+
+| Test | Result on dd655a5 |
+|---|---|
+| A destruction inside pass 1's `beforeComplete`. The live index finds no word and holds no byte at every seam until the loop ends: complete-1, rename-1, complete-2, rename-2, closed-2 (bytes only, while closed). The seam order shows pass 1 never closed or renamed. The pass's file is gone and a hard link to it reads as zeros. A second pass ran, and the mark is cleared | failed: the word was found at pass 2's seams |
+| The other order: the destruction commits during pass 1's swap, and the test holds `afterClose` until the destruction has committed and its re-index has asked about the swap. When `destroyRaw` returns (and after), no word is found, there is no byte, and `indexErrors` is empty | failed first on the missing seam (not the intended reason); mutations G6 and G7 show it catches the fault itself |
+| Overtaken on every pass (3 sources, one destroyed per pass): 3 passes, `overtaken: true`, the old index in place with the mark `forced`, no rebuild file left, no destroyed word found or in the bytes, all titles still found | failed |
+| A rebuild no destruction overtakes | `rebuild-interrupted.test.ts` (13) and `index.test.ts` (60) pass unedited |
+
+### Mutations (each alone, restored with `git checkout -- <file>`)
+
+| # | Mutation | Caught by |
+|---|---|---|
+| G1 | the mark is never set | 3 R871 tests |
+| G2 | the mark is checked but the file is still put in place | inside-pass test; overtaken-every-pass test |
+| G3 | the overtaken file is removed without being overwritten | inside-pass test (hard link) |
+| G4 | the mark is set after the re-index | other-order test. It deadlocks to its time limit: the late mark never reaches the seam the test waits on. No test sets up a pass that checks between the re-index and a late mark |
+| G5 | the mark is left set for the library, so every later pass is discarded | inside-pass test; repair test |
+| G6 | the re-index does not wait for a swap under way | other-order test |
+| G7 | the swap claimed after `afterClose` instead of with the check | other-order test (after the seam sharpening in d2ddc76) |
+
+### Runs (each alone, in the foreground, `nice -n 10`)
+
+| Run | Result |
+|---|---|
+| `src/index/destroyed-text.test.ts`, three times | 26/26 each time (11.3 s, 11.7 s, 16.8 s) |
+| `src/index/index.test.ts` | 60 passed |
+| `src/index/rebuild-interrupted.test.ts` | 13 passed |
+| Service `src/open-library.test.ts` | 28 passed |
+| `pnpm --filter @ao/library typecheck` | exit 0 |
+| `pnpm --filter @ao/library-service typecheck` | exit 0 |
+
+### Uncertain
+- The overtaken file can hold the words until the pass's walk ends. It is never renamed into place.
+- A leftover after a quit is removed without overwrite at the next rebuild (but is shredded at the next destruction).
