@@ -240,3 +240,49 @@ Each seam races the destruction against the pass's signal, as a busy pass meets 
 - **An overtaken pass stopped mid-walk returns `indexed: 0`** (no partial count). Nothing reads that field for an overtaken result.
 - **m2 is not built (listed).**
 - My mutation driver was kept in a scratch folder of my own (`fr833r880`), which was removed by its exact names. The second look's probe file was not touched.
+
+## Follow-up (Ruling R885)
+
+Commit c453a1f, on top of cea04b0. Test-only: no product code changed. Not pushed. `git status --short` is empty.
+
+### 1. "overtaken on every pass up to the limit" (`src/index/destroyed-text.test.ts`)
+- **The fault.** Its `beforeComplete` seam awaited the destruction while holding the pass. Each of the three passes therefore cost the 10 s bound: about 30 s, over the default limit.
+- **Lines changed:**
+  - **Added before the rebuild:** `const returned: Promise<void>[] = [];`
+  - **The seam now takes `signal: AbortSignal`.** It starts the destruction for `list[passes]` and pushes `destruction.then(() => clean(words.slice(0, k)))` (with `k = passes + 1`). That is the same live-index check as before (found and bytes, for the words destroyed so far), still made the moment each destruction returns.
+  - **The seam continues with `passes++`, then:** `await Promise.race([destruction, <the pass's signal aborted>])`. This replaces `await destroyRaw(…); passes++; await clean(words.slice(0, passes));`.
+  - **Added after the rebuild:** `await Promise.all(returned);` and `expect(returned).toHaveLength(3);`. Every destruction and its check are awaited before the assertions and before the clean-up.
+- **Unchanged:** `passes` 3, `overtaken: true`, the mark `"forced"`, no pass file, `clean(words)`, and all titles found.
+- **Now:** 476 ms alone (from about 30 s). The four other one-bound tests are unedited (about 10.2 s each).
+
+### 2. `src/job-journal.test.ts`, "migration 0003 drops import_batches…"
+- **Lines changed:**
+  - added imports: `readdirSync` from `node:fs` and `migrationsUrl` from `./resources.js`;
+  - added `newest`: the largest number among the `NNNN.sql` files in the migrations folder, with `expect(newest).toBeGreaterThanOrEqual(3)`;
+  - both `toBe("3")` assertions (before and after the schema-2 downgrade) are now `toBe(String(newest))`.
+- **What it still says about 0003** is unchanged: `import_batches` is gone, a new database is not marked `jobsLegacy`, and the downgraded database's rows are marked `"1"`.
+
+### 3. The search (`packages/` and `apps/`)
+Other test lines that pin the schema version:
+- `src/index/index.test.ts:137`, `:146`, `:1146` (`"4"`): the test "records the latest schemaVersion", and a migration from schema 1;
+- `src/index/destroyed-text.test.ts:258` (`"4"`): the repair test, after 0004.
+
+Nothing in `apps/` pins it. `src/resources.test.ts` only checks that `0001.sql` exists.
+
+None of these fail now, and I did not change them (not in this ruling). They will need the same mend at the next migration: NEEDS A RULING on whether to mend them now in the same way.
+
+### Runs (each alone, foreground, `nice -n 10`, default time-outs: NO `--testTimeout`)
+
+| File | Result | Slowest test |
+|---|---|---|
+| `src/index/destroyed-text.test.ts` (1) | 26 passed | 10,260 ms: R871 "a destruction inside the pass…" |
+| `src/index/destroyed-text.test.ts` (2) | 26 passed | 10,218 ms: the same |
+| `src/index/destroyed-text.test.ts` (3) | 26 passed | 10,237 ms: the same (a 4th run, made to read the names: 10,251 ms; then R868 3 "a rebuild running during the destruction", 10,197 ms) |
+| `src/index/destroyed-text-files.test.ts` | 14 passed (twice) | 10,351 ms / 10,252 ms: R874 1 "a destruction overtakes the pass, then the pass is aborted"; then the G4 window, 10,225 ms |
+| `src/index/destroyed-text-overtaken.test.ts` | 10 passed | 10,302 ms: R880 "the wait is bounded" |
+| `src/job-journal.test.ts` | 28 passed | 14,373 ms: "updateJobRecords compacts a mostly superseded journal in its own turn (R672)" (not FR-833's) |
+| `src/index/index.test.ts` | 60 passed | 1,122 ms |
+| `src/resources.test.ts` | 9 passed | 3 ms |
+| `pnpm --filter @ao/library typecheck` | exit 0 | |
+
+The margin to 30 s is about 19.6 s for each FR-833 test (one bound each), and 15.6 s for the journal file's own slowest test.
