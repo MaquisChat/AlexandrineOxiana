@@ -285,6 +285,18 @@ describe("FR-833 (R863 6): an unlocked encrypted project", () => {
     expect(found("zorblaxian", p.id)).toEqual([]);
     expect(found("harbour", p.id)).toEqual([sf.source.id]);
   });
+
+  it("two originals: the remaining sealed live text is read with the project's key and indexed in memory in its place", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p, 2);
+    const [o1, o2] = sf.assets;
+    await derived(p, sf, "ocr-text", "txt", "older brantlewick page", o1!.id, "2026-11-10T09:00:00.000Z");
+    await derived(p, sf, "ocr-text", "txt", "newest skelvorn page", o2!.id, "2026-11-10T10:00:00.000Z");
+    expect(found("skelvorn", p.id)).toEqual([sf.source.id]);
+    await destroyRaw(kit.repo, p.id, [o2!.id], "tester", { includeDerived: true });
+    expect(found("skelvorn", p.id)).toEqual([]);
+    expect(found("brantlewick", p.id)).toEqual([sf.source.id]);
+  });
 });
 
 describe("FR-833: a crash inside the destruction's change (R26)", () => {
