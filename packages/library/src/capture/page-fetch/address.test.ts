@@ -50,6 +50,35 @@ describe("addressAllowed — the shell's tables", () => {
   });
 });
 
+// Not (yet) in the shell's tests: seven special-purpose ranges refused by the port now and by the shell's rule from
+// FR-829 on (Ruling R855, point 8). When FR-829 lands, this table is the same as the rows it adds to the Rust.
+describe("addressAllowed — the special ranges in the shell's rule from FR-829 on", () => {
+  it("refuses 192.88.99.0/24, 100::/64, 100:0:0:1::/64, 2001:2::/48, 2001:10::/28, 3fff::/20 and 5f00::/16, inside and not just outside", () => {
+    // (range, addresses inside, addresses just outside)
+    const table: Array<[string, string[], string[]]> = [
+      ["192.88.99.0/24 (deprecated 6to4 relay anycast)", ["192.88.99.0", "192.88.99.255"], ["192.88.98.255", "192.88.100.0"]],
+      [
+        "100::/64 (discard-only) and 100:0:0:1::/64 (dummy prefix)",
+        ["100::", "100::ffff:ffff:ffff:ffff", "100:0:0:1::", "100:0:0:1:ffff:ffff:ffff:ffff"],
+        ["ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "100:0:0:2::"],
+      ],
+      ["2001:2::/48 (benchmarking)", ["2001:2::", "2001:2:0:ffff:ffff:ffff:ffff:ffff"], ["2001:1:ffff:ffff:ffff:ffff:ffff:ffff", "2001:2:1::"]],
+      ["2001:10::/28 (deprecated ORCHID)", ["2001:10::", "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff"], ["2001:f:ffff:ffff:ffff:ffff:ffff:ffff", "2001:20::"]],
+      ["3fff::/20 (documentation)", ["3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"], ["3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:1000::"]],
+      ["5f00::/16 (segment-routing identifiers)", ["5f00::", "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff"], ["5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "5f01::"]],
+    ];
+    for (const [range, insides, outsides] of table) {
+      for (const a of insides) {
+        expect(addressAllowed(a, false), `${range}: ${a}`).toBe(false);
+        expect(addressAllowed(a, true), `${range}: ${a} (allowLoopback)`).toBe(false);
+      }
+      for (const a of outsides) expect(addressAllowed(a, false), `${range}: ${a}`).toBe(true);
+    }
+    // The IPv4 range in its IPv6 forms.
+    for (const a of ["::ffff:192.88.99.1", "64:ff9b::c058:6301"]) expect(addressAllowed(a, false), a).toBe(false);
+  });
+});
+
 describe("addressAllowed — what is not an address", () => {
   it("refuses text that is not one IP address in its standard form: names, other spellings, zone ids, brackets, ports", () => {
     // Rust's `parse::<IpAddr>()` refuses each of these; the proxy resolves names before it asks, so a
@@ -87,6 +116,7 @@ type Verdict = "refuse" | "loopback" | "low32" | "allow";
 const V4_REFUSED: Array<[string, number]> = [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
   ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
+  ["192.88.99.0", 24], // FR-829
 ];
 // First match wins.
 const V6_LIST: Array<[string, number, Verdict]> = [
@@ -104,6 +134,13 @@ const V6_LIST: Array<[string, number, Verdict]> = [
   ["::ffff:0:0:0", 96, "refuse"], // SIIT
   ["::", 96, "low32"], // IPv4-compatible
   ["64:ff9b::", 96, "low32"], // the well-known NAT64 prefix
+  // FR-829
+  ["100::", 64, "refuse"],
+  ["100:0:0:1::", 64, "refuse"],
+  ["2001:2::", 48, "refuse"],
+  ["2001:10::", 28, "refuse"],
+  ["3fff::", 20, "refuse"],
+  ["5f00::", 16, "refuse"],
 ];
 
 function v4Number(a: string): bigint {

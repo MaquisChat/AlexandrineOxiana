@@ -4,7 +4,8 @@
  * `Ipv4Addr::is_private` (10/8, 172.16/12, 192.168/16), `is_link_local` (169.254/16), `is_unspecified`
  * (0.0.0.0), `is_multicast` (224/4), `is_broadcast` (255.255.255.255), `is_loopback` (127/8), and of
  * `Ipv6Addr::to_ipv4_mapped` (::ffff:0:0/96 only), `is_loopback` (::1), `is_unspecified` (::) and
- * `is_multicast` (ff00::/8).
+ * `is_multicast` (ff00::/8). Seven special-purpose ranges are refused here ahead of the shell, which gets them
+ * in FR-829 (Ruling R855): 192.88.99.0/24, 100::/64, 100:0:0:1::/64, 2001:2::/48, 2001:10::/28, 3fff::/20, 5f00::/16.
  *
  * The argument is ONE address in its standard text form (what a resolver answers). Anything else — a
  * name, another spelling of an IPv4 address (decimal, octal, hexadecimal, short), an IPv6 address with
@@ -73,16 +74,18 @@ function v4Allowed(o: readonly number[], allowLoopback: boolean): boolean {
     (a === 192 && b === 0 && (c === 0 || c === 2)) ||
     (a === 198 && (b & 0xfe) === 18) ||
     (a === 198 && b === 51 && c === 100) ||
-    (a === 203 && b === 0 && c === 113)
+    (a === 203 && b === 0 && c === 113) ||
+    // The deprecated 6to4 relay anycast (192.88.99.0/24); in the shell's rule from FR-829 on (R855).
+    (a === 192 && b === 88 && c === 99)
   );
 }
 
 /**
  * Whether the page browser may connect to `ip`: the shell's `address_allowed`, exactly. Never a loopback
  * address (unless `allowLoopback`), private, carrier-grade NAT, link-local, unspecified, multicast,
- * broadcast, reserved, benchmarking, IETF-assigned or documentation IPv4 address; never a unique-local,
- * link-local, site-local, unspecified, multicast or documentation IPv6 address, nor 6to4, Teredo, the local
- * NAT64 prefix or SIIT; an IPv6 address that carries an IPv4 one (mapped, compatible, the well-known NAT64
+ * broadcast, reserved, benchmarking, IETF-assigned, documentation or 6to4-relay IPv4 address; never a unique-local,
+ * link-local, site-local, unspecified, multicast, documentation, discard-only, dummy, benchmarking, ORCHID or
+ * segment-routing IPv6 address, nor 6to4, Teredo, the local NAT64 prefix or SIIT; an IPv6 address that carries an IPv4 one (mapped, compatible, the well-known NAT64
  * prefix) by the IPv4 rule.
  */
 export function addressAllowed(ip: string, allowLoopback: boolean): boolean {
@@ -105,6 +108,19 @@ export function addressAllowed(ip: string, allowLoopback: boolean): boolean {
     (s[0] === 0x64 && s[1] === 0xff9b && s[2] === 1) ||
     (zeros(0, 4) && s[4] === 0xffff && s[5] === 0);
   if (transition) return false;
+  // Special-purpose ranges in the shell's rule from FR-829 on (R855).
+  const special =
+    // 100::/64 (discard-only) and 100:0:0:1::/64 (dummy prefix)
+    (s[0] === 0x100 && s[1] === 0 && s[2] === 0 && (s[3] === 0 || s[3] === 1)) ||
+    // 2001:2::/48 (benchmarking)
+    (s[0] === 0x2001 && s[1] === 2 && s[2] === 0) ||
+    // 2001:10::/28 (deprecated ORCHID)
+    (s[0] === 0x2001 && (s[1]! & 0xfff0) === 0x10) ||
+    // 3fff::/20 (documentation)
+    (s[0] === 0x3fff && (s[1]! & 0xf000) === 0) ||
+    // 5f00::/16 (segment-routing identifiers)
+    s[0] === 0x5f00;
+  if (special) return false;
   if (zeros(0, 6) || (s[0] === 0x64 && s[1] === 0xff9b && zeros(2, 6))) return v4Allowed(embedded(), allowLoopback);
   return true;
 }
