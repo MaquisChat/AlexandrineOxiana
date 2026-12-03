@@ -340,6 +340,11 @@ export class WorkerClient {
   private readonly ending = new AbortController();
   /** FR-825 (R852 2): the tails running now (each holds a worker job id, or its pending send, and a folder's name). */
   private readonly tails = new Set<Promise<void>>();
+  /**
+   * FR-825 (R866 2): tails that began after the client was closed (a lock while the job was being sent, then a close
+   * within the bound): each sends at most the one cancel; `close()` has returned and does not wait for them.
+   */
+  private readonly lateTails = new Set<Promise<void>>();
 
   /**
    * FR-825 (R857 3): how a job a lock cut is offered again once its life is over (its place freed) and its project is
@@ -365,7 +370,7 @@ export class WorkerClient {
 
   /** Test seam: resolves once every tail of a job a lock cut has ended. */
   async tailsEnded(): Promise<void> {
-    while (this.tails.size) await Promise.allSettled([...this.tails]);
+    while (this.tails.size || this.lateTails.size) await Promise.allSettled([...this.tails, ...this.lateTails]);
   }
 
   submit(projectId: string, job: WorkerJob): Promise<JobResult> {
@@ -856,7 +861,7 @@ export class WorkerClient {
    * worker's job id (or the pending send), the work folder's path and the project's id (no key). If the job was still being sent, it lets the send
    * finish and sends the ONE cancel by the id that arrives; then it asks the worker every LOCK_TAIL_POLL_MS how the job
    * stands until the worker says it ended, and only then removes the empty file and releases the name; then, if the project
-   * is unlocked, its pending jobs are offered again (R857 3; the key comes the normal way). It ends when the client is closed or the worker is gone (the name then stays held until the process ends). Never rejects; logs nothing.
+   * is unlocked, its pending jobs are offered again (R857 3; the key comes the normal way). It ends when the client is closed or the worker is gone (the name then stays held until the process ends); a tail that begins after the close (R866 2) sends only the one cancel, if the send answers with an id. Never rejects; logs nothing.
    */
   private tail(tmp: string, cut: LockCut, knownId: string | undefined, posting: Promise<{ id: string }> | undefined, postStop: AbortController, projectId: string): void {
     const ending = this.ending.signal;
@@ -876,10 +881,14 @@ export class WorkerClient {
       }
       const path = `/jobs/${encodeURIComponent(workerId)}`;
       const asked = () => AbortSignal.any([ending, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)]);
-      if (!cut.cancelSent && !ending.aborted) {
+      // R866 2 (M-1): the client closed before the send answered: the one cancel is still sent by the id that arrived,
+      // with its own time-out only; nothing more is asked, and the place stays held (nobody confirmed the job stopped).
+      const closed = ending.aborted;
+      if (!cut.cancelSent) {
         cut.cancelSent = true;
-        await this.request("POST", `${path}/cancel`, undefined, asked()).catch(() => {});
+        await this.request("POST", `${path}/cancel`, undefined, closed ? AbortSignal.timeout(LOCK_CANCEL_BOUND_MS) : asked()).catch(() => {});
       }
+      if (closed) return;
       let failures = 0;
       while (!ending.aborted) {
         await sleepUnless(LOCK_TAIL_POLL_MS, ending);
@@ -900,8 +909,9 @@ export class WorkerClient {
       }
     };
     const p = run().catch(() => {});
-    this.tails.add(p);
-    void p.finally(() => this.tails.delete(p));
+    const set = ending.aborted ? this.lateTails : this.tails;
+    set.add(p);
+    void p.finally(() => set.delete(p));
   }
 
   /**
