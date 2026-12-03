@@ -17,7 +17,7 @@ import type { LocationEnv } from "./location.js";
 import { executeMove } from "./move.js";
 import { InvalidInputError, ProjectLockedError } from "./repo/errors.js";
 import { projectWarnings, type Repo } from "./repo/index.js";
-import { openTestRepo } from "./repo/testing.js";
+import { openTestRepo, seams } from "./repo/testing.js";
 import { DESTROY_PLAN_RETRIES, OLD_COPIES_NONE_HOLDS, destroyRaw, retentionSeams } from "./retention.js";
 
 let kit: Kit;
@@ -28,6 +28,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   retentionSeams.betweenPlanAndChange = undefined;
+  seams.failUndo = undefined;
   for (const l of opened) await l.close().catch(() => {});
   await kit.close();
 });
@@ -102,7 +103,11 @@ describe("FR-832 (R864 1): a plan of several sources", () => {
       } else if (attempt === 1) atNext = await libraryState();
     };
     kit.clock.now = DUE;
+    // Had the stale attempt moved a file, its roll-back could not put it back, and the hashes below would differ.
+    seams.failUndo = "trashed";
     const r = await destroyRaw(kit.repo, p.id, originals.map((a) => a.id), "tester", { includeDerived: true });
+    seams.failUndo = undefined;
+    expect(kit.repo.integrityWarnings.map((w) => w.kind)).not.toContain("rolled-back-incomplete-write");
     expect(attempts).toEqual([0, 1]);
     // Nothing of the stale attempt reached the disk: every file and folder as it was once the late file was stored.
     expect(afterStore!.length).toBeGreaterThan(10);
