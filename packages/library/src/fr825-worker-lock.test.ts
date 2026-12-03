@@ -98,10 +98,12 @@ interface HeldJob {
 type CancelMode = "ok" | "never" | "writeAfter" | "slow";
 
 /** A media worker stand-in that holds each job (status "running") until released; a cancel ends it "cancelled". */
-async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { dropPolls?: boolean; dropPost?: boolean } = {}) {
+async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { dropPolls?: boolean; dropPost?: boolean; cancelAnswerMs?: number } = {}) {
   const jobs: HeldJob[] = [];
   /** Every request the stand-in was sent (with the token), as "METHOD /path", in the order they came. */
   const requests: string[] = [];
+  /** `cancelAnswerMs`: how each slowly answered cancel ended: answered, or cut by the client before its answer. */
+  const cancelOutcomes: Array<"answered" | "cut"> = [];
   let releasedAll = false;
   const hanging: ServerResponse[] = [];
   /** Writes the stand-in made after the cancel, and whether each failed (the place was taken away). */
@@ -128,6 +130,18 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
     if (m![2]) {
       job.cancelAsks++;
+      if (opts.cancelAnswerMs !== undefined) {
+        // The cancel is answered slowly; whether the client let it complete is recorded.
+        let cut = false;
+        res.on("close", () => {
+          if (!res.writableEnded) cut = true;
+        });
+        await pause(opts.cancelAnswerMs);
+        if (cut || res.destroyed) return void cancelOutcomes.push("cut");
+        if (cancelMode !== "slow") job.cancelled = true;
+        send(202, { id: job.id, status: "running" });
+        return void cancelOutcomes.push("answered");
+      }
       if (cancelMode === "never") {
         job.cancelled = true;
         hanging.push(res);
@@ -176,6 +190,7 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     jobs,
     lateWrites,
     requests,
+    cancelOutcomes,
     /** The worker goes away: every connection is cut, a hanging answer included. */
     close,
     release: () => {
@@ -1479,6 +1494,97 @@ describe("FR-825 second fix round (R866): the place stays held when nobody confi
     await client.tailsEnded();
     expect(cancels(worker)).toEqual(["POST /jobs/h2/cancel"]);
     expect(await placeOf((await workDirs())[0]!)).toBe("held");
+    expect(quiet.seen).toEqual([]);
+    expect(quiet.logged()).toBe(0);
+  });
+
+  /** A stand-in whose POST handler locks the project and then waits for `answer` before it answers (or cuts) the send. */
+  async function sendHeldOpen(pid: string, cancelMode: CancelMode, opts: { dropPost?: boolean; cancelAnswerMs?: number } = {}) {
+    let answer!: () => void;
+    const gate = new Promise<void>((r) => (answer = r));
+    const worker = await heldWorker(
+      async (job) => {
+        await writeTranscript(job);
+        await repo.lockProject(pid);
+        await gate;
+      },
+      cancelMode,
+      opts,
+    );
+    onTestFinished(() => answer());
+    return { worker, answer };
+  }
+
+  it("27. (R869 1) a lock while the job is being sent, the bound passed and the tail begun, THEN the close, the send answered 1 s later: close() had returned, exactly ONE cancel by the id, no status request; the place held; quiet; no key copy", async () => {
+    const { pid, input } = await encryptedInput();
+    const quiet = watchQuiet();
+    const { worker, answer } = await sendHeldOpen(pid, "ok");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const err = await client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError); // the bound has passed: the tail has begun, the send still pending
+    const [dir] = await workDirs();
+    await client.close();
+    expect(worker.jobs).toHaveLength(0); // close() returned before the send was answered
+    setTimeout(answer, 1_000);
+    await until(() => cancels(worker).length > 0, 10_000);
+    await client.tailsEnded();
+    await pause(LOCK_TAIL_POLL_MS + 300);
+    expect(cancels(worker)).toEqual(["POST /jobs/h1/cancel"]);
+    expect(statusAsks(worker)).toEqual([]);
+    expect(await placeOf(dir!)).toBe("held");
+    await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
+    expect(await plainFiles()).toEqual([]);
+    expect(client.heldKeys).toBe(0);
+    expect(quiet.seen).toEqual([]);
+    expect(quiet.logged()).toBe(0);
+  });
+
+  it("27b. (R869 1) the same order, but the send FAILS after the close: no cancel, no status request; the place held", async () => {
+    const { pid, input } = await encryptedInput();
+    const quiet = watchQuiet();
+    const { worker, answer } = await sendHeldOpen(pid, "ok", { dropPost: true });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const err = await client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    const [dir] = await workDirs();
+    await client.close();
+    expect(worker.jobs).toHaveLength(0);
+    setTimeout(answer, 1_000);
+    await until(() => worker.jobs.length === 1, 10_000); // the send was cut
+    await client.tailsEnded();
+    await pause(LOCK_TAIL_POLL_MS + 300);
+    expect(cancels(worker)).toEqual([]);
+    expect(statusAsks(worker)).toEqual([]);
+    expect(await placeOf(dir!)).toBe("held");
+    await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
+    expect(quiet.seen).toEqual([]);
+    expect(quiet.logged()).toBe(0);
+  });
+
+  it("27c. (R869 1) a close that lands while the tail's one cancel is being answered slowly (the only request in flight): the cancel is not cut, no second cancel, no status request; close() did not wait for it; the place held", async () => {
+    const { pid, input } = await encryptedInput();
+    const quiet = watchQuiet();
+    const { worker, answer } = await sendHeldOpen(pid, "slow", { cancelAnswerMs: 1_000 });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const err = await client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    const [dir] = await workDirs();
+    answer(); // the send is answered after the bound: the tail sends its cancel by the id
+    await until(() => cancels(worker).length === 1, 10_000);
+    await pause(100); // the cancel is on its way, being answered slowly
+    expect(worker.cancelOutcomes).toEqual([]);
+    await client.close();
+    expect(worker.cancelOutcomes).toEqual([]); // close() returned while the cancel was still unanswered
+    await until(() => worker.cancelOutcomes.length === 1, 10_000);
+    await client.tailsEnded();
+    await pause(LOCK_TAIL_POLL_MS + 300);
+    expect(worker.cancelOutcomes).toEqual(["answered"]);
+    expect(cancels(worker)).toEqual(["POST /jobs/h1/cancel"]);
+    expect(statusAsks(worker)).toEqual([]);
+    expect(await placeOf(dir!)).toBe("held");
     expect(quiet.seen).toEqual([]);
     expect(quiet.logged()).toBe(0);
   });
