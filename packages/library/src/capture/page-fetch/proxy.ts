@@ -185,6 +185,16 @@ function settingsOf(o: FetchProxyOptions): Partial<FetchProxyOptions> {
   return s as Partial<FetchProxyOptions>;
 }
 
+/**
+ * A limit from the copied options (the caller's own field only): a positive safe integer, or the start is refused
+ * with a TypeError that names the field (R872).
+ */
+function limitOf(s: Partial<FetchProxyOptions>, name: "maxBytes" | "maxRequests"): number {
+  const v: unknown = s[name];
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) throw new TypeError(`${name} must be a positive safe integer`);
+  return v;
+}
+
 /** A recorded key longer than this is kept as its first `KEY_CHARS` characters, `#` and the SHA-256 of the whole (hex). */
 const KEY_CHARS = 2_048;
 
@@ -211,9 +221,10 @@ function connectKey(host: string, port: number): string {
 export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy> {
   // Read once, now (not when the module was loaded); the test-only options only in a test run (R853, point 2; R865).
   const t = settingsOf(o);
+  // Both limits are required (R872): without them the proxy does not start (fails closed, no default invented).
+  const maxBytes = limitOf(t, "maxBytes");
+  const maxRequests = limitOf(t, "maxRequests");
   const allowLoopback = t.allowLoopback === true;
-  const maxBytes = t.maxBytes;
-  const maxRequests = t.maxRequests;
   const username = randomBytes(16).toString("hex");
   const password = randomBytes(16).toString("hex");
   const expected = createHash("sha256").update(`${username}:${password}`, "utf8").digest();
@@ -285,7 +296,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     counted.set(s, now);
     if (overflowed) return;
     bytes += now - before;
-    if (bytes >= maxBytes!) {
+    if (bytes >= maxBytes) {
       overflowed = true;
       refused.push({ reason: "too-much-data", key: undefined });
       destroyAll();
@@ -298,7 +309,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
    */
   function decide(address: string | undefined, outcome: Refusal, count: boolean): void {
     const key = address === undefined ? undefined : boundedKey(address);
-    if (key !== undefined && (lastRefusal.has(key) || lastRefusal.size < maxRequests!)) lastRefusal.set(key, outcome);
+    if (key !== undefined && (lastRefusal.has(key) || lastRefusal.size < maxRequests)) lastRefusal.set(key, outcome);
     if (count) refused.push({ reason: outcome, key });
   }
 
@@ -357,7 +368,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
       decide(key, "too-much-data", false);
       return "too-much-data";
     }
-    if (requests > maxRequests!) {
+    if (requests > maxRequests) {
       decide(key, "too-many-requests", !tooMany);
       tooMany = true;
       return "too-many-requests";

@@ -1549,7 +1549,7 @@ describe("the options are read once, and nothing through a prototype (R865, M3)"
     );
   });
 
-  it("allowLoopback, maxBytes and maxRequests on Object.prototype, NODE_ENV=production: none of them counts", async () => {
+  it("allowLoopback, maxBytes and maxRequests on Object.prototype, NODE_ENV=production: none of them counts (a limit left out: no start)", async () => {
     const outward = stallConnectsTo("127.0.0.1");
     await inProduction(async () => {
       // allowLoopback left out by the caller, true on the prototype: loopback still refused.
@@ -1558,18 +1558,12 @@ describe("the options are read once, and nothing through a prototype (R865, M3)"
         expect(statusOf(await get(p, "http://127.0.0.1/"))).toBe(403);
         expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
       });
-      // maxRequests 0 on the prototype: the request is refused for its address, not as one too many.
-      await withPrototype("maxRequests", 0, async () => {
-        const p = await proxyOf(without({ allowLoopback: false, ...LIMITS }, "maxRequests"));
-        expect(statusOf(await get(p, "http://10.0.0.1/"))).toBe(403);
-        expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
-      });
-      // maxBytes 1 on the prototype: the first request's bytes do not end everything.
-      await withPrototype("maxBytes", 1, async () => {
-        const p = await proxyOf(without({ allowLoopback: false, ...LIMITS }, "maxBytes"));
-        expect(statusOf(await get(p, "http://10.0.0.1/"))).toBe(403);
-        expect(p.stats().refused).toEqual([{ reason: "private-address", mainFrame: false }]);
-      });
+      // A limit left out by the caller, a valid one on the prototype: the start is refused (R872), the prototype not read.
+      for (const name of ["maxRequests", "maxBytes"]) {
+        await withPrototype(name, 5, async () => {
+          await expect(startFetchProxy(without({ allowLoopback: false, ...LIMITS }, name))).rejects.toThrow(TypeError);
+        });
+      }
     });
     expect(outward).toEqual([]);
   });
@@ -1703,5 +1697,60 @@ describe("two test gaps of the second look (R865, M5)", () => {
     const refusedTarget = `GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n${auth(p)}Connection: close\r\n\r\n`;
     expect(statusOf(await exchange(p, refusedTarget))).toBe(403);
     expect(p.stats().bytes).toBe(Buffer.byteLength(wrong) + Buffer.byteLength(refusedTarget));
+  });
+});
+
+describe("the proxy refuses to start without its two limits (R872)", () => {
+  const BAD: Array<[string, unknown]> = [
+    ["undefined", undefined],
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["0", 0],
+    ["-1", -1],
+    ["1.5", 1.5],
+    ['"5"', "5"],
+  ];
+
+  /** Expects the start to reject with a TypeError naming `name` and nothing else, and to leave nothing listening. */
+  async function refusedStart(o: Parameters<typeof startFetchProxy>[0], name: string, label: string): Promise<void> {
+    const servers = vi.spyOn(http, "createServer");
+    const handles = process.getActiveResourcesInfo().length;
+    try {
+      const err = await startFetchProxy(o).then(
+        (p) => (p.close(), undefined),
+        (e: unknown) => e,
+      );
+      expect(err, label).toBeInstanceOf(TypeError);
+      expect((err as TypeError).message, label).toContain(name);
+      expect((err as TypeError).message, label).not.toMatch(/\d/u);
+      expect(servers, label).not.toHaveBeenCalled();
+      expect(process.getActiveResourcesInfo().length, label).toBe(handles);
+    } finally {
+      servers.mockRestore();
+    }
+  }
+
+  it("rejects with a TypeError for each limit left out, undefined, NaN, Infinity, 0, -1, 1.5 or a string; nothing listens", async () => {
+    const faults = processFaults();
+    for (const name of ["maxBytes", "maxRequests"]) {
+      await refusedStart(without({ allowLoopback: false, ...LIMITS }, name), name, `${name} left out`);
+      for (const [label, value] of BAD) {
+        await refusedStart({ allowLoopback: false, ...LIMITS, [name]: value } as unknown as Parameters<typeof startFetchProxy>[0], name, `${name} = ${label}`);
+      }
+    }
+    // The smallest valid limits start.
+    const p = await proxyOf({ allowLoopback: false, maxBytes: 1, maxRequests: 1 });
+    expect(p.server).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    await new Promise((res) => setImmediate(res));
+    expect(faults).toEqual([]);
+  });
+
+  it("a limit left out while Object.prototype holds a valid one: still rejected, in production and in a test run", async () => {
+    for (const name of ["maxBytes", "maxRequests"]) {
+      await withPrototype(name, 5, async () => {
+        await refusedStart(without({ allowLoopback: false, ...LIMITS }, name), name, `${name} on the prototype, test run`);
+        await inProduction(() => refusedStart(without({ allowLoopback: false, ...LIMITS }, name), name, `${name} on the prototype, production`));
+      });
+    }
   });
 });
