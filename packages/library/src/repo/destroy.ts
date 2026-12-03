@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import type { Asset, SourceFile } from "@ao/core";
 import { withCollisionSuffix } from "@ao/core";
 import { shredPath } from "../fs/shred.js";
+import { readExtractedText, textAtDestruction } from "../index/load.js";
 import { effectivePolicy, parseGovernance } from "@ao/core";
 import { isDue } from "../retention-date.js";
 import { InvalidInputError, NotFoundError } from "./errors.js";
@@ -128,7 +129,10 @@ export async function destroyAssets(
           const after = assets.find((x) => x.id === a.id)!;
           if (after !== a) tx.record("asset", a.id, a, after);
         }
-        tx.index((sink) => sink.indexSource(sf));
+        // R863 3: the re-index carries an explicit text — what can be read of the source's LIVE text files once the change
+        // has committed (the destroyed ones are never read), else the empty text. Never "keep what the index holds":
+        // destroyed words cannot ride along on another file that cannot be read now (the next re-index brings that back).
+        tx.index(async (sink) => sink.indexSource(sf, textAtDestruction(await readExtractedText(core.root, sf, keyOf(core, st)))));
       }
       // Orphan copies in the scratch space (not part of any transaction that could restore them).
       for (const p of input.strayCopies) await shredPath(p);
@@ -201,6 +205,16 @@ export async function amendDestruction(core: RepoCore, projectId: string, input:
       auditDetails: { certificate: input.certificate, certificateSha256: input.certificateSha256, amendment: name, amendmentSha256: sha256, ...input.facts },
     },
   );
+}
+
+/** The project's key when it is encrypted and unlocked now; null otherwise (a sealed file is then not read). */
+function keyOf(core: RepoCore, st: ProjectState): { key: Uint8Array; keyId: string } | null {
+  if (!core.encrypted(st)) return null;
+  try {
+    return core.key(st);
+  } catch {
+    return null; // locked meanwhile
+  }
 }
 
 const NOT_DUE = "These files are not due for destruction under the project's retention rule now; nothing was destroyed";

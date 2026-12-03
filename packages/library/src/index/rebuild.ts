@@ -14,7 +14,7 @@ import {
   INDEX_FILE, IndexHandle, checkpointTruncate, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
 } from "./db.js";
-import { readExtractedText, readSource } from "./load.js";
+import { readExtractedText, readSource, textToIndex } from "./load.js";
 import { JOBS_FILE, markLegacyJobs, readJobJournal, upgradeLegacyJobs, upsertJobRow, type JobRecord } from "../job-journal.js";
 import { indexUnlockedProject } from "./sink.js";
 
@@ -52,6 +52,7 @@ const REBUILD_PREFIX = `${INDEX_FILE}.rebuild-`;
 /**
  * The lasting "rebuild needed" mark (meta key, R161 a). Its value says why:
  * - "annotations": migration 0002 left an older index without annotation text;
+ * - "destroyed-text": migration 0004 found an index written by older code, which can hold a destroyed text (FR-833);
  * - "missing" / "unreadable": library.sqlite was missing or could not be opened, and a new, empty
  *   one was started; until a rebuild completes it holds only what was written since (half-built);
  * - "stale" / "forced": a rebuild was started on an index that did not match the files, or was asked for;
@@ -309,7 +310,7 @@ async function populate(
           const sf = await readSource(join(root, folder), k, { annotations: !prot });
           if (!sf) return; // not a source folder
           if (prot) indexSource(db, sf, undefined, { protected: true, withTemp: false });
-          else indexSource(db, sf, await readExtractedText(root, sf, null));
+          else indexSource(db, sf, textToIndex(await readExtractedText(root, sf, null))); // a new file: nothing to keep
           result.indexed++;
         } catch (err) {
           if (isLockedRefusal(err)) throw err;
