@@ -72,8 +72,8 @@ async function deriveFrom(p: Project, sourceId: string, parent: string, kind: st
 
 const found = (p: Project, text: string) => search(handle.db, { projectId: p.id, text }).total;
 /**
- * Found by a search over an index built again from what the library holds. (The live index keeps the words of a
- * destroyed derived text after any destruction with derived files, late or not: see the it.fails probe below.)
+ * Found by a search over an index built again from what the library holds. (The live index forgets a destroyed
+ * derived text too, since FR-833: see the test below.)
  */
 async function foundFromLibrary(p: Project, text: string): Promise<number> {
   expect(await rebuildIndex(handle, kit.ring, kit.lib)).toMatchObject({ errors: [] });
@@ -371,11 +371,11 @@ describe("FR-832: a derived file stored between the plan and the change", () => 
   });
 });
 
-describe("FR-832, found on the way (NEEDS A RULING, not built here)", () => {
-  // index/db.ts putSource keeps a source's earlier extracted text when the new one is undefined, and
-  // readExtractedText gives undefined once the newest text is destroyed: the live index goes on finding the words of
-  // a destroyed derived text until the index is built again. Pre-existing, also without any late file.
-  it.fails("after a destruction with derived files, the live index no longer finds the destroyed text's words", async () => {
+describe("FR-832, found on the way and mended by FR-833", () => {
+  // Before FR-833 the live index went on finding the words of a destroyed derived text until it was built again
+  // (index/db.ts putSource kept a source's earlier text when the new one was undefined). The destruction's re-index
+  // now carries an explicit text (R863 3).
+  it("after a destruction with derived files, the live index no longer finds the destroyed text's words", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p);
     await deriveFrom(p, sf.source.id, sf.assets[0]!.id, "ocr-text", "txt", "zanzibarite words");

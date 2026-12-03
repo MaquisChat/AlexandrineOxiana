@@ -5,9 +5,9 @@ import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, type Stamps } from "./changes.js";
 import {
-  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
+  checkpointTruncateRetrying, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
-import { readExtractedText, readSource, withAnnotations } from "./load.js";
+import { readExtractedText, readSource, textToIndex, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js";
 import { isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder } from "../repo/io.js";
@@ -48,7 +48,8 @@ export async function indexUnlockedProject(
       const sf = await readSource(join(root, folder), k);
       await hooks.afterRead?.();
       if (!sf) continue;
-      const text = await readExtractedText(root, sf, k);
+      // The project's rows were purged above: nothing is kept, whatever the answer.
+      const text = textToIndex(await readExtractedText(root, sf, k));
       if (!still()) break; // locked meanwhile: insert nothing more
       indexSource(db, sf, text, { protected: true });
       out.indexed++;
@@ -127,6 +128,8 @@ export function createIndexSink(
      * made outside the app. The written rows are indexed as usual.
      */
     holdStamps?: () => boolean;
+    /** The wait between tries of a busy checkpoint (`checkpointLog`); a test seam. Default: a timer. */
+    sleep?: (ms: number) => Promise<void>;
   } = {},
 ): IndexSink {
   /** Looks up where a project lives and whether it is encrypted (project.json read once per call). */
@@ -154,7 +157,8 @@ export function createIndexSink(
   return {
     async indexSource(sf, extractedText) {
       const i = await info(sf.source.projectIds[0] ?? "");
-      const text = extractedText ?? (ctx ? await readExtractedText(ctx.root, sf, i.k) : undefined);
+      // R863 2: no live text file clears the indexed text; only a live one that cannot be read now keeps it.
+      const text = extractedText ?? (ctx ? textToIndex(await readExtractedText(ctx.root, sf, i.k)) : undefined);
       // A source passed without its annotations loaded (source.json lists only their count): they
       // are read from the folder, as written by the change that just committed.
       const full = ctx ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
@@ -179,6 +183,9 @@ export function createIndexSink(
     },
     purgeProject(projectId) {
       purgeProject(handle.db, projectId);
+    },
+    async checkpointLog() {
+      await checkpointTruncateRetrying(() => handle.db, opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))));
     },
     indexReviewItem(row) {
       upsertReviewItem(handle.db, row);

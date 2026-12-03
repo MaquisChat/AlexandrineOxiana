@@ -63,6 +63,7 @@ import {
   forgetLastOpenLibrary,
   lastOpenLibrary,
   listLibraries,
+  getMeta,
   indexIsPartial,
   openIndexChecked,
   openLibrary,
@@ -1092,7 +1093,7 @@ export class ServiceState {
     this.publishLibraryFolder();
     this.activate(s);
     await s.holdsCarried;
-    if (index && !opts.newLibrary) this.startIndexRebuild(s, needsRebuild);
+    if (index && !opts.newLibrary) this.startIndexRebuild(s, needsRebuild, { atOpen: true });
     await rememberLastOpenLibrary(lib.id, this.deps).catch((err: unknown) => this.opts.log.warn(errorLogFields(err), "remembering the open library"));
     return s;
   }
@@ -1106,7 +1107,7 @@ export class ServiceState {
    * result (undefined when the index was current); rejects when it failed. One at a time: while one
    * runs, a second is refused (409).
    */
-  async rebuildIndex(s: Session, force: boolean): Promise<RebuildResult | undefined> {
+  async rebuildIndex(s: Session, force: boolean, how: { atOpen?: boolean } = {}): Promise<RebuildResult | undefined> {
     const index = s.index;
     if (!index || s.lib.mode !== "read-write") throw new ApiError(409, "READ_ONLY", "This library is open read-only, so its index cannot be rebuilt.", s.lib.readOnlyReason ?? "read-only");
     if (s.indexRebuild) throw new ApiError(409, "CONFLICT", "The library's index is already being rebuilt.");
@@ -1144,7 +1145,15 @@ export class ServiceState {
         }
         return r;
       } catch (err) {
-        if (live()) {
+        // FR-833 (R868 4): the rebuild an open makes for the "destroyed-text" mark alone fails silently: that index is
+        // complete and searchable as it is; the mark stays, so the next open tries again.
+        const quiet = how.atOpen === true && index.isOpen && getMeta(index.db, "needsRebuild") === "destroyed-text";
+        if (live() && quiet) {
+          const wasShown = s.indexStatus !== undefined;
+          s.indexStatus = undefined;
+          this.opts.log.warn(errorLogFields(err), "index rebuild at open failed; tried again at the next open");
+          if (wasShown) this.publishState();
+        } else if (live()) {
           // FR-652: the route's sentence for a failure it knows (a full disk), never the error's own message;
           // scrubbed as every event's is (Minor 7).
           const known = eventError(err, this.roots);
@@ -1163,7 +1172,7 @@ export class ServiceState {
   }
 
   /** `rebuildIndex` in the background (work registry); a failure is in the state, never thrown. */
-  startIndexRebuild(s: Session, force: boolean): void {
+  startIndexRebuild(s: Session, force: boolean, how: { atOpen?: boolean } = {}): void {
     if (s.indexRebuild) {
       // One already runs: a forced one follows it.
       if (force) void this.startWork("index", async () => {
@@ -1173,7 +1182,7 @@ export class ServiceState {
       return;
     }
     void this.startWork("index", async () => {
-      await this.rebuildIndex(s, force).catch(() => {});
+      await this.rebuildIndex(s, force, how).catch(() => {});
     });
   }
 

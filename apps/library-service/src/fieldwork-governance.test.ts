@@ -262,6 +262,26 @@ describe("retention (spec 6.3(5))", () => {
     expect(list.body).not.toContain(tmp);
   });
 
+  it("FR-833: after a destruction with derived files, the search route no longer finds the source by the destroyed text's words", async () => {
+    const { sourceId, assetId } = await newSource();
+    const ocr = join(tmp, "ocr.txt");
+    await writeFile(ocr, "the gravelmoth ledger of the harbour");
+    await svc.state.session!.repo.addDerivedAsset(pid, sourceId, {
+      fromPath: ocr, kind: "ocr-text", tool: "t", ext: "txt",
+      derivation: { parents: [assetId], operation: "ocr", provider: "local", ranAt: "local", params: {}, at: new Date().toISOString(), triggeredBy: "tester" },
+    });
+    const before = await call({ url: `/projects/${pid}/sources?text=gravelmoth` });
+    expect(before.status, before.body).toBe(200);
+    expect(before.json.items.map((i: { id: string }) => i.id)).toEqual([sourceId]);
+    const r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [assetId], confirm: true, includeDerived: true } });
+    expect(r.status, r.body).toBe(200);
+    const after = await call({ url: `/projects/${pid}/sources?text=gravelmoth` });
+    expect(after.status, after.body).toBe(200);
+    expect(after.json).toMatchObject({ total: 0, items: [] });
+    // The source itself is still there, found by its title.
+    expect((await call({ url: `/projects/${pid}/sources?text=harbour%20master` })).json.items.map((i: { id: string }) => i.id)).toEqual([sourceId]);
+  });
+
   it("the project's time zone (R93): GET retention shows it (null: UTC); PUT /time-zone sets a real zone or clears it", async () => {
     expect((await call({ url: `/projects/${pid}/retention` })).json.timeZone).toBeNull();
     const r = await call({ method: "PUT", url: `/projects/${pid}/time-zone`, body: { timeZone: "asia/tokyo" } });
