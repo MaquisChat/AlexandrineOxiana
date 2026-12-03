@@ -1,6 +1,6 @@
 # Phase 2, stage 1, Task 3 — the scheduled run. FULL process.
 
-You build Task 3 of the plan `/home/user/AlexandrineOxiana/docs/superpowers/plans/2026-12-03-scheduled-profile-checks.md`. Worktree `/home/user/AlexandrineOxiana/.claude/worktrees/p2-t3`, branch `p2s1-t3-run`, cut from the stage's join branch `p2s1-join` (commit __BASE__), which holds build 23 plus Task 1 (the timing core, `apps/library-service/src/due-core.ts`) and Task 2 (schedules inside the project, `packages/library/src/repo/schedules.ts`), both reviewed and mended. Work only in your worktree.
+You build Task 3 of the plan `/home/user/AlexandrineOxiana/docs/superpowers/plans/2026-12-03-scheduled-profile-checks.md`. Worktree `/home/user/AlexandrineOxiana/.claude/worktrees/p2-t3`, branch `p2s1-t3-run`, cut from the stage's join branch `p2s1-join` (commit 2d10735), which holds build 22 with round 23 (the tree of build 23) plus Task 1 (the timing core, `apps/library-service/src/due-core.ts`) and Task 2 (schedules inside the project, `packages/library/src/repo/schedules.ts`), both reviewed and mended. Work only in your worktree.
 
 This is the unattended place: a capture that the rules refuse must stay refused with nobody watching, and a locked project must leave nothing behind in memory. A fresh reviewer will try to break what you build, with mutations. Every rule needs a test that fails without the line that keeps it.
 
@@ -44,3 +44,6 @@ No model name anywhere else. Do not push.
 
 ## Report
 `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/task-P2S1-t3-report.md`: what you built with file:line; each test and that it failed first; where each of the eight press points and each line of the plan's duty list is tested; every departure from the plan and why; NEEDS A RULING items (what the plan says, what you found with file:line, the options, your recommendation); any sentence a person can read that is new (there should be none); the runs with counts. Final message: at most 150 words — the head commit, the counts, what is uncertain or needs a ruling.
+
+## The machine is shared until about 11:55 UTC
+A full verification of another branch is running on this machine (4 cores). Keep strictly to single test files at `nice -n 10`, one command at a time. First thing after `pnpm install --frozen-lockfile`: `nice -n 10 pnpm -r typecheck` once, and if the base is red stop and report it. Your test runs may be slow until then. A test of yours that fails only because the machine is busy is a test that depends on real time: say so in your report (which test, what it waits for) rather than lengthening a wait; where you can, drive time with the injected clock and fake timers as the Zotero scheduler's tests do.
