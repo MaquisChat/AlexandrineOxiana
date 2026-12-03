@@ -1,18 +1,21 @@
 /**
  * Stage 2, Task 2: a saved page's text, made without running the page. Readability's article (jsdom, no script, no
- * fetch, a silent console) in a worker that gets and gives text by message only; else the whole page's text on the main
- * thread (markupToText). The worker pool has the page cleaner's limits (R104 I2, R107): 2 at once, 8 waiting, a time
- * budget, a heap cap; a worker that fails, runs out of time or memory, or finds the queue full ends in the whole page.
+ * fetch, a silent console) in a worker that gets and gives text by message only; else the whole page's text, by the ONE
+ * markupToText, in the same worker run. The worker pool has the page cleaner's limits (R104 I2, R107): 2 at once, 8
+ * waiting, a time budget, a heap cap. Ruling R847 (2): nothing of the page is parsed or decoded on the main thread; one
+ * job is at most two worker runs — when the first runs out of time or memory or fails, a second makes ONLY the whole
+ * page's text under its own budget; when that fails too, or the queue is full, the page gets no text now. Ruling R847 (4):
+ * a time-out, or the job's stop, really ends its worker.
  */
 import { createServer, type Server } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
+import { BroadcastChannel } from "node:worker_threads";
 import { pathToFileURL } from "node:url";
 import type { Asset, SourceFile } from "@ao/core";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { markupToText } from "../extract/names.js";
 import { sourceResolver, useResolverForTests } from "../resources.js";
 import { articleText } from "./page-text-dom.mjs";
 import {
@@ -22,6 +25,7 @@ import {
   PAGE_TEXT_MAX_WORKERS,
   PAGE_TEXT_MIN_ARTICLE_CHARS,
   PAGE_TEXT_TIMEOUT_MS,
+  PAGE_TEXT_WHOLE_TIMEOUT_MS,
   pageTextApplies,
   pageTextNeeded,
   pageTextOf,
@@ -29,14 +33,83 @@ import {
   pageTextTuning,
 } from "./page-text.js";
 
+/**
+ * Ruling R847 (2): every call of markupToText on the main thread is counted (the one implementation, markup-text.mjs,
+ * which extract/names.ts re-exports); none is allowed in any test here. The tests' own expected texts come from the real
+ * module (`real`), which is not counted.
+ */
+const mainThread = vi.hoisted(() => ({ markupToText: 0 }));
+vi.mock("../extract/markup-text.mjs", async (orig) => {
+  const mod = await orig<typeof import("../extract/markup-text.mjs")>();
+  return {
+    ...mod,
+    markupToText: (...a: Parameters<typeof mod.markupToText>) => {
+      mainThread.markupToText++;
+      return mod.markupToText(...a);
+    },
+  };
+});
+const real = await vi.importActual<typeof import("../extract/markup-text.mjs")>("../extract/markup-text.mjs");
+/** The whole page's text as the worker makes it: markupToText, cut at the limit never inside a character. */
+const wholeOf = (html: string) => {
+  const t = real.markupToText(html, PAGE_TEXT_MAX_CHARS);
+  return t.length > PAGE_TEXT_MAX_CHARS ? t.slice(0, /[\uD800-\uDBFF]/.test(t[PAGE_TEXT_MAX_CHARS - 1]!) ? PAGE_TEXT_MAX_CHARS - 1 : PAGE_TEXT_MAX_CHARS) : t;
+};
+/** The real markupToText as a seam worker imports it (the one implementation). */
+const MARKUP_URL = new URL("../extract/markup-text.mjs", import.meta.url).href;
+
 /** jsdom's resource loader (the package ships no types; the library declares none for it). */
 const { ResourceLoader } = createRequire(import.meta.url)("jsdom") as { ResourceLoader: { prototype: { fetch: (...a: unknown[]) => unknown } } };
 
 afterEach(() => {
   useResolverForTests(undefined);
   pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
+  pageTextTuning.wholeTimeoutMs = PAGE_TEXT_WHOLE_TIMEOUT_MS;
   vi.restoreAllMocks();
+  // Ruling R847 (2): the main thread never parsed or decoded a page (counted per test).
+  const calls = mainThread.markupToText;
+  mainThread.markupToText = 0;
+  expect(calls).toBe(0);
 });
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Ruling R847 (4): heartbeats from seam workers (a BroadcastChannel; each beat carries the page's tag, `Tag<word>`).
+ * `quietAfter()` waits a moment for beats already sent, then counts the beats of a further window: a worker that still
+ * runs beats about 40 times in it.
+ */
+function heartbeats() {
+  const name = `ao-page-text-beat-${Math.random().toString(36).slice(2)}`;
+  const chan = new BroadcastChannel(name);
+  const counts = new Map<string, number>();
+  const firsts = new Map<string, () => void>();
+  chan.onmessage = (e: unknown) => {
+    const tag = String((e as { data: unknown }).data);
+    counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    firsts.get(tag)?.();
+  };
+  onTestFinished(() => chan.close());
+  const total = () => [...counts.values()].reduce((a, b) => a + b, 0);
+  return {
+    name,
+    count: (tag: string) => counts.get(tag) ?? 0,
+    /** Resolves at the tag's first beat. */
+    beating: (tag: string) => (counts.get(tag) ? Promise.resolve() : new Promise<void>((r) => firsts.set(tag, r))),
+    /** Beats of `tag` (or of all) in a 400 ms window after a 200 ms grace. */
+    async quietAfter(tag?: string): Promise<number> {
+      await sleep(200);
+      const c0 = tag ? (counts.get(tag) ?? 0) : total();
+      await sleep(400);
+      return (tag ? (counts.get(tag) ?? 0) : total()) - c0;
+    },
+  };
+}
+
+/** A seam worker body that beats every 10 ms on `chan` with the page's tag and never answers, in both runs. */
+const beatingWorker = (chan: string) => `import { BroadcastChannel } from "node:worker_threads";
+const beats = new BroadcastChannel(${JSON.stringify(chan)});
+parentPort.once("message", (m) => { const tag = /Tag(\\w+)/.exec(String(m.html))?.[1] ?? "none"; setInterval(() => beats.postMessage(tag + ":" + m.mode), 10); });`;
 
 const para = (word: string, n = 40) => `<p>${`${word} sits among ordinary words of a long paragraph, `.repeat(n)}</p>`;
 const ARTICLE_PAGE =
@@ -86,6 +159,9 @@ describe("the constants are the plan's", () => {
     expect([PAGE_TEXT_KIND, PAGE_TEXT_MIN_ARTICLE_CHARS, PAGE_TEXT_MAX_CHARS, PAGE_TEXT_TIMEOUT_MS]).toEqual(["page-text", 500, 1_000_000, 15_000]);
     expect([PAGE_TEXT_MAX_WORKERS, PAGE_TEXT_MAX_WAITING]).toEqual([2, 8]);
     expect(pageTextTuning.timeoutMs).toBe(15_000);
+    // Ruling R847 (2): the second run's own budget.
+    expect(PAGE_TEXT_WHOLE_TIMEOUT_MS).toBe(10_000);
+    expect(pageTextTuning.wholeTimeoutMs).toBe(10_000);
   });
 });
 
@@ -103,17 +179,41 @@ describe("pageTextOf", () => {
     expect(r!.text.split("\n").some((l) => l.startsWith("Thirdparaqx"))).toBe(true);
   });
 
-  it("a page with no article (a list of links) gives the whole page's text", async () => {
+  it("a page with no article (a list of links) gives the whole page's text, made by markupToText in the same worker run", async () => {
+    const before = pageTextStats().started;
     const r = await pageTextOf(LINKS_PAGE);
-    expect(r).toEqual({ text: markupToText(LINKS_PAGE, PAGE_TEXT_MAX_CHARS), method: "whole-page" });
+    expect(r).toEqual({ text: wholeOf(LINKS_PAGE), method: "whole-page" });
     expect(r!.text).toContain("Linkwordqk 29");
+    expect(pageTextStats().started - before).toBe(1);
   });
 
   it("an article shorter than 500 characters gives the whole page's text", async () => {
     const page = `<html><body><nav>Navwordqn</nav><article><h1>Short</h1><p>${"x".repeat(420)} Shortwordqs</p></article></body></html>`;
+    const before = pageTextStats().started;
     const r = await pageTextOf(page);
-    expect(r?.method).toBe("whole-page");
+    expect(r).toEqual({ text: wholeOf(page), method: "whole-page" });
     expect(r!.text).toContain("Navwordqn");
+    expect(pageTextStats().started - before).toBe(1);
+  });
+
+  describe("Ruling R847 (6): the 500-character threshold at its edge, through the real worker", () => {
+    // One paragraph in an article: its text is the article's text, exactly `n` characters.
+    const edge = (n: number) => {
+      const body = "Edgewordqe " + "abcdefghi ".repeat(60);
+      const p = body.slice(0, n - 1).trimEnd().padEnd(n - 1, "z") + "!";
+      return `<html><body><nav><a href="/">Edgenavqe</a></nav><article><p>${p}</p></article></body></html>`;
+    };
+    it("an article of exactly 500 characters is Readability's", async () => {
+      const r = await pageTextOf(edge(500));
+      expect(r?.method).toBe("readability");
+      expect(r!.text).toHaveLength(500);
+      expect(r!.text).not.toContain("Edgenavqe");
+    });
+    it("an article of 499 characters gives the whole page's text", async () => {
+      const r = await pageTextOf(edge(499));
+      expect(r).toEqual({ text: wholeOf(edge(499)), method: "whole-page" });
+      expect(r!.text).toContain("Edgenavqe");
+    });
   });
 
   it("a page with no text at all gives none", async () => {
@@ -177,9 +277,12 @@ describe("pageTextOf", () => {
     const imports = (src: string) => [...src.matchAll(/^\s*import\s[^;]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]).sort();
     const worker = await readFile(new URL("./page-text-worker.mjs", import.meta.url), "utf8");
     const dom = await readFile(new URL("./page-text-dom.mjs", import.meta.url), "utf8");
-    expect(imports(worker)).toEqual(["./page-text-dom.mjs", "node:worker_threads"]);
+    const markup = await readFile(new URL("../extract/markup-text.mjs", import.meta.url), "utf8");
+    expect(imports(worker)).toEqual(["../extract/markup-text.mjs", "./page-text-dom.mjs", "node:worker_threads"]);
     expect(imports(dom)).toEqual(["@mozilla/readability", "jsdom"]);
+    expect(imports(markup)).toEqual([]);
     const code = (src: string) => src.replace(/^\s*\/\/.*$/gm, "");
+    expect(code(markup)).not.toMatch(/import\(|require\(|process\.|globalThis/);
     expect(code(worker)).not.toMatch(/workerData|import\(|require\(/);
     expect(code(dom)).not.toMatch(/import\(|require\(|runScripts|resources\s*:/);
     // The document is made in one place, with the address, the silent console and nothing else.
@@ -188,69 +291,169 @@ describe("pageTextOf", () => {
 
   it("whatever a worker writes to its console reaches no output of the process", async () => {
     await seamWorker(`console.log("Workerlogqw"); console.error("Workererrqw"); process.stdout.write("Workerstdoutqw");
-parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "Seamtextqw ".repeat(80) }));`);
+parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "Seamtextqw ".repeat(80), method: "readability" }));`);
     const { result, out } = await processOutput(() => pageTextOf("<p>x</p>"));
     expect(result?.method).toBe("readability");
     expect(out).toBe("");
   });
 
-  it("a page that takes longer than 15 s or exhausts the heap falls back to markupToText and the service keeps answering", async () => {
-    // Longer than its budget: a worker that never answers (as Readability looping on a page would).
-    await seamWorker(`parentPort.once("message", () => { for (;;) {} });`);
-    pageTextTuning.timeoutMs = 600;
-    let ticks = 0;
-    const timer = setInterval(() => ticks++, 20);
+  describe("Ruling R847 (2): when the first run runs out of time or memory, or fails, a second run makes ONLY the whole page's text", () => {
+    /** Run (i) behaves as `article` says; run (ii) (mode "whole") answers with the real markupToText, as the real worker does. */
+    const secondRunAnswers = (article: string) => `import { markupToText } from ${JSON.stringify(MARKUP_URL)};
+parentPort.once("message", (m) => {
+  if (m.mode === "whole") { const t = markupToText(String(m.html), m.maxChars); parentPort.postMessage({ ok: true, text: t || null, method: "whole-page" }); return; }
+  ${article}
+});`;
     const page = `<html><body><article>${para("Loopwordql")}</article></body></html>`;
-    const t = Date.now();
-    const r = await pageTextOf(page);
-    clearInterval(timer);
-    expect(Date.now() - t).toBeGreaterThanOrEqual(550);
-    expect(r).toEqual({ text: markupToText(page, PAGE_TEXT_MAX_CHARS), method: "whole-page" });
-    expect(ticks).toBeGreaterThanOrEqual(10); // the event loop kept turning while the worker spun
 
-    // Out of memory: a worker that grows without end is ended by its heap cap, well before its budget.
-    await seamWorker(`parentPort.once("message", () => { const kept = []; for (;;) kept.push(new Array(1 << 20).fill(1.5)); });`);
-    pageTextTuning.timeoutMs = 90_000;
-    const t2 = Date.now();
-    const r2 = await pageTextOf(page);
-    expect(r2?.method).toBe("whole-page");
-    expect(Date.now() - t2).toBeLessThan(60_000);
+    it("out of time (a worker that never answers, as Readability looping would): the second run's whole page; the event loop kept turning", async () => {
+      await seamWorker(secondRunAnswers(`for (;;) {}`));
+      pageTextTuning.timeoutMs = 600;
+      let ticks = 0;
+      const timer = setInterval(() => ticks++, 20);
+      const before = pageTextStats().started;
+      const t = Date.now();
+      const r = await pageTextOf(page);
+      clearInterval(timer);
+      expect(Date.now() - t).toBeGreaterThanOrEqual(550);
+      expect(r).toEqual({ text: wholeOf(page), method: "whole-page" });
+      expect(pageTextStats().started - before).toBe(2);
+      expect(ticks).toBeGreaterThanOrEqual(10); // the event loop kept turning while the worker spun
+    }, 60_000);
 
-    // A worker that fails at once, or answers nonsense.
-    await seamWorker(`throw new Error("broken");`);
-    expect((await pageTextOf(page))?.method).toBe("whole-page");
-    await seamWorker(`parentPort.once("message", () => parentPort.postMessage({ ok: true, text: 42 }));`);
-    expect((await pageTextOf(page))?.method).toBe("whole-page");
-    await seamWorker(`parentPort.once("message", () => parentPort.postMessage({ ok: false }));`);
-    expect((await pageTextOf(page))?.method).toBe("whole-page");
-    // An installation without the worker's script.
-    useResolverForTests({
-      ...sourceResolver(),
-      pageTextWorkerUrl: () => {
-        throw new Error("missing");
-      },
+    it("out of memory: ended by its heap cap well before its budget, then the second run", async () => {
+      await seamWorker(secondRunAnswers(`const kept = []; for (;;) kept.push(new Array(1 << 20).fill(1.5));`));
+      pageTextTuning.timeoutMs = 90_000;
+      const t = Date.now();
+      expect(await pageTextOf(page)).toEqual({ text: wholeOf(page), method: "whole-page" });
+      expect(Date.now() - t).toBeLessThan(60_000);
+    }, 120_000);
+
+    it.each([
+      ["throws", `throw new Error("broken");`],
+      ["answers a text that is not text", `parentPort.postMessage({ ok: true, text: 42, method: "readability" });`],
+      ["answers that it failed", `parentPort.postMessage({ ok: false });`],
+      ["answers without a method", `parentPort.postMessage({ ok: true, text: "x".repeat(600) });`],
+      ["answers a method it was not asked for", `parentPort.postMessage({ ok: true, text: "x".repeat(600), method: "guess" });`],
+      ["answers a text longer than the limit", `parentPort.postMessage({ ok: true, text: "x".repeat(${PAGE_TEXT_MAX_CHARS + 1}), method: "readability" });`],
+      ["answers an empty text", `parentPort.postMessage({ ok: true, text: "", method: "readability" });`],
+    ])("the first run %s: the second run's whole page", async (_name, article) => {
+      await seamWorker(secondRunAnswers(article));
+      const before = pageTextStats().started;
+      expect(await pageTextOf(page)).toEqual({ text: wholeOf(page), method: "whole-page" });
+      expect(pageTextStats().started - before).toBe(2);
     });
-    expect((await pageTextOf(page))?.method).toBe("whole-page");
-  }, 120_000);
+
+    it("a second run answers only the whole page: an article from it is not taken", async () => {
+      await seamWorker(`parentPort.once("message", (m) => { if (m.mode === "whole") parentPort.postMessage({ ok: true, text: "y".repeat(600), method: "readability" }); else for (;;) {} });`);
+      pageTextTuning.timeoutMs = 300;
+      expect(await pageTextOf(page)).toBeUndefined();
+    });
+
+    it("when the second run fails too, the page gets no text now: two runs, never a third, each under its own budget", async () => {
+      await seamWorker(`parentPort.once("message", () => { for (;;) {} });`);
+      pageTextTuning.timeoutMs = 400;
+      pageTextTuning.wholeTimeoutMs = 700;
+      const before = pageTextStats().started;
+      const t = Date.now();
+      expect(await pageTextOf(page)).toBeUndefined();
+      const took = Date.now() - t;
+      expect(took).toBeGreaterThanOrEqual(1_050);
+      expect(took).toBeLessThan(10_000);
+      expect(pageTextStats().started - before).toBe(2);
+      expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+    }, 30_000);
+
+    it("the first run answers \"no article\": the whole page comes from that same run, no second run", async () => {
+      await seamWorker(`parentPort.once("message", (m) => parentPort.postMessage(m.mode === "article" ? { ok: true, text: "Samerunqs", method: "whole-page" } : { ok: true, text: "Secondrunqs", method: "whole-page" }));`);
+      const before = pageTextStats().started;
+      expect(await pageTextOf(page)).toEqual({ text: "Samerunqs", method: "whole-page" });
+      expect(pageTextStats().started - before).toBe(1);
+    });
+
+    it("an installation without the worker's script: no text now", async () => {
+      useResolverForTests({
+        ...sourceResolver(),
+        pageTextWorkerUrl: () => {
+          throw new Error("missing");
+        },
+      });
+      expect(await pageTextOf(page)).toBeUndefined();
+      expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+    });
+  });
+
+  describe("Ruling R847 (4): a time-out, or the job's stop, really ends the worker", () => {
+    it("after the time-outs of both runs the worker's heartbeats stop", async () => {
+      const beats = heartbeats();
+      await seamWorker(beatingWorker(beats.name));
+      pageTextTuning.timeoutMs = 300;
+      pageTextTuning.wholeTimeoutMs = 300;
+      const job = pageTextOf("<p>Tagtimeoutqt</p>");
+      await beats.beating("timeoutqt:article");
+      expect(await job).toBeUndefined();
+      expect(beats.count("timeoutqt:whole")).toBeGreaterThan(0); // the second run started, and beat too
+      expect(await beats.quietAfter()).toBeLessThanOrEqual(1);
+    }, 30_000);
+
+    it("a running worker is ended at its job's stop, not at its budget; a waiting job leaves the queue at once", async () => {
+      const beats = heartbeats();
+      await seamWorker(beatingWorker(beats.name));
+      pageTextTuning.timeoutMs = 60_000;
+      const stopA = new AbortController();
+      const stopB = new AbortController();
+      const others = new AbortController();
+      onTestFinished(() => others.abort());
+      const a = pageTextOf("<p>Tagrunqa</p>", stopA.signal);
+      const o = pageTextOf("<p>Tagotherqo</p>", others.signal);
+      await Promise.all([beats.beating("runqa:article"), beats.beating("otherqo:article")]);
+      const b = pageTextOf("<p>Tagwaitqb</p>", stopB.signal);
+      expect(pageTextStats()).toMatchObject({ active: 2, queued: 1 });
+      const t = Date.now();
+      stopB.abort();
+      expect(pageTextStats()).toMatchObject({ active: 2, queued: 0 });
+      stopA.abort();
+      expect(pageTextStats()).toMatchObject({ active: 1, queued: 0 });
+      expect(await a).toBeUndefined();
+      expect(await b).toBeUndefined();
+      expect(Date.now() - t).toBeLessThan(5_000);
+      expect(await beats.quietAfter("runqa:article")).toBeLessThanOrEqual(1);
+      expect(beats.count("waitqb:article")).toBe(0); // the waiting page never reached a worker
+      expect(beats.count("runqa:whole")).toBe(0); // a stopped job has no second run
+      expect(await beats.quietAfter("otherqo:article")).toBeGreaterThan(10); // the other job goes on
+      others.abort();
+      expect(await o).toBeUndefined();
+    }, 30_000);
+
+    it("a job whose stop is already given starts nothing", async () => {
+      const beats = heartbeats();
+      await seamWorker(beatingWorker(beats.name));
+      const before = pageTextStats().started;
+      expect(await pageTextOf("<p>Tagdeadqd</p>", AbortSignal.abort())).toBeUndefined();
+      expect(pageTextStats().started).toBe(before);
+    });
+  });
 
   it("each worker's heap is capped at 256 MB", async () => {
     await seamWorker(`import { getHeapStatistics } from "node:v8";
-parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap " + Math.round(getHeapStatistics().heap_size_limit / 2 ** 20) + " " + "pad ".repeat(200) }));`);
+parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap " + Math.round(getHeapStatistics().heap_size_limit / 2 ** 20) + " " + "pad ".repeat(200), method: "readability" }));`);
     const r = await pageTextOf("<p>x</p>");
     const mb = Number(/^heap (\d+)/.exec(r!.text)?.[1]);
     expect(mb).toBeGreaterThanOrEqual(256);
     expect(mb).toBeLessThan(400);
   });
 
-  it("at most 2 workers at once and 8 waiting; beyond that the page's text is the whole page's, made without a worker", async () => {
-    await seamWorker(`parentPort.once("message", () => setTimeout(() => parentPort.postMessage({ ok: true, text: "Slowtextqp ".repeat(80) }), 400));`);
+  it("at most 2 workers at once and 8 waiting; beyond that the page gets no text now (Ruling R847 (2): nothing on the main thread)", async () => {
+    await seamWorker(`parentPort.once("message", () => setTimeout(() => parentPort.postMessage({ ok: true, text: "Slowtextqp ".repeat(80), method: "readability" }), 400));`);
     const before = pageTextStats();
-    const all = await Promise.all(Array.from({ length: 12 }, () => pageTextOf("<p>Wholeqp</p>")));
+    const jobs = Array.from({ length: 12 }, () => pageTextOf("<p>Wholeqp</p>"));
+    expect(pageTextStats()).toMatchObject({ active: 2, queued: 8 });
+    const all = await Promise.all(jobs);
     const after = pageTextStats();
     expect(after.peak).toBe(2);
     expect(after.started - before.started).toBe(10);
     expect(all.filter((r) => r?.method === "readability")).toHaveLength(10);
-    expect(all.filter((r) => r?.method === "whole-page").map((r) => r!.text)).toEqual(["Wholeqp", "Wholeqp"]);
+    expect(all.filter((r) => r === undefined)).toHaveLength(2);
     expect([after.active, after.queued]).toEqual([0, 0]);
   }, 60_000);
 
@@ -260,15 +463,22 @@ parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap 
     const r = await pageTextOf(long);
     expect(r?.method).toBe("readability");
     expect(r!.text.length).toBe(1_000_000);
-    // The whole page's (a worker that never answers): cut there too, never inside a character.
-    await seamWorker(`parentPort.once("message", () => { for (;;) {} });`);
-    pageTextTuning.timeoutMs = 300;
+    // The whole page's (the first run out of time at once: the real worker's second run): cut there too, never inside a character.
+    pageTextTuning.timeoutMs = 1;
     const whole = await pageTextOf(`<html><body><ul><li>${"a".repeat(999_999)}😀 tail</li></ul></body></html>`);
     expect(whole?.method).toBe("whole-page");
     expect(whole!.text.length).toBe(999_999);
     expect(/[\uD800-\uDBFF]$/.test(whole!.text)).toBe(false);
     const ascii = await pageTextOf(`<html><body><ul><li>${"b".repeat(1_200_000)}</li></ul></body></html>`);
     expect(ascii!.text.length).toBe(1_000_000);
+  }, 120_000);
+
+  it("Ruling R847 (6): an article with an emoji across the 1,000,000 edge, through the real worker: cut before the emoji, no U+FFFD", async () => {
+    const r = await pageTextOf(`<html><body><article><p>${"a".repeat(999_999)}😀 tail of the article</p></article></body></html>`);
+    expect(r?.method).toBe("readability");
+    expect(r!.text.length).toBe(999_999);
+    expect(/[\uD800-\uDBFF]$/.test(r!.text)).toBe(false);
+    expect(Buffer.from(r!.text, "utf8").toString("utf8")).not.toContain("\uFFFD");
   }, 120_000);
 
   describe("hostile pages end in a text or in none, within the limits", () => {
@@ -280,7 +490,7 @@ parentPort.once("message", () => parentPort.postMessage({ ok: true, text: "heap 
     ])("%s", async (_name, page, word) => {
       const t = Date.now();
       const r = await pageTextOf(page);
-      expect(Date.now() - t).toBeLessThan(PAGE_TEXT_TIMEOUT_MS + 10_000);
+      expect(Date.now() - t).toBeLessThan(PAGE_TEXT_TIMEOUT_MS + PAGE_TEXT_WHOLE_TIMEOUT_MS + 10_000);
       expect(r === undefined || r.text.length <= PAGE_TEXT_MAX_CHARS).toBe(true);
       expect(r!.text).toContain(word);
       expect(r!.text).not.toMatch(/[<>]/);

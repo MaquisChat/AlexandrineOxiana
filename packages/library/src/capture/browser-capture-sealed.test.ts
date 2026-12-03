@@ -19,6 +19,7 @@ import { ProjectLockedError } from "../repo/errors.js";
 import { decryptBytes } from "../repo/io.js";
 import { projectDataKey } from "../repo/repo.js";
 import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
+import { pageTextIdle } from "./page-text.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
 
 /** Test seam: run once before the next sealing of a file (a lock landing mid-capture). */
@@ -290,6 +291,7 @@ describe("FR-821: what an encrypted project stores is as it was (pinned on the u
   it("a page of its own", async () => {
     const p = await encrypted();
     const r = await captureBrowserPage(kit.repo, p.id, input);
+    await pageTextIdle(kit.repo); // Ruling R847 (1): the page's text is made after the answer; its audit line is read below
     const stripped = await stripHtmlSnapshot(HTML);
     const sf = await kit.repo.getSource(p.id, r.sourceId);
     expect(shape(sf)).toEqual([
@@ -337,6 +339,7 @@ describe("FR-821: a plain project is as it was", () => {
   it("a page of its own: the same originals, kinds, names, hashes and audit entries", async () => {
     const p = await makeProject(kit, GOV);
     const r = await captureBrowserPage(kit.repo, p.id, input);
+    await pageTextIdle(kit.repo); // Ruling R847 (1): the page's text is made after the answer; its audit line is read below
     const stripped = await stripHtmlSnapshot(HTML);
     const sf = await kit.repo.getSource(p.id, r.sourceId);
     const originals = sf.assets

@@ -399,7 +399,14 @@ async function main() {
         else if (/readability[^/]*\.txt$/i.test(e.name)) texts.push(readFileSync(p, "utf8"));
       }
     };
-    findText(join(tmp, "library"));
+    // Ruling R847 (1): the text is made after the answer, in the service's background; the engine's awaitable
+    // (`pageTextIdle`) is not reachable from here over HTTP, so its file is looked for until it is there (at most 30 s).
+    for (let i = 0; i < 150; i++) {
+      texts.length = 0;
+      findText(join(tmp, "library"));
+      if (texts.some((t) => t.includes("Pagetextsmoke"))) break;
+      await new Promise((r2) => setTimeout(r2, 200));
+    }
     check(texts.some((t) => t.includes("Pagetextsmoke") && !t.includes("<")), "the saved page's text was not made by Readability from the folder");
     step("saved page's text made (Readability in its worker, from the folder)");
 

@@ -28,7 +28,7 @@ import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
-import { PAGE_TEXT_KIND, pageTextNeeded, pageTextOf } from "./page-text.js";
+import { PAGE_TEXT_KIND, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
@@ -192,7 +192,7 @@ export async function captureBrowserPage(
             verification: (next) => recheckSourceFile(next, {}).verification,
           });
         }
-        if (html) await addCaptureText(repo, projectId, sourceId, html);
+        if (html) startCaptureText(repo, projectId, sourceId, html, key !== null);
         return { sourceId, status: "merged", download, ...(htmlNote ? { htmlNote } : {}) };
       }
     }
@@ -240,7 +240,7 @@ export async function captureBrowserPage(
       { provenance, fieldEvidence: evidence },
     );
     await repo.recheckSource(projectId, sf.source.id);
-    if (html) await addCaptureText(repo, projectId, sf.source.id, html);
+    if (html) startCaptureText(repo, projectId, sf.source.id, html, key !== null, sf);
     return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}) };
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
@@ -251,25 +251,34 @@ export async function captureBrowserPage(
 /**
  * Stage 2, Task 2: the page's text from its STRIPPED HTML (`pageTextOf`), as a derived asset of its html-snapshot
  * original, in a second governed change after the source exists (`addDerivedText`, triggeredBy "capture"). Only for the
- * sources `pageTextNeeded` names (Open point A). Whatever goes wrong here (a lock, the library's close, a refusal), the
- * capture's answer does not fail: the source stays, and the later press finds it by `pageTextNeeded`. Nothing of the page
- * or of the error is logged.
+ * sources `pageTextNeeded` names (Open point A).
+ *
+ * Ruling R847 (1, 3): started here and made AFTER the capture's answer, as a page-text job of the open library
+ * (`pageTextJob`; `pageTextIdle` waits for it): nothing is added to the answer. The job carries the library's close and,
+ * for an encrypted project, the project's lock stop (`lockStopOf`): at either its worker ends at once and nothing is
+ * stored (`addDerivedText` refuses a locked project or a closed library as the second guard). Whatever goes wrong, the
+ * source stays without its text and the later press finds it by `pageTextNeeded`. Nothing of the page or of an error is
+ * logged. `created` (the source as just created) lets the job take its place in the queue at once.
  */
-async function addCaptureText(repo: Repo, projectId: string, sourceId: string, strippedHtml: string): Promise<void> {
+function startCaptureText(repo: Repo, projectId: string, sourceId: string, strippedHtml: string, encrypted: boolean, created?: SourceFile): void {
+  let lockStop: AbortSignal | undefined;
   try {
-    const parent = pageTextNeeded(await repo.getSource(projectId, sourceId));
+    lockStop = encrypted ? repo.lockStopOf(projectId) : undefined;
+  } catch {
+    return; // the project is gone: no text
+  }
+  pageTextJob(repo, lockStop, async (signal) => {
+    const parent = pageTextNeeded(created ?? (await repo.getSource(projectId, sourceId)));
     if (!parent) return;
-    const made = await pageTextOf(strippedHtml);
-    if (!made) return;
+    const made = await pageTextOf(strippedHtml, signal);
+    if (!made || signal.aborted) return;
     await repo.addDerivedText(projectId, sourceId, {
       text: made.text,
       kind: PAGE_TEXT_KIND,
       tool: made.method,
       derivation: { parents: [parent.id], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method: made.method }, at: repoClock(repo)().toISOString(), triggeredBy: "capture" },
     });
-  } catch {
-    // The source stays without its text; the press adds it later.
-  }
+  });
 }
 
 // ------------------------------------------------------------------------------------------

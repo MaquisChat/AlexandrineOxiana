@@ -292,19 +292,29 @@ async function main() {
     }
   }
 
-  // The saved page's text worker, run once from the folder on a small article (stage 2, Task 2): a build whose worker
-  // cannot load jsdom or Readability from the folder's own node_modules fails here.
-  const PAGE_TEXT_PROBE = `import { Worker } from "node:worker_threads";
+  // The saved page's text worker, run from the folder (stage 2, Task 2; Ruling R847 (2)): once on a small article (its
+  // first run: jsdom and Readability from the folder's own node_modules), and once in its second run's mode, which makes
+  // only the whole page's text (markupToText, bundled with it). A build whose worker cannot do either fails here.
+  const pageTextProbe = (message) => `import { Worker } from "node:worker_threads";
 import { join } from "node:path";
 const w = new Worker(join(process.cwd(), ${JSON.stringify(LAYOUT.pageTextWorker)}), { stdout: true, stderr: true, execArgv: [] });
 w.once("message", (m) => { process.stdout.write(JSON.stringify(m)); void w.terminate(); });
 w.once("error", () => process.exit(2));
-w.postMessage({ html: "<article><h1>Probe</h1><p>" + "Probewordqb sits among ordinary words. ".repeat(30) + "</p></article>", minChars: 500, maxChars: 1000000 });`;
-  try {
-    const answer = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", PAGE_TEXT_PROBE], { cwd: out, stdio: "pipe", timeout: 60_000 }).toString("utf8"));
-    if (answer.ok !== true || typeof answer.text !== "string" || !answer.text.includes("Probewordqb")) fail("the saved page's text worker does not answer from the built folder.");
-  } catch (err) {
-    fail(`the saved page's text worker does not run from the built folder: ${String(err.stderr ?? err).slice(0, 500)}`);
+w.postMessage(${JSON.stringify(message)});`;
+  const probes = [
+    { mode: "article", method: "readability", html: `<article><h1>Probe</h1><p>${"Probewordqb sits among ordinary words. ".repeat(30)}</p></article>` },
+    { mode: "whole", method: "whole-page", html: `<html><body><ul><li>Probewholeqb &amp; its list</li><li>${"ordinary words ".repeat(10)}</li></ul></body></html>` },
+  ];
+  for (const probe of probes) {
+    try {
+      const answer = JSON.parse(
+        execFileSync(process.execPath, ["--input-type=module", "-e", pageTextProbe({ html: probe.html, mode: probe.mode, minChars: 500, maxChars: 1000000 })], { cwd: out, stdio: "pipe", timeout: 60_000 }).toString("utf8"),
+      );
+      const word = probe.mode === "article" ? "Probewordqb" : "Probewholeqb & its list";
+      if (answer.ok !== true || answer.method !== probe.method || typeof answer.text !== "string" || !answer.text.includes(word)) fail(`the saved page's text worker does not answer from the built folder (${probe.mode}).`);
+    } catch (err) {
+      fail(`the saved page's text worker does not run from the built folder (${probe.mode}): ${String(err.stderr ?? err).slice(0, 500)}`);
+    }
   }
 
   writeLicences(out);
