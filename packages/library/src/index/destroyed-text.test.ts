@@ -138,6 +138,23 @@ describe("FR-833: a destruction with derived files clears the destroyed text fro
     expect(found("zorblaxian")).toEqual([sf.source.id]);
   });
 
+  it("R863 2 (b): an ordinary edit of a source with no live text file left clears the text the index still held", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    await derived(p, sf, "ocr-text", "txt", "the zorblaxian harbour ledger");
+    await derived(p, sf, "transcript", "vtt", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nquimbletrout\n");
+    // Destroyed while nothing re-indexed it (a repository without the index): the index still holds the words.
+    await kit.reopen();
+    await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+    expect(found("zorblaxian")).toEqual([sf.source.id]);
+    await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
+    await kit.repo.updateSource(p.id, sf.source.id, { publisher: "Port Authority" });
+    expect(kit.repo.indexErrors).toEqual([]);
+    expect(found("zorblaxian")).toEqual([]);
+    expect(found("quimbletrout")).toEqual([]);
+    expect(found("harbour master")).toEqual([sf.source.id]);
+  });
+
   it("R863 3: at a destruction another live text file that cannot be read does not carry the destroyed words along", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p, 2);
