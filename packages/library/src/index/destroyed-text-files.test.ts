@@ -228,6 +228,8 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
     const { sf } = await setUp("searchloopqz");
     handle.db.pragma("wal_checkpoint(TRUNCATE)");
     const links = await linkOut([INDEX_FILE], "loop");
+    // As in a large index whose pages are not all cached: the old connection reads its pages from the file.
+    handle.db.pragma("cache_size = 1");
     const outcomes: string[] = [];
     let running = true;
     const loop = (async () => {
