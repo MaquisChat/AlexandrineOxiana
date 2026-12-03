@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { newId } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
 import { renameWithRetry } from "../fs/atomic.js";
-import { shredPath } from "../fs/shred.js";
+import { openForOverwrite, overwriteThrough, shredPath } from "../fs/shred.js";
 import type { Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder, readMaybe } from "../repo/io.js";
@@ -65,9 +65,11 @@ const RUNNING_REBUILDS = new Map<string, { root: string; overtaken: boolean; swa
 
 /**
  * Test seams, honoured only when NODE_ENV is "test" (R47): `onOvertaken` is called when a destruction marks the running
- * passes; `onSwapWait` when a destruction's re-index asks whether a swap is under way.
+ * passes; `onSwapWait` when a destruction's re-index asks whether a swap is under way; `renameFails` makes the swap's
+ * rename throw (after the old index was opened for its overwrite); `onSwapSettled` is called as a swap settles, right
+ * before a waiting re-index is released.
  */
-export const rebuildSeams: { onOvertaken?: () => void; onSwapWait?: () => void } = {};
+export const rebuildSeams: { onOvertaken?: () => void; onSwapWait?: () => void; renameFails?: () => boolean; onSwapSettled?: () => void } = {};
 
 /**
  * Called synchronously when a destruction's change has committed, before its re-index (FR-833, R871 1): every rebuild
@@ -107,12 +109,29 @@ export async function shredIndexCopies(root: string): Promise<void> {
     if (f.startsWith(REBUILD_PREFIX)) {
       if (RUNNING_REBUILDS.has(join(root, f.replace(/-(wal|shm|journal)$/, "")))) continue;
     } else if (!f.startsWith(CORRUPT_PREFIX)) continue;
-    try {
-      await shredPath(join(root, f));
-    } catch {
-      // left in place: removed at the next destruction (a rebuild leftover also at the next rebuild)
-    }
+    await shredIndexFile(join(root, f));
   }
+}
+
+/**
+ * Overwrites and removes one index file (`shredPath`) when it is a regular file; a symbolic link is removed, never
+ * followed (R874 3). A folder (or anything else) of that name is left alone, not walked. Never throws: a file whose
+ * overwrite or removal fails is LEFT in place, never removed without its overwrite; the next destruction
+ * (`shredIndexCopies`) or the next rebuild's start tries again.
+ */
+async function shredIndexFile(path: string): Promise<void> {
+  try {
+    const st = await fsp.lstat(path);
+    if (!st.isFile() && !st.isSymbolicLink()) return;
+    await shredPath(path);
+  } catch {
+    // absent, or left in place (see above)
+  }
+}
+
+/** A rebuild pass's file with its -wal, -shm and -journal, each overwritten and removed (`shredIndexFile`; R874 1). */
+async function shredIndexFiles(base: string): Promise<void> {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) await shredIndexFile(base + suffix);
 }
 
 /**
@@ -136,8 +155,32 @@ export function indexIsPartial(db: IndexDb): boolean {
   return mark !== undefined && PARTIAL_MARKS.has(mark);
 }
 
-async function rmIndexFiles(path: string): Promise<void> {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) await fsp.rm(path + suffix, { force: true });
+/**
+ * Opens an index file for an overwrite through the handle once something else has unlinked it (R874): the live index
+ * before the swap's rename replaces it, or a pass's -wal/-shm before SQLite's close of its connection removes them.
+ * Undefined when it is absent or not a regular file, on Windows (a rename over, or a removal of, an open file fails
+ * there, so that step is as before), or when the open fails (never an error of the rebuild; not logged: the library has
+ * no log, and no sentence is shown).
+ */
+async function openToOverwrite(path: string): Promise<fsp.FileHandle | undefined> {
+  if (process.platform === "win32") return undefined;
+  try {
+    if (!(await fsp.lstat(path)).isFile()) return undefined;
+    return await openForOverwrite(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Overwrites (zeros, fsync) an index file through its open handle, then closes it. Never throws. */
+async function overwriteAndClose(fh: fsp.FileHandle): Promise<void> {
+  try {
+    await overwriteThrough(fh);
+  } catch {
+    // left as it is (unlinked already): best effort, like the shredding of kept-aside copies
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
 }
 
 /**
@@ -175,16 +218,24 @@ async function rebuildOnce(
   opened: ProjectsAsOpened | undefined,
 ): Promise<RebuildResult> {
   const root = handle.root;
-  // Leftovers of an earlier crashed rebuild (the library lock makes us the only writer).
-  for (const f of await fsp.readdir(root)) {
-    if (f.startsWith(REBUILD_PREFIX)) await rmIndexFiles(join(root, f.replace(/-(wal|shm|journal)$/, "")));
-  }
+  // Leftovers of an earlier crashed rebuild (the library lock makes us the only writer): overwritten, then removed
+  // (R874 1), since one can hold a text destroyed since.
+  const leftovers = new Set<string>();
+  for (const f of await fsp.readdir(root)) if (f.startsWith(REBUILD_PREFIX)) leftovers.add(f.replace(/-(wal|shm|journal)$/, ""));
+  for (const f of leftovers) await shredIndexFiles(join(root, f));
 
   const dest = join(root, INDEX_FILE);
   const tmp = join(root, `${REBUILD_PREFIX}${newId()}`);
   let nextDb: IndexDb | undefined;
   /** Ends the swap (R871): a destruction's re-index waiting on it then writes into the index in place. */
   let swapped: (() => void) | undefined;
+  const settle = () => {
+    if (!swapped) return; // no swap was claimed
+    if (process.env.NODE_ENV === "test") rebuildSeams.onSwapSettled?.();
+    swapped?.();
+  };
+  /** The index being replaced, open for its overwrite once the rename has put the new file in its place (R874 2). */
+  let oldFh: fsp.FileHandle | undefined;
   const running: { root: string; overtaken: boolean; swapping?: Promise<void> } = { root: resolve(root), overtaken: false };
   RUNNING_REBUILDS.set(tmp, running); // its own file: a destruction meanwhile leaves it alone (R868 3), or overtakes it (R871)
   try {
@@ -223,7 +274,7 @@ async function rebuildOnce(
     // index — which that destruction's re-index and checkpoint clear — stays. One that commits after it finds the pass
     // swapping, and its re-index waits for the swap to end (`rebuildSwapsSettled`), then writes into the new file.
     if (running.overtaken) {
-      for (const suffix of ["", "-wal", "-shm", "-journal"]) await shredPath(tmp + suffix);
+      await shredIndexFiles(tmp);
       return { ...result, overtaken: true };
     }
     running.swapping = new Promise<void>((r) => (swapped = r));
@@ -232,9 +283,21 @@ async function rebuildOnce(
     await opts.afterClose?.();
     await fsp.rm(`${dest}-wal`, { force: true });
     await fsp.rm(`${dest}-shm`, { force: true });
+    // R874 2: the index being replaced can hold a destroyed text (a staleness rebuild after a crash, the one-time
+    // repair): it is opened BEFORE the rename (which stays atomic: the old index is intact if it fails), and its whole
+    // length is overwritten through that handle once the rename has unlinked it, before the swap settles. On Windows
+    // the handle is not held (see openOldIndex).
+    oldFh = await openToOverwrite(dest);
+    if (process.env.NODE_ENV === "test" && rebuildSeams.renameFails?.()) throw new Error("simulated rename failure");
     await renameWithRetry(tmp, dest);
-    handle.reopen();
-    swapped?.();
+    const replaced = oldFh;
+    oldFh = undefined;
+    try {
+      handle.reopen();
+    } finally {
+      if (replaced) await overwriteAndClose(replaced);
+    }
+    settle();
     result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
     // A project locked during the reload holds manifest-level rows only, as a locked project does: reported as one.
     for (const e of await listProjectEntries(root).catch(() => [])) {
@@ -243,12 +306,21 @@ async function rebuildOnce(
     }
     return result;
   } catch (err) {
+    // R874 1: closing the pass's connection lets SQLite remove its -wal and -shm itself (unlinked, not overwritten):
+    // they are held open across the close and overwritten through the handles.
+    const sides: fsp.FileHandle[] = [];
+    if (nextDb?.open) for (const s of ["-wal", "-shm"]) { const fh = await openToOverwrite(tmp + s); if (fh) sides.push(fh); }
     try {
       nextDb?.close();
     } catch {
       // already closed
     }
-    await rmIndexFiles(tmp);
+    for (const fh of sides) await overwriteAndClose(fh);
+    // Whether or not the pass was overtaken: no order of an abort and a destruction leaves its bytes (R874 1).
+    await shredIndexFiles(tmp);
+    // A swap that failed before or at its rename: the old index is still in place, so it is not overwritten.
+    await oldFh?.close().catch(() => undefined);
+    oldFh = undefined;
     if (!handle.isOpen) {
       try {
         handle.reopen(); // whichever database is at library.sqlite is intact
@@ -265,7 +337,7 @@ async function rebuildOnce(
   } finally {
     RUNNING_REBUILDS.delete(tmp);
     // A failed swap: the catch above has reopened whichever index is in place; a waiting re-index may now write.
-    swapped?.();
+    settle();
   }
 }
 
