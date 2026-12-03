@@ -245,16 +245,15 @@ describe("Fieldwork", () => {
     expect(within(c).queryByRole("button", { name: "Withdraw consent of P-001" })).toBeNull();
   });
 
-  // FR-710, FR-807: the screen dates a withdrawal by the day it means (`eventDay`): in the project's time zone when one
-  // is set (the consents' read says it), else the computer's; never the UTC day of the stored instant.
+  // FR-710, FR-807, decision 37 (c) (R824): the screen dates a withdrawal by the UTC day of the stored instant and says
+  // "UTC"; neither the computer's zone nor the project's enters (an older service's answer that still names a zone is
+  // not read). At 10:30 UTC on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago.
   for (const c of [
-    { what: "a withdrawal is dated by the computer's day, not UTC's (Chicago, 20:00 local)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
-    { what: "the computer's day (Auckland, 08:00 local)", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
-    { what: "the project's day (Chicago computer, Auckland project)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
-    { what: "the computer's day at the spring change (Chicago, 01:59:57 local)", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
-    { what: "a project zone that names no zone counts as unset (Chicago)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Mars/Olympus", day: "2026-12-03" },
+    { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03 UTC" },
+    { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03 UTC" },
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-04 UTC" },
   ]) {
-    it(`FR-710: ${c.what}`, async () => {
+    it(`FR-710: ${c.what}: "Withdrawn on ${c.day}"`, async () => {
       const zone = process.env.TZ;
       process.env.TZ = c.tz;
       onTestFinished(() => {
@@ -264,7 +263,7 @@ describe("Fieldwork", () => {
       const p = id();
       db.participants.push({ id: p, code: "P-001", consentIds: [] });
       db.consents.push({ id: id(), participantId: p, scope: "audio", date: "2026-03-14", withdrawn: { at: c.at } });
-      server.use(http.get(P("/consents"), () => HttpResponse.json({ consents: db.consents, complete: true, timeZone: c.zone })));
+      server.use(http.get(P("/consents"), () => HttpResponse.json({ consents: db.consents, complete: true, ...(c.zone ? { timeZone: c.zone } : {}) })));
       render(<Fieldwork api={makeApi()} projectId={PID} />);
       const strong = await screen.findByText((_, el) => el?.tagName === "STRONG" && /^Withdrawn on /.test(el.textContent ?? ""));
       expect(strong.textContent).toBe(`Withdrawn on ${c.day}`);

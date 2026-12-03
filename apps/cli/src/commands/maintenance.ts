@@ -1,4 +1,5 @@
 import type { Command } from "commander";
+import { eventDay } from "@ao/core";
 import { rebuildIndex } from "@ao/library";
 import { EXIT, ExitError } from "../errors.js";
 import { visible } from "../output.js";
@@ -38,7 +39,8 @@ export function registerMaintenance(program: Command): void {
         async (s, out, o) => {
           const project = findProject(s.repo, o.project as string | undefined);
           const r = await s.repo.verifyAudit(project.id);
-          const altered = r.alteredAt.map((at) => at.slice(0, 10));
+          // FR-807, decision 37 (c): the UTC day, saying so; a time that cannot be read is shown as written. One line per day.
+          const altered = r.alteredAt.map((at) => (Number.isNaN(Date.parse(at)) ? at.slice(0, 10) : eventDay(at)));
           out.data({ project: project.name, ok: r.ok, events: r.events, anchored: r.anchored, alteredAt: r.alteredAt, ...(r.problem ? { problem: r.problem } : {}) });
           if (!r.ok) {
             out.line(`The audit log of "${visible(project.name)}" is NOT intact.`);

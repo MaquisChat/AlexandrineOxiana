@@ -83,8 +83,6 @@ export interface FieldCheckProps {
    * key, e.g. "issued"). Throws with a plain-language message when it was not saved.
    */
   onConfirm: (field: string, value: unknown) => Promise<void>;
-  /** The project's time zone as the source record gave it: the popover dates evidence in it (FR-807). */
-  timeZone?: string | null | undefined;
 }
 
 /**
@@ -92,7 +90,7 @@ export interface FieldCheckProps {
  * popover (Enter opens it on its keydown) are handed to it, so they count there only once released
  * (R371 a).
  */
-export function FieldCheck({ review, label, value, readOnly, onConfirm, timeZone }: FieldCheckProps) {
+export function FieldCheck({ review, label, value, readOnly, onConfirm }: FieldCheckProps) {
   const [open, setOpen] = useState(false);
   const badge = useRef<HTMLButtonElement>(null);
   const down = useRef(new Set<string>());
@@ -123,7 +121,6 @@ export function FieldCheck({ review, label, value, readOnly, onConfirm, timeZone
           readOnly={readOnly}
           onConfirm={onConfirm}
           heldAtOpen={heldAtOpen}
-          timeZone={timeZone}
           onClose={() => {
             setOpen(false);
             // After the popover is gone (its own focus restore runs first).

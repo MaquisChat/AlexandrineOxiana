@@ -462,18 +462,19 @@ describe("the project's whole review queue (Task 67)", () => {
   });
 });
 
-describe("FR-807: a field's evidence in the queue is dated in the project's time zone", () => {
-  it("a Chicago computer at 06:00 on 3 December, the project set to Pacific/Auckland: \"recorded 2026-12-04\"", async () => {
+describe("FR-807, decision 37 (c): a field's evidence in the queue is dated by the UTC day, saying so", () => {
+  it("a Pago Pago computer, the project set to Pacific/Kiritimati, evidence at 10:30 UTC on 3 December: \"recorded 2026-12-03 UTC\"", async () => {
     const zone = process.env.TZ;
-    process.env.TZ = "America/Chicago";
+    process.env.TZ = "Pacific/Pago_Pago";
     onTestFinished(() => {
       if (zone === undefined) delete process.env.TZ;
       else process.env.TZ = zone;
     });
-    const title = { ...titleReview("conflict"), evidence: [{ value: "Entry 3", from: { kind: "page-dom", label: "the web page" }, at: "2026-12-03T12:00:00.000Z" }] };
-    const { user } = setup({ ...BASE, sources: { ...BASE.sources, s3: { ...record(3, "Entry 3", [issuedReview("conflict"), title]), timeZone: "Pacific/Auckland" } } });
+    const title = { ...titleReview("conflict"), evidence: [{ value: "Entry 3", from: { kind: "page-dom", label: "the web page" }, at: "2026-12-03T10:30:00.000Z" }] };
+    // An older service's record that still names the project's zone: it is not read.
+    const { user } = setup({ ...BASE, sources: { ...BASE.sources, s3: { ...record(3, "Entry 3", [issuedReview("conflict"), title]), timeZone: "Pacific/Kiritimati" } } });
     await user.click(await screen.findByRole("button", { name: "Show Entry 3" }));
     await user.click(await screen.findByRole("button", { name: "Title: Conflict" }));
-    expect((await screen.findByRole("list", { name: "Evidence for Title" })).textContent).toContain(", recorded 2026-12-04:");
+    expect((await screen.findByRole("list", { name: "Evidence for Title" })).textContent).toContain(", recorded 2026-12-03 UTC:");
   });
 });

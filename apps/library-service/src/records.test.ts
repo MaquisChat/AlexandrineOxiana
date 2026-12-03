@@ -148,17 +148,15 @@ describe("evidence and verification on source records (Task 34a d)", () => {
     expect(Array.isArray(rechecked.json.fields)).toBe(true);
   });
 
-  it("FR-807: the source record says the project's time zone (null: none), in which the evidence popover dates a field's evidence", async () => {
+  it("FR-807, decision 37 (c): the source record carries no time zone (a field's evidence is dated in UTC, saying so)", async () => {
     const pid = await project();
     const pdf = await file("zone.pdf", await buildPdf({ title: "Coastal Fisheries and Kinship", author: "Ana Souza", lines: ["x"] }));
     const sid = (await call({ method: "POST", url: `/projects/${pid}/attach`, body: { paths: [pdf] } })).json.items[0].sourceId as string;
-    expect((await call({ url: `/projects/${pid}/sources/${sid}` })).json.timeZone).toBeNull();
     await call({ method: "PUT", url: `/projects/${pid}/time-zone`, body: { timeZone: "Pacific/Auckland" } });
-    expect((await call({ url: `/projects/${pid}/sources/${sid}` })).json.timeZone).toBe("Pacific/Auckland");
-    // The PATCH and recheck answers, which the screens read in its place, say it too.
-    expect((await call({ method: "PATCH", url: `/projects/${pid}/sources/${sid}/fields`, body: { field: "/issued", value: "2001" } })).json.timeZone).toBe("Pacific/Auckland");
-    expect((await call({ method: "PATCH", url: `/projects/${pid}/sources/${sid}`, body: { publisher: "Delta Press" } })).json.timeZone).toBe("Pacific/Auckland");
-    expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/recheck` })).json.timeZone).toBe("Pacific/Auckland");
+    expect((await call({ url: `/projects/${pid}/sources/${sid}` })).json).not.toHaveProperty("timeZone");
+    expect((await call({ method: "PATCH", url: `/projects/${pid}/sources/${sid}/fields`, body: { field: "/issued", value: "2001" } })).json).not.toHaveProperty("timeZone");
+    expect((await call({ method: "PATCH", url: `/projects/${pid}/sources/${sid}`, body: { publisher: "Delta Press" } })).json).not.toHaveProperty("timeZone");
+    expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/recheck` })).json).not.toHaveProperty("timeZone");
   });
 
   it("a linked file's absolute path never leaves the service (R132)", async () => {

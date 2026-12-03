@@ -1488,7 +1488,7 @@ function FieldsToCheck({ item, source, pointers, onConfirm, children }: { item: 
           return (
             <li key={pointer}>
               <span>{label} </span>
-              <FieldCheck review={review} label={label} value={valueAt(source.source as unknown as Record<string, unknown>, pointer)} readOnly={false} onConfirm={onConfirm} timeZone={(source as { timeZone?: string | null }).timeZone} />
+              <FieldCheck review={review} label={label} value={valueAt(source.source as unknown as Record<string, unknown>, pointer)} readOnly={false} onConfirm={onConfirm} />
             </li>
           );
         })}

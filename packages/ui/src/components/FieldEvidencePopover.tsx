@@ -84,11 +84,11 @@ export function valueText(v: unknown): string {
 }
 
 /**
- * "2026-11-02" from an ISO time, the day as the researcher reads it (FR-807, `eventDay`: the project's time zone when
- * set, else this computer's); nothing when it is not one (a lookup's evidence may have none).
+ * "2026-11-02 UTC" from an ISO time: its UTC day, saying so (FR-807, decision 37 c, `eventDay`); nothing when it is not
+ * one (a lookup's evidence may have none).
  */
-function whenText(at: string, timeZone: string | null | undefined): string | undefined {
-  return /^\d{4}-\d{2}-\d{2}T/.test(at) && !Number.isNaN(Date.parse(at)) ? eventDay(at, { timeZone: timeZone ?? undefined }, undefined) : undefined;
+function whenText(at: string): string | undefined {
+  return /^\d{4}-\d{2}-\d{2}T/.test(at) && !Number.isNaN(Date.parse(at)) ? eventDay(at) : undefined;
 }
 
 /**
@@ -122,8 +122,6 @@ export interface FieldEvidencePopoverProps {
   onClose: () => void;
   /** Keys (KeyboardEvent.key) that were down when the dialog opened: none of them counts until released. */
   heldAtOpen?: readonly string[];
-  /** The project's time zone as the source record gave it (null or absent: none set): evidence is dated in it (FR-807). */
-  timeZone?: string | null | undefined;
 }
 
 /** Enter submits from any control; Space presses a button or a value (in a text field it types). */
@@ -131,7 +129,7 @@ const acts = (e: KeyboardEvent): boolean => e.key === "Enter" || (e.key === " " 
 
 type Choice = { key: string; text: string; from: string; value: unknown };
 
-export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm, onClose, heldAtOpen = [], timeZone }: FieldEvidencePopoverProps) {
+export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm, onClose, heldAtOpen = [] }: FieldEvidencePopoverProps) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   // Keys down since before the dialog opened, and keys pressed down inside it (R371 a).
@@ -221,7 +219,7 @@ export function FieldEvidencePopover({ review, label, value, readOnly, onConfirm
         ) : (
           <ul className="ao-plain-list" aria-label={`Evidence for ${label}`}>
             {review.evidence.map((ev, i) => {
-              const when = whenText(ev.at, timeZone);
+              const when = whenText(ev.at);
               return (
                 <li key={i} className="ao-evidence__item">
                   <span className="ao-muted">From </span>

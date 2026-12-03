@@ -10,6 +10,7 @@
  * text from a log or a mark goes through UserText.
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { eventDay } from "@ao/core/dates";
 import type { AttentionMarkView, AuditCheck, AuditEvent, AuditPage, GovernanceApi, LibraryAuditPage } from "../api/governance";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { DialogShell } from "../components/ReasonDialog";
@@ -22,6 +23,9 @@ import "./GovernanceScreens.css";
 const count = (n: number) => n.toLocaleString("en-US");
 const plural = (n: number) => `${count(n)} ${n === 1 ? "event" : "events"}`;
 
+/** The day of an alteration: its UTC day, saying so (FR-807, decision 37 c); a time that cannot be read is shown as written. */
+const alteredDay = (at: string): string => (Number.isNaN(Date.parse(at)) ? at.slice(0, 10) : eventDay(at));
+
 function Verdict({ check }: { check: AuditCheck }) {
   const problems: string[] = [];
   if (check.problem?.kind === "chain-broken") {
@@ -30,7 +34,7 @@ function Verdict({ check }: { check: AuditCheck }) {
   } else if (check.problem) {
     problems.push(`The audit log does not verify: ${check.problem.detail}.`);
   }
-  for (const at of check.alteredAt) problems.push(`The audit log was found altered on ${at.slice(0, 10)} (recorded when the library was opened).`);
+  for (const at of check.alteredAt) problems.push(`The audit log was found altered on ${alteredDay(at)} (recorded when the library was opened).`);
   if (problems.length || !check.ok) {
     return (
       <div role="alert" className="ao-warning">

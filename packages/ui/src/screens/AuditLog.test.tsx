@@ -2,7 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
 import { AuditLog } from "./AuditLog";
 
@@ -137,6 +137,32 @@ describe("Audit log", () => {
     render(<AuditLog api={makeApi()} projectId={PID} />);
     await userEvent.setup().click(await screen.findByRole("button", { name: "Verify integrity" }));
     expect((await screen.findByRole("alert")).textContent).toMatch(/found altered on 2026-10-01/);
+  });
+
+  // FR-807, decision 37 (c) (R824): the day of an alteration is the UTC day and says "UTC", whatever the computer's zone
+  // (at 10:30 UTC on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago).
+  for (const tz of ["Pacific/Kiritimati", "Pacific/Pago_Pago"]) {
+    it(`FR-807: a computer in ${tz} reads "found altered on 2026-12-03 UTC"`, async () => {
+      const zone = process.env.TZ;
+      process.env.TZ = tz;
+      onTestFinished(() => {
+        if (zone === undefined) delete process.env.TZ;
+        else process.env.TZ = zone;
+      });
+      serveAudit(0);
+      server.use(http.get(url(`/projects/${PID}/audit/verify`), () => HttpResponse.json({ ok: false, events: 30, anchored: true, alteredAt: ["2026-12-03T10:30:00.000Z"] })));
+      render(<AuditLog api={makeApi()} projectId={PID} />);
+      await userEvent.setup().click(await screen.findByRole("button", { name: "Verify integrity" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("The audit log was found altered on 2026-12-03 UTC (recorded when the library was opened).");
+    });
+  }
+
+  it("FR-807: an alteration whose recorded time cannot be read is shown as written, and the screen still answers", async () => {
+    serveAudit(0);
+    server.use(http.get(url(`/projects/${PID}/audit/verify`), () => HttpResponse.json({ ok: false, events: 30, anchored: true, alteredAt: ["not a time at all"] })));
+    render(<AuditLog api={makeApi()} projectId={PID} />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Verify integrity" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("The audit log was found altered on not a time (recorded when the library was opened).");
   });
 });
 

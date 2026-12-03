@@ -802,16 +802,14 @@ describe("SourceDetail: how a file was got (F18b; R340 e)", () => {
   });
 });
 
-// FR-807: the evidence popover's "recorded <day>" is the day as the researcher reads it (`eventDay`): in the project's
-// time zone when one is set (the source record says it), else the computer's; never the UTC day of the instant.
+// FR-807, decision 37 (c) (R824): the evidence popover's "recorded <day>" is the UTC day of the instant and says "UTC";
+// neither the computer's zone nor the project's enters (an older service's record that still names a zone is not read).
+// At 10:30 UTC on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago.
 describe("FR-807: the day a field's evidence was recorded", () => {
   for (const c of [
-    { what: "a Chicago computer, evidence at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
-    { what: "an Auckland computer, evidence at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
-    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
-    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
-    // The project's day differs from both the UTC day and the computer's: the zone comes from the source record.
-    { what: "a Chicago computer at 06:00 on 3 December, the project set to Pacific/Auckland", at: "2026-12-03T12:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
+    { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03 UTC" },
+    { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03 UTC" },
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-04 UTC" },
   ]) {
     it(`${c.what}: "recorded ${c.day}"`, async () => {
       const zone = process.env.TZ;
@@ -821,7 +819,6 @@ describe("FR-807: the day a field's evidence was recorded", () => {
         else process.env.TZ = zone;
       });
       const title = { ...FIELD_TITLE_VERIFIED, evidence: [{ ...FIELD_TITLE_VERIFIED.evidence[0]!, at: c.at }] };
-      // An answer without the field (a stand-in) counts as none set.
       server.use(...sourceHandlers(withFields([title], c.zone ? { timeZone: c.zone } : {})));
       const user = userEvent.setup();
       render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);

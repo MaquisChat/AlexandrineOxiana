@@ -223,13 +223,12 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     return { total: items.length, items: items.slice(offset, offset + limit), limited: true, ...index };
   });
 
-  // FR-807: the project's time zone (null: none) comes with the record; the evidence popover dates evidence in it.
-  const record = (sf: SourceFile, projectId: string) => ({ ...sourceRecord(sf, state.roots), timeZone: state.requireSession().repo.getProject(projectId).timeZone ?? null });
+  const record = (sf: SourceFile) => sourceRecord(sf, state.roots);
 
   app.get("/projects/:id/sources/:sid", async (req) => {
     const projectId = projectParam(ctx, req);
     const sf = await sourceOf(ctx, projectId, paramsOf(req).sid ?? "");
-    return withReach(state.requireSession().lib.root, record(sf, projectId));
+    return withReach(state.requireSession().lib.root, record(sf));
   });
 
   app.patch("/projects/:id/sources/:sid", async (req) => {
@@ -246,7 +245,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     if (b.collectionIds !== undefined) patch.collectionIds = [...new Set(strArray(b, "collectionIds", { max: 1000, itemMax: 64, optional: true }))];
     if (b.tagIds !== undefined) patch.tagIds = [...new Set(strArray(b, "tagIds", { max: 1000, itemMax: 64, optional: true }))];
     // One governed change: fields and membership together (ids checked inside it, R99).
-    return record(Object.keys(patch).length ? await s.repo.updateSource(projectId, sid, patch as SourcePatch) : await s.repo.getSource(projectId, sid), projectId);
+    return record(Object.keys(patch).length ? await s.repo.updateSource(projectId, sid, patch as SourcePatch) : await s.repo.getSource(projectId, sid));
   });
 
   app.delete("/projects/:id/sources/:sid", async (req) => {
@@ -274,7 +273,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     // Read through the request type before the presence check, which would otherwise let any key compile (R184).
     const value = b.value;
     if (!("value" in b)) throw badRequest('"value" is required.');
-    return record(await confirmField(s.repo, projectId, sid, str(b, "field", 64), value), projectId);
+    return record(await confirmField(s.repo, projectId, sid, str(b, "field", 64), value));
 
   });
 
@@ -283,7 +282,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const projectId = projectParam(ctx, req);
     const sid = paramsOf(req).sid ?? "";
     await sourceOf(ctx, projectId, sid);
-    return record(await s.repo.recheckSource(projectId, sid), projectId);
+    return record(await s.repo.recheckSource(projectId, sid));
   });
 
   /**

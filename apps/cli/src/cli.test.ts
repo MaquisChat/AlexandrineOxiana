@@ -760,6 +760,29 @@ describe("import, export, secrets and maintenance", () => {
     expect(after.stdout).toMatch(/the audit log was found altered on \d{4}-\d{2}-\d{2}/u);
   }, 180_000);
 
+  // FR-807, decision 37 (c) (R824): the day of an alteration is the UTC day and says "UTC", whatever the computer's zone;
+  // one line per day as before. The alteration is recorded by a command whose clock is shifted to 10:30 UTC on
+  // 3 December (it is the 4th in Kiritimati, the 2nd in Pago Pago); the stored data field stays the raw instant.
+  it("FR-807: verify-audit says the day of an alteration in UTC, saying so, on a computer in any zone", async () => {
+    await projectWith("AuditZ", GOV_NO_LOOKUPS);
+    expect((await run(["import", papers, "--project", "AuditZ"])).code).toBe(0);
+    const d = join(lib, "Projects", "AuditZ", "audit");
+    const last = join(d, (await readdir(d)).sort().at(-1)!);
+    const lines = (await readFile(last, "utf8")).split("\n").filter(Boolean);
+    await writeFile(last, `${lines.slice(0, -2).join("\n")}\n`);
+    const shifted = { AO_CLOCK_AT: "2026-12-03T10:30:00Z", NODE_OPTIONS: `--import ${join(REPO_ROOT, "scripts/clock-shift.mjs")}` };
+    for (let i = 0; i < 2; i++) expect((await run(["list", "--project", "AuditZ"], shifted)).code).toBe(0);
+    for (const tz of ["Pacific/Kiritimati", "Pacific/Pago_Pago"]) {
+      const j = await run(["--json", "verify-audit", "--project", "AuditZ"], { TZ: tz });
+      const alteredAt = json(j).alteredAt as string[];
+      expect(alteredAt.length).toBeGreaterThanOrEqual(1);
+      for (const at of alteredAt) expect(at).toMatch(/^2026-12-03T10:3\d:\d{2}\.\d{3}Z$/u);
+      const r = await run(["verify-audit", "--project", "AuditZ"], { TZ: tz });
+      expect(r.code).toBe(1);
+      expect(r.stdout.split("\n").filter((l) => l.includes("found altered on"))).toEqual(["  the audit log was found altered on 2026-12-03 UTC."]);
+    }
+  }, 180_000);
+
   it("verify-audit on a computer without the project's anchor: UNVERIFIED, exit 0 with a warning", async () => {
     const r = await run(["verify-audit", "--project", "RefsB"], { AO_CONFIG_DIR: join(tmp, "fresh-config") });
     expect(r.code, r.stderr).toBe(0);
