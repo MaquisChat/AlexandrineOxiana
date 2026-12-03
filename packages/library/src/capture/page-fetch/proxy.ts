@@ -242,8 +242,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     const refuse = (r: Refusal): Refusal => (decide(key, r), r);
     if (target === undefined) return refuse("scheme");
     if (!ports.has(target.port)) return refuse("port");
-    // A zone id is never followed (and never looked up).
-    if (target.host.includes("%")) return refuse("private-address");
+    // A literal is checked as it is (one with a zone id is refused by the rule); anything else is looked up.
     const ips = net.isIP(target.host) !== 0 ? [target.host] : await boundedResolve(target.host);
     if (closed || client.destroyed) return "gone";
     if (ips === undefined || ips.length === 0) return refuse("unresolved");
