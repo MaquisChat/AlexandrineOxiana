@@ -4,7 +4,7 @@
  * verification in a shape the UI renders without knowing the library's internals, with no
  * absolute path in them (R132).
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
@@ -108,6 +108,29 @@ describe("transcripts as segments (Task 34a c)", () => {
     const txt = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcripts`, body: { text: "Olá. Tudo bem?", format: "txt" } });
     expect((await call({ url: `/projects/${pid}/sources/${sid}/transcripts/${txt.json.id}` })).json).toMatchObject({ timed: false, segments: [], text: "Olá. Tudo bem?" });
     expect((await call({ url: `/projects/${pid}/sources/${sid}/transcripts/01ZZZZZZZZZZZZZZZZZZZZZZZZ` })).status).toBe(404);
+  });
+});
+
+describe("FR-824: saving an edited transcript in a locked encrypted project", () => {
+  it("is refused as locked (423 PROJECT_LOCKED), as it was; nothing of the text is written", async () => {
+    const r = await call({ method: "POST", url: "/projects", body: { name: "Sealed", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "correct horse battery staple" } } });
+    expect(r.status, r.body).toBe(200);
+    const pid = r.json.project.id as string;
+    const repo = svc.state.session!.repo;
+    const sf = await repo.createSource(
+      pid,
+      { projectIds: [pid], type: "audio", title: { variants: [{ lang: "en", kind: "original", value: "Talk" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: await file("talk.mp3", Buffer.alloc(32, 1)), role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false } },
+    );
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    const saved = await call({ method: "POST", url: `/projects/${pid}/sources/${sf.source.id}/transcripts`, body: { text: "WEBVTT\n\n00:00.000 --> 00:01.000\nFR824-route-words\n", format: "vtt" } });
+    expect([saved.status, saved.json.error?.code]).toEqual([423, "PROJECT_LOCKED"]);
+    expect(saved.json).toEqual({ error: { code: "PROJECT_LOCKED", message: "This project is locked. Its passphrase is needed." } });
+    const lib = join(tmp, "Lib");
+    const names = (await readdir(lib, { recursive: true, withFileTypes: true })).filter((d) => d.isFile());
+    for (const d of names) expect((await readFile(join(d.parentPath, d.name))).includes("FR824-route-words")).toBe(false);
+    expect(names.some((d) => d.parentPath.includes("worker-edit-"))).toBe(false);
   });
 });
 
