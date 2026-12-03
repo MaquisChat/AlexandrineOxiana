@@ -13,6 +13,20 @@
 - **Parallel work.** Independent tasks run in isolated git worktrees (`.claude/worktrees/agent-*`, excluded locally via `.git/info/exclude`) on branches `claude/eager-sagan-ndp8ku-tNN`. The controller merges each branch after its review is clean, using `--no-ff`, regenerating `pnpm-lock.yaml` with `pnpm install --no-frozen-lockfile`.
 - **Integration.** After a merge, an integration step adds the service-side gaps that the UI tasks found (R111, R118).
 
+## Two weights of process (the owner's instruction of 3 December 2026; Ruling R825)
+
+**The lighter process is the default for new features.**
+- One implementer, then ONE fresh review. The coordinator checks the fix round (reads the diff, runs the tests); the reviewer does not look twice.
+- Critical and Important findings are fixed before the build. Findings about rare situations, and Minor ones, go on the list of known faults and into the owner's page.
+- One full verification per build stays.
+- Records are short: a ruling says what was decided and why in a few lines; the owner's page gets one part per build.
+
+**The full process** (a fresh adversarial review with mutations, a second look by the same reviewer, every Important finding fixed) **stays for anything that can lose or damage a library's data, expose a participant or anything of a locked project, or that touches encryption, keys, the library's lock, the audit log, or the policy engine's decisions.** Each brief says which weight applies; in doubt, the full one.
+
+**Models.** Routine work goes to Sonnet (Haiku where purely mechanical): test-only batches, wording rounds, list and document upkeep, collation, searches. Opus keeps engine work, everything under the full process, and reviews. A task that fails twice on a cheaper model is taken back or goes one model up.
+
+**Reuse.** Existing open-source tools are used where possible, licence permitting (AGPL-3.0-or-later, R218). Each design names what it reuses, and what it looked at and did not take.
+
 ## Conventions
 - **Stack.** pnpm 10 monorepo, Node 22, TypeScript strict, ESM, Vitest, dependencies pinned exactly (the rule; the root `package.json` dev tools still use `^` ranges). A Python 3.13 media worker.
 - **TDD.** Tests are written first and watched failing. Reports must state whether each test failed first.

@@ -671,7 +671,7 @@ Update after every task; commit and push.
 
 ## 10. After Phase 1 (outline only)
 
-- **Windows desktop app.** The same shell with Windows helpers and signing; Chromium's local-network-access check refuses calls from the shell's origin (`http://tauri.localhost`) to the loopback service unless the permission is granted (found by Task 43; the Windows web view is Chromium, the Mac one is not affected); path-length and reserved-name checks on a real machine; the cloud-placeholder limit recorded in ADR 0010.
+- **Windows desktop app — AFTER everything else (the owner, 3 December 2026; Ruling R825), not before Phase 2.** The same shell with Windows helpers and signing; Chromium's local-network-access check refuses calls from the shell's origin (`http://tauri.localhost`) to the loopback service unless the permission is granted (found by Task 43; the Windows web view is Chromium, the Mac one is not affected); path-length and reserved-name checks on a real machine; the cloud-placeholder limit recorded in ADR 0010.
 - **Phase 2, capture and media.** Web page snapshots and whole-site archive; optional official platform interfaces; scheduled profile monitoring; translation; speaker separation; multilingual transcript editor; cross-language search; research watches, the Research Inbox and desktop research agents.
 - **Phase 3, annotation and coding.** Highlights on PDF, EPUB, web, video and images; codebook, coding, memos, retrieval; REFI-QDA exchange. The `Anchor` and `Annotation` models already exist.
 - **Phase 4, writing integrations.** Word add-in, Obsidian plugin, Scrivener scan; quote cards, screenshots, clips.

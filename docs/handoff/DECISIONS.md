@@ -324,3 +324,19 @@ The coordinator's rulings after the whole-branch review and the owner's first tr
 | The attach of the renamed repository cannot be done in the session that built these rounds; it is not worked around | Coordinator (R795) | The session holds the repository under its old owner name |
 | Build request 22 is pushed after ONE full verification, green in every step at the first go (N23) | Coordinator (R810) | The round's rule: one full run with nothing else running tests, then the build request |
 | Nothing goes to `main` for builds 18 to 22 | Coordinator | No word from the owner, and GitHub's check cannot be read from the session |
+
+## Decisions of 3 December 2026 (the owner's answers and instructions; Rulings R824, R825)
+
+| Decision | Who | Why |
+|---|---|---|
+| Decision 37: where the app writes the day something happened, the date stays in UTC and says "UTC" | The owner (their answer (c)) | Their choice among three; (b) was built and is kept on `held/r23-d-dates` |
+| Under (c): new labels and file names carry "UTC"; dates that follow the project's zone (backup and export names, date rules) stay as they are, without a word; stored labels are not rewritten | Coordinator (R824) | The owner's option said "dates stay as they are"; a date without the word is the project's day |
+| The one-line test fix goes to `main` at once (efcf094) | The owner | Without it `main`'s check turns red on 10 December 2026 |
+| Builds 18 to 22 are judged by build 23's two runs; one merge to `main` on the owner's word then | The owner | The checks cannot be read from the session |
+| Phase 2 starts with "capture more, and on a schedule"; a design for approval first | The owner | Their choice of the first part |
+| A lighter process for new features; the full one kept for data, participants, locked projects, encryption, the lock, the audit log, policy decisions | The owner; the line between the two drawn by the coordinator (R825) | Speed: about half of the working time went into review and hardening |
+| Routine work on cheaper models | The owner | The weekly allowance |
+| The Windows app after everything else | The owner | Priority |
+| Existing open-source tools reused where possible | The owner | Speed; licence AGPL-3.0-or-later decides what fits |
+| GitHub's checks: a new session on the repository's current name, after build 23 | Coordinator (R825), for the owner to do | This session cannot attach it (R795) |
+
