@@ -15,11 +15,13 @@
 import { Worker } from "node:worker_threads";
 import type { Asset, SourceFile } from "@ao/core";
 import { markupToText } from "../extract/names.js";
+import { DERIVED_TEXT_MAX_CHARS } from "../repo/assets.js";
 import { pageTextWorkerUrl } from "../resources.js";
 
 export const PAGE_TEXT_KIND = "page-text",
   PAGE_TEXT_MIN_ARTICLE_CHARS = 500,
-  PAGE_TEXT_MAX_CHARS = 1_000_000,
+  /** The repository's limit for a derived text (Ruling R847 (5)): one constant. */
+  PAGE_TEXT_MAX_CHARS = DERIVED_TEXT_MAX_CHARS,
   PAGE_TEXT_TIMEOUT_MS = 15_000;
 /** Workers making a page's text at the same time; more wait their turn … */
 export const PAGE_TEXT_MAX_WORKERS = 2;

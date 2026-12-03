@@ -8,11 +8,19 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Asset, Project, SourceFile } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PAGE_TEXT_MAX_CHARS } from "../capture/page-text.js";
 import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../export/test-kit.js";
-import type { DerivedTextInput } from "./assets.js";
-import { MissingParentError, ProjectLockedError } from "./errors.js";
+import { DERIVED_TEXT_MAX_CHARS, type DerivedTextInput } from "./assets.js";
+import { DerivedTextRefusedError, MissingParentError, ProjectLockedError } from "./errors.js";
 import { SimulatedCrash, seams, type CrashPoint } from "./testing.js";
+
+/** Ruling R847 (7): a test can make the change's own list of taken names come back empty, as if the folder were. */
+const io = vi.hoisted(() => ({ blindNames: false }));
+vi.mock("./io.js", async (orig) => {
+  const real = await orig<typeof import("./io.js")>();
+  return { ...real, namesIn: async (dir: string) => (io.blindNames ? new Set<string>() : real.namesIn(dir)) };
+});
 
 const TEXT = "Derivedtextqz: a page's words, café and naïve.\nA second line.";
 const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
@@ -23,6 +31,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   seams.crashAt = undefined;
+  io.blindNames = false;
   await kit.close();
 });
 
@@ -117,4 +126,54 @@ describe("addDerivedText", () => {
       expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
     });
   }
+
+  describe("Ruling R847 (5): an empty text, or one longer than the limit, is refused: nothing written, no audit entry", () => {
+    it("the repository's limit is the page text's: 1,000,000 UTF-16 units", () => {
+      expect(DERIVED_TEXT_MAX_CHARS).toBe(1_000_000);
+      expect(PAGE_TEXT_MAX_CHARS).toBe(DERIVED_TEXT_MAX_CHARS);
+    });
+
+    it.each([
+      ["an empty text", "", "EMPTY"],
+      ["a text one unit longer than the limit (not cut)", "a".repeat(1_000_001), "TOO_LONG"],
+      ["a text whose emoji ends one unit past the limit", `${"a".repeat(999_999)}😀`, "TOO_LONG"],
+    ])("%s", async (_name, text, code) => {
+      const p = await makeProject(kit, OPEN_GOV, true);
+      const { sf, html } = await withHtml(p);
+      const before = (await auditEvents(kit, p)).length;
+      const err = await kit.repo.addDerivedText(p.id, sf.source.id, input(html.id, text)).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DerivedTextRefusedError);
+      expect((err as DerivedTextRefusedError).code).toBe(code);
+      expect(await textAssets(p, sf.source.id)).toEqual([]);
+      expect(await derivedFiles(p, sf)).toEqual([]);
+      expect((await auditEvents(kit, p)).length).toBe(before);
+    });
+
+    it("a text of exactly the limit is stored whole", async () => {
+      const p = await makeProject(kit, OPEN_GOV);
+      const { sf, html } = await withHtml(p);
+      const text = `${"b".repeat(999_998)}😀`;
+      const a = await kit.repo.addDerivedText(p.id, sf.source.id, input(html.id, text));
+      expect(await readFile(join(kit.lib.root, ...a.path.split("/")), "utf8")).toBe(text);
+    });
+  });
+
+  it("Ruling R847 (7): a file already at the text's name is never overwritten, and the refusal does not name the path", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const { sf, html } = await withHtml(p);
+    const first = await kit.repo.addDerivedText(p.id, sf.source.id, input(html.id));
+    const firstFile = join(kit.lib.root, ...first.path.split("/"));
+    // The change's list of taken names is blind to the first file: the same name is chosen again (the same minute).
+    io.blindNames = true;
+    const before = (await auditEvents(kit, p)).filter((e) => e.decision?.result === "allow").length;
+    const err = await kit.repo.addDerivedText(p.id, sf.source.id, input(html.id, "Secondtextqz")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toMatch(/refusing to overwrite/);
+    const folderName = sf.source.folder.slice(sf.source.folder.lastIndexOf("/") + 1);
+    for (const x of [first.path, folderName, "derived/", first.path.slice(first.path.lastIndexOf("/") + 1)]) expect(message, x).not.toContain(x);
+    expect(await readFile(firstFile, "utf8")).toBe(TEXT);
+    expect(await textAssets(p, sf.source.id)).toEqual([first]);
+    expect((await auditEvents(kit, p)).filter((e) => e.decision?.result === "allow").length).toBe(before);
+  });
 });

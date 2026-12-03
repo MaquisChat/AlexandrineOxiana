@@ -23,6 +23,7 @@ export {
   LibraryClosedError,
   CloseInsideChangeError,
   DestroyedParentError,
+  DerivedTextRefusedError,
   FieldworkInUseError,
   ReviewEntryDecidedError,
   MissingParentError,

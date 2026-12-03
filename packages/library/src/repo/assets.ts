@@ -16,7 +16,7 @@ import {
   type Provenance,
   type SourceFile,
 } from "@ao/core";
-import { DestroyedParentError, MissingParentError, ProxyRecordRefusedError } from "./errors.js";
+import { DerivedTextRefusedError, DestroyedParentError, MissingParentError, ProxyRecordRefusedError } from "./errors.js";
 import { foldName, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type MutateRequest, type Tx } from "./mutate.js";
 import { fileMode, readSourceFile, storeRequest, writeSourceFile } from "./sources.js";
@@ -35,6 +35,9 @@ export interface DerivedAssetInput {
   fromEncrypted?: boolean;
   metadata?: Asset["metadata"];
 }
+
+/** Ruling R847 (5): the longest derived text `addDerivedText` stores, in UTF-16 units (PAGE_TEXT_MAX_CHARS is this). */
+export const DERIVED_TEXT_MAX_CHARS = 1_000_000;
 
 /**
  * A derived text made in memory (stage 2: a saved page's text, kind `page-text`), stored as plain UTF-8 `.txt`. Its
@@ -87,6 +90,9 @@ export async function addDerivedAsset(
  * key in an encrypted project, and the recorded hash is that of the plain UTF-8 bytes.
  */
 export async function addDerivedText(core: RepoCore, projectId: string, sourceId: string, input: DerivedTextInput): Promise<Asset> {
+  // Ruling R847 (5): refused before the change begins — nothing written, no audit entry; a long text is not cut here.
+  if (input.text.length === 0) throw new DerivedTextRefusedError("EMPTY");
+  if (input.text.length > DERIVED_TEXT_MAX_CHARS) throw new DerivedTextRefusedError("TOO_LONG");
   return (await deriveAssets(core, projectId, sourceId, [{ ...input, ext: "txt" }], {}))[0]!;
 }
 
@@ -169,7 +175,8 @@ async function deriveAssets(
         if ("text" in input) {
           // A text made in memory: written by the change, sealed in an encrypted project (never a plain temporary file).
           const plain = Buffer.from(input.text, "utf8");
-          if (await tx.exists(rel)) throw new Error(`refusing to overwrite ${rel}`);
+          // Ruling R847 (7): the path is not in the message (it holds the source's folder name).
+          if (await tx.exists(rel)) throw new Error("refusing to overwrite an existing derived file");
           await tx.writeFile(rel, plain, { encrypt: tx.encrypted, mode: fileMode(core, st, identifiable) });
           sha256 = createHash("sha256").update(plain).digest("hex");
           bytes = plain.length;
