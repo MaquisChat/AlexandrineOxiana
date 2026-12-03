@@ -543,9 +543,24 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await second).toBeInstanceOf(ProjectLockedError);
     expect(worker.jobs[1]!.cancelAsks).toBe(1);
     await repo.unlockProject(pid, "pw");
+    // The caller aborts its own signal right after the lock, in the same turn (as the service ends a capture at a lock):
+    // its abort is honoured as before (CANCELLED, not run again), and the worker is still asked only once.
+    const own3 = new AbortController();
+    const third = client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "o3", "transcript"), params: {}, signal: own3.signal, finish: async () => {} }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[2]?.polls ?? 0) > 0);
+    const locking = repo.lockProject(pid);
+    own3.abort();
+    await locking;
+    expect(await plainFiles()).toEqual([]);
+    const e3 = await third;
+    expect(e3).toBeInstanceOf(WorkerJobError);
+    expect((e3 as WorkerJobError).code).toBe("CANCELLED");
+    expect(worker.jobs[2]!.cancelAsks).toBe(1);
+    await repo.unlockProject(pid, "pw");
     expect((await journal(pid, folder)).map((j) => [j.status, j.error, j.kept])).toEqual([
       ["cancelled", "CANCELLED", false],
       ["cancelled", "PROJECT_LOCKED", true],
+      ["cancelled", "CANCELLED", false],
     ]);
   });
 
@@ -594,6 +609,34 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await plainFiles()).toEqual([]);
     expect(await workDirs()).toEqual([]);
     expect(worker.jobs[0]!.cancelAsks).toBe(0); // the worker had already ended the job
+    await repo.unlockProject(pid, "pw");
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+  });
+
+  it("10b. a lock that lands as the worker reports the job ended, before anything is published: nothing published, nothing plain, cancelled-locked", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeOcr);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    let atLock: Array<{ path: string; mode: string }> | undefined;
+    const err = await client
+      .submit(pid, {
+        type: "pdf.ocr", input, inputEncrypted: true, output: join(files, "ocr", "ocr.pdf"), params: {},
+        // The worker's last answer ("done", progress 1) is the moment: the job has ended, nothing is published yet.
+        onProgress: (p) => {
+          if (p === 1 && repo.isUnlocked(pid)) {
+            repo.lockProject(pid);
+            void plainFiles().then((f) => (atLock = f));
+          }
+        },
+      })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    await until(() => atLock !== undefined);
+    expect(atLock).toEqual([]);
+    expect(await walk(join(files, "ocr"))).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await workDirs()).toEqual([]);
     await repo.unlockProject(pid, "pw");
     expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
   });

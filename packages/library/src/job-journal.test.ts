@@ -400,8 +400,8 @@ describe("R142: a lock while a job runs", () => {
   const journalOf = async (project: { id: string; folder: string }) =>
     readJobJournal(lib.root, project.folder, project.id, projectDataKey(repo, project.id));
 
-  it("a lock while the job runs: it finishes with the key it captured, is recorded done once, and never runs again", async () => {
-    const { project, key, input } = await encryptedJob();
+  it("a lock while the job runs (FR-825; it no longer finishes on the key it captured): it ends at once, nothing is published, its key is dropped, it is recorded cancelled-locked and runs once at the unlock", async () => {
+    const { project, input } = await encryptedJob();
     const w = await stubWorker(
       async (job) => {
         await mkdir(dirname(job.body.output), { recursive: true });
@@ -413,25 +413,28 @@ describe("R142: a lock while a job runs", () => {
     const c = client(w);
     let heldWhileRunning = -1;
     const output = join(files, "out", "p.jpg");
-    const r = await c.submit(project.id, {
-      type: "image.proxy", input, inputEncrypted: true, output, params: {},
-      onProgress: () => {
-        if (heldWhileRunning === -1) heldWhileRunning = c.heldKeys;
-        if (repo.isUnlocked(project.id)) repo.lockProject(project.id);
-      },
-    });
+    const err = await c
+      .submit(project.id, {
+        type: "image.proxy", input, inputEncrypted: true, output, params: {},
+        onProgress: () => {
+          if (heldWhileRunning === -1) heldWhileRunning = c.heldKeys;
+          if (repo.isUnlocked(project.id)) repo.lockProject(project.id);
+        },
+      })
+      .catch((e: unknown) => e);
+    expect((err as Error).name).toBe("ProjectLockedError");
     expect(repo.isUnlocked(project.id)).toBe(false);
     expect(heldWhileRunning).toBe(1);
     expect(c.heldKeys).toBe(0); // dropped when the job ended
-    // the real result, published once, readable with the project key
-    expect(r.encrypted).toBe(true);
-    const { decryptBytes } = await import("./repo/io.js");
-    expect((await decryptBytes((id) => (id === key.keyId ? key.key : undefined), await readFile(output))).toString("utf8")).toBe("jpeg");
-    expect(jobRows().map((x) => x.status)).toEqual(["done"]);
-    // no second run, neither at the next launch nor after unlock
+    expect(w.requests).toContain("POST /jobs/j1/cancel");
+    // nothing published
+    await expect(readFile(output)).rejects.toThrow();
+    expect(jobRows().map((x) => [x.status, x.payload_json])).toEqual([["cancelled", '{"error":"PROJECT_LOCKED"}']]);
+    // still locked: nothing runs at a launch; after the unlock it runs once, then never again
     const later = client(await okWorker());
     expect(await later.resumePending()).toEqual([]);
     await repo.unlockProject(project.id, "pw");
+    expect((await later.resumePending(project.id)).map((x) => x.error)).toEqual([undefined]);
     expect(await later.resumePending(project.id)).toEqual([]);
     expect(await later.resumePending()).toEqual([]);
     expect(w.jobs.size).toBe(1);

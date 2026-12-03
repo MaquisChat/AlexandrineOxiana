@@ -674,8 +674,6 @@ export class WorkerClient {
             throw err;
           }
         }
-        // FR-825: a job without a finish step hands its outputs to its caller to store: none after the lock.
-        if (!job.finish && lockedNow()) await unpublish();
         await this.transition(id, "done", undefined, false, false);
         return result;
       });
