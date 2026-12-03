@@ -5,7 +5,7 @@
  */
 import Database from "better-sqlite3";
 import { readFileSync, readdirSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
@@ -313,6 +313,20 @@ describe("FR-833 (R863 6): an unlocked encrypted project", () => {
     await destroyRaw(kit.repo, p.id, [o2!.id], "tester", { includeDerived: true });
     expect(found("skelvorn", p.id)).toEqual([]);
     expect(found("brantlewick", p.id)).toEqual([sf.source.id]);
+  });
+
+  it("R863 3: a remaining sealed text that cannot be opened does not carry the destroyed words along", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p, 2);
+    const [o1, o2] = sf.assets;
+    const keep = await derived(p, sf, "ocr-text", "txt", "older brantlewick page", o1!.id, "2026-11-10T09:00:00.000Z");
+    await derived(p, sf, "ocr-text", "txt", "newest skelvorn page", o2!.id, "2026-11-10T10:00:00.000Z");
+    expect(keep.encrypted).toBe(true);
+    await writeFile(abs(keep.path), "not a sealed file");
+    await destroyRaw(kit.repo, p.id, [o2!.id], "tester", { includeDerived: true });
+    expect(found("skelvorn", p.id)).toEqual([]);
+    expect(found("brantlewick", p.id)).toEqual([]);
+    expect(found("harbour", p.id)).toEqual([sf.source.id]);
   });
 });
 
