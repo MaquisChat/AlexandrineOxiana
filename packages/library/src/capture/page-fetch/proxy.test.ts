@@ -1096,12 +1096,14 @@ describe("a stranger's answer cannot make the proxy throw (C1)", () => {
       "/ctl": "HTTP/1.1 200 O\x01K\r\nContent-Length: 2\r\n\r\nhi",
       "/del": "HTTP/1.1 200 O\x7fK\r\nContent-Length: 2\r\n\r\nhi",
       "/latin": "HTTP/1.1 200 O\xe9K\r\nContent-Length: 2\r\n\r\nhi",
+      // Found by the fuzz: Node's outgoing side throws on a Trailer header with a length-framed answer.
+      "/trailer": "HTTP/1.1 200 OK\r\nTrailer: X-Sum\r\nContent-Length: 2\r\n\r\nhi",
       "/good": "HTTP/1.1 200 Fine\r\nContent-Length: 2\r\n\r\nhi",
     };
     const up = await rawUpstream((path) => answers[path] ?? "");
     const r = table({ "site.example": ["127.0.0.1"] });
     const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
-    for (const path of ["/099", "/000", "/ctl", "/del", "/latin"]) {
+    for (const path of ["/099", "/000", "/ctl", "/del", "/latin", "/trailer"]) {
       expect(await get(p, `http://site.example:${up.port}${path}`), path).toBe(FIXED_502);
     }
     const good = await get(p, `http://site.example:${up.port}/good`);
