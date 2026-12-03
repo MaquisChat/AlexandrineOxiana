@@ -29,6 +29,8 @@ interface RunningJob extends JobInputRef {
   readonly stop: AbortController;
   /** Settles once the job's run has ended (its promise settled). */
   readonly done: Promise<void>;
+  /** The job's run has ended. */
+  left: boolean;
   /** The folder the job set aside when the destruction cut it (shredded by the destruction). */
   aside?: string;
   /** Told how the destruction that ended it went. */
@@ -82,7 +84,7 @@ export function enterJob(j: JobInputRef): JobHandle | null {
   if (beingDestroyed(j)) return null;
   let leave!: () => void;
   const done = new Promise<void>((r) => (leave = r));
-  const entry: RunningJob = { ...j, stop: new AbortController(), done };
+  const entry: RunningJob = { ...j, stop: new AbortController(), done, left: false };
   running.add(entry);
   return {
     signal: entry.stop.signal,
@@ -93,6 +95,7 @@ export function enterJob(j: JobInputRef): JobHandle | null {
       entry.after = fn;
     },
     leave: () => {
+      entry.left = true;
       running.delete(entry);
       leave();
     },
@@ -155,10 +158,20 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
 
 /**
  * The destruction has returned: each job it ended is told how it went (after a change that went through, before new
- * jobs are let in again; after a failure, once they are), each waited for at most `boundMs`.
+ * jobs are let in again; after a failure, once they are). A job that has ended is told now (its journal write waited for
+ * at most `boundMs`); one still in a step that does not end at a stop (its finish step) is told when it ends, without
+ * the destruction waiting for it.
  */
 export async function endDestruction(d: Destruction, destroyed: boolean, boundMs: number): Promise<void> {
-  const tell = () => Promise.all(d.ended.map((j) => within(j.done.then(() => j.after?.(destroyed)), boundMs)));
+  const told = (j: RunningJob) => Promise.resolve(j.after?.(destroyed)).catch(() => {});
+  const tell = () =>
+    Promise.all(
+      d.ended.map((j) => {
+        if (j.left) return within(told(j), boundMs);
+        void j.done.then(() => told(j));
+        return undefined;
+      }),
+    );
   if (destroyed) await tell();
   destructions.delete(d);
   if (!destroyed) await tell();

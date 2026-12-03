@@ -18,7 +18,7 @@ import { existsSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { link, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, type Kit } from "./export/test-kit.js";
 import { shredSeams } from "./fs/shred.js";
@@ -35,6 +35,7 @@ import {
   JobEndedByDestructionError,
   LOCK_CANCEL_BOUND_MS,
   WorkerClient,
+  WorkerJobError,
   type JobResult,
   type WorkerJob,
 } from "./worker-client.js";
@@ -728,5 +729,57 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     await until(() => worker.jobs.length === 2 && worker.jobs[1]!.polls > 0);
     worker.jobs[1]!.released = true;
     expect((await ran).map((o) => ({ id: o.id, ok: o.result !== undefined }))).toEqual([{ id: t.id, ok: true }]);
+  });
+  it("12. a PLAIN project whose caller's own cancel the worker never answers (it waits for ever, as before FR-834): the destruction still ends the job within the bound, with no second cancel", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "never");
+    const { c } = client(worker);
+    const ac = new AbortController();
+    const t = track(c, p, fileJob(original, "pdf.ocr", { signal: ac.signal }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort();
+    await until(() => worker.jobs[0]!.cancelAsks === 1);
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS - 200);
+    expect(t.settled()).toBe(true);
+    const err = await t.run;
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await plainInTmp()).toEqual([]);
+  });
+
+  it("13. a job held in its finish step (not bounded by the worker): the destruction waits no longer than the bound for it; its folder (the published transcript) is destroyed all the same", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let inFinish = false;
+    const id = randomUUID();
+    const t = track(c, p, { ...fileJob(original, "audio.transcribe"), id, output: join(tmpDir(), `worker-${id}`, "transcript"), finish: async () => {
+      inFinish = true;
+      await held;
+    } });
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    worker.jobs[0]!.released = true;
+    await until(() => inFinish);
+    const links = await linksTo(join(tmpDir(), `worker-${id}`));
+    expect(links.length).toBeGreaterThan(0);
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS - 200);
+    expect((await overwritten(links)).every(Boolean)).toBe(true);
+    expect(await plainInTmp()).toEqual([]);
+    release();
+    await t.run;
   });
 });
