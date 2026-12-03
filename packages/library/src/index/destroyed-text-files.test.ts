@@ -224,6 +224,36 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
     expect((await rawIndexBytes()).includes("swapwaitqz")).toBe(false);
   });
 
+  it("searches in a loop across a forced rebuild's swap never read the overwritten old file: never an empty answer for a live word, never an error but the closed connection's (as at d2ddc76)", async () => {
+    const { sf } = await setUp("searchloopqz");
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    const links = await linkOut([INDEX_FILE], "loop");
+    const outcomes: string[] = [];
+    let running = true;
+    const loop = (async () => {
+      while (running) {
+        try {
+          const ids = found("searchloopqz");
+          outcomes.push(ids.length === 1 && ids[0] === sf.source.id ? "found" : `wrong:${JSON.stringify(ids)}`);
+        } catch (err) {
+          outcomes.push(`error:${(err as Error).message}`);
+        }
+        await new Promise((r) => setImmediate(r));
+      }
+    })();
+    try {
+      await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true });
+    } finally {
+      running = false;
+      await loop;
+    }
+    allZeros(links);
+    expect(outcomes.length).toBeGreaterThan(2);
+    const other = [...new Set(outcomes)].filter((o) => o !== "found" && o !== "error:The database connection is not open");
+    expect(other).toEqual([]);
+    expect(outcomes.at(-1)).toBe("found");
+  });
+
   it("the old index cannot be opened for its overwrite: the rebuild still succeeds and the new index is in place", async () => {
     const { sf } = await setUp("cannotopenqz");
     const dest = join(kit.lib.root, INDEX_FILE);
