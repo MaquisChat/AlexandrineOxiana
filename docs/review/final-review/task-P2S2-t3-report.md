@@ -68,3 +68,59 @@ None.
 ## Found beside the brief
 
 - An encrypted project's original and derived FILE names carry the folder's stem (`2026-11-10 Lima - A page about … .html.enc`) in `manifest.json`; with this task the declared title (instead of the address) reaches that stem. That is Ruling R32's accepted cost (readable short titles in an encrypted project's names unless names are pseudonymized), not new by this task, but now a page's declared title, not only its address, is what shows there.
+
+## Fix round (Ruling R877)
+
+Head **dac0c74** (one commit on top of 9ebeedd; not pushed). `git status --short` is empty.
+
+### 1. C1: a declared value never makes the capture fail
+- `capture/browser-capture.ts:153-176` (`pageDeclared`): a declared value is kept, and gets evidence, only if the source model's own check of its field accepts it. One the model refuses is dropped together with its evidence, and the page is saved as before. The checks, field by field:
+  - **date**: `EdtfLite.safeParse` (`core/model/text.ts:46-61`), as the import does (`import/resolve.ts:639`). This is the only model check that can refuse a value the reader gives: `names.ts` `ymd` accepts day 1–31 in any month.
+  - **title, site**: `MultiText` (the `value` is a free `z.string()`). They cannot be refused today; checked anyway.
+  - **creators**: `Creator.array()` (free-string fields, role "author"). They cannot be refused today; checked anyway.
+  - The checks on title, site and creators make sure that if the model is tightened later, a value is dropped instead of the page being refused.
+- New tests in `browser-capture-details.test.ts:271-345`:
+  - `2019-02-30`, `2021-04-31` and `2019/02/29` each give a saved source (HTML and screenshot stored) with no `issued` and no `/issued` evidence.
+  - With the extension's `postedAt`, its day stays and the only `/issued` evidence is the extension's (M7).
+  - `2020/02/29` is kept.
+  - 300 seeded random pages (mulberry32; six parts of 50): titles, 0–3 authors, dates and sites made of control characters, lone surrogates, very long, empty, only spaces, and digits and punctuation in date shapes. Every page is created, nothing throws, nothing is logged, and every stored `issued` passes `EdtfLite`. Each piece of evidence's value equals the stored value, and every title and quote is at most 500 units.
+- All of these failed first: the dates and five of the six fuzz parts threw ZodError, and M7 had the bad date's evidence.
+- **Found beside the fix (not this task's code; not fixed):** the page cleaner refuses some of the random pages. parse5 8.0.1, inside `stripHtml`, throws `RangeError: Invalid code point 1114112` on two lone LOW surrogates in a row in an attribute value (`"\uDC00\uDC00"`, `"\uDFFF\uDC00"`, …). The page is then saved with its screenshot only and the existing generic note ("The page's HTML could not be processed, so only its screenshot was kept."), as before this task. The fuzz test accepts such a page only if `stripHtmlSnapshot` itself rejects the same HTML. Each part must still keep the HTML of at least 25 pages and take some declared values. A page with no screenshot would then be refused, also as before. This needs its own small item for the cleaner (for example, replace lone surrogates before parsing).
+- The extension's own `postedAt` with an impossible day (pre-existing, review C1's last sentence) was not changed. The ruling did not ask for it.
+
+### 2. R875: a declared title and site are cut at 500
+- `browser-capture.ts:128, 158-159`: `cutUnits(x.title|x.site, DECLARED_TEXT_CHARS = 500)`. This applies in the capture only; `extractHtmlString` and the import are unchanged. The evidence's value is the cut value, which is also what is stored.
+- The existing test was changed: "a title of 10,000 characters…" is now "a title and a site of 10,000 characters: each cut at 500 (R875), …" (`browser-capture-details.test.ts:200-214`).
+  - The old lines `expect(titleOf(sf)).toBe(imported); expect(titleOf(sf)).toHaveLength(10_000);` and `expect(t!.value).toBe(imported)` now expect `imported.slice(0, 500)`.
+  - A 10,000-character site was added: container, evidence value and quote are all 500.
+  - The test still asserts that the reader gives the whole 10,000.
+- New test (`:216-222`): a title and a site cut at 500 never end in half a surrogate pair.
+
+### 3. I1: accepted under Ruling R32; the sealed test is extended
+- `browser-capture-details.test.ts:352-415`. The page now declares the rare words `Qzxsurnamevk` (first author's surname) and `Qzxsecondvk` (second author's name), plus the date 1987-06-05.
+- Premise: the title word, the surname and the date are in the folder's stem; the second author's name is not.
+- With the folder and the stem masked, no file and no index file holds any of the five values.
+- With no masking at all, the site and the second author's name are in no file, index files included.
+- The surname and the date appear in the clear only in `manifest.json` or `library.sqlite*` (the index's folder column).
+- No product change.
+
+### 4. M1: the merge test runs the merge's evidence branch
+- The merge test (`:169-185`) now sends `extracted: { caption }`. It asserts that the source's earlier evidence is unchanged and that exactly one piece of evidence is added: `/title`, from the extension (browser-extension). It still asserts no page-declared evidence. The old line `expect(sf.fieldEvidence).toEqual(post.fieldEvidence)` was replaced by these two assertions.
+
+### Mutations (each alone, restored with `git checkout --`)
+| # | mutation | result |
+|---|---|---|
+| 1 | declared date taken without `EdtfLite` (`issued = x.issued`) | KILLED: 10 tests (3 dates, M7, 6 fuzz parts) |
+| 2 | title not cut (`title = x.title`) | KILLED: 7 tests (both cut tests, 5 fuzz parts) |
+| 3 | site not cut (`site = x.site`) | KILLED: 2 tests (both cut tests) |
+| 1a | the page's declared evidence added inside the merge's `if (evidence.length)` | KILLED: the merge test |
+
+### Runs (each alone, foreground, `nice -n 10`)
+- `src/capture/browser-capture-details.test.ts` ×3: 28 passed (28) each time (about 91–103 s; the fuzz test takes most of it).
+- `src/extract/html.test.ts`: 5 passed (5).
+- `src/capture/browser-capture-text.test.ts`: 16 passed (16), unedited.
+- `src/capture/browser-capture-sealed.test.ts`: 16 passed (16), unedited.
+- `pnpm --filter @ao/library typecheck`: exit 0.
+- `git status --short`: empty.
+
+Not built (as ruled): M2 to M6.
