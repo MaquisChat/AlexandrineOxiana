@@ -3029,3 +3029,11 @@ The review is `docs/review/final-review/task-FR821-review.md` (range a7bc58a..f5
 1. **The full process is complete:** built with tests seen failing first; one adversarial review of both (0 Critical, 0 Important, 5 Minor; the product code held); a test-only fix round (0c8d831); a second look by a fresh reviewer: READY (`docs/review/final-review/task-FR821-second-look.md`). The four mutations the fix round was to close are killed (9, 2, 5 and 3 tests fail); no assertion was weakened; both suites steady three times of three.
 2. **Left, listed under FR-821:** the page test's HTML is ASCII only (a wrong encoding at the sealing would keep the page sealed but corrupt it, uncaught), and no test asserts the temporary files' mode. Closed when the branches for the build after 23 are joined. The ruled survivors (an empty folder before a locked project is refused; a plain write overwritten before any seam) stay.
 3. **Not in a build yet.** The branch is `r23-join` plus four commits; it joins FR-825's mend for the build after 23.
+
+2026-12-03 13:15 UTC — **Ruling R843 — stage 2 starts with its Task 2 (a saved page's text for new captures), on the join branch `p2s2-join` (0c8d831), before the owner's answers A to E.**
+
+1. **Why now:** Task 2 adds no sentence a person reads, and its Task 0 (FR-821) is accepted and on the base. The other two agents (stage 1 Task 3's fixer, FR-825's mend) leave one place free.
+2. **Open point A is NOT answered.** Task 2 is built with the narrower answer (a) (text only for web pages saved with the extension; none for a social post's page) in ONE predicate, so that (b) is a change of that function and one test. Nothing of stage 2 goes into a build before the owner has answered A to E; building (a) first decides nothing for them.
+3. **FULL process** (a new stored text kind in encrypted projects and their index; the parsing of strangers' pages): after the builder, a fresh adversarial review, a fixer, a second look.
+4. **Dependencies** as the plan rules (R833): `@mozilla/readability` 0.6.0 (Apache-2.0) and `jsdom` 27.4.0 (MIT), pinned exactly; the lockfile may move no other package.
+5. Worktree `p2s2-t2`, branch `p2s2-t2-page-text`; briefs `p2s2-common.md` and `task-P2S2-t2-brief.md` (copies in `docs/review/final-review/`).
