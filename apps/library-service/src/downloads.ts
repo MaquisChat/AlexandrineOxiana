@@ -52,6 +52,7 @@ import {
   RUN_NOT_RUNNING_TEXT,
   type CaptureEstimate,
   type CaptureQueueProgressEvent,
+  type CaptureStartedBy,
   type DownloadProblemsResponse,
   type DownloadRunState,
   type DownloadRunSummary,
@@ -89,6 +90,27 @@ interface Held {
   /** Resolves when the run is no longer held (it ended, or it never began: an early exit). */
   settled: Promise<void>;
   settle: () => void;
+}
+
+/**
+ * How a run started by `start` ended, told once from its registered work's `finally` (stage 1, T3: a scheduled check
+ * records its outcome from it). `state` is the run's last state as the library reported it (undefined when it never
+ * reported one); `report` the capture's report, if one came; `cut` true when a lock or a close cut it (then nothing of
+ * it may be recorded); `errorCode` the report's code, or the code of what the run threw.
+ */
+export interface RunEnd {
+  runId: string;
+  state: DownloadRunState | undefined;
+  report?: ProfileCaptureReport;
+  cut: boolean;
+  errorCode?: string;
+}
+
+/** A failure's code (a plain upper-case word), when it carries one. */
+function codeOf(err: unknown): string | undefined {
+  if (err instanceof WorkerUnavailableError) return "WORKER_UNAVAILABLE";
+  const code = (err as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" && /^[A-Z][A-Z_]{0,63}$/.test(code) ? code : undefined;
 }
 
 /** The journal states of a run that is going on (a continuation goes on only from one of them, R687). */
@@ -142,6 +164,12 @@ export class DownloadRunner {
   /** Downloading, waiting, or waiting its turn in this service. */
   held(runId: string): boolean {
     return this.runs.has(runId);
+  }
+
+  /** Any run of the project held here: downloading, waiting, waiting its turn or being resumed. */
+  heldIn(projectId: string): boolean {
+    for (const h of this.runs.values()) if (h.projectId === projectId) return true;
+    return false;
   }
 
   /** A run downloading or waiting in any project (one only waiting its turn does not count). */
@@ -240,6 +268,7 @@ export class DownloadRunner {
     h: Held,
     body: (ctl: RunControl) => Promise<DownloadRunSummary>,
     answerWhen: (run: DownloadRunSummary) => boolean,
+    onEnd?: (end: RunEnd) => void,
   ): Promise<DownloadRunSummary> {
     const { state } = this;
     const pid = h.projectId;
@@ -311,6 +340,16 @@ export class DownloadRunner {
       } finally {
         this.forget(h);
         h.settle();
+        // Told once, whatever ended it (a throw from the teller is not the run's own failure).
+        if (onEnd) {
+          const report = h.cancelled ? undefined : h.report;
+          const errorCode = report?.errorCode ?? (ended ? undefined : codeOf(failure));
+          try {
+            onEnd({ runId: h.runId, state: h.state, ...(report ? { report } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}) });
+          } catch {
+            // nothing more of it
+          }
+        }
       }
       // Halted by a move between videos. While the move still stops work, what comes next is decided when the
       // library it belongs to is open again (refused: the same library; moved: the new one). A move already rolled
@@ -454,13 +493,17 @@ export class DownloadRunner {
     }
   }
 
-  async start(s: Session, projectId: string, url: string, opts: RunOptions): Promise<DownloadRunSummary> {
+  /**
+   * Starts a run of `url`. `how.startedBy` is what the Capture screen's queue says started it (default the desktop app;
+   * "schedule" only from the scheduled checks, profile-checks.ts); `how.onEnd` is told once when the run has ended.
+   */
+  async start(s: Session, projectId: string, url: string, opts: RunOptions, how?: { startedBy?: CaptureStartedBy; onEnd?: (end: RunEnd) => void }): Promise<DownloadRunSummary> {
     const key = addressKey(url);
     // Checked and recorded with nothing awaited in between.
     if (this.addressHeld(projectId, key)) throw runningConflict();
     const runId = randomUUID();
     const { h } = this.register(projectId, runId, key, true);
-    this.state.captureQueues.startProfile(runId, projectId, url, "desktop");
+    this.state.captureQueues.startProfile(runId, projectId, url, how?.startedBy ?? "desktop");
     this.state.profileRunStarted(runId, projectId);
     return this.launch(
       s,
@@ -477,6 +520,7 @@ export class DownloadRunner {
         return runs.start(projectId, runId, url, opts, ctl);
       },
       () => true,
+      how?.onEnd,
     );
   }
 
