@@ -1,0 +1,110 @@
+{
+ "id": "build24",
+ "title": "What build 24 changed: locking, destroying and saved pages",
+ "intro": "Build 24 changed what happens when you lock a project, when you destroy a source, and while a saved page is being stored. Please use a test project, not real data. To see the library's hidden temporary folder, open the library's folder in Finder and press Command-Shift-Period. These five cards need the Mac build of build 24.",
+ "checks": [
+  {
+   "id": "b24-1",
+   "title": "Lock an encrypted project during a transcription",
+   "why": "A lock used to leave the recording's unsealed working copy in the temporary folder while the job went on.",
+   "steps": [
+    "Make an encrypted test project and add a recording of a few minutes.",
+    "Start the transcription and wait a few seconds.",
+    "Lock the project and note how long the lock takes to answer.",
+    "Look in the library's hidden temporary folder (Command-Shift-Period in Finder).",
+    "Unlock the project and wait for the transcription."
+   ],
+   "expect": "The lock answers within a couple of seconds. The temporary folder holds no folder with your recording or text inside (an empty file named like a work folder may remain). While the project is locked, the job shows \"The project was locked before the transcription could finish, so nothing was saved. It runs again when the project is unlocked.\" After you unlock, the transcription starts again and gives a transcript. Wrong would be: a folder holding the recording or a transcript after the lock; a transcript stored while the project is still locked; a lock that hangs.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 7
+  },
+  {
+   "id": "b24-2",
+   "title": "Lock during a scan reading or a video's viewing copy",
+   "why": "A lock used to leave a scan reading or a viewing copy running, with its unsealed working copy left behind.",
+   "steps": [
+    "Make an encrypted test project and add a scanned PDF, or a video.",
+    "Start the scan reading (OCR) of the PDF, or the viewing copy of the video.",
+    "Wait a few seconds, then lock the project.",
+    "Look in the library's hidden temporary folder (Command-Shift-Period in Finder).",
+    "Unlock the project and wait."
+   ],
+   "expect": "The lock answers within a couple of seconds. The temporary folder holds no folder with your file or its text inside (an empty file named like a work folder may remain). After you unlock, the scan reading or the viewing copy comes back the way it did before. Wrong would be: a folder holding your file or its text after the lock; a result stored while the project is still locked; a lock that hangs.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 7
+  },
+  {
+   "id": "b24-3",
+   "title": "Destroy a source with derived files, then search for its word",
+   "why": "After a destruction, search used to go on finding the source by the words of its destroyed text.",
+   "steps": [
+    "Make a source with a text that only it contains: a scan that was OCR'd, or a transcribed recording with a rare word.",
+    "If the library existed before build 24, open it once and wait a minute or two for the one-time rebuild.",
+    "Search for the rare word and check that the source is found.",
+    "Destroy the source \"with derived files\".",
+    "Search for the same word again."
+   ],
+   "expect": "Before the destruction, the source is found by the word. After it, search no longer finds the source. Wrong would be: the source is still found by the word after the destruction (more than a few minutes after the first opening).",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 8
+  },
+  {
+   "id": "b24-4",
+   "title": "Read the certificate of that destruction",
+   "why": "A destruction could miss a derived file stored at the same moment, and the certificate did not name it.",
+   "steps": [
+    "Use the destruction from the previous card, or make a new one the same way.",
+    "Open the project's Governance screen and find the list \"Destruction certificates\".",
+    "Open the newest certificate and read which files it names as destroyed.",
+    "Look for the source's derived text (the OCR text or the transcript)."
+   ],
+   "expect": "The certificate names the derived text (OCR or transcript) as destroyed. Wrong would be: a text file of the source that the certificate does not name.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 3
+  },
+  {
+   "id": "b24-5",
+   "title": "Save a page with a video post into an encrypted project",
+   "why": "A saved page used to lie unsealed in the temporary folder, readable, while it was being stored.",
+   "steps": [
+    "Make an encrypted test project.",
+    "With the browser extension, save a page that has a video post into it. This takes minutes.",
+    "While it runs, open the library's hidden temporary folder (Command-Shift-Period in Finder).",
+    "If a file of the capture is there, try to open it."
+   ],
+   "expect": "A file of the capture may be there. If you can open it, you see only unreadable characters. Wrong would be: you can read the page or see the picture.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 10
+  }
+ ]
+}
