@@ -134,7 +134,7 @@ afterEach(async () => {
 describe("schema", () => {
   it("uses WAL, records the latest schemaVersion and creates the required tables", () => {
     expect(handle.db.pragma("journal_mode", { simple: true })).toBe("wal");
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
     const names = (handle.db.prepare("SELECT name FROM sqlite_master").all() as Array<{ name: string }>).map((r) => r.name);
     for (const t of [
       "projects", "sources", "assets", "collections", "tags", "source_collections", "source_tags", "participants",
@@ -143,7 +143,7 @@ describe("schema", () => {
     expect(names).not.toContain("import_batches"); // never written; dropped by migration 0003
     // reopening does not re-run migrations
     handle.reopen();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
   });
 });
 
@@ -198,14 +198,17 @@ describe("search", () => {
     expect(search(handle.db, { limit: 2, offset: 2 }).items).toHaveLength(1);
   });
 
-  it("keeps extracted text across metadata re-indexing", async () => {
+  it("a metadata re-index clears extracted text that no live text file of the source holds (FR-833, R863 2 b)", async () => {
     const pid = await openProject();
     const sf = await repo.createSource(pid, draft("Plain title"), files(), { provenance: prov() });
-    // import pipeline path: indexSource with extracted text, then a metadata edit without it
+    // indexSource with extracted text, then a metadata edit without it: the source has no live text file, so the
+    // indexed text is cleared, never kept (keeping it is only for a live text file that cannot be read at the moment:
+    // destroyed-text.test.ts).
     indexSource(handle.db, sf, "the quick brown fox");
     expect(search(handle.db, { text: "fox" }).total).toBe(1);
     await repo.updateSource(pid, sf.source.id, { publisher: "X" });
-    expect(search(handle.db, { text: "fox" }).total).toBe(1);
+    expect(search(handle.db, { text: "fox" }).total).toBe(0);
+    expect(search(handle.db, { text: "plain title" }).total).toBe(1);
   });
 
   it("is safe against FTS5 syntax in user text", async () => {
@@ -1171,7 +1174,7 @@ describe("annotation text (Task 58, R74)", () => {
     await setAnnotations(pid, sf.source.id, () => [ann(sf.source.id, { quote: "pangolinquote" })]);
     await oldIndex(sf, pid);
     handle.reopen();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
     // The old rows still answer, and the answer says the index is incomplete.
     const kept = search(handle.db, { text: "kept" });
     expect(kept.items.map((i) => i.id)).toEqual([sf.source.id]);

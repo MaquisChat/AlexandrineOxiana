@@ -43,6 +43,13 @@ export interface IndexSink {
   purgeProject?(projectId: string): void;
   /** Called after an encrypted project was unlocked so its content can be indexed again. Optional. */
   projectUnlocked?(projectId: string): void | Promise<void>;
+  /**
+   * Empties the index's write-ahead log into its file (`wal_checkpoint(TRUNCATE)`), so that what was just removed from
+   * the index is in no byte of its files (FR-833, R868 1): a busy log is tried again (three tries, 200 ms apart); if it
+   * stays busy nothing is thrown and the checkpoint is owed (made at the index's close and next open). Optional: a sink
+   * without a database has none.
+   */
+  checkpointLog?(): void | Promise<void>;
   /** A review-queue entry was written to `review/pending.jsonl` (R31). Optional. */
   indexReviewItem?(row: ReviewItemRow): void | Promise<void>;
 }

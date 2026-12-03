@@ -54,8 +54,18 @@ export class IndexHandle {
   get isOpen(): boolean {
     return this.conn.open;
   }
+  /**
+   * Closes the connection, first emptying the write-ahead log into the file (FR-833, R868 1 b): a checkpoint a
+   * destruction owes (it stayed busy) is made here. A checkpoint that fails here is left to the next open.
+   */
   close(): void {
-    if (this.conn.open) this.conn.close();
+    if (!this.conn.open) return;
+    try {
+      checkpointTruncate(this.conn);
+    } catch {
+      // busy or failing: the next open makes it
+    }
+    this.conn.close();
   }
   /** Closes the current connection (if open) and opens `<root>/library.sqlite` again. */
   reopen(): IndexDb {
@@ -84,6 +94,14 @@ export function openIndexAt(path: string): IndexDb {
     db.close();
     throw err;
   }
+  // FR-833 (R868 1 b): every open empties the log into the file before the index is used (cheap when it is empty), so
+  // a checkpoint a destruction owed — it stayed busy, or the process ended first — is made now. Busy or failing, the
+  // open goes on: the log is emptied at the close or the next open.
+  try {
+    checkpointTruncate(db);
+  } catch {
+    // left for the close or the next open
+  }
   return db;
 }
 
@@ -91,6 +109,29 @@ export function openIndexAt(path: string): IndexDb {
 export function checkpointTruncate(db: IndexDb): void {
   const r = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number; log: number; checkpointed: number }>;
   if (r[0] && r[0].busy !== 0) throw new Error("index checkpoint failed: the database is busy");
+}
+
+/**
+ * `checkpointTruncate`, tried again while busy: at most `tries` tries, `gapMs` apart. True when the log was emptied.
+ * Never throws (a destruction is done whether or not its checkpoint could be made; R868 1 a).
+ */
+export async function checkpointTruncateRetrying(
+  db: () => IndexDb,
+  sleep: (ms: number) => Promise<void>,
+  tries = 3,
+  gapMs = 200,
+): Promise<boolean> {
+  for (let i = 0; ; i++) {
+    try {
+      const conn = db();
+      if (!conn.open) return false;
+      checkpointTruncate(conn);
+      return true;
+    } catch {
+      if (i + 1 >= tries) return false;
+      await sleep(gapMs);
+    }
+  }
 }
 
 function migrationFiles(): Array<{ version: number; file: string }> {

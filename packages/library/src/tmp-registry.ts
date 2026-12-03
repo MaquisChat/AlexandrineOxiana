@@ -2,13 +2,62 @@
  * Names of `<Library>/.tmp` work folders in use by this process (`capture-<id>`, `worker-<id>`,
  * `batch-<id>`, `find-<id>`). Sweeps (repository open, worker client resume) remove other such folders as leftovers.
  */
+import { lstatSync, rmSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+
 export const activeTemp = new Set<string>();
+
+/**
+ * FR-825 (R852): names of work folders a lock removed whose place an EMPTY FILE holds, because something may still write
+ * there (a media worker job that has not said it stopped, an archive unpacking that has not answered). Process-wide, as
+ * `activeTemp`: every sweep skips them, for every project, until whoever waits for that writer removes the empty file
+ * and the name (`releasePlace`). When the process ends the set goes with it; the next start's sweep removes a leftover
+ * empty file (it holds nothing).
+ */
+export const heldTemp = new Set<string>();
 
 /**
  * A work folder left by interrupted work, never resumed from: link captures (`capture-*`), worker
  * jobs (`worker-*`), Bulk Import's unpacked archives (`batch-*`; a resumed batch unpacks again) and free-copy
- * downloads (`find-*`; Find and acquire, F10: a download is never resumed).
+ * downloads (`find-*`; Find and acquire, F10: a download is never resumed). Never one in use, nor one whose place is held.
  */
 export function isStaleWorkDir(name: string): boolean {
-  return (name.startsWith("capture-") || name.startsWith("worker-") || name.startsWith("batch-") || name.startsWith("find-")) && !activeTemp.has(name);
+  return (name.startsWith("capture-") || name.startsWith("worker-") || name.startsWith("batch-") || name.startsWith("find-")) && !activeTemp.has(name) && !heldTemp.has(name);
+}
+
+/**
+ * FR-825: at the lock (inside `lockProject`: the lock stop's abort runs its listeners synchronously), a work folder is
+ * removed and an empty file takes its place, so that nothing a late writer still writes there (it may make the folders
+ * again, `mkdir -p`) lands under the library's folder; its name is held (`heldTemp`). Synchronous on purpose: when
+ * `lockProject` has returned, nothing of the folder is left in the clear.
+ */
+export function holdPlace(path: string): void {
+  heldTemp.add(basename(path));
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    // (on Windows a file a writer holds open cannot be removed: see the report of FR-825)
+  }
+  try {
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+  } catch {
+    // already taken (the removal failed): nothing more can be done here
+  }
+}
+
+/**
+ * FR-825: the writer a held place waited for has stopped: the empty file is removed (a folder in its place, which only
+ * a failed removal leaves, too) and the name is no longer held. A folder that work of this process holds again by now
+ * (`activeTemp`: a resumed run under the same name) is left to it.
+ */
+export function releasePlace(path: string): void {
+  const name = basename(path);
+  if (!activeTemp.has(name)) {
+    try {
+      if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) rmSync(path, { recursive: true, force: true });
+    } catch {
+      // left for the next sweep (the name is no longer held)
+    }
+  }
+  heldTemp.delete(name);
 }

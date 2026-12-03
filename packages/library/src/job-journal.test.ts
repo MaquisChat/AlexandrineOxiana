@@ -2,6 +2,7 @@
  * Task 51 (R31): worker job records live in each project's job journal; the `jobs` table of
  * library.sqlite is a cache that a rebuild fills from the journals.
  */
+import { readdirSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +17,7 @@ import {
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import type { Repo } from "./repo/index.js";
 import { encryptBytes } from "./repo/io.js";
+import { migrationsUrl } from "./resources.js";
 import { projectDataKey } from "./repo/repo.js";
 import { openTestRepo } from "./repo/testing.js";
 import { scanIncompleteLines } from "./repo/incomplete-lines.js";
@@ -323,12 +325,15 @@ describe("upgrade of a library made before the journal", () => {
   }
 
   it("migration 0003 drops import_batches and marks existing job rows; a new database is not marked", async () => {
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    // Every migration ran (0003 among them): the version is the newest migration's number, never pinned to one.
+    const newest = Math.max(...readdirSync(migrationsUrl()).filter((f) => /^\d{4}\.sql$/.test(f)).map((f) => Number(f.slice(0, 4))));
+    expect(newest).toBeGreaterThanOrEqual(3);
+    expect(getMeta(handle.db, "schemaVersion")).toBe(String(newest));
     const tables = () => (handle.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name);
     expect(tables()).not.toContain("import_batches");
     expect(getMeta(handle.db, "jobsLegacy")).toBeUndefined();
     await legacyIndex([["old", "p", "pdf.ocr", "done", "{}"]]);
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    expect(getMeta(handle.db, "schemaVersion")).toBe(String(newest)); // from 2, 0003 and every later one ran
     expect(tables()).not.toContain("import_batches");
     expect(getMeta(handle.db, "jobsLegacy")).toBe("1");
   });
@@ -400,8 +405,8 @@ describe("R142: a lock while a job runs", () => {
   const journalOf = async (project: { id: string; folder: string }) =>
     readJobJournal(lib.root, project.folder, project.id, projectDataKey(repo, project.id));
 
-  it("a lock while the job runs: it finishes with the key it captured, is recorded done once, and never runs again", async () => {
-    const { project, key, input } = await encryptedJob();
+  it("a lock while the job runs (FR-825; it no longer finishes on the key it captured): it ends at once, nothing is published, its key is dropped, it is recorded cancelled-locked; without a finish step its line keeps no job, so the journal does not run it again (R850 (A): its queue does)", async () => {
+    const { project, input } = await encryptedJob();
     const w = await stubWorker(
       async (job) => {
         await mkdir(dirname(job.body.output), { recursive: true });
@@ -413,22 +418,25 @@ describe("R142: a lock while a job runs", () => {
     const c = client(w);
     let heldWhileRunning = -1;
     const output = join(files, "out", "p.jpg");
-    const r = await c.submit(project.id, {
-      type: "image.proxy", input, inputEncrypted: true, output, params: {},
-      onProgress: () => {
-        if (heldWhileRunning === -1) heldWhileRunning = c.heldKeys;
-        if (repo.isUnlocked(project.id)) repo.lockProject(project.id);
-      },
-    });
+    const err = await c
+      .submit(project.id, {
+        type: "image.proxy", input, inputEncrypted: true, output, params: {},
+        onProgress: () => {
+          if (heldWhileRunning === -1) heldWhileRunning = c.heldKeys;
+          if (repo.isUnlocked(project.id)) repo.lockProject(project.id);
+        },
+      })
+      .catch((e: unknown) => e);
+    expect((err as Error).name).toBe("ProjectLockedError");
     expect(repo.isUnlocked(project.id)).toBe(false);
     expect(heldWhileRunning).toBe(1);
     expect(c.heldKeys).toBe(0); // dropped when the job ended
-    // the real result, published once, readable with the project key
-    expect(r.encrypted).toBe(true);
-    const { decryptBytes } = await import("./repo/io.js");
-    expect((await decryptBytes((id) => (id === key.keyId ? key.key : undefined), await readFile(output))).toString("utf8")).toBe("jpeg");
-    expect(jobRows().map((x) => x.status)).toEqual(["done"]);
-    // no second run, neither at the next launch nor after unlock
+    expect(w.requests).toContain("POST /jobs/j1/cancel");
+    // nothing published
+    await expect(readFile(output)).rejects.toThrow();
+    expect(jobRows().map((x) => [x.status, x.payload_json])).toEqual([["cancelled", '{"error":"PROJECT_LOCKED"}']]);
+    // still locked: nothing runs at a launch; after the unlock nothing runs either (R850 (A): an image proxy has no
+    // finish step; the proxy queue's own record in the source brings it back)
     const later = client(await okWorker());
     expect(await later.resumePending()).toEqual([]);
     await repo.unlockProject(project.id, "pw");
@@ -436,7 +444,7 @@ describe("R142: a lock while a job runs", () => {
     expect(await later.resumePending()).toEqual([]);
     expect(w.jobs.size).toBe(1);
     const j = await journalOf(project);
-    expect([...j.records.values()].map((x) => x.status)).toEqual(["done"]);
+    expect([...j.records.values()].map((x) => [x.status, x.error, x.job !== undefined])).toEqual([["cancelled", "PROJECT_LOCKED", false]]);
   });
 
   it("a lock before the job runs: the worker job is cancelled, recorded cancelled-locked, and resubmitted once at unlock", async () => {
@@ -452,7 +460,9 @@ describe("R142: a lock while a job runs", () => {
       return { status: "done", result: { output: job.body.output, meta: {} } };
     }, { pollsUntilDone: 3 });
     const c = client(w);
-    const err = await c.submit(project.id, { type: "image.proxy", input, inputEncrypted: true, output: join(files, "o.jpg"), params: {} }).catch((e: unknown) => e);
+    // R850 (A): a job WITH a finish step keeps its job in the cancelled-locked line (R142's resubmission); one without
+    // has its queue bring it back instead (the test above).
+    const err = await c.submit(project.id, { type: "image.proxy", input, inputEncrypted: true, output: join(files, "o.jpg"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
     expect((err as Error).name).toBe("ProjectLockedError");
     expect(w.requests).toContain("POST /jobs/j1/cancel");
     expect(c.heldKeys).toBe(0);
@@ -610,13 +620,20 @@ describe("R142 fix round 2: a rerun happens once", () => {
   it("unlock, lock, unlock in quick succession: each job completes once", async () => {
     const { project } = await lockCancelled(2);
     const { w, completed } = await countingWorker([80, 5]);
-    const first = client(w).resumePending(project.id); // the first unlock's resubmission
+    // R850 (A): the reruns carry a finish step (as a transcription's do), so a rerun the lock cuts keeps its job.
+    const prepare = () => ({ finish: async () => {} });
+    const first = client(w).resumePending(project.id, { prepare }); // the first unlock's resubmission
     while (!(await statuses(project)).includes("running")) await new Promise((r) => setTimeout(r, 2)); // its first job is running
-    repo.lockProject(project.id); // a running job may finish (R142)
+    repo.lockProject(project.id); // FR-825: the running job is cut and sent back to wait
     await repo.unlockProject(project.id, "pw");
-    const second = client(w).resumePending(project.id); // the second unlock's
+    const second = client(w).resumePending(project.id, { prepare }); // the second unlock's
     await Promise.all([first, second]);
-    await client(w).resumePending(project.id); // a lock may have sent one back to wait: offered again
+    await client(w).resumePending(project.id, { prepare }); // a lock may have sent one back to wait: offered again
+    // FR-825 (R857 3): the job the lock cut may be offered again by its own client once it has ended (not awaited here):
+    // wait, with a time-out, until its rerun is recorded (by the stand-in and in the journal) before asserting.
+    for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 5))) {
+      if (completed.sort().includes(0) && (await statuses(project)).every((x) => x === "done")) break;
+    }
     expect(completed.sort()).toEqual([0, 1]);
     expect(await statuses(project)).toEqual(["done", "done"]);
   });

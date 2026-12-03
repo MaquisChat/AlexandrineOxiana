@@ -23,13 +23,16 @@ import { createHash } from "node:crypto";
 import type { Asset, SourceFile } from "@ao/core";
 import { withCollisionSuffix } from "@ao/core";
 import { shredPath } from "../fs/shred.js";
+import { readExtractedText, textAtDestruction } from "../index/load.js";
 import { effectivePolicy, parseGovernance } from "@ao/core";
 import { isDue } from "../retention-date.js";
-import { InvalidInputError, NotFoundError } from "./errors.js";
+import { DestroyPlanStaleError, InvalidInputError, NotFoundError } from "./errors.js";
 import { readGovernance } from "./governance-edit.js";
 import type { ProjectState } from "./state.js";
 import { foldName, namesIn } from "./io.js";
 import { runMutation } from "./mutate.js";
+import { maybeCrash } from "./seams.js";
+import { markRebuildsOvertaken, rebuildDiscardsSettled, rebuildSwapsSettled, shredIndexCopies } from "../index/rebuild.js";
 import { readSourceFile, writeSourceFile } from "./sources.js";
 import type { RepoCore } from "./state.js";
 
@@ -56,6 +59,31 @@ export function amendmentNumber(certificate: string, name: string): number | und
   return m ? Number(m[1]) : undefined;
 }
 
+/**
+ * What goes with destroyed originals (R90 d, FR-832 R859 1): the one rule, used by the planner (retention.ts) and by
+ * the check inside the change. Of `assets` (one source's), the ids of `originals`, their viewing proxies always, and
+ * with `includeDerived` every other derived file of them — and, either way, what derives from those in turn. Never a
+ * linked file (it lives outside the library) and never a file already destroyed. A linked derived file is walked
+ * through without being taken (R864 4): what derives from it inside the library goes by the same rule.
+ */
+export function goesWithDestroyed(assets: readonly Asset[], originals: ReadonlySet<string>, includeDerived: boolean): Set<string> {
+  const set = new Set(originals);
+  const reached = new Set(originals);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const a of assets) {
+      if (reached.has(a.id) || a.status === "destroyed" || a.role !== "derived") continue;
+      if (!a.derivation?.parents.some((p) => reached.has(p))) continue;
+      if (a.kind === "proxy" || includeDerived) {
+        reached.add(a.id);
+        if (!a.linked) set.add(a.id);
+        grew = true;
+      }
+    }
+  }
+  return set;
+}
+
 export interface DestroyPlanItem {
   sourceId: string;
   /** Every asset to destroy in that source (originals, their proxies, derived text when asked). */
@@ -64,6 +92,12 @@ export interface DestroyPlanItem {
 
 export interface DestroyInput {
   plan: DestroyPlanItem[];
+  /**
+   * Whether the plan takes every derived file of its originals, not only their proxies (FR-832): the change applies
+   * `goesWithDestroyed` again to each planned source as it is then, its roots the plan's originals; a live file it
+   * names that the plan does not hold makes the plan stale (DestroyPlanStaleError, nothing written).
+   */
+  includeDerived: boolean;
   /** Absolute paths of stray copies in `.tmp/trash-*` to overwrite and remove. */
   strayCopies: string[];
   /** File name stem of the certificate for the change's time, e.g. "destruction-2026-12-02 1015". */
@@ -100,17 +134,44 @@ export async function destroyAssets(
   core.assertUnlocked(st);
   /** What the commit event says of the certificate and the backups (known once the certificate is written). */
   let recorded: Record<string, unknown> = {};
-  return runMutation(
+  const out = await runMutation(
     core,
     projectId,
     { action: "delete" },
     async (tx) => {
       if (input.onlyDue) await assertDue(core, projectId, st, input.onlyDue, input.plan);
-      const destroyed: Array<{ asset: Asset; sourceId: string }> = [];
+      // Every planned source as it is now, checked against the plan before anything is touched.
+      const current: SourceFile[] = [];
       for (const item of input.plan) {
         const cur: SourceFile = await readSourceFile(core, st, item.sourceId);
+        for (const id of item.assetIds) if (!cur.assets.some((a) => a.id === id)) throw new NotFoundError("Asset", id);
+        current.push(cur);
+      }
+      // FR-832 (R859 2): a file stored after the plan was made that goes with a planned original (background work: the
+      // OCR queue, a page's text job) makes the plan stale.
+      for (const [i, item] of input.plan.entries()) {
+        const cur = current[i]!;
         const wanted = new Set(item.assetIds);
-        for (const id of wanted) if (!cur.assets.some((a) => a.id === id)) throw new NotFoundError("Asset", id);
+        const originals = new Set(cur.assets.filter((a) => wanted.has(a.id) && a.role === "original").map((a) => a.id));
+        for (const id of goesWithDestroyed(cur.assets, originals, input.includeDerived)) if (!wanted.has(id)) throw new DestroyPlanStaleError();
+      }
+      // R871: at the commit (before the re-index below), a rebuild pass running now has read what is destroyed here:
+      // it is marked overtaken and never becomes the index. A pass already putting its file in place is waited for,
+      // so the re-index writes into the index then in place.
+      // R880: the passes it overtakes are stopped at their next check; the first index hook waits (at most
+      // REBUILD_DISCARD_WAIT_MS) until they have overwritten their files, so none holds the text when this returns.
+      let overtook: Promise<void>[] = [];
+      tx.onCommit(() => {
+        overtook = markRebuildsOvertaken(core.root);
+      });
+      tx.index(async () => {
+        await rebuildDiscardsSettled(overtook);
+        await rebuildSwapsSettled(core.root);
+      });
+      const destroyed: Array<{ asset: Asset; sourceId: string }> = [];
+      for (const [i, item] of input.plan.entries()) {
+        const cur = current[i]!;
+        const wanted = new Set(item.assetIds);
         for (const a of cur.assets) {
           if (!wanted.has(a.id) || a.status === "destroyed" || a.linked) continue;
           if (await tx.exists(a.path)) await tx.destroy(a.path);
@@ -123,13 +184,29 @@ export async function destroyAssets(
           if (pending.length) sf.pendingProxies = pending;
           else delete sf.pendingProxies;
         }
+        // FR-832 (R864 6): the pending OCR entries of the files destroyed here go too, failed or not.
+        const gone = new Set(assets.filter((a, j) => a !== cur.assets[j]).map((a) => a.id));
+        const ocr = (cur.pendingOcr ?? []).filter((j) => !gone.has(j.assetId));
+        if (cur.pendingOcr) {
+          if (ocr.length) sf.pendingOcr = ocr;
+          else delete sf.pendingOcr;
+        }
         await writeSourceFile(core, tx, sf);
         for (const a of cur.assets) {
           const after = assets.find((x) => x.id === a.id)!;
           if (after !== a) tx.record("asset", a.id, a, after);
         }
-        tx.index((sink) => sink.indexSource(sf));
+        // R863 3: the re-index carries an explicit text — what can be read of the source's LIVE text files once the change
+        // has committed (the destroyed ones are never read), else the empty text. Never "keep what the index holds":
+        // destroyed words cannot ride along on another file that cannot be read now (the next re-index brings that back).
+        tx.index(async (sink) => sink.indexSource(sf, textAtDestruction(await readExtractedText(core.root, sf, keyOf(core, st)))));
       }
+      // R868 1: once the sources are re-indexed, the index's log is emptied into its file, so the destroyed text is in
+      // no byte of library.sqlite, -wal or -shm when the destruction returns (a busy log: made at the close or next open).
+      tx.index(async (sink) => {
+        maybeCrash("before-index-checkpoint");
+        await sink.checkpointLog?.();
+      });
       // Orphan copies in the scratch space (not part of any transaction that could restore them).
       for (const p of input.strayCopies) await shredPath(p);
       const dir = `${st.rel}/retention`;
@@ -155,6 +232,10 @@ export async function destroyAssets(
     },
     { op: "retention.destroy", entity: { type: "project", id: projectId }, auditDetails: () => recorded },
   );
+  // R868 3: every destruction, once committed, overwrites and removes the index's kept-aside copies (they can hold the
+  // destroyed text). Not part of the change: the certificate and the audit entry do not mention them.
+  await shredIndexCopies(core.root);
+  return out;
 }
 
 export interface AmendInput {
@@ -201,6 +282,16 @@ export async function amendDestruction(core: RepoCore, projectId: string, input:
       auditDetails: { certificate: input.certificate, certificateSha256: input.certificateSha256, amendment: name, amendmentSha256: sha256, ...input.facts },
     },
   );
+}
+
+/** The project's key when it is encrypted and unlocked now; null otherwise (a sealed file is then not read). */
+function keyOf(core: RepoCore, st: ProjectState): { key: Uint8Array; keyId: string } | null {
+  if (!core.encrypted(st)) return null;
+  try {
+    return core.key(st);
+  } catch {
+    return null; // locked meanwhile
+  }
 }
 
 const NOT_DUE = "These files are not due for destruction under the project's retention rule now; nothing was destroyed";

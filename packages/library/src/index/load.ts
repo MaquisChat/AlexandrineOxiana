@@ -63,15 +63,27 @@ export function stripVtt(vtt: string): string {
 }
 
 /**
- * Text of the newest derived asset of kind `ocr-text` (plain text), of kind `transcript` (.vtt is
- * stripped to its words) and of kind `page-text` (a saved page's text, plain), decrypted when needed. Unreadable assets are skipped. Undefined if none.
+ * What reading a source's text files gave (R863 2), told apart because the index treats them differently:
+ * - `read`: text was read (from at least one kind) and is indexed;
+ * - `none`: the source has no LIVE text file of any kind (none ever, or every one destroyed): its indexed text is cleared;
+ * - `unreadable`: a live text file exists but nothing could be read at this moment (the file cannot be read, or it is
+ *   sealed and no key is at hand): an ordinary re-index keeps what the index holds, a destruction does not (R863 3).
  */
-export async function readExtractedText(root: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<string | undefined> {
+export type ExtractedText = { state: "read"; text: string } | { state: "none" } | { state: "unreadable" };
+
+/**
+ * Text of the newest LIVE derived asset of kind `ocr-text` (plain text), of kind `transcript` (.vtt is stripped to
+ * its words) and of kind `page-text` (a saved page's text, plain), decrypted when needed. A destroyed asset is never text (R863 1): its record stays as evidence, but it is
+ * not a candidate. Unreadable assets are skipped.
+ */
+export async function readExtractedText(root: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<ExtractedText> {
   const parts: string[] = [];
+  let live = false;
   for (const kind of ["ocr-text", "transcript", "page-text"]) {
     // A transcript's segments.json sits next to its .vtt with the same kind; only the text forms count.
-    const cands = sf.assets.filter((a) => a.role === "derived" && a.kind === kind && a.mime !== "application/json");
+    const cands = sf.assets.filter((a) => a.role === "derived" && a.kind === kind && a.mime !== "application/json" && a.status !== "destroyed");
     if (cands.length === 0) continue;
+    live = true;
     const newest = cands.reduce((best, a) => ((a.derivation?.at ?? "") >= (best.derivation?.at ?? "") ? a : best));
     try {
       let raw = await readMaybe(join(root, ...newest.path.split("/")));
@@ -86,5 +98,21 @@ export async function readExtractedText(root: string, sf: SourceFile, k: Project
       // unreadable derived file: index the rest
     }
   }
-  return parts.length ? parts.join("\n") : undefined;
+  if (parts.length) return { state: "read", text: parts.join("\n") };
+  return live ? { state: "unreadable" } : { state: "none" };
+}
+
+/**
+ * The text an ordinary index write passes on (`indexSource`'s `extractedText`): the text read; the empty text when the
+ * source has no live text file (cleared, never kept); undefined — keep what the index holds — only when a live text
+ * file exists and nothing could be read at this moment.
+ */
+export function textToIndex(r: ExtractedText): string | undefined {
+  if (r.state === "read") return r.text;
+  return r.state === "none" ? "" : undefined;
+}
+
+/** The text a destruction's re-index passes on (R863 3): what can be read of the live text files, else the empty text; never "keep". */
+export function textAtDestruction(r: ExtractedText): string {
+  return r.state === "read" ? r.text : "";
 }

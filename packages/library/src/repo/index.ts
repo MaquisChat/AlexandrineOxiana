@@ -24,6 +24,7 @@ export {
   CloseInsideChangeError,
   DestroyedParentError,
   DerivedTextRefusedError,
+  DestroyPlanStaleError,
   FieldworkInUseError,
   ReviewEntryDecidedError,
   MissingParentError,
