@@ -472,9 +472,11 @@ describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the in
     it(`every library.sqlite.corrupt-* and unowned rebuild leftover is overwritten and removed (${includeDerived ? "with" : "without"} derived files); nothing else is touched`, async () => {
       const { p, sf, outside } = await setUp();
       const before = readdirSync(kit.lib.root).filter((f) => !f.startsWith(INDEX_FILE)).sort();
+      const live = ["", "-wal", "-shm"].filter((x) => readdirSync(kit.lib.root).includes(INDEX_FILE + x));
+      expect(live).toEqual(["", "-wal", "-shm"]);
       await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived });
       expect(kit.repo.indexErrors).toEqual([]);
-      expect(indexNamed().filter((f) => !["library.sqlite", "library.sqlite-wal", "library.sqlite-shm"].includes(f))).toEqual(["library.sqlite.backup"]);
+      expect(indexNamed()).toEqual(["library.sqlite", "library.sqlite-shm", "library.sqlite-wal", "library.sqlite.backup"]);
       expect(await readFile(join(kit.lib.root, `${INDEX_FILE}.backup`), "utf8")).toBe("a neighbour");
       expect(readdirSync(kit.lib.root).filter((f) => !f.startsWith(INDEX_FILE)).sort()).toEqual(before);
       expect(await readFile(join(kit.lib.root, "notes-library.sqlite.corrupt-x"), "utf8")).toBe("another neighbour");
