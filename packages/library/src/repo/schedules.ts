@@ -140,6 +140,27 @@ function attemptOf(a: unknown): ProfileSchedule["lastAttempt"] {
   return { at: moment(a.at, "at"), trigger: trigger(a.trigger), ...(a.runId !== undefined ? { runId: text(a.runId, "runId") } : {}) };
 }
 
+/**
+ * The schedules file's text with every schedule paused and no resume instant, everything else as it was (a restored
+ * copy's schedules, which would otherwise check the same profiles as the original's). Null for a file the read refuses
+ * (one that cannot be read, or a newer one): such a file is kept as it is.
+ */
+export function pausedSchedulesText(text: string): string | null {
+  let list: ProfileSchedule[];
+  try {
+    list = readBody(text);
+  } catch {
+    return null;
+  }
+  const schedules = list.map((s) => {
+    const next: ProfileSchedule = { ...s, paused: true };
+    delete next.resumedAt;
+    return next;
+  });
+  const body: SchedulesFile = { formatVersion: FORMAT_VERSION, schedules };
+  return JSON.stringify(body);
+}
+
 /** Reads the list (as `loadPseudonyms` reads): a locked encrypted project is refused before anything is read. */
 async function readList(core: RepoCore, st: ProjectState): Promise<ProfileSchedule[]> {
   core.assertUnlocked(st);

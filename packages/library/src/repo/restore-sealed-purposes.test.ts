@@ -9,11 +9,13 @@ import { join } from "node:path";
 import { newId } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { backupProject, restoreBackup } from "../export/backup.js";
-import { OPEN_GOV, PSEUDO_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { OPEN_GOV, PSEUDO_GOV, addSource, makeKit, makeProject, walk, type Kit } from "../export/test-kit.js";
 import type { WorkCandidate } from "../find/candidates.js";
 import { appendFindEntries, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
-import { sealLine } from "./io.js";
+import { encryptBytes, sealLine } from "./io.js";
+import { listSchedules, pauseSchedule, projectDataKey, recordScheduleOutcome, resumeSchedule, setSchedule } from "./repo.js";
+import { SchedulesNewerError, type ProfileSchedule } from "./schedules.js";
 import * as purposes from "./sealed-purposes.js";
 import { SEALED_LINE_PURPOSES } from "./sealed-purposes.js";
 import type { RepoCore } from "./state.js";
@@ -198,4 +200,67 @@ describe("restore says what it copied unread (R226 / F3 round 2, M10)", () => {
     const r = await backupProject(kit.repo, p.id);
     await expect(restoreBackup(kit.repo, r.path)).rejects.toThrow(/cannot be read/u);
   });
+});
+
+describe("a restored copy's scheduled checks come back paused (T2 review, coordinator's ruling 5)", () => {
+  const IG = "https://www.instagram.com/fake.dancer/";
+  const TT = "https://www.tiktok.com/@someone.else";
+  const NEEDLES = ["instagram.com", "fake.dancer", "tiktok.com", "someone.else", "Fake Dancer Studio Title", "Public task basis-QX"];
+  const scheduleFile = (projectId: string, encrypted: boolean) =>
+    join(kit.lib.root, kit.repo.getProject(projectId).folder, encrypted ? "schedules.json.enc" : "schedules.json");
+
+  for (const encrypted of [false, true]) {
+    it(`after a backup and a restore, every schedule of the copy is paused with no resume instant; the original's are unchanged (${encrypted ? "sealed" : "plain"})`, async () => {
+      const p = await makeProject(kit, OPEN_GOV, encrypted, encrypted ? "Sched E" : "Sched P");
+      const a = await setSchedule(kit.repo, p.id, { url: IG, every: "weekly", options: { since: "2026-01-01" }, title: "Fake Dancer Studio Title", legalBasis: "Public task basis-QX" });
+      await recordScheduleOutcome(kit.repo, p.id, a.id, { kind: "refused", at: NOW, reason: "Protocol expired" }, { trigger: "scheduled" });
+      const b = await setSchedule(kit.repo, p.id, { url: TT, every: "daily", options: {} });
+      await pauseSchedule(kit.repo, p.id, b.id);
+      await resumeSchedule(kit.repo, p.id, b.id);
+      const original = await listSchedules(kit.repo, p.id);
+      expect(original.map((x) => [x.paused, x.resumedAt !== undefined])).toEqual([
+        [false, false],
+        [false, true],
+      ]);
+      const r = await backupProject(kit.repo, p.id);
+      const restored = await restoreBackup(kit.repo, r.path);
+      const copy = await listSchedules(kit.repo, restored.projectId);
+      const paused = original.map((x) => {
+        const c: ProfileSchedule = { ...x, paused: true };
+        delete c.resumedAt;
+        return c;
+      });
+      expect(copy).toEqual(paused);
+      expect(copy.every((x) => !("resumedAt" in x))).toBe(true);
+      expect(await listSchedules(kit.repo, p.id)).toEqual(original);
+      if (encrypted) {
+        // Nothing of a schedule in the clear anywhere under the library.
+        for (const f of await walk(kit.lib.root)) {
+          const raw = await readFile(join(kit.lib.root, f)).catch(() => null);
+          if (raw) for (const t of NEEDLES) expect(raw.includes(Buffer.from(t)), `${t} in ${f}`).toBe(false);
+        }
+        expect((await readdir(join(kit.lib.root, kit.repo.getProject(restored.projectId).folder))).filter((n) => n.startsWith("schedules"))).toEqual(["schedules.json.enc"]);
+      }
+    });
+
+    it(`a schedules file the read refuses (unreadable, newer, not decryptable) is restored byte for byte, and reads in the copy as it did (${encrypted ? "sealed" : "plain"})`, async () => {
+      const bodies: Array<[string, string, (e: unknown) => void]> = [
+        ["unreadable", "{ not json", (e) => expect((e as Error).message).toBe("The scheduled checks of this project could not be read")],
+        ["newer", JSON.stringify({ formatVersion: 2, schedules: [{ id: "x", url: IG, paused: false, future: true }] }), (e) => expect(e).toBeInstanceOf(SchedulesNewerError)],
+      ];
+      if (encrypted) bodies.push(["sealed under another key", "", (e) => expect((e as Error).message).toBe("The scheduled checks of this project could not be read")]);
+      for (const [what, body, check] of bodies) {
+        const p = await makeProject(kit, OPEN_GOV, encrypted, `${encrypted ? "Bad E" : "Bad P"} ${what}`);
+        await setSchedule(kit.repo, p.id, { url: IG, every: "weekly", options: {} });
+        const k = projectDataKey(kit.repo, p.id);
+        const bytes =
+          what === "sealed under another key" ? await encryptBytes(randomBytes(32), k!.keyId, JSON.stringify({ formatVersion: 1, schedules: [] })) : k ? await encryptBytes(k.key, k.keyId, body) : Buffer.from(body);
+        await writeFile(scheduleFile(p.id, encrypted), bytes, { mode: 0o600 });
+        const r = await backupProject(kit.repo, p.id);
+        const restored = await restoreBackup(kit.repo, r.path);
+        expect(await readFile(scheduleFile(restored.projectId, encrypted)), what).toEqual(Buffer.from(bytes));
+        check(await listSchedules(kit.repo, restored.projectId).catch((e: unknown) => e));
+      }
+    });
+  }
 });

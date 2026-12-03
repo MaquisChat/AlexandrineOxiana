@@ -58,6 +58,7 @@ import { AuditStore } from "./audit-store.js";
 import { PolicyDeniedError } from "./errors.js";
 import { decryptBytes, encryptBytes, foldName, namesIn, openLine, readMaybe, sealLine } from "./io.js";
 import { appendLibraryRefusal } from "./library-audit.js";
+import { pausedSchedulesText } from "./schedules.js";
 import { SEALED_LINE_PURPOSES } from "./sealed-purposes.js";
 import { loadProjectFolder, parseProjectJson, type Manifest, type ProjectState, type RepoCore } from "./state.js";
 import { listSourceIds, readSourceFile } from "./sources.js";
@@ -738,6 +739,20 @@ export async function adoptRestoredProject(
       for (const f of files) {
         if (f.startsWith("audit/") || f.startsWith("retention/") || f === "project.json" || f === "backup.json" || sourceFiles.includes(f) || /^Sources\/[^/]+\/annotations\.json(\.enc)?$/u.test(f)) continue;
         const abs = join(staging, f);
+        if (f === "schedules.json" || f === "schedules.json.enc") {
+          // The project's scheduled checks: the copy would check the same profiles as the original, so they come back
+          // paused (T2 review). A file the strict read refuses (unreadable, newer, not decryptable) is kept byte for
+          // byte, and reads in the copy as it did: nothing of it runs.
+          let text: string;
+          try {
+            text = await readText(abs);
+          } catch {
+            continue;
+          }
+          const paused = pausedSchedulesText(text);
+          if (paused !== null) await writeText(abs, JSON.stringify(map(JSON.parse(paused))));
+          continue;
+        }
         if (/\.json(\.enc)?$/u.test(f)) {
           const text = await readText(abs);
           const next = JSON.stringify(map(JSON.parse(text)), null, pretty(text) ? 2 : undefined);
