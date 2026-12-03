@@ -231,6 +231,74 @@ describe("D8: opening a library rebuilds a missing or stale index", () => {
     }
   });
 
+  /** Closes the library and marks its index as migration 0004 marks an index written by older code (FR-833). */
+  async function markDestroyedText(path: string): Promise<void> {
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const h = new IndexHandle(path);
+    setMeta(h.db, "needsRebuild", "destroyed-text");
+    h.close();
+  }
+
+  it("FR-833 (R868 4): an index marked destroyed-text is rebuilt at open without saying partial or incomplete, during and after", async () => {
+    const { path, pid } = await libraryWithSources();
+    await markDestroyedText(path);
+    const held = heldRebuild();
+    await svc!.close();
+    await start({ rebuildIndexIfNeeded: held.seam });
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path } });
+    expect(opened.status, opened.body).toBe(200);
+    expect(opened.json.index).toEqual({ state: "rebuilding", done: 0, total: 0 });
+    await held.started;
+    // Search works on the old index meanwhile, and says nothing is missing.
+    const during = await call({ url: `/projects/${pid}/sources?text=ledger` });
+    expect(during.json.total).toBe(1);
+    expect(during.json.incomplete).toBeUndefined();
+    expect(during.json.index).toEqual({ state: "rebuilding", done: 0, total: 0 });
+    held.release();
+    await svc!.state.idle();
+    const after = await call({ url: `/projects/${pid}/sources?text=ledger` });
+    expect(after.json.total).toBe(1);
+    expect(after.json.incomplete).toBeUndefined();
+    expect(after.json.index).toBeUndefined();
+    expect(svc!.state.libraryState().index).toBeUndefined();
+  });
+
+  it("FR-833 (R868 4): a failed rebuild for the destroyed-text mark says nothing; the mark stays and the next open tries again", async () => {
+    const { path, pid } = await libraryWithSources();
+    await markDestroyedText(path);
+    let calls = 0;
+    await svc!.close();
+    await start({
+      rebuildIndexIfNeeded: async (...a) => {
+        if (calls++ === 0) throw new Error("disk trouble");
+        return rebuildIndexIfNeeded(...a);
+      },
+    });
+    const seen: unknown[] = [];
+    const off = svc!.state.events.subscribe((e) => void seen.push(e));
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    await svc!.state.idle();
+    expect(svc!.state.libraryState().index).toBeUndefined();
+    const list = await call({ url: `/projects/${pid}/sources?text=ledger` });
+    expect(list.json.total).toBe(1);
+    expect(list.json.incomplete).toBeUndefined();
+    expect(list.json.index).toBeUndefined();
+    off();
+    expect(JSON.stringify(seen)).not.toContain("could not be rebuilt");
+    expect(JSON.stringify(seen)).not.toContain('"ok":false');
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const h = new IndexHandle(path);
+    expect(getMeta(h.db, "needsRebuild")).toBe("destroyed-text");
+    h.close();
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path } })).status).toBe(200);
+    await svc!.state.idle();
+    expect(calls).toBe(2);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const again = new IndexHandle(path);
+    expect(getMeta(again.db, "needsRebuild")).toBeUndefined();
+    again.close();
+  });
+
   it("a current index is not rebuilt at open", async () => {
     const { path } = await libraryWithSources();
     expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
