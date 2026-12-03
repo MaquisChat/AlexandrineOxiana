@@ -7,14 +7,18 @@
  *
  * Every change is one governed, audited change through `runMutation` (R26; the model is automation.ts): `schedule.set`
  * asks the store decision a profile capture asks (so a set without a legal basis the rules need is refused and
- * audited), the five others ask a store of nothing identifying (always allowed, so that an outcome can be recorded, and
- * a schedule paused or removed, in a project whose captures are refused: Ruling R827 (5)). An audit entry names the
+ * audited; with comments, the store is asked as identifiable and a legal basis is needed at once, as a capture with
+ * comments needs one), the five others ask a store of nothing identifying: allowed in every project whose rules can be
+ * read, whatever they say (an expired protocol, a platform not approved, a method switched off), so that an outcome can
+ * be recorded, and a schedule paused or removed, in a project whose captures are refused (Ruling R827 (5)); refused,
+ * like every change, where the rules cannot be read. An audit entry names the
  * schedule (its entity), the platform and the interval (a set) or the outcome's kind (an outcome), and nothing else:
  * never an address, a handle, a title, a legal basis or a reason text (R177).
  *
  * Nothing is cached: every read reads the file again, and a locked encrypted project's schedules cannot be read
  * (ProjectLockedError; R30, R50).
  */
+import { isDeepStrictEqual } from "node:util";
 import { classifyUrl, effectivePolicy, newId, nonBlank, parseGovernance, type GovernanceConfig } from "@ao/core";
 import {
   CAPTURE_BROWSERS,
@@ -68,7 +72,11 @@ const FORMAT_VERSION = 1;
 const PLATFORMS: ReadonlySet<string> = new Set(["youtube", "instagram", "tiktok"]);
 /** The legal-basis category of a profile's data, as a profile capture reads the rules' default (R41). */
 const LEGAL_CATEGORY = "social-media";
-/** The five changes that store nothing identifying: always allowed by the rules (R827 (5)). */
+/**
+ * The five changes that store nothing identifying: allowed in every project whose rules can be read, whatever they say
+ * (an expired protocol, a platform not approved, a method switched off; R827 (5)); refused, like every change, where the
+ * rules cannot be read (no fallback policy is passed: fail closed).
+ */
 const PLAIN_STORE: MutateRequest = { action: "store", store: { identifiable: false, hasLocation: false } };
 
 interface SchedulesFile {
@@ -96,11 +104,40 @@ function readBody(text: string): ProfileSchedule[] {
   const v = body.formatVersion;
   if (typeof v === "number" && Number.isInteger(v) && v > FORMAT_VERSION) throw new SchedulesNewerError();
   if (v !== FORMAT_VERSION || !Array.isArray(body.schedules)) throw unreadable();
+  const ids = new Set<string>();
+  const urls = new Set<string>();
   for (const s of body.schedules as unknown[]) {
     if (!isObj(s) || typeof s.id !== "string" || typeof s.url !== "string" || !PLATFORMS.has(s.platform as string)) throw unreadable();
     if (!(PROFILE_CHECK_EVERY as readonly unknown[]).includes(s.every) || typeof s.paused !== "boolean" || !isObj(s.options)) throw unreadable();
+    if (ids.has(s.id) || urls.has(s.url)) throw unreadable();
+    ids.add(s.id);
+    urls.add(s.url);
+    if (!isInstant(s.setAt) || (s.resumedAt !== undefined && !isInstant(s.resumedAt))) throw unreadable();
+    if ((s.title !== undefined && typeof s.title !== "string") || (s.legalBasis !== undefined && typeof s.legalBasis !== "string")) throw unreadable();
+    // The options, the last attempt and the last outcome: exactly what the changes below can write, nothing more.
+    if (!writtenAs(s.options, scheduledOptions)) throw unreadable();
+    if (s.lastAttempt !== undefined && !writtenAs(s.lastAttempt, attemptOf)) throw unreadable();
+    if (s.lastOutcome !== undefined && !writtenAs(s.lastOutcome, outcomeOf)) throw unreadable();
   }
   return body.schedules as ProfileSchedule[];
+}
+
+/** An instant in the one form this file keeps (`Date.toISOString()`: UTC with milliseconds). */
+const isInstant = (v: unknown): boolean => typeof v === "string" && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v;
+
+/** Whether `v` is what `check` would write for it: accepted, with no key or value of its own beside. */
+function writtenAs(v: unknown, check: (v: unknown) => unknown): boolean {
+  try {
+    return isDeepStrictEqual(check(v), v);
+  } catch {
+    return false;
+  }
+}
+
+/** A last attempt as stored: its instant, its trigger, and the run id when there is one. */
+function attemptOf(a: unknown): ProfileSchedule["lastAttempt"] {
+  if (!isObj(a)) throw new TypeError("an attempt must be an object");
+  return { at: moment(a.at, "at"), trigger: trigger(a.trigger), ...(a.runId !== undefined ? { runId: text(a.runId, "runId") } : {}) };
 }
 
 /** Reads the list (as `loadPseudonyms` reads): a locked encrypted project is refused before anything is read. */
@@ -249,7 +286,9 @@ export async function listSchedules(core: RepoCore, projectId: string): Promise<
 
 /**
  * Sets a profile's check: a new schedule, or, for a profile already scheduled (one schedule per canonical address),
- * its `every`, `options`, `legalBasis` and `title` replaced and `setAt` set, its last attempt and outcome kept.
+ * its `every`, `options`, `legalBasis` and `title` replaced, `setAt` set and a pause cleared (`paused: false`, no
+ * `resumedAt`), its last attempt and outcome kept. With comments and no legal basis (neither given nor the rules'
+ * default), refused at once with the reason a capture gives (`LEGAL_BASIS_REQUIRED`): no change, no audit entry.
  */
 export async function setSchedule(core: RepoCore, projectId: string, input: ScheduleInput): Promise<ProfileSchedule> {
   if (!isObj(input)) throw new TypeError("a schedule must be an object");
@@ -265,8 +304,12 @@ export async function setSchedule(core: RepoCore, projectId: string, input: Sche
   // The store decision a profile capture asks (profile-capture.ts): the rules' identifiability, and the legal basis
   // given, else the rules' own default for social-media data.
   const policy = await policyOf(core, core.state(projectId));
-  const identifiable = policy?.identifiability.containsIdentifiable ?? true;
   const basis = legalBasis ?? nonBlank(policy?.consent.defaultLegalBasis?.[LEGAL_CATEGORY]);
+  // Comments are third-party personal data: a capture with comments always needs a legal basis and asks the store as
+  // identifiable (profile-capture.ts). A schedule every check of which would be refused is refused at once.
+  const comments = options.includeComments === true;
+  if (comments && !basis) throw new InvalidInputError(plainReason("LEGAL_BASIS_REQUIRED"));
+  const identifiable = comments || (policy?.identifiability.containsIdentifiable ?? true);
   const req: MutateRequest = { action: "store", store: { identifiable, hasLocation: false, ...(basis ? { legalBasis: basis } : {}) } };
 
   return runMutation(
@@ -278,8 +321,10 @@ export async function setSchedule(core: RepoCore, projectId: string, input: Sche
       const i = list.findIndex((s) => s.url === url);
       const before = i >= 0 ? list[i]! : null;
       const next: ProfileSchedule = before
-        ? { ...structuredClone(before), every, options, setAt: tx.at }
+        ? { ...structuredClone(before), every, options, setAt: tx.at, paused: false }
         : { id: newId(), url, platform, every, options, setAt: tx.at, paused: false };
+      // A set is the researcher's deliberate act (R116): it clears a pause, and with it the resume instant.
+      delete next.resumedAt;
       if (title !== undefined) next.title = title;
       else delete next.title;
       if (legalBasis !== undefined) next.legalBasis = legalBasis;

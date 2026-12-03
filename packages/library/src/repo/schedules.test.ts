@@ -13,7 +13,7 @@ import { openLibrary } from "../library.js";
 import { plainReason } from "../capture/errors.js";
 import { checkCaptureAllowed } from "../source-actions.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "./errors.js";
-import { encryptBytes } from "./io.js";
+import { encryptBytes, openLine } from "./io.js";
 import {
   listSchedules,
   pauseSchedule,
@@ -397,5 +397,203 @@ describe("schedules inside the project", () => {
       ["allow", "schedule.remove"],
     ]);
     expectNothingIdentifying(events);
+  });
+
+  it("where the project's rules cannot be read, every change is refused (PolicyDeniedError): the file byte-identical, no txn marker left", async () => {
+    // Fail closed, as every other change of the project (coordinator's ruling 1 on the T2 review).
+    const p = await makeProject(kit);
+    const s = await setSchedule(kit.repo, p.id, input());
+    await writeFile(join(folderOf(p), "governance.yaml"), "identifiability: [unclosed\n");
+    const bytes = await readFile(fileOf(p));
+    for (const run of [
+      () => setSchedule(kit.repo, p.id, input({ every: "daily" })),
+      () => pauseSchedule(kit.repo, p.id, s.id),
+      () => resumeSchedule(kit.repo, p.id, s.id),
+      () => removeSchedule(kit.repo, p.id, s.id),
+      () => recordScheduleAttempt(kit.repo, p.id, s.id, { trigger: "now", runId: "r" }),
+      () => recordScheduleOutcome(kit.repo, p.id, s.id, { kind: "refused", at: "2026-11-10T09:30:00.000Z", reason: REASON }, { trigger: "scheduled" }),
+    ]) await expect(run()).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect(await readFile(fileOf(p))).toEqual(bytes);
+    expect((await readdir(join(kit.lib.root, ".tmp"))).filter((n) => /^txn-/u.test(n))).toEqual([]);
+  });
+
+  it("a set clears the pause: paused false and no resume instant", async () => {
+    const p = await makeProject(kit);
+    const s = await setSchedule(kit.repo, p.id, input());
+    await pauseSchedule(kit.repo, p.id, s.id);
+    kit.clock.now = new Date("2026-11-11T08:00:00.000Z");
+    await resumeSchedule(kit.repo, p.id, s.id);
+    await pauseSchedule(kit.repo, p.id, s.id);
+    kit.clock.now = new Date("2026-11-12T08:00:00.000Z");
+    const again = await setSchedule(kit.repo, p.id, input({ every: "daily" }));
+    expect(again.paused).toBe(false);
+    expect("resumedAt" in again).toBe(false);
+    expect(await listSchedules(kit.repo, p.id)).toEqual([again]);
+  });
+
+  it("the read is strict: each bad file reads as 'could not be read', and a set on top is refused with the file untouched", async () => {
+    const p = await makeProject(kit);
+    const s = await setSchedule(kit.repo, p.id, input());
+    const AT = "2026-11-10T09:30:00.000Z";
+    const other = { ...s, id: "other-id", url: "https://www.tiktok.com/@someone/", platform: "tiktok" };
+    const without = (k: keyof typeof s) => {
+      const c: Record<string, unknown> = { ...s };
+      delete c[k];
+      return c;
+    };
+    const one = (e: Record<string, unknown>) => JSON.stringify({ formatVersion: 1, schedules: [e] });
+    const cases: Array<[string, string]> = [
+      ["no setAt", one(without("setAt"))],
+      ["setAt not an instant", one({ ...s, setAt: "garbage" })],
+      ["setAt a number", one({ ...s, setAt: 5 })],
+      ["setAt an instant not in the one form", one({ ...s, setAt: "2026-11-10T10:30:00+01:00" })],
+      ["resumedAt not an instant", one({ ...s, resumedAt: "x" })],
+      ["lastAttempt not an object", one({ ...s, lastAttempt: "x" })],
+      ["lastAttempt.at not an instant", one({ ...s, lastAttempt: { at: "x", trigger: "now" } })],
+      ["lastAttempt.trigger not a choice", one({ ...s, lastAttempt: { at: AT, trigger: "later" } })],
+      ["lastAttempt.runId not text", one({ ...s, lastAttempt: { at: AT, trigger: "now", runId: 7 } })],
+      ["lastOutcome of an unknown kind", one({ ...s, lastOutcome: { kind: "weird", at: AT } })],
+      ["lastOutcome missing a field", one({ ...s, lastOutcome: { kind: "refused", at: AT } })],
+      ["lastOutcome.at not an instant", one({ ...s, lastOutcome: { kind: "failed", at: "x", code: "X" } })],
+      ["lastOutcome with a key outside its shape", one({ ...s, lastOutcome: { kind: "failed", at: AT, code: "X", extra: 1 } })],
+      ["title not text", one({ ...s, title: 5 })],
+      ["legalBasis not text", one({ ...s, legalBasis: { a: 1 } })],
+      ["options.until", one({ ...s, options: { until: "2026-02-01" } })],
+      ["options.maxItems", one({ ...s, options: { maxItems: 3 } })],
+      ["an unknown option", one({ ...s, options: { foo: 1 } })],
+      ["an option value not a choice", one({ ...s, options: { quality: "4k" } })],
+      ["two entries with one id", JSON.stringify({ formatVersion: 1, schedules: [s, { ...other, id: s.id }] })],
+      ["two entries with one address", JSON.stringify({ formatVersion: 1, schedules: [s, { ...other, url: s.url, platform: s.platform }] })],
+      ["formatVersion 1.5", JSON.stringify({ formatVersion: 1.5, schedules: [s] })],
+    ];
+    // The table's entries differ from a readable file by the one field only.
+    await writeFile(fileOf(p), JSON.stringify({ formatVersion: 1, schedules: [s, other] }));
+    expect((await listSchedules(kit.repo, p.id)).map((x) => x.id)).toEqual([s.id, "other-id"]);
+    for (const [what, body] of cases) {
+      await writeFile(fileOf(p), body);
+      await expect(listSchedules(kit.repo, p.id), what).rejects.toThrow("The scheduled checks of this project could not be read");
+      await expect(setSchedule(kit.repo, p.id, input({ every: "daily" })), what).rejects.toThrow("The scheduled checks of this project could not be read");
+      expect(await readFile(fileOf(p), "utf8"), what).toBe(body);
+    }
+  });
+
+  it("comments need a legal basis at the set: none given and no default is refused at once (no event, no file, no marker)", async () => {
+    const p = await makeProject(kit);
+    const n = (await auditEvents(kit, p)).length;
+    const err = await setSchedule(kit.repo, p.id, input({ legalBasis: undefined, options: { includeComments: true } })).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(InvalidInputError);
+    expect((err as Error).message).toBe(plainReason("LEGAL_BASIS_REQUIRED"));
+    expect(await since(p, n)).toEqual([]);
+    expect(await scheduleFiles(p)).toEqual([]);
+    expect((await readdir(join(kit.lib.root, ".tmp"))).filter((n) => /^txn-/u.test(n))).toEqual([]);
+    // Without comments the same set is allowed; with the rules' default for social-media data, comments are too
+    // (in an encrypted project: identifiable names are pseudonymized there, as the rules' default asks).
+    await setSchedule(kit.repo, p.id, input({ legalBasis: undefined }));
+    const withDefault = await makeProject(kit, OPEN_GOV.replace("requireLegalBasis: false", 'requireLegalBasis: false\n  defaultLegalBasis:\n    social-media: "public task (Art. 6(1)(e))"'), true);
+    const d = await setSchedule(kit.repo, withDefault.id, input({ legalBasis: undefined, options: { includeComments: true } }));
+    expect(d.options).toEqual({ includeComments: true });
+  });
+
+  it("comments with a legal basis: the store is asked as identifiable", async () => {
+    // Rules that do not call the project identifiable but pseudonymize identifiable names: an identifiable store
+    // carries the pseudonymize-names condition, a plain one does not.
+    const gov = OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: false\n  pseudonymizeFileNames: true");
+    const p = await makeProject(kit, gov, true);
+    let n = (await auditEvents(kit, p)).length;
+    await setSchedule(kit.repo, p.id, input());
+    expect((await since(p, n))[0]!.decision).toEqual({ result: "allow" });
+    n = (await auditEvents(kit, p)).length;
+    await setSchedule(kit.repo, p.id, input({ options: { includeComments: true } }));
+    expect((await since(p, n))[0]!.decision).toEqual({ result: "allow_with_conditions", conditions: [{ type: "pseudonymize-names" }] });
+  });
+
+  for (const how of ["truncated", "another project's sealed file"] as const) {
+    it(`a sealed schedules file that cannot be decrypted (${how}) reads as 'could not be read'; a set on top is refused, the bytes untouched`, async () => {
+      const p = await makeProject(kit, OPEN_GOV, true);
+      await setSchedule(kit.repo, p.id, input());
+      let body: Buffer;
+      if (how === "truncated") body = (await readFile(fileOf(p, true))).subarray(0, -10);
+      else {
+        const q = await makeProject(kit, OPEN_GOV, true);
+        await setSchedule(kit.repo, q.id, input());
+        body = await readFile(fileOf(q, true));
+      }
+      await writeFile(fileOf(p, true), body);
+      await expect(listSchedules(kit.repo, p.id)).rejects.toThrow("The scheduled checks of this project could not be read");
+      await expect(setSchedule(kit.repo, p.id, input({ url: "https://www.tiktok.com/@someone" }))).rejects.toThrow("The scheduled checks of this project could not be read");
+      expect(await readFile(fileOf(p, true))).toEqual(body);
+    });
+  }
+
+  for (const encrypted of [false, true]) {
+    it(`the change log holds each change of a schedule with its before and after${encrypted ? " (encrypted project: sealed, nothing in the clear)" : ""}`, async () => {
+      const p = await makeProject(kit, OPEN_GOV, encrypted);
+      const dir = join(folderOf(p), "changes");
+      const k = projectDataKey(kit.repo, p.id);
+      const changes = async () => {
+        const out: Array<Record<string, unknown>> = [];
+        for (const f of (await readdir(dir).catch(() => [] as string[])).sort()) {
+          for (const line of (await readFile(join(dir, f), "utf8")).split("\n").filter(Boolean)) {
+            const c = JSON.parse(k ? openLine(k.key, p.id, line) : line) as Record<string, unknown> & { entity: { type: string } };
+            if (c.entity.type === "schedule") out.push(c);
+          }
+        }
+        return out;
+      };
+      const step = async (run: () => Promise<unknown>) => {
+        const n = (await changes()).length;
+        await run();
+        return (await changes()).slice(n).map(({ entity, op, field, prev, value, removed }) => ({ entity, op, field, prev, value, removed }));
+      };
+      let s!: Awaited<ReturnType<typeof setSchedule>>;
+      expect(await step(async () => (s = await setSchedule(kit.repo, p.id, input())))).toEqual([{ entity: { type: "schedule", id: s.id }, op: "create", value: s }]);
+      const e = { type: "schedule", id: s.id };
+      expect(await step(() => pauseSchedule(kit.repo, p.id, s.id))).toEqual([{ entity: e, op: "update", field: "/paused", prev: false, value: true }]);
+      kit.clock.now = new Date("2026-11-11T08:00:00.000Z");
+      expect(await step(() => resumeSchedule(kit.repo, p.id, s.id))).toEqual([
+        { entity: e, op: "update", field: "/paused", prev: true, value: false },
+        { entity: e, op: "update", field: "/resumedAt", value: "2026-11-11T08:00:00.000Z" },
+      ]);
+      expect(await step(() => recordScheduleAttempt(kit.repo, p.id, s.id, { trigger: "now", runId: "run-1" }))).toEqual([
+        { entity: e, op: "update", field: "/lastAttempt", value: { at: "2026-11-11T08:00:00.000Z", trigger: "now", runId: "run-1" } },
+      ]);
+      const o = { kind: "refused", at: "2026-11-11T08:00:01.000Z", reason: REASON } as const;
+      expect(await step(() => recordScheduleOutcome(kit.repo, p.id, s.id, o))).toEqual([{ entity: e, op: "update", field: "/lastOutcome", value: o }]);
+      const last = (await listSchedules(kit.repo, p.id))[0]!;
+      expect(await step(() => removeSchedule(kit.repo, p.id, s.id))).toEqual([{ entity: e, op: "delete", prev: last }]);
+      if (encrypted) {
+        for (const f of await readdir(dir)) {
+          const raw = await readFile(join(dir, f));
+          for (const t of ["instagram.com", HANDLE, TITLE, BASIS, REASON]) expect(raw.includes(Buffer.from(t)), t).toBe(false);
+        }
+      }
+    });
+  }
+
+  it("unknown option keys given to setSchedule are dropped", async () => {
+    const p = await makeProject(kit);
+    const s = await setSchedule(kit.repo, p.id, input({ options: { since: "2026-01-01", fooBar: 1 } as never }));
+    expect(s.options).toEqual({ since: "2026-01-01" });
+    expect(await readFile(fileOf(p), "utf8")).not.toContain("fooBar");
+  });
+
+  it("an outcome's instant is stored in one form (UTC with milliseconds); a bad one is refused", async () => {
+    const p = await makeProject(kit);
+    const s = await setSchedule(kit.repo, p.id, input());
+    const after = await recordScheduleOutcome(kit.repo, p.id, s.id, { kind: "failed", at: "2026-11-10T10:30:00+01:00", code: "X" }, { trigger: "now" });
+    expect(after.lastOutcome).toEqual({ kind: "failed", at: "2026-11-10T09:30:00.000Z", code: "X" });
+    expect(after.lastAttempt).toEqual({ at: "2026-11-10T09:30:00.000Z", trigger: "now" });
+    expect(await listSchedules(kit.repo, p.id)).toEqual([after]);
+    const bytes = await readFile(fileOf(p));
+    await expect(recordScheduleOutcome(kit.repo, p.id, s.id, { kind: "failed", at: "tomorrow", code: "X" })).rejects.toBeInstanceOf(TypeError);
+    expect(await readFile(fileOf(p))).toEqual(bytes);
+  });
+
+  it("a set without a title on a schedule that had one removes the title", async () => {
+    const p = await makeProject(kit);
+    await setSchedule(kit.repo, p.id, input());
+    const again = await setSchedule(kit.repo, p.id, input({ title: undefined }));
+    expect("title" in again).toBe(false);
+    expect("title" in (await listSchedules(kit.repo, p.id))[0]!).toBe(false);
   });
 });
