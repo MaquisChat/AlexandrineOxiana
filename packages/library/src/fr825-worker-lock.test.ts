@@ -100,6 +100,9 @@ type CancelMode = "ok" | "never" | "writeAfter" | "slow";
 /** A media worker stand-in that holds each job (status "running") until released; a cancel ends it "cancelled". */
 async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { dropPolls?: boolean; dropPost?: boolean; cancelAnswerMs?: number } = {}) {
   const jobs: HeldJob[] = [];
+  /** Ids are given as each send arrives (a job is listed only once `onPost` has played it, so several sends at once would
+   * otherwise get the same id). */
+  let lastId = 0;
   /** Every request the stand-in was sent (with the token), as "METHOD /path", in the order they came. */
   const requests: string[] = [];
   /** `cancelAnswerMs`: how each slowly answered cancel ended: answered, or cut by the client before its answer. */
@@ -118,7 +121,7 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { code: "UNAUTHORIZED", message: "no" } });
     requests.push(`${req.method} ${req.url}`);
     if (req.method === "POST" && req.url === "/jobs") {
-      const job: HeldJob = { id: `h${jobs.length + 1}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false, released: false };
+      const job: HeldJob = { id: `h${++lastId}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false, released: false };
       await onPost(job).catch(() => {}); // a place taken away: the real worker's tool would fail the same way
       jobs.push(job);
       // `dropPost`: the worker cuts the send instead of answering it (no id reaches the client), as a worker gone away.
