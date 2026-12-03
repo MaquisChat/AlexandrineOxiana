@@ -53,7 +53,6 @@
  * requires encryption at rest or that are encrypted. Files unpacked from archives are always copied.
  */
 import { randomBytes } from "node:crypto";
-import { rmSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { libraryVersion } from "../../resources.js";
@@ -105,7 +104,7 @@ import {
   repoClock,
   recoveryPendingProjects,
 } from "../../repo/repo.js";
-import { activeTemp } from "../../tmp-registry.js";
+import { activeTemp, heldTemp, holdPlace, releasePlace } from "../../tmp-registry.js";
 import { folderListing } from "./scan-read.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
@@ -153,7 +152,7 @@ import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRe
 import { isClosed } from "../../library.js";
 import { reportLabel, writeBatchReport } from "./report.js";
 import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
-import { adapterFor, type ImportSourceAdapter, type ScanItem } from "./scan.js";
+import { adapterFor, unpackingInFlight, type ImportSourceAdapter, type ScanItem } from "./scan.js";
 import { ZOTERO_NOTES } from "../zotero-local.js";
 import { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, NoRoomError, RECOVERY_NOTE, fileMargin, fitSentence, freeRoom, isDiskFull, rememberScan, rememberedScan, spaceMargin, zoteroCopyBytes, zoteroDataDir, type ScanApprovals } from "./space.js";
 import { capAnnotations, conflictVerification, planAnnotations, planBackfill, planUpdate, toAnnotation, uniqueKey, type AnnotationPlan } from "./update.js";
@@ -1007,6 +1006,8 @@ class Run {
 
   private async ensureWorkDir(): Promise<string> {
     if (this.workDir) return this.workDir;
+    // FR-825 (R852 7): after the lock the place is held; nothing makes the folder again.
+    if (this.cutAtLock) throw new ProjectLockedError(this.projectId);
     const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
     activeTemp.add(this.workName);
     await fsp.rm(dir, { recursive: true, force: true });
@@ -1023,20 +1024,28 @@ class Run {
    * ends as at any lock (its `cleanup` finds nothing more to remove).
    */
   private readonly cleanupAtLock = (): void => {
+    // R852 7: an empty file takes the folder's place (made or not yet), so that an unpacking still in flight cannot
+    // make it again and write an entry in the clear; its name is held (sweeps skip it) until that unpacking has answered.
+    this.cutAtLock = true;
     activeTemp.delete(this.workName);
-    if (this.workDir) {
-      try {
-        rmSync(this.workDir, { recursive: true, force: true });
-      } catch {
-        // (on Windows a file still open cannot be removed: the run's own cleanup tries again at its end)
-      }
-    }
+    holdPlace(join(repoLibrary(this.repo).root, ".tmp", this.workName));
   };
+  /** FR-825 (R852 7): the lock removed the work folder and holds its place. */
+  private cutAtLock = false;
 
   private async cleanup(): Promise<void> {
     // R729 N2: the name is dropped BEFORE the folder is removed, so that an unpacking given up and answering late (it
     // may write into this folder after this removal) removes what it wrote, and the folder once empty, itself.
     activeTemp.delete(this.workName);
+    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+    if (heldTemp.has(this.workName)) {
+      // FR-825 (R852 7): a place the lock holds is released here only when no unpacking into it is still in flight;
+      // else the one that answers last releases it (`removeLateUnpacking`). A folder made in it meanwhile (a run
+      // under the same name) is removed, and the place held again.
+      if (unpackingInFlight(this.workName)) holdPlace(dir);
+      else releasePlace(dir);
+      return;
+    }
     if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
   }
 

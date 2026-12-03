@@ -23,7 +23,7 @@ import type { Asset, FieldEvidence, ImportBatch, SourceDraft } from "@ao/core";
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractArchive } from "../../extract/zip.js";
 import { SourceFolderNotAnsweringError } from "../../fs/source-stop.js";
-import { activeTemp } from "../../tmp-registry.js";
+import { activeTemp, heldTemp, releasePlace } from "../../tmp-registry.js";
 import { calibreAdapter } from "../calibre.js";
 import { deviceAdapter } from "../device.js";
 import { bibtexAdapter, cslJsonAdapter, risAdapter } from "../refman.js";
@@ -289,7 +289,20 @@ let zipCounter = 0;
 async function removeLateUnpacking(dest: string): Promise<void> {
   await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
   const work = dirname(dest);
+  // FR-825 (R852 7): a place the lock holds (an empty file) is released once the last unpacking into it has answered.
+  if (heldTemp.has(basename(work))) {
+    if (!unpackingInFlight(basename(work))) releasePlace(work);
+    return;
+  }
   if (!activeTemp.has(basename(work))) await fsp.rmdir(work).catch(() => {});
+}
+
+/** FR-825 (R852 7): unpackings in flight (an abandoned one included, until it answers) per batch work folder name. */
+const unpacking = new Map<string, number>();
+
+/** FR-825 (R852 7): whether an unpacking into the batch work folder `name` has not answered yet. */
+export function unpackingInFlight(name: string): boolean {
+  return (unpacking.get(name) ?? 0) > 0;
 }
 
 /** Items of one archive (unpacked into the work folder), or one unreadable item. */
@@ -311,6 +324,17 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
       "open",
       zipPath,
       async () => {
+        // FR-825 (R852 7): counted until it answers, so that the place the lock holds is released only after it.
+        const work = basename(dirname(dest));
+        unpacking.set(work, (unpacking.get(work) ?? 0) + 1);
+        let counted = true;
+        const answered = () => {
+          if (!counted) return;
+          counted = false;
+          const n = (unpacking.get(work) ?? 1) - 1;
+          if (n > 0) unpacking.set(work, n);
+          else unpacking.delete(work);
+        };
         try {
           // FR-654 M2: the room the entries say they need (bounded by the archive limits) plus the margin kept free beyond
           // an item's files (R413 b) is checked before anything is unpacked; too little stops the batch as a full disk.
@@ -320,8 +344,11 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
             },
           });
         } catch (err) {
+          answered();
           if (abandoned) await removeLateUnpacking(dest);
           throw err;
+        } finally {
+          answered();
         }
       },
       {

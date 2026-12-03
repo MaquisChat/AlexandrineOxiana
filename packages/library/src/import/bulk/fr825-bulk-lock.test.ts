@@ -5,10 +5,9 @@
  * once the run has ended. The run's work folder is removed at the lock itself (its lock stop), not when the run next
  * notices the lock; the run then ends as it does for a lock. A project that is not encrypted keeps its folder.
  */
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildPdf, buildZip } from "../../../../../tests/fixtures/generate.mjs";
@@ -21,7 +20,22 @@ import { createLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import type { Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
-import { createBulkImport, zipAdapter, type BulkImport } from "./index.js";
+import { createBulkImport, folderAdapter, zipAdapter, type BulkImport } from "./index.js";
+import { bulkSpaceSeams } from "./space.js";
+import { activeTemp, heldTemp, isStaleWorkDir } from "../../tmp-registry.js";
+
+/** Test seam: told each time a held place is released (FR-825, R852 7). */
+const releaseSeam: { on?: (path: string) => void } = {};
+vi.mock("../../tmp-registry.js", async (orig) => {
+  const real = await orig<typeof import("../../tmp-registry.js")>();
+  return {
+    ...real,
+    releasePlace: (path: string) => {
+      real.releasePlace(path);
+      releaseSeam.on?.(path);
+    },
+  };
+});
 
 /** Test seam: awaited once before the run's next store of items (the archive is unpacked by then). */
 const storeSeam: { before?: () => Promise<void> } = {};
@@ -107,7 +121,15 @@ async function plainFiles(): Promise<string[]> {
   }
   return found.sort();
 }
+/** Every `.tmp/batch-*` entry (a folder, or the empty file that holds a removed folder's place). */
 const batchDirs = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("batch-"));
+/** The place of `.tmp/<name>`: an empty regular file (held), a folder, or nothing. */
+async function placeOf(name: string): Promise<"held" | "folder" | "none" | "other"> {
+  const st = await stat(join(lib.root, ".tmp", name)).catch(() => undefined);
+  if (!st) return "none";
+  if (st.isDirectory()) return "folder";
+  return st.isFile() && st.size === 0 ? "held" : "other";
+}
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr825-bulk-"));
@@ -121,6 +143,9 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   storeSeam.before = undefined;
+  releaseSeam.on = undefined;
+  delete bulkSpaceSeams.freeSpace;
+  vi.restoreAllMocks();
   await agent.close();
   handle.close();
   await lib.close();
@@ -158,11 +183,15 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     expect(during).toEqual([".tmp/batch-<id>/zip-1/notes.pdf"]);
 
     const [dir] = await batchDirs();
+    expect(await placeOf(dir!)).toBe("folder");
     const locking = repo.lockProject(p.id);
-    // FR-825: gone as soon as lockProject has returned (checked before anything else runs), while the run is still held.
-    expect(existsSync(join(lib.root, ".tmp", dir!))).toBe(false);
+    // FR-825: gone as soon as lockProject has returned (checked before anything else runs), while the run is still held;
+    // R852 7: an empty file holds its place.
+    expect(await placeOf(dir!)).toBe("held");
+    // ... its name held (every sweep skips it) and no longer claimed by the run (B3: whoever the place waited for frees it).
+    expect(heldTemp.has(dir!)).toBe(true);
+    expect(activeTemp.has(dir!)).toBe(false);
     expect(await plainFiles()).toEqual([]);
-    expect(await batchDirs()).toEqual([]);
     await locking;
     expect(repo.isUnlocked(p.id)).toBe(false);
     expect(await plainFiles()).toEqual([]);
@@ -172,7 +201,8 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     const r = await done;
     expect(r.state).toBe("failed"); // the lock's path: ProjectLockedError, no item's failure
     expect(r.counts.failed).toBe(0);
-    expect(await batchDirs()).toEqual([]);
+    expect(await batchDirs()).toEqual([]); // no unpacking was in flight: the run's end freed the place
+    expect(heldTemp.has(dir!)).toBe(false);
     expect(await plainFiles()).toEqual([]);
   });
 
@@ -200,5 +230,92 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     expect(r.state).toBe("finished");
     expect(r.counts.failed).toBe(0);
     expect(await batchDirs()).toEqual([]);
+  });
+
+  it("5c. (R852 7, M-5) a lock while an archive is being unpacked: its place is held until the unpacking has answered (its late write fails), then freed at once", async () => {
+    const { project: p } = await repo.createProject({ name: "Enc", governanceYaml: ENC_GOV, encryption: { enabled: true, passphrase: "pw" } });
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "a.pdf"), await buildPdf({ title: "First", lines: ["page"] }));
+    const pdf = Buffer.concat([await buildPdf({ title: "Field notes", lines: ["page"] }), Buffer.from(`\n% ${MARK}\n`)]);
+    await writeFile(join(src, "b.zip"), buildZip([{ name: "notes.pdf", data: pdf }]));
+    // The unpacking of b.zip is held before it writes its first entry (its room check).
+    let unpacking!: () => void;
+    const inFlight = new Promise<void>((r) => (unpacking = r));
+    let letGo!: () => void;
+    const gate = new Promise<void>((r) => (letGo = r));
+    let held = false;
+    bulkSpaceSeams.freeSpace = async (dir) => {
+      if (!held && basename(dir).startsWith("batch-")) {
+        held = true;
+        unpacking();
+        await gate;
+      }
+      return Number.MAX_SAFE_INTEGER;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await inFlight;
+    const [dir] = await batchDirs();
+    expect(await placeOf(dir!)).toBe("folder");
+    repo.lockProject(p.id);
+    expect(await placeOf(dir!)).toBe("held");
+    // The run ends as at a lock; the unpacking it gave up has not answered: the place stays held (a sweep skips it).
+    const r = await h.done;
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    expect(await placeOf(dir!)).toBe("held");
+    expect(heldTemp.has(dir!)).toBe(true);
+    expect(isStaleWorkDir(dir!)).toBe(false);
+    // The unpacking answers late: its write finds no place; the place is freed as soon as it has answered.
+    const released = new Promise<string>((res) => (releaseSeam.on = res));
+    letGo();
+    expect(basename(await released)).toBe(dir);
+    expect(await placeOf(dir!)).toBe("none");
+    expect(heldTemp.has(dir!)).toBe(false);
+    expect(await batchDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("5d. (R852 7, the review's B4) a run that ended before any lock leaves no listener: a later lock writes no stray empty file", async () => {
+    const { project: p } = await repo.createProject({ name: "Enc", governanceYaml: ENC_GOV, encryption: { enabled: true, passphrase: "pw" } });
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "x.zip"), buildZip([{ name: "notes.pdf", data: await buildPdf({ title: "Field notes", lines: ["page"] }) }]));
+    const h = await bulk.startBatch(p.id, zipAdapter(join(src, "x.zip")));
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    expect(await batchDirs()).toEqual([]);
+    await repo.lockProject(p.id);
+    expect(await batchDirs()).toEqual([]);
+  });
+
+  it("5e. (R852 7, the review's B5) a lock while the run builds its look-ups (before any folder is made): the place is held at once; no folder is made afterwards", async () => {
+    const { project: p } = await repo.createProject({ name: "Enc", governanceYaml: ENC_GOV, encryption: { enabled: true, passphrase: "pw" } });
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "x.zip"), buildZip([{ name: "notes.pdf", data: Buffer.concat([await buildPdf({ title: "N", lines: ["p"] }), Buffer.from(`\n% ${MARK}\n`)]) }]));
+    let reached!: () => void;
+    const inLookup = new Promise<void>((r) => (reached = r));
+    let letGo!: () => void;
+    const gate = new Promise<void>((r) => (letGo = r));
+    const real = repo.getGovernance.bind(repo);
+    vi.spyOn(repo, "getGovernance").mockImplementation(async (...a: Parameters<Repo["getGovernance"]>) => {
+      if (new Error().stack?.includes("buildLookup")) {
+        reached();
+        await gate;
+      }
+      return real(...a);
+    });
+    const h = await bulk.startBatch(p.id, zipAdapter(join(src, "x.zip")));
+    await inLookup;
+    expect(await batchDirs()).toEqual([]);
+    repo.lockProject(p.id);
+    expect(await placeOf(`batch-${h.batchId}`)).toBe("held");
+    letGo();
+    const r = await h.done;
+    expect(r.state).toBe("failed");
+    expect(r.counts.failed).toBe(0);
+    expect(await batchDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
   });
 });
