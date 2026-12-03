@@ -190,3 +190,57 @@ The test runs, each alone, in the foreground, at `nice -n 10`:
 - `git status --short`: empty.
 
 **Scratch files.** They are all in my own session scratchpad, `/tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad/t3fix2/`. The probe test file I put in the worktree folder (`probe-fix2.test.ts`) was removed by its exact name.
+
+## Follow-up (Ruling R872)
+
+R872 accepted NEEDS A RULING 1 and 2 as they are. For point 3, it asked for one change: a missing limit fails closed. That change is commit **cdb8009** (`fix(library): the page proxy refuses to start without its two limits (stage 3, T3; R872)`), with the two trailers. It is not pushed, and `git status --short` is empty.
+
+### What was built (proxy.ts)
+- **`limitOf(s, name)`** (proxy.ts:192) checks one limit. It reads the field from the null-prototype copy made by `settingsOf`, so only the caller's own field counts.
+- The value must be a number with `Number.isSafeInteger(v) && v > 0`. Otherwise `limitOf` throws `TypeError("<field> must be a positive safe integer")`. The message names the field and gives no value.
+- **Where it is called:** proxy.ts:225-226, right after `settingsOf`. That is before the credentials and before `http.createServer`, so nothing exists that would need closing. Because `startFetchProxy` is async, the throw becomes a rejection.
+- **Typing:** `maxBytes` and `maxRequests` are now plain `number`s. The three `!` assertions are gone (:299, :312, :371).
+- No default was invented.
+
+### Tests (proxy.test.ts:1703ff, "the proxy refuses to start without its two limits (R872)")
+1. **Each bad value is refused.** For each field, the start rejects with a `TypeError` when the field is left out, `undefined`, `NaN`, `Infinity`, `0`, `-1`, `1.5` or `"5"`. Each time the test also checks:
+   - the message contains the field's name and no digit;
+   - `http.createServer` was never called;
+   - `process.getActiveResourcesInfo().length` is unchanged;
+   - no `uncaughtException` or `unhandledRejection` fired.
+   - A control case: `maxBytes: 1, maxRequests: 1` does start.
+2. **A valid value on the prototype is not used.** For each field, `Object.prototype[field] = 5` is set non-enumerable and removed in `finally`, and the caller leaves the field out. The start still rejects in a test run and with `NODE_ENV=production`, and both runs make the same checks.
+- **Seen failing first,** before the product change: `maxBytes left out: expected undefined to be an instance of TypeError`, and the same for the prototype case.
+
+### Changed lines of existing tests
+These are in proxy.test.ts, in the test at :1552 ("allowLoopback, maxBytes and maxRequests on Object.prototype…").
+- Its title gains "(a limit left out: no start)".
+- **Removed:** two blocks.
+  - `withPrototype("maxRequests", 0, …)`: start without `maxRequests`, then `get http://10.0.0.1/` → 403 and `refused` = `[private-address]`.
+  - `withPrototype("maxBytes", 1, …)`: the same for `maxBytes`.
+- **Replaced by** (:1561-1566): for `maxRequests` and `maxBytes`, `withPrototype(name, 5, …)` with `expect(startFetchProxy(without(…, name))).rejects.toThrow(TypeError)`.
+- The `allowLoopback` block of the same test is unchanged.
+
+### Mutations
+Each was applied alone, run, and restored with `git checkout -- <file>`. The script is `/tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad/t3fix2/mutate2.py`.
+
+| # | Mutation | Tests failed |
+|---|---|---|
+| L1 | the check removed (the old behaviour) | 3 |
+| L2 | the check reads the caller's object (`limitOf(o, …)`, a plain read) | 2 |
+| L3 | `v < 0` (that is, `>= 0`) in place of `> 0` | 1 |
+| L4 | the check on `maxBytes` only | 3 |
+
+**A slip, corrected.** Before cdb8009, my first L1 run's `git checkout -- proxy.ts` restored the committed file and removed my uncommitted change. I re-applied the change, saw `proxy.test.ts` pass 56/56 and the typecheck exit 0, committed, and only then ran the mutations.
+
+### Runs
+Each test run was alone, in the foreground, at `nice -n 10`:
+
+| File | Runs | Result | Time |
+|---|---|---|---|
+| proxy.test.ts | 3 | 56/56 each | 4.72 s, 5.05 s, 4.79 s |
+| proxy-fuzz.test.ts | 1 | 2/2 | 1.80 s |
+| address.test.ts | 1 | 9/9 | 1.42 s |
+
+- The typecheck exits 0.
+- **One earlier time-out.** In the run that showed the new tests failing, before the product change, the existing test "a tunnel that carries nothing ends after the idle time-out…" timed out at 120 s once. That test comes earlier in the file than anything I changed. It passed in all five later runs of the file, so I take it as load on the shared machine.
