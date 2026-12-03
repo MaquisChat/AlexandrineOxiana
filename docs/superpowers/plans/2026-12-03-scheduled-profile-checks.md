@@ -434,17 +434,17 @@ Every sentence, label and button this stage adds. `{p}` project name; `{date}` a
 ## Open points
 
 **Rulings by the coordinator on the plan writer's points (Ruling R827)**
-1. *A check held for weeks.* Not in the notice in this stage: a download that did not finish is already announced on the Library and Capture screens ("Resume downloads"), and the list says S24. ASKED OF THE OWNER (the answer can add it to Task 5 later; nothing in Tasks 1–3 depends on it).
+1. *A check held for weeks.* Not in the notice in this stage: a download that did not finish is already announced on the Library and Capture screens ("Resume downloads"), and the list says S24. THE OWNER AGREED (answer (a), Ruling R828).
 2. *"Add a profile" offers only profiles of the download runs this version keeps.* Accepted; S33 tells the person what to do.
 3. *The first check after opening or unlocking waits 2 minutes*, as the Zotero scheduler's (one behaviour for both; "a few minutes" in S8), not 5.
-4. *The first check counts from when the schedule was set.* Accepted (a capture by hand is not a check; "Check now" is there). ASKED OF THE OWNER as a call they may change; Task 1 is not affected (`countFrom` is the caller's), Task 2 stores `setAt`.
+4. *The first check counts from when the schedule was set.* Accepted (a capture by hand is not a check; "Check now" is there). THE OWNER AGREED (answer (a), Ruling R828).
 5. *An outcome, a pause and a removal must be possible in a project where captures are refused* (test added to Task 2).
 6. *The sign-in wait stops only a run that has made no progress* (test added to Task 3).
 7. *"Check now" while another download of the project runs is refused with S25*, not queued. Accepted.
 8. *Dates in the list* follow the convention of R824 (e): the project's day when it has a zone, else the computer's, never the word "UTC". The list formats them in the UI as Task 4 says; batch D2 does not touch them.
 9. *The run journal says "desktop" for a scheduled run*, so after a restart the downloads list does not say that a run was started by a check (S28 shows only while the app has been running). Left as it is: listed as FR-817, not built (the journal's format is not changed for a line of text).
 10. *The 1-hour steady floor* (R276 c's 5 minutes for Zotero) is accepted, for the reason given.
-11. *The new sentences (S1–S41) go to the owner before Tasks 4 and 5 are built.* Tasks 1, 2 and 3 add no sentence a person reads, apart from texts that exist already, and may be built first.
+11. *The new sentences (S1–S41) go to the owner before Tasks 4 and 5 are built.* The owner reads them on the checks page (its first section, groups `sent-1` to `sent-5`; Ruling R828); a change they ask for is made in "New sentences" here and in `docs/review/stage1-new-sentences.md` before Task 4 starts. Tasks 1, 2 and 3 add no sentence a person reads, apart from texts that exist already, and may be built first.
 
 **Found against the code or the rulings (the plan writer's notes, kept)**
 - `CaptureRunData.startedBy` is `"desktop"` only (`packages/library/src/job-journal.ts:133`); see ruling 9.

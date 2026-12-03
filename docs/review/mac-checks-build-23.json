@@ -1,8 +1,286 @@
 {
   "build": 23,
   "ready": false,
-  "notice": "Build 23 is not out yet. You can read the checks now; please start them once I say in the chat that the build is ready. A few details here may still change before then (the dates that end in “UTC”).",
+  "notice": "Build 23 is not out yet, so please do not start the Mac checks: I will say in the chat when it is ready. The first section, the new sentences, can be answered now.",
   "sections": [
+    {
+      "id": "sentences",
+      "kind": "sentences",
+      "title": "To read now: the new sentences for scheduled profile checks",
+      "intro": "These are all the words the first stage of scheduled profile checks would add to the app: 41 sentences, labels and buttons, in five groups. No screen with these words is built until you have answered. In them, {p} is the project's name, {date} a day such as “7 Dec”, {n} a number, and {reason} the app's own reason in its existing words (for example “Protocol expired on 1 December 2026”).",
+      "checks": [
+        {
+          "id": "sent-1",
+          "title": "The “Capture profile” form (S1 to S6)",
+          "why": "Shown on the Capture screen, in the form where you capture a profile.",
+          "items": [
+            {
+              "n": "S1",
+              "role": "label",
+              "text": "\"Check again\""
+            },
+            {
+              "n": "S2",
+              "role": "choices",
+              "text": "\"Never\" · \"Every day\" · \"Every week\""
+            },
+            {
+              "n": "S3",
+              "role": "hint",
+              "text": "\"With every day or every week, the app captures this profile again by itself while it is open, and saves what is new as this capture does. A check always reads the whole profile: a “Posts until” date and a maximum number of items are not kept for it.\""
+            },
+            {
+              "n": "S4",
+              "role": "note (a \"Posts from\" date with a check chosen)",
+              "text": "\"Checks keep the “Posts from” date, so posts removed from the platform are not noticed for this profile.\""
+            },
+            {
+              "n": "S5",
+              "role": "after the start, schedule set",
+              "text": "\"The capture has started. This profile is checked again every week; the next check is on {date}.\" (and \"every day\")"
+            },
+            {
+              "n": "S6",
+              "role": "after the start, schedule not set",
+              "text": "\"The capture has started, but its scheduled check could not be set: {reason} Set it under “Scheduled checks” below.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 2
+        },
+        {
+          "id": "sent-2",
+          "title": "The “Scheduled checks” list (S7 to S28)",
+          "why": "Shown in the new list on the Capture screen, below the capture queue. S28 is a line in the capture queue itself.",
+          "items": [
+            {
+              "n": "S7",
+              "role": "heading",
+              "text": "\"Scheduled checks\""
+            },
+            {
+              "n": "S8",
+              "role": "intro",
+              "text": "\"These profiles are captured again by themselves while the app is open. A check that was due while the app was closed runs once, a few minutes after the library is opened.\""
+            },
+            {
+              "n": "S9",
+              "role": "empty",
+              "text": "\"No profile is checked by itself yet. Choose “Check again” when you capture a profile, or add one you captured earlier.\""
+            },
+            {
+              "n": "S10",
+              "role": "columns",
+              "text": "\"Profile\" · \"How often\" · \"Last check\" · \"Next check\"; values \"Every day\" · \"Every week\""
+            },
+            {
+              "n": "S11",
+              "role": "after Remove",
+              "text": "\"The scheduled check of this profile is removed. Nothing it captured is removed.\""
+            },
+            {
+              "n": "S12",
+              "role": "buttons",
+              "text": "\"Check now\" · \"Pause\" · \"Resume\" · \"Remove\" · \"Add a profile\" · \"Add\" · \"Cancel\""
+            },
+            {
+              "n": "S13",
+              "role": "after Check now",
+              "text": "\"The check has started. Its progress is shown in the capture queue.\""
+            },
+            {
+              "n": "S14",
+              "role": "after Add or a change",
+              "text": "\"This profile is checked again every week; the next check is on {date}.\" (and \"every day\")"
+            },
+            {
+              "n": "S15",
+              "role": "last check, none",
+              "text": "\"Not checked yet\""
+            },
+            {
+              "n": "S16",
+              "role": "refused",
+              "text": "\"{date} — could not run: {reason}\""
+            },
+            {
+              "n": "S17",
+              "role": "failed",
+              "text": "\"{date} — failed: {reason}\""
+            },
+            {
+              "n": "S18",
+              "role": "completed",
+              "text": "\"{date} — {change line}\""
+            },
+            {
+              "n": "S19",
+              "role": "failed, sign-in",
+              "text": "\"{date} — failed: the browser's sign-in could not be read, because the computer asked for permission and nobody answered within 15 minutes.\""
+            },
+            {
+              "n": "S20",
+              "role": "attempt without outcome, or paused run",
+              "text": "\"{date} — did not finish. Press “Resume downloads” to go on, or stop that download.\""
+            },
+            {
+              "n": "S21",
+              "role": "stopped",
+              "text": "\"{date} — stopped by you\""
+            },
+            {
+              "n": "S22",
+              "role": "checking",
+              "text": "\"Checking now\""
+            },
+            {
+              "n": "S23",
+              "role": "paused",
+              "text": "\"Paused\" (next check \"—\")"
+            },
+            {
+              "n": "S24",
+              "role": "next check held, run waiting",
+              "text": "\"Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on.\""
+            },
+            {
+              "n": "S25",
+              "role": "next check held, busy",
+              "text": "\"Waiting for another download of this project to finish.\""
+            },
+            {
+              "n": "S26",
+              "role": "next check held, read-only",
+              "text": "\"Waiting: the library cannot be changed right now.\""
+            },
+            {
+              "n": "S27",
+              "role": "next check due",
+              "text": "\"Due now\""
+            },
+            {
+              "n": "S28",
+              "role": "queue line",
+              "text": "\"Started by a scheduled check.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 6
+        },
+        {
+          "id": "sent-3",
+          "title": "“Add a profile” (S29 to S33)",
+          "why": "Shown when you add a profile you captured earlier to the list.",
+          "items": [
+            {
+              "n": "S29",
+              "role": "label",
+              "text": "\"Profile\"; option \"{Platform} · {title}\""
+            },
+            {
+              "n": "S30",
+              "role": "label",
+              "text": "\"How often\""
+            },
+            {
+              "n": "S31",
+              "role": "hint",
+              "text": "\"The check repeats the options of this profile's last capture, with the legal basis you confirm here.\""
+            },
+            {
+              "n": "S32",
+              "role": "legal basis hint (rules need one)",
+              "text": "\"This project's rules need a legal basis for social-media data that can identify people. Confirm it here; each check records it with what it saves.\""
+            },
+            {
+              "n": "S33",
+              "role": "no candidates",
+              "text": "\"There is no profile captured earlier in this project to add. Capture a profile above and choose “Check again”.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 2
+        },
+        {
+          "id": "sent-4",
+          "title": "When something goes wrong (S34 to S37)",
+          "why": "S36 is the notice shown on every screen while a profile's last check was refused or failed.",
+          "items": [
+            {
+              "n": "S34",
+              "role": "newer",
+              "text": "\"The scheduled checks of this project were saved by a newer version of the app, so they do not run here. Update the app to change them.\""
+            },
+            {
+              "n": "S35",
+              "role": "unreadable",
+              "text": "\"The scheduled checks of this project could not be read, so none of them runs. Nothing else in the project is affected.\""
+            },
+            {
+              "n": "S36",
+              "role": "the notice",
+              "text": "\"The last scheduled check of a profile in {p} could not run or failed. The reason is under “Scheduled checks” on the Capture screen; the check is tried again at its next time.\""
+            },
+            {
+              "n": "S37",
+              "role": "a change not saved",
+              "text": "\"This could not be saved.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 2
+        },
+        {
+          "id": "sent-5",
+          "title": "The “what changed” line (S38 to S41)",
+          "why": "Pieces joined with commas after a check, for example “3 new videos, 1 removed, bio changed”. It says “post” on Instagram and TikTok and “video” on YouTube.",
+          "items": [
+            {
+              "n": "S38",
+              "role": "",
+              "text": "\"{n} new post\" / \"{n} new posts\" · \"{n} new video\" / \"{n} new videos\""
+            },
+            {
+              "n": "S39",
+              "role": "",
+              "text": "\"{n} removed\" · \"{n} back on the platform\" · \"{n} caption edited\" / \"{n} captions edited\" · \"{n} not saved\""
+            },
+            {
+              "n": "S40",
+              "role": "",
+              "text": "\"name changed\" · \"bio changed\" · \"links changed\""
+            },
+            {
+              "n": "S41",
+              "role": "nothing",
+              "text": "\"nothing new\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 1
+        }
+      ]
+    },
     {
       "id": "start",
       "title": "Getting and starting build 23",

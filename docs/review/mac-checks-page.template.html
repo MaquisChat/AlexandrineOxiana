@@ -163,6 +163,11 @@
   .opt[data-kind="warn"] input:checked + span::before { border-color: var(--warn); background: var(--warn); box-shadow: inset 0 0 0 3px var(--warn-soft); }
   .opt[data-kind="skip"] input:checked + span { background: var(--skip-soft); border-color: var(--skip); }
   .opt[data-kind="skip"] input:checked + span::before { border-color: var(--skip); background: var(--skip); box-shadow: inset 0 0 0 3px var(--skip-soft); }
+  .sents { margin-top: 12px; display: grid; gap: 8px; }
+  .sent { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  .sent-head { display: flex; gap: 8px; align-items: baseline; font-size: 13px; color: var(--muted); }
+  .sent-n { font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; }
+  .sent-text { margin-top: 2px; overflow-wrap: anywhere; }
   .note-row { margin-top: 10px; }
   .note-row label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 4px; }
   textarea {
@@ -192,7 +197,7 @@
   <header>
     <p class="eyebrow">Alexandrine Oxiana</p>
     <h1 id="page-title">Mac checks</h1>
-    <p class="lede">Go down the list on your Mac. For each check, do the steps, then click what happened. Your answers are saved as you click, so you can stop and come back. A note is never required, but helps when something looked wrong.</p>
+    <p class="lede">Go down the list on your Mac. For each check, do the steps, then click what happened. Your answers are saved as you click, so you can stop and come back. A note is never required, but helps when something looked wrong. The first section is reading only: sentences to approve before they are built.</p>
     <div class="notice" id="notice" hidden></div>
   </header>
 
@@ -253,7 +258,7 @@
     if (idx == null) return "";
     if (idx === 0) return "good";
     var label = check.options[idx] || "";
-    if (/^(I could not|I cannot|Still running)/.test(label)) return "skip";
+    if (/^(I could not|I cannot|I have not|Still running)/.test(label)) return "skip";
     return "warn";
   }
 
@@ -289,6 +294,7 @@
     var n = 0;
     data.sections.forEach(function (sec) {
       var optional = sec.id === "more";
+      var aside = sec.kind === "sentences";
       var total = sec.checks.reduce(function (a, c) { return a + (c.minutes || 0); }, 0);
       var holder, body;
       var head = el("div", "sec-head");
@@ -313,10 +319,10 @@
       }
       holder.id = "sec-" + sec.id;
       sec.checks.forEach(function (c) {
-        n += 1;
+        if (!aside) n += 1;
         var check = {
-          id: c.id, title: c.title, options: c.options, core: !optional,
-          minutes: c.minutes || 0, number: n
+          id: c.id, title: c.title, options: c.options, core: !optional && !aside, aside: aside,
+          minutes: c.minutes || 0, number: aside ? "" : n + "."
         };
         checks.push(check);
         byId[c.id] = check;
@@ -331,28 +337,42 @@
     var art = el("article", "card");
     art.id = "check-" + c.id;
     var head = el("div", "card-head");
-    head.appendChild(el("span", "num", check.number + "."));
+    if (check.number) head.appendChild(el("span", "num", check.number));
     head.appendChild(el("h3", null, c.title));
     head.appendChild(el("span", "min", minutesText(check.minutes)));
     art.appendChild(head);
     if (c.why) art.appendChild(el("p", "why", c.why));
     if (c.unconfirmed) art.appendChild(el("span", "tag", "The names on screen may differ a little from these steps"));
-    var ol = el("ol", "steps");
-    (c.steps || []).forEach(function (s) {
-      var li = el("li");
-      appendLinked(li, s);
-      ol.appendChild(li);
-    });
-    art.appendChild(ol);
-    var ex = el("div", "expect");
-    ex.appendChild(el("b", null, "You should see"));
-    var exText = el("span");
-    appendLinked(exText, c.expect || "");
-    ex.appendChild(exText);
-    art.appendChild(ex);
+    if (c.items) {
+      var sents = el("div", "sents");
+      c.items.forEach(function (it) {
+        var row = el("div", "sent");
+        var rowHead = el("div", "sent-head");
+        rowHead.appendChild(el("span", "sent-n", it.n));
+        if (it.role) rowHead.appendChild(el("span", null, it.role));
+        row.appendChild(rowHead);
+        row.appendChild(el("p", "sent-text", it.text));
+        sents.appendChild(row);
+      });
+      art.appendChild(sents);
+    } else {
+      var ol = el("ol", "steps");
+      (c.steps || []).forEach(function (s) {
+        var li = el("li");
+        appendLinked(li, s);
+        ol.appendChild(li);
+      });
+      art.appendChild(ol);
+      var ex = el("div", "expect");
+      ex.appendChild(el("b", null, "You should see"));
+      var exText = el("span");
+      appendLinked(exText, c.expect || "");
+      ex.appendChild(exText);
+      art.appendChild(ex);
+    }
 
     var fs = el("fieldset");
-    fs.appendChild(el("legend", null, "What happened?"));
+    fs.appendChild(el("legend", null, c.items ? "Are these fine?" : "What happened?"));
     var opts = el("div", "opts");
     var radios = [];
     c.options.forEach(function (label, idx) {
@@ -374,7 +394,7 @@
     art.appendChild(fs);
 
     var noteRow = el("div", "note-row");
-    var noteLabel = el("label", null, "Note (optional): what did you see?");
+    var noteLabel = el("label", null, c.items ? "Note: which numbers, and what should change?" : "Note (optional): what did you see?");
     var note = document.createElement("textarea");
     note.id = "note-" + c.id;
     note.rows = 1;
@@ -425,7 +445,7 @@
     });
     var done = counts.good + counts.warn + counts.skip;
     var extraDone = checks.filter(function (c) {
-      return !c.core && state[c.id] && typeof state[c.id].choice === "number";
+      return !c.core && !c.aside && state[c.id] && typeof state[c.id].choice === "number";
     }).length;
     var text = document.getElementById("bar-text");
     text.textContent = "";
@@ -435,6 +455,11 @@
     if (counts.skip) bits.push(counts.skip + " not tried");
     if (left) bits.push("about " + left + " min left");
     if (extraDone) bits.push(extraDone + " optional");
+    var aside = checks.filter(function (c) { return c.aside; });
+    if (aside.length) {
+      var asideDone = aside.filter(function (c) { return state[c.id] && typeof state[c.id].choice === "number"; }).length;
+      bits.push("sentences " + asideDone + " of " + aside.length);
+    }
     if (done === core.length && !left) bits.unshift("all done");
     if (bits.length) text.appendChild(el("span", "bar-sub", " · " + bits.join(" · ")));
     var pct = function (x) { return (100 * x / core.length) + "%"; };
@@ -663,7 +688,7 @@
     checks.forEach(function (c) {
       var a = state[c.id];
       var has = a && typeof a.choice === "number";
-      if (!has && !(a && a.note)) { if (c.core) open.push(c.id); return; }
+      if (!has && !(a && a.note)) { if (c.core || c.aside) open.push(c.id); return; }
       var k = has ? kindOf(c, a.choice) : "";
       var mark = k === "good" ? "[OK]" : k === "warn" ? "[LOOK]" : k === "skip" ? "[NOT TRIED]" : "[NOTE ONLY]";
       var line = mark + " " + c.id + " " + c.title + (has ? " — " + a.label : "");

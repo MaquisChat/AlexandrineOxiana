@@ -339,4 +339,7 @@ The coordinator's rulings after the whole-branch review and the owner's first tr
 | The Windows app after everything else | The owner | Priority |
 | Existing open-source tools reused where possible | The owner | Speed; licence AGPL-3.0-or-later decides what fits |
 | GitHub's checks: a new session on the repository's current name, after build 23 | Coordinator (R825), for the owner to do | This session cannot attach it (R795) |
-
+| Stage 1's first check counts from when the schedule was set; a check waiting behind an unfinished download is not in the notice | The owner (answers 2 a and 3 a; R828) | "Check now" exists; the unfinished download is already announced |
+| The first check after opening waits 2 minutes; "Check now" is refused while another download of the project runs; "Add a profile" offers only profiles of kept runs | Coordinator (R827); the owner: "the other checks look fine" | One behaviour with the Zotero sync; no queue of unattended runs |
+| The new sentences of stage 1 are approved on the checks page, group by group | The owner (R828) | One place to click through |
+| Phase 2 also gets: saved comments shown and searchable; Instagram 24-hour stories; comments on Instagram picture posts — the last two behind a switch that is off by default and explains the risk | The owner (R828); the switch's reading and "a short design each first" by the coordinator | Stories are meant to disappear and viewers may be visible; fetching comments risks the researcher's account |
