@@ -9,8 +9,10 @@
  *   held by the runner, or a check of it going ("busy"); a run of it interrupted or paused ("run-waiting": nothing goes
  *   on by itself after a quit, R668); its rules cannot be read ("rules-unreadable", R829: asked BEFORE the door with the
  *   read a capture uses, so that no refused decision is written to the audit log at every tick); and the door's own
- *   423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING` and `RUN_ALREADY_RUNNING`. In a pass, also any scheduled check going in
- *   any project, whichever core started it: one scheduled check at a time in the library.
+ *   423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING` and `RUN_ALREADY_RUNNING`. In a pass, also any check going in any project,
+ *   whichever core started it: one UNATTENDED start at a time in the library (Ruling R837 (7)). "Check now" is the
+ *   person's own act, like a capture by hand: it is held only by its own project's holds, so it may start while another
+ *   project's check runs (the platform's lane, R116, still puts two captures of one platform one after the other).
  * - **Refused** (an attempt; outcome `refused` with the engine's own text): the door's `PolicyDeniedError`, the
  *   acknowledgement missing, a run that ends failed with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED` or `POLICY_DENIED` (the
  *   last also when the run's own start or a store is refused after the door: `RunEnd.reason`, Ruling R837).
@@ -173,7 +175,10 @@ function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; remove
 
 export class ProfileChecks {
   private core: DueCore<CheckItem> | undefined;
-  /** The checks going, in any project, whichever core started them (one at a time in a pass). */
+  /**
+   * The checks going (scheduled or "Check now"), in any project, whichever core started them: while one is going a pass
+   * starts nothing (one unattended start at a time); "Check now" is held only by its own project's (Ruling R837 (7)).
+   */
   private readonly going = new Set<Going>();
   /** Projects whose schedules file could not be read (one note each, until it reads again). */
   private readonly unreadable = new Set<string>();
@@ -335,7 +340,7 @@ export class ProfileChecks {
   }
 
   private async obstacle(state: ServiceState, s: Session, item: CheckItem): Promise<DueObstacle | undefined> {
-    // One scheduled check at a time in the library, whichever core started it.
+    // One unattended start at a time in the library: nothing while any check is going, whichever core started it.
     if (this.going.size > 0) return { kind: "busy" };
     if (this.lockedNow(s, item.group)) return { kind: "held", why: "locked" };
     const hold = await this.hold(state, s, item.group);

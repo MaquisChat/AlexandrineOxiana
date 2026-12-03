@@ -171,7 +171,11 @@ export class DownloadRunner {
     return this.runs.has(runId);
   }
 
-  /** Any run of the project held here: downloading, waiting, waiting its turn or being resumed. */
+  /**
+   * Any run of the project held here: downloading, waiting, waiting its turn or being resumed. The project's scheduled
+   * checks are held ("busy") while it answers true; it says nothing of other projects (one unattended start at a time
+   * in the library is the holder's own rule, profile-checks.ts, Ruling R837 (7)).
+   */
   heldIn(projectId: string): boolean {
     for (const h of this.runs.values()) if (h.projectId === projectId) return true;
     return false;

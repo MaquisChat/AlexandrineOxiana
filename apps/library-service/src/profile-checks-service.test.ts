@@ -453,3 +453,41 @@ describe("a check refused by the rules after the door (Ruling R837, I1 and I2)",
     expect(sch!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason: plainReason("POLICY_CHANGED_RUN") });
   });
 });
+
+describe("the door's order (Ruling R837 (6), M4)", () => {
+  it("rules that refuse AND an acknowledgement missing: the door answers with the rules' refusal, by hand and for a check", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    // A check of the address with a browser sign-in, set while the rules allowed it; the acknowledgement was never given.
+    await setSchedule(repo(), pid, { url: urlOf(HANDLES[0]), every: "daily", options: { cookiesFromBrowser: "firefox" } });
+    setRules(pid, NO_DOWNLOADER);
+    const r = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: urlOf(HANDLES[0]), options: { cookiesFromBrowser: "firefox" } } });
+    expect(r.status, r.body).toBe(403);
+    expect(r.json.error.code).toBe("POLICY_DENIED");
+    const reason = r.json.error.reason as string;
+    expect(reason).toEqual(expect.any(String));
+    expect(reason).not.toContain("acknowledg");
+    // The scheduled check of that address and options: refused with the rules' reason, not the acknowledgement's.
+    shift += 2 * DAY;
+    await afterPasses(3);
+    const [after] = await listSchedules(repo(), pid);
+    expect(after!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason });
+    expect(starts).toEqual([]);
+  });
+
+  it("a lock landing between the door's two lock checks is refused with 423 and starts nothing", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    const workerClient = svc.state.workerClient.bind(svc.state);
+    vi.spyOn(svc.state, "workerClient").mockImplementation(async () => {
+      expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+      return workerClient();
+    });
+    const r = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: urlOf(HANDLES[0]) } });
+    expect(r.status, r.body).toBe(423);
+    expect(starts).toEqual([]);
+    expect(svc.state.downloads.memory()).toEqual([]);
+  });
+});

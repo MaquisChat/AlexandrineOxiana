@@ -805,3 +805,63 @@ describe("the one door, and a lock during a read", () => {
     expect(holder.memory().core).toEqual({ groups: [], keys: [] });
   });
 });
+
+describe("the holder's own guards (Ruling R837 (6), (7))", () => {
+  it("Check now counts as an attempt for the due time even when its attempt could not be recorded", async () => {
+    // The record is refused (the schedule's lastAttempt is never written): only the core's own count keeps it from
+    // running again at the first pass.
+    denyWrites = true;
+    begin();
+    await holder.checkNow(state, session, "p1", "s1");
+    expect(attempts()).toHaveLength(1);
+    expect(schedules.get("p1")![0]!.lastAttempt).toBeUndefined();
+    doorCalls[0]!.end({ state: "finished" });
+    await advance(0);
+    await minutes(120);
+    expect(doorCalls).toHaveLength(1);
+  });
+
+  it("a project locked after the pass looked at it, before the check starts: nothing is started or written", async () => {
+    // The lock lands while the pass asks for the project's rules (the last await before the start).
+    const policy = deps.projectPolicy;
+    holder = new ProfileChecks({
+      ...deps,
+      projectPolicy: async (r, pid) => {
+        locked.add(pid);
+        return policy(r, pid);
+      },
+    });
+    begin();
+    await minutes(3);
+    expect(doorCalls).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  it("a run told as cut records nothing, even with its project unlocked and the library still open", async () => {
+    begin();
+    await minutes(2);
+    expect(attempts()).toHaveLength(1);
+    doorCalls[0]!.end({ cut: true, state: "downloading" });
+    await advance(0);
+    expect(outcomes()).toEqual([]);
+    expect(holder.memory().going).toBe(0);
+  });
+
+  it("Check now in one project starts while another project's scheduled check runs; a due check of it does not (one UNATTENDED start at a time)", async () => {
+    projects = ["p1", "p2"];
+    schedules.set("p2", [sch("s2")]);
+    begin();
+    await minutes(2);
+    expect(doorCalls.map((c) => c.projectId)).toEqual(["p1"]);
+    // p2's check is due too, but waits while p1's scheduled check runs.
+    await minutes(30);
+    expect(doorCalls.map((c) => c.projectId)).toEqual(["p1"]);
+    // The person's own "Check now" in p2 is not held by it.
+    expect(await holder.checkNow(state, session, "p2", "s2")).toEqual({ runId: "run-2" });
+    expect(doorCalls.map((c) => c.projectId)).toEqual(["p1", "p2"]);
+    expect(attempts().map((a) => [a.projectId, a.trigger])).toEqual([
+      ["p1", "scheduled"],
+      ["p2", "now"],
+    ]);
+  });
+});
