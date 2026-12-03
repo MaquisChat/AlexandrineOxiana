@@ -22,7 +22,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
-import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type Creator, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { extractHtmlString } from "../extract/html.js";
 import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
@@ -120,6 +121,49 @@ function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
   return out;
 }
 
+/** The source of the details a saved page declares itself (stage 2, Task 3): `page-dom` evidence, told apart from the extension's. */
+export const PAGE_DECLARED = { kind: "page-dom", provider: "page-declared" } as const;
+/** A declared value's quote: the meta value as found, at most this many UTF-16 units. */
+const DECLARED_QUOTE_CHARS = 500;
+
+/** At most `max` UTF-16 units, never ending in half a surrogate pair. */
+function cutUnits(s: string, max: number): string {
+  const t = s.slice(0, max);
+  return s.length > max && /[\uD800-\uDBFF]$/u.test(t) ? t.slice(0, -1) : t;
+}
+
+interface PageDeclared {
+  title?: string;
+  creators?: Creator[];
+  issued?: string;
+  site?: string;
+  evidence: FieldEvidence[];
+}
+
+/**
+ * Stage 2, Task 3 (Ruling R862): the title, authors, date and site the page declares, read from its STRIPPED HTML by the
+ * one HTML reader (`extractHtmlString`: the same cleaning and limits as an imported HTML file's; no text is made here,
+ * R847), each also as `PAGE_DECLARED` evidence whose quote is the value as found, cut at DECLARED_QUOTE_CHARS. A page's
+ * values are a stranger's text: kept as text, never logged.
+ */
+function pageDeclared(strippedHtml: string, at: string): PageDeclared {
+  const x = extractHtmlString(strippedHtml, "page.html", { text: false });
+  const q = x.declared ?? {};
+  const evidence: FieldEvidence[] = [];
+  const add = (field: string, value: unknown, quote: string) => evidence.push({ field, value, source: { ...PAGE_DECLARED }, quote: cutUnits(quote, DECLARED_QUOTE_CHARS), at });
+  if (x.title && q.title) add("/title", x.title, q.title);
+  if (x.creators?.length && q.creators) add("/creators", x.creators, q.creators.join("; "));
+  if (x.issued && q.issued) add("/issued", x.issued, q.issued);
+  if (x.site && q.site) add("/container", x.site, q.site);
+  return {
+    ...(x.title ? { title: x.title } : {}),
+    ...(x.creators?.length ? { creators: x.creators } : {}),
+    ...(x.issued ? { issued: x.issued } : {}),
+    ...(x.site ? { site: x.site } : {}),
+    evidence,
+  };
+}
+
 /** Stores the page; with `linkCapture`, the downloader runs first and the page joins its source. */
 export async function captureBrowserPage(
   repo: Repo,
@@ -204,16 +248,21 @@ export async function captureBrowserPage(
     // A blank basis (invisible characters only) is none: core's one `blank()` (R391 c, R415 d).
     const legalBasis = nonBlank(input.legalBasis)?.slice(0, 2000) ?? nonBlank(policy?.consent.defaultLegalBasis?.["social-media"]);
     const social = c.platform !== "other";
+    // Stage 2, Task 3 (R862): a web page's own declared details, only here, where its source is created (a merge above
+    // changes none of the existing source's fields). A social post keeps what the extension read.
+    const declared = html && !social ? pageDeclared(html, at) : undefined;
     // The title (and so the folder name) from the CLEANED address: a `;jsessionid=…` in the path never reaches it (R391 a).
     const shown = URL.canParse(c.canonicalUrl) ? new URL(c.canonicalUrl) : undefined;
-    const title = ex.caption?.split("\n")[0]?.slice(0, 500) || (c.postId ? `${c.platform} post ${c.postId}` : shown ? shown.hostname + shown.pathname : url.hostname);
-    const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
+    const title =
+      declared?.title || ex.caption?.split("\n")[0]?.slice(0, 500) || (c.postId ? `${c.platform} post ${c.postId}` : shown ? shown.hostname + shown.pathname : url.hostname);
+    const day = (ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined) ?? declared?.issued;
     const draft: SourceDraft = {
       projectIds: [projectId],
       type: social ? "social-post" : "webpage",
       title: { variants: [{ lang: "und", kind: "original", value: title }] },
-      creators: ex.handle ? [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }] : [],
+      creators: ex.handle ? [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }] : (declared?.creators ?? []),
       ...(day ? { issued: day } : {}),
+      ...(declared?.site ? { container: { variants: [{ lang: "und", kind: "original" as const, value: declared.site }] } } : {}),
       // The platform from the URL ("other" for a web page), so a protocol's platform list applies (R99 I8).
       identifiers: { url: c.canonicalUrl || cleanAddress(url.href), platform: c.platform, ...(c.postId ? { platformPostId: c.postId } : {}) },
       caseAttributes: {},
@@ -237,7 +286,7 @@ export async function captureBrowserPage(
       projectId,
       draft,
       files.map((f) => ({ path: f.path, role: "original" as const, handling: "copy" as const, kind: f.kind, ext: f.ext, mime: f.mime, ...(key ? { encrypted: true } : {}) })),
-      { provenance, fieldEvidence: evidence },
+      { provenance, fieldEvidence: declared ? [...evidence, ...declared.evidence] : evidence },
     );
     await repo.recheckSource(projectId, sf.source.id);
     if (html) startCaptureText(repo, projectId, sf.source.id, html, key !== null, sf);

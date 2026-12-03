@@ -29,7 +29,17 @@ export async function extractHtml(path: string): Promise<RawExtract> {
   } finally {
     await fh.close();
   }
+  return extractHtmlString(html, basename(path));
+}
 
+/**
+ * The one reader of an HTML page (an imported file through `extractHtml`, a page saved with the browser extension,
+ * stage 2 Task 3). `fileName`: the file's own name, for the R394 title filter. `text: false` skips the body text (a
+ * saved page's text is made in a worker, never on the service's main thread, R847). Also `site` (og:site_name, then
+ * citation_publisher, then dc.publisher) and `declared`, read by the browser capture alone (the dispatcher drops both).
+ */
+export function extractHtmlString(html: string, fileName: string, opts: { text?: boolean } = {}): RawExtract {
+  const name = basename(fileName);
   // One linear pass over the first 512 KB: <meta>, <html lang>, the first complete <title>, <body>.
   const head = html.slice(0, MAX_METADATA_SCAN);
   const meta = new Map<string, string[]>();
@@ -63,21 +73,33 @@ export async function extractHtml(path: string): Promise<RawExtract> {
   const out: RawExtract = {};
   // R394 a: the meta title, else the <title>, whichever first looks like a title.
   const metaTitle = first("citation_title", "dc.title", "dcterms.title", "og:title");
-  const title = embeddedTitle(metaTitle, basename(path)) ?? embeddedTitle(docTitle || undefined, basename(path));
+  const fromMeta = embeddedTitle(metaTitle, name);
+  const title = fromMeta ?? embeddedTitle(docTitle || undefined, name);
   if (title) out.title = title;
+  const declared: NonNullable<RawExtract["declared"]> = {};
+  if (title) declared.title = fromMeta ? metaTitle! : docTitle!;
   const rawTitles = [metaTitle, docTitle].filter((t): t is string => !!t);
   if (rawTitles.length) out.rawTitles = rawTitles;
 
-  let creators = list("citation_author").map((n) => parseName(n));
-  if (!creators.length) creators = list("dc.creator", "dcterms.creator").map((n) => parseName(n));
-  if (!creators.length) creators = list("author", "article:author").filter((n) => !/^https?:/iu.test(n)).map((n) => parseName(n));
+  let names = list("citation_author");
+  if (!names.length) names = list("dc.creator", "dcterms.creator");
+  if (!names.length) names = list("author", "article:author").filter((n) => !/^https?:/iu.test(n));
+  const creators = names.map((n) => parseName(n));
   const cs = keepCreators(creators.filter((c): c is Creator => !!c)).slice(0, MAX_CREATORS);
-  if (cs.length) out.creators = cs;
+  if (cs.length) {
+    out.creators = cs;
+    declared.creators = names;
+  }
 
-  const issued = normalizeDate(
-    first("citation_publication_date", "citation_date", "citation_online_date", "dc.date", "dcterms.issued", "article:published_time"),
-  );
-  if (issued) out.issued = issued;
+  const rawIssued = first("citation_publication_date", "citation_date", "citation_online_date", "dc.date", "dcterms.issued", "article:published_time");
+  const issued = normalizeDate(rawIssued);
+  if (issued) {
+    out.issued = issued;
+    declared.issued = rawIssued!;
+  }
+
+  const site = first("og:site_name", "citation_publisher", "dc.publisher");
+  if (site) out.site = declared.site = site;
 
   const language = first("citation_language", "dc.language", "dcterms.language") ?? (lang ? clean(decodeEntities(lang)) : undefined);
   if (language) out.language = language;
@@ -89,7 +111,10 @@ export async function extractHtml(path: string): Promise<RawExtract> {
   if (dois.length || isbns.length) out.ids = { dois, isbns };
 
   // Body text (head-only elements are skipped by markupToText when there is no <body>).
-  const text = markupToText(bodyAt >= 0 ? html.slice(bodyAt) : html, MAX_TEXT_CHARS);
-  if (text) out.text = text;
+  if (opts.text !== false) {
+    const text = markupToText(bodyAt >= 0 ? html.slice(bodyAt) : html, MAX_TEXT_CHARS);
+    if (text) out.text = text;
+  }
+  if (Object.keys(declared).length) out.declared = declared;
   return out;
 }
