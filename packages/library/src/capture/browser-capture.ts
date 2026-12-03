@@ -22,7 +22,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
-import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { extractHtmlString } from "../extract/html.js";
 import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
@@ -109,15 +110,81 @@ function validate(input: BrowserCaptureInput): { url: URL; png?: Buffer; html?: 
 
 const DAY = /^(\d{4}-\d{2}-\d{2})/;
 
+/**
+ * The day of the extension's `postedAt`, read from the page, so a stranger's value too (Ruling R879): kept only if the
+ * source model's own date check accepts it (2019-02-30 is no day), else as if the extension gave no date. One rule for
+ * the created path's draft and for the evidence of both paths.
+ */
+function extensionDay(ex: ExtractedPage): string | undefined {
+  const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
+  return day && EdtfLite.safeParse(day).success ? day : undefined;
+}
+
 /** The page's data as `page-dom` field evidence (only what the extension read; nothing guessed). */
 function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
   const src = { kind: "page-dom" as const, provider: "browser-extension" };
   const out: FieldEvidence[] = [];
   if (ex.caption) out.push({ field: "/title", value: ex.caption.split("\n")[0]!.slice(0, 500), source: src, quote: ex.caption.slice(0, 2000), at });
   if (ex.handle) out.push({ field: "/creators", value: [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }], source: src, at });
-  const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
+  const day = extensionDay(ex);
   if (day) out.push({ field: "/issued", value: day, source: src, at });
   return out;
+}
+
+/** The source of the details a saved page declares itself (stage 2, Task 3): `page-dom` evidence, told apart from the extension's. */
+export const PAGE_DECLARED = { kind: "page-dom", provider: "page-declared" } as const;
+/** A declared value's quote (the meta value as found), and a declared title and site (R875): at most this many UTF-16 units. */
+const DECLARED_QUOTE_CHARS = 500;
+const DECLARED_TEXT_CHARS = 500;
+
+/** At most `max` UTF-16 units, never ending in half a surrogate pair. */
+function cutUnits(s: string, max: number): string {
+  const t = s.slice(0, max);
+  return s.length > max && /[\uD800-\uDBFF]$/u.test(t) ? t.slice(0, -1) : t;
+}
+
+interface PageDeclared {
+  title?: string;
+  creators?: Creator[];
+  issued?: string;
+  site?: string;
+  evidence: FieldEvidence[];
+}
+
+/**
+ * Stage 2, Task 3 (Ruling R862): the title, authors, date and site the page declares, read from its STRIPPED HTML by the
+ * one HTML reader (`extractHtmlString`: the same cleaning and limits as an imported HTML file's; no text is made here,
+ * R847), each also as `PAGE_DECLARED` evidence whose quote is the value as found, cut at DECLARED_QUOTE_CHARS. A page's
+ * values are a stranger's text: kept as text, never logged.
+ */
+function pageDeclared(strippedHtml: string, at: string): PageDeclared {
+  const x = extractHtmlString(strippedHtml, "page.html", { text: false });
+  const q = x.declared ?? {};
+  // Ruling R877 (C1): a declared value never makes the capture fail. Each value is kept only if the source model's own
+  // check of its field accepts it, as the import does (`import/resolve.ts`, EdtfLite); one it refuses is dropped with its
+  // evidence. Of the model's checks only the date's can refuse a value the reader gives (`names.ts` `ymd` takes any day
+  // 1 to 31 of any month: 2019-02-30); title and site are free strings (MultiText) and creators free-string Creators,
+  // checked all the same so that a later tightening of the model drops a value instead of refusing the page.
+  const title = x.title ? cutUnits(x.title, DECLARED_TEXT_CHARS) : undefined;
+  const site = x.site ? cutUnits(x.site, DECLARED_TEXT_CHARS) : undefined;
+  const text = (v: string | undefined) => (v && MultiText.safeParse({ variants: [{ lang: "und", kind: "original", value: v }] }).success ? v : undefined);
+  const keptTitle = text(title);
+  const keptSite = text(site);
+  const creators = x.creators?.length && Creator.array().safeParse(x.creators).success ? x.creators : undefined;
+  const issued = x.issued && EdtfLite.safeParse(x.issued).success ? x.issued : undefined;
+  const evidence: FieldEvidence[] = [];
+  const add = (field: string, value: unknown, quote: string) => evidence.push({ field, value, source: { ...PAGE_DECLARED }, quote: cutUnits(quote, DECLARED_QUOTE_CHARS), at });
+  if (keptTitle && q.title) add("/title", keptTitle, q.title);
+  if (creators && q.creators) add("/creators", creators, q.creators.join("; "));
+  if (issued && q.issued) add("/issued", issued, q.issued);
+  if (keptSite && q.site) add("/container", keptSite, q.site);
+  return {
+    ...(keptTitle ? { title: keptTitle } : {}),
+    ...(creators ? { creators } : {}),
+    ...(issued ? { issued } : {}),
+    ...(keptSite ? { site: keptSite } : {}),
+    evidence,
+  };
 }
 
 /** Stores the page; with `linkCapture`, the downloader runs first and the page joins its source. */
@@ -204,16 +271,21 @@ export async function captureBrowserPage(
     // A blank basis (invisible characters only) is none: core's one `blank()` (R391 c, R415 d).
     const legalBasis = nonBlank(input.legalBasis)?.slice(0, 2000) ?? nonBlank(policy?.consent.defaultLegalBasis?.["social-media"]);
     const social = c.platform !== "other";
+    // Stage 2, Task 3 (R862): a web page's own declared details, only here, where its source is created (a merge above
+    // changes none of the existing source's fields). A social post keeps what the extension read.
+    const declared = html && !social ? pageDeclared(html, at) : undefined;
     // The title (and so the folder name) from the CLEANED address: a `;jsessionid=…` in the path never reaches it (R391 a).
     const shown = URL.canParse(c.canonicalUrl) ? new URL(c.canonicalUrl) : undefined;
-    const title = ex.caption?.split("\n")[0]?.slice(0, 500) || (c.postId ? `${c.platform} post ${c.postId}` : shown ? shown.hostname + shown.pathname : url.hostname);
-    const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
+    const title =
+      declared?.title || ex.caption?.split("\n")[0]?.slice(0, 500) || (c.postId ? `${c.platform} post ${c.postId}` : shown ? shown.hostname + shown.pathname : url.hostname);
+    const day = extensionDay(ex) ?? declared?.issued;
     const draft: SourceDraft = {
       projectIds: [projectId],
       type: social ? "social-post" : "webpage",
       title: { variants: [{ lang: "und", kind: "original", value: title }] },
-      creators: ex.handle ? [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }] : [],
+      creators: ex.handle ? [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }] : (declared?.creators ?? []),
       ...(day ? { issued: day } : {}),
+      ...(declared?.site ? { container: { variants: [{ lang: "und", kind: "original" as const, value: declared.site }] } } : {}),
       // The platform from the URL ("other" for a web page), so a protocol's platform list applies (R99 I8).
       identifiers: { url: c.canonicalUrl || cleanAddress(url.href), platform: c.platform, ...(c.postId ? { platformPostId: c.postId } : {}) },
       caseAttributes: {},
@@ -237,7 +309,7 @@ export async function captureBrowserPage(
       projectId,
       draft,
       files.map((f) => ({ path: f.path, role: "original" as const, handling: "copy" as const, kind: f.kind, ext: f.ext, mime: f.mime, ...(key ? { encrypted: true } : {}) })),
-      { provenance, fieldEvidence: evidence },
+      { provenance, fieldEvidence: declared ? [...evidence, ...declared.evidence] : evidence },
     );
     await repo.recheckSource(projectId, sf.source.id);
     if (html) startCaptureText(repo, projectId, sf.source.id, html, key !== null, sf);
