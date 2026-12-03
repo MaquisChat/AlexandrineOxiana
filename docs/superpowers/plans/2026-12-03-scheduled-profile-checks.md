@@ -371,6 +371,8 @@ it("the banner says S36 with the project's name, on every screen", …)
 
 ### Task 6: A browser scenario and the owner's checks
 
+> **Added by Ruling R846 (the second look at Task 3):** in `apps/library-service/src/profile-checks-service.test.ts`, rename the test "a continuation that does not go on (the run stopped by the person meanwhile)" to say what it tests (the run reads `stopped` when its continuation starts and is told as it reads), and add one test for the branch it named: a Stop asked while the halted run is still held (`old.asked` set, `downloads.ts` about :459-466): the holder is told once, `stopped`, and the guard is freed.
+
 **Process:** routine (R825): a test and a list.
 
 **Files:**
