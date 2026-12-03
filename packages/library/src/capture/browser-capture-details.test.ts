@@ -349,6 +349,48 @@ describe("Ruling R877 (C1): a declared value never makes the capture fail", () =
   });
 });
 
+describe("Ruling R879: an impossible day read by the extension (postedAt) never fails a capture", () => {
+  const BAD = "2019-02-30T10:00:00Z";
+  const issuedEvidence = (sf: SourceFile) => sf.fieldEvidence.filter((e) => e.field === "/issued");
+
+  it("a web page saved with postedAt 2019-02-30: saved, no issued, no /issued evidence", async () => {
+    const { sf } = await capture(page(meta("citation_title", "A page")), { extracted: { postedAt: BAD } });
+    expect(sf.assets.map((a) => a.kind)).toEqual(expect.arrayContaining(["html-snapshot", "screenshot"]));
+    expect(sf.source.issued).toBeUndefined();
+    expect(issuedEvidence(sf)).toEqual([]);
+  });
+
+  it("a social post saved with postedAt 2019-02-30: saved, no issued, no /issued evidence", async () => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.instagram.com/p/ABC123/", screenshotPng: PNG, html: FULL, extracted: { caption: "A post", postedAt: BAD } });
+    await pageTextIdle(kit.repo);
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    expect(sf.source.type).toBe("social-post");
+    expect(sf.assets.map((a) => a.kind)).toEqual(expect.arrayContaining(["html-snapshot", "screenshot"]));
+    expect(sf.source.issued).toBeUndefined();
+    expect(issuedEvidence(sf)).toEqual([]);
+  });
+
+  it("the same web page with a valid declared date takes that date, with page-declared evidence only", async () => {
+    const { sf } = await capture(page(meta("citation_title", "A page") + meta("citation_publication_date", "2018-07-09")), { extracted: { postedAt: BAD } });
+    expect(sf.source.issued).toBe("2018-07-09");
+    expect(issuedEvidence(sf).map((e) => [e.value, e.source])).toEqual([["2018-07-09", PAGE_DECLARED]]);
+  });
+
+  it("a merge with postedAt 2019-02-30 adds no /issued evidence and leaves the source's date alone", async () => {
+    const p = await makeProject(kit, GOV);
+    const post = await addSource(kit, kit.repo.getProject(p.id), { title: "A post", issued: "2001" });
+    const linkCapture = { captureUrl: async () => ({ status: "created", sourceId: post.source.id }) as CaptureOutcome } as unknown as LinkCapture;
+    const r = await captureBrowserPage(kit.repo, p.id, { url: URL_, screenshotPng: PNG, html: FULL, extracted: { caption: "A post", postedAt: BAD } }, { linkCapture });
+    expect(r.status).toBe("merged");
+    await pageTextIdle(kit.repo);
+    const sf = await kit.repo.getSource(p.id, post.source.id);
+    expect(sf.source.issued).toBe("2001");
+    expect(issuedEvidence(sf)).toEqual(issuedEvidence(post));
+    expect(sf.fieldEvidence.slice(post.fieldEvidence.length).map((e) => e.field)).toEqual(["/title"]);
+  });
+});
+
 describe("Ruling R862 (5): an encrypted project's declared values are sealed with the source", () => {
   const RARE_T = "Qzxtitlewordvk";
   const RARE_S = "Qzxsitewordvk";

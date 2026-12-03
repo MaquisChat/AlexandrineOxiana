@@ -110,13 +110,23 @@ function validate(input: BrowserCaptureInput): { url: URL; png?: Buffer; html?: 
 
 const DAY = /^(\d{4}-\d{2}-\d{2})/;
 
+/**
+ * The day of the extension's `postedAt`, read from the page, so a stranger's value too (Ruling R879): kept only if the
+ * source model's own date check accepts it (2019-02-30 is no day), else as if the extension gave no date. One rule for
+ * the created path's draft and for the evidence of both paths.
+ */
+function extensionDay(ex: ExtractedPage): string | undefined {
+  const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
+  return day && EdtfLite.safeParse(day).success ? day : undefined;
+}
+
 /** The page's data as `page-dom` field evidence (only what the extension read; nothing guessed). */
 function pageEvidence(ex: ExtractedPage, at: string): FieldEvidence[] {
   const src = { kind: "page-dom" as const, provider: "browser-extension" };
   const out: FieldEvidence[] = [];
   if (ex.caption) out.push({ field: "/title", value: ex.caption.split("\n")[0]!.slice(0, 500), source: src, quote: ex.caption.slice(0, 2000), at });
   if (ex.handle) out.push({ field: "/creators", value: [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }], source: src, at });
-  const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
+  const day = extensionDay(ex);
   if (day) out.push({ field: "/issued", value: day, source: src, at });
   return out;
 }
@@ -268,7 +278,7 @@ export async function captureBrowserPage(
     const shown = URL.canParse(c.canonicalUrl) ? new URL(c.canonicalUrl) : undefined;
     const title =
       declared?.title || ex.caption?.split("\n")[0]?.slice(0, 500) || (c.postId ? `${c.platform} post ${c.postId}` : shown ? shown.hostname + shown.pathname : url.hostname);
-    const day = (ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined) ?? declared?.issued;
+    const day = extensionDay(ex) ?? declared?.issued;
     const draft: SourceDraft = {
       projectIds: [projectId],
       type: social ? "social-post" : "webpage",
