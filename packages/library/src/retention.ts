@@ -150,8 +150,8 @@ import {
   type OldCopiesNote,
   type RetentionRetry,
 } from "./export/backup.js";
-import { DESTRUCTION_CERTIFICATE, amendmentNumber } from "./repo/destroy.js";
-import { LibraryClosedError, NotFoundError } from "./repo/errors.js";
+import { DESTRUCTION_CERTIFICATE, amendmentNumber, goesWithDestroyed } from "./repo/destroy.js";
+import { DestroyPlanStaleError, LibraryClosedError, NotFoundError } from "./repo/errors.js";
 import { closingSignal, isClosed } from "./library.js";
 import { SimulatedCrash } from "./repo/seams.js";
 import {
@@ -323,6 +323,9 @@ async function strayCopies(root: string, names: ReadonlySet<string>): Promise<st
 
 const baseName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
 
+/** FR-832 (R859 3): how many times more a destruction whose plan the change found stale is planned again and tried. */
+export const DESTROY_PLAN_RETRIES = 3;
+
 /**
  * Destroys the given raw originals (see above). Throws for an id that is not a stored, copied
  * original of this project. Returns the certificate's absolute path, the certificate as written,
@@ -343,94 +346,100 @@ async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: st
   if (typeof by !== "string" || !by.trim()) throw new TypeError("by: the person destroying the data must be named");
   const wanted = new Set(assetIds);
   if (wanted.size === 0) throw new TypeError("no assets to destroy");
-  // Which source holds each asset, and what goes with it.
-  const plan = new Map<string, Set<string>>();
-  const found = new Set<string>();
-  const names = new Set<string>();
-  const paths = new Set<string>();
-  for (const sid of repo.listSourceIds(projectId)) {
-    const sf = await repo.getSource(projectId, sid);
-    const originals = sf.assets.filter((a) => wanted.has(a.id));
-    if (!originals.length) continue;
-    for (const a of originals) {
-      found.add(a.id);
-      if (a.role !== "original") throw new TypeError("Only original (raw) files can be destroyed this way");
-      if (a.status === "destroyed") throw new TypeError("This file was already destroyed");
-      if (a.linked) throw new TypeError("A linked file lives outside the library; the app does not destroy it");
-    }
-    const set = new Set(originals.map((a) => a.id));
-    // Proxies always; other derived files only with includeDerived (and what derives from them).
-    for (let grew = true; grew; ) {
-      grew = false;
-      for (const a of sf.assets) {
-        if (set.has(a.id) || a.status === "destroyed" || a.role !== "derived") continue;
-        if (!a.derivation?.parents.some((p) => set.has(p))) continue;
-        if (a.kind === "proxy" || opts.includeDerived) {
-          set.add(a.id);
-          grew = true;
-        }
-      }
-    }
-    for (const a of sf.assets) {
-      if (!set.has(a.id)) continue;
-      names.add(baseName(a.path));
-      paths.add(a.path);
-    }
-    plan.set(sid, set);
-  }
-  for (const id of wanted) if (!found.has(id)) throw new NotFoundError("Asset", id);
-
   const root = repoLibrary(repo).root;
-  const { tz, policy } = await lookupPolicyInfo(repo, projectId);
-  const strays = await strayCopies(root, names);
-  const allIds = new Set([...plan.values()].flatMap((s) => [...s]));
-  // Decided once, here (R147): the backups that hold any of these files, and those that cannot be read.
-  const held = await holdingBackups(repo, projectId, allIds);
-  const toRemove = held.files.map(backupRel);
-  const unreadable = held.unresolved.filter((f) => !held.files.includes(f)).map(backupRel);
-  const containing = [...toRemove, ...unreadable];
-  const initialStatus: BackupsStepStatus = !containing.length ? "none" : unreadable.length ? "unknown-pending" : "pending";
-  // Decided once, here too (R379): the old copies of the library left by a move that hold any of these files.
-  const copies = await holdingOldCopies(repo, { projectId, paths: [...paths], assetIds: allIds, projectName: repo.getProject(projectId).name, keyId: repo.getProject(projectId).encryption.keyId });
-  const copiesSaid = copies.notDestroyed.length > 0 || copies.unchecked;
-  const res = await destroyProjectAssets(repo, projectId, {
-    plan: [...plan.entries()].map(([sourceId, ids]) => ({ sourceId, assetIds: [...ids] })),
-    strayCopies: strays,
-    certificateStem: (at) => certificateStem(at, tz),
-    backups: { toRemove, unreadable },
-    ...(copiesSaid ? { oldCopies: copies } : {}),
-    ...(opts.onlyDue ? { onlyDue: { now: opts.onlyDue, tz: projectTimeZone(repo, projectId), originals: wanted } } : {}),
-    certificate: (destroyed, at) => ({
-      formatVersion: 1,
-      kind: "destruction-certificate",
-      projectId,
-      at,
-      actor: by,
-      rule: { rawDataDestroyAfter: policy?.retention.rawDataDestroyAfter ?? null },
-      method: "overwrite-then-unlink",
+  // FR-832 (R859 3): the whole plan, made from the files as they are now, then the change; a plan the change finds
+  // stale (a file that goes with a planned original was stored meanwhile) is made again from the start.
+  const attemptOnce = async (attempt: number) => {
+    // Which source holds each asset, and what goes with it.
+    const plan = new Map<string, Set<string>>();
+    const found = new Set<string>();
+    const names = new Set<string>();
+    const paths = new Set<string>();
+    for (const sid of repo.listSourceIds(projectId)) {
+      const sf = await repo.getSource(projectId, sid);
+      const originals = sf.assets.filter((a) => wanted.has(a.id));
+      if (!originals.length) continue;
+      for (const a of originals) {
+        found.add(a.id);
+        if (a.role !== "original") throw new TypeError("Only original (raw) files can be destroyed this way");
+        if (a.status === "destroyed") throw new TypeError("This file was already destroyed");
+        if (a.linked) throw new TypeError("A linked file lives outside the library; the app does not destroy it");
+      }
+      // Proxies always; other derived files only with includeDerived (and what derives from them): the one rule (R859 1).
+      const set = goesWithDestroyed(sf.assets, new Set(originals.map((a) => a.id)), opts.includeDerived === true);
+      for (const a of sf.assets) {
+        if (!set.has(a.id)) continue;
+        names.add(baseName(a.path));
+        paths.add(a.path);
+      }
+      plan.set(sid, set);
+    }
+    for (const id of wanted) if (!found.has(id)) throw new NotFoundError("Asset", id);
+
+    const { tz, policy } = await lookupPolicyInfo(repo, projectId);
+    const strays = await strayCopies(root, names);
+    const allIds = new Set([...plan.values()].flatMap((s) => [...s]));
+    // Decided once, here (R147): the backups that hold any of these files, and those that cannot be read.
+    const held = await holdingBackups(repo, projectId, allIds);
+    const toRemove = held.files.map(backupRel);
+    const unreadable = held.unresolved.filter((f) => !held.files.includes(f)).map(backupRel);
+    const containing = [...toRemove, ...unreadable];
+    const initialStatus: BackupsStepStatus = !containing.length ? "none" : unreadable.length ? "unknown-pending" : "pending";
+    // Decided once, here too (R379): the old copies of the library left by a move that hold any of these files.
+    const copies = await holdingOldCopies(repo, { projectId, paths: [...paths], assetIds: allIds, projectName: repo.getProject(projectId).name, keyId: repo.getProject(projectId).encryption.keyId });
+    const copiesSaid = copies.notDestroyed.length > 0 || copies.unchecked;
+    await testSeam(retentionSeams.betweenPlanAndChange, { projectId, attempt, hold });
+    const res = await destroyProjectAssets(repo, projectId, {
+      plan: [...plan.entries()].map(([sourceId, ids]) => ({ sourceId, assetIds: [...ids] })),
       includeDerived: opts.includeDerived === true,
-      assets: destroyed.map(({ asset: a, sourceId }) => ({
-        assetId: a.id,
-        sourceId,
-        role: a.role,
-        kind: a.kind,
-        path: a.path,
-        sha256: a.sha256,
-        bytes: a.bytes,
-        encrypted: a.encrypted,
-      })),
-      trashedCopies: strays.map((p) => toRel(root, p)),
-      backups: { status: initialStatus, containing, deleted: [] } satisfies CertificateBackups,
-      // Always said (R409 b): "none known to this computer" when this computer's list names no old copy of
-      // this library, "none known to this computer holds the destroyed data" when it names some and none does (R428 2).
-      oldCopies: {
-        status: copies.unchecked ? "unknown-pending" : copiesSaid ? "pending" : "none",
-        notDestroyed: copies.notDestroyed.map((c) => ({ movedAt: c.movedAt, moveId: c.moveId })),
-        note: oldCopiesSentence(copies.notDestroyed, copies.unchecked, copies.known, tz),
-      },
-      notice: DESTRUCTION_NOTICE,
-    }),
-  });
+      strayCopies: strays,
+      certificateStem: (at) => certificateStem(at, tz),
+      backups: { toRemove, unreadable },
+      ...(copiesSaid ? { oldCopies: copies } : {}),
+      ...(opts.onlyDue ? { onlyDue: { now: opts.onlyDue, tz: projectTimeZone(repo, projectId), originals: wanted } } : {}),
+      certificate: (destroyed, at) => ({
+        formatVersion: 1,
+        kind: "destruction-certificate",
+        projectId,
+        at,
+        actor: by,
+        rule: { rawDataDestroyAfter: policy?.retention.rawDataDestroyAfter ?? null },
+        method: "overwrite-then-unlink",
+        includeDerived: opts.includeDerived === true,
+        assets: destroyed.map(({ asset: a, sourceId }) => ({
+          assetId: a.id,
+          sourceId,
+          role: a.role,
+          kind: a.kind,
+          path: a.path,
+          sha256: a.sha256,
+          bytes: a.bytes,
+          encrypted: a.encrypted,
+        })),
+        trashedCopies: strays.map((p) => toRel(root, p)),
+        backups: { status: initialStatus, containing, deleted: [] } satisfies CertificateBackups,
+        // Always said (R409 b): "none known to this computer" when this computer's list names no old copy of
+        // this library, "none known to this computer holds the destroyed data" when it names some and none does (R428 2).
+        oldCopies: {
+          status: copies.unchecked ? "unknown-pending" : copiesSaid ? "pending" : "none",
+          notDestroyed: copies.notDestroyed.map((c) => ({ movedAt: c.movedAt, moveId: c.moveId })),
+          note: oldCopiesSentence(copies.notDestroyed, copies.unchecked, copies.known, tz),
+        },
+        notice: DESTRUCTION_NOTICE,
+      }),
+    });
+    return { res, strays, toRemove, unreadable, containing, copies, copiesSaid };
+  };
+  let made: Awaited<ReturnType<typeof attemptOnce>>;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      made = await attemptOnce(attempt);
+      break;
+    } catch (err) {
+      if (!(err instanceof DestroyPlanStaleError) || attempt >= DESTROY_PLAN_RETRIES) throw err;
+    }
+  }
+  const { res, strays, toRemove, unreadable, containing, copies, copiesSaid } = made;
   const certificatePath = join(root, ...res.certificateRel.split("/"));
   await appendLibraryEvent(repo, projectId, "retention.destroyed", {
     by,
@@ -493,7 +502,12 @@ function statusOf(a: Audited): BackupsStepStatus {
 const NEEDLES = ['"retention.', '"backup.create"'] as const;
 
 /** Test seams (R47), only while NODE_ENV is "test": after the audit view is taken (`scan`); before a pass writes its notes (R555 4 probes). */
-export const retentionSeams: { afterScan?: (projectId: string) => Promise<void>; beforeNotes?: (which: "destruction" | "old-copies") => Promise<void> } = {};
+export const retentionSeams: {
+  afterScan?: (projectId: string) => Promise<void>;
+  beforeNotes?: (which: "destruction" | "old-copies") => Promise<void>;
+  /** FR-832: after a destruction's whole plan is made (files, stray copies, backups, old copies) and before its change; `attempt` 0 for the first. */
+  betweenPlanAndChange?: (at: { projectId: string; attempt: number; hold: MaintenanceHold }) => Promise<void>;
+} = {};
 const testSeam = async <A>(seam: ((a: A) => Promise<void>) | undefined, a: A) => {
   if (seam && process.env.NODE_ENV === "test") await seam(a);
 };

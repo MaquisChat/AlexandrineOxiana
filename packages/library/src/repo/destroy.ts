@@ -25,7 +25,7 @@ import { withCollisionSuffix } from "@ao/core";
 import { shredPath } from "../fs/shred.js";
 import { effectivePolicy, parseGovernance } from "@ao/core";
 import { isDue } from "../retention-date.js";
-import { InvalidInputError, NotFoundError } from "./errors.js";
+import { DestroyPlanStaleError, InvalidInputError, NotFoundError } from "./errors.js";
 import { readGovernance } from "./governance-edit.js";
 import type { ProjectState } from "./state.js";
 import { foldName, namesIn } from "./io.js";
@@ -56,6 +56,31 @@ export function amendmentNumber(certificate: string, name: string): number | und
   return m ? Number(m[1]) : undefined;
 }
 
+/**
+ * What goes with destroyed originals (R90 d, FR-832 R859 1): the one rule, used by the planner (retention.ts) and by
+ * the check inside the change. Of `assets` (one source's), the ids of `originals`, their viewing proxies always, and
+ * with `includeDerived` every other derived file of them — and, either way, what derives from those in turn. Never a
+ * linked file (it lives outside the library) and never a file already destroyed. A linked derived file is walked
+ * through without being taken (R864 4): what derives from it inside the library goes by the same rule.
+ */
+export function goesWithDestroyed(assets: readonly Asset[], originals: ReadonlySet<string>, includeDerived: boolean): Set<string> {
+  const set = new Set(originals);
+  const reached = new Set(originals);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const a of assets) {
+      if (reached.has(a.id) || a.status === "destroyed" || a.role !== "derived") continue;
+      if (!a.derivation?.parents.some((p) => reached.has(p))) continue;
+      if (a.kind === "proxy" || includeDerived) {
+        reached.add(a.id);
+        if (!a.linked) set.add(a.id);
+        grew = true;
+      }
+    }
+  }
+  return set;
+}
+
 export interface DestroyPlanItem {
   sourceId: string;
   /** Every asset to destroy in that source (originals, their proxies, derived text when asked). */
@@ -64,6 +89,12 @@ export interface DestroyPlanItem {
 
 export interface DestroyInput {
   plan: DestroyPlanItem[];
+  /**
+   * Whether the plan takes every derived file of its originals, not only their proxies (FR-832): the change applies
+   * `goesWithDestroyed` again to each planned source as it is then, its roots the plan's originals; a live file it
+   * names that the plan does not hold makes the plan stale (DestroyPlanStaleError, nothing written).
+   */
+  includeDerived: boolean;
   /** Absolute paths of stray copies in `.tmp/trash-*` to overwrite and remove. */
   strayCopies: string[];
   /** File name stem of the certificate for the change's time, e.g. "destruction-2026-12-02 1015". */
@@ -106,11 +137,25 @@ export async function destroyAssets(
     { action: "delete" },
     async (tx) => {
       if (input.onlyDue) await assertDue(core, projectId, st, input.onlyDue, input.plan);
-      const destroyed: Array<{ asset: Asset; sourceId: string }> = [];
+      // Every planned source as it is now, checked against the plan before anything is touched.
+      const current: SourceFile[] = [];
       for (const item of input.plan) {
         const cur: SourceFile = await readSourceFile(core, st, item.sourceId);
+        for (const id of item.assetIds) if (!cur.assets.some((a) => a.id === id)) throw new NotFoundError("Asset", id);
+        current.push(cur);
+      }
+      // FR-832 (R859 2): a file stored after the plan was made that goes with a planned original (background work: the
+      // OCR queue, a page's text job) makes the plan stale.
+      for (const [i, item] of input.plan.entries()) {
+        const cur = current[i]!;
         const wanted = new Set(item.assetIds);
-        for (const id of wanted) if (!cur.assets.some((a) => a.id === id)) throw new NotFoundError("Asset", id);
+        const originals = new Set(cur.assets.filter((a) => wanted.has(a.id) && a.role === "original").map((a) => a.id));
+        for (const id of goesWithDestroyed(cur.assets, originals, input.includeDerived)) if (!wanted.has(id)) throw new DestroyPlanStaleError();
+      }
+      const destroyed: Array<{ asset: Asset; sourceId: string }> = [];
+      for (const [i, item] of input.plan.entries()) {
+        const cur = current[i]!;
+        const wanted = new Set(item.assetIds);
         for (const a of cur.assets) {
           if (!wanted.has(a.id) || a.status === "destroyed" || a.linked) continue;
           if (await tx.exists(a.path)) await tx.destroy(a.path);
@@ -122,6 +167,13 @@ export async function destroyAssets(
         if (cur.pendingProxies) {
           if (pending.length) sf.pendingProxies = pending;
           else delete sf.pendingProxies;
+        }
+        // FR-832 (R864 6): the pending OCR entries of the files destroyed here go too, failed or not.
+        const gone = new Set(assets.filter((a, j) => a !== cur.assets[j]).map((a) => a.id));
+        const ocr = (cur.pendingOcr ?? []).filter((j) => !gone.has(j.assetId));
+        if (cur.pendingOcr) {
+          if (ocr.length) sf.pendingOcr = ocr;
+          else delete sf.pendingOcr;
         }
         await writeSourceFile(core, tx, sf);
         for (const a of cur.assets) {

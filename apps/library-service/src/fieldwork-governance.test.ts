@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SourceDraft } from "@ao/core";
 import { deviceDeps, type Deps } from "@ao/library";
 import { createService, type LibraryService } from "./server.js";
+import { DESTROY_PLAN_RETRIES, retentionSeams } from "../../../packages/library/src/retention.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -205,6 +206,31 @@ describe("retention (spec 6.3(5))", () => {
     expect(r.json.certificateFile).toMatch(/^Projects\/.+\/retention\/destruction-.+\.json$/);
     expect(JSON.stringify(r.json)).not.toContain(tmp);
     expect((await call({ url: `/projects/${pid}/retention` })).json.due).toEqual([]);
+  });
+
+  it("FR-832: a plan made stale on every attempt (a derived file stored each time) answers the generic 500 and destroys nothing", async () => {
+    const { sourceId, assetId } = await newSource();
+    const repo = svc.state.session!.repo;
+    const text = join(tmp, "late.txt");
+    await writeFile(text, "late words");
+    let attempts = 0;
+    retentionSeams.betweenPlanAndChange = async () => {
+      attempts++;
+      await repo.addDerivedAssets(pid, sourceId, [
+        { fromPath: text, kind: "ocr-text", tool: "t", ext: "txt", derivation: { parents: [assetId], operation: "ocr", provider: "t", ranAt: "local", params: {}, at: new Date().toISOString(), triggeredBy: "t" } },
+      ]);
+    };
+    let r;
+    try {
+      r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [assetId], confirm: true, includeDerived: true } });
+    } finally {
+      retentionSeams.betweenPlanAndChange = undefined;
+    }
+    expect(attempts).toBe(DESTROY_PLAN_RETRIES + 1);
+    expect(r.status, r.body).toBe(500);
+    expect(r.json.error).toEqual({ code: "INTERNAL", message: "Something went wrong. Nothing was changed by this request unless it says otherwise." });
+    expect((await call({ url: `/projects/${pid}/retention` })).json.due).toMatchObject([{ sourceId, assetIds: [assetId] }]);
+    expect((await call({ url: `/projects/${pid}/retention/certificates` })).json.certificates).toEqual([]);
   });
 
   it("R147: the certificate is shown as written, with its amendments and the resulting status, at the destruction and afterwards", async () => {
