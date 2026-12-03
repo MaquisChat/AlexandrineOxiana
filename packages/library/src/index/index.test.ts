@@ -715,6 +715,37 @@ describe("review fixes", () => {
     expect(search(handle.db, { text: "marmalade", projectId: epid }).total).toBe(1);
   });
 
+  it("stage 2: a saved page's text (kind page-text) is searchable as ocr-text is: live, after a rebuild; an encrypted project's in memory only, gone on lock", async () => {
+    const pageText = (parent: string) => ({
+      text: "Pagetextqzw words of the saved page", kind: "page-text", tool: "readability",
+      derivation: { parents: [parent], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method: "readability" }, at: NOW, triggeredBy: "capture" },
+    });
+    const pid = await openProject();
+    const sf = await repo.createSource(pid, draft("A saved page", { type: "webpage" }), files(), { provenance: prov() });
+    await repo.addDerivedText(pid, sf.source.id, pageText(sf.assets[0]!.id));
+    expect(ids(search(handle.db, { text: "Pagetextqzw" }))).toEqual([sf.source.id]); // live sink path
+    await rebuildIndex(handle, ring, lib);
+    expect(ids(search(handle.db, { text: "Pagetextqzw" }))).toEqual([sf.source.id]);
+
+    const epid = (await repo.createProject({ name: "Enc", governanceYaml: STRICT_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    const es = await repo.createSource(epid, draft("Enc page", { type: "webpage" }), files(), { provenance: prov({ identifiable: true, legal: SECRET_GOV_LEGAL }) });
+    await repo.addDerivedText(epid, es.source.id, { ...pageText(es.assets[0]!.id), text: "Encpagetextqzw sealed words" });
+    expect(ids(search(handle.db, { text: "Encpagetextqzw" }))).toEqual([es.source.id]);
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(await rawIndexBytes()).not.toContain("Encpagetextqzw");
+    await rebuildIndex(handle, ring, lib);
+    expect(ids(search(handle.db, { text: "Encpagetextqzw" }))).toEqual([es.source.id]);
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(await rawIndexBytes()).not.toContain("Encpagetextqzw");
+    repo.lockProject(epid);
+    expect(search(handle.db, { text: "Encpagetextqzw" }).total).toBe(0);
+    expect(handle.db.prepare("SELECT COUNT(*) AS n FROM temp.t_source_text").get()).toEqual({ n: 0 });
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(await rawIndexBytes()).not.toContain("Encpagetextqzw");
+    await repo.unlockProject(epid, "pw");
+    expect(ids(search(handle.db, { text: "Encpagetextqzw" }))).toEqual([es.source.id]);
+  });
+
   it("I6: a mutation reads only its own project's change log", async () => {
     const p1 = await openProject("One");
     const p2 = await openProject("Two");

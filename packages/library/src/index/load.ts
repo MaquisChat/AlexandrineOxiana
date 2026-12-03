@@ -63,12 +63,12 @@ export function stripVtt(vtt: string): string {
 }
 
 /**
- * Text of the newest derived asset of kind `ocr-text` (plain text) and of kind `transcript` (.vtt is
- * stripped to its words), decrypted when needed. Unreadable assets are skipped. Undefined if none.
+ * Text of the newest derived asset of kind `ocr-text` (plain text), of kind `transcript` (.vtt is
+ * stripped to its words) and of kind `page-text` (a saved page's text, plain), decrypted when needed. Unreadable assets are skipped. Undefined if none.
  */
 export async function readExtractedText(root: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<string | undefined> {
   const parts: string[] = [];
-  for (const kind of ["ocr-text", "transcript"]) {
+  for (const kind of ["ocr-text", "transcript", "page-text"]) {
     // A transcript's segments.json sits next to its .vtt with the same kind; only the text forms count.
     const cands = sf.assets.filter((a) => a.role === "derived" && a.kind === kind && a.mime !== "application/json");
     if (cands.length === 0) continue;

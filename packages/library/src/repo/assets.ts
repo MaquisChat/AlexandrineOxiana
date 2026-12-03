@@ -1,4 +1,5 @@
 /** Derived assets: new dated files under `derived/`, never overwriting (spec 4.2). */
+import { createHash } from "node:crypto";
 import {
   Asset,
   DEFAULT_GOVERNANCE,
@@ -35,6 +36,18 @@ export interface DerivedAssetInput {
   metadata?: Asset["metadata"];
 }
 
+/**
+ * A derived text made in memory (stage 2: a saved page's text, kind `page-text`), stored as plain UTF-8 `.txt`. Its
+ * bytes are written by the change itself (`Tx.writeFile`, sealed in an encrypted project): never a temporary file.
+ */
+export interface DerivedTextInput {
+  text: string;
+  kind: string;
+  /** Tool or method (e.g. "readability", "whole-page"). */
+  tool: string;
+  derivation: NonNullable<Asset["derivation"]>;
+}
+
 /** A later original added to an existing source, e.g. a new dated platform-metadata snapshot. */
 export interface OriginalAssetInput {
   fromPath: string;
@@ -69,6 +82,15 @@ export async function addDerivedAsset(
 }
 
 /**
+ * A derived text of one source in ONE governed, audited change (`asset.derive`), as `addDerivedAsset`: the same parent
+ * checks, file name, mode, audit entry and index work; the bytes are written inside the change, sealed with the project's
+ * key in an encrypted project, and the recorded hash is that of the plain UTF-8 bytes.
+ */
+export async function addDerivedText(core: RepoCore, projectId: string, sourceId: string, input: DerivedTextInput): Promise<Asset> {
+  return (await deriveAssets(core, projectId, sourceId, [{ ...input, ext: "txt" }], {}))[0]!;
+}
+
+/**
  * Several derived assets of one source in ONE governed, audited change (FR-393, R464 c: a
  * transcript's WebVTT and segments file): crash-safe through the transaction marker like every
  * change (R26), so a lock, a failure or a crash leaves all of them or none. One `store` entry,
@@ -79,11 +101,14 @@ export async function addDerivedAssets(core: RepoCore, projectId: string, source
   return deriveAssets(core, projectId, sourceId, inputs, {});
 }
 
+/** A file to copy in, or a text to write (`addDerivedText`). */
+type DeriveInput = DerivedAssetInput | (DerivedTextInput & { ext: string; lang?: undefined; metadata?: undefined });
+
 async function deriveAssets(
   core: RepoCore,
   projectId: string,
   sourceId: string,
-  inputs: DerivedAssetInput[],
+  inputs: DeriveInput[],
   internal: { completesPendingProxy?: string; location?: LocationMode; completesPendingOcr?: string },
 ): Promise<Asset[]> {
   core.assertWritable();
@@ -139,12 +164,23 @@ async function deriveAssets(
         name = withCollisionSuffix(name, (n) => taken.has(foldName(n)));
         taken.add(foldName(name)); // the next file of this change never takes the same name
         const rel = `${dir}/${name}`;
-        if (input.fromEncrypted && !tx.encrypted) throw new TypeError("an encrypted input file needs an encrypted project");
-        const { sha256, bytes } = await tx.copyFile(input.fromPath, rel, {
-          encrypt: tx.encrypted,
-          mode: fileMode(core, st, identifiable),
-          ...(input.fromEncrypted ? { sourceEncrypted: true } : {}),
-        });
+        let sha256: string;
+        let bytes: number;
+        if ("text" in input) {
+          // A text made in memory: written by the change, sealed in an encrypted project (never a plain temporary file).
+          const plain = Buffer.from(input.text, "utf8");
+          if (await tx.exists(rel)) throw new Error(`refusing to overwrite ${rel}`);
+          await tx.writeFile(rel, plain, { encrypt: tx.encrypted, mode: fileMode(core, st, identifiable) });
+          sha256 = createHash("sha256").update(plain).digest("hex");
+          bytes = plain.length;
+        } else {
+          if (input.fromEncrypted && !tx.encrypted) throw new TypeError("an encrypted input file needs an encrypted project");
+          ({ sha256, bytes } = await tx.copyFile(input.fromPath, rel, {
+            encrypt: tx.encrypted,
+            mode: fileMode(core, st, identifiable),
+            ...(input.fromEncrypted ? { sourceEncrypted: true } : {}),
+          }));
+        }
         made.push(
           Asset.parse({
             id: newId(),
