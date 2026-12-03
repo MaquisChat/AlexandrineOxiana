@@ -83,6 +83,8 @@ async function writeOutputs(job: HeldJob): Promise<void> {
 /** `slowCancel`: a cancel is answered, but the job goes on "running" until `stopCancelled` (a worker slow to stop). */
 async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWorker> {
   const jobs: HeldJob[] = [];
+  /** Ids are given as each send arrives: a job is listed only after `writeOutputs`, so sends at once would share an id. */
+  let lastId = 0;
   let released = false;
   const server: Server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -92,7 +94,7 @@ async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWork
       res.end(JSON.stringify(body));
     };
     if (req.method === "POST" && req.url === "/jobs") {
-      const job: HeldJob = { id: `h${jobs.length + 1}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false };
+      const job: HeldJob = { id: `h${++lastId}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false };
       await writeOutputs(job).catch(() => {}); // a place taken away: the real worker's tool would fail the same way
       jobs.push(job);
       return send(202, { id: job.id });
