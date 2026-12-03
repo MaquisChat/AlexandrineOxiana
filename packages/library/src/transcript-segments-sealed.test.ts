@@ -318,3 +318,23 @@ describe("FR-824: what is stored is as it was (pinned on the unchanged code)", (
     }
   });
 });
+
+describe("FR-824: the temporary file's mode", () => {
+  it.each([{ name: "an encrypted project" }, { name: "a plain project" }])("$name: every file in the work folder has mode 0600 when the store is called", async ({ name }) => {
+    const { stat } = await import("node:fs/promises"); // imported here: the file's own import lines stay untouched
+    const p = name === "a plain project" ? await makeProject(kit) : await encrypted();
+    const { sf, base } = await transcribed(p);
+    const modes: Array<[string, number]> = [];
+    const real = kit.repo.addDerivedAsset.bind(kit.repo);
+    vi.spyOn(kit.repo, "addDerivedAsset").mockImplementation(async (...a: Parameters<typeof real>) => {
+      const tmp = join(kit.lib.root, ".tmp");
+      for (const dir of (await readdir(tmp)).filter((n) => n.startsWith("worker-edit-"))) {
+        for (const f of await readdir(join(tmp, dir))) modes.push([`${dir.slice(0, 12)}/${f}`, (await stat(join(tmp, dir, f))).mode & 0o777]);
+      }
+      return real(...a);
+    });
+    await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: EDIT, format: "vtt", basedOn: base.id });
+    expect(modes.map(([f]) => f)).toEqual(["worker-edit-/transcript.vtt"]);
+    expect(modes.map(([, m]) => m.toString(8))).toEqual(["600"]);
+  });
+});

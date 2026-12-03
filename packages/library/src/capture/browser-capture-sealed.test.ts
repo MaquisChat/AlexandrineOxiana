@@ -389,3 +389,45 @@ describe("FR-821: a plain project is as it was", () => {
     ]);
   });
 });
+
+describe("FR-821: a page that is not ASCII, and the temporary files' mode", () => {
+  const TEXT = "Zoë café — 研究ノート 📚";
+  const UNICODE_HTML = `<html><head><title>t</title></head><body><p>${TEXT}</p></body></html>`;
+
+  it("accented letters, CJK and an emoji: an encrypted project's stored page decrypts to exactly the bytes a plain project stores (same sha256, recorded as such)", async () => {
+    const sealed = await encrypted();
+    const plain = await makeProject(kit, GOV);
+    const stored: Buffer[] = [];
+    const recorded: string[] = [];
+    for (const p of [sealed, plain]) {
+      const r = await captureBrowserPage(kit.repo, p.id, { url: input.url, html: UNICODE_HTML });
+      const sf = await kit.repo.getSource(p.id, r.sourceId);
+      const page = sf.assets.find((a) => a.kind === "html-snapshot")!;
+      expect(page.encrypted).toBe(p === sealed);
+      stored.push(page.encrypted ? await plainOf(kit, p, page.path) : await readFile(join(kit.lib.root, ...page.path.split("/"))));
+      recorded.push(page.sha256);
+    }
+    expect(stored[0]!.equals(stored[1]!)).toBe(true);
+    expect(sha(stored[0]!)).toBe(sha(stored[1]!));
+    expect(stored[0]!.toString("utf8")).toContain(`<p>${TEXT}</p>`);
+    expect(recorded).toEqual([sha(stored[1]!), sha(stored[1]!)]);
+  });
+
+  it.each([{ name: "an encrypted project" }, { name: "a plain project" }])("$name: every file in the work folder has mode 0600 when the store is called", async ({ name }) => {
+    const p = name === "a plain project" ? await makeProject(kit, GOV) : await encrypted();
+    const { stat } = await import("node:fs/promises"); // imported here: the file's own import lines stay untouched
+    const modes: Array<[string, number]> = [];
+    const real = kit.repo.createSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "createSource").mockImplementation(async (...a: Parameters<typeof real>) => {
+      const tmp = join(kit.lib.root, ".tmp");
+      for (const dir of (await readdir(tmp)).filter((n) => n.startsWith("capture-"))) {
+        for (const f of await readdir(join(tmp, dir))) modes.push([`${dir.slice(0, 8)}/${f}`, (await stat(join(tmp, dir, f))).mode & 0o777]);
+      }
+      return real(...a);
+    });
+    const r = await captureBrowserPage(kit.repo, p.id, input);
+    expect(r.status).toBe("created");
+    expect(modes.map(([f]) => f).sort()).toEqual(["capture-/page.html", "capture-/screenshot.png"]);
+    expect(modes.map(([, m]) => m.toString(8))).toEqual(["600", "600"]);
+  });
+});
