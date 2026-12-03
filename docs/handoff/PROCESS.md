@@ -61,6 +61,7 @@
 - **The stop hook repeatedly asks to commit uncommitted changes.** Those changes belong to running agents. Don't commit an agent's half-finished work.
 - **Merging parallel branches silently duplicated code** (two `ndjson()` functions in `client.ts`). Always typecheck after a merge.
 - **Load-sensitive timing tests flake** when several suites run at once. Re-run them alone before acting.
+- **A longer test time-out on the command line hid a test that no longer fits the suite's own.** Agents and the coordinator ran single files with `--testTimeout 120000`; the full run uses each package's own limit (30 seconds in the engine), and a test that had grown to 30 seconds failed only there (build 24, Ruling R885). For an acceptance run, use the package's own time-outs, and have the report name each file's slowest test. A new schema migration also needs a search for tests that pin the newest version.
 - **`/fast` needs usage credits** on this account.
 - **The 2026-11-11 handoff was committed but not pushed,** so the next session (a fresh clone) could not see it. A handoff is not done until it is on GitHub.
 - **Reviewer probes once created libraries outside temp directories** (`/nonexistent-root-dir`, `/root/.ssh/x y` in the old container). Tell reviewers to use `os.tmpdir()`.
