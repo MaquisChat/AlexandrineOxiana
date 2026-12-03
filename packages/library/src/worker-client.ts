@@ -26,7 +26,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -225,6 +225,57 @@ interface WorkerJobState {
 }
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
+/**
+ * FR-825: how long a job cut by its project's lock waits, counted from the lock, for the media worker to answer the one
+ * cancel it is sent and to report the job ended. The lock itself waits for none of it (the job's work folder is removed
+ * inside `lockProject`); a worker that does not answer within it is left: the job ends all the same.
+ */
+export const LOCK_CANCEL_BOUND_MS = 2_000;
+
+/** FR-825: what a job of an encrypted project knows of its project's lock (one per run of a job). */
+interface LockCut {
+  /** When the lock cut the job (Date.now()); 0 while it has not. */
+  at: number;
+  /** The job was sent to the worker (or its sending began): the worker may hold it. */
+  posted: boolean;
+  /** The one cancel was sent (by the lock or by the caller's own abort). */
+  cancelSent: boolean;
+  /** The worker reported the job ended: it writes nothing more. */
+  ended: boolean;
+}
+
+/**
+ * FR-825: at the lock, inside `lockProject` (the lock stop's abort runs its listeners synchronously), the job's whole
+ * work folder (the decrypted input in `in`, the worker's plain outputs in `out`) is removed, and an empty file takes its
+ * place, so that nothing the worker still writes there (it may make the folders again) lands under the library's folder.
+ * Synchronous on purpose: when `lockProject` has returned, nothing of the job is left in the clear.
+ */
+function cutWorkFolder(tmp: string): void {
+  try {
+    rmSync(tmp, { recursive: true, force: true });
+  } catch {
+    // (on Windows a file the worker holds open cannot be removed: see the report of FR-825)
+  }
+  try {
+    writeFileSync(tmp, "", { flag: "wx", mode: 0o600 });
+  } catch {
+    // already taken (the removal failed): nothing more can be done here
+  }
+}
+
+/** Waits `ms`, or less when `signal` is aborted meanwhile. */
+function sleepUnless(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
 /** Failed polls retried (with backoff) before the worker is treated as gone. */
 const POLL_RETRIES = 3;
 
@@ -491,7 +542,11 @@ export class WorkerClient {
     // for its input, its sealed output and its journal lines; the copy is zeroed when it ends.
     const dataKey = live ? { key: Uint8Array.from(live.key), keyId: live.keyId } : null;
     if (dataKey) this.keys.set(id, dataKey);
-    const lockedNow = () => dataKey !== null && !this.repo.isUnlocked(projectId);
+    // FR-825: the stop the lock of this encrypted project aborts at once (`lockStopOf`, as imports and lookups use);
+    // a project that is not encrypted has no lock: none is taken, and its job runs on as before.
+    const lockStop = dataKey ? this.repo.lockStopOf(projectId) : undefined;
+    const cut: LockCut = { at: 0, posted: false, cancelSent: false, ended: false };
+    const lockedNow = () => dataKey !== null && (lockStop?.aborted === true || !this.repo.isUnlocked(projectId));
     const mustEncrypt = decision?.result === "allow_with_conditions" && decision.conditions.some((c) => c.type === "encrypt");
     if (mustEncrypt && !dataKey) throw new WorkerJobError("ENCRYPTION_REQUIRED", "the decision requires encryption but the project is not encrypted");
     const now = new Date().toISOString();
@@ -518,12 +573,19 @@ export class WorkerClient {
 
     const root = repoLibrary(this.repo).root;
     const tmp = join(root, ".tmp", `worker-${id}`);
+    const onLock = () => {
+      if (cut.at) return;
+      cut.at = Date.now();
+      cutWorkFolder(tmp);
+    };
     this.active.add(id);
     activeTemp.add(`worker-${id}`);
     try {
       await fsp.mkdir(join(root, ".tmp"), { recursive: true });
       await fsp.rm(tmp, { recursive: true, force: true });
       await privateDir(tmp);
+      // FR-825: from here on the lock removes the folder itself, at once (a lock before this is seen just below).
+      lockStop?.addEventListener("abort", onLock, { once: true });
       // R142: a job whose project is locked before it starts does not start (and decrypts nothing);
       // it runs again at the next unlock.
       if (lockedNow()) await this.cancelForLock(id, projectId);
@@ -543,6 +605,7 @@ export class WorkerClient {
 
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       if (lockedNow()) await this.cancelForLock(id, projectId);
+      cut.posted = true;
       const { id: workerId } = await this.request<{ id: string }>("POST", "/jobs", {
         type: job.type,
         input,
@@ -550,7 +613,7 @@ export class WorkerClient {
         params: job.params ?? {},
       });
       if (lockedNow()) {
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`).catch(() => {});
+        await this.endForLock(workerId, cut);
         await this.cancelForLock(id, projectId);
       }
       try {
@@ -560,22 +623,44 @@ export class WorkerClient {
         await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`).catch(() => {});
         throw err;
       }
-      const state = await this.poll(workerId, job);
+      const state = await this.poll(workerId, job, cut, lockStop);
+      if (!state) {
+        // FR-825: the lock ended the wait. The worker is asked (once) to cancel, within a bound; then the job ends as
+        // the caller's own abort, if it came too, asks; else cancelled-locked (R142: run again at the unlock).
+        await this.endForLock(workerId, cut);
+        if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
+        return await this.cancelForLock(id, projectId);
+      }
+      cut.ended = true; // the worker reported the job ended: it writes nothing more
 
       if (state.status === "cancelled") throw isInterrupt(job.signal) ? (job.signal!.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       if (state.status === "failed") {
         throw workerError(state.error ?? { code: "FAILED", message: "the job failed" });
       }
-      // R142 (Task 62, I2): a job whose finish step stores into the library cannot finish on a
-      // project locked by now: nothing is published or stored, it is recorded cancelled-locked (its
-      // job kept) and runs once at the next unlock. A job without one finishes with its captured key.
-      if (job.finish && lockedNow()) await this.cancelForLock(id, projectId);
+      // R142 (Task 62, I2): a job cannot finish on a project locked by now: nothing is published or
+      // stored, it is recorded cancelled-locked (its job kept) and runs once at the next unlock.
+      // FR-825: a job without a finish step too (OCR, viewing proxies): nothing is published after the lock.
+      if (lockedNow()) await this.cancelForLock(id, projectId);
       // Publishing, the finish step and the `done` line are one guarded write (M8, M9): a closed
       // client starts none of them (the job stays pending), and `close()` waits for all of them.
       return await this.write(async () => {
         // R400 (b): checked again just before publishing (a link planted while the job ran).
         if (!(await outputInWork(root, job))) throw inputNotFound();
-        const files = await publish(outDir, finalBase, dataKey);
+        // FR-825: a lock while the outputs are sealed (it removes the folder they are read from) publishes nothing:
+        // what was written of them is removed again, and the job is cancelled-locked.
+        const written: string[] = [];
+        const unpublish = async () => {
+          for (const f of written) await fsp.rm(f, { force: true }).catch(() => {});
+          await this.cancelForLock(id, projectId, false);
+        };
+        let files: string[];
+        try {
+          files = await publish(outDir, finalBase, dataKey, written);
+        } catch (err) {
+          if (lockedNow()) await unpublish();
+          throw err;
+        }
+        if (lockedNow()) await unpublish();
         const meta = rewritePaths(state.result?.meta ?? {}, outDir, finalBase) as Record<string, unknown>;
         const result: JobResult = { id, type: job.type, output: job.output, files, meta, encrypted: dataKey !== null };
         if (job.finish) {
@@ -589,11 +674,19 @@ export class WorkerClient {
             throw err;
           }
         }
+        // FR-825: a job without a finish step hands its outputs to its caller to store: none after the lock.
+        if (!job.finish && lockedNow()) await unpublish();
         await this.transition(id, "done", undefined, false, false);
         return result;
       });
     } catch (err) {
       const recorded = this.records.get(id)?.status;
+      // FR-825: whatever else ended a job the lock cut (a step refused in its removed work folder), it ends as a lock
+      // ends it (R142: cancelled-locked, its job kept), unless the caller's own abort came too.
+      if (cut.at && !(err instanceof ProjectLockedError) && !job.signal?.aborted) {
+        if (recorded !== undefined && UNFINISHED.has(recorded)) await this.transition(id, "cancelled", LOCKED_CODE, true).catch(() => {});
+        throw new ProjectLockedError(projectId);
+      }
       // Not recorded: a worker that went away, an interrupt or a close leave the job pending.
       if (!(err instanceof WorkerUnavailableError) && !(err instanceof JobInterruptedError) && recorded !== undefined && UNFINISHED.has(recorded)) {
         const cancelled = err instanceof WorkerJobError && err.code === "CANCELLED";
@@ -602,32 +695,38 @@ export class WorkerClient {
       }
       throw err;
     } finally {
+      lockStop?.removeEventListener("abort", onLock);
       this.records.delete(id);
       this.dropKey(id);
       this.active.delete(id);
-      await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+      // FR-825: what took the place of a folder the lock removed stays while the worker may still be writing (it did not
+      // report the job ended within the bound); it holds nothing, and the next sweep of `worker-*` removes it.
+      if (!(cut.at && cut.posted && !cut.ended)) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
       activeTemp.delete(`worker-${id}`);
     }
   }
 
-  private async poll(workerId: string, job: WorkerJob): Promise<WorkerJobState> {
-    let cancelSent = false;
+  /** Polls the worker until the job ends; undefined as soon as `lockStop` is aborted (FR-825: the lock ends the wait). */
+  private async poll(workerId: string, job: WorkerJob, cut: LockCut, lockStop?: AbortSignal): Promise<WorkerJobState | undefined> {
     let last = -1;
     let failures = 0;
     for (;;) {
-      if (job.signal?.aborted && !cancelSent) {
-        cancelSent = true;
+      if (lockStop?.aborted) return undefined;
+      if (job.signal?.aborted && !cut.cancelSent) {
+        cut.cancelSent = true;
         await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`).catch(() => {});
       }
-      await new Promise((r) => setTimeout(r, this.pollMs));
+      await sleepUnless(this.pollMs, lockStop);
+      if (lockStop?.aborted) return undefined;
       let state: WorkerJobState;
       try {
-        state = await this.request<WorkerJobState>("GET", `/jobs/${encodeURIComponent(workerId)}`);
+        state = await this.request<WorkerJobState>("GET", `/jobs/${encodeURIComponent(workerId)}`, undefined, lockStop);
         failures = 0;
       } catch (err) {
+        if (lockStop?.aborted) return undefined;
         if (!(err instanceof WorkerUnavailableError)) throw err;
         if (++failures <= POLL_RETRIES) {
-          await new Promise((r) => setTimeout(r, this.pollMs * 2 ** failures)); // backoff
+          await sleepUnless(this.pollMs * 2 ** failures, lockStop); // backoff
           continue;
         }
         // Give up: ask the worker (best effort) to stop, so it does not keep writing into the temp
@@ -647,18 +746,20 @@ export class WorkerClient {
     }
   }
 
-  private async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     let res: Response;
+    let text: string;
     try {
       res = await fetch(this.worker.baseUrl + path, {
         method,
         headers: { Authorization: `Bearer ${this.worker.token}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(signal ? { signal } : {}),
       });
+      text = await res.text();
     } catch (err) {
       throw new WorkerUnavailableError(`the media worker is not reachable (${err instanceof Error ? err.message : String(err)})`);
     }
-    const text = await res.text();
     let json: unknown;
     try {
       json = text ? JSON.parse(text) : undefined;
@@ -674,9 +775,36 @@ export class WorkerClient {
   }
 
   /** Records the job as cancelled by its project's lock (it keeps its job, to run at the next unlock) and stops it. */
-  private async cancelForLock(id: string, projectId: string): Promise<never> {
-    await this.transition(id, "cancelled", LOCKED_CODE, true);
+  private async cancelForLock(id: string, projectId: string, guarded = true): Promise<never> {
+    await this.transition(id, "cancelled", LOCKED_CODE, true, guarded);
     throw new ProjectLockedError(projectId);
+  }
+
+  /**
+   * FR-825: a job its project's lock cut: the worker is sent the one cancel (unless one was sent already) and asked how
+   * the job stands until it reports it ended, all within LOCK_CANCEL_BOUND_MS from the lock; a worker that does not
+   * answer is not waited for longer. `cut.ended` tells whether it reported the job ended.
+   */
+  private async endForLock(workerId: string, cut: LockCut): Promise<void> {
+    const deadline = (cut.at || Date.now()) + LOCK_CANCEL_BOUND_MS;
+    const left = () => deadline - Date.now();
+    const path = `/jobs/${encodeURIComponent(workerId)}`;
+    if (!cut.cancelSent) {
+      cut.cancelSent = true;
+      if (left() > 0) await this.request("POST", `${path}/cancel`, undefined, AbortSignal.timeout(left())).catch(() => {});
+    }
+    while (left() > 0) {
+      try {
+        const state = await this.request<WorkerJobState>("GET", path, undefined, AbortSignal.timeout(left()));
+        if (TERMINAL.has(state.status)) {
+          cut.ended = true;
+          return;
+        }
+      } catch {
+        // not answering (or gone): asked again until the bound
+      }
+      if (left() > 0) await new Promise((r) => setTimeout(r, Math.min(this.pollMs, Math.max(0, left()))));
+    }
   }
 
   /**
@@ -917,8 +1045,7 @@ async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output"
 }
 
 /** Moves (or encrypts) every file under `from` to the same relative path under `to`. */
-async function publish(from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null): Promise<string[]> {
-  const written: string[] = [];
+async function publish(from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[] = []): Promise<string[]> {
   for (const src of await walkFiles(from)) {
     const dest = join(to, relative(from, src));
     await fsp.mkdir(dirname(dest), { recursive: true });
