@@ -22,6 +22,8 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  DestructionInProgressError,
+  JobEndedByDestructionError,
   JobInterruptedError,
   ProjectLockedError,
   WorkerJobError,
@@ -419,7 +421,15 @@ export class Transcriptions {
 
   private failed(l: Live, err: unknown): void {
     if (l.forgotten) return this.endForgotten(l);
-    if (err instanceof JobInterruptedError || err instanceof WorkerUnavailableError) {
+    // FR-834: ended by a destruction of its recording: stopped, nothing saved (its journal record says so once the
+    // destruction has gone through; after one that failed, it runs again and is followed again by its rerun).
+    if (err instanceof JobEndedByDestructionError) {
+      l.job.status = "cancelled";
+      l.job.error = { ...CANCELLED };
+      delete l.job.cancelRequested;
+      return this.end(l);
+    }
+    if ((err instanceof JobInterruptedError || err instanceof WorkerUnavailableError) && !(err instanceof DestructionInProgressError)) {
       // Left pending in the journal (an interrupt, a close, the media helper gone): it runs again
       // at the next open or when the media helper is back; this run no longer holds it.
       this.live.delete(l.job.jobId);

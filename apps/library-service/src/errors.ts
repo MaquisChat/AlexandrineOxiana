@@ -59,6 +59,7 @@ import {
   InvalidRecoveryCodeError,
   LibraryClosedError,
   BackupCancelledError,
+  DestructionInProgressError,
   LibraryMovedError,
   LibraryNotWritableError,
   MoveNotAllowedError,
@@ -226,6 +227,8 @@ export function toApiError(err: unknown): ApiError {
     return new ApiError(403, "POLICY_DENIED", "The library cannot be moved there.", err.message);
   }
   if (err instanceof InvalidConfirmTokenError) return new ApiError(400, "VALIDATION", "That confirmation is not valid (it is single use and expires).");
+  // FR-834: a job asked for on a file a destruction is destroying now: the words of a file that is no longer there.
+  if (err instanceof DestructionInProgressError) return new ApiError(409, "CONFLICT", "The file this would be made from is no longer there.");
   // FR-793: no reason: the error's text (the helper's start-up output) never reaches an answer or an event.
   if (err instanceof WorkerUnavailableError) return new ApiError(503, "WORKER_UNAVAILABLE", "The media helper is not running.");
   // An optional tool (Task 48a, R126): a missing one is named (reason = its tool id) so the interface
