@@ -413,3 +413,23 @@ describe("FR-832: a destruction whose plan is not stale is as it was", () => {
     expect((ev[0]!.details as { destroyedAssets: string[] }).destroyedAssets).toEqual([original.id, proxy.id]);
   });
 });
+
+describe("FR-832: the seam is a test seam (R47)", () => {
+  it("retentionSeams.betweenPlanAndChange is called under test, never under production", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const a = await rawSource(p);
+    const b = await rawSource(p);
+    const calls: number[] = [];
+    retentionSeams.betweenPlanAndChange = async ({ attempt }) => void calls.push(attempt);
+    const env = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      await destroyRaw(kit.repo, p.id, [a.assets[0]!.id], "tester");
+    } finally {
+      process.env.NODE_ENV = env;
+    }
+    expect(calls).toEqual([]);
+    await destroyRaw(kit.repo, p.id, [b.assets[0]!.id], "tester");
+    expect(calls).toEqual([0]);
+  });
+});
