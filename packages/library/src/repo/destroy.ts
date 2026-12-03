@@ -60,17 +60,20 @@ export function amendmentNumber(certificate: string, name: string): number | und
  * What goes with destroyed originals (R90 d, FR-832 R859 1): the one rule, used by the planner (retention.ts) and by
  * the check inside the change. Of `assets` (one source's), the ids of `originals`, their viewing proxies always, and
  * with `includeDerived` every other derived file of them — and, either way, what derives from those in turn. Never a
- * linked file (it lives outside the library) and never a file already destroyed.
+ * linked file (it lives outside the library) and never a file already destroyed. A linked derived file is walked
+ * through without being taken (R864 4): what derives from it inside the library goes by the same rule.
  */
 export function goesWithDestroyed(assets: readonly Asset[], originals: ReadonlySet<string>, includeDerived: boolean): Set<string> {
   const set = new Set(originals);
+  const reached = new Set(originals);
   for (let grew = true; grew; ) {
     grew = false;
     for (const a of assets) {
-      if (set.has(a.id) || a.status === "destroyed" || a.linked || a.role !== "derived") continue;
-      if (!a.derivation?.parents.some((p) => set.has(p))) continue;
+      if (reached.has(a.id) || a.status === "destroyed" || a.role !== "derived") continue;
+      if (!a.derivation?.parents.some((p) => reached.has(p))) continue;
       if (a.kind === "proxy" || includeDerived) {
-        set.add(a.id);
+        reached.add(a.id);
+        if (!a.linked) set.add(a.id);
         grew = true;
       }
     }
