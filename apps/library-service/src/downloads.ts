@@ -32,6 +32,7 @@ import { classifyUrl } from "@ao/core";
 import {
   CaptureCancelledError,
   InvalidInputError,
+  PolicyDeniedError,
   WorkerUnavailableError,
   checkCaptureAllowed,
   errorName,
@@ -96,7 +97,9 @@ interface Held {
  * How a run started by `start` ended, told once from its registered work's `finally` (stage 1, T3: a scheduled check
  * records its outcome from it). `state` is the run's last state as the library reported it (undefined when it never
  * reported one); `report` the capture's report, if one came; `cut` true when a lock or a close cut it (then nothing of
- * it may be recorded); `errorCode` the report's code, or the code of what the run threw.
+ * it may be recorded); `errorCode` the report's code, or the code of what the run threw (`POLICY_DENIED` for a refusal
+ * by the rules: the run's own decision or a store, after the door); `reason` the refusal's own text when the run threw
+ * one (Ruling R837: no report then).
  */
 export interface RunEnd {
   runId: string;
@@ -104,11 +107,13 @@ export interface RunEnd {
   report?: ProfileCaptureReport;
   cut: boolean;
   errorCode?: string;
+  reason?: string;
 }
 
 /** A failure's code (a plain upper-case word), when it carries one. */
 function codeOf(err: unknown): string | undefined {
   if (err instanceof WorkerUnavailableError) return "WORKER_UNAVAILABLE";
+  if (err instanceof PolicyDeniedError) return "POLICY_DENIED";
   const code = (err as { code?: unknown } | undefined)?.code;
   return typeof code === "string" && /^[A-Z][A-Z_]{0,63}$/.test(code) ? code : undefined;
 }
@@ -344,8 +349,9 @@ export class DownloadRunner {
         if (onEnd) {
           const report = h.cancelled ? undefined : h.report;
           const errorCode = report?.errorCode ?? (ended ? undefined : codeOf(failure));
+          const reason = !report && !ended && failure instanceof PolicyDeniedError ? failure.reason : undefined;
           try {
-            onEnd({ runId: h.runId, state: h.state, ...(report ? { report } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}) });
+            onEnd({ runId: h.runId, state: h.state, ...(report ? { report } : {}), cut: h.cancelled, ...(errorCode ? { errorCode } : {}), ...(reason !== undefined ? { reason } : {}) });
           } catch {
             // nothing more of it
           }

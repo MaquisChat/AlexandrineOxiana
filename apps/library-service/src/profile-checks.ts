@@ -12,7 +12,8 @@
  *   423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING` and `RUN_ALREADY_RUNNING`. In a pass, also any scheduled check going in
  *   any project, whichever core started it: one scheduled check at a time in the library.
  * - **Refused** (an attempt; outcome `refused` with the engine's own text): the door's `PolicyDeniedError`, the
- *   acknowledgement missing, a run that ends failed with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED_RUN` or `POLICY_DENIED`.
+ *   acknowledgement missing, a run that ends failed with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED` or `POLICY_DENIED` (the
+ *   last also when the run's own start or a store is refused after the door: `RunEnd.reason`, Ruling R837).
  * - **Failed** (an attempt; outcome `failed` with the code): the media helper, a tool not installed, any other failure.
  * - **Started**: the attempt is recorded right after the door answered (it counts even if the app quits during the run);
  *   the outcome when the runner tells the run's end (`onEnd`, from its registered work's `finally`). A run cut by a lock
@@ -72,7 +73,7 @@ const CHECK_HELD_TEXT: Record<CheckHold, string> = {
 const RUN_WAITING: ReadonlySet<DownloadRunState> = new Set(["interrupted", "paused", "paused-rate-limited", "paused-disk", "paused-tool"]);
 const PAUSED: ReadonlySet<DownloadRunState> = new Set(["paused", "paused-rate-limited", "paused-disk", "paused-tool"]);
 /** A run that ends failed with one of these was refused by the rules (or by a legal basis missing). */
-const REFUSED_CODES: ReadonlySet<string> = new Set(["LEGAL_BASIS_REQUIRED", "POLICY_CHANGED_RUN", "POLICY_DENIED"]);
+const REFUSED_CODES: ReadonlySet<string> = new Set(["LEGAL_BASIS_REQUIRED", "POLICY_CHANGED", "POLICY_DENIED"]);
 /** The door's answers that mean "not now" (held), not an attempt. */
 const HELD_REASONS: ReadonlySet<string> = new Set([CAPTURE_STOPPING, CAPTURE_RUNNING, RUN_ALREADY_RUNNING]);
 
@@ -167,7 +168,9 @@ function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; remove
   if (st !== undefined && PAUSED.has(st)) return { kind: "paused" };
   if (st === "stopped") return { kind: "stopped" };
   const code = end.errorCode ?? end.report?.errorCode;
-  if (st === "failed" && code !== undefined && REFUSED_CODES.has(code)) return { kind: "refused", reason: end.report?.reason ?? plainReason(code) };
+  // Refused by the rules: the engine's own reason (the report's, or the thrown refusal's when the run's own start or a
+  // store was refused after the door and no report came; then the journal may not have been told "failed").
+  if (code !== undefined && REFUSED_CODES.has(code)) return { kind: "refused", reason: end.report?.reason ?? end.reason ?? plainReason(code) };
   return { kind: "failed", code: code ?? "CAPTURE_FAILED" };
 }
 

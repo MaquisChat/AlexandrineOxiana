@@ -11,7 +11,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, deviceDeps, listSchedules, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
@@ -188,6 +188,8 @@ let endWaiters: Array<{ at: number; go: () => void }> = [];
 let going = 0;
 let mostAtOnce = 0;
 let reads: string[] = [];
+/** Called as the runner's start is called (after the door let the run through), before the run itself begins. */
+let beforeStart: ((projectId: string) => void) | undefined;
 
 /** Watches the new service's holder and runner (each relaunch makes new ones). */
 function watch(): void {
@@ -205,6 +207,7 @@ function watch(): void {
   const start0 = runner.start.bind(runner);
   vi.spyOn(runner, "start").mockImplementation((s, projectId, url, opts, how) => {
     starts.push({ projectId, url, startedBy: how?.startedBy });
+    beforeStart?.(projectId);
     going++;
     mostAtOnce = Math.max(mostAtOnce, going);
     return start0(s, projectId, url, opts, {
@@ -258,6 +261,7 @@ beforeEach(async () => {
   going = 0;
   mostAtOnce = 0;
   reads = [];
+  beforeStart = undefined;
   tw = await startToolWorker({ beforeCapture });
 });
 afterEach(async () => {
@@ -402,5 +406,50 @@ describe("scheduled checks in the service", () => {
     await new Promise<void>((go) => (ends.length >= 1 ? go() : endWaiters.push({ at: 1, go })));
     const q = await call({ url: `/projects/${pid}/captures` });
     expect(q.json.queues.map((x: { startedBy: string }) => x.startedBy)).toEqual(["desktop"]);
+  });
+});
+
+/** The project's rules file, rewritten as a researcher's change on the Governance screen would leave it. */
+function setRules(pid: string, yaml: string): void {
+  const s = svc.state.session!;
+  writeFileSync(join(s.lib.root, s.repo.getProject(pid).folder, "governance.yaml"), yaml);
+}
+const NO_DOWNLOADER = GOV.replace("captureMethods: [manual_upload, downloader]", "captureMethods: [manual_upload]");
+
+describe("a check refused by the rules after the door (Ruling R837, I1 and I2)", () => {
+  it("the run's own start refused by the rules (changed after the door let it through) is recorded refused with the engine's reason", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The door has allowed the check; the rules change before the run's own decision.
+    beforeStart = (p) => setRules(p, NO_DOWNLOADER);
+    shift += 2 * DAY;
+    await afterEnds(1);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "failed" });
+    const reason = (run as { reason?: string }).reason;
+    expect(reason).toEqual(expect.any(String));
+    expect(ends[0]).toMatchObject({ errorCode: "POLICY_DENIED", reason, cut: false });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason });
+  });
+
+  it("rules changed during a run (the engine's POLICY_CHANGED) are recorded refused with the report's own reason", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold((j) => j.input.includes(`/video/${idOf(1)(2)}`));
+    shift += 2 * DAY;
+    await held.reached;
+    setRules(pid, NO_DOWNLOADER);
+    held.release();
+    await afterEnds(1);
+    expect(ends[0]).toMatchObject({ state: "failed", errorCode: "POLICY_CHANGED" });
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "failed", reason: plainReason("POLICY_CHANGED_RUN") });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason: plainReason("POLICY_CHANGED_RUN") });
   });
 });

@@ -409,10 +409,18 @@ describe("a started check", () => {
       [{ state: "paused-tool", errorCode: "TOOL_NOT_INSTALLED" }, { kind: "paused", at: "", runId: "run-1" }],
       [{ state: "stopped" }, { kind: "stopped", at: "", runId: "run-1" }],
       [{ state: "failed", errorCode: "LIST_INCOMPLETE" }, { kind: "failed", at: "", code: "LIST_INCOMPLETE" }],
-      [{ state: "failed", errorCode: "LEGAL_BASIS_REQUIRED" }, { kind: "refused", at: "", reason: plainReason("LEGAL_BASIS_REQUIRED") }],
-      [{ state: "failed", errorCode: "POLICY_CHANGED_RUN" }, { kind: "refused", at: "", reason: plainReason("POLICY_CHANGED_RUN") }],
+      // As the real runner hands them (Ruling R837): a run the engine ended refused carries its report (code and reason);
+      // the engine's code for rules changed during a run is POLICY_CHANGED (POLICY_CHANGED_RUN is only its text's key).
+      [
+        { state: "failed", errorCode: "LEGAL_BASIS_REQUIRED", report: failedReport("LEGAL_BASIS_REQUIRED", plainReason("LEGAL_BASIS_REQUIRED")) },
+        { kind: "refused", at: "", reason: plainReason("LEGAL_BASIS_REQUIRED") },
+      ],
+      [{ state: "failed", errorCode: "POLICY_CHANGED", report: failedReport("POLICY_CHANGED", plainReason("POLICY_CHANGED_RUN")) }, { kind: "refused", at: "", reason: plainReason("POLICY_CHANGED_RUN") }],
       [{ state: "failed", errorCode: "POLICY_DENIED", report: failedReport("POLICY_DENIED", "Platform not approved") }, { kind: "refused", at: "", reason: "Platform not approved" }],
-      [{ state: "failed", errorCode: "POLICY_DENIED" }, { kind: "refused", at: "", reason: plainReason("POLICY_DENIED") }],
+      // The run's own start (or a store) refused after the door: no report; the refusal's code and reason (launch).
+      [{ state: "failed", errorCode: "POLICY_DENIED", reason: "Capture method downloader is not enabled for this project" }, { kind: "refused", at: "", reason: "Capture method downloader is not enabled for this project" }],
+      // The same, when writing the refusal to the run's journal failed (the state was never told as failed).
+      [{ state: "downloading", errorCode: "POLICY_DENIED", reason: "Platform not approved" }, { kind: "refused", at: "", reason: "Platform not approved" }],
       [{ state: "finished" }, { kind: "completed", at: "", runId: "run-1", created: 0, removed: 0, back: 0, edited: 0, notSaved: 0 }],
       [{ state: "downloading", errorCode: "WORKER_UNAVAILABLE" }, { kind: "failed", at: "", code: "WORKER_UNAVAILABLE" }],
       [{ state: undefined }, { kind: "failed", at: "", code: "CAPTURE_FAILED" }],
