@@ -104,7 +104,7 @@ import {
   repoClock,
   recoveryPendingProjects,
 } from "../../repo/repo.js";
-import { activeTemp } from "../../tmp-registry.js";
+import { activeTemp, heldTemp, holdPlace, releasePlace } from "../../tmp-registry.js";
 import { folderListing } from "./scan-read.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
@@ -152,7 +152,7 @@ import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRe
 import { isClosed } from "../../library.js";
 import { reportLabel, writeBatchReport } from "./report.js";
 import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
-import { adapterFor, type ImportSourceAdapter, type ScanItem } from "./scan.js";
+import { adapterFor, unpackingInFlight, type ImportSourceAdapter, type ScanItem } from "./scan.js";
 import { ZOTERO_NOTES } from "../zotero-local.js";
 import { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, NoRoomError, RECOVERY_NOTE, fileMargin, fitSentence, freeRoom, isDiskFull, rememberScan, rememberedScan, spaceMargin, zoteroCopyBytes, zoteroDataDir, type ScanApprovals } from "./space.js";
 import { capAnnotations, conflictVerification, planAnnotations, planBackfill, planUpdate, toAnnotation, uniqueKey, type AnnotationPlan } from "./update.js";
@@ -1006,6 +1006,8 @@ class Run {
 
   private async ensureWorkDir(): Promise<string> {
     if (this.workDir) return this.workDir;
+    // FR-825 (R852 7): after the lock the place is held; nothing makes the folder again.
+    if (this.cutAtLock) throw new ProjectLockedError(this.projectId);
     const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
     activeTemp.add(this.workName);
     await fsp.rm(dir, { recursive: true, force: true });
@@ -1015,10 +1017,35 @@ class Run {
     return dir;
   }
 
+  /**
+   * FR-825 (ruling 6): at the lock of an encrypted project, inside `lockProject` (its lock stop's abort runs this at
+   * once), the run's work folder (unpacked archive entries, copied databases, downloaded attachments: all plain) is
+   * removed, as `cleanup` removes it, but synchronously: when the lock has returned nothing of it is left. The run then
+   * ends as at any lock (its `cleanup` finds nothing more to remove).
+   */
+  private readonly cleanupAtLock = (): void => {
+    // R852 7: an empty file takes the folder's place (made or not yet), so that an unpacking still in flight cannot
+    // make it again and write an entry in the clear; its name is held (sweeps skip it) until that unpacking has answered.
+    this.cutAtLock = true;
+    activeTemp.delete(this.workName);
+    holdPlace(join(repoLibrary(this.repo).root, ".tmp", this.workName));
+  };
+  /** FR-825 (R852 7): the lock removed the work folder and holds its place. */
+  private cutAtLock = false;
+
   private async cleanup(): Promise<void> {
     // R729 N2: the name is dropped BEFORE the folder is removed, so that an unpacking given up and answering late (it
     // may write into this folder after this removal) removes what it wrote, and the folder once empty, itself.
     activeTemp.delete(this.workName);
+    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+    if (heldTemp.has(this.workName)) {
+      // FR-825 (R852 7): a place the lock holds is released here only when no unpacking into it is still in flight;
+      // else the one that answers last releases it (`removeLateUnpacking`). A folder made in it meanwhile (a run
+      // under the same name) is removed, and the place held again.
+      if (unpackingInFlight(this.workName)) holdPlace(dir);
+      else releasePlace(dir);
+      return;
+    }
     if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -1099,6 +1126,8 @@ class Run {
       // ends as at any lock (ProjectLockedError: no item's failure, resumable).
       const lockStop = this.repo.lockStopOf(this.projectId);
       this.lockStop = lockStop;
+      // FR-825 (ruling 6): the work folder goes at the lock itself, not when the run next notices the lock.
+      lockStop.addEventListener("abort", this.cleanupAtLock, { once: true });
       await this.buildLookup();
       // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
       const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
@@ -1286,6 +1315,7 @@ class Run {
       // FR-767: Bulk Import, the Zotero Web import, its resume and the Zotero sync alike: locked while a lookup of the
       // run was in the air, its late answer is not kept in memory.
       forgetSensitiveIfLocked(this.repo, this.deps.http, this.projectId);
+      this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
       await watchdog.close();
     }
     if (state === "paused" && this.suspending) {

@@ -61,8 +61,9 @@ def speech_overlap(start: float, end: float, regions: Sequence[tuple[float, floa
     return min(1.0, covered / (end - start))
 
 
-def flag_segments(segments: Sequence[dict], speech_regions: Iterable) -> list[dict]:
-    """Returns copies of `segments`, each with a `flags` list."""
+def flag_segments(segments: Sequence[dict], speech_regions: Iterable, check_cancelled=None) -> list[dict]:
+    """Returns copies of `segments`, each with a `flags` list. `check_cancelled` (FR-825), when given, is called before
+    each segment: a cancelled job stops there."""
     regions = _regions(speech_regions)
     phrases = load_known_phrases()
     norms = [normalize(s.get("text", "")) for s in segments]
@@ -80,6 +81,8 @@ def flag_segments(segments: Sequence[dict], speech_regions: Iterable) -> list[di
 
     out = []
     for idx, s in enumerate(segments):
+        if check_cancelled is not None:
+            check_cancelled()
         flags: set[str] = set()
         if s["avgLogprob"] < LOW_LOGPROB:
             flags.add("low-confidence")

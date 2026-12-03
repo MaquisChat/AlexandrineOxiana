@@ -474,7 +474,9 @@ describe("fix round 1", () => {
     await unlock();
     await until(async () => (await stateOf(pid, sid))?.status === "done");
     await svc!.state.idle();
-    expect(worker!.runs.filter((r) => !r.cancelled).length).toBeGreaterThanOrEqual(2);
+    // FR-825: the lock ended the first run at the worker (it no longer goes on to its end); a rerun ran to its end.
+    expect(worker!.runs[0]!.cancelled).toBe(true);
+    expect(worker!.runs.filter((r) => !r.cancelled).length).toBeGreaterThanOrEqual(1);
     expect(await versions()).toBe(2); // stored exactly once
   });
 
@@ -812,7 +814,7 @@ describe("fix round 1", () => {
     expect(await stateOf(pid, sid)).toMatchObject({ status: "queued", waiting: true });
   });
 
-  it("R466 M6 (FR-392): a run that goes on after a lock and an unlock is shown as running, and the jobs indicator follows it again", async () => {
+  it("R466 M6 (FR-392), after FR-825: a run the lock ended runs again at the unlock, is shown as running, and the jobs indicator follows it again", async () => {
     const { pid, sid, versions, unlock } = await encryptedRun();
     worker!.progressStep = 0.01;
     const seen: Array<Record<string, unknown>> = [];
@@ -822,20 +824,22 @@ describe("fix round 1", () => {
     expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).status).toBe(202);
     await until(async () => (await stateOf(pid, sid))?.status === "running");
     expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
-    await unlock();
-    // The worker's run went on through the lock (its own copy of the key): it is running, not waiting.
-    expect(worker!.runs).toHaveLength(1);
-    expect(worker!.runs[0]!.cancelled).toBe(false);
-    const job = await stateOf(pid, sid);
-    expect(job?.status).toBe("running");
-    expect(job?.waiting).toBeUndefined();
-    // The next progress it reports reaches the jobs indicator with the job again.
+    // FR-825: the lock ends the worker's run (it no longer goes on through the lock on its own copy of the key).
+    await until(() => worker!.runs[0]!.cancelled);
     const from = seen.length;
+    await unlock();
+    // R142: it runs again at the unlock, shown as running, not waiting.
+    await until(() => worker!.runs.length === 2);
+    await until(async () => (await stateOf(pid, sid))?.status === "running");
+    const job = await stateOf(pid, sid);
+    expect(job?.waiting).toBeUndefined();
+    // The progress it reports reaches the jobs indicator with the job again.
     await until(() => seen.slice(from).some((e) => (e.job as { status?: string } | undefined)?.status === "running"));
     worker!.release();
     await until(async () => (await stateOf(pid, sid))?.status === "done");
     await svc!.state.idle();
-    expect(worker!.runs).toHaveLength(1);
+    expect(worker!.runs).toHaveLength(2);
+    expect(worker!.runs[1]!.cancelled).toBe(false);
     expect(await versions()).toBe(2);
   });
 
