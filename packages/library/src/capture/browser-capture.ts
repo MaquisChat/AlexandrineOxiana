@@ -28,6 +28,7 @@ import { encryptBytes } from "../repo/io.js";
 import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
+import { PAGE_TEXT_KIND, pageTextNeeded, pageTextOf } from "./page-text.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
@@ -191,6 +192,7 @@ export async function captureBrowserPage(
             verification: (next) => recheckSourceFile(next, {}).verification,
           });
         }
+        if (html) await addCaptureText(repo, projectId, sourceId, html);
         return { sourceId, status: "merged", download, ...(htmlNote ? { htmlNote } : {}) };
       }
     }
@@ -238,10 +240,35 @@ export async function captureBrowserPage(
       { provenance, fieldEvidence: evidence },
     );
     await repo.recheckSource(projectId, sf.source.id);
+    if (html) await addCaptureText(repo, projectId, sf.source.id, html);
     return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}) };
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     activeTemp.delete(name);
+  }
+}
+
+/**
+ * Stage 2, Task 2: the page's text from its STRIPPED HTML (`pageTextOf`), as a derived asset of its html-snapshot
+ * original, in a second governed change after the source exists (`addDerivedText`, triggeredBy "capture"). Only for the
+ * sources `pageTextNeeded` names (Open point A). Whatever goes wrong here (a lock, the library's close, a refusal), the
+ * capture's answer does not fail: the source stays, and the later press finds it by `pageTextNeeded`. Nothing of the page
+ * or of the error is logged.
+ */
+async function addCaptureText(repo: Repo, projectId: string, sourceId: string, strippedHtml: string): Promise<void> {
+  try {
+    const parent = pageTextNeeded(await repo.getSource(projectId, sourceId));
+    if (!parent) return;
+    const made = await pageTextOf(strippedHtml);
+    if (!made) return;
+    await repo.addDerivedText(projectId, sourceId, {
+      text: made.text,
+      kind: PAGE_TEXT_KIND,
+      tool: made.method,
+      derivation: { parents: [parent.id], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method: made.method }, at: repoClock(repo)().toISOString(), triggeredBy: "capture" },
+    });
+  } catch {
+    // The source stays without its text; the press adds it later.
   }
 }
 

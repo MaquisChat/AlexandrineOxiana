@@ -303,6 +303,8 @@ describe("FR-821: what an encrypted project stores is as it was (pinned on the u
       "capture source allow source.create changes=3 encrypted=undefined",
       "store source allow source.create changes=3 encrypted=undefined",
       "store source allow source.update changes=0 encrypted=undefined",
+      // Stage 2, Task 2: the page's text, a derived asset in a change of its own after the source's.
+      "store asset:page-text allow asset.derive changes=1 encrypted=undefined",
     ]);
   });
 
@@ -355,6 +357,8 @@ describe("FR-821: a plain project is as it was", () => {
       "capture source allow source.create changes=3 encrypted=undefined",
       "store source allow source.create changes=3 encrypted=undefined",
       "store source allow source.update changes=0 encrypted=undefined",
+      // Stage 2, Task 2: the page's text, a derived asset in a change of its own after the source's.
+      "store asset:page-text allow asset.derive changes=1 encrypted=undefined",
     ]);
   });
 

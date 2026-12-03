@@ -1,0 +1,244 @@
+/**
+ * Stage 2, Task 2: a web page saved with the extension gets its text as a derived asset (kind `page-text`) of its
+ * `html-snapshot` original, made from the STRIPPED HTML after the source is created, in a second governed change
+ * (`asset.derive`, triggeredBy "capture"), and found by search. A social post saved with the extension gets none (Open
+ * point A, answer (a)). In an encrypted project the text is sealed on disk and never plain anywhere under the library's
+ * folder, at any point (every write is watched), nor in library.sqlite, -wal or -shm; after a lock the search finds
+ * nothing and the in-memory index holds none of it. The capture's answer never fails because the text could not be made:
+ * the source stays, and `pageTextNeeded` still names its page for the later press.
+ */
+import { readFile } from "node:fs/promises";
+import { join, sep } from "node:path";
+import type { Project } from "@ao/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
+import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, plainOf, walk, type Kit } from "../export/test-kit.js";
+import { INDEX_FILE, IndexHandle, createIndexSink, search } from "../index/index.js";
+import { ProjectLockedError } from "../repo/errors.js";
+import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
+import type { LinkCapture } from "./link-capture.js";
+import { PAGE_TEXT_TIMEOUT_MS, pageTextNeeded, pageTextOf, pageTextTuning } from "./page-text.js";
+
+/** Every write of a file the library's code makes (path and bytes), whichever way it is written. */
+const writes: Array<{ path: string; data: Buffer }> = [];
+const asBuf = (d: unknown) => (Buffer.isBuffer(d) ? d : typeof d === "string" ? Buffer.from(d, "utf8") : d instanceof Uint8Array ? Buffer.from(d) : Buffer.from(String(d)));
+vi.mock("../fs/atomic.js", async (orig) => {
+  const real = await orig<typeof import("../fs/atomic.js")>();
+  return {
+    ...real,
+    writeFileAtomic: async (p: string, d: Uint8Array | string, o?: object) => {
+      writes.push({ path: p, data: asBuf(d) });
+      return real.writeFileAtomic(p, d, o);
+    },
+    writeSmallFileAtomic: async (p: string, d: Uint8Array | string, o?: object) => {
+      writes.push({ path: p, data: asBuf(d) });
+      return real.writeSmallFileAtomic(p, d, o);
+    },
+    writeFileAtomicSync: (p: string, d: Uint8Array | string, o?: object) => {
+      writes.push({ path: p, data: asBuf(d) });
+      return real.writeFileAtomicSync(p, d, o);
+    },
+    copyFileAtomic: async (...a: Parameters<typeof real.copyFileAtomic>) => {
+      const r = await real.copyFileAtomic(...a);
+      writes.push({ path: a[1], data: await readFile(a[1]) });
+      return r;
+    },
+  };
+});
+vi.mock("node:fs/promises", async (orig) => {
+  const real = await orig<typeof import("node:fs/promises")>();
+  const writeFile = async (p: Parameters<typeof real.writeFile>[0], d: Parameters<typeof real.writeFile>[1], o?: Parameters<typeof real.writeFile>[2]) => {
+    if (typeof p === "string") writes.push({ path: p, data: asBuf(d) });
+    return real.writeFile(p, d, o);
+  };
+  const appendFile = async (p: Parameters<typeof real.appendFile>[0], d: Parameters<typeof real.appendFile>[1], o?: Parameters<typeof real.appendFile>[2]) => {
+    if (typeof p === "string") writes.push({ path: p, data: asBuf(d) });
+    return real.appendFile(p, d, o);
+  };
+  return { ...real, default: { ...real, writeFile, appendFile }, writeFile, appendFile };
+});
+
+const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture]");
+const RARE = "Rarewordqxz";
+const para = (word: string) => `<p>${`${word} sits among the ordinary words of a long paragraph, `.repeat(30)}</p>`;
+const HTML =
+  `<html><head><title>A page</title></head><body><nav><a href="/">Menuwordqm</a> <a href="/b">Menuwordqm</a></nav>` +
+  `<article><h1>Heading</h1>${para(RARE)}${para("Secondqxz")}</article><script>var s = 1;</script></body></html>`;
+const PNG = tinyPng().toString("base64");
+const input = { url: "https://example.org/a-page", screenshotPng: PNG, html: HTML };
+
+let kit: Kit;
+let handle: IndexHandle;
+beforeEach(async () => {
+  writes.length = 0;
+  kit = await makeKit("ao-browser-text-");
+  handle = new IndexHandle(kit.lib.root);
+  await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
+});
+afterEach(async () => {
+  pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
+  vi.restoreAllMocks();
+  handle.close();
+  await kit.close();
+});
+
+const pageTexts = async (p: Project, id: string) => (await kit.repo.getSource(p.id, id)).assets.filter((a) => a.kind === "page-text");
+
+/** The library's files and the index's three files, as they are now, that hold `word` in the clear. */
+async function plainHolders(word: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const rel of await walk(kit.lib.root)) {
+    const raw = await readFile(join(kit.lib.root, rel)).catch(() => undefined);
+    if (raw?.includes(word)) found.push(rel);
+  }
+  return found;
+}
+
+describe("a web page saved with the extension gets its text", () => {
+  it("a new extension capture of a web page adds a page-text asset whose parent is the html-snapshot, found by search", async () => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, input);
+    expect(r.status).toBe("created");
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    const html = sf.assets.find((a) => a.kind === "html-snapshot")!;
+    const texts = sf.assets.filter((a) => a.kind === "page-text");
+    expect(texts).toHaveLength(1);
+    const t = texts[0]!;
+    const want = (await pageTextOf(await stripHtmlSnapshot(HTML)))!;
+    expect(want.method).toBe("readability");
+    expect(t).toMatchObject({ role: "derived", encrypted: false, mime: "text/plain", bytes: Buffer.byteLength(want.text) });
+    expect(t.derivation).toEqual({ parents: [html.id], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method: "readability" }, at: "2026-11-10T09:30:00.000Z", triggeredBy: "capture" });
+    expect(t.path.slice(t.path.lastIndexOf("/") + 1)).toMatch(/readability.*\.txt$/);
+    expect(await readFile(join(kit.lib.root, ...t.path.split("/")), "utf8")).toBe(want.text);
+    expect(want.text).toContain(RARE);
+    expect(want.text).not.toContain("Menuwordqm");
+    expect(search(handle.db, { text: RARE }).items.map((i) => i.id)).toEqual([r.sourceId]);
+    // The second change: one audited asset.derive about the new asset, after the source's own entries.
+    const last = (await auditEvents(kit, p)).at(-1)!;
+    expect(last).toMatchObject({ action: "store", entity: { type: "asset", id: t.id }, decision: { result: "allow" }, details: { op: "asset.derive" } });
+    expect(pageTextNeeded(sf)).toBeUndefined();
+  });
+
+  it("a page with no article gets the whole page's text, marked so", async () => {
+    const p = await makeProject(kit, GOV);
+    const links = `<html><body><ul>${Array.from({ length: 20 }, (_, i) => `<li><a href="/p${i}">Linkqxz ${i}</a></li>`).join("")}</ul></body></html>`;
+    const r = await captureBrowserPage(kit.repo, p.id, { ...input, html: links });
+    const [t] = await pageTexts(p, r.sourceId);
+    expect(t!.derivation!.params).toEqual({ method: "whole-page" });
+    expect(t!.path).toMatch(/whole-page.*\.txt$/);
+    expect(search(handle.db, { text: "Linkqxz" }).total).toBe(1);
+  });
+
+  it("a social post captured by the extension gets no page-text", async () => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://www.instagram.com/p/Cq1AbCdEfGh/" });
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    expect(sf.source.type).toBe("social-post");
+    expect(sf.assets.map((a) => a.kind).sort()).toEqual(["html-snapshot", "screenshot"]);
+    expect(search(handle.db, { text: RARE }).total).toBe(0);
+    expect((await auditEvents(kit, p)).some((e) => (e.details as { op?: string }).op === "asset.derive")).toBe(false);
+  });
+
+  it("a page joined to the source the downloader made gets none (that source was not captured in the browser)", async () => {
+    const p = await makeProject(kit, GOV);
+    const post = await addSource(kit, kit.repo.getProject(p.id), { title: "A post", type: "webpage" });
+    const linkCapture = { captureUrl: async () => ({ status: "created", sourceId: post.source.id }) } as unknown as LinkCapture;
+    const r = await captureBrowserPage(kit.repo, p.id, input, { linkCapture });
+    expect(r.status).toBe("merged");
+    expect(await pageTexts(p, post.source.id)).toEqual([]);
+  });
+
+  it("the page's HTML refused (only the screenshot kept): no text, the capture still succeeds", async () => {
+    const p = await makeProject(kit, GOV);
+    const deep = `<html><body>${para(RARE)}${"<div>".repeat(2_100)}</body></html>`;
+    const r = await captureBrowserPage(kit.repo, p.id, { ...input, html: deep });
+    expect(r).toMatchObject({ status: "created", htmlNote: "The page's HTML was not kept (too deeply nested); its screenshot was." });
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    expect(sf.assets.map((a) => a.kind)).toEqual(["screenshot"]);
+    expect(search(handle.db, { text: RARE }).total).toBe(0);
+  });
+
+  it("a worker out of time: the whole page's text is stored, made from the STRIPPED HTML", async () => {
+    pageTextTuning.timeoutMs = 1;
+    const p = await makeProject(kit, GOV);
+    // The stripping drops an <object> with everything inside it; the whole page's text of the page as sent would keep it.
+    const page = HTML.replace("<nav>", `<object data="/o">Objecttextqz</object><nav>`);
+    const r = await captureBrowserPage(kit.repo, p.id, { ...input, html: page });
+    const [t] = await pageTexts(p, r.sourceId);
+    expect(t!.derivation!.params).toEqual({ method: "whole-page" });
+    const stored = await readFile(join(kit.lib.root, ...t!.path.split("/")), "utf8");
+    expect(stored).toBe((await pageTextOf(await stripHtmlSnapshot(page)))!.text);
+    expect(stored).toContain("Menuwordqm");
+    expect(stored).not.toContain("Objecttextqz");
+    expect(search(handle.db, { text: "Menuwordqm" }).total).toBe(1);
+  });
+});
+
+describe("the capture's answer never fails because the text could not be made", () => {
+  it.each([
+    ["a lock landing just before the text's change", "lock"],
+    ["a refusal or a closed library (the change throws)", "throw"],
+  ])("%s: the source stays, created, and the press will find it", async (_name, how) => {
+    const p = await makeProject(kit, GOV, true);
+    const real = kit.repo.addDerivedText.bind(kit.repo);
+    const spy = vi.spyOn(kit.repo, "addDerivedText").mockImplementation(async (...a: Parameters<typeof real>) => {
+      if (how === "lock") {
+        kit.repo.lockProject(p.id);
+        return real(...a);
+      }
+      throw new Error("refused");
+    });
+    const r = await captureBrowserPage(kit.repo, p.id, input);
+    expect(spy).toHaveBeenCalledTimes(1);
+    if (how === "lock") await expect(spy.mock.results[0]!.value).rejects.toBeInstanceOf(ProjectLockedError);
+    expect(r.status).toBe("created");
+    if (!kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    expect(sf.assets.map((a) => a.kind).sort()).toEqual(["html-snapshot", "screenshot"]);
+    expect(pageTextNeeded(sf)?.id).toBe(sf.assets.find((a) => a.kind === "html-snapshot")!.id);
+  });
+});
+
+describe("an encrypted project's page text", () => {
+  it("an encrypted project's page text: sealed on disk, no plain file under .tmp at any point, none in library.sqlite, -wal or -shm", async () => {
+    const p = await makeProject(kit, GOV, true);
+    const seen: string[][] = [];
+    const real = kit.repo.addDerivedText.bind(kit.repo);
+    vi.spyOn(kit.repo, "addDerivedText").mockImplementation(async (...a: Parameters<typeof real>) => {
+      seen.push(await plainHolders(RARE)); // the text is in hand, its change not begun
+      const made = await real(...a);
+      seen.push(await plainHolders(RARE)); // the change committed
+      return made;
+    });
+    const r = await captureBrowserPage(kit.repo, p.id, input);
+    expect(seen).toEqual([[], []]);
+    const [t] = await pageTexts(p, r.sourceId);
+    expect(t).toMatchObject({ encrypted: true });
+    expect(t!.path).toMatch(/\.txt\.enc$/);
+    expect((await plainOf(kit, p, t!.path)).toString("utf8")).toContain(RARE);
+    // Every write under the library's folder, at any point of the capture: none holds the text in the clear.
+    const root = kit.lib.root + sep;
+    const ours = writes.filter((w) => w.path.startsWith(root));
+    expect(ours.some((w) => w.path.startsWith(join(kit.lib.root, ".tmp") + sep))).toBe(true); // the watch saw the work folder's files
+    expect(ours.some((w) => w.path === join(kit.lib.root, ...t!.path.split("/")) || w.path.startsWith(join(kit.lib.root, ...t!.path.split("/")) + ".tmp-"))).toBe(true); // and the text's own file
+    expect(ours.filter((w) => w.data.includes(RARE)).map((w) => w.path)).toEqual([]);
+    // Searchable while unlocked, from memory only.
+    expect(search(handle.db, { text: RARE }).items.map((i) => i.id)).toEqual([r.sourceId]);
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(await plainHolders(RARE)).toEqual([]);
+    const indexBytes = async () => {
+      let out = Buffer.alloc(0);
+      for (const s of ["", "-wal", "-shm"]) out = Buffer.concat([out, await readFile(join(kit.lib.root, INDEX_FILE + s)).catch(() => Buffer.alloc(0))]);
+      return out;
+    };
+    expect((await indexBytes()).includes(RARE)).toBe(false);
+    // After a lock: found nowhere, and gone from the in-memory index.
+    kit.repo.lockProject(p.id);
+    expect(search(handle.db, { text: RARE }).total).toBe(0);
+    expect(handle.db.prepare("SELECT COUNT(*) AS n FROM temp.t_source_text").get()).toEqual({ n: 0 });
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    expect((await indexBytes()).includes(RARE)).toBe(false);
+    expect(await plainHolders(RARE)).toEqual([]);
+    expect(writes.filter((w) => w.path.startsWith(root) && w.data.includes(RARE))).toEqual([]);
+  });
+});
