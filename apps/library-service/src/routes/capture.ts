@@ -195,7 +195,7 @@ export function requireUnlocked(s: Session, projectId: string): void {
 
 /**
  * THE door of a profile run (stage 1, T3): the steps of the `capture-profile` route, moved here unchanged, so that the
- * route and the scheduled checks (profile-checks.ts, the only caller with `startedBy: "schedule"`) start a run exactly
+ * route and the scheduled checks (profile-checks.ts, the only caller that marks a run as started by a schedule) start a run exactly
  * the same way: nothing about the project's captures before the lock and the rules; the address must be a profile,
  * channel or playlist; the project's `capture` decision (403 with the rules' reason, audited); the browser sign-in's
  * acknowledgement; the media helper; Video tools for a quality that needs them; then, with nothing awaited in between,

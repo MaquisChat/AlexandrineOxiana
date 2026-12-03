@@ -104,6 +104,7 @@ import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
 import { ZoteroSyncHolder } from "./routes/zotero-sync.js";
+import { ProfileChecks } from "./profile-checks.js";
 import { readFindScreen } from "./find-screen.js";
 import { Transcriptions } from "./transcriptions.js";
 import { DownloadRunner, type DownloadSeams } from "./downloads.js";
@@ -286,6 +287,8 @@ export interface StateOptions {
   startupTimer?: (fire: () => void, ms: number) => () => void;
   /** Test seam: the tick of the automatic Zotero sync's scheduler (Task Z10; default 60,000 ms). Not an environment variable. */
   zoteroTickMs?: number;
+  /** Test seam: the tick of the scheduled profile checks' core (stage 1, T3; default 60,000 ms). Not an environment variable. */
+  profileCheckTickMs?: number;
   /** Test seams (honoured only when NODE_ENV is exactly "test", R47): the download runs' sleep and free-space reading. */
   downloads?: DownloadSeams;
   /** Test seam (honoured only when NODE_ENV is exactly "test", R47): keeping the Mac awake's platform, spawn and pid. */
@@ -470,6 +473,8 @@ export class ServiceState {
   readonly transcriptions = new Transcriptions(this);
   /** Zotero account sync (Task Z8): the one run in progress, its abort and the back-off; stopped (with its record) before batches are suspended at a close or move. */
   readonly zoteroSync = new ZoteroSyncHolder();
+  /** Scheduled profile checks (stage 1, T3): started and stopped beside the Zotero scheduler; a lock forgets the project. */
+  readonly profileChecks = new ProfileChecks();
   private downloadRunner: DownloadRunner | undefined;
   /** The download runs this service holds (whole channels, R668, R669). */
   get downloads(): DownloadRunner {
@@ -1377,6 +1382,8 @@ export class ServiceState {
     // Automatic Zotero syncs (Task Z10): the first no sooner than 2 minutes from now; read-write only. Stopped (awaited)
     // before the sync's holder at close, switch, quiesce and shutdown, and started again here after a move or a reopen.
     this.zoteroSync.startScheduler(this, s);
+    // Scheduled profile checks likewise (a new timing core for each opening): the first no sooner than 2 minutes from now.
+    this.profileChecks.startScheduler(this, s);
     this.publishState();
     // Opened at last after a move whose first open failed: what was paused for it resumes (R106).
     if (this.pendingResume && this.pendingResume.root === s.lib.root && s.lib.mode === "read-write") {
@@ -1574,12 +1581,14 @@ export class ServiceState {
     // An index rebuild stops between sources (the library at its new place checks its index again).
     await this.stopIndexRebuild(s);
     await this.zoteroSync.stopScheduler();
+    await this.profileChecks.stopScheduler();
     await this.zoteroSync.stop("library-closed");
     const ms = this.opts.suspendTimeoutMs ?? SUSPEND_TIMEOUT_MS;
     // Background work first: captures and rechecks stop between items, the rest finishes (R106 C1).
     // A running transcription is not waited for here: it is stopped below, once nothing else refuses the move.
     if (!(await this.drainWork(ms, (w) => !isTranscribing(w)))) {
       this.zoteroSync.startScheduler(this, s);
+      this.profileChecks.startScheduler(this, s);
       this.restartStoppedWork();
       throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
     }
@@ -1600,6 +1609,7 @@ export class ServiceState {
       }
       this.resumeBatches(paused);
       this.zoteroSync.startScheduler(this, s);
+      this.profileChecks.startScheduler(this, s);
       this.restartStoppedWork();
       throw new ApiError(409, "CONFLICT", "An import could not be paused in time, so the library was not moved; try again in a moment.");
     }
@@ -1611,6 +1621,7 @@ export class ServiceState {
     if (!(await this.drainWork(ms))) {
       this.resumeBatches(paused);
       this.zoteroSync.startScheduler(this, s);
+      this.profileChecks.startScheduler(this, s);
       this.restartStoppedWork();
       throw new ApiError(409, "CONFLICT", "Some background work could not be paused in time, so the library was not moved; try again in a moment.");
     }
@@ -1797,6 +1808,7 @@ export class ServiceState {
     // A Zotero sync stops first, with its record, its batch suspended (Task Z8): nothing of it is written after the lock goes.
     // Its scheduler before it (Task Z10): no automatic run can start once the holder has stopped.
     await this.zoteroSync.stopScheduler();
+    await this.profileChecks.stopScheduler();
     await this.zoteroSync.stop(why === "close" && this.shuttingDown ? "app-closed" : "library-closed");
     // Running imports are paused (resumable), never cancelled (R99 I4); one that cannot reach a safe
     // point in time is cancelled instead (state `cancelled`, still resumable) before the lock goes (R102 N3).
@@ -2836,6 +2848,8 @@ export class ServiceState {
    */
   async afterUnlock(s: Session, id: string): Promise<void> {
     this.resumeProject(s, id, { workerJobs: true });
+    // Its scheduled checks are read again; the first no sooner than 2 minutes from now (downloads stay as they are).
+    this.profileChecks.projectOpened(id);
     // Its transcription list carries on by itself (whole channels, R669: nothing leaves the Mac); downloads do not.
     this.transcriptionList.kick(s, id);
     this.resumeFind(s, id); // Find and acquire (Task F5): its queue goes on (the runner waits for the index itself)
@@ -2892,6 +2906,8 @@ export class ServiceState {
       // Its download runs too, the one downloading and those waiting their turn: cut and forgotten, nothing
       // more written or published; after the unlock they are shown interrupted, with Resume downloads (R669).
       this.downloads.stopProject(id, "lock");
+      // Its scheduled checks: nothing of them stays in memory, a check going records nothing more (R30, R50).
+      this.profileChecks.forgetProject(id);
       this.transcriptions.forgetProject(id); // what it was transcribing too (Task 62 R1-2); its journal keeps the run
       // Its transcription list's loop ends at once; the transcription in hand runs again at the unlock (R142).
       this.transcriptionList.stopProject(id);

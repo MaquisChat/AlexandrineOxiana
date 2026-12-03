@@ -1,0 +1,430 @@
+/**
+ * Stage 1, Task 3 (Rulings R827, R829): the holder of scheduled profile checks. It feeds the timing core (due-core.ts)
+ * with the open library's schedules and starts a due check through THE door of a capture by hand (`startProfileRun`,
+ * routes/capture.ts) with `startedBy: "schedule"`: the rules asked first, the browser sign-in's acknowledgement, one run
+ * per address, the project's turn, one capture per platform. Nothing else in the service starts a run with it.
+ *
+ * - **Held** (not an attempt: nothing written, nothing audited, looked at again at the next tick): the library not open
+ *   read-write, a move under way or the service shutting down ("read-only"); the project locked; any run of the project
+ *   held by the runner, or a check of it going ("busy"); a run of it interrupted or paused ("run-waiting": nothing goes
+ *   on by itself after a quit, R668); its rules cannot be read ("rules-unreadable", R829: asked BEFORE the door with the
+ *   read a capture uses, so that no refused decision is written to the audit log at every tick); and the door's own
+ *   423, `CAPTURE_STOPPING`, `CAPTURE_RUNNING` and `RUN_ALREADY_RUNNING`. In a pass, also any scheduled check going in
+ *   any project, whichever core started it: one scheduled check at a time in the library.
+ * - **Refused** (an attempt; outcome `refused` with the engine's own text): the door's `PolicyDeniedError`, the
+ *   acknowledgement missing, a run that ends failed with `LEGAL_BASIS_REQUIRED`, `POLICY_CHANGED_RUN` or `POLICY_DENIED`.
+ * - **Failed** (an attempt; outcome `failed` with the code): the media helper, a tool not installed, any other failure.
+ * - **Started**: the attempt is recorded right after the door answered (it counts even if the app quits during the run);
+ *   the outcome when the runner tells the run's end (`onEnd`, from its registered work's `finally`). A run cut by a lock
+ *   or a close records nothing more.
+ * - Recording can be refused: `PolicyDeniedError` (the rules became unreadable meanwhile) is swallowed with one fixed
+ *   note, and the core's own count of the attempt stands; `NotFoundError` (the schedule was removed meanwhile) and a lock
+ *   are swallowed silently.
+ * - **Memory** (R30, R50): the holder keeps no schedule of its own; the core holds what its pass read. A lock
+ *   (`forgetProject`) leaves the project out of every later read, makes the core forget it, drops the holder's entries
+ *   of it and settles its check's wait at once. A NEW core for each opened library (`startScheduler`).
+ * - **The sign-in wait (R827 (6))**: not built. A run leaves `queued` for `downloading` before its listing, and the
+ *   listing (where the browser's sign-in is read, and the computer may ask for permission) writes nothing to the run's
+ *   journal until it has come back whole: the journal cannot tell an unanswered prompt from a long channel's listing.
+ *   `SIGN_IN_WAIT_MS` is kept for the plan's interface; nothing uses it.
+ *
+ * Every note is fixed text: no address, handle, project, title or engine reason (R775).
+ */
+import {
+  CaptureCancelledError,
+  NotFoundError,
+  PolicyDeniedError,
+  ProjectLockedError,
+  WorkerUnavailableError,
+  listSchedules,
+  plainReason,
+  projectPolicy,
+  recordScheduleAttempt,
+  recordScheduleOutcome,
+  type ProfileSchedule,
+  type RunOptions,
+} from "@ao/library";
+import { CAPTURE_RUNNING, CAPTURE_STOPPING, PROFILE_CHECK_INTERVAL_MS, RUN_ALREADY_RUNNING, type DownloadRunState, type ScheduledCheckOutcome } from "@ao/shared";
+import type { RunEnd } from "./downloads.js";
+import { CHECK_FIRST_RUN_MS, CHECK_STEADY_FLOOR_MS, DueCore, type DueItem, type DueObstacle, type DueRunEnd } from "./due-core.js";
+import { ApiError, kindNote } from "./errors.js";
+import { requireUnlocked, startProfileRun } from "./routes/capture.js";
+import type { ServiceState, Session } from "./state.js";
+
+/** How long a run's browser sign-in may wait for the computer's permission (R827 (6): not built; see the head). */
+export const SIGN_IN_WAIT_MS = 900_000;
+
+/** Why a check waits (nothing is written): the library cannot be changed, a run waits for Resume, another run goes, the rules. */
+export type CheckHold = "read-only" | "run-waiting" | "busy" | "rules-unreadable";
+
+/**
+ * The words of each hold, as "New sentences" S26, S24, S25 and S42 of the plan give them (Check now's 409 CHECK_HELD
+ * carries them until the list's own texts, Task 4, replace this map).
+ */
+const CHECK_HELD_TEXT: Record<CheckHold, string> = {
+  "read-only": "Waiting: the library cannot be changed right now.",
+  "run-waiting": "Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on.",
+  busy: "Waiting for another download of this project to finish.",
+  "rules-unreadable": "Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on.",
+};
+
+/** A run in one of these states waits for the researcher ("Resume downloads", or a stop): the project's checks wait too. */
+const RUN_WAITING: ReadonlySet<DownloadRunState> = new Set(["interrupted", "paused", "paused-rate-limited", "paused-disk", "paused-tool"]);
+const PAUSED: ReadonlySet<DownloadRunState> = new Set(["paused", "paused-rate-limited", "paused-disk", "paused-tool"]);
+/** A run that ends failed with one of these was refused by the rules (or by a legal basis missing). */
+const REFUSED_CODES: ReadonlySet<string> = new Set(["LEGAL_BASIS_REQUIRED", "POLICY_CHANGED_RUN", "POLICY_DENIED"]);
+/** The door's answers that mean "not now" (held), not an attempt. */
+const HELD_REASONS: ReadonlySet<string> = new Set([CAPTURE_STOPPING, CAPTURE_RUNNING, RUN_ALREADY_RUNNING]);
+
+const NOTE_FILE = "profile checks: a project's scheduled checks could not be read; none of them runs";
+const NOTE_RULES = "profile checks: a check could not be recorded, because the project's rules cannot be read";
+const NOTE_RECORD = "profile checks: a check could not be recorded";
+
+/** What the holder reads and calls (the library's and the door's own; a test hands stand-ins). */
+export interface ProfileCheckDeps {
+  listSchedules: typeof listSchedules;
+  recordScheduleAttempt: typeof recordScheduleAttempt;
+  recordScheduleOutcome: typeof recordScheduleOutcome;
+  projectPolicy: typeof projectPolicy;
+  startProfileRun: typeof startProfileRun;
+}
+
+const LIBRARY_DEPS: ProfileCheckDeps = { listSchedules, recordScheduleAttempt, recordScheduleOutcome, projectPolicy, startProfileRun };
+
+/** A schedule as the core sees it: keyed by project and schedule, grouped by project. */
+interface CheckItem extends DueItem {
+  sch: ProfileSchedule;
+}
+
+/** A check going: started at the door, until its end was told (or its project locked). */
+interface Going {
+  projectId: string;
+  scheduleId: string;
+  runId: string | undefined;
+  /** Settles the check's wait at once (a lock): nothing more of it is recorded. */
+  forget(): void;
+}
+
+const keyOf = (projectId: string, scheduleId: string) => `${projectId}\u0000${scheduleId}`;
+
+function itemOf(projectId: string, sch: ProfileSchedule): CheckItem {
+  return {
+    key: keyOf(projectId, sch.id),
+    group: projectId,
+    everyMs: PROFILE_CHECK_INTERVAL_MS[sch.every] ?? NaN,
+    // A resume counts as a new start; a set clears the resume instant (Task 2).
+    countFrom: sch.resumedAt ?? sch.setAt,
+    ...(sch.lastAttempt ? { lastAttemptAt: sch.lastAttempt.at } : {}),
+    paused: sch.paused,
+    sch,
+  };
+}
+
+/**
+ * The run options of a check: the schedule's own (a check always reads the whole profile: `until` and `maxItems` are
+ * never passed, `since` is), its stored legal basis (none stored: none passed, and the capture takes the rules' default
+ * itself, as by hand), and its transcription, the project's switch when it says "project-default" or nothing.
+ */
+export function scheduledRunOptions(s: Session, projectId: string, sch: ProfileSchedule): RunOptions {
+  const o = sch.options;
+  const transcribe = o.transcribe === true || o.transcribe === false ? o.transcribe : s.repo.getProject(projectId).automation?.transcribeNewMedia === true;
+  return {
+    transcribe,
+    ...(o.since !== undefined ? { since: o.since } : {}),
+    ...(o.contentTypes !== undefined ? { contentTypes: [...o.contentTypes] } : {}),
+    ...(o.quality !== undefined ? { quality: o.quality } : {}),
+    ...(o.cookiesFromBrowser !== undefined ? { cookiesFromBrowser: o.cookiesFromBrowser } : {}),
+    ...(o.transcribeModel !== undefined ? { transcribeModel: o.transcribeModel } : {}),
+    ...(o.includeComments === true ? { includeComments: true } : {}),
+    ...(o.metadataOnly === true ? { metadataOnly: true } : {}),
+    ...(sch.legalBasis !== undefined ? { legalBasis: sch.legalBasis } : {}),
+  };
+}
+
+/** How a door's refusal counts: held (not an attempt), or an attempt with its outcome (without the instant). */
+type DoorVerdict = { held: true } | { held: false; outcome: { kind: "refused"; reason: string } | { kind: "failed"; code: string } };
+
+function verdictOf(err: unknown): DoorVerdict {
+  if (err instanceof PolicyDeniedError) return { held: false, outcome: { kind: "refused", reason: err.reason } };
+  if (err instanceof ProjectLockedError || err instanceof CaptureCancelledError) return { held: true };
+  if (err instanceof WorkerUnavailableError) return { held: false, outcome: { kind: "failed", code: "WORKER_UNAVAILABLE" } };
+  if (err instanceof ApiError) {
+    if (err.status === 423 || (err.reason !== undefined && HELD_REASONS.has(err.reason))) return { held: true };
+    if (err.code === "ACKNOWLEDGEMENT_REQUIRED") return { held: false, outcome: { kind: "refused", reason: err.message } };
+    if (err.status === 503) return { held: false, outcome: { kind: "failed", code: "WORKER_UNAVAILABLE" } };
+    return { held: false, outcome: { kind: "failed", code: err.code } };
+  }
+  return { held: false, outcome: { kind: "failed", code: "CAPTURE_FAILED" } };
+}
+
+/** The outcome of a run that ended (not cut), from what the runner told. */
+function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; removed: number; back: number; edited: number; notSaved: number } | { kind: "paused" | "stopped" } | { kind: "refused"; reason: string } | { kind: "failed"; code: string } {
+  const st = end.state;
+  if (st === "finished") {
+    const r = end.report;
+    return { kind: "completed", created: r?.created ?? 0, removed: r?.newlyUnavailable ?? 0, back: r?.reappeared ?? 0, edited: r?.edited ?? 0, notSaved: (r?.failed ?? 0) + (r?.incomplete ?? 0) };
+  }
+  if (st !== undefined && PAUSED.has(st)) return { kind: "paused" };
+  if (st === "stopped") return { kind: "stopped" };
+  const code = end.errorCode ?? end.report?.errorCode;
+  if (st === "failed" && code !== undefined && REFUSED_CODES.has(code)) return { kind: "refused", reason: end.report?.reason ?? plainReason(code) };
+  return { kind: "failed", code: code ?? "CAPTURE_FAILED" };
+}
+
+export class ProfileChecks {
+  private core: DueCore<CheckItem> | undefined;
+  /** The checks going, in any project, whichever core started them (one at a time in a pass). */
+  private readonly going = new Set<Going>();
+  /** Projects whose schedules file could not be read (one note each, until it reads again). */
+  private readonly unreadable = new Set<string>();
+
+  constructor(private readonly deps: ProfileCheckDeps = LIBRARY_DEPS) {}
+
+  /** What the holder and its core remember (tests: nothing of a locked project). */
+  memory(): { core: { groups: string[]; keys: string[] }; going: number; unreadable: number } {
+    return { core: this.core?.memory() ?? { groups: [], keys: [] }, going: this.going.size, unreadable: this.unreadable.size };
+  }
+
+  /**
+   * The library `s` is open: a NEW core (the core keeps its marks across a stop and a start), the first check no sooner
+   * than 2 minutes from now. Read-write libraries only. Beside the Zotero scheduler's start (state.ts).
+   */
+  startScheduler(state: ServiceState, s: Session): void {
+    this.stateOf = state;
+    if (s.lib.mode !== "read-write") return;
+    const old = this.core;
+    if (old) void old.stop();
+    const tick = state.opts.profileCheckTickMs;
+    const core: DueCore<CheckItem> = new DueCore<CheckItem>({
+      now: () => state.opts.now(),
+      ...(tick !== undefined ? { tickMs: tick } : {}),
+      firstRunMs: CHECK_FIRST_RUN_MS,
+      steadyFloorMs: CHECK_STEADY_FLOOR_MS,
+      items: () => this.items(state, s),
+      obstacle: (item) => this.obstacle(state, s, item),
+      run: (item) => this.runDue(state, s, core, item),
+      debug: (note) => this.note(state, note),
+    });
+    this.core = core;
+    if (state.session === s) core.start();
+  }
+
+  /** Stopped (close, switch, before a move, shutdown): no timer left, nothing started after; a run going is not waited for. */
+  async stopScheduler(): Promise<void> {
+    const core = this.core;
+    this.core = undefined;
+    await core?.stop();
+  }
+
+  /** A lock: nothing of the project stays here or in the core; its check's wait settles now and records nothing more. */
+  forgetProject(projectId: string): void {
+    this.core?.forget(projectId);
+    this.unreadable.delete(projectId);
+    for (const g of [...this.going]) if (g.projectId === projectId) g.forget();
+  }
+
+  /** An unlock: the project's first check no sooner than 2 minutes from now. */
+  projectOpened(projectId: string): void {
+    this.core?.activate(projectId);
+  }
+
+  /**
+   * Why the project's checks wait now, or undefined. A locked project answers 423 (nothing is said of it). The order: the
+   * library, the runs of the project, its rules (asked last: a read of a file, the read a capture uses).
+   */
+  holdOf(s: Session, projectId: string): Promise<CheckHold | undefined> {
+    return this.hold(this.stateOf, s, projectId);
+  }
+
+  private async hold(st: ServiceState | undefined, s: Session, projectId: string): Promise<CheckHold | undefined> {
+    if (!st || st.session !== s || s.lib.mode !== "read-write" || st.startsHeld || st.shuttingDown || s.closing.signal.aborted) return "read-only";
+    requireUnlocked(s, projectId);
+    if (this.goingIn(projectId) || st.downloads.heldIn(projectId) || st.captureStopping(projectId)) return "busy";
+    const runs = await st.downloads.list(s, projectId);
+    if (runs.some((r) => RUN_WAITING.has(r.state))) return "run-waiting";
+    if ((await this.deps.projectPolicy(s.repo, projectId)) === null) return "rules-unreadable";
+    return undefined;
+  }
+
+  /**
+   * The "not before" instant of a schedule (ISO), the core's waits counted (the first 2 minutes after the library was
+   * opened or the project unlocked, its own last start); undefined while the scheduler is stopped, for a paused schedule,
+   * or for a locked project. The project is needed for the wait after its unlock and for its lock (see the report).
+   */
+  nextDueAt(sch: ProfileSchedule, projectId?: string): string | undefined {
+    const core = this.core;
+    const s = this.stateOf?.session;
+    if (!core || sch.paused) return undefined;
+    if (projectId !== undefined && (!s || this.lockedNow(s, projectId))) return undefined;
+    const due = core.dueAt(itemOf(projectId ?? "", sch));
+    return Number.isFinite(due) ? new Date(due).toISOString() : undefined;
+  }
+
+  /** Whether a check of the schedule is going now. */
+  running(projectId: string, scheduleId: string): boolean {
+    for (const g of this.going) if (g.projectId === projectId && g.scheduleId === scheduleId) return true;
+    return false;
+  }
+
+  /**
+   * "Check now": the same steps outside a pass, with trigger "now"; counted for the core's own count once attempted.
+   * A locked project answers 423 before anything; a hold answers 409 CHECK_HELD with the hold as its reason, and
+   * nothing is written; a refusal or failure at the door is recorded and then answered as the door answered it.
+   */
+  async checkNow(state: ServiceState, s: Session, projectId: string, scheduleId: string): Promise<{ runId: string }> {
+    requireUnlocked(s, projectId);
+    const sch = (await this.deps.listSchedules(s.repo, projectId)).find((x) => x.id === scheduleId);
+    if (!sch) throw new NotFoundError("Scheduled check", scheduleId);
+    const hold = await this.hold(state, s, projectId);
+    if (hold) throw new ApiError(409, "CHECK_HELD", CHECK_HELD_TEXT[hold], hold);
+    const started = await this.begin(state, s, projectId, sch, "now");
+    if ("held" in started) throw started.held instanceof ApiError && started.held.status === 423 ? started.held : new ApiError(409, "CHECK_HELD", CHECK_HELD_TEXT.busy, "busy");
+    if (!this.lockedNow(s, projectId)) this.core?.noteAttempt(itemOf(projectId, sch));
+    if ("refused" in started) throw started.refused;
+    void started.ended;
+    return { runId: started.runId };
+  }
+
+  // ---- inside ----
+
+  /** The service state the scheduler was last started with (for the queries Task 4's routes make; no project's data). */
+  private stateOf: ServiceState | undefined;
+
+  private note(state: ServiceState, note: string): void {
+    state.opts.log.info({ note: kindNote(note, ["profile checks:", "due core:"]) }, "profile checks");
+  }
+
+  private goingIn(projectId: string): boolean {
+    for (const g of this.going) if (g.projectId === projectId) return true;
+    return false;
+  }
+
+  private lockedNow(s: Session, projectId: string): boolean {
+    try {
+      return !s.repo.isUnlocked(projectId) || s.repo.lockPending(projectId);
+    } catch {
+      return true; // not a project of this library: nothing is said of it
+    }
+  }
+
+  /** The open library's schedules, project by project; a locked project is never read, one locked meanwhile left out. */
+  private async items(state: ServiceState, s: Session): Promise<CheckItem[]> {
+    if (state.session !== s || s.closing.signal.aborted) return [];
+    const out: CheckItem[] = [];
+    for (const { id } of s.repo.listProjects()) {
+      if (this.lockedNow(s, id)) continue;
+      let list: ProfileSchedule[];
+      try {
+        list = await this.deps.listSchedules(s.repo, id);
+      } catch (err) {
+        if (err instanceof ProjectLockedError || this.lockedNow(s, id)) continue;
+        // Unreadable (R829: strict, refused as a whole) or newer: nothing of it runs; said once until it reads again.
+        if (!this.unreadable.has(id)) {
+          this.unreadable.add(id);
+          this.note(state, NOTE_FILE);
+        }
+        continue;
+      }
+      if (state.session !== s) return [];
+      // Locked while it was read: nothing of it is handed on.
+      if (this.lockedNow(s, id)) continue;
+      this.unreadable.delete(id);
+      for (const sch of list) out.push(itemOf(id, sch));
+    }
+    return out;
+  }
+
+  private async obstacle(state: ServiceState, s: Session, item: CheckItem): Promise<DueObstacle | undefined> {
+    // One scheduled check at a time in the library, whichever core started it.
+    if (this.going.size > 0) return { kind: "busy" };
+    if (this.lockedNow(s, item.group)) return { kind: "held", why: "locked" };
+    const hold = await this.hold(state, s, item.group);
+    if (!hold) return undefined;
+    return hold === "busy" ? { kind: "busy" } : { kind: "held", why: hold };
+  }
+
+  /** A due check, in a pass: settles when it has ended (or was held, refused, failed, or its project locked). */
+  private async runDue(state: ServiceState, s: Session, core: DueCore<CheckItem>, item: CheckItem): Promise<DueRunEnd> {
+    if (this.core !== core || state.session !== s || this.lockedNow(s, item.group)) return { attempted: false };
+    const started = await this.begin(state, s, item.group, item.sch, "scheduled");
+    if ("held" in started) return { attempted: false };
+    if ("refused" in started) return { attempted: true };
+    return started.ended;
+  }
+
+  /**
+   * Asks the door, records, and follows the run to its end. Answers: held (nothing written); refused or failed at the door
+   * (recorded, an attempt; the door's error kept for Check now); or started, with the promise of its end.
+   */
+  private async begin(
+    state: ServiceState,
+    s: Session,
+    projectId: string,
+    sch: ProfileSchedule,
+    trigger: "scheduled" | "now",
+  ): Promise<{ held: unknown } | { refused: unknown } | { runId: string; ended: Promise<DueRunEnd> }> {
+    let forgotten = false;
+    let told!: (end: RunEnd | "forgotten") => void;
+    const told$ = new Promise<RunEnd | "forgotten">((r) => (told = r));
+    const g: Going = {
+      projectId,
+      scheduleId: sch.id,
+      runId: undefined,
+      forget: () => {
+        forgotten = true;
+        this.going.delete(g);
+        told("forgotten");
+      },
+    };
+    // Counted as going before anything is awaited: a second check cannot pass beside it.
+    this.going.add(g);
+    const done = () => this.going.delete(g);
+    const at = () => state.opts.now().toISOString();
+    let runId: string;
+    try {
+      const run = await this.deps.startProfileRun(state, s, projectId, sch.url, scheduledRunOptions(s, projectId, sch), { startedBy: "schedule", onEnd: (end) => told(end) });
+      runId = run.runId;
+    } catch (err) {
+      done();
+      const v = verdictOf(err);
+      if (v.held || forgotten) return { held: err };
+      await this.record(state, s, projectId, () => this.deps.recordScheduleOutcome(s.repo, projectId, sch.id, { ...v.outcome, at: at() } as ScheduledCheckOutcome, { trigger }));
+      return { refused: err };
+    }
+    g.runId = runId;
+    const ended = (async (): Promise<DueRunEnd> => {
+      try {
+        // Right after the start: the attempt counts even if the app quits during the run.
+        const kept = forgotten ? false : await this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
+        const end = await told$;
+        if (end === "forgotten" || forgotten || end.cut) return { attempted: true, endedByLock: true };
+        // A schedule removed before its attempt could be recorded: nothing else is written.
+        if (kept === "gone") return { attempted: true };
+        const o = outcomeOfEnd(end);
+        const outcome = (o.kind === "paused" || o.kind === "stopped" || o.kind === "completed" ? { ...o, at: at(), runId } : { ...o, at: at() }) as ScheduledCheckOutcome;
+        await this.record(state, s, projectId, () => this.deps.recordScheduleOutcome(s.repo, projectId, sch.id, outcome));
+        return { attempted: true };
+      } finally {
+        done();
+      }
+    })();
+    return { runId, ended };
+  }
+
+  /**
+   * One record: nothing once the project is locked or the library closed. A refusal by the rules (they became unreadable)
+   * is swallowed with a fixed note; a schedule removed meanwhile and a lock are swallowed silently ("gone" for the first).
+   */
+  private async record(state: ServiceState, s: Session, projectId: string, write: () => Promise<unknown>): Promise<"kept" | "gone" | false> {
+    if (state.session !== s || this.lockedNow(s, projectId)) return false;
+    try {
+      await write();
+      return "kept";
+    } catch (err) {
+      if (err instanceof NotFoundError) return "gone";
+      if (err instanceof ProjectLockedError || this.lockedNow(s, projectId)) return false;
+      this.note(state, err instanceof PolicyDeniedError ? NOTE_RULES : NOTE_RECORD);
+      return false;
+    }
+  }
+}
