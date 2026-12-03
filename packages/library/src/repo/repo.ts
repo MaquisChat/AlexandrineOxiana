@@ -115,6 +115,9 @@ import { amendDestruction, destroyAssets, type AmendInput, type DestroyInput } f
 import { setBackupSettings as setBackupSettingsIn, type BackupSettings } from "./backup-settings.js";
 import { setTimeZone as setTimeZoneIn } from "./time-zone.js";
 import { setProjectAutomation as setProjectAutomationIn } from "./automation.js";
+import * as schedules from "./schedules.js";
+import type { ProfileSchedule, ScheduleInput } from "./schedules.js";
+import type { ScheduledCheckOutcome } from "@ao/shared";
 import { readGovernance, readGovernanceFile, setGovernance as setGovernanceIn, type GovernanceEditResult, type GovernanceFileState } from "./governance-edit.js";
 import {
   AUDIT_WAITING_WARNING,
@@ -1779,6 +1782,36 @@ export function setProjectBackupSettings(repo: Repo, projectId: string, settings
  */
 export function setProjectAutomation(repo: Repo, projectId: string, a: ProjectAutomation): Promise<Project> {
   return setProjectAutomationIn(cores.get(repo)!, projectId, a);
+}
+
+/**
+ * Scheduled profile checks (Phase 2, stage 1; repo/schedules.ts): the project's schedules, read (a locked encrypted
+ * project: ProjectLockedError; a newer file: SchedulesNewerError) and changed, each change governed and audited
+ * (ops `schedule.set`, `.pause`, `.resume`, `.remove`, `.attempt`, `.outcome`).
+ */
+export function listSchedules(repo: Repo, projectId: string): Promise<ProfileSchedule[]> {
+  return schedules.listSchedules(cores.get(repo)!, projectId);
+}
+/** Sets (or replaces, for a profile already scheduled) a profile's check. */
+export function setSchedule(repo: Repo, projectId: string, input: ScheduleInput): Promise<ProfileSchedule> {
+  return schedules.setSchedule(cores.get(repo)!, projectId, input);
+}
+export function pauseSchedule(repo: Repo, projectId: string, id: string): Promise<ProfileSchedule> {
+  return schedules.pauseSchedule(cores.get(repo)!, projectId, id);
+}
+export function resumeSchedule(repo: Repo, projectId: string, id: string): Promise<ProfileSchedule> {
+  return schedules.resumeSchedule(cores.get(repo)!, projectId, id);
+}
+export function removeSchedule(repo: Repo, projectId: string, id: string): Promise<void> {
+  return schedules.removeSchedule(cores.get(repo)!, projectId, id);
+}
+/** Records that a check started (its run id), so that its due time counts from it. */
+export function recordScheduleAttempt(repo: Repo, projectId: string, id: string, a: { trigger: "scheduled" | "now"; runId: string }): Promise<ProfileSchedule> {
+  return schedules.recordScheduleAttempt(cores.get(repo)!, projectId, id, a);
+}
+/** Records how a check ended; with `attempt`, the attempt too (a refusal at the door is both, in one change). */
+export function recordScheduleOutcome(repo: Repo, projectId: string, id: string, o: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }): Promise<ProfileSchedule> {
+  return schedules.recordScheduleOutcome(cores.get(repo)!, projectId, id, o, attempt);
 }
 
 /**
