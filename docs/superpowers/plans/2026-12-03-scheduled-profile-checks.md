@@ -231,6 +231,16 @@ Decisions (design points 1–5, 7a):
 - **Check now:** the same steps outside a pass with trigger `"now"` and `core.noteAttempt`; a hold answers 409 `CHECK_HELD` with the hold's sentence; nothing written.
 - **Memory:** the holder caches nothing but the last `items()` read inside the core; `forgetProject` calls `core.forget` and drops every entry of the project, also a sign-in timer's closure (no URL kept). Debug notes are fixed text.
 
+**What Task 3 must do because the core does not (from Task 1's review, `docs/review/final-review/task-P2S1-t1-review.md`; each needs its test):**
+- `run`, `items()` and `obstacle` always settle: `run` at the run's real end (`onEnd` from `launch`'s `finally`, the sign-in wait included); `items()` and `obstacle` quickly, never waiting on a lock that a closing library holds. A `run` that never settles stops every later check until a restart.
+- `obstacle` answers `busy` while ANY scheduled run is still going, in any project, whichever core started it (a stop and start of the scheduler does not wait for a run; without this a second check could start beside the first).
+- A locked project is left out of `items()` before or with `forgetProject`; `dueAt` / `nextDueAt` and `noteAttempt` are never called for a locked project or after its lock.
+- A NEW core for each opened library (`startScheduler` makes one, `stopScheduler` drops it): the core keeps its marks across `stop()` and `start()`.
+- The attempt is recorded right after the start (the core's own count lives only in this process).
+- A schedule whose dates cannot be read is shown on the list as unreadable and is NOT given to the core (the core would run it two minutes after opening).
+- `activate(projectId)` at every unlock; the two-minute wait after an unlock exists only through that call.
+- Recording an outcome for a schedule removed while its run was going answers `NotFoundError`: it is swallowed and nothing else is written.
+
 - [ ] **Step 1: Write the failing tests**
 
 ```ts
