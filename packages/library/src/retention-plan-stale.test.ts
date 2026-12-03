@@ -28,6 +28,7 @@ beforeEach(async () => {
 afterEach(async () => {
   retentionSeams.betweenPlanAndChange = undefined;
   seams.crashAt = undefined;
+  seams.failUndo = undefined;
   handle.close();
   await kit.close();
 });
@@ -269,8 +270,12 @@ describe("FR-832: a derived file stored between the plan and the change", () => 
       attempts.push(attempt);
       lates.push(await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", `late words ${attempt}`));
     };
+    // A stale attempt touches nothing before it stops: a roll-back that could not put a moved file back finds none to put back.
+    seams.failUndo = "trashed";
     const err = await destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true }).catch((e: unknown) => e);
+    seams.failUndo = undefined;
     expect(err).toBeInstanceOf(DestroyPlanStaleError);
+    expect(kit.repo.integrityWarnings.map((w) => w.kind)).not.toContain("rolled-back-incomplete-write");
     expect(attempts).toEqual([0, 1, 2, 3]);
     expect(attempts).toHaveLength(DESTROY_PLAN_RETRIES + 1);
     for (const a of [original, ...lates]) {
