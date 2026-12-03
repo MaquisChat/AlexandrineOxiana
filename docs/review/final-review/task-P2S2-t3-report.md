@@ -124,3 +124,37 @@ Head **dac0c74** (one commit on top of 9ebeedd; not pushed). `git status --short
 - `git status --short`: empty.
 
 Not built (as ruled): M2 to M6.
+
+## Follow-up (Ruling R879)
+
+Head **a1a0aa7**, one commit on top of dac0c74, not pushed. `git status --short` is empty.
+
+### What changed
+- `capture/browser-capture.ts:113-121` adds `extensionDay(ex)`. It takes the `YYYY-MM-DD` of `postedAt` and keeps it only if `EdtfLite.safeParse` accepts it. Otherwise it returns undefined, as if the extension had given no date.
+- One rule is used in both places that read the extension's day:
+  - `pageEvidence` (`:129`): the extension's `/issued` evidence. This evidence is used on both paths.
+  - The created path's draft (`:281`): `extensionDay(ex) ?? declared?.issued`. When the extension's day is refused, a valid declared date of the page becomes the date, with its own page-declared evidence.
+
+### The merge path
+- A bad `postedAt` could not refuse a merge. `FieldEvidence.value` is `unknown`, and the merge does not change `issued`.
+- It did damage the merged source, though: it stored `/issued` evidence "2019-02-30" from the extension. The new merge test showed this before the fix.
+- The merge now adds no `/issued` evidence for a bad day. Its other evidence, such as the caption, is added as before.
+
+### Tests
+New tests are in `browser-capture-details.test.ts`, describe "Ruling R879". All four failed first: three with ZodError and the merge test on its `/issued` evidence.
+- A web page with `postedAt` 2019-02-30T10:00:00Z: HTML and screenshot stored, no `issued`, no `/issued` evidence.
+- A social post with the same `postedAt`: the same result.
+- The same web page with a valid declared date 2018-07-09: it takes that date, and its only `/issued` evidence is page-declared.
+- A merge with the bad `postedAt`: the source's date and `/issued` evidence are unchanged, and only the caption's `/title` evidence is added.
+
+The existing tests with a valid `postedAt` were not edited and still pass.
+
+### Mutation
+I removed the check (`return day;`). It was restored with `git checkout --`. All four new tests then failed.
+
+### Runs (each alone, `nice -n 10`)
+- `browser-capture-details` ×2: 32 passed (32) both times.
+- `browser-capture-text`: 16 passed.
+- `browser-capture-sealed`: 16 passed.
+- `browser-capture-legal`: 6 passed.
+- `pnpm --filter @ao/library typecheck`: exit 0.
