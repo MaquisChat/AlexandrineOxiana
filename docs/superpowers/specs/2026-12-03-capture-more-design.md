@@ -6,7 +6,7 @@
 
 1. **A profile checks itself.** For any YouTube channel, Instagram or TikTok profile you have captured, you choose "check again: every day" or "every week". The app then does, by itself, what pressing "Capture profile" does today: it takes the new posts, notes what was edited or removed, and (if your project transcribes automatically) transcribes the new videos.
 2. **You paste a web address and get the page.** A picture of the whole page, a PDF you can open in the reader and highlight, the page's text (searchable), and its details (title, author, date, site) filled in.
-3. **Pages saved with the browser extension become searchable too.** Today their text is not in the search.
+3. **Pages saved with the browser extension become searchable too.** Today their text is not in the search. Pages you saved before this build become searchable when you press one button for them; nothing already in your library is changed without that press.
 
 ## Why
 
@@ -33,10 +33,10 @@ Instagram · @profile       Every day    2 Dec — could not run: the protocol  
 TikTok · @profile          Every week   Paused                                  —          [Resume] [Remove]
 ```
 
-- You set a schedule where you capture a profile: "Check again: never / every day / every week".
+- You set a schedule where you capture a profile: "Check again: never / every day / every week". For a profile you captured earlier, "Add a profile" in this list sets one without capturing it again.
 - "Last check" says in one line what changed: new posts, posts removed or back, edited captions, and a changed name, bio or links. Follower counts are stored but not called a change.
-- When a scheduled check could not run or failed, a notice says so on every screen until you have seen it, so that a schedule cannot fail silently for weeks.
-- Times in this list are your computer's time.
+- When a profile's last scheduled check was refused or failed, a notice says so on every screen, so that a schedule cannot fail silently for weeks. It goes when a later check of that profile succeeds, or when you pause or remove the schedule. It is not shown while the project is locked (R30, R50).
+- Times in this list are in the project's time zone if it has one, otherwise your computer's (the convention of R824: only a time marked "UTC" is UTC).
 - For a web page: an address box on the Capture screen. The page's source shows the picture; "Open" opens the PDF in the reader.
 
 ## Approaches considered
@@ -51,13 +51,15 @@ TikTok · @profile          Every week   Paused                                 
 
 ## The parts of the how that are decided
 
-1. **A scheduled check is a download run started through the same door as "Capture profile"**, with the options of that profile's last capture. Everything a run has today holds: one run per project at a time, one capture per platform at a time (R116), failed items get an error and the run goes on (R669), the rules are asked first and before every store (R42).
-2. **Nothing continues by itself after a quit** (R668) stays true. A scheduled run that was interrupted waits for "Resume downloads" like any other; while a project has an interrupted run waiting, its scheduled checks are held and the list says why.
+1. **A scheduled check is a download run started through the same door as "Capture profile"**, with the options of that profile's last capture, with one difference: **a scheduled check always reads the whole profile.** An end date or a "newest N" limit from the last capture is dropped (with one, nothing new would ever be found). A start date is kept, and the form says that removed posts are then not noticed (the app notices removals only on a complete, unfiltered listing, R43). The legal basis is the one you confirm when you set the schedule. Everything a run has today holds: one run per project at a time, one capture per platform at a time (R116), failed items get an error and the run goes on (R669), the rules are asked first and before every store (R42), and the project's one-time acknowledgement for using a browser sign-in is required as today.
+1a. **R116 says a profile is captured only by a deliberate action. Setting a schedule for a named profile is that action**; each check runs under it. Nothing else may start a profile capture.
+2. **Nothing continues by itself after a quit** (R668) stays true. A scheduled run that was interrupted, or that paused itself because the platform said "slow down", waits for "Resume downloads" like any other; while a project has such a run waiting, its scheduled checks are held and the list says why.
 3. **A due check that cannot start** (project locked, read-only, library folder gone, another run in hand) is held and tried again at the next tick; it is not recorded as a failure. **A check the rules refuse** (protocol expired, platform not approved, method off) is recorded with the engine's reason, shown in the list and in the notice, and asked again at the next due time.
-4. **Due times** count from the last check (as the Zotero scheduler counts), not from a weekday. After the app was closed or the Mac slept, at most one catch-up check per profile.
+4. **Due times** count from the last attempt, whether it ran, failed or was refused (as the Zotero scheduler counts), not from a weekday; a held check does not count as an attempt. After the app was closed or the Mac slept, at most one catch-up check per profile. A check that finds nothing new still writes what a capture by hand writes today (a batch, a dated profile snapshot and a report): about 52 small files of each a year for a weekly profile.
 5. **Every schedule change is a governed, audited change** (R26): set, pause, resume, remove, and each check's outcome.
-6. **A pasted page is its own capture method** in the rules, so a project can allow the extension without allowing the app to fetch pages, or the reverse; and web pages get their own legal-basis category (today they fall back to "social-media", which is wrong).
-7. **The browser, if chosen,** is an optional tool like the others (R126): offered at first use, from a pinned address with its size and hash, removable. Limits on time, page length, file size and memory; requests to private or local addresses refused; no downloads, no permissions, a fresh empty profile each time.
+6. **A pasted page is its own capture method** in the rules, so a project can allow the extension without allowing the app to fetch pages, or the reverse. In a project's existing rules it is off until you turn it on, and the address box says so. Web pages get their own legal-basis category (today they fall back to "social-media", which is wrong): your decision 4.
+7. **The browser, if chosen,** is an optional tool like the others (R126): offered at first use, from a pinned address with its size and hash, removable. Limits on time, page length, file size and memory; requests to private or local addresses refused by the rule the sign-in window already applies (`address_allowed` in the shell, brought over to the service); no downloads, no permissions, a fresh empty profile each time. Its temporary files go to a private temporary folder that is deleted after each capture, so that nothing of an encrypted project's page stays on the disk unsealed.
+7a. **If the Mac asks for permission to read a browser's sign-in while nobody is there,** the check waits a limited time, then is recorded as "could not run" with that reason.
 8. **The stored HTML** is stripped exactly as today (R99, R101, R104).
 
 ## Stages (each is a build you can try)
@@ -88,3 +90,14 @@ Real sleep and wake on a Mac; whether reading your browser's sign-in unattended 
 1. **How a pasted page is copied.** (a) The app downloads a browser once, about 150 MB — recommended. (b) Fetch the page without running it: about a week less work, but no picture and no PDF, and pages built by scripts come out empty. (c) Leave pasting out for now (the extension only): stage 3 is dropped.
 2. **May a scheduled check use your browser's sign-in, as a capture by hand does?** (a) Yes — recommended; without it Instagram mostly cannot be read. (b) No: scheduled checks run signed out, and a profile that needs a sign-in waits for you to press "Check now". (c) You choose for each profile.
 3. **When the app is closed.** (a) Checks run only while it is open, and catch up after you open it — recommended, and what the specification says. (b) Also while closed, through a helper that stays running: much more work, and testable only on your Mac.
+4. **The legal basis for web pages.** A project that requires a legal basis records one for "social-media" today, and page captures by the extension borrow it. Once web pages have their own category: (a) pasted pages need the web-page basis from the start, and the extension's captures keep working on the borrowed basis with a warning until you set one — recommended; (b) every page capture, the extension's too, is refused until you set a web-page basis (captures that work today stop until then); (c) keep borrowing the social-media basis everywhere, with a warning.
+
+## Calls I made that you may want to check
+
+- A scheduled check drops an end date and a "newest N" limit, keeps a start date, and uses the legal basis you confirm when you set the schedule.
+- Setting a schedule counts as the deliberate action R116 requires.
+- Only "every day" and "every week" are offered (no hourly checks: repeated listing invites a platform's slow-downs).
+- The Zotero scheduler is left alone in this part.
+- The notice about a failed check has no "seen" button: it lasts until the check works again or you pause or remove the schedule.
+- Pages saved earlier become searchable only on your press.
+- The faithful copy of a page is its picture and its PDF; the app does not rebuild the page with its pictures.
