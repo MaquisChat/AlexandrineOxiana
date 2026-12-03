@@ -432,6 +432,25 @@ parentPort.once("message", (m) => {
       expect(await pageTextOf("<p>Tagdeadqd</p>", AbortSignal.abort())).toBeUndefined();
       expect(pageTextStats().started).toBe(before);
     });
+
+    it("a stop that lands after the job's turn is granted but before its worker starts: no worker starts, the job ends at once", async () => {
+      const beats = heartbeats();
+      await seamWorker(beatingWorker(beats.name));
+      expect(pageTextTuning.timeoutMs).toBe(PAGE_TEXT_TIMEOUT_MS); // the 15 s budget the job must not wait for
+      const stop = new AbortController();
+      const before = pageTextStats().started;
+      const t = Date.now();
+      const job = pageTextOf("<p>Taggapqg</p>", stop.signal);
+      // pageTextOf took its turn synchronously (a free slot, none waiting) and awaits it: its worker is not started yet.
+      expect(pageTextStats()).toMatchObject({ active: 1, queued: 0, started: before });
+      stop.abort(); // in the gap between the turn and the worker's start
+      expect(await job).toBeUndefined();
+      expect(Date.now() - t).toBeLessThan(5_000);
+      expect(pageTextStats().started).toBe(before);
+      expect(await beats.quietAfter()).toBe(0);
+      expect(beats.count("gapqg:article")).toBe(0);
+      expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
+    }, 60_000);
   });
 
   it("each worker's heap is capped at 256 MB", async () => {

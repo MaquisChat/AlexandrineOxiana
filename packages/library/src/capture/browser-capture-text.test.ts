@@ -23,7 +23,7 @@ import { INDEX_FILE, IndexHandle, createIndexSink, search } from "../index/index
 import { ProjectLockedError } from "../repo/errors.js";
 import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
 import type { LinkCapture } from "./link-capture.js";
-import { PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, pageTextIdle, pageTextJob, pageTextNeeded, pageTextOf, pageTextStats, pageTextTuning } from "./page-text.js";
+import { PAGE_TEXT_TIMEOUT_MS, PAGE_TEXT_WHOLE_TIMEOUT_MS, disposePageText, pageTextIdle, pageTextJob, pageTextNeeded, pageTextOf, pageTextStats, pageTextTuning } from "./page-text.js";
 import { holdPageTextWorkers, type HeldPageTextWorker } from "./page-text-testing.js";
 
 /** Ruling R847 (2): every call of markupToText on the main thread is counted; none is allowed in any test here. */
@@ -300,13 +300,17 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
   });
 
-  it("twenty captures at once: every answer at once; 2 workers at most, 8 waiting; the others get no text and no main-thread work", async () => {
+  it("twenty captures, ten at once (within the page cleaner's own 2 + 8, so every page keeps its HTML): every answer at once; the TEXT queue holds 2 workers at most and 8 waiting; the others get no text and no main-thread work", async () => {
     held = await holdPageTextWorkers();
     const p = await makeProject(kit, GOV);
     const before = pageTextStats().started;
-    const rs = await Promise.all(Array.from({ length: 20 }, (_, i) => captureBrowserPage(kit.repo, p.id, { ...input, url: `https://example.org/page-${i}`, html: page(`many${i}q`) })));
+    const cap = (i: number) => captureBrowserPage(kit.repo, p.id, { ...input, url: `https://example.org/page-${i}`, html: page(`many${i}q`) });
+    // Two waves of ten at once: the cleaner (2 at once, 8 waiting) takes every page, so only the text queue can drop one.
+    const rs = [...(await Promise.all(Array.from({ length: 10 }, (_, i) => cap(i)))), ...(await Promise.all(Array.from({ length: 10 }, (_, i) => cap(10 + i))))];
     expect(rs.map((r) => r.status)).toEqual(Array(20).fill("created"));
-    // Every answer came while no text was made: 2 held workers, 8 waiting, the 10 others dropped.
+    expect(rs.filter((r) => r.htmlNote)).toEqual([]);
+    for (const r of rs) expect((await kit.repo.getSource(p.id, r.sourceId)).assets.map((a) => a.kind).sort()).toEqual(["html-snapshot", "screenshot"]);
+    // Every answer came while no text was made: 2 held workers, 8 waiting, the 10 others dropped by the text queue.
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([2, 8]);
     for (const r of rs) expect(await pageTexts(p, r.sourceId)).toEqual([]);
     await held.release();
@@ -315,8 +319,24 @@ describe("Ruling R847 (1): the text is made after the capture's answer, by a job
     const counts = await Promise.all(rs.map(async (r) => (await pageTexts(p, r.sourceId)).length));
     expect(counts.filter((n) => n === 1)).toHaveLength(10);
     expect(counts.filter((n) => n === 0)).toHaveLength(10);
+    // The first wave (2 running + 8 waiting) got its text; the second wave found the text queue full.
+    expect(counts).toEqual([...Array(10).fill(1), ...Array(10).fill(0)]);
     expect([pageTextStats().active, pageTextStats().queued]).toEqual([0, 0]);
   }, 120_000);
+
+  it("after disposePageText (a move's quiesce) a later capture into the same open library gets its text", async () => {
+    const p = await makeProject(kit, GOV);
+    const first = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://example.org/before-dispose" });
+    await pageTextIdle(kit.repo);
+    expect(await pageTexts(p, first.sourceId)).toHaveLength(1);
+    await disposePageText(kit.repo);
+    const second = await captureBrowserPage(kit.repo, p.id, { ...input, url: "https://example.org/after-dispose" });
+    expect(second.status).toBe("created");
+    await pageTextIdle(kit.repo);
+    const texts = await pageTexts(p, second.sourceId);
+    expect(texts).toHaveLength(1);
+    expect(await readFile(join(kit.lib.root, ...texts[0]!.path.split("/")), "utf8")).toContain(RARE);
+  }, 60_000);
 
   it("the service keeps answering while a 5 MB page of U+00A0 is in work: the longest event-loop block of the job stays under 250 ms", async () => {
     const p = await makeProject(kit, GOV);
