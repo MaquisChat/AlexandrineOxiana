@@ -1,7 +1,7 @@
 {
   "build": 23,
   "ready": false,
-  "notice": "Build 23 is not out yet, so please do not start the Mac checks: I will say in the chat when it is ready. The first section, the new sentences, can be answered now.",
+  "notice": "Build 23 is not out yet, so please do not start the Mac checks: I will say in the chat when it is ready. The first two sections, the new sentences of stage 1 and of stage 2, can be answered now.",
   "sections": [
     {
       "id": "sentences",
@@ -283,6 +283,206 @@
             "I have not read these yet"
           ],
           "minutes": 1
+        }
+      ]
+    },
+    {
+      "id": "sentences2",
+      "kind": "sentences",
+      "title": "To read now: the new sentences for saved pages and saved comments (stage 2)",
+      "intro": "Stage 2 makes the text of pages saved with the browser extension searchable, and shows saved comments with their post and makes them searchable too. These are all the words it would add: 28 sentences, 23 new and 5 that change an existing sentence (each of those shows the present words after “was”). No screen with these words is built until you have answered. In them, {n}, {m} and {r} are numbers, {v} is the legal basis you typed, {date} is a day such as “3 Dec 2026”, {author} is a commenter, and {error} is the app's own reason.",
+      "checks": [
+        {
+          "id": "s2sent-1",
+          "title": "The extension and the Governance screen (N1 to N6)",
+          "why": "Web pages get their own legal basis. Until you set one, pages saved with the extension borrow the social-media basis, and these sentences say so.",
+          "items": [
+            {
+              "n": "N1",
+              "role": "shown by the extension after a page is saved",
+              "text": "\"This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.\""
+            },
+            {
+              "n": "N2",
+              "role": "label",
+              "text": "\"Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)\" (its hint is the existing \"For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason.\")"
+            },
+            {
+              "n": "N3",
+              "role": "reason dialog",
+              "text": "\"Setting the default legal basis for web pages to “{v}”\""
+            },
+            {
+              "n": "N4",
+              "role": "changes an existing sentence: label (was \"Default legal basis for captures from the web (recorded with each capture that gives none)\")",
+              "text": "\"Default legal basis for social-media captures (recorded with each capture that gives none)\""
+            },
+            {
+              "n": "N5",
+              "role": "changes an existing sentence: reason dialog (was \"Setting the default legal basis for captures from the web to “{v}”\")",
+              "text": "\"Setting the default legal basis for social-media captures to “{v}”\""
+            },
+            {
+              "n": "N6",
+              "role": "warning",
+              "text": "\"Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s2sent-2",
+          "title": "A page's details, and the “Make saved pages searchable” button (N7 to N14)",
+          "why": "Pages you saved before this build become searchable only when you press this button on the Library screen.",
+          "items": [
+            {
+              "n": "N7",
+              "role": "evidence name",
+              "text": "\"the details the page declares\" (read as \"… (from the details the page declares)\")"
+            },
+            {
+              "n": "N8",
+              "role": "above the button, when pages are not searchable yet",
+              "text": "\"1 page saved with the browser extension is not searchable yet.\" / \"{n} pages saved with the browser extension are not searchable yet.\""
+            },
+            {
+              "n": "N9",
+              "role": "what the button does",
+              "text": "\"The app reads each saved page and adds its text to the search. Nothing else in the pages is changed.\""
+            },
+            {
+              "n": "N10",
+              "role": "button and progress",
+              "text": "\"Make saved pages searchable\"; progress label \"Saved pages progress\"; while running: \"Reading the saved pages' text.\""
+            },
+            {
+              "n": "N11",
+              "role": "when it has finished",
+              "text": "\"Finished: 1 page made searchable.\" / \"Finished: {n} pages made searchable.\" with, when some failed, \", {m} could not be read.\" in place of the full stop."
+            },
+            {
+              "n": "N12",
+              "role": "when it stopped early",
+              "text": "\"Stopped before the end, because the project was locked or the library closed. Press “Make saved pages searchable” again to go on with the pages left.\""
+            },
+            {
+              "n": "N13",
+              "role": "when it failed",
+              "text": "\"The saved pages could not be made searchable. {error}\""
+            },
+            {
+              "n": "N14",
+              "role": "when the button is pressed while it runs",
+              "text": "\"The saved pages of this project are already being read.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s2sent-3",
+          "title": "Saved comments, shown with their post (N15 to N23)",
+          "why": "Comments are other people's words and names, so the app says so before it shows them.",
+          "items": [
+            {
+              "n": "N15",
+              "role": "heading",
+              "text": "\"Saved comments\""
+            },
+            {
+              "n": "N16",
+              "role": "under the heading",
+              "text": "\"Comments are other people's words and names. They were saved with this post on {date} and are shown as they were saved.\""
+            },
+            {
+              "n": "N17",
+              "role": "buttons",
+              "text": "\"Show the comments\" · \"Hide the comments\""
+            },
+            {
+              "n": "N18",
+              "role": "count",
+              "text": "\"1 comment\" / \"{n} comments\" / \"{n} comments, {r} of them replies\"; a reply's line: \"In reply to {author}\""
+            },
+            {
+              "n": "N19",
+              "role": "when a post has more than 2,000 comments",
+              "text": "\"The first 2,000 of {n} comments are shown. All of them are searchable.\""
+            },
+            {
+              "n": "N20",
+              "role": "authors",
+              "text": "\"Commenter {n}\" · \"The account that posted\" · \"Unknown commenter\""
+            },
+            {
+              "n": "N21",
+              "role": "pseudonymized",
+              "text": "\"This project's rules pseudonymize names, so commenters are shown by number.\""
+            },
+            {
+              "n": "N22",
+              "role": "unreadable",
+              "text": "\"The saved comments could not be read. The file is kept as it was.\""
+            },
+            {
+              "n": "N23",
+              "role": "loading",
+              "text": "\"Reading the saved comments…\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s2sent-4",
+          "title": "Search results (N24 to N28)",
+          "why": "A search hit says when it was found in a comment; three existing notices about the search index now name comments too.",
+          "items": [
+            {
+              "n": "N24",
+              "role": "hit",
+              "text": "\"Found in a saved comment\""
+            },
+            {
+              "n": "N25",
+              "role": "partial",
+              "text": "\"(Only part of its saved comments is searchable)\""
+            },
+            {
+              "n": "N26",
+              "role": "changes an existing sentence: (was \"The search index is being rebuilt: annotations become searchable when it finishes.\")",
+              "text": "\"The search index is being rebuilt: annotations and saved comments become searchable when it finishes.\""
+            },
+            {
+              "n": "N27",
+              "role": "changes an existing sentence: (was \"Annotations are not searchable yet: …\")",
+              "text": "\"Annotations and saved comments are not searchable yet: this library's search index needs rebuilding. To rebuild it now, close the library here and run the command-line tool's rebuild-index command on it; other searches work meanwhile.\""
+            },
+            {
+              "n": "N28",
+              "role": "changes an existing sentence: (was \"… not the full text, and not annotations.\")",
+              "text": "\"This library is open read-only, so only titles are searched: not the full text, not annotations and not saved comments.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 2
         }
       ]
     },
