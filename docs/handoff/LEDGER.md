@@ -3216,3 +3216,8 @@ The review is `docs/review/final-review/task-FR821-review.md` (range a7bc58a..f5
 4. (M-2 to M-4, tests) A plain project's cancel is as before; Bulk Import's release leaves a folder a resumed run is using; the worker's check before it writes.
 5. Accepted and listed under FR-828: a library moved while a name is held leaves its old folder behind with the empty file (safe; a stray folder); one re-offer per released job instead of one per project.
 6. Fixer: a fresh Opus agent, brief `docs/review/final-review/task-FR825-fix2-brief.md`; the coordinator checks the round himself (diff, runs, the mutations S5, S6, S8, S16, S17), then merges into `r24-join`.
+
+2026-12-03 17:28 UTC — **Ruling R867 — FR-832's fix round is built (2022b43) and goes to its second look.**
+1. Built as R864 ruled: `goesWithDestroyed` walks through a linked derived file without taking it; the destruction drops the pending OCR entries of the files it destroys, failed or not, inside its own change; three new test files (`repo/destroy-rule.test.ts` 10 tests, `retention-plan-review.test.ts` 5, `retention-ocr-pending.test.ts` 5); the certificate pin holds the values of `oldCopies` and `notice`. No ruling was needed; the destruction's audit entry is unchanged.
+2. The coordinator ran the four test files (10, 5, 5, 14 pass) and two mutations of his own: the check on the first source only (1 test fails) and failed OCR entries kept (3 tests fail). Held pushed.
+3. The second look (a fresh Opus reviewer; brief `docs/review/final-review/task-FR832-second-look-brief.md`) also tests what the fixer only reasoned: what the planner's name and path sets hold for a source with a linked derived file.
