@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { newId } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
 import { renameWithRetry } from "../fs/atomic.js";
+import { shredPath } from "../fs/shred.js";
 import type { Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder, readMaybe } from "../repo/io.js";
@@ -48,6 +49,35 @@ export interface RebuildOptions {
  */
 
 const REBUILD_PREFIX = `${INDEX_FILE}.rebuild-`;
+const CORRUPT_PREFIX = `${INDEX_FILE}.corrupt-`;
+
+/** The new index files of the rebuilds running in this process (absolute paths): never destroyed as leftovers. */
+const RUNNING_REBUILDS = new Set<string>();
+
+/**
+ * Overwrites and removes (`shredPath`) the index's kept-aside copies in the library folder (FR-833, R868 3): every
+ * `library.sqlite.corrupt-*` file and every `library.sqlite.rebuild-*` leftover (with its -wal/-shm/-journal) that no
+ * rebuild running in this process owns. Called after every destruction: they are the app's own and can hold the
+ * destroyed text. Best effort: a file that cannot be removed is left (and not reported anywhere yet), and nothing throws.
+ */
+export async function shredIndexCopies(root: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await fsp.readdir(root);
+  } catch {
+    return;
+  }
+  for (const f of names) {
+    if (f.startsWith(REBUILD_PREFIX)) {
+      if (RUNNING_REBUILDS.has(join(root, f.replace(/-(wal|shm|journal)$/, "")))) continue;
+    } else if (!f.startsWith(CORRUPT_PREFIX)) continue;
+    try {
+      await shredPath(join(root, f));
+    } catch {
+      // left in place: removed at the next destruction (a rebuild leftover also at the next rebuild)
+    }
+  }
+}
 
 /**
  * The lasting "rebuild needed" mark (meta key, R161 a). Its value says why:
@@ -117,6 +147,7 @@ async function rebuildOnce(
   const dest = join(root, INDEX_FILE);
   const tmp = join(root, `${REBUILD_PREFIX}${newId()}`);
   let nextDb: IndexDb | undefined;
+  RUNNING_REBUILDS.add(tmp); // its own file: a destruction meanwhile leaves it alone (R868 3)
   try {
     const old = handle.isOpen ? handle.db : undefined;
     // Job rows from before the journal are written into the journals first (R31 upgrade).
@@ -182,6 +213,8 @@ async function rebuildOnce(
       }
     }
     throw err;
+  } finally {
+    RUNNING_REBUILDS.delete(tmp);
   }
 }
 

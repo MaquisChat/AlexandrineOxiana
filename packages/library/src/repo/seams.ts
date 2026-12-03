@@ -11,6 +11,8 @@ export type CrashPoint =
   | "between-audit"
   | "before-marker-delete"
   | "torn-audit"
+  /** FR-833 (R868 1): a destruction's index has been written, its checkpoint not yet made. */
+  | "before-index-checkpoint"
   /** Issuing a new recovery code (R141): before the staged key file is written. */
   | "recovery-before-stage"
   /** After the commit point, before the staged key file is made active. */

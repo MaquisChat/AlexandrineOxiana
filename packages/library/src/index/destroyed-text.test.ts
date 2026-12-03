@@ -184,7 +184,7 @@ describe("FR-833: a destruction with derived files clears the destroyed text fro
 });
 
 describe("FR-833 (R863 4): nothing of the destroyed text in the index's bytes", () => {
-  it("a Latin word and a CJK word (cjk_bigrams) are in no byte of library.sqlite, -wal or -shm after the destruction and a checkpoint", async () => {
+  it("a Latin word and a CJK word (cjk_bigrams) are in no byte of library.sqlite, -wal or -shm once the destruction has returned (R868 1)", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p);
     const latin = "vexmorquilant";
@@ -192,14 +192,13 @@ describe("FR-833 (R863 4): nothing of the destroyed text in the index's bytes", 
     await derived(p, sf, "ocr-text", "txt", `${latin} harbour ledger ${cjk}の記録`);
     expect(found(latin)).toEqual([sf.source.id]);
     expect(found("霹靂")).toEqual([sf.source.id]);
-    handle.db.pragma("wal_checkpoint(TRUNCATE)");
     // The words are in the bytes before (so the check below can see them).
     expect((await rawIndexBytes()).includes(bytesOf(latin))).toBe(true);
     expect((await rawIndexBytes()).includes(bytesOf("霹靂"))).toBe(true);
     await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
     expect(found(latin)).toEqual([]);
     expect(found("霹靂")).toEqual([]);
-    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    // No checkpoint made here: the destruction made it.
     const raw = await rawIndexBytes();
     for (const w of [latin, cjk, "鬱蒼", "蒼霹", "霹靂"]) expect(raw.includes(bytesOf(w)), w).toBe(false);
   });
@@ -358,5 +357,176 @@ describe("FR-833: a crash inside the destruction's change (R26)", () => {
     expect((await kit.repo.getSource(p.id, sf.source.id)).assets.find((a) => a.id === ocr.id)?.status).toBe("destroyed");
     expect(found("zorblaxian")).toEqual([]);
     expect(found("harbour")).toEqual([sf.source.id]);
+  });
+});
+
+describe("FR-833 follow-up (R868 1): the destruction checkpoints the index; a checkpoint owed is made at close and open", () => {
+  const LATIN = "vexmorquilant";
+  const CJK = "鬱蒼霹靂";
+  const WORDS = [LATIN, CJK, "鬱蒼", "蒼霹", "霹靂"];
+  const noneIn = async () => {
+    const raw = await rawIndexBytes();
+    return WORDS.filter((w) => raw.includes(bytesOf(w)));
+  };
+  async function setUp() {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    await derived(p, sf, "ocr-text", "txt", `${LATIN} harbour ledger ${CJK}の記録`);
+    expect(await noneIn()).not.toEqual([]);
+    return { p, sf };
+  }
+  /** A second connection holding a read transaction from before the destruction: a TRUNCATE checkpoint is busy. */
+  function reader() {
+    const r = new Database(join(kit.lib.root, INDEX_FILE), { timeout: 50 });
+    r.prepare("BEGIN").run();
+    r.prepare("SELECT COUNT(*) FROM sources").get();
+    return r;
+  }
+
+  it("busy once: tried again after a wait, the destruction's checkpoint then empties the log", async () => {
+    const { p, sf } = await setUp();
+    const r = reader();
+    const waits: number[] = [];
+    const sleep = async (ms: number) => {
+      waits.push(ms);
+      if (r.inTransaction) r.prepare("COMMIT").run(); // the reader ends during the first wait
+    };
+    await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }, { sleep }) });
+    try {
+      await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+      expect(kit.repo.indexErrors).toEqual([]);
+      expect(waits).toEqual([200]);
+      expect(await noneIn()).toEqual([]);
+    } finally {
+      r.close();
+    }
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+
+  it("busy throughout: the destruction succeeds without an error (three tries); the checkpoint owed is made at the index's close", async () => {
+    const { p, sf } = await setUp();
+    const r = reader();
+    const waits: number[] = [];
+    await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }, { sleep: async (ms) => void waits.push(ms) }) });
+    try {
+      const res = await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+      expect(res.certificatePath).toBeTruthy();
+      expect(kit.repo.indexErrors).toEqual([]);
+      expect(waits).toEqual([200, 200]);
+      expect(found(LATIN)).toEqual([]);
+      expect(await noneIn()).not.toEqual([]); // owed
+      r.prepare("COMMIT").run(); // the reader has ended (its connection stays open, so closing ours is not the last close)
+      handle.close();
+      expect(await noneIn()).toEqual([]);
+    } finally {
+      r.close();
+    }
+  });
+
+  it("a crash between the destruction and its checkpoint: the next open of the index makes it", async () => {
+    const { p, sf } = await setUp();
+    seams.crashAt = "before-index-checkpoint";
+    await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+    expect(kit.repo.indexErrors.map((e) => e.error)).toEqual([expect.any(SimulatedCrash)]);
+    // The files as the process left them when it died (a close would checkpoint: put them back as they were).
+    const left: Record<string, Buffer> = {};
+    for (const s of ["", "-wal"]) left[s] = await readFile(join(kit.lib.root, INDEX_FILE + s));
+    handle.close();
+    for (const s of ["", "-wal", "-shm"]) await rm(join(kit.lib.root, INDEX_FILE + s), { force: true });
+    for (const [s, b] of Object.entries(left)) await writeFile(join(kit.lib.root, INDEX_FILE + s), b);
+    expect(await noneIn()).not.toEqual([]);
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    expect(await noneIn()).toEqual([]);
+    expect(found(LATIN)).toEqual([]);
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+});
+
+describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the index's kept-aside copies", () => {
+  const WORD = "quillobranth";
+  async function setUp() {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    await derived(p, sf, "ocr-text", "txt", `${WORD} harbour ledger`);
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    const copy = await readFile(join(kit.lib.root, INDEX_FILE));
+    expect(copy.toString("latin1").includes(WORD)).toBe(true);
+    const corrupt = join(kit.lib.root, `${INDEX_FILE}.corrupt-20261110T093000000Z`);
+    const leftover = join(kit.lib.root, `${INDEX_FILE}.rebuild-0190f0f0-0000-7000-8000-000000000001`);
+    await writeFile(corrupt, copy);
+    await writeFile(leftover, copy);
+    await writeFile(`${leftover}-wal`, copy);
+    // Neighbours that are not the app's kept-aside copies.
+    await writeFile(join(kit.lib.root, `${INDEX_FILE}.backup`), "a neighbour");
+    await writeFile(join(kit.lib.root, "notes-library.sqlite.corrupt-x"), "another neighbour");
+    // A second name for the corrupt copy's bytes, outside the library: tells an overwrite from a plain removal.
+    const { link } = await import("node:fs/promises");
+    const outside = join(kit.tmp, "corrupt-link");
+    await link(corrupt, outside);
+    return { p, sf, corrupt, leftover, outside };
+  }
+  const indexNamed = () => readdirSync(kit.lib.root).filter((f) => f.startsWith(INDEX_FILE)).sort();
+
+  for (const includeDerived of [true, false]) {
+    it(`every library.sqlite.corrupt-* and unowned rebuild leftover is overwritten and removed (${includeDerived ? "with" : "without"} derived files); nothing else is touched`, async () => {
+      const { p, sf, outside } = await setUp();
+      const before = readdirSync(kit.lib.root).filter((f) => !f.startsWith(INDEX_FILE)).sort();
+      await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived });
+      expect(kit.repo.indexErrors).toEqual([]);
+      expect(indexNamed().filter((f) => !["library.sqlite", "library.sqlite-wal", "library.sqlite-shm"].includes(f))).toEqual(["library.sqlite.backup"]);
+      expect(await readFile(join(kit.lib.root, `${INDEX_FILE}.backup`), "utf8")).toBe("a neighbour");
+      expect(readdirSync(kit.lib.root).filter((f) => !f.startsWith(INDEX_FILE)).sort()).toEqual(before);
+      expect(await readFile(join(kit.lib.root, "notes-library.sqlite.corrupt-x"), "utf8")).toBe("another neighbour");
+      const zeros = await readFile(outside);
+      expect(zeros.length).toBeGreaterThan(0);
+      expect(zeros.every((b) => b === 0)).toBe(true);
+      if (includeDerived) {
+        for (const f of indexNamed()) expect((await readFile(join(kit.lib.root, f))).toString("latin1").includes(WORD), f).toBe(false);
+      }
+    });
+  }
+
+  it("a rebuild running during the destruction keeps its own file; it then builds again, and the index holds no destroyed word", async () => {
+    const { p, sf } = await setUp();
+    let once = false;
+    let ownDuring: string[] = [];
+    const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: async () => {
+          if (once) return;
+          once = true;
+          const own = indexNamed().filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`) && !f.includes("0190f0f0"));
+          await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+          ownDuring = indexNamed().filter((f) => own.includes(f));
+          expect(ownDuring.length).toBeGreaterThan(0);
+          expect(ownDuring).toEqual(own);
+          expect(indexNamed().some((f) => f.includes("0190f0f0") || f.includes(".corrupt-"))).toBe(false);
+        },
+      },
+    });
+    expect(once).toBe(true);
+    expect(r?.errors).toEqual([]);
+    expect(found(WORD)).toEqual([]);
+    expect(found("harbour")).toEqual([sf.source.id]);
+    expect(indexNamed().filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`))).toEqual([]);
+    handle.db.pragma("wal_checkpoint(TRUNCATE)");
+    expect((await rawIndexBytes()).includes(WORD)).toBe(false);
+  });
+});
+
+describe("FR-833 follow-up (R868 4): the destroyed-text mark does not make search answers incomplete", () => {
+  it("marked destroyed-text: no incomplete flag, the index is not partial; marked annotations: incomplete as before", async () => {
+    const { indexIsPartial } = await import("./rebuild.js");
+    const p = await makeProject(kit, GOV(false));
+    await rawSource(p);
+    setMeta(handle.db, "needsRebuild", "destroyed-text");
+    expect(search(handle.db, { text: "harbour" })).not.toHaveProperty("incomplete");
+    expect(search(handle.db, {})).not.toHaveProperty("incomplete");
+    expect(indexIsPartial(handle.db)).toBe(false);
+    setMeta(handle.db, "needsRebuild", "annotations");
+    expect(search(handle.db, { text: "harbour" }).incomplete).toBe(true);
+    expect(indexIsPartial(handle.db)).toBe(false);
   });
 });

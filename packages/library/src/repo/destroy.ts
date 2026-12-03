@@ -31,6 +31,8 @@ import { readGovernance } from "./governance-edit.js";
 import type { ProjectState } from "./state.js";
 import { foldName, namesIn } from "./io.js";
 import { runMutation } from "./mutate.js";
+import { maybeCrash } from "./seams.js";
+import { shredIndexCopies } from "../index/rebuild.js";
 import { readSourceFile, writeSourceFile } from "./sources.js";
 import type { RepoCore } from "./state.js";
 
@@ -101,7 +103,7 @@ export async function destroyAssets(
   core.assertUnlocked(st);
   /** What the commit event says of the certificate and the backups (known once the certificate is written). */
   let recorded: Record<string, unknown> = {};
-  return runMutation(
+  const out = await runMutation(
     core,
     projectId,
     { action: "delete" },
@@ -134,6 +136,12 @@ export async function destroyAssets(
         // destroyed words cannot ride along on another file that cannot be read now (the next re-index brings that back).
         tx.index(async (sink) => sink.indexSource(sf, textAtDestruction(await readExtractedText(core.root, sf, keyOf(core, st)))));
       }
+      // R868 1: once the sources are re-indexed, the index's log is emptied into its file, so the destroyed text is in
+      // no byte of library.sqlite, -wal or -shm when the destruction returns (a busy log: made at the close or next open).
+      tx.index(async (sink) => {
+        maybeCrash("before-index-checkpoint");
+        await sink.checkpointLog?.();
+      });
       // Orphan copies in the scratch space (not part of any transaction that could restore them).
       for (const p of input.strayCopies) await shredPath(p);
       const dir = `${st.rel}/retention`;
@@ -159,6 +167,10 @@ export async function destroyAssets(
     },
     { op: "retention.destroy", entity: { type: "project", id: projectId }, auditDetails: () => recorded },
   );
+  // R868 3: every destruction, once committed, overwrites and removes the index's kept-aside copies (they can hold the
+  // destroyed text). Not part of the change: the certificate and the audit entry do not mention them.
+  await shredIndexCopies(core.root);
+  return out;
 }
 
 export interface AmendInput {

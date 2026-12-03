@@ -5,7 +5,7 @@ import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, type Stamps } from "./changes.js";
 import {
-  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
+  checkpointTruncateRetrying, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
 import { readExtractedText, readSource, textToIndex, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js";
@@ -128,6 +128,8 @@ export function createIndexSink(
      * made outside the app. The written rows are indexed as usual.
      */
     holdStamps?: () => boolean;
+    /** The wait between tries of a busy checkpoint (`checkpointLog`); a test seam. Default: a timer. */
+    sleep?: (ms: number) => Promise<void>;
   } = {},
 ): IndexSink {
   /** Looks up where a project lives and whether it is encrypted (project.json read once per call). */
@@ -181,6 +183,9 @@ export function createIndexSink(
     },
     purgeProject(projectId) {
       purgeProject(handle.db, projectId);
+    },
+    async checkpointLog() {
+      await checkpointTruncateRetrying(() => handle.db, opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))));
     },
     indexReviewItem(row) {
       upsertReviewItem(handle.db, row);
