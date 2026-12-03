@@ -588,6 +588,9 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
     let committed!: () => void;
     const commit = new Promise<void>((r) => (committed = r));
     rebuildSeams.onOvertaken = () => committed();
+    let asked!: () => void;
+    const reindexing = new Promise<void>((r) => (asked = r));
+    rebuildSeams.onSwapWait = () => asked();
     let pending: Promise<void> | undefined;
     let after: { found: string[]; bytes: boolean } | undefined;
     let passes = 0;
@@ -605,12 +608,14 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
               after = { found: found(words[0]!), bytes: (await rawIndexBytes()).includes(words[0]!) };
             });
             await commit;
+            await reindexing; // its re-index has started: it must wait for this swap
           },
         },
       });
       await pending;
     } finally {
       rebuildSeams.onOvertaken = undefined;
+      rebuildSeams.onSwapWait = undefined;
     }
     expect(kit.repo.indexErrors).toEqual([]);
     expect(after).toEqual({ found: [], bytes: false });

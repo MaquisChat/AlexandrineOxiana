@@ -63,8 +63,11 @@ const CORRUPT_PREFIX = `${INDEX_FILE}.corrupt-`;
  */
 const RUNNING_REBUILDS = new Map<string, { root: string; overtaken: boolean; swapping?: Promise<void> }>();
 
-/** Test seam: called when a destruction marks the running passes overtaken. Honoured only when NODE_ENV is "test" (R47). */
-export const rebuildSeams: { onOvertaken?: () => void } = {};
+/**
+ * Test seams, honoured only when NODE_ENV is "test" (R47): `onOvertaken` is called when a destruction marks the running
+ * passes; `onSwapWait` when a destruction's re-index asks whether a swap is under way.
+ */
+export const rebuildSeams: { onOvertaken?: () => void; onSwapWait?: () => void } = {};
 
 /**
  * Called synchronously when a destruction's change has committed, before its re-index (FR-833, R871 1): every rebuild
@@ -83,6 +86,7 @@ export function markRebuildsOvertaken(root: string): void {
  */
 export async function rebuildSwapsSettled(root: string): Promise<void> {
   const r = resolve(root);
+  if (process.env.NODE_ENV === "test") rebuildSeams.onSwapWait?.();
   for (const e of [...RUNNING_REBUILDS.values()]) if (e.root === r && e.swapping) await e.swapping;
 }
 
