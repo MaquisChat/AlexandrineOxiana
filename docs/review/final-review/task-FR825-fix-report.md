@@ -227,3 +227,65 @@ Not sweeps of these names: `project-export.ts` (`worker-export-*`, its own folde
   - No two of my runs overlapped. Every later run was given an explicit limit and ran in the foreground.
 - **Scratch files** (mutation runner, saved copies) are in my own scratchpad, `/tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad/fr825-fix/`.
 - **Base-check file.** A temporary base-check test file I made in the worktree (`packages/library/src/fr825-base-check.test.ts`) was removed by name.
+
+## Follow-up (Ruling R857)
+
+Head: `eaa590c` (on 03077ce). Points 1 and 2 of R857 (the "as built" ones) are unchanged. The dry scan `batch-dry-<id>` is not built.
+
+### Point 3: a lock-cut job is offered again (option (c); closes M-1)
+- **Where (`packages/library/src/worker-client.ts`):**
+  - `reofferIfFree(projectId)` (:357) offers again only if the client is not closed, `ending` is not aborted, and `repo.isUnlocked(projectId)` holds at that moment. Otherwise it does nothing. It never throws and logs nothing.
+  - The default offer (:349) is `void this.resumePending(projectId).catch(() => {})`. `setReoffer(fn)` (:352) lets the app give its own.
+  - It fires once per lock-cut job, at the end of that job's life:
+    - **with a tail:** after `releasePlace(tmp)` in `tail()` (:893). The tail now holds the project id, never the key.
+    - **without a tail** (the worker confirmed within the bound, or the lock cut before the POST): `finally` sets `life.cutEnded` when `cut.at` is set (:766). `run()` offers again after `claimed.delete(id)` (:539), so the rerun is not refused as "already running".
+- **Service (`apps/library-service/src/state.ts:2166`):** `attachWorker` sets the offer to `resumeWorkerJobs(s, projectId)`, the same path the unlock uses. So a transcription reruns with its `prepare` and finish step, as registered work. The call is `setReoffer?.(…)` because several test stand-ins for the client do not have the method.
+- **The race with the unlock's own `resumePending`:** the existing `claimed` set, the journal claim and `ALREADY_RUNNING` keep it to one run. Test 22 shows this.
+- **A worker that never confirms:** nothing is offered. The job runs at the next start, as R857 says.
+
+### Point 4: the two cancels without a signal
+- The cancel after a failed `transition("running")` (:681) and poll's give-up cancel (:799) now set `cut.cancelSent = true` and carry `lockBound(lockStop)` (:255). For an encrypted project that is `AbortSignal.any([lockStop, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)])`; for a plain project it is `undefined`, as before.
+- The caller's cancel in poll now uses the same helper; its behaviour is the same.
+- **Is the place held, and does a tail run?** In both new tests (23, 24), yes. The lock cuts while the cancel hangs, so `cut.at` and `cut.posted` are set and `cut.ended` is not. The catch turns the job into cancelled-locked, and `finally` holds the place and starts the tail.
+  - This is right because the worker has never confirmed that the job stopped, so it may still write into the place.
+  - Because `cancelSent` is set, the tail sends no second cancel. It only polls, frees the place on a terminal state, and gives up (leaving the place held) when the worker is gone.
+  - If no lock comes, both paths behave as before: the bound ends a hanging cancel after 2 s for an encrypted project. A failed `transition` then records failed; the give-up leaves the job pending.
+
+### New tests
+- **`packages/library/src/fr825-worker-lock.test.ts`:**
+  - 18: case (i).
+  - 19: case (ii).
+  - 20: case (iii), both by the tail and at once. It spies on `resumePending`, which is the only path that asks for the key: it is never called.
+  - 21: case (iv).
+  - 22: the race. One rerun, never two at once (`most === 1`), and no errors.
+  - 23: the `transition("running")` path. The private `transition` is spied to reject only for "running".
+  - 24: the give-up path. A new `dropPolls` option on the stand-in worker cuts the connection of every poll.
+  - Before the build: 18, 19, 22, 23 and 24 failed; 20 and 21 passed. 20 and 21 guard against an offer, which did not exist yet, so they are proved by M25 and by the closed check instead.
+- **`apps/library-service/src/fr825-service-lock.test.ts`:**
+  - 3g: lock, unlock through the routes, then the worker confirms. The transcription reruns once and its transcript is stored. A new `slowCancel` option was added to the service's stand-in worker.
+  - With the service's hook made a no-op, 3g timed out (seen failing).
+- **Existing tests:** none changed. Test 13 still passes as it was: its places are freed while the project is locked again, so nothing is offered.
+
+### Mutations (each alone, restored with `git checkout -- <file>`, after the commit)
+| # | Mutation | Result |
+|---|---|---|
+| M24 | the re-offer removed | killed: 18, 19, 22 |
+| M25 | re-offer although the project is locked | killed: 20, and 11 (the offer's sweep removed a crash leftover while the project was locked) |
+| M26 | the re-offer made twice | killed: 18, 19, 22 |
+| M27 | `transition`-failure cancel without its stop | killed: 23 |
+| M28 | give-up cancel without its stop | killed: 24 |
+| M29 | `transition`-failure cancel not setting `cancelSent` | killed: 23 |
+| M30 | give-up cancel not setting `cancelSent` | killed: 24 |
+
+### Runs (foreground, `nice -n 10`)
+- `fr825-worker-lock.test.ts` ×3: 33 passed (33), each time.
+- `fr825-bulk-lock.test.ts` ×3: 5 passed (5), each time.
+- `fr825-service-lock.test.ts` ×3: 8 passed (8), each time.
+- `worker-client.test.ts`: 30 passed, 2 skipped (32).
+- `job-journal.test.ts`: 28 passed (28).
+- Service `transcription-jobs.test.ts`: 40 passed (40).
+- Typecheck: `@ao/library` clean; `@ao/library-service` clean.
+
+### Uncertain
+- The service offers again only while `this.session === s` and `s.workerClient === client`. A client replaced by a new library open offers nothing, which is right, because that open resumes every pending job itself.
+- The offer goes through `resumeWorkerJobs`, which already declines during a move (`startsHeld`) or in read-only mode.
