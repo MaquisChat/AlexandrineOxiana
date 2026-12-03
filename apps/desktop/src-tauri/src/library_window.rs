@@ -548,7 +548,9 @@ fn v4_allowed(ip: Ipv4Addr, allow_loopback: bool) -> bool {
         || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
         || (o[0] == 198 && (o[1] & 0xfe) == 18)
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113))
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        // The deprecated 6to4 relay anycast (192.88.99.0/24; FR-829).
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99))
 }
 
 /// Whether the shell may connect to `ip`: never a loopback (except in test mode), private (RFC 1918),
@@ -557,7 +559,9 @@ fn v4_allowed(ip: Ipv4Addr, allow_loopback: bool) -> bool {
 /// (RFC 4193), link-local, site-local, unspecified, multicast or documentation (2001:db8::/32) IPv6
 /// address, nor one of the transition forms that can lead to any IPv4 host — 6to4 (2002::/16),
 /// Teredo (2001::/32), the local NAT64 prefix (64:ff9b:1::/48) and SIIT (::ffff:0:0:0/96), refused
-/// whole (R331 b); and an IPv6 address that carries an IPv4 one (mapped, compatible, the well-known
+/// whole (R331 b), nor one of the special-purpose ranges that lead nowhere public (the deprecated
+/// 6to4 relay anycast 192.88.99.0/24, 100::/64, 100:0:0:1::/64, 2001:2::/48, 2001:10::/28, 3fff::/20,
+/// 5f00::/16; FR-829); and an IPv6 address that carries an IPv4 one (mapped, compatible, the well-known
 /// NAT64 prefix) by the IPv4 rule.
 pub fn address_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
@@ -578,6 +582,17 @@ pub fn address_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
                 || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
                 || s[..6] == [0, 0, 0, 0, 0xffff, 0];
             if transition {
+                return false;
+            }
+            // Special-purpose ranges that lead nowhere public (FR-829): discard-only (100::/64) and the dummy
+            // prefix (100:0:0:1::/64), benchmarking (2001:2::/48), deprecated ORCHID (2001:10::/28),
+            // documentation (3fff::/20) and segment-routing identifiers (5f00::/16).
+            let special = (s[0] == 0x100 && s[1] == 0 && s[2] == 0 && s[3] <= 1)
+                || (s[0] == 0x2001 && s[1] == 2 && s[2] == 0)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x10)
+                || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+                || s[0] == 0x5f00;
+            if special {
                 return false;
             }
             let embedded = || Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
@@ -2921,6 +2936,28 @@ mod tests {
         // The IPv4 ranges hold in their IPv6 forms too.
         for a in ["::ffff:192.0.2.1", "::ffff:198.18.0.1", "64:ff9b::c000:201", "::ffff:203.0.113.9"] {
             assert!(!address_allowed(a.parse().unwrap(), false), "{a}");
+        }
+    }
+
+    #[test]
+    fn special_purpose_ranges_that_lead_nowhere_public_are_refused() {
+        let refused = [
+            "192.88.99.0", "192.88.99.255", "100::", "100::ffff:ffff:ffff:ffff", "100:0:0:1::", "100:0:0:1:ffff:ffff:ffff:ffff", "2001:2::",
+            "2001:2:0:ffff:ffff:ffff:ffff:ffff", "2001:10::", "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff", "3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f00::", "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "::ffff:192.88.99.1", "64:ff9b::c058:6301",
+        ];
+        for a in refused {
+            assert!(!address_allowed(a.parse().unwrap(), false), "{a}");
+            assert!(!address_allowed(a.parse().unwrap(), true), "{a} (test mode)");
+        }
+        // Just outside each range.
+        let allowed = [
+            "192.88.98.255", "192.88.100.0", "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "100:0:0:2::", "2001:1:ffff:ffff:ffff:ffff:ffff:ffff", "2001:2:1::",
+            "2001:f:ffff:ffff:ffff:ffff:ffff:ffff", "2001:20::", "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:1000::",
+            "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "5f01::",
+        ];
+        for a in allowed {
+            assert!(address_allowed(a.parse().unwrap(), false), "{a}");
         }
     }
 
