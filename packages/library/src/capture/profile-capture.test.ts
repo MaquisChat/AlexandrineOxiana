@@ -369,6 +369,7 @@ describe("captureProfile", { timeout: 120_000 }, () => {
   for (const c of [
     { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", stamp: "2026-12-03 1030 UTC" },
     { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", stamp: "2026-12-03 1030 UTC" },
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-04 0200 UTC" },
   ]) {
     it(`FR-807: ${c.what} labels an edited post's snapshot "platform-metadata ${c.stamp}"`, async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date(c.at) });

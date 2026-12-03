@@ -39,9 +39,13 @@ export function eventStamp(at: Date | string): string {
   return `${formatModified(instant(at), "UTC")} UTC`;
 }
 
-/** The day something happened, `YYYY-MM-DD UTC`: the UTC day, saying so (a sentence or a screen a person reads). */
+/**
+ * The day something happened, `YYYY-MM-DD UTC`: the UTC day, saying so (a sentence or a screen a person reads). It is
+ * `eventStamp` without its time, so the two always write the day, and the word, alike.
+ */
 export function eventDay(at: Date | string): string {
-  return `${dayIn(instant(at), "UTC")} UTC`;
+  const [day, , ...word] = eventStamp(at).split(" ");
+  return [day, ...word].join(" ");
 }
 
 /** The bare UTC day, `YYYY-MM-DD`, used only for a source folder's date when no issued date is known. */

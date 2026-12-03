@@ -200,6 +200,7 @@ describe("consent withdrawal (R97)", () => {
   for (const c of [
     { what: "the UTC day, saying so (Pago Pago computer, Kiritimati project)", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03 UTC" },
     { what: "the UTC day, saying so (Kiritimati computer, Pago Pago project)", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03 UTC" },
+    { what: "the UTC day, saying so (Chicago computer at 20:00 on 3 December)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-04 UTC" },
   ]) {
     it(`FR-710: the review's sentence dates a withdrawal by ${c.what}`, async () => {
       const at = c.at;

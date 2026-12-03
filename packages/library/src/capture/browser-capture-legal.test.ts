@@ -40,6 +40,7 @@ describe("FR-807, decision 37 (c): a page joined to a downloaded source is label
   for (const c of [
     { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03 UTC" },
     { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03 UTC" },
+    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-04 UTC" },
   ]) {
     it(`${c.what}: "page screenshot ${c.day}"`, async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date(c.at) });
