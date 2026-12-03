@@ -11,7 +11,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import type { RunEnd } from "./downloads.js";
@@ -88,7 +88,21 @@ function provider(): WorkerProvider {
   return {
     async start() {
       return {
-        clientFor: (repo, index) => new WorkerClient({ repo, worker: { baseUrl: tw.baseUrl, token: tw.token }, pollMs: 5, ...(index ? { index } : {}) }),
+        clientFor: (repo, index) => {
+          const client = new WorkerClient({ repo, worker: { baseUrl: tw.baseUrl, token: tw.token }, pollMs: 5, ...(index ? { index } : {}) });
+          const submit = client.submit.bind(client);
+          // A listing a test hangs never comes back until its signal aborts; then it ends as a cancelled job ends.
+          vi.spyOn(client, "submit").mockImplementation(async (projectId, job) => {
+            if (!job.params?.flatList || !hangListing?.(job.input)) return submit(projectId, job);
+            listingReached?.();
+            return new Promise<never>((_, reject) => {
+              const cancelled = () => reject(new WorkerJobError("CANCELLED", "the job was cancelled"));
+              if (job.signal?.aborted) return cancelled();
+              job.signal?.addEventListener("abort", cancelled, { once: true });
+            });
+          });
+          return client;
+        },
         versions: async () => ({}),
         updateTools: async () => ({ ytDlp: { old: null, new: null, managed: false }, galleryDl: { version: null, pinned: true } }),
         stop: async () => {},
@@ -188,6 +202,9 @@ let endWaiters: Array<{ at: number; go: () => void }> = [];
 let going = 0;
 let mostAtOnce = 0;
 let reads: string[] = [];
+/** Which listings hang (by the address listed), and who is told when one is reached. */
+let hangListing: ((input: string) => boolean) | undefined;
+let listingReached: (() => void) | undefined;
 /** Called as the runner's start is called (after the door let the run through), before the run itself begins. */
 let beforeStart: ((projectId: string) => void) | undefined;
 
@@ -262,6 +279,8 @@ beforeEach(async () => {
   mostAtOnce = 0;
   reads = [];
   beforeStart = undefined;
+  hangListing = undefined;
+  listingReached = undefined;
   tw = await startToolWorker({ beforeCapture });
 });
 afterEach(async () => {
@@ -609,5 +628,39 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
     const [after] = await listSchedules(repo(), pid);
     expect(after).toEqual(before);
+  });
+});
+
+describe("a Stop asked during a scheduled check's listing (Ruling R837 (4))", () => {
+  it("a listing that hangs: Stop from the downloads list (after a Pause) ends the run stopped, frees the guard, and the next project's check starts", async () => {
+    await start();
+    await openLibrary();
+    const a = await project({ name: "A" });
+    const b = await project({ name: "B" });
+    // A's check is weekly (not due again below); B's daily one is set later, so A's is the one that hangs.
+    await setSchedule(repo(), a, { url: urlOf(HANDLES[0]), every: "weekly", options: {} });
+    hangListing = (input) => input.includes(HANDLES[0]);
+    const reached = new Promise<void>((go) => (listingReached = go));
+    shift += 8 * DAY;
+    await reached;
+    await schedule(b, HANDLES[1]);
+    const runId = (await runs(a))[0]!.runId;
+    expect(svc.state.profileChecks.memory().going).toBe(1);
+    // A Pause during the listing is left as it was (the run goes on listing); a Stop that follows it ends the run.
+    expect((await call({ method: "POST", url: `/projects/${a}/downloads/${runId}/pause` })).status).toBe(200);
+    expect(ends).toEqual([]);
+    expect(svc.state.downloads.held(runId)).toBe(true);
+    const stopped = await call({ method: "POST", url: `/projects/${a}/downloads/${runId}/stop` });
+    expect(stopped.status, stopped.body).toBe(200);
+    await afterEnds(1);
+    expect(ends[0]).toMatchObject({ runId, state: "stopped", cut: false });
+    expect((await runs(a))[0]).toMatchObject({ runId, state: "stopped", total: 0 });
+    const [schA] = await listSchedules(repo(), a);
+    expect(schA!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+    // B's check, due a day later, starts at the next pass once it is due.
+    shift += 2 * DAY;
+    await afterEnds(2);
+    expect(starts.map((x) => x.projectId)).toEqual([a, b]);
   });
 });

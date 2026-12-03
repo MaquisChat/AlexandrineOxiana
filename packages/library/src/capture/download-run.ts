@@ -75,6 +75,11 @@ export interface RunControl {
   requested(): "pause" | "stop" | undefined;
   /** Aborted when Pause or Stop is asked: wakes the gap and a wait at once. */
   requestedSignal: AbortSignal;
+  /**
+   * Aborted when Stop is asked, also after a Pause (Ruling R837 (4)): a Stop during the listing ends it at once. Absent:
+   * the Stop is read from `requestedSignal` (a Stop that follows a Pause is then not seen during the listing).
+   */
+  stopSignal?: AbortSignal;
   /** A lock, a close or a move: nothing more is written. */
   cancelled(): boolean;
   /** Aborted with cancelled: the download in flight is asked to stop. */
@@ -382,6 +387,16 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       inHand = undefined;
       await write(() => recordRunItem(repo, projectId, runId, back, { status: "queued" }));
     };
+    // A Stop asked while the list is read ends the listing at once, as a cut does at the worker (the same cancel), and
+    // the run ends stopped with nothing stored (Ruling R837 (4)). A Pause there is left as it was; the videos are not
+    // given it (a Stop during a video lets it finish, as before).
+    const listStop = new AbortController();
+    const stopSource = ctl.stopSignal ?? ctl.requestedSignal;
+    const onStop = () => {
+      if (ctl.requested() === "stop") listStop.abort();
+    };
+    onStop();
+    stopSource.addEventListener("abort", onStop);
     let report: ProfileCaptureReport;
     try {
       report = await capture.captureProfile(
@@ -389,7 +404,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         run.url,
         { ...profileOptions(opts), ...(onlyIds ? { onlyIds } : {}), ...(resume ? { resume } : {}) },
         (done, total, out) => ctl.onItem?.(done, total, out),
-        { cancelled: () => ctl.cancelled(), signal: ctl.signal, hooks },
+        { cancelled: () => ctl.cancelled(), signal: ctl.signal, hooks, listStop: listStop.signal },
       );
     } catch (err) {
       // Refused by the project's rules (Minor 3): the run ends failed with the rule's own reason, so
@@ -403,6 +418,8 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         }
       }
       throw err;
+    } finally {
+      stopSource.removeEventListener("abort", onStop);
     }
 
     // The segment's end.

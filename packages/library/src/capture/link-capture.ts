@@ -180,9 +180,10 @@ export interface LinkCapture {
     onProgress?: (done: number, total: number, outcome: CaptureOutcome) => void,
     /**
      * Ended from outside: CaptureCancelledError at the next check, nothing more stored. `hooks` let a
-     * download run journal each video, pause, stop and wait (profile-capture.ts `RunHooks`).
+     * download run journal each video, pause, stop and wait (profile-capture.ts `RunHooks`); `listStop`, the run's own
+     * Stop, ends a listing at once and the run stopped (Ruling R837 (4)).
      */
-    control?: Pick<CaptureControl, "cancelled" | "signal"> & { hooks?: RunHooks },
+    control?: Pick<CaptureControl, "cancelled" | "signal"> & { hooks?: RunHooks; listStop?: AbortSignal },
   ): Promise<ProfileCaptureReport>;
   /** One listing of a profile, channel or playlist (metadata only, no waits): what a capture would take. */
   listProfile(projectId: string, url: string, opts: ProfileCaptureOptions, signal?: AbortSignal): Promise<ProfileListing>;

@@ -77,6 +77,8 @@ interface Held {
   key: string | undefined;
   asked: "pause" | "stop" | undefined;
   req: AbortController;
+  /** Aborted by a Stop only, also one that follows a Pause (`req` is aborted once, by the first ask): Ruling R837 (4). */
+  stopAsked: AbortController;
   cut: AbortController;
   stop: AbortController;
   cancelled: boolean;
@@ -255,6 +257,7 @@ export class DownloadRunner {
       key,
       asked: undefined,
       req: new AbortController(),
+      stopAsked: new AbortController(),
       cut: new AbortController(),
       stop: new AbortController(),
       cancelled: false,
@@ -308,6 +311,7 @@ export class DownloadRunner {
     const ctl: RunControl = {
       requested: () => h.asked,
       requestedSignal: h.req.signal,
+      stopSignal: h.stopAsked.signal,
       cancelled: () => h.cancelled,
       signal: h.cut.signal,
       halt: () => h.halted,
@@ -639,6 +643,8 @@ export class DownloadRunner {
       if (h.asked !== "stop") h.asked = "pause";
     } else h.asked = "stop";
     h.req.abort();
+    // A Stop during a listing ends it at once (the library's run, Ruling R837 (4)).
+    if (h.asked === "stop") h.stopAsked.abort();
     if (!h.begun) {
       // Waiting its turn: it leaves the queue at once. Being resumed: it never begins. Either way it is stopped
       // (a Resume that ended early wrote nothing, so the Stop is written here; a stopped or finished run stays).
