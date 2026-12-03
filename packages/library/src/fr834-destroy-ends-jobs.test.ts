@@ -19,18 +19,22 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { link, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import { verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
+import { newId, verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, type Kit } from "./export/test-kit.js";
+import { queueSeams } from "./destroy-jobs.js";
 import { shredSeams } from "./fs/shred.js";
+import { OcrQueue } from "./import/ocr.js";
+import { ProxyQueue } from "./import/proxies.js";
 import { readJobJournal } from "./job-journal.js";
 import { NoMediaError } from "./capture/link-capture.js";
 import { DestroyPlanStaleError, ProjectLockedError } from "./repo/errors.js";
-import { projectDataKey } from "./repo/repo.js";
+import { editPendingProxies, projectDataKey, writeQueueTurn } from "./repo/repo.js";
 import { SimulatedCrash } from "./repo/testing.js";
 import { destroyRaw, retentionSeams } from "./retention.js";
 import { heldTemp } from "./tmp-registry.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
 import {
+  publishSeams,
   DestructionInProgressError,
   JobEndedByDestructionError,
   JobInterruptedError,
@@ -62,6 +66,8 @@ beforeEach(async () => {
 afterEach(async () => {
   retentionSeams.betweenPlanAndChange = undefined;
   shredSeams.failFor = undefined;
+  queueSeams.beforeStore = undefined;
+  publishSeams.afterFile = undefined;
   process.off("unhandledRejection", onUnhandled);
   process.off("uncaughtException", onUnhandled);
   for (const c of closers.splice(0)) await c();
@@ -812,5 +818,245 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(during).toEqual([]);
     expect(prepared).toBe(0);
     expect(worker.jobs).toHaveLength(1);
+  });
+});
+
+// ---------- Ruling R882: the OCR and viewing-copy queues' own folders; a destruction during the publishing step ----------
+
+/** As GOV, with the location rule "keep" (a viewing copy is then stored without reading its tags). */
+const GOVQ = (encrypted: boolean) => `${GOV(encrypted)}sharing:
+  locationMetadata: keep
+`;
+
+type QueueKind = "ocr" | "proxy";
+const PREFIX: Record<QueueKind, string> = { ocr: "worker-ocr-", proxy: "worker-proxy-" };
+const queueEntries = async (kind: QueueKind) => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith(PREFIX[kind]));
+
+/** A source with one original (a scanned PDF for OCR, a photo for a viewing copy), its queue entry, and its queue running on `c`. */
+async function queued(kind: QueueKind, p: Project, c: WorkerClient) {
+  const name = kind === "ocr" ? "scan.pdf" : "photo.jpg";
+  const sf = await addSource(kit, p, {
+    type: "interview",
+    title: "Queued one",
+    identifiable: true,
+    files: [{ path: await scratchFile(kit, name, `RAW ${name} bytes ${IN_MARK}`), role: "original", handling: "copy" }],
+  });
+  const original = sf.assets[0]!;
+  let result: Promise<unknown>;
+  if (kind === "ocr") {
+    const q = new OcrQueue({ repo: kit.repo, worker: c, attempts: 1 });
+    closers.push(() => q.dispose());
+    const results: unknown[] = [];
+    q.onResult((r) => void results.push(r));
+    await q.enqueue(p.id, sf.source.id);
+    result = q.idle().then(() => results);
+  } else {
+    await editPendingProxies(kit.repo, p.id, sf.source.id, () => [{ id: newId(), type: "image.proxy", assetId: original.id, location: "keep", queuedAt: "2026-11-10T09:30:00.000Z" }]);
+    const q = new ProxyQueue({ repo: kit.repo, worker: c, attempts: 1 });
+    closers.push(() => q.dispose());
+    const results: unknown[] = [];
+    q.onResult((r) => void results.push(r));
+    q.enqueue(p.id, sf.source.id);
+    result = q.idle().then(() => results);
+  }
+  return { sf, original, result };
+}
+
+const pendingOf = async (kind: QueueKind, p: Project, sid: string) => {
+  const sf = await kit.repo.getSource(p.id, sid);
+  return (kind === "ocr" ? sf.pendingOcr : sf.pendingProxies) ?? [];
+};
+
+/** Every file under `.tmp` is empty (an empty file holding a worker folder's place until the worker says its job ended). */
+async function onlyEmptyInTmp(): Promise<boolean> {
+  for (const rel of await walkFiles(tmpDir())) if ((await stat(join(tmpDir(), rel))).size > 0) return false;
+  return true;
+}
+
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => (open = r));
+  return { open, opened };
+}
+
+describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy queues' own folders", () => {
+  for (const kind of ["ocr", "proxy"] as const) {
+    it(`${kind} (i): while its worker job runs: the queue's folder (and the job's) overwritten then removed; nothing readable under .tmp when the destruction returns; the entry dropped`, async () => {
+      const p = await makeProject(kit, GOVQ(false));
+      const worker = await heldWorker(writeAny, "ok");
+      const { c } = client(worker);
+      const { sf, original, result } = await queued(kind, p, c);
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      const [qdir] = await queueEntries(kind);
+      expect(qdir).toBeDefined();
+      // Content in the queue's own folder while the job runs (as a step of the queue may leave there).
+      await writeFile(join(tmpDir(), qdir!, "partial.bin"), `partial ${OUT_MARK}`);
+      const links = [];
+      for (const d of await workEntries()) links.push(...(await linksTo(join(tmpDir(), d))));
+      expect(links.some((l) => l.name === "partial.bin")).toBe(true);
+      kit.clock.now = DAY;
+      await destroyRaw(kit.repo, p.id, [original.id], "tester");
+      expect(await overwritten(links)).toEqual(links.map(() => true));
+      expect(await queueEntries(kind)).toEqual([]);
+      expect(heldTemp.has(qdir!)).toBe(false);
+      expect(await plainInTmp()).toEqual([]);
+      expect(await onlyEmptyInTmp()).toBe(true);
+      expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+      expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+      expect(worker.jobs[0]!.cancelAsks).toBe(1);
+      await c.tailsEnded();
+      expect(await walkFiles(tmpDir())).toEqual([]);
+    });
+
+    for (const encrypted of kind === "proxy" ? [false, true] : [false]) {
+      it(`${kind} (ii)${encrypted ? " ENCRYPTED" : ""}: after its worker job, before the store: the published files${encrypted ? " and the decrypted check copy" : ""} overwritten then removed; nothing under .tmp when the destruction returns`, async () => {
+        const p = await makeProject(kit, GOVQ(encrypted), encrypted);
+        const worker = await heldWorker(writeAny, "ok");
+        const { c } = client(worker);
+        const atStore = gate();
+        const go = gate();
+        queueSeams.beforeStore = async () => {
+          atStore.open();
+          await go.opened;
+        };
+        const { sf, original, result } = await queued(kind, p, c);
+        await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+        worker.jobs[0]!.released = true;
+        await atStore.opened;
+        const [qdir] = await queueEntries(kind);
+        const links = await linksTo(join(tmpDir(), qdir!));
+        expect(links.length).toBeGreaterThan(0);
+        if (encrypted) expect(links.map((l) => l.name)).toContain("check.jpg");
+        else expect((await plainInTmp([OUT_MARK])).length).toBeGreaterThan(0);
+        kit.clock.now = DAY;
+        const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
+        // The store goes on once the destruction has reached the item.
+        await until(() => heldTemp.has(qdir!));
+        go.open();
+        await destroying;
+        expect(await overwritten(links)).toEqual(links.map(() => true));
+        expect(await walkFiles(tmpDir())).toEqual([]);
+        expect(heldTemp.has(qdir!)).toBe(false);
+        expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+        expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+        expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toEqual([]);
+      });
+    }
+
+    it(`${kind} (iii): while its store waits in the write queue: the folder overwritten within the bound, before the change; nothing under .tmp when the destruction returns`, async () => {
+      const p = await makeProject(kit, GOVQ(false));
+      const worker = await heldWorker(writeAny, "ok");
+      const { c } = client(worker);
+      const atStore = gate();
+      queueSeams.beforeStore = async () => atStore.open();
+      const { sf, original, result } = await queued(kind, p, c);
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      // Another change holds the write queue: the store will wait behind it.
+      const turn = gate();
+      const held = writeQueueTurn(kit.repo)(() => turn.opened);
+      worker.jobs[0]!.released = true;
+      await atStore.opened;
+      const [qdir] = await queueEntries(kind);
+      const links = await linksTo(join(tmpDir(), qdir!));
+      expect(links.length).toBeGreaterThan(0);
+      let seen: boolean[] = [];
+      retentionSeams.betweenPlanAndChange = async () => {
+        // Before the change: the waiting item's folder is already overwritten.
+        seen = await overwritten(links);
+        turn.open();
+      };
+      kit.clock.now = DAY;
+      const t0 = Date.now();
+      await destroyRaw(kit.repo, p.id, [original.id], "tester");
+      expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS);
+      await held;
+      expect(seen).toEqual(links.map(() => true));
+      expect(await walkFiles(tmpDir())).toEqual([]);
+      expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+      expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+      expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toEqual([]);
+    });
+
+    it(`${kind}: with no destruction near it, the folder is removed plainly (not overwritten) and the result stored`, async () => {
+      const p = await makeProject(kit, GOVQ(false));
+      const worker = await heldWorker(writeAny, "ok");
+      const { c } = client(worker);
+      let links: Awaited<ReturnType<typeof linksTo>> = [];
+      queueSeams.beforeStore = async () => {
+        const [qdir] = await queueEntries(kind);
+        links = await linksTo(join(tmpDir(), qdir!));
+      };
+      const { sf, result } = await queued(kind, p, c);
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      worker.jobs[0]!.released = true;
+      expect(await result).toEqual([expect.objectContaining({ ok: true })]);
+      expect(links.length).toBeGreaterThan(0);
+      expect(await overwritten(links)).toEqual(links.map(() => false));
+      expect(await queueEntries(kind)).toEqual([]);
+      expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+      expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toHaveLength(1);
+    });
+  }
+
+  it("ocr: a destruction that FAILS after it reached the item: the entry stays pending (not failed) and runs again to its end", async () => {
+    const p = await makeProject(kit, GOVQ(false));
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const { sf, original, result } = await queued("ocr", p, c);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    retentionSeams.betweenPlanAndChange = async () => {
+      throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    retentionSeams.betweenPlanAndChange = undefined;
+    expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+    const left = await pendingOf("ocr", p, sf.source.id);
+    expect(left).toHaveLength(1);
+    expect(left[0]!.failed).toBeUndefined();
+    expect(await queueEntries("ocr")).toEqual([]);
+    const q = new OcrQueue({ repo: kit.repo, worker: c, attempts: 1 });
+    closers.push(() => q.dispose());
+    const again = q.resumePending(p.id);
+    await until(() => worker.jobs.length >= 2 && worker.jobs[worker.jobs.length - 1]!.polls > 0);
+    for (const j of worker.jobs) j.released = true;
+    const out = await again;
+    expect(out.some((r) => r.ok)).toBe(true);
+    expect(await pendingOf("ocr", p, sf.source.id)).toEqual([]);
+  });
+});
+
+describe("FR-834 (Ruling R882 B): a destruction during the publishing step", () => {
+  it("what the job already published when the destruction cut it is overwritten before it is removed", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const job = fileJob(original, "pdf.ocr");
+    const t = track(c, p, job);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const first = gate();
+    const go = gate();
+    let links: Awaited<ReturnType<typeof linksTo>> = [];
+    publishSeams.afterFile = async () => {
+      if (links.length) return;
+      links = await linksTo(join(job.output, ".."));
+      first.open();
+      await go.opened;
+    };
+    worker.jobs[0]!.released = true;
+    await first.opened;
+    expect(links.length).toBe(1);
+    const dir = (await workEntries())[0]!;
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    await until(() => heldTemp.has(dir));
+    go.open();
+    await destroying;
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await overwritten(links)).toEqual([true]);
+    expect(existsSync(join(job.output, "..", links[0]!.name))).toBe(false);
+    expect(await plainInTmp()).toEqual([]);
   });
 });

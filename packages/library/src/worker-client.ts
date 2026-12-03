@@ -1303,9 +1303,13 @@ async function publish(from: string, to: string, dataKey: { key: Uint8Array; key
       }
     }
     written.push(dest);
+    if (publishSeams.afterFile && process.env.NODE_ENV === "test") await publishSeams.afterFile(dest);
   }
   return written;
 }
+
+/** Test seam (NODE_ENV "test"): after each file a job publishes. */
+export const publishSeams: { afterFile?: (dest: string) => Promise<void> } = {};
 
 function rewritePaths(value: unknown, from: string, to: string): unknown {
   if (typeof value === "string") {

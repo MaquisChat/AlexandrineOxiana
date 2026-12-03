@@ -11,7 +11,7 @@
  * Leftovers of a crashed process are not in scope: the next start's sweep removes them.
  */
 import { randomUUID } from "node:crypto";
-import { renameSync, writeFileSync } from "node:fs";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { shredPath } from "./fs/shred.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
@@ -23,6 +23,11 @@ export interface JobInputRef {
   /** The input file's path (absolute); none for an input that is not a file (a capture's URL). */
   input?: string;
   inputAsset?: { sourceId: string; assetId: string };
+  /**
+   * A queue's own work folder (OCR, viewing copies), held for the item's whole span: a destruction that covers the item
+   * sets it aside at once, overwrites and removes it, and frees its name once the item has ended.
+   */
+  folder?: string;
 }
 
 interface RunningJob extends JobInputRef {
@@ -57,6 +62,12 @@ export interface JobHandle {
   onAfter(fn: (destroyed: boolean) => Promise<void> | void): void;
   /** The job's run has ended. */
   leave(): void;
+}
+
+/** Test seam (NODE_ENV "test"): an OCR or viewing-copy item after its worker job, before it stores the result. */
+export const queueSeams: { beforeStore?: (kind: "ocr" | "proxy") => Promise<void> } = {};
+export async function storeSeam(kind: "ocr" | "proxy"): Promise<void> {
+  if (queueSeams.beforeStore && process.env.NODE_ENV === "test") await queueSeams.beforeStore(kind);
 }
 
 const running = new Set<RunningJob>();
@@ -140,17 +151,35 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
       j.ended = d;
       d.ended.push(j);
       j.stop.abort();
+      if (j.folder !== undefined) j.aside = setAsideAndHold(j.folder);
       await within(j.done, boundMs);
       const aside = j.aside;
       j.aside = undefined;
-      if (aside === undefined) return;
-      // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
-      const inPlace = heldTemp.has(basename(aside));
       try {
-        await shredPath(aside);
+        if (aside === undefined) return;
+        // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
+        const inPlace = heldTemp.has(basename(aside));
+        try {
+          await shredPath(aside);
+        } finally {
+          if (inPlace) placeHolder(aside);
+          else activeTemp.delete(basename(aside));
+        }
       } finally {
-        if (inPlace) placeHolder(aside);
-        else activeTemp.delete(basename(aside));
+        // A queue's folder: its empty file is removed and its name freed once the item has ended (nothing writes there after).
+        const folder = j.folder;
+        if (folder !== undefined) {
+          const free = () => {
+            try {
+              rmSync(folder, { force: true });
+            } catch {
+              // not the empty file (taken again meanwhile): left to the next sweep
+            }
+            heldTemp.delete(basename(folder));
+          };
+          if (j.left) free();
+          else void j.done.then(free);
+        }
       }
     }),
   );

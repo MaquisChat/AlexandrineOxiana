@@ -30,6 +30,7 @@ import { PolicyDeniedError, ProxyRecordRefusedError, isLockedRefusal } from "../
 import { addProxyAsset, currentProjectLocationMode, editPendingProxies, projectDataKey, repoLibrary, type Repo } from "../repo/repo.js";
 import { isClosed, outsideClosingScope, type Library } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
+import { enterJob, storeSeam } from "../destroy-jobs.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
 import type { LocationMode } from "./common.js";
 import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./resolve.js";
@@ -316,6 +317,9 @@ export class ProxyQueue {
     const ext = job.type === "image.proxy" ? "jpg" : "mp4";
     const name = `worker-proxy-${randomUUID()}`;
     const work = join(root, ".tmp", name);
+    // FR-834 (R882 A): the item and its folder are covered by a destruction of its file for the item's whole span.
+    const held = enterJob({ root, projectId, inputAsset: { sourceId, assetId: asset.id }, folder: work });
+    if (!held) return { ...base, ok: false, code: "PENDING" };
     activeTemp.add(name);
     try {
       await fsp.mkdir(work, { recursive: true, mode: 0o700 });
@@ -345,6 +349,7 @@ export class ProxyQueue {
         this.debug?.(`viewing proxy discarded: ${verdict.reason}`);
         return await this.fail(projectId, sourceId, job, "LOCATION_MISMATCH", attempts);
       }
+      await storeSeam("proxy");
       const added = await addProxyAsset(
         this.repo,
         projectId,
@@ -372,7 +377,8 @@ export class ProxyQueue {
     } catch (err) {
       // No worker reachable, or the project locked (also while its check was read, R386 a): the job stays pending.
       // Only a lock (R435 d): a check sealed under another key id is damage, and the job fails.
-      if (err instanceof WorkerUnavailableError || isLockedRefusal(err)) return { ...base, ok: false, code: "PENDING" };
+      // FR-834: a destruction of its file ended it: pending (dropped by the destruction's change if it went through).
+      if (held.signal.aborted || err instanceof WorkerUnavailableError || isLockedRefusal(err)) return { ...base, ok: false, code: "PENDING" };
       if (err instanceof ProxyRecordRefusedError) {
         // RULE_CHANGED: stays pending and is made again under the stricter rule; ALREADY_RECORDED: another run did it.
         if (err.code === "ORIGINAL_GONE") await editPendingProxies(this.repo, projectId, sourceId, (list) => list.filter((j) => j.id !== job.id)).catch(() => {});
@@ -383,8 +389,10 @@ export class ProxyQueue {
       this.debug?.(`viewing proxy failed: ${err instanceof Error ? err.name : "error"}`);
       return await this.fail(projectId, sourceId, job, "FAILED", attempts);
     } finally {
-      await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+      // FR-834: a folder a destruction set aside is the destruction's to overwrite and remove; otherwise removed as ever.
+      if (!held.signal.aborted) await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
       activeTemp.delete(name);
+      held.leave();
     }
   }
 }

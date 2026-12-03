@@ -16,6 +16,7 @@ import { isClosed, type Library } from "../library.js";
 import { DestroyedParentError, MissingParentError, PolicyDeniedError, ProjectLockedError, ProxyRecordRefusedError } from "../repo/errors.js";
 import { addOcrAsset, editPendingOcr, editPendingOcrMany, repoLibrary, type Repo } from "../repo/repo.js";
 import { activeTemp } from "../tmp-registry.js";
+import { enterJob, storeSeam } from "../destroy-jobs.js";
 import { WorkerJobError, WorkerUnavailableError, type WorkerClient } from "../worker-client.js";
 
 export const OCR_ATTEMPTS = 3;
@@ -238,6 +239,9 @@ export class OcrQueue {
     const input = asset.linked ? asset.linked.absolutePath : join(root, ...asset.path.split("/"));
     const name = `worker-ocr-${randomUUID()}`;
     const work = join(root, ".tmp", name);
+    // FR-834 (R882 A): the item and its folder are covered by a destruction of its file for the item's whole span.
+    const held = enterJob({ root, projectId, inputAsset: { sourceId, assetId: asset.id }, folder: work });
+    if (!held) return { ...base, ok: false, code: "PENDING" };
     activeTemp.add(name);
     try {
       await fsp.mkdir(work, { recursive: true, mode: 0o700 });
@@ -253,6 +257,7 @@ export class OcrQueue {
       });
       const text = r.files.find((f) => /\.txt(\.enc)?$/i.test(f));
       if (!text) return { ...base, ok: false, code: "NO_TEXT" };
+      await storeSeam("ocr");
       const added = await addOcrAsset(
         this.repo,
         projectId,
@@ -277,7 +282,8 @@ export class OcrQueue {
       );
       return { ...base, ok: true, assetId: added.id };
     } catch (err) {
-      if (err instanceof WorkerUnavailableError || err instanceof ProjectLockedError) return { ...base, ok: false, code: "PENDING" };
+      // A destruction of its file ended it: pending (dropped by the destruction's change if it went through).
+      if (held.signal.aborted || err instanceof WorkerUnavailableError || err instanceof ProjectLockedError) return { ...base, ok: false, code: "PENDING" };
       if (err instanceof ProxyRecordRefusedError) return { ...base, ok: false, code: err.code };
       if (err instanceof MissingParentError || err instanceof DestroyedParentError) return { ...base, ok: false, code: "ORIGINAL_GONE" };
       if (err instanceof PolicyDeniedError) return { ...base, ok: false, code: "POLICY_DENIED" };
@@ -285,8 +291,10 @@ export class OcrQueue {
       this.debug?.(`OCR failed: ${err instanceof Error ? err.name : "error"}`);
       return { ...base, ok: false, code: "FAILED" };
     } finally {
-      await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+      // FR-834: a folder a destruction set aside is the destruction's to overwrite and remove; otherwise removed as ever.
+      if (!held.signal.aborted) await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
       activeTemp.delete(name);
+      held.leave();
     }
   }
 }
