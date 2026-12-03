@@ -116,8 +116,10 @@ describe("R880 1: a destruction ends the pass it overtakes and waits for its fil
         });
         await Promise.race([pending, abortedOf(signal)]); // the pass, busy, sees its signal at its next check
       };
-      const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true, rebuild: at === "beforeComplete" ? { beforeComplete: seam } : { beforeRename: seam } });
+      const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true, rebuild: at === "beforeComplete" ? { beforeComplete: seam } : { beforeRename: seam } })
+        .catch((e: Error) => `rejected: ${e.message}`);
       await pending;
+      expect(r).toMatchObject({ errors: [] }); // resolved: the overtaken pass ended as overtaken, not as a close
       expect(kit.repo.indexErrors).toEqual([]);
       expect(atReturn).toEqual([]);
       expect(passes).toBe(2);
@@ -339,9 +341,9 @@ describe("R880 2 (m3): a rebuild's start leaves the files of passes running in t
             }).catch((e: Error) => e.message);
           },
         },
-      });
+      }).catch((e: Error) => `rejected: ${e.message}`);
       expect(second).toBe("the second pass stops here");
-      expect(r?.errors).toEqual([]);
+      expect(r).toMatchObject({ errors: [] }); // the first pass completed: its file was not overwritten under it
       expect(found("harbour")).toContain(list[0]!.source.id);
       expect(passFiles()).toEqual([]);
     } finally {
