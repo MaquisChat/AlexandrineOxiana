@@ -210,8 +210,9 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
       j.stop.abort();
       if (j.folder !== undefined) j.aside = setAsideAndHold(j.folder);
       await within(j.done, boundMs);
-      // A worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment later): its
-      // end is waited for (at most one more bound). A queue item, or a job in its publishing or finish step, is not.
+      // R892 1: a worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment
+      // later): its end is waited for, at most one more bound IN ALL (the hits wait together, each from the same first
+      // bound, not one after another). A queue item, or a job in its publishing or finish step, is not waited for here.
       if (!j.left && j.folder === undefined && !j.busy) await within(j.done, boundMs);
       if (j.left) await destroyAside(j);
       else void j.done.then(() => destroyAside(j)).catch(() => {});

@@ -29,7 +29,7 @@ import { editPendingProxies, projectDataKey, writeQueueTurn } from "./repo/repo.
 import { destroyRaw, retentionSeams } from "./retention.js";
 import { heldTemp } from "./tmp-registry.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
-import { publishSeams, JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, type JobResult, type WorkerJob } from "./worker-client.js";
+import { cutSeams, publishSeams, JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, type JobResult, type WorkerJob } from "./worker-client.js";
 
 const hooks = vi.hoisted(() => ({
   /** `renameSync` fails with EPERM for a source path this matches. */
@@ -96,6 +96,7 @@ afterEach(async () => {
   retentionSeams.betweenPlanAndChange = undefined;
   queueSeams.beforeStore = undefined;
   publishSeams.afterFile = undefined;
+  cutSeams.afterDeadline = undefined;
   hooks.renameFails = undefined;
   hooks.ocrStore = undefined;
   hooks.beforeClaim = undefined;
@@ -819,5 +820,103 @@ describe("FR-834 (R891 3): the order after a success, the one bound for queue it
     expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
     await until(() => !heldTemp.has(qdir!));
     expect(await entries(PREFIX.ocr)).toEqual([]);
+  });
+});
+
+// ---------- Ruling R892: the wait for a job that ends at its own deadline ----------
+
+/** `n` jobs on the original, each polling a worker that never confirms a cancel; their folders and hard links to their files. */
+async function pollingJobs(p: Project, original: Asset, n: number) {
+  const worker = await heldWorker(writeAny, "never");
+  const { c } = client(worker);
+  const runs = Array.from({ length: n }, () =>
+    track(c, p, { type: "pdf.ocr", input: abs(original.path), inputEncrypted: false, output: join(tmpDir(), `out-${randomUUID()}`, "ocr.pdf"), params: {} }),
+  );
+  await until(() => worker.jobs.length === n && worker.jobs.every((j) => j.polls > 0));
+  const dirs = await entries("worker-");
+  expect(dirs).toHaveLength(n);
+  const links = [];
+  for (const d of dirs) links.push(...(await linksTo(join(tmpDir(), d))));
+  expect(links.length).toBe(2 * n);
+  /** Each job's folder set aside (`worker-<id>-<uuid>`) is gone; only the empty files holding their places are left. */
+  const asideGone = async () => (await entries("worker-")).every((e) => dirs.includes(e));
+  return { runs, links, asideGone };
+}
+
+const race = <T>(p: Promise<T>, ms: number) => Promise.race([p.then(() => "returned" as const, () => "returned" as const), new Promise<"still waiting">((r) => setTimeout(() => r("still waiting"), ms))]);
+
+describe("FR-834 (R892 1): before its change, a destruction waits for a job outside its folder-reading steps that ends at its own deadline, one more bound in all", () => {
+  it("A. a FAILED destruction, three polling jobs each ending 300 ms after the destruction's first timer: when destroyRaw has returned every job has settled and its folder is overwritten and gone; it took bound + 300 ms, not more", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const { runs, links, asideGone } = await pollingJobs(p, original, 3);
+    cutSeams.afterDeadline = () => new Promise((r) => setTimeout(r, 300));
+    retentionSeams.betweenPlanAndChange = async () => {
+      throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    const took = Date.now() - t0;
+    expect(runs.map((r) => r.settled())).toEqual([true, true, true]);
+    expect(await overwritten(links)).toEqual(links.map(() => true));
+    expect(await asideGone()).toBe(true);
+    expect(took).toBeGreaterThanOrEqual(B + 250);
+    expect(took).toBeLessThan(2 * B);
+    for (const r of runs) expect(await r.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await plainInTmp()).toEqual([]);
+  });
+
+  it("B1. three such jobs that do NOT end, a SUCCESSFUL destruction: it returns within three bounds plus a margin (one bound, one more for the jobs' own end, one more after the change), and their folders are overwritten and gone", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const { runs, links, asideGone } = await pollingJobs(p, original, 3);
+    const hold = gate();
+    releases.push(() => hold.open());
+    cutSeams.afterDeadline = () => hold.opened;
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    const outcome = await race(destroyRaw(kit.repo, p.id, [original.id], "tester"), 4 * B + 2_000);
+    const took = Date.now() - t0;
+    expect(outcome).toBe("returned");
+    expect(took).toBeGreaterThanOrEqual(3 * B - 50);
+    expect(took).toBeLessThan(3 * B + 1_000);
+    expect(runs.some((r) => r.settled())).toBe(false);
+    expect(await overwritten(links)).toEqual(links.map(() => true));
+    expect(await asideGone()).toBe(true);
+    expect(await plainInTmp()).toEqual([]);
+    hold.open();
+    for (const r of runs) expect(await r.run).toBeInstanceOf(JobEndedByDestructionError);
+  });
+
+  it("B2. such a job that does NOT end, a FAILED destruction: it returns within two bounds plus a margin; the folder is not overwritten under the job, and is once it ends", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const { runs, links, asideGone } = await pollingJobs(p, original, 1);
+    const hold = gate();
+    releases.push(() => hold.open());
+    cutSeams.afterDeadline = () => hold.opened;
+    retentionSeams.betweenPlanAndChange = async () => {
+      throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    const done = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    done.catch(() => {});
+    const outcome = await race(done, 3 * B + 2_000);
+    const took = Date.now() - t0;
+    expect(outcome).toBe("returned");
+    await expect(done).rejects.toThrow("refused for the test");
+    expect(took).toBeGreaterThanOrEqual(2 * B - 50);
+    expect(took).toBeLessThan(2 * B + 1_000);
+    expect(runs[0]!.settled()).toBe(false);
+    expect(await intact(links)).toEqual(links.map(() => true));
+    hold.open();
+    expect(await runs[0]!.run).toBeInstanceOf(JobEndedByDestructionError);
+    await until(async () => (await overwritten(links)).every(Boolean) && (await asideGone()));
+    expect(await plainInTmp()).toEqual([]);
   });
 });

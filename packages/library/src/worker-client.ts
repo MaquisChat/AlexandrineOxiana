@@ -1045,6 +1045,7 @@ export class WorkerClient {
       }
       if (left() > 0) await new Promise((r) => setTimeout(r, Math.min(this.pollMs, Math.max(0, left()))));
     }
+    if (cut.by === "destroy" && cutSeams.afterDeadline && process.env.NODE_ENV === "test") await cutSeams.afterDeadline();
   }
 
   /**
@@ -1319,6 +1320,9 @@ async function publish(from: string, to: string, dataKey: { key: Uint8Array; key
   }
   return written;
 }
+
+/** Test seam (NODE_ENV "test"): a job a destruction cut, its worker not having confirmed, after its own deadline, before it ends. */
+export const cutSeams: { afterDeadline?: () => Promise<void> } = {};
 
 /** Test seam (NODE_ENV "test"): after each file a job publishes. */
 export const publishSeams: { afterFile?: (dest: string) => Promise<void> } = {};
