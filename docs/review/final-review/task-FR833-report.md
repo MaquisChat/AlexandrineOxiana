@@ -140,3 +140,119 @@ How the repair test built the faulty state: by **writing the row the old code le
 - Service: `src/fieldwork-governance.test.ts` 31 passed; `src/server.test.ts` 167 passed, 2 failed (the known citation tests that need `pnpm fetch-csl`), 1 skipped.
 - `pnpm --filter @ao/library typecheck`: clean. `pnpm --filter @ao/library-service typecheck`: clean.
 - `git status --short`: empty. The scratch files I made (`dt.bak`, `mutate.py`) are in my own session scratchpad, not in a shared folder.
+
+## Follow-up (Ruling R868)
+
+Commits: 1c0c783 (the library), ea6c0b0 (the service), dd655a5 (a test only). Head **dd655a5**; not pushed; `git status --short` is empty.
+
+### 1. The checkpoint
+
+**a. After a destruction's re-index.** A new optional `IndexSink.checkpointLog()` (repo/state.ts:52) empties the index's log. Sinks without a database simply do not have it.
+- `createIndexSink` implements it at sink.ts:187. It uses `checkpointTruncateRetrying` (db.ts:118): TRUNCATE, at most 3 tries 200 ms apart. It never throws; when it fails, the checkpoint is owed.
+- The wait between tries can be injected through `createIndexSink(..., { sleep })` (sink.ts:132); by default it is a timer.
+- destroy.ts:140–144 adds one last index hook after the per-source re-index. The hook runs the test seam `maybeCrash("before-index-checkpoint")` (a new CrashPoint, seams.ts:15; inert unless a test sets `seams.crashAt`, like its neighbours), then calls `sink.checkpointLog?.()`.
+
+**b. At close and at open.**
+- Close: `IndexHandle.close()` (db.ts:61) makes a TRUNCATE checkpoint before it closes the connection. The service's library close reaches it through `s.index?.close()` (state.ts:1753).
+- Open: every writable open, `openIndexAt` (db.ts:97–103), makes one TRUNCATE checkpoint after the migrations and before the index is used. This also covers `IndexHandle` construction and reopen, `openIndexChecked`, and a rebuild's new file.
+- If the checkpoint is busy or fails, at the open or at the close, the error is caught and nothing more happens: the open goes on, and the next close or open tries again.
+
+**c. Tests** (in destroyed-text.test.ts). Each failed before the fix (run on 364529c):
+- The raw-bytes test no longer makes a checkpoint itself (and makes none before the destruction either). Right after `destroyRaw` returns, the Latin word, the CJK word and its bigrams are in no byte of the three files. It failed on 364529c.
+- "Busy once": a reader holds a read transaction and ends it during the first wait. The destruction succeeds, `indexErrors` is empty, there was one wait of 200 ms, and the bytes are gone at once.
+- "Busy throughout": the destruction succeeds and is certified, `indexErrors` is empty, and there were waits of [200, 200] (three tries). The words are still in the bytes (the checkpoint is owed). After the reader ends its transaction (its connection stays open, so ours is not the last close), `handle.close()` removes them.
+- A crash between the destruction and its checkpoint (the seam):
+  - the db and -wal files are put back exactly as the "dead" process left them, and the words are in them;
+  - after `openIndexChecked`, the words are in no byte.
+
+### 2. The flipped test
+Kept as renamed. The ruling confirms it.
+
+### 3. The index's kept-aside copies
+
+**Can a rebuild run during a destruction in the service? Yes.**
+- The destroy route only calls `requireWritable()` (state.ts:988); `destroyRaw` holds only that project's maintenance hold.
+- The rebuild runs in the background through `startIndexRebuild` (state.ts:1166), and nothing blocks the two from overlapping.
+
+**How a running rebuild's file is told apart.** `rebuildOnce` registers its new file in a process-wide set, `RUNNING_REBUILDS` (rebuild.ts:55), at :150, and removes it in a `finally` at :217. `shredIndexCopies` (rebuild.ts:63) skips any `library.sqlite.rebuild-*` file whose base name (without -wal, -shm or -journal) is in the set.
+
+**What shredIndexCopies does.** It overwrites and removes (`shredPath`) every `library.sqlite.corrupt-*` file and every unowned `library.sqlite.rebuild-*` file. destroy.ts:172 calls it after the change has committed, for every destruction. The certificate and the audit entry are unchanged.
+
+**What the index holds when the running rebuild finishes.**
+- The pass that was running read the sources before the destruction, so its new file holds the destroyed text.
+- That file still becomes `library.sqlite` when the pass ends.
+- `rebuildIndexIfNeeded` then finds the index stale (the destruction's change is newer than the stamps of that pass) and builds again. The second file replaces the first, so the words are neither found nor in the bytes.
+- The test shows this with a destruction made inside `beforeComplete`.
+
+**A removal that fails** is caught and **left unrecorded**. Nothing existing fits:
+- `repo.indexErrors` would make Find and acquire report the index as "needs-rebuild" (state.ts:1997);
+- `integrityWarnings` would need a new kind and a new sentence.
+
+The file is tried again at the next destruction (and a rebuild leftover is also removed at the next rebuild).
+
+**Tests**, each failed before the fix:
+- With and without derived files:
+  - the corrupt copy and the rebuild leftover (with its -wal) are gone, and none of the remaining `library.sqlite*` files holds the word;
+  - a hard link to the corrupt copy, kept outside the library, now reads as zeros, which proves an overwrite rather than a plain removal;
+  - the neighbours are untouched: `library.sqlite.backup`, `notes-library.sqlite.corrupt-x`, every other name in the library root, and the live `library.sqlite`, `-wal` and `-shm`.
+- A rebuild running during the destruction keeps its own file, finishes, builds again, and the index holds no destroyed word.
+
+### 4. The sentences during the one-time rebuild
+Today's code showed a sentence for this mark.
+- `search()` returned `incomplete: true` for any mark (search.ts:159 on the base). Together with the "rebuilding" state, the UI then showed "The search index is being rebuilt: annotations become searchable when it finishes." (SourceTable.tsx:71–74).
+- A failed rebuild at open also showed the existing failure sentence (state.ts, the catch of `rebuildIndex`).
+
+Fixed:
+- search.ts:164: the `destroyed-text` mark is not "incomplete". Other marks (annotations, missing, unreadable, stale, forced) behave as before.
+- `indexIsPartial` never counted this mark as partial.
+- state.ts:1148–1156: the rebuild that an open starts (`atOpen`, passed only from state.ts:1096) fails silently when the mark is still `destroyed-text`. The status is cleared, no event is sent, the failure goes to the log through `errorLogFields` (log-fields.test.ts passes), and the mark stays. A rebuild the person asked for still reports its failure.
+- No sentence was changed or added.
+
+Tests:
+- Engine (destroyed-text.test.ts): with the `destroyed-text` mark, search has no `incomplete`; with `annotations`, it has, as before. Neither is partial.
+- Service (open-library.test.ts): during and after the rebuild, the open status is `{state:"rebuilding",done:0,total:0}` (no partial), search works and has no `incomplete`. It failed with search.ts at 364529c.
+- Service: a failed rebuild at open leaves no status and no `ok:false` event; the mark stays, and the next open rebuilds and clears it. It failed before the state.ts change.
+- The existing annotations-mark test (R161) still passes: incomplete while rebuilding.
+
+### 5. lock-mid-read
+Only its two index rows were run: `rebuildIndex — index/rebuild.ts:83` and `indexUnlockedProject — index/sink.ts:18`. Both passed.
+
+### Mutations (each alone, restored with `git checkout -- <file>`)
+
+| # | Mutation | Caught by |
+|---|---|---|
+| F1 | PASSIVE checkpoint instead of TRUNCATE | raw bytes; busy once; busy throughout |
+| F2 | no retry (one try) | busy once; busy throughout |
+| F3 | no checkpoint at open | crash test |
+| F4 | no checkpoint at close | busy throughout |
+| F5 | a busy checkpoint fails the destruction (throws) | busy throughout (`indexErrors` not empty) |
+| F6 | plain removal instead of overwrite | both kept-aside tests (the hard link is not zeros) |
+| F7 | kept-aside copies removed only with derived files | the "without" test |
+| F8 | every `library.sqlite.*` removed (the `.backup` neighbour) | both kept-aside tests |
+| F9 | the live `library.sqlite-wal` removed too | 4 tests |
+| F10 | the running rebuild's own file not spared | the running-rebuild test |
+| F11 | `destroyed-text` counted as incomplete again | engine mark test |
+| F12 | failure at open not silent | service failure test |
+| F13 | the destruction makes no checkpoint | 4 tests |
+
+### Runs (each alone, in the foreground, `nice -n 10`, each under ten minutes)
+
+| Run | Result |
+|---|---|
+| `src/index/destroyed-text.test.ts`, three times | 23/23 each time (9.5 s, 9.4 s, 9.4 s): steady |
+| `src/index/index.test.ts` | 60 passed |
+| `src/index/rebuild-interrupted.test.ts` | 13 passed |
+| `src/retention.test.ts` | 23 passed |
+| `src/retention-closing.test.ts` | 10 passed |
+| lock-mid-read, index rows only | 2 passed |
+| Service `src/fieldwork-governance.test.ts` | 31 passed |
+| Service `src/open-library.test.ts` | 28 passed |
+| Service `src/log-fields.test.ts` | 13 passed |
+| `pnpm --filter @ao/library typecheck` | exit 0 |
+| `pnpm --filter @ao/library-service typecheck` | exit 0 |
+
+### For a further ruling
+- A failed overwrite of a kept-aside copy is unrecorded (see 3).
+- `RUNNING_REBUILDS` covers rebuilds in this process only. A rebuild in another process (for example, the CLI's rebuild-index on a library the app has open) is not protected, but the library lock should prevent that case.
+- `IndexHandle.close()` now always makes a TRUNCATE checkpoint. If another connection is reading, this can wait up to the connection's 1 s busy timeout.
+- While the index is rebuilt for this mark, the library state still says `{state:"rebuilding"}`. Any interface indicator other than the two sentences (for example, a status line) was not examined.
