@@ -606,12 +606,27 @@ export class WorkerClient {
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       if (lockedNow()) await this.cancelForLock(id, projectId);
       cut.posted = true;
-      const { id: workerId } = await this.request<{ id: string }>("POST", "/jobs", {
-        type: job.type,
-        input,
-        output: workerOutput,
-        params: job.params ?? {},
-      });
+      // FR-825: a lock while the job is being sent waits for the worker's answer (its id, to cancel it) at most until
+      // the bound; then the job ends (cancelled-locked, below), the worker's answer or not.
+      const sendStop = new AbortController();
+      let sendTimer: ReturnType<typeof setTimeout> | undefined;
+      const onLockWhileSending = () => {
+        sendTimer = setTimeout(() => sendStop.abort(), Math.max(0, (cut.at || Date.now()) + LOCK_CANCEL_BOUND_MS - Date.now()));
+      };
+      if (lockStop?.aborted) onLockWhileSending();
+      else lockStop?.addEventListener("abort", onLockWhileSending, { once: true });
+      let workerId: string;
+      try {
+        ({ id: workerId } = await this.request<{ id: string }>(
+          "POST",
+          "/jobs",
+          { type: job.type, input, output: workerOutput, params: job.params ?? {} },
+          lockStop ? sendStop.signal : undefined,
+        ));
+      } finally {
+        lockStop?.removeEventListener("abort", onLockWhileSending);
+        clearTimeout(sendTimer);
+      }
       if (lockedNow()) {
         await this.endForLock(workerId, cut);
         await this.cancelForLock(id, projectId);

@@ -409,6 +409,23 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await plainFiles()).toEqual([]);
   });
 
+  it("3b. a lock while the job is being sent and a worker that never answers it: submit ends within the bound; nothing plain", async () => {
+    const { pid, input } = await encryptedInput();
+    let t0 = 0;
+    const worker = await heldWorker(async (job) => {
+      await writeTranscript(job);
+      t0 = Date.now();
+      await repo.lockProject(pid); // the lock lands while the worker takes the job ...
+      await new Promise(() => {}); // ... and it never answers
+    });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const err = await client.submit(pid, { type: "audio.transcribe", input, inputEncrypted: true, output: join(files, "out", "transcript"), params: {}, finish: async () => {} }).catch((e: unknown) => e);
+    const took = Date.now() - t0;
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 10_000);
+    expect(await plainFiles()).toEqual([]);
+  });
+
   it("4. a worker that goes on writing into its out path after the cancel: nothing readable under the library's folder afterwards, also after the job's finally", async () => {
     const { pid, input } = await encryptedInput();
     const worker = await heldWorker(writeTranscript, "writeAfter");
