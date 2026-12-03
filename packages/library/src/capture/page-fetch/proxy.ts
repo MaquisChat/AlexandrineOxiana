@@ -97,12 +97,18 @@ function shield<A extends unknown[]>(fail: () => void, fn: (...a: A) => unknown)
   };
 }
 
+/** Whether an upstream answer's status may be passed on: 100 to 999 (anything else gets the fixed 502). */
+function passable(status: number): boolean {
+  return Number.isInteger(status) && status >= 100 && status <= 999;
+}
+
 /**
- * Whether an upstream answer's status and reason phrase may be passed on: a status from 100 to 999 and a reason of
- * tab, space and visible ASCII only (anything else gets the fixed 502; Node's own check would throw on some).
+ * The reason phrase the proxy writes for a status: Node's own for it, or empty when Node has none (both are plain
+ * ASCII, so `writeHead` cannot refuse them). The upstream's phrase is never passed on, and no answer is refused for
+ * it (R858).
  */
-function passable(status: number, reason: string): boolean {
-  return Number.isInteger(status) && status >= 100 && status <= 999 && /^[\t\x20-\x7e]*$/u.test(reason);
+function phraseOf(status: number): string {
+  return http.STATUS_CODES[status] ?? "";
 }
 
 /** Raw header pairs without `Proxy-Authenticate`: an origin never asks the browser for the proxy's credentials. */
@@ -485,13 +491,12 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
                 return;
               }
               const status = upRes.statusCode ?? 0;
-              const reason = upRes.statusMessage ?? "";
-              // A status or a reason phrase that cannot be passed on, and an origin asking for proxy credentials.
-              if (!passable(status, reason) || status === 407) {
+              // A status that cannot be passed on, and an origin asking for proxy credentials.
+              if (!passable(status) || status === 407) {
                 x.fail();
                 return;
               }
-              res.writeHead(status, reason, withoutProxyAuthenticate(upRes.rawHeaders));
+              res.writeHead(status, phraseOf(status), withoutProxyAuthenticate(upRes.rawHeaders));
               upRes.pipe(res);
             }));
             // The body is counted as it is passed on (a "data" listener before the pipe would drop it).
@@ -552,12 +557,11 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
               x.fail();
             }));
             out.on("upgrade", shield(x.fail, (upRes: http.IncomingMessage, upSocket: net.Socket, upHead: Buffer) => {
-              const reason = upRes.statusMessage ?? "";
-              if (closed || client.destroyed || upSocket !== up || !passable(101, reason)) {
+              if (closed || client.destroyed || upSocket !== up) {
                 x.fail();
                 return;
               }
-              let text = `HTTP/1.1 101 ${reason}\r\n`;
+              let text = `HTTP/1.1 101 ${phraseOf(101)}\r\n`;
               for (const [name, value] of pairsOf(withoutProxyAuthenticate(upRes.rawHeaders))) {
                 if (!HEADER_NAME.test(name) || /[\r\n\0]/u.test(value)) {
                   x.fail();

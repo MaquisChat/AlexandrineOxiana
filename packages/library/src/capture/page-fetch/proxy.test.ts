@@ -666,7 +666,7 @@ describe("what the proxy serves and passes on", () => {
     ]);
     expect(JSON.parse(answer.split("\r\n\r\n")[1]!).body).toBe(body);
     const head = answer.split("\r\n\r\n")[0]!.split("\r\n");
-    expect(head[0]).toBe("HTTP/1.1 200 Fine");
+    expect(head[0]).toBe("HTTP/1.1 200 OK"); // the proxy's own phrase, never the upstream's "Fine" (R858)
     expect(head.slice(1, 6)).toEqual(["X-Custom: a", "Set-Cookie: one=1", "Set-Cookie: two=2", "x-MiXeD: v", expect.stringMatching(/^Content-Length: \d+$/)]);
     expect(head.some((h) => /^date:/i.test(h))).toBe(false);
   });
@@ -1088,7 +1088,7 @@ async function inProduction<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 describe("a stranger's answer cannot make the proxy throw (C1)", () => {
-  it("an answer whose status or reason phrase cannot be passed on gets the fixed 502; nothing is thrown or rejected; a good request is served afterwards", async () => {
+  it("an answer whose status cannot be passed on gets the fixed 502, one with an odd reason phrase gets the proxy's own phrase; nothing is thrown or rejected", async () => {
     const faults = processFaults();
     const answers: Record<string, string> = {
       "/099": "HTTP/1.1 099 x\r\nContent-Length: 0\r\n\r\n",
@@ -1103,12 +1103,20 @@ describe("a stranger's answer cannot make the proxy throw (C1)", () => {
     const up = await rawUpstream((path) => answers[path] ?? "");
     const r = table({ "site.example": ["127.0.0.1"] });
     const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
-    for (const path of ["/099", "/000", "/ctl", "/del", "/latin", "/trailer"]) {
+    for (const path of ["/099", "/000", "/trailer"]) {
       expect(await get(p, `http://site.example:${up.port}${path}`), path).toBe(FIXED_502);
     }
-    const good = await get(p, `http://site.example:${up.port}/good`);
-    expect(good.split("\r\n")[0]).toBe("HTTP/1.1 200 Fine");
-    expect(good.endsWith("\r\n\r\nhi")).toBe(true);
+    // The upstream's reason phrase is never passed on, and no answer is refused for it (R858): the proxy writes the
+    // standard phrase for the status, and the headers and body arrive intact.
+    for (const path of ["/ctl", "/del", "/latin", "/good"]) {
+      const answer = await get(p, `http://site.example:${up.port}${path}`);
+      const [head, body] = answer.split("\r\n\r\n") as [string, string];
+      const lines = head.split("\r\n");
+      expect(lines[0], path).toBe("HTTP/1.1 200 OK");
+      expect(lines, path).toContain("Content-Length: 2");
+      expect(body, path).toBe("hi");
+      expect(lines[0], path).not.toMatch(/[\x01\x7f\xe9]|Fine/u);
+    }
     await new Promise((res) => setImmediate(res));
     expect(faults).toEqual([]);
   });
