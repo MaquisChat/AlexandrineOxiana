@@ -672,6 +672,51 @@
           ],
           "from": "part 22",
           "minutes": 5
+        },
+        {
+          "id": "more-17",
+          "title": "Capture one real Instagram post",
+          "why": "Only a real post from the real Instagram shows whether capturing works with your sign-in.",
+          "steps": [
+            "If the post is a picture post, first install the picture tool: on the library screen click \"Optional tools\", find \"Image downloader\" and press \"Install Image downloader\". Wait until it says it is installed.",
+            "In the library select your test project, then click \"Capture from the web\".",
+            "Under \"Capture links\", paste the address of one public Instagram post or reel into \"Links, one per line\".",
+            "Under \"Options for links and profiles\", tick \"Use my browser session\" and choose the browser in \"Browser\". You must be signed in to Instagram in that browser.",
+            "If a box asks \"Use your browser session?\", read it and press \"I understand, use my browser session\".",
+            "Press \"Capture links\".",
+            "Go back to the library and wait until the post appears among the project's sources."
+          ],
+          "expect": "The post appears in the project with its picture or pictures, or its video, the first line of its caption as the title, and the author's name. A video plays inside the app.",
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
+          "from": "the Instagram question of 3 December",
+          "minutes": 8
+        },
+        {
+          "id": "more-18",
+          "title": "Capture a small Instagram profile",
+          "why": "Scheduled checks, the next thing to be built, repeat exactly this capture.",
+          "steps": [
+            "Click \"Capture from the web\" and scroll to \"Capture profile\".",
+            "Paste the address of a small public Instagram profile (fewer than about 30 posts) into \"Profile, channel or playlist link\".",
+            "Type a small number, for example 10, into \"Maximum number of items\".",
+            "Under \"Options for links and profiles\", tick \"Use my browser session\" and choose your browser, as in the previous check.",
+            "Press \"Capture profile\", read the estimate, then press \"Start\".",
+            "Watch the progress line on the library screen until it finishes, then read the line for this capture (it says how many posts were downloaded)."
+          ],
+          "expect": "The posts appear as sources. The run ends by itself without an error. If Instagram asks the app to slow down, the app says so and waits, then goes on, or pauses and shows a \"Resume downloads\" button.",
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
+          "from": "the Instagram question of 3 December",
+          "minutes": 12
         }
       ]
     }
