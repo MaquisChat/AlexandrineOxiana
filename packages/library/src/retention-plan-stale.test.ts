@@ -318,11 +318,15 @@ describe("FR-832: a derived file stored between the plan and the change", () => 
     const sf = await rawSource(p);
     const original = sf.assets[0]!;
     let late: Asset | undefined;
+    const attempts: number[] = [];
     retentionSeams.betweenPlanAndChange = async ({ attempt }) => {
+      attempts.push(attempt);
       if (attempt === 0) late = await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", "late words");
       else throw new SimulatedCrash("the process died between the attempts");
     };
     await expect(destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true })).rejects.toBeInstanceOf(SimulatedCrash);
+    // Only the stale plan is tried again; any other failure goes out as it is.
+    expect(attempts).toEqual([0, 1]);
     retentionSeams.betweenPlanAndChange = undefined;
     // The stale attempt rolled back and removed its marker before the next one began.
     expect((await readdir(join(kit.lib.root, ".tmp"))).filter((n) => n.startsWith("txn-") || n.startsWith("trash-"))).toEqual([]);
