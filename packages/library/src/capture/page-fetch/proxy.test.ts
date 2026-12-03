@@ -1,0 +1,924 @@
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { PROXY_CONNECT_TIMEOUT_MS, PROXY_IDLE_TIMEOUT_MS, PROXY_RESOLVE_TIMEOUT_MS, startFetchProxy, type FetchProxy } from "./proxy.js";
+
+// Every server here runs on 127.0.0.1. The "public" fixture is public only through the proxy's test-only
+// option `testOnlyPublicLoopbackPorts`; the "private" fixture's port is merely allowed as a port
+// (`testOnlyExtraPorts`), so the proxy refuses it by its ADDRESS, as it would refuse 192.168.1.1.
+
+const opened: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const close of opened.splice(0).reverse()) await close();
+});
+
+interface Fixture {
+  port: number;
+  connections: number;
+  localAddresses: string[];
+  requests: Array<{ method: string; url: string; rawHeaders: string[] }>;
+  upgrades: Array<{ url: string; rawHeaders: string[] }>;
+}
+
+/** An http server on 127.0.0.1 that counts its connections and answers a few fixed routes. */
+async function fixture(): Promise<Fixture> {
+  const f: Fixture = { port: 0, connections: 0, localAddresses: [], requests: [], upgrades: [] };
+  const sockets = new Set<net.Socket>();
+  const server = http.createServer((req, res) => {
+    res.sendDate = false;
+    f.requests.push({ method: req.method ?? "", url: req.url ?? "", rawHeaders: [...req.rawHeaders] });
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/redirect") {
+        res.writeHead(302, { Location: "http://192.168.1.1/", "Content-Length": "0" });
+        res.end();
+      } else if (req.url?.startsWith("/headers")) {
+        const body = JSON.stringify({ url: req.url, rawHeaders: req.rawHeaders, body: Buffer.concat(chunks).toString() });
+        res.writeHead(200, "Fine", ["X-Custom", "a", "Set-Cookie", "one=1", "Set-Cookie", "two=2", "x-MiXeD", "v", "Content-Length", String(Buffer.byteLength(body))]);
+        res.end(body);
+      } else {
+        const page = '<html><img src="http://10.0.0.1/i.png"><iframe src="http://169.254.169.254/"></iframe></html>';
+        res.writeHead(200, { "Content-Type": "text/html", "Content-Length": String(page.length) });
+        res.end(page);
+      }
+    });
+  });
+  server.on("connection", (s) => {
+    f.connections++;
+    f.localAddresses.push(s.localAddress ?? "");
+    sockets.add(s);
+    s.on("close", () => sockets.delete(s));
+  });
+  server.on("upgrade", (req: http.IncomingMessage, s: net.Socket) => {
+    f.upgrades.push({ url: req.url ?? "", rawHeaders: [...req.rawHeaders] });
+    s.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  f.port = (server.address() as net.AddressInfo).port;
+  opened.push(() => {
+    for (const s of sockets) s.destroy();
+    return new Promise((r) => server.close(r));
+  });
+  return f;
+}
+
+interface TcpFixture {
+  port: number;
+  connections: number;
+  sockets: net.Socket[];
+  received: number;
+}
+
+/** A plain TCP server on 127.0.0.1 (for tunnels): counts connections and bytes, does `onSocket` with each. */
+async function tcpFixture(onSocket: (s: net.Socket) => void = () => {}): Promise<TcpFixture> {
+  const f: TcpFixture = { port: 0, connections: 0, sockets: [], received: 0 };
+  const server = net.createServer((s) => {
+    f.connections++;
+    f.sockets.push(s);
+    s.on("data", (d: Buffer) => (f.received += d.length));
+    s.on("error", () => {});
+    onSocket(s);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  f.port = (server.address() as net.AddressInfo).port;
+  opened.push(() => {
+    for (const s of f.sockets) s.destroy();
+    return new Promise((r) => server.close(r));
+  });
+  return f;
+}
+
+async function proxyOf(o: Parameters<typeof startFetchProxy>[0]): Promise<FetchProxy> {
+  const p = await startFetchProxy(o);
+  opened.push(() => p.close());
+  return p;
+}
+
+function portOf(p: FetchProxy): number {
+  return Number(new URL(p.server).port);
+}
+
+function auth(p: Pick<FetchProxy, "username" | "password">): string {
+  return `Proxy-Authorization: Basic ${Buffer.from(`${p.username}:${p.password}`).toString("base64")}\r\n`;
+}
+
+/** Writes `text` to the proxy and collects everything until the proxy closes the connection. */
+function exchange(p: FetchProxy, text: string | Buffer): Promise<string> {
+  return new Promise((resolve) => {
+    const s = net.connect(portOf(p), "127.0.0.1");
+    const chunks: Buffer[] = [];
+    s.on("data", (c: Buffer) => chunks.push(c));
+    s.on("error", () => {});
+    s.on("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
+    s.write(text);
+  });
+}
+
+function get(p: FetchProxy, url: string, extra = "", withAuth = true): Promise<string> {
+  const host = new URL(url).host;
+  return exchange(p, `GET ${url} HTTP/1.1\r\nHost: ${host}\r\n${withAuth ? auth(p) : ""}${extra}Connection: close\r\n\r\n`);
+}
+
+/** A WebSocket handshake sent to the proxy as plain http. */
+function ws(p: FetchProxy, url: string): Promise<string> {
+  const host = new URL(url).host;
+  return exchange(
+    p,
+    `GET ${url} HTTP/1.1\r\nHost: ${host}\r\n${auth(p)}Upgrade: websocket\r\nConnection: Upgrade\r\n` +
+      "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+  );
+}
+
+function statusOf(response: string): number {
+  return Number(/^HTTP\/1\.1 (\d{3})/.exec(response)?.[1] ?? 0);
+}
+
+/** Opens a CONNECT tunnel; answers the status, the socket, and the answer's head. */
+function tunnel(p: FetchProxy, target: string, withAuth = true): Promise<{ status: number; socket: net.Socket; head: string }> {
+  return new Promise((resolve) => {
+    const s = net.connect(portOf(p), "127.0.0.1");
+    s.on("error", () => {});
+    let got = Buffer.alloc(0);
+    const onData = (c: Buffer): void => {
+      got = Buffer.concat([got, c]);
+      const end = got.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      s.off("data", onData);
+      s.off("close", onClose);
+      const rest = got.subarray(end + 4);
+      if (rest.length > 0) s.unshift(rest);
+      const head = got.subarray(0, end).toString("latin1");
+      resolve({ status: statusOf(head), socket: s, head });
+    };
+    const onClose = (): void => resolve({ status: statusOf(got.toString("latin1")), socket: s, head: got.toString("latin1") });
+    s.on("data", onData);
+    s.on("close", onClose);
+    s.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${withAuth ? auth(p) : ""}\r\n`);
+  });
+}
+
+function closed(s: net.Socket): Promise<void> {
+  return new Promise((r) => (s.destroyed && s.closed ? r() : s.once("close", () => r())));
+}
+
+/** A resolver stand-in: a fixed table of answers, counting its calls. */
+function table(answers: Record<string, string[] | (() => string[])>): { resolve: (h: string) => Promise<string[]>; calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    resolve: (h: string) => {
+      calls.push(h);
+      const a = answers[h];
+      if (a === undefined) return Promise.reject(new Error("not found"));
+      return Promise.resolve(typeof a === "function" ? a() : a);
+    },
+  };
+}
+
+const LIMITS = { maxBytes: 100 * 1024 * 1024, maxRequests: 2_000 };
+
+describe("the proxy's door", () => {
+  it("listens on 127.0.0.1 only, on a port the system picks, with a random user name and password of at least 128 bits each", async () => {
+    const a = await proxyOf({ allowLoopback: false, ...LIMITS });
+    const b = await proxyOf({ allowLoopback: false, ...LIMITS });
+    expect(a.server).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(portOf(a)).toBeGreaterThan(0);
+    expect(portOf(a)).not.toBe(portOf(b));
+    for (const v of [a.username, a.password, b.username, b.password]) expect(v).toMatch(/^[0-9a-f]{32,}$/);
+    expect(new Set([a.username, a.password, b.username, b.password]).size).toBe(4);
+    // Not reachable on any other address of this machine.
+    const others = ["::1", ...Object.values(os.networkInterfaces()).flatMap((l) => (l ?? []).filter((i) => !i.internal).map((i) => i.address))];
+    for (const host of others) {
+      const refused = await new Promise<boolean>((r) => {
+        const s = net.connect({ host, port: portOf(a) });
+        s.on("connect", () => {
+          s.destroy();
+          r(false);
+        });
+        s.on("error", () => r(true));
+      });
+      expect(refused, host).toBe(true);
+    }
+  });
+
+  it("without the proxy credentials: 407, nothing resolved", async () => {
+    const r = table({ "site.example": ["93.184.216.34"] });
+    const connects: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r.resolve,
+      testOnlyConnect: (ip) => {
+        connects.push(ip);
+        return new net.Socket();
+      },
+      testOnlyTimeouts: { connectMs: 100 },
+    });
+    const basic = (s: string): string => `Proxy-Authorization: Basic ${Buffer.from(s).toString("base64")}\r\n`;
+    const wrong = [
+      "",
+      basic(`${p.username}:${p.password.slice(0, -1)}`), // a prefix of the password
+      basic(`${p.username}:${p.password}x`), // the password and more
+      basic(`${p.username}:${p.password.slice(0, 16)}`),
+      basic(`${p.username.slice(0, -1)}:${p.password}`),
+      basic(`${p.password}:${p.username}`),
+      basic(`${p.username}${p.password}`),
+      `Proxy-Authorization: Bearer ${p.password}\r\n`,
+      `Proxy-Authorization: Basic !!!\r\n`,
+      `Authorization: Basic ${Buffer.from(`${p.username}:${p.password}`).toString("base64")}\r\n`,
+    ];
+    for (const header of wrong) {
+      const plain = await exchange(p, `GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n${header}Connection: close\r\n\r\n`);
+      expect(statusOf(plain), header).toBe(407);
+      expect(plain).toMatch(/\r\nProxy-Authenticate: Basic realm="[^"]*"\r\n/i);
+      expect(plain).not.toContain("site.example");
+      const t = await exchange(p, `CONNECT site.example:443 HTTP/1.1\r\nHost: site.example:443\r\n${header}\r\n`);
+      expect(statusOf(t), header).toBe(407);
+      const ws = await exchange(p, `GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n${header}Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+      expect(statusOf(ws), header).toBe(407);
+    }
+    expect(r.calls).toEqual([]);
+    expect(connects).toEqual([]);
+    expect(p.stats()).toEqual({ requests: 0, bytes: expect.any(Number), refused: [] });
+    // With them, the same request is resolved and connected.
+    const t = await tunnel(p, "site.example:443");
+    t.socket.destroy();
+    expect(r.calls).toEqual(["site.example"]);
+    expect(connects).toEqual(["93.184.216.34"]);
+  });
+});
+
+describe("the private-address rule at the proxy", () => {
+  it("a redirect, a sub-resource, a frame and a WebSocket to a private address are refused at the proxy; the private server counts 0 connections", async () => {
+    const pub = await fixture();
+    const priv = await fixture();
+    const r = table({ "public.example": ["127.0.0.1"], "intranet.example": ["127.0.0.1"], "metadata.example": ["169.254.169.254"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [pub.port], testOnlyExtraPorts: [priv.port] });
+    const P = pub.port;
+    const Q = priv.port;
+
+    // The page itself is served.
+    const page = await get(p, `http://public.example:${P}/`);
+    expect(statusOf(page)).toBe(200);
+    expect(page).toContain("<iframe");
+
+    // A redirect to 192.168.1.1, followed through the proxy as a browser would.
+    const redirect = await get(p, `http://public.example:${P}/redirect`);
+    expect(statusOf(redirect)).toBe(302);
+    const location = /\r\nLocation: (\S+)\r\n/i.exec(redirect)?.[1];
+    expect(location).toBe("http://192.168.1.1/");
+    expect(statusOf(await get(p, location!))).toBe(403);
+
+    // Sub-resources (an image, a script's fetch) and frames.
+    for (const url of [
+      "http://10.0.0.1/i.png",
+      "http://169.254.169.254/latest/meta-data/",
+      `http://127.0.0.1:${Q}/fetch`,
+      `http://intranet.example:${Q}/fetch`,
+      "http://metadata.example/",
+      "http://[::ffff:10.0.0.1]/frame",
+      `http://[::1]:${Q}/frame`,
+      `http://[::ffff:127.0.0.1]:${Q}/frame`,
+    ]) {
+      const answer = await get(p, url);
+      expect(statusOf(answer), url).toBe(403);
+      expect(answer.split("\r\n\r\n")[1], url).toBe("");
+    }
+
+    // A WebSocket: plain http through the proxy, and a tunnel to the private host.
+    for (const url of [`http://intranet.example:${Q}/ws`, `http://127.0.0.1:${Q}/ws`, "http://10.0.0.1/ws"]) {
+      expect(statusOf(await ws(p, url)), url).toBe(403);
+    }
+    for (const target of [`intranet.example:${Q}`, `127.0.0.1:${Q}`, "192.168.1.1:443", "[::1]:443", "metadata.example:443"]) {
+      const t = await tunnel(p, target);
+      expect(t.status, target).toBe(403);
+      await closed(t.socket);
+    }
+
+    // A WebSocket inside a tunnel to the public host goes to the public host only, whatever its Host says.
+    const t = await tunnel(p, `public.example:${P}`);
+    expect(t.status).toBe(200);
+    const answered = new Promise<string>((res) => t.socket.once("data", (c: Buffer) => res(c.toString())));
+    t.socket.write(`GET /ws HTTP/1.1\r\nHost: intranet.example:${Q}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+    expect(await answered).toMatch(/^HTTP\/1\.1 101/);
+    t.socket.destroy();
+    // And a plain WebSocket to the public host is passed on.
+    expect(statusOf(await ws(p, `http://public.example:${P}/ws`))).toBe(101);
+
+    expect(priv.connections).toBe(0);
+    expect(pub.upgrades).toHaveLength(2);
+    const reasons = p.stats().refused.map((x) => x.reason);
+    expect(reasons).toHaveLength(17);
+    expect(new Set(reasons)).toEqual(new Set(["private-address"]));
+  });
+
+  it("the same parts with allowLoopback true reach the private server (so that the count of 0 above can see a connection)", async () => {
+    const priv = await fixture();
+    const r = table({ "intranet.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: true, ...LIMITS, resolve: r.resolve, testOnlyExtraPorts: [priv.port] });
+    expect(statusOf(await get(p, `http://intranet.example:${priv.port}/fetch`))).toBe(200);
+    const t = await tunnel(p, `127.0.0.1:${priv.port}`);
+    expect(t.status).toBe(200);
+    t.socket.destroy();
+    expect(priv.connections).toBe(2);
+    // allowLoopback is loopback only.
+    expect(statusOf(await get(p, "http://10.0.0.1/"))).toBe(403);
+  });
+
+  it("without the test-only ports every loopback address is refused when allowLoopback is false", async () => {
+    const f = await fixture();
+    const r = table({ "loop.example": ["127.0.0.1"], "loop6.example": ["::1"] });
+    // The port allowed, the address not made public: refused by the address.
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyExtraPorts: [f.port] });
+    for (const host of ["127.0.0.1", "127.9.9.9", "[::1]", "[::ffff:127.0.0.1]", "loop.example", "loop6.example"]) {
+      expect(statusOf(await get(p, `http://${host}:${f.port}/`)), host).toBe(403);
+      const t = await tunnel(p, `${host}:${f.port}`);
+      expect(t.status, host).toBe(403);
+      await closed(t.socket);
+    }
+    // Public loopback on one port is not public loopback on another.
+    const q = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port + 1 === 65536 ? f.port - 1 : f.port + 1], testOnlyExtraPorts: [f.port] });
+    expect(statusOf(await get(q, `http://127.0.0.1:${f.port}/`))).toBe(403);
+    // With no test option at all, the fixture's port is not a page port.
+    const n = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve });
+    expect(statusOf(await get(n, `http://127.0.0.1:${f.port}/`))).toBe(403);
+    expect(n.stats().refused).toEqual([{ reason: "port", mainFrame: false }]);
+    expect(statusOf(await get(n, "http://127.0.0.1/"))).toBe(403);
+    expect(n.stats().refused[1]).toEqual({ reason: "private-address", mainFrame: false });
+    expect(f.connections).toBe(0);
+    expect(p.stats().refused.every((x) => x.reason === "private-address")).toBe(true);
+    expect(p.stats().refused).toHaveLength(12);
+  });
+
+  it("a name that resolves public then private is connected only to the address that was checked", async () => {
+    const f = await fixture();
+    let calls = 0;
+    const answers = (): string[] => (calls++ === 0 ? ["127.0.0.1"] : ["10.0.0.1"]);
+    const r = table({ "rebind.example": answers });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port], testOnlyTimeouts: { connectMs: 2_000 } });
+    const first = await get(p, `http://rebind.example:${f.port}/headers?q=1`);
+    expect(statusOf(first)).toBe(200);
+    expect(r.calls).toEqual(["rebind.example"]);
+    expect(f.connections).toBe(1);
+    expect(f.localAddresses).toEqual(["127.0.0.1"]);
+    // The Host header is the page's, not the address.
+    const seen = f.requests[0]!;
+    expect(seen.url).toBe("/headers?q=1");
+    expect(seen.rawHeaders.slice(0, 2)).toEqual(["Host", `rebind.example:${f.port}`]);
+    // The next connection is a new lookup, which now answers a private address: refused, not connected.
+    expect(statusOf(await get(p, `http://rebind.example:${f.port}/`))).toBe(403);
+    expect(r.calls).toHaveLength(2);
+    expect(f.connections).toBe(1);
+
+    // The same through a tunnel: one lookup, the tunnel to the checked address, nothing rewritten inside.
+    const tcp = await tcpFixture((s) => s.on("data", (d: Buffer) => s.write(d)));
+    let tcalls = 0;
+    const r2 = table({ "rebind2.example": () => (tcalls++ === 0 ? ["127.0.0.1"] : ["10.0.0.1"]) });
+    const remotes: string[] = [];
+    const q = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r2.resolve,
+      testOnlyPublicLoopbackPorts: [tcp.port],
+      testOnlyConnect: (ip, port) => {
+        remotes.push(`${ip} ${port}`);
+        return net.connect({ host: ip, port });
+      },
+    });
+    const t = await tunnel(q, `rebind2.example:${tcp.port}`);
+    expect(t.status).toBe(200);
+    const echoed = new Promise<string>((res) => t.socket.once("data", (c: Buffer) => res(c.toString())));
+    t.socket.write("GET / HTTP/1.1\r\nHost: rebind2.example\r\n\r\n");
+    expect(await echoed).toBe("GET / HTTP/1.1\r\nHost: rebind2.example\r\n\r\n");
+    expect(tcp.sockets[0]?.localAddress).toBe("127.0.0.1");
+    expect(r2.calls).toEqual(["rebind2.example"]);
+    expect(remotes).toEqual([`127.0.0.1 ${tcp.port}`]);
+    t.socket.destroy();
+  });
+
+  it("a name with one private address among public ones is refused whole", async () => {
+    const f = await fixture();
+    const r = table({
+      "mixed-a.example": ["127.0.0.1", "10.0.0.1"],
+      "mixed-b.example": ["10.0.0.1", "127.0.0.1"],
+      "mixed-c.example": ["127.0.0.1", "127.0.0.1", "fd00::1"],
+      "mixed-d.example": ["::ffff:192.168.0.1", "127.0.0.1"],
+      "mixed-e.example": ["127.0.0.1", "not an address"],
+      "fine.example": ["127.0.0.1", "127.0.0.1"],
+    });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    for (const host of ["mixed-a.example", "mixed-b.example", "mixed-c.example", "mixed-d.example", "mixed-e.example"]) {
+      expect(statusOf(await get(p, `http://${host}:${f.port}/`)), host).toBe(403);
+      const t = await tunnel(p, `${host}:${f.port}`);
+      expect(t.status, host).toBe(403);
+      await closed(t.socket);
+    }
+    expect(f.connections).toBe(0);
+    expect(p.stats().refused.map((x) => x.reason)).toEqual(Array(10).fill("private-address"));
+    expect(statusOf(await get(p, `http://fine.example:${f.port}/`))).toBe(200);
+    expect(f.connections).toBe(1);
+  });
+
+  it("port 8080 and port 22 are refused; 80 and 443 pass", async () => {
+    const tcp = await tcpFixture((s) => s.once("data", () => s.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")));
+    const r = table({ "site.example": ["93.184.216.34"] });
+    const connects: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r.resolve,
+      testOnlyConnect: (ip, port) => {
+        connects.push(`${ip} ${port}`);
+        return net.connect(tcp.port, "127.0.0.1");
+      },
+    });
+    for (const port of [8080, 22, 0, 65535, 81, 442, 444]) {
+      expect(statusOf(await get(p, `http://site.example:${port}/`)), String(port)).toBe(403);
+      const t = await tunnel(p, `site.example:${port}`);
+      expect(t.status, String(port)).toBe(403);
+      await closed(t.socket);
+    }
+    for (const target of ["site.example:65536", "site.example:", "site.example", "site.example:443x", "site.example:+443", "site.example:0443"]) {
+      const t = await tunnel(p, target);
+      expect(t.status, target).toBe(403);
+      await closed(t.socket);
+    }
+    expect(r.calls).toEqual([]);
+    expect(connects).toEqual([]);
+    expect(p.stats().refused.slice(0, 14).every((x) => x.reason === "port")).toBe(true);
+
+    expect(statusOf(await get(p, "http://site.example/"))).toBe(204);
+    expect(statusOf(await get(p, "http://site.example:443/"))).toBe(204);
+    for (const target of ["site.example:443", "site.example:80"]) {
+      const t = await tunnel(p, target);
+      expect(t.status, target).toBe(200);
+      t.socket.destroy();
+    }
+    expect(connects).toEqual(["93.184.216.34 80", "93.184.216.34 443", "93.184.216.34 443", "93.184.216.34 80"]);
+  });
+});
+
+describe("the check is on the resolved addresses, never on the text of the host", () => {
+  async function recorder(answers: Record<string, string[] | (() => string[])>, o: Partial<Parameters<typeof startFetchProxy>[0]> = {}) {
+    const r = table(answers);
+    const connects: string[] = [];
+    const tcp = await tcpFixture((s) => s.once("data", () => s.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")));
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r.resolve,
+      testOnlyConnect: (ip, port) => {
+        connects.push(`${ip} ${port}`);
+        return net.connect(tcp.port, "127.0.0.1");
+      },
+      ...o,
+    });
+    return { p, calls: r.calls, connects };
+  }
+
+  it("literal addresses are checked as they are, IPv4 and bracketed IPv6, mapped or not, without a lookup", async () => {
+    const { p, calls, connects } = await recorder({});
+    for (const url of ["http://10.0.0.1/", "http://[fd00::1]/", "http://[::ffff:10.0.0.1]/", "http://[::ffff:a00:1]/", "http://[64:ff9b::a00:1]/", "http://0.0.0.0/"]) {
+      expect(statusOf(await get(p, url)), url).toBe(403);
+    }
+    for (const target of ["10.0.0.1:443", "[fd00::1]:443", "[::ffff:10.0.0.1]:443", "[::10.0.0.1]:443", "[fe80::1]:443"]) {
+      const t = await tunnel(p, target);
+      expect(t.status, target).toBe(403);
+      await closed(t.socket);
+    }
+    expect(statusOf(await get(p, "http://93.184.216.34/"))).toBe(204);
+    const t = await tunnel(p, "[2606:4700::1111]:443");
+    expect(t.status).toBe(200);
+    t.socket.destroy();
+    expect(calls).toEqual([]);
+    expect(connects).toEqual(["93.184.216.34 80", "2606:4700::1111 443"]);
+  });
+
+  it("the decimal, octal and hexadecimal spellings of 127.0.0.1 are refused as what the system's resolver makes of them", async () => {
+    // No resolver stand-in: the system's (a numeric name is answered without asking any server).
+    const connects: string[] = [];
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, testOnlyConnect: (ip, port) => (connects.push(`${ip} ${port}`), new net.Socket()) });
+    for (const url of ["http://2130706433/", "http://0x7f.1/", "http://0177.0.0.1/", "http://127.1/", "http://0x7f000001/"]) {
+      expect(statusOf(await get(p, url)), url).toBe(403);
+    }
+    for (const target of ["2130706433:443", "0x7f.1:443", "0177.0.0.1:443", "127.1:443", "0x7f000001:443"]) {
+      const t = await tunnel(p, target);
+      expect(t.status, target).toBe(403);
+      await closed(t.socket);
+    }
+    expect(connects).toEqual([]);
+    expect(new Set(p.stats().refused.map((x) => x.reason))).toEqual(new Set(["private-address"]));
+  });
+
+  it("an odd spelling is handed to the resolver, and its answer, not the text, decides", async () => {
+    const { p, calls, connects } = await recorder({ "0x7f.1": ["93.184.216.34"], "0177.0.0.1": ["10.0.0.1"] });
+    const t = await tunnel(p, "0x7f.1:443");
+    expect(t.status).toBe(200);
+    t.socket.destroy();
+    const u = await tunnel(p, "0177.0.0.1:443");
+    expect(u.status).toBe(403);
+    expect(calls).toEqual(["0x7f.1", "0177.0.0.1"]);
+    expect(connects).toEqual(["93.184.216.34 443"]);
+  });
+
+  it("localhost, localhost. and a name with a trailing dot are looked up and their answers checked", async () => {
+    const { p, calls, connects } = await recorder({ localhost: ["127.0.0.1", "::1"], "localhost.": ["127.0.0.1"], "public.example.": ["93.184.216.34"], "local.example.": ["192.168.0.10"] });
+    for (const host of ["localhost", "localhost.", "local.example."]) {
+      expect(statusOf(await get(p, `http://${host}/`)), host).toBe(403);
+      const t = await tunnel(p, `${host}:443`);
+      expect(t.status, host).toBe(403);
+      await closed(t.socket);
+    }
+    expect(statusOf(await get(p, "http://public.example./"))).toBe(204);
+    expect(calls).toEqual(["localhost", "localhost", "localhost.", "localhost.", "local.example.", "local.example.", "public.example."]);
+    expect(connects).toEqual(["93.184.216.34 80"]);
+  });
+
+  it("an IPv6 address with a zone id is refused, even a public one, and nothing is looked up", async () => {
+    const { p, calls, connects } = await recorder({});
+    for (const target of ["[fe80::1%eth0]:443", "[fe80::1%25eth0]:443", "[2606:4700::1111%eth0]:443", "[2606:4700::1111%251]:443"]) {
+      const t = await tunnel(p, target);
+      expect(t.status, target).toBe(403);
+      await closed(t.socket);
+    }
+    for (const url of ["http://[fe80::1%25eth0]/", "http://[2606:4700::1111%25eth0]/"]) {
+      expect(statusOf(await exchange(p, `GET ${url} HTTP/1.1\r\nHost: x\r\n${auth(p)}Connection: close\r\n\r\n`)), url).toBe(403);
+    }
+    expect(calls).toEqual([]);
+    expect(connects).toEqual([]);
+  });
+
+  it("a name that resolves to no address, a resolver that throws, and one that never answers: unresolved, nothing connected", async () => {
+    let release: (v: string[]) => void = () => {};
+    const never = new Promise<string[]>((r) => (release = r));
+    onTestFinished(() => release(["93.184.216.34"]));
+    const calls: string[] = [];
+    const connects: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: (h) => {
+        calls.push(h);
+        if (h === "empty.example") return Promise.resolve([]);
+        if (h === "throws.example") return Promise.reject(new Error("SERVFAIL for throws.example"));
+        if (h === "sync-throws.example") throw new Error("boom");
+        if (h === "garbage.example") return Promise.resolve("93.184.216.34" as unknown as string[]);
+        return never;
+      },
+      testOnlyConnect: (ip, port) => (connects.push(`${ip} ${port}`), new net.Socket()),
+      testOnlyTimeouts: { resolveMs: 200 },
+    });
+    for (const host of ["empty.example", "throws.example", "sync-throws.example", "garbage.example", "slow.example"]) {
+      expect(statusOf(await get(p, `http://${host}/`)), host).toBe(403);
+    }
+    const t = await tunnel(p, "slow.example:443");
+    expect(t.status).toBe(403);
+    expect(p.stats().refused.map((x) => x.reason)).toEqual(Array(6).fill("unresolved"));
+    // The late answer connects nothing.
+    release(["93.184.216.34"]);
+    await never;
+    await new Promise((r) => setImmediate(r));
+    expect(connects).toEqual([]);
+    expect(calls).toHaveLength(6);
+  });
+
+  it("the resolver's wait is bounded by PROXY_RESOLVE_TIMEOUT_MS", () => {
+    expect(PROXY_RESOLVE_TIMEOUT_MS).toBe(10_000);
+  });
+});
+
+describe("what the proxy serves and passes on", () => {
+  it("only CONNECT and absolute-URI requests with scheme http are served; the refusal names no host", async () => {
+    const r = table({ "site.example": ["93.184.216.34"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyConnect: () => new net.Socket() });
+    const a = auth(p);
+    for (const head of [
+      `GET /relative HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `GET ftp://site.example/file HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `GET https://site.example/ HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `GET file:///etc/passwd HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `POST ws://site.example/ HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `GET * HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `CONNECT /site.example:443 HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `CONNECT http://site.example:443/ HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `CONNECT user@site.example:443 HTTP/1.1\r\nHost: site.example\r\n${a}`,
+      `CONNECT ::1:443 HTTP/1.1\r\nHost: site.example\r\n${a}`,
+    ]) {
+      const answer = await exchange(p, `${head}Connection: close\r\n\r\n`);
+      expect(statusOf(answer), head).toBe(403);
+      expect(answer.toLowerCase(), head).not.toContain("site.example");
+    }
+    // One the parser cannot read gets the same fixed refusal, and is not recorded.
+    const unreadable = await exchange(p, `GET http:site.example/ HTTP/1.1\r\nHost: site.example\r\n${a}Connection: close\r\n\r\n`);
+    expect(statusOf(unreadable)).toBe(403);
+    expect(unreadable.toLowerCase()).not.toContain("site.example");
+    expect(r.calls).toEqual([]);
+    expect(p.stats().refused.map((x) => x.reason)).toEqual(Array(10).fill("scheme"));
+  });
+
+  it("a connect that fails answers 502 and nothing more", async () => {
+    const dead = await tcpFixture();
+    const deadPort = dead.port;
+    // Close the fixture so its port refuses.
+    await opened.pop()!();
+    const r = table({ "site.example": ["93.184.216.34"] });
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r.resolve,
+      testOnlyConnect: () => net.connect(deadPort, "127.0.0.1"),
+    });
+    const plain = await get(p, "http://site.example/");
+    expect(statusOf(plain)).toBe(502);
+    expect(plain.toLowerCase()).not.toMatch(/site\.example|econnrefused|127\.0\.0\.1/);
+    const t = await tunnel(p, "site.example:443");
+    expect(t.status).toBe(502);
+    expect(t.head.toLowerCase()).not.toMatch(/site\.example|econnrefused|127\.0\.0\.1/);
+    expect(p.stats().refused).toEqual([]);
+  });
+
+  it("headers pass unchanged both ways except Proxy-Authorization and Proxy-Connection; the request line becomes origin-form", async () => {
+    const f = await fixture();
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    const body = "a=1&b=2";
+    const answer = await exchange(
+      p,
+      `POST http://site.example:${f.port}/headers?x=1#frag HTTP/1.1\r\nHost: site.example:${f.port}\r\n${auth(p)}Proxy-Connection: keep-alive\r\n` +
+        `X-Lower: 1\r\nx-MiXeD-Case: Two\r\nCookie: c=1\r\nAccept: */*\r\nAccept: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+    );
+    expect(statusOf(answer)).toBe(200);
+    const seen = f.requests[0]!;
+    expect(seen.method).toBe("POST");
+    expect(seen.url).toBe("/headers?x=1");
+    expect(seen.rawHeaders).toEqual([
+      "Host", `site.example:${f.port}`, "X-Lower", "1", "x-MiXeD-Case", "Two", "Cookie", "c=1", "Accept", "*/*", "Accept", "text/html",
+      "Content-Length", String(body.length), "Connection", "close",
+    ]);
+    expect(JSON.parse(answer.split("\r\n\r\n")[1]!).body).toBe(body);
+    const head = answer.split("\r\n\r\n")[0]!.split("\r\n");
+    expect(head[0]).toBe("HTTP/1.1 200 Fine");
+    expect(head.slice(1, 6)).toEqual(["X-Custom: a", "Set-Cookie: one=1", "Set-Cookie: two=2", "x-MiXeD: v", expect.stringMatching(/^Content-Length: \d+$/)]);
+    expect(head.some((h) => /^date:/i.test(h))).toBe(false);
+  });
+
+  it("a request without a Host header is sent with the address's host, never the address it connects to", async () => {
+    const f = await fixture();
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    const answer = await exchange(p, `GET http://site.example:${f.port}/headers HTTP/1.0\r\n${auth(p)}\r\n`);
+    expect(statusOf(answer.replace("HTTP/1.0", "HTTP/1.1"))).toBe(200);
+    expect(f.requests[0]!.rawHeaders.slice(0, 2)).toEqual(["Host", `site.example:${f.port}`]);
+  });
+});
+
+describe("limits, time-outs and the end", () => {
+  it("after 100 MB the tunnel ends and stats().refused has too-much-data; after 2,000 requests, too-many-requests", async () => {
+    const chunk = Buffer.alloc(256 * 1024, 7);
+    const source = await tcpFixture((s) => {
+      const pump = (): void => {
+        while (!s.destroyed && s.write(chunk));
+      };
+      s.on("drain", pump);
+      pump();
+    });
+    const quiet = await tcpFixture();
+    const r = table({ "big.example": ["127.0.0.1"], "quiet.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [source.port, quiet.port] });
+    const other = await tunnel(p, `quiet.example:${quiet.port}`);
+    expect(other.status).toBe(200);
+    const t = await tunnel(p, `big.example:${source.port}`);
+    expect(t.status).toBe(200);
+    let received = 0;
+    t.socket.on("data", (c: Buffer) => (received += c.length));
+    await Promise.all([closed(t.socket), closed(other.socket)]);
+    expect(received).toBeLessThanOrEqual(LIMITS.maxBytes);
+    expect(received).toBeGreaterThan(LIMITS.maxBytes - 4 * 1024 * 1024);
+    expect(p.stats().bytes).toBeGreaterThanOrEqual(LIMITS.maxBytes);
+    expect(p.stats().refused).toEqual([{ reason: "too-much-data", mainFrame: false }]);
+    // After it, nothing more is served, and it is recorded once.
+    expect(statusOf(await get(p, `http://big.example:${source.port}/`))).toBe(403);
+    expect(p.stats().refused).toHaveLength(1);
+
+    const q = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve });
+    for (let i = 0; i < 2_000; i++) {
+      const answer = await get(q, `http://big.example:8080/${i}`);
+      if (statusOf(answer) !== 403) throw new Error(`request ${i}: ${statusOf(answer)}`);
+    }
+    expect(q.stats().requests).toBe(2_000);
+    expect(q.stats().refused.every((x) => x.reason === "port")).toBe(true);
+    expect(statusOf(await get(q, `http://big.example:8080/more`))).toBe(403);
+    const t2 = await tunnel(q, "big.example:443");
+    expect(t2.status).toBe(403);
+    expect(q.stats().requests).toBe(2_002);
+    expect(q.stats().refused.slice(2_000)).toEqual([{ reason: "too-many-requests", mainFrame: false }]);
+    expect(r.calls).toEqual(["quiet.example", "big.example"]);
+  });
+
+  it("maxBytes counts both directions: an upload alone and a download alone each reach it", async () => {
+    const sink = await tcpFixture();
+    const chunk = Buffer.alloc(16 * 1024, 1);
+    const source = await tcpFixture((s) => s.once("data", () => s.write(Buffer.alloc(200 * 1024, 2))));
+    const r = table({ "sink.example": ["127.0.0.1"], "source.example": ["127.0.0.1"] });
+    const limits = { maxBytes: 100 * 1024, maxRequests: 100 };
+    const up = await proxyOf({ allowLoopback: false, ...limits, resolve: r.resolve, testOnlyPublicLoopbackPorts: [sink.port] });
+    const t = await tunnel(up, `sink.example:${sink.port}`);
+    expect(t.status).toBe(200);
+    const writing = setInterval(() => t.socket.write(chunk), 1);
+    await closed(t.socket);
+    clearInterval(writing);
+    expect(up.stats().refused).toEqual([{ reason: "too-much-data", mainFrame: false }]);
+    expect(sink.received).toBeLessThan(limits.maxBytes + 64 * 1024);
+
+    const down = await proxyOf({ allowLoopback: false, ...limits, resolve: r.resolve, testOnlyPublicLoopbackPorts: [source.port] });
+    const d = await tunnel(down, `source.example:${source.port}`);
+    expect(d.status).toBe(200);
+    d.socket.write("x");
+    await closed(d.socket);
+    expect(down.stats().refused).toEqual([{ reason: "too-much-data", mainFrame: false }]);
+
+    // Plain http counts the request's body too.
+    const f = await fixture();
+    const r2 = table({ "site.example": ["127.0.0.1"] });
+    const plain = await proxyOf({ allowLoopback: false, ...limits, resolve: r2.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    const big = "z".repeat(150 * 1024);
+    await exchange(plain, `POST http://site.example:${f.port}/headers HTTP/1.1\r\nHost: site.example\r\n${auth(plain)}Content-Length: ${big.length}\r\nConnection: close\r\n\r\n${big}`);
+    expect(plain.stats().refused).toEqual([{ reason: "too-much-data", mainFrame: false }]);
+  });
+
+  it("a connect that does not finish ends after the connect time-out (PROXY_CONNECT_TIMEOUT_MS = 10 s, shortened here)", async () => {
+    expect(PROXY_CONNECT_TIMEOUT_MS).toBe(10_000);
+    const r = table({ "site.example": ["93.184.216.34"] });
+    const stalled: net.Socket[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r.resolve,
+      testOnlyConnect: () => {
+        const s = new net.Socket(); // never connects
+        stalled.push(s);
+        return s;
+      },
+      testOnlyTimeouts: { connectMs: 150 },
+    });
+    const started = Date.now();
+    expect(statusOf(await get(p, "http://site.example/"))).toBe(502);
+    const t = await tunnel(p, "site.example:443");
+    expect(t.status).toBe(502);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(290);
+    expect(stalled).toHaveLength(2);
+    expect(stalled.every((s) => s.destroyed)).toBe(true);
+  });
+
+  it("a tunnel that carries nothing ends after the idle time-out (PROXY_IDLE_TIMEOUT_MS = 30 s, shortened here), and a busy one does not", async () => {
+    expect(PROXY_IDLE_TIMEOUT_MS).toBe(30_000);
+    const quiet = await tcpFixture();
+    const echo = await tcpFixture((s) => s.on("data", (d: Buffer) => s.write(d)));
+    const r = table({ "quiet.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [quiet.port, echo.port], testOnlyTimeouts: { idleMs: 300 } });
+    const busy = await tunnel(p, `quiet.example:${echo.port}`);
+    const started = Date.now();
+    const t = await tunnel(p, `quiet.example:${quiet.port}`);
+    expect(t.status).toBe(200);
+    const ping = setInterval(() => busy.socket.write("."), 50);
+    await closed(t.socket);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    await new Promise<void>((r2) => quiet.sockets[0]!.once("close", () => r2()));
+    expect(busy.socket.destroyed).toBe(false);
+    clearInterval(ping);
+    await closed(busy.socket);
+    // An upstream that never answers a plain request is ended too.
+    const f = await tcpFixture();
+    const q = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: table({ "mute.example": ["127.0.0.1"] }).resolve, testOnlyPublicLoopbackPorts: [f.port], testOnlyTimeouts: { idleMs: 300 } });
+    const answer = await get(q, `http://mute.example:${f.port}/`);
+    expect([0, 502]).toContain(statusOf(answer));
+  });
+
+  it("close() stops listening and destroys every open socket, client and upstream side, before it returns; after it no byte moves", async () => {
+    const chunk = Buffer.alloc(8 * 1024, 3);
+    const source = await tcpFixture((s) => {
+      const timer = setInterval(() => !s.destroyed && s.write(chunk), 5);
+      s.on("close", () => clearInterval(timer));
+    });
+    const sink = await tcpFixture();
+    let release: (v: string[]) => void = () => {};
+    const held = new Promise<string[]>((r) => (release = r));
+    onTestFinished(() => release(["127.0.0.1"]));
+    const upstream: net.Socket[] = [];
+    const p = await startFetchProxy({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: (h) => (h === "held.example" ? held : Promise.resolve(["127.0.0.1"])),
+      testOnlyPublicLoopbackPorts: [source.port, sink.port],
+      testOnlyConnect: (ip, port) => {
+        const s = net.connect({ host: ip, port });
+        upstream.push(s);
+        return s;
+      },
+    });
+    const down = await tunnel(p, `down.example:${source.port}`);
+    const up = await tunnel(p, `up.example:${sink.port}`);
+    expect([down.status, up.status]).toEqual([200, 200]);
+    const writing = setInterval(() => !up.socket.destroyed && up.socket.write(chunk), 5);
+    await new Promise<void>((r) => down.socket.once("data", () => r()));
+    await new Promise<void>((r) => (sink.received > 0 ? r() : sink.sockets[0]!.once("data", () => r())));
+    const pending = tunnel(p, `held.example:${sink.port}`);
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    p.close();
+    expect(upstream).toHaveLength(2);
+    expect(upstream.every((s) => s.destroyed)).toBe(true);
+    const bytes = p.stats().bytes;
+    const receivedBySink = sink.received;
+
+    await Promise.all([closed(down.socket), closed(up.socket), closed(source.sockets[0]!), closed(sink.sockets[0]!)]);
+    clearInterval(writing);
+    const late = await pending;
+    expect(late.status).toBe(0);
+    release(["127.0.0.1"]);
+    await held;
+    await new Promise((r) => setImmediate(r));
+    expect(upstream).toHaveLength(2);
+    expect(p.stats().bytes).toBe(bytes);
+    expect(sink.received).toBe(receivedBySink);
+    expect(source.connections + sink.connections).toBe(2);
+    // No new connection is accepted.
+    const refused = await new Promise<boolean>((r) => {
+      const s = net.connect(portOf(p), "127.0.0.1");
+      s.on("connect", () => (s.destroy(), r(false)));
+      s.on("error", () => r(true));
+    });
+    expect(refused).toBe(true);
+    // A second close is harmless.
+    p.close();
+  });
+});
+
+describe("the page itself, and silence", () => {
+  it("isMainRefused answers the refusal of the first request for exactly that address, and marks it mainFrame", async () => {
+    const f = await fixture();
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, maxBytes: LIMITS.maxBytes, maxRequests: 3, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    expect(statusOf(await get(p, "http://10.0.0.1/page"))).toBe(403);
+    const t = await tunnel(p, "192.168.1.1:443");
+    expect(t.status).toBe(403);
+    await closed(t.socket);
+    expect(statusOf(await get(p, `http://site.example:${f.port}/fine`))).toBe(200);
+    // Over the request limit: the same address, now refused, was first served.
+    expect(statusOf(await get(p, `http://site.example:${f.port}/fine`))).toBe(403);
+    expect(statusOf(await get(p, "http://10.0.0.1/page"))).toBe(403);
+
+    expect(p.isMainRefused("http://10.0.0.1/page")).toBe("private-address");
+    expect(p.isMainRefused("http://10.0.0.1/page#part")).toBe("private-address");
+    expect(p.isMainRefused("http://10.0.0.1/other")).toBeUndefined();
+    expect(p.isMainRefused("https://192.168.1.1/any/path?q=1")).toBe("private-address");
+    expect(p.isMainRefused("https://192.168.1.1:8443/")).toBeUndefined();
+    expect(p.isMainRefused(`http://site.example:${f.port}/fine`)).toBeUndefined();
+    expect(p.isMainRefused("not an address")).toBeUndefined();
+    expect(p.stats().refused).toEqual([
+      { reason: "private-address", mainFrame: true },
+      { reason: "private-address", mainFrame: true },
+      { reason: "too-many-requests", mainFrame: false },
+      // The second request for http://10.0.0.1/page is a part, not the page: too-many-requests is recorded once.
+    ]);
+  });
+
+  it("the proxy never logs a host or an address", async () => {
+    const spies = [
+      ...(["log", "info", "warn", "error", "debug", "trace"] as const).map((m) => vi.spyOn(console, m)),
+      vi.spyOn(process.stdout, "write"),
+      vi.spyOn(process.stderr, "write"),
+      vi.spyOn(process, "emitWarning"),
+    ];
+    onTestFinished(() => spies.forEach((s) => s.mockRestore()));
+    const f = await fixture();
+    const reset = await tcpFixture((s) => s.once("data", () => s.resetAndDestroy()));
+    const r = table({ "secret-host.example": ["127.0.0.1"], "private.example": ["10.9.8.7"], "throws.example": [] });
+    const p = await proxyOf({ allowLoopback: false, maxBytes: 64 * 1024, maxRequests: 40, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port, reset.port] });
+    await get(p, `http://secret-host.example:${f.port}/headers`);
+    await get(p, "http://private.example/");
+    await get(p, "http://throws.example/");
+    await get(p, "http://nowhere.example/");
+    await get(p, "http://10.0.0.1/");
+    await get(p, `http://secret-host.example:${reset.port}/`);
+    await get(p, "http://secret-host.example:8080/");
+    await get(p, "ftp://secret-host.example/");
+    await exchange(p, "GARBAGE\r\n\r\n");
+    await exchange(p, `GET http://secret-host.example/ HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\n${auth(p)}\r\n`);
+    await get(p, "http://secret-host.example/", "", false);
+    const t = await tunnel(p, `secret-host.example:${reset.port}`);
+    t.socket.write("hello");
+    await closed(t.socket);
+    const u = await tunnel(p, `secret-host.example:${f.port}`);
+    u.socket.resetAndDestroy();
+    const v = await tunnel(p, `secret-host.example:${f.port}`);
+    v.socket.write("x".repeat(80 * 1024));
+    await closed(v.socket);
+    p.close();
+    await new Promise((res) => setImmediate(res));
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    expect(p.stats().refused.length).toBeGreaterThan(3);
+  });
+});
