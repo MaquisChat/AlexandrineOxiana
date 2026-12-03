@@ -251,6 +251,11 @@ interface LockCut {
   ended: boolean;
 }
 
+/** FR-825: the stop of a cancel sent for a job of an encrypted project: its lock, or LOCK_CANCEL_BOUND_MS (none for a plain one). */
+function lockBound(lockStop: AbortSignal | undefined): AbortSignal | undefined {
+  return lockStop ? AbortSignal.any([lockStop, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)]) : undefined;
+}
+
 /** Waits `ms`, or less when `signal` is aborted meanwhile. */
 function sleepUnless(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve) => {
@@ -335,6 +340,28 @@ export class WorkerClient {
   private readonly ending = new AbortController();
   /** FR-825 (R852 2): the tails running now (each holds a worker job id, or its pending send, and a folder's name). */
   private readonly tails = new Set<Promise<void>>();
+
+  /**
+   * FR-825 (R857 3): how a job a lock cut is offered again once its life is over (its place freed) and its project is
+   * unlocked: by default the project's pending jobs through `resumePending(projectId)`; the app gives its own (the same
+   * offer its unlock makes, with each rerun's finish step). Never rejects; logs nothing.
+   */
+  private reoffer: (projectId: string) => void = (projectId) => void this.resumePending(projectId).catch(() => {});
+
+  /** FR-825 (R857 3): the app's own way to offer a project's pending jobs again (as at its unlock). */
+  setReoffer(fn: (projectId: string) => void): void {
+    this.reoffer = fn;
+  }
+
+  /** FR-825 (R857 3): offers a project's pending jobs again, once a job its lock cut has ended, if it is unlocked now. */
+  private reofferIfFree(projectId: string): void {
+    try {
+      if (this.closed || this.ending.signal.aborted || !this.repo.isUnlocked(projectId)) return;
+      this.reoffer(projectId);
+    } catch {
+      // never thrown from here
+    }
+  }
 
   /** Test seam: resolves once every tail of a job a lock cut has ended. */
   async tailsEnded(): Promise<void> {
@@ -502,14 +529,18 @@ export class WorkerClient {
     // the old worker job may still write there. It stays pending (a rerun reports it as held here, R486 c).
     if (heldTemp.has(`worker-${id}`)) throw new WorkerJobError("ALREADY_RUNNING", "the job is already running");
     claimed.add(id);
+    const life = { cutEnded: false };
     try {
-      return await this.runClaimed(id, projectId, job, resumed, chosenId);
+      return await this.runClaimed(id, projectId, job, resumed, chosenId, life);
     } finally {
       claimed.delete(id);
+      // FR-825 (R857 3): a job a lock cut, ended with its place freed: its project's pending jobs are offered again (an
+      // unlock meanwhile found it still running here and passed it over).
+      if (life.cutEnded) this.reofferIfFree(projectId);
     }
   }
 
-  private async runClaimed(id: string, projectId: string, job: WorkerJob, resumed: JobRecord | undefined, chosenId: boolean): Promise<JobResult> {
+  private async runClaimed(id: string, projectId: string, job: WorkerJob, resumed: JobRecord | undefined, chosenId: boolean, life: { cutEnded: boolean }): Promise<JobResult> {
     let decision: PolicyDecision | undefined;
     let stored: StoredJob;
     try {
@@ -646,7 +677,9 @@ export class WorkerClient {
         await this.transition(id, "running");
       } catch (err) {
         // Not recorded as running: the worker must not go on with a job the library is not tracking.
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`).catch(() => {});
+        // FR-825 (R857 4): for a job of an encrypted project the cancel waits neither past a lock nor for ever.
+        cut.cancelSent = true;
+        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, lockBound(lockStop)).catch(() => {});
         throw err;
       }
       const state = await this.poll(workerId, job, cut, lockStop);
@@ -726,10 +759,11 @@ export class WorkerClient {
       // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
       // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
       if (cut.at && cut.posted && !cut.ended) {
-        this.tail(tmp, cut, workerId, posting, postStop);
+        this.tail(tmp, cut, workerId, posting, postStop, projectId);
       } else {
         await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
         heldTemp.delete(`worker-${id}`);
+        if (cut.at) life.cutEnded = true;
       }
       activeTemp.delete(`worker-${id}`);
     }
@@ -744,8 +778,7 @@ export class WorkerClient {
       if (job.signal?.aborted && !cut.cancelSent) {
         cut.cancelSent = true;
         // FR-825 (R852 3): for a job of an encrypted project the caller's cancel waits neither past a lock nor for ever.
-        const stop = lockStop ? AbortSignal.any([lockStop, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)]) : undefined;
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, stop).catch(() => {});
+        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, lockBound(lockStop)).catch(() => {});
       }
       await sleepUnless(this.pollMs, lockStop);
       if (lockStop?.aborted) return undefined;
@@ -762,7 +795,9 @@ export class WorkerClient {
         }
         // Give up: ask the worker (best effort) to stop, so it does not keep writing into the temp
         // folder we are about to delete. The job stays pending and is resubmitted on next launch.
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`).catch(() => {});
+        // FR-825 (R857 4): for a job of an encrypted project the cancel waits neither past a lock nor for ever.
+        cut.cancelSent = true;
+        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, lockBound(lockStop)).catch(() => {});
         throw err;
       }
       if (typeof state.progress === "number" && state.progress !== last && state.status !== "cancelled") {
@@ -818,12 +853,12 @@ export class WorkerClient {
   /**
    * FR-825 (R852 2): the background tail of a job its project's lock cut whose worker had not said, within the bound,
    * that the job ended. The job itself has ended (its promise settled, its key copy dropped): the tail holds only the
-   * worker's job id (or the pending send) and the work folder's path. If the job was still being sent, it lets the send
+   * worker's job id (or the pending send), the work folder's path and the project's id (no key). If the job was still being sent, it lets the send
    * finish and sends the ONE cancel by the id that arrives; then it asks the worker every LOCK_TAIL_POLL_MS how the job
-   * stands until the worker says it ended, and only then removes the empty file and releases the name. It ends when the
-   * client is closed or the worker is gone (the name then stays held until the process ends). Never rejects; logs nothing.
+   * stands until the worker says it ended, and only then removes the empty file and releases the name; then, if the project
+   * is unlocked, its pending jobs are offered again (R857 3; the key comes the normal way). It ends when the client is closed or the worker is gone (the name then stays held until the process ends). Never rejects; logs nothing.
    */
-  private tail(tmp: string, cut: LockCut, knownId: string | undefined, posting: Promise<{ id: string }> | undefined, postStop: AbortController): void {
+  private tail(tmp: string, cut: LockCut, knownId: string | undefined, posting: Promise<{ id: string }> | undefined, postStop: AbortController, projectId: string): void {
     const ending = this.ending.signal;
     const run = async (): Promise<void> => {
       let workerId = knownId;
@@ -855,6 +890,7 @@ export class WorkerClient {
           if (TERMINAL.has(state.status)) {
             cut.ended = true;
             releasePlace(tmp);
+            this.reofferIfFree(projectId); // R857 3: the job's life is over
             return;
           }
         } catch (err) {

@@ -2161,6 +2161,11 @@ export class ServiceState {
     if (this.libraryFolderWatches.get(s.lib)?.gone) return;
     const client = w.clientFor(s.repo, s.index);
     s.workerClient = client;
+    // FR-825 (R857 3): a job a lock cut, whose place is freed while its project is unlocked, is offered again as the
+    // unlock offers it (each rerun with its finish step), once. (A stand-in client in a test may not have it.)
+    client.setReoffer?.((projectId) => {
+      if (this.session === s && s.workerClient === client) this.resumeWorkerJobs(s, projectId);
+    });
     proxyQueueFor(s.repo).setWorker(client);
     ocrQueueFor(s.repo).setWorker(client);
     // Once a move is stopping work for itself nothing is resumed: the library open after it resumes (R106 C1, R513 M1).

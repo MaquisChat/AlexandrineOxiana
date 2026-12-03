@@ -97,7 +97,7 @@ interface HeldJob {
 type CancelMode = "ok" | "never" | "writeAfter" | "slow";
 
 /** A media worker stand-in that holds each job (status "running") until released; a cancel ends it "cancelled". */
-async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok") {
+async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { dropPolls?: boolean } = {}) {
   const jobs: HeldJob[] = [];
   let releasedAll = false;
   const hanging: ServerResponse[] = [];
@@ -146,6 +146,8 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
       return send(202, { id: job.id, status: "running" });
     }
     job.polls++;
+    // `dropPolls`: the worker does not answer a poll at all (the connection is cut), as a worker gone away.
+    if (opts.dropPolls) return void req.socket.destroy();
     if (job.cancelled && cancelMode === "never") {
       hanging.push(res);
       return;
@@ -1048,5 +1050,215 @@ describe("FR-825 review round (R852): the place of a removed work folder is held
     expect(await workDirs()).toEqual([]);
     await repo.lockProject(pid);
     expect(await workDirs()).toEqual([]);
+  });
+});
+
+describe("FR-825 follow-up (R857): a job a lock cut is offered again once its place is free and its project unlocked; two more cancels are bounded by the lock", () => {
+  const transcribe = (input: string, out: string, signal?: AbortSignal) => ({
+    type: "audio.transcribe" as const,
+    input,
+    inputEncrypted: true,
+    output: join(files, out, "transcript"),
+    params: {},
+    ...(signal ? { signal } : {}),
+    finish: async () => {},
+  });
+
+  it("18. (R857 3 (i)) lock, unlock BEFORE the worker confirmed, then it confirms: the transcription is offered again once, with no other unlock, and runs once; its place stayed held till then", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const offered = vi.spyOn(client, "resumePending");
+    const run = client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const [dir] = await workDirs();
+    await repo.lockProject(pid);
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    await repo.unlockProject(pid, "pw");
+    // The unlock's own offer (as the service makes it): the place is held, nothing runs, nothing is failed.
+    expect(await client.resumePending(pid)).toEqual([]);
+    await pause(LOCK_TAIL_POLL_MS + 200);
+    expect(await placeOf(dir!)).toBe("held");
+    expect(worker.jobs).toHaveLength(1);
+    expect(offered).toHaveBeenCalledTimes(1);
+
+    worker.stop(worker.jobs[0]!);
+    worker.release();
+    await client.tailsEnded();
+    expect(offered).toHaveBeenCalledTimes(2);
+    expect(offered.mock.calls[1]).toEqual([pid]);
+    const again: Awaited<ReturnType<WorkerClient["resumePending"]>> = await offered.mock.results[1]!.value;
+    expect(again.map((x) => x.error)).toEqual([undefined]);
+    expect(worker.jobs).toHaveLength(2);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "done", error: undefined, kept: false }]);
+    expect(await workDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("19. (R857 3 (ii)) lock and unlock within the bound, the worker confirming after the unlock: offered again once, runs once", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const offered = vi.spyOn(client, "resumePending");
+    const run = client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const t0 = Date.now();
+    await repo.lockProject(pid);
+    await repo.unlockProject(pid, "pw");
+    // The unlock's own offer: the job is still being ended here (claimed): skipped.
+    expect(await client.resumePending(pid)).toEqual([]);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+    worker.stop(worker.jobs[0]!);
+    worker.release();
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    await until(() => offered.mock.calls.length === 2);
+    expect(offered.mock.calls[1]).toEqual([pid]);
+    const again: Awaited<ReturnType<WorkerClient["resumePending"]>> = await offered.mock.results[1]!.value;
+    expect(again.map((x) => x.error)).toEqual([undefined]);
+    await pause(100);
+    expect(offered).toHaveBeenCalledTimes(2);
+    expect(worker.jobs).toHaveLength(2);
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "done", error: undefined, kept: false }]);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("20. (R857 3 (iii)) the project still locked when the place is freed (by the tail, or at once): nothing is offered, no key is asked for", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const offered = vi.spyOn(client, "resumePending");
+    // By the tail.
+    const first = client.submit(pid, transcribe(input, "o1")).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    await repo.lockProject(pid);
+    expect(await first).toBeInstanceOf(ProjectLockedError);
+    worker.stop(worker.jobs[0]!);
+    await client.tailsEnded();
+    expect(await workDirs()).toEqual([]);
+    // At once (the worker confirms within the bound).
+    await repo.unlockProject(pid, "pw");
+    const second = client.submit(pid, transcribe(input, "o2")).catch((e: unknown) => e);
+    await until(() => (worker.jobs[1]?.polls ?? 0) > 0);
+    await repo.lockProject(pid);
+    worker.stop(worker.jobs[1]!);
+    expect(await second).toBeInstanceOf(ProjectLockedError);
+    await pause(100);
+    expect(await workDirs()).toEqual([]);
+    expect(repo.isUnlocked(pid)).toBe(false);
+    expect(offered).not.toHaveBeenCalled();
+    expect(worker.jobs).toHaveLength(2);
+  });
+
+  it("21. (R857 3 (iv)) the client closed before the job's place is freed: nothing is offered", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const offered = vi.spyOn(client, "resumePending");
+    const run = client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    await repo.lockProject(pid);
+    await repo.unlockProject(pid, "pw");
+    const closing = client.close();
+    worker.stop(worker.jobs[0]!);
+    worker.release();
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    await closing;
+    await pause(100);
+    expect(offered).not.toHaveBeenCalled();
+    expect(worker.jobs).toHaveLength(1);
+  });
+
+  it("22. (R857 3) the unlock's own offer racing the re-offer: the job runs once, never twice at once", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    let running = 0;
+    let most = 0;
+    const worker = await heldWorker(async (job) => {
+      running++;
+      most = Math.max(most, running);
+      await writeTranscript(job);
+      await pause(50);
+      running--;
+    }, "slow");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const offered = vi.spyOn(client, "resumePending");
+    const run = client.submit(pid, transcribe(input, "out")).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    await repo.lockProject(pid);
+    await repo.unlockProject(pid, "pw");
+    worker.stop(worker.jobs[0]!);
+    worker.release();
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    const own = client.resumePending(pid); // the unlock's own, at the same moment as the re-offer
+    await until(() => offered.mock.calls.length === 2);
+    const outs = (await Promise.all([own, ...offered.mock.results.map((r) => r.value)])).flat();
+    expect(outs.filter((x) => x.error !== undefined)).toEqual([]);
+    expect(new Set(outs.filter((x) => x.result !== undefined).map((x) => x.id)).size).toBe(1);
+    expect(worker.jobs).toHaveLength(2);
+    expect(most).toBe(1);
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "done", error: undefined, kept: false }]);
+  });
+
+  it("23. (R857 4) the job not recorded as running: its cancel, never answered, then the lock: settled within the bound plus a margin, no key copy, one cancel in all", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "never");
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const inner = client as unknown as { transition: (...a: unknown[]) => Promise<unknown> };
+    const real = inner.transition.bind(client);
+    vi.spyOn(inner, "transition").mockImplementation((...a: unknown[]) => (a[1] === "running" ? Promise.reject(new Error("the journal could not be written")) : real(...a)));
+    let settled = false;
+    const run = client
+      .submit(pid, transcribe(input, "out"))
+      .catch((e: unknown) => e)
+      .finally(() => {
+        settled = true;
+      });
+    await until(() => worker.jobs[0]?.cancelAsks === 1); // its cancel is in the air, never answered
+    await pause(100);
+    expect(settled).toBe(false);
+    expect(client.heldKeys).toBe(1);
+    const t0 = Date.now();
+    await repo.lockProject(pid);
+    await Promise.race([run, pause(LOCK_CANCEL_BOUND_MS + 1_000)]);
+    expect(settled).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    expect(client.heldKeys).toBe(0);
+    await pause(200); // the tail has begun
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("24. (R857 4) the worker given up (its polls unanswered), its cancel never answered, then the lock: settled within the bound plus a margin, no key copy, one cancel in all", async () => {
+    const { pid, input } = await encryptedInput();
+    const worker = await heldWorker(writeTranscript, "never", { dropPolls: true });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    let settled = false;
+    const run = client
+      .submit(pid, transcribe(input, "out"))
+      .catch((e: unknown) => e)
+      .finally(() => {
+        settled = true;
+      });
+    await until(() => worker.jobs[0]?.cancelAsks === 1); // the give-up cancel is in the air, never answered
+    await pause(100);
+    expect(settled).toBe(false);
+    expect(client.heldKeys).toBe(1);
+    const t0 = Date.now();
+    await repo.lockProject(pid);
+    await Promise.race([run, pause(LOCK_CANCEL_BOUND_MS + 1_000)]);
+    expect(settled).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(await run).toBeInstanceOf(ProjectLockedError);
+    expect(client.heldKeys).toBe(0);
+    await pause(200); // the tail has begun
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await plainFiles()).toEqual([]);
   });
 });

@@ -56,6 +56,8 @@ interface HeldWorker {
   jobs: HeldJob[];
   endpoint: { baseUrl: string; token: string };
   release(): void;
+  /** `slowCancel`: each job asked to cancel stops now (the next poll says "cancelled"). */
+  stopCancelled(): void;
   close(): Promise<void>;
 }
 
@@ -78,7 +80,8 @@ async function writeOutputs(job: HeldJob): Promise<void> {
   if (type === "pdf.ocr") await writeFile(`${output}.txt`, OUT_MARK);
 }
 
-async function heldWorker(): Promise<HeldWorker> {
+/** `slowCancel`: a cancel is answered, but the job goes on "running" until `stopCancelled` (a worker slow to stop). */
+async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWorker> {
   const jobs: HeldJob[] = [];
   let released = false;
   const server: Server = createServer(async (req, res) => {
@@ -99,7 +102,7 @@ async function heldWorker(): Promise<HeldWorker> {
     if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
     if (m![2]) {
       job.cancelAsks++;
-      job.cancelled = true;
+      if (!opts.slowCancel) job.cancelled = true;
       return send(202, { id: job.id, status: "running" });
     }
     job.polls++;
@@ -113,6 +116,9 @@ async function heldWorker(): Promise<HeldWorker> {
     endpoint: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "stub-token" },
     release: () => {
       released = true;
+    },
+    stopCancelled: () => {
+      for (const j of jobs) if (j.cancelAsks > 0) j.cancelled = true;
     },
     close: () => new Promise<void>((r) => server.close(() => r())),
   };
@@ -209,8 +215,8 @@ afterEach(async () => {
 });
 
 /** A service with an encrypted, unlocked project and the worker client in place. */
-async function encryptedService(): Promise<string> {
-  worker = await heldWorker();
+async function encryptedService(opts: { slowCancel?: boolean } = {}): Promise<string> {
+  worker = await heldWorker(opts);
   await start({ worker: provider(worker), autoStartWorker: true });
   expect((await call({ method: "POST", url: "/libraries", body: { path: libRoot(), name: "Lib" } })).status).toBe(200);
   const r = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } } });
@@ -375,6 +381,31 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
     expect((sfImg.pendingProxies ?? []).filter((j) => j.failed?.code === "PROJECT_LOCKED")).toEqual([]);
     expect(jobsOf("pdf.ocr").map((j) => j.cancelAsks)).toEqual([1, 0]);
     expect(jobsOf("image.proxy").map((j) => j.cancelAsks)).toEqual([1, 0]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("3g. (R857 3) a transcription cut by the lock whose worker says it stopped only after the unlock: it is offered again once, as the unlock offers it, and its transcript is stored", async () => {
+    const pid = await encryptedService({ slowCancel: true });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const transcriptions = () => worker!.jobs.filter((j) => j.body.type === "audio.transcribe");
+    const versions = async () => ((await call({ url: `/projects/${pid}/sources/${sid}/transcripts` })).json as { versions: unknown[] }).versions.length;
+    expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: { model: "small" } })).status).toBe(202);
+    await until(() => transcriptions().some((j) => j.polls > 0));
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(await plainFiles()).toEqual([]);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    await svc!.state.idle();
+    // The unlock's own offer found the job's place held (its worker has not said it stopped): nothing ran.
+    expect(transcriptions()).toHaveLength(1);
+    expect(await versions()).toBe(0);
+
+    worker!.release();
+    worker!.stopCancelled();
+    await until(async () => (await versions()) > 0); // stored by the rerun's finish step
+    await svc!.state.idle();
+    expect(transcriptions()).toHaveLength(2);
+    expect(transcriptions().map((j) => j.cancelAsks)).toEqual([1, 0]);
+    expect(await workDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
   });
 
