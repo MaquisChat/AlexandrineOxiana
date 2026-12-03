@@ -547,6 +547,12 @@ it("the Optional tools screen has no trial section and the trial route answers 4
 - An upstream answer 407 reaches the browser as the proxy's fixed 502; `PROXY_HEADER_TIMEOUT_MS = 10_000` is a fourth exported time-out.
 - The address rule refuses seven more special-purpose ranges (`192.88.99.0/24`, `100::/64`, `100:0:0:1::/64`, `2001:2::/48`, `2001:10::/28`, `3fff::/20`, `5f00::/16`), in the port and (FR-829) in the shell.
 
+**Rulings by the coordinator (Ruling R865, 3 December 2026), after Task 3's second look:**
+
+- **For Task 4 (binding): the proxy's user name and password go ONLY to the proxy.** The second look saw real Chromium, launched with Playwright's `proxy: { server, username, password }`, answer a web SERVER's `401` with the proxy's credentials (Playwright turns launch-level proxy credentials into credentials for every challenge). Task 4 therefore does not hand the credentials to Playwright in that form: it answers the browser's authentication requests itself (for example `Fetch.authRequired` through a CDP session: the credentials only when the challenge's source is the proxy, a cancel for a server's challenge), or by another means that gives the same. Task 4's browser-level test: a "public" origin that answers `401` with `WWW-Authenticate: Basic`, on plain http AND inside an https tunnel, never receives an `Authorization` header; the page from behind the proxy still loads. If no clean means exists with the pinned Playwright, the implementer reports the options before building.
+- The record of refusals is bounded in characters too: a key longer than 2,048 characters is recorded as its first 2,048 characters, `#`, and the SHA-256 of the whole key; `isMainRefused` shortens its lookup key the same way.
+- The proxy reads its options once at the start, into an object without a prototype; a later change of the caller's options object changes nothing. Task 4 passes the final options at the start.
+
 ## Nobody can test this here
 
 Part 1, the trial build (Optional tools screen, last section):
