@@ -276,6 +276,69 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     expect(await plainFiles()).toEqual([]);
   });
 
+  it("5f. (R866 4, M-3) a batch cut by a lock while an archive is being unpacked, unlocked and resumed (in the same batch-<id>): when the old unpacking answers late, the resumed run's folder and files stay, and the run ends well", async () => {
+    const { project: p } = await repo.createProject({ name: "Enc", governanceYaml: ENC_GOV, encryption: { enabled: true, passphrase: "pw" } });
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    const pdf = Buffer.concat([await buildPdf({ title: "Field notes", lines: ["page"] }), Buffer.from(`\n% ${MARK}\n`)]);
+    await writeFile(join(src, "b.zip"), buildZip([{ name: "notes.pdf", data: pdf }]));
+    // The first unpacking of b.zip is held before it writes its first entry (its room check).
+    let unpacking!: () => void;
+    const inFlight = new Promise<void>((r) => (unpacking = r));
+    let letGo!: () => void;
+    const gate = new Promise<void>((r) => (letGo = r));
+    let held = false;
+    bulkSpaceSeams.freeSpace = async (dir) => {
+      if (!held && basename(dir).startsWith("batch-")) {
+        held = true;
+        unpacking();
+        await gate;
+      }
+      return Number.MAX_SAFE_INTEGER;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await inFlight;
+    const [dir] = await batchDirs();
+    repo.lockProject(p.id);
+    const r1 = await h.done;
+    expect(r1.state).toBe("failed"); // the lock's path
+    expect(await placeOf(dir!)).toBe("held");
+
+    // Unlocked and resumed: the run works in the same batch-<id>, and is held at its store (its entry unpacked).
+    await repo.unlockProject(p.id, "pw");
+    let reached!: () => void;
+    const atStore = new Promise<void>((r) => (reached = r));
+    let release!: () => void;
+    const storeHeld = new Promise<void>((r) => (release = r));
+    storeSeam.before = async () => {
+      reached();
+      await storeHeld;
+    };
+    // (Resumed from a copy of the source folder: the first one still has the given-up read outstanding, which stops a run.)
+    const src2 = join(tmp, "src2");
+    await mkdir(src2, { recursive: true });
+    await writeFile(join(src2, "b.zip"), buildZip([{ name: "notes.pdf", data: pdf }]));
+    const h2 = await bulk.resumeBatch(p.id, h.batchId, folderAdapter(src2));
+    await atStore;
+    expect(await placeOf(dir!)).toBe("folder");
+    const resumedFiles = await walk(join(lib.root, ".tmp", dir!));
+    expect(resumedFiles).toEqual([expect.stringMatching(/^zip-\d+\/notes\.pdf$/)]);
+
+    // The old unpacking answers late: the held name is released, but the resumed run's folder and files are left.
+    const released = new Promise<string>((res) => (releaseSeam.on = res));
+    letGo();
+    expect(basename(await released)).toBe(dir);
+    expect(heldTemp.has(dir!)).toBe(false);
+    expect(await placeOf(dir!)).toBe("folder");
+    expect(await walk(join(lib.root, ".tmp", dir!))).toEqual(resumedFiles);
+
+    release();
+    const r2 = await h2.done;
+    expect(r2.state).toBe("finished");
+    expect(r2.counts.failed).toBe(0);
+    expect(await batchDirs()).toEqual([]);
+  });
+
   it("5d. (R852 7, the review's B4) a run that ended before any lock leaves no listener: a later lock writes no stray empty file", async () => {
     const { project: p } = await repo.createProject({ name: "Enc", governanceYaml: ENC_GOV, encryption: { enabled: true, passphrase: "pw" } });
     const src = join(tmp, "src");
