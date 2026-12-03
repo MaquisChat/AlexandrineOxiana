@@ -22,6 +22,8 @@ export const PROXY_CONNECT_TIMEOUT_MS = 10_000;
 export const PROXY_IDLE_TIMEOUT_MS = 30_000;
 /** How long the proxy waits for its own lookup of a name; after it, the request is `unresolved`. */
 export const PROXY_RESOLVE_TIMEOUT_MS = 10_000;
+/** How long a request's header block may take to arrive before the connection is cut. */
+export const PROXY_HEADER_TIMEOUT_MS = 10_000;
 
 export type Refusal = "private-address" | "port" | "unresolved" | "too-many-requests" | "too-much-data" | "scheme";
 export interface ProxyStats {
@@ -46,12 +48,14 @@ export interface FetchProxyOptions {
   maxBytes: number;
   /** Requests and CONNECTs; the ones after it are refused. */
   maxRequests: number;
+  // Every option named `testOnly…` is IGNORED unless `process.env.NODE_ENV === "test"` when `startFetchProxy` is
+  // called (R853, point 2): nothing a product passes by mistake can weaken the rule.
   /** TESTS ONLY: loopback addresses on these ports count as public, and these ports as page ports. */
   testOnlyPublicLoopbackPorts?: readonly number[];
   /** TESTS ONLY: these ports count as page ports (their addresses are checked as any other). */
   testOnlyExtraPorts?: readonly number[];
   /** TESTS ONLY: shortened time-outs. */
-  testOnlyTimeouts?: { connectMs?: number; idleMs?: number; resolveMs?: number };
+  testOnlyTimeouts?: { connectMs?: number; idleMs?: number; resolveMs?: number; headerMs?: number };
   /** TESTS ONLY: opens the upstream connection to the checked address in place of `net.connect`. */
   testOnlyConnect?: (ip: string, port: number) => net.Socket;
 }
@@ -66,6 +70,53 @@ const REASON_403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: c
 const REASON_407 = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="page"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n';
 const REASON_502 = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const NOT_PASSED_ON = new Set(["proxy-authorization", "proxy-connection"]);
+const FIXED_REASON = { 403: "Forbidden", 407: "Proxy Authentication Required", 502: "Bad Gateway" } as const;
+/** A header name as HTTP allows it (a token). */
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u;
+
+/**
+ * The one guard of every handler that runs on foreign input (R855, C1): runs `fn`; a synchronous throw, or a
+ * rejection of the promise it returns, ends that one exchange through `fail` (itself guarded) and is neither
+ * thrown on, left unhandled nor logged.
+ */
+function shield<A extends unknown[]>(fail: () => void, fn: (...a: A) => unknown): (...a: A) => void {
+  const end = (): void => {
+    try {
+      fail();
+    } catch {
+      // nothing more to end
+    }
+  };
+  return (...a: A): void => {
+    try {
+      const r = fn(...a);
+      if (r instanceof Promise) r.then(undefined, end);
+    } catch {
+      end();
+    }
+  };
+}
+
+/**
+ * Whether an upstream answer's status and reason phrase may be passed on: a status from 100 to 999 and a reason of
+ * tab, space and visible ASCII only (anything else gets the fixed 502; Node's own check would throw on some).
+ */
+function passable(status: number, reason: string): boolean {
+  return Number.isInteger(status) && status >= 100 && status <= 999 && /^[\t\x20-\x7e]*$/u.test(reason);
+}
+
+/** Raw header pairs without `Proxy-Authenticate`: an origin never asks the browser for the proxy's credentials. */
+function withoutProxyAuthenticate(raw: readonly string[]): string[] {
+  const kept: string[] = [];
+  for (const [name, value] of pairsOf(raw)) if (name.toLowerCase() !== "proxy-authenticate") kept.push(name, value);
+  return kept;
+}
+
+function pairsOf(raw: readonly string[]): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i + 1 < raw.length; i += 2) pairs.push([raw[i]!, raw[i + 1]!]);
+  return pairs;
+}
 
 async function systemResolve(host: string): Promise<string[]> {
   const found = await lookup(host, { all: true });
@@ -118,29 +169,34 @@ function connectKey(host: string, port: number): string {
 }
 
 export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy> {
+  // The test-only options count only in a test run, read now (not when the module was loaded) (R853, point 2).
+  const t: Partial<FetchProxyOptions> = process.env.NODE_ENV === "test" ? o : {};
   const username = randomBytes(16).toString("hex");
   const password = randomBytes(16).toString("hex");
   const expected = createHash("sha256").update(`${username}:${password}`, "utf8").digest();
   const resolve = o.resolve ?? systemResolve;
-  const connectUpstream = o.testOnlyConnect ?? defaultConnect;
-  const publicLoopbackPorts = new Set(o.testOnlyPublicLoopbackPorts ?? []);
-  const ports = new Set([...PAGE_FETCH_PORTS, ...publicLoopbackPorts, ...(o.testOnlyExtraPorts ?? [])]);
-  const connectMs = o.testOnlyTimeouts?.connectMs ?? PROXY_CONNECT_TIMEOUT_MS;
-  const idleMs = o.testOnlyTimeouts?.idleMs ?? PROXY_IDLE_TIMEOUT_MS;
-  const resolveMs = o.testOnlyTimeouts?.resolveMs ?? PROXY_RESOLVE_TIMEOUT_MS;
+  const connectUpstream = t.testOnlyConnect ?? defaultConnect;
+  const publicLoopbackPorts = new Set(t.testOnlyPublicLoopbackPorts ?? []);
+  const ports = new Set([...PAGE_FETCH_PORTS, ...publicLoopbackPorts, ...(t.testOnlyExtraPorts ?? [])]);
+  const connectMs = t.testOnlyTimeouts?.connectMs ?? PROXY_CONNECT_TIMEOUT_MS;
+  const idleMs = t.testOnlyTimeouts?.idleMs ?? PROXY_IDLE_TIMEOUT_MS;
+  const resolveMs = t.testOnlyTimeouts?.resolveMs ?? PROXY_RESOLVE_TIMEOUT_MS;
+  const headerMs = t.testOnlyTimeouts?.headerMs ?? PROXY_HEADER_TIMEOUT_MS;
 
   let closed = false;
   let requests = 0;
   let bytes = 0;
   let overflowed = false;
   let tooMany = false;
-  const refused: Array<{ reason: Refusal; key: string | undefined; first: boolean }> = [];
-  /** The first request for each address: its refusal, or null when it was let through. */
-  const firstOutcome = new Map<string, Refusal | null>();
+  const refused: Array<{ reason: Refusal; key: string | undefined }> = [];
+  /** The most recent refusal of each address (at most `maxRequests` addresses). */
+  const lastRefusal = new Map<string, Refusal>();
   const mainKeys = new Set<string>();
   const sockets = new Set<net.Socket>();
   const waits = new Set<() => void>();
   const counted = new WeakMap<net.Socket, number>();
+  /** The upstream sockets opened for each client socket: ended when that client leaves. */
+  const upstreamsOf = new WeakMap<net.Socket, Set<net.Socket>>();
 
   function track(s: net.Socket): void {
     if (closed) {
@@ -149,7 +205,28 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     }
     sockets.add(s);
     s.on("error", () => {});
-    s.once("close", () => sockets.delete(s));
+    s.once("close", shield(() => s.destroy(), () => sockets.delete(s)));
+  }
+
+  /** Ties `up` to `client`: when the client leaves, its upstream is ended at once (R855, M2). */
+  function own(client: net.Socket, up: net.Socket): void {
+    let set = upstreamsOf.get(client);
+    if (set === undefined) {
+      const mine = new Set<net.Socket>();
+      set = mine;
+      upstreamsOf.set(client, mine);
+      client.once("close", shield(() => client.destroy(), () => {
+        for (const u of [...mine]) u.destroy();
+        mine.clear();
+      }));
+    }
+    if (client.destroyed) {
+      up.destroy();
+      return;
+    }
+    const held = set;
+    held.add(up);
+    up.once("close", shield(() => up.destroy(), () => held.delete(up)));
   }
 
   function destroyAll(): void {
@@ -167,18 +244,18 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     bytes += now - before;
     if (bytes >= o.maxBytes) {
       overflowed = true;
-      refused.push({ reason: "too-much-data", key: undefined, first: false });
+      refused.push({ reason: "too-much-data", key: undefined });
       destroyAll();
     }
   }
 
-  function decide(key: string | undefined, outcome: Refusal | null): void {
-    let first = false;
-    if (key !== undefined && !firstOutcome.has(key)) {
-      firstOutcome.set(key, outcome);
-      first = true;
-    }
-    if (outcome !== null) refused.push({ reason: outcome, key, first });
+  /**
+   * Records a refusal under its address (the most recent one wins; a new address only while fewer than
+   * `maxRequests` are held) and, when `count`, in `stats().refused`.
+   */
+  function decide(key: string | undefined, outcome: Refusal, count: boolean): void {
+    if (key !== undefined && (lastRefusal.has(key) || lastRefusal.size < o.maxRequests)) lastRefusal.set(key, outcome);
+    if (count) refused.push({ reason: outcome, key });
   }
 
   function authorized(header: string | undefined): boolean {
@@ -202,7 +279,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
         done(v);
       };
       const cancel = (): void => finish(undefined);
-      const timer = setTimeout(cancel, resolveMs);
+      const timer = setTimeout(shield(cancel, cancel), resolveMs);
       waits.add(cancel);
       let answer: Promise<string[]>;
       try {
@@ -212,8 +289,8 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
         return;
       }
       answer.then(
-        (v) => finish(Array.isArray(v) && v.every((a) => typeof a === "string") ? [...v] : undefined),
-        () => finish(undefined),
+        shield(cancel, (v: unknown) => finish(Array.isArray(v) && v.every((a) => typeof a === "string") ? [...(v as string[])] : undefined)),
+        shield(cancel, () => finish(undefined)),
       );
     });
   }
@@ -231,15 +308,17 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
    */
   async function admit(key: string | undefined, target: Target | undefined, client: net.Socket): Promise<{ ip: string } | Refusal | "gone"> {
     requests++;
-    if (overflowed) return "too-much-data";
+    // The two limits are in stats() once each (a page cannot grow it), and under every address they refuse.
+    if (overflowed) {
+      decide(key, "too-much-data", false);
+      return "too-much-data";
+    }
     if (requests > o.maxRequests) {
-      if (!tooMany) {
-        tooMany = true;
-        decide(key, "too-many-requests");
-      }
+      decide(key, "too-many-requests", !tooMany);
+      tooMany = true;
       return "too-many-requests";
     }
-    const refuse = (r: Refusal): Refusal => (decide(key, r), r);
+    const refuse = (r: Refusal): Refusal => (decide(key, r, true), r);
     if (target === undefined) return refuse("scheme");
     if (!ports.has(target.port)) return refuse("port");
     // A literal is checked as it is (one with a zone id is refused by the rule); anything else is looked up.
@@ -247,42 +326,36 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     if (closed || client.destroyed) return "gone";
     if (ips === undefined || ips.length === 0) return refuse("unresolved");
     if (!ips.every((ip) => allowed(ip, target.port))) return refuse("private-address");
-    decide(key, null);
     return { ip: ips[0]! };
   }
 
-  /** The upstream connection to the checked address, with its connect and idle time-outs. */
-  function openUpstream(ip: string, port: number): net.Socket {
+  /** The upstream connection to the checked address, with its connect and idle time-outs; tied to its client. */
+  function openUpstream(ip: string, port: number, client: net.Socket): net.Socket {
     const up = connectUpstream(ip, port);
     track(up);
-    const timer = setTimeout(() => up.destroy(), connectMs);
-    up.once("connect", () => clearTimeout(timer));
-    up.once("close", () => clearTimeout(timer));
-    up.setTimeout(idleMs, () => up.destroy());
-    up.on("data", () => tally(up));
+    own(client, up);
+    const end = (): void => void up.destroy();
+    const timer = setTimeout(shield(end, end), connectMs);
+    up.once("connect", shield(end, () => clearTimeout(timer)));
+    up.once("close", shield(end, () => clearTimeout(timer)));
+    up.setTimeout(idleMs, shield(end, end));
+    up.on("data", shield(end, () => tally(up)));
     return up;
   }
 
   /** Both ways, raw, counted; either side's end or idle time-out ends both. */
-  function join(client: net.Socket, up: net.Socket, head: Buffer): void {
-    client.setTimeout(idleMs, () => client.destroy());
-    client.on("data", () => tally(client));
+  function join(client: net.Socket, up: net.Socket, head: Buffer, fail: () => void): void {
     const both = (): void => {
       client.destroy();
       up.destroy();
     };
-    client.once("close", both);
-    up.once("close", both);
+    client.setTimeout(idleMs, shield(both, both));
+    client.on("data", shield(fail, () => tally(client)));
+    client.once("close", shield(both, both));
+    up.once("close", shield(both, both));
     if (head.length > 0) up.write(head);
     client.pipe(up);
     up.pipe(client);
-  }
-
-  /** The raw head of a request passed on: origin-form, every header but the proxy's own. */
-  function rawHead(req: http.IncomingMessage, url: URL): string {
-    let text = `${req.method ?? "GET"} ${url.pathname}${url.search} HTTP/1.1\r\n`;
-    for (const [name, value] of headerPairs(req.rawHeaders, url)) text += `${name}: ${value}\r\n`;
-    return `${text}\r\n`;
   }
 
   function headerPairs(raw: readonly string[], url: URL): Array<[string, string]> {
@@ -299,156 +372,259 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     return pairs;
   }
 
-  const server = http.createServer();
-  server.timeout = idleMs;
-  server.on("timeout", (s: net.Socket) => s.destroy());
-  server.on("connection", (s: net.Socket) => track(s));
-  // A request the parser cannot read: the fixed refusal, nothing recorded (its credentials are unknown).
-  server.on("clientError", (_err: Error, s: net.Socket) => {
-    if (s.writable) s.end(REASON_403);
-    s.destroy();
+  /**
+   * One exchange's way out: the fixed 502 when nothing was sent to the client yet, otherwise both sides
+   * destroyed. For a plain request `res` is its answer; for a tunnel or an upgrade, `sent` says whether
+   * anything was written to the raw client socket. Never throws.
+   */
+  function exchangeOf(client: net.Socket, res?: http.ServerResponse): { up: net.Socket | undefined; sent: boolean; fail: () => void } {
+    const x = {
+      up: undefined as net.Socket | undefined,
+      sent: false,
+      fail: (): void => {
+        try {
+          x.up?.destroy();
+          if (res !== undefined) {
+            if (res.headersSent || client.destroyed) client.destroy();
+            else {
+              res.writeHead(502, "Bad Gateway", { "Content-Length": "0", Connection: "close" });
+              res.end();
+            }
+          } else if (!x.sent && client.writable) client.end(REASON_502);
+          else client.destroy();
+        } catch {
+          client.destroy();
+        }
+      },
+    };
+    return x;
+  }
+
+  const server = http.createServer({
+    // A header block that never ends is cut (R855, M3); Node checks its connections against it this often.
+    headersTimeout: headerMs,
+    connectionsCheckingInterval: Math.max(1, Math.floor(headerMs / 10)),
   });
+  server.setTimeout(idleMs);
+  server.on("timeout", (s: net.Socket) => shield(() => s.destroy(), () => s.destroy())());
+  server.on("connection", (s: net.Socket) => shield(() => s.destroy(), () => track(s))());
+  // A request the parser cannot read: the fixed refusal, nothing recorded (its credentials are unknown).
+  server.on("clientError", (_err: Error, s: net.Socket) =>
+    shield(() => s.destroy(), () => {
+      if (s.writable) s.end(REASON_403);
+      s.destroy();
+    })(),
+  );
   server.on("error", () => {});
 
   server.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
-    res.sendDate = false;
     const client = req.socket;
-    req.on("error", () => {});
-    res.on("error", () => {});
-    const answer = (status: number): void => {
-      if (res.headersSent) {
-        client.destroy();
-        return;
-      }
-      const headers: Record<string, string> = { "Content-Length": "0", Connection: "close" };
-      if (status === 407) headers["Proxy-Authenticate"] = 'Basic realm="page"';
-      res.writeHead(status, headers);
-      res.end();
-    };
-    tally(client);
-    if (!authorized(req.headers["proxy-authorization"])) {
-      answer(407);
-      return;
-    }
-    const parsed = absoluteTarget(req.url ?? "");
-    void admit(parsed === undefined ? undefined : keyOfUrl(parsed.url), parsed?.target, client).then((a) => {
-      if (a === "gone") {
-        client.destroy();
-        return;
-      }
-      if (typeof a === "string") {
-        answer(403);
-        return;
-      }
-      const { url, target } = parsed!;
-      const up = openUpstream(a.ip, target.port);
-      let connected = false;
-      up.once("close", () => {
-        if (!connected) answer(502);
-      });
-      up.once("connect", () => {
-        connected = true;
-        if (closed || client.destroyed) {
-          up.destroy();
+    const x = exchangeOf(client, res);
+    shield(x.fail, () => {
+      res.sendDate = false;
+      req.on("error", () => {});
+      res.on("error", () => {});
+      const answer = (status: 403 | 407 | 502): void => {
+        if (res.headersSent || client.destroyed) {
+          client.destroy();
           return;
         }
-        // Connected to the checked address already: the request only writes into this socket.
-        const out = http.request({
-          method: req.method,
-          path: `${url.pathname}${url.search}`,
-          headers: headerPairs(req.rawHeaders, url).flat(),
-          setHost: false,
-          createConnection: () => up,
-        });
-        out.on("error", () => {
-          up.destroy();
-          answer(502);
-        });
-        out.on("response", (upRes: http.IncomingMessage) => {
-          upRes.on("error", () => client.destroy());
-          upRes.on("data", () => tally(up));
-          upRes.on("end", () => {
-            tally(up);
-            up.destroy();
-          });
-          if (closed || client.destroyed) {
-            up.destroy();
+        const headers: Record<string, string> = { "Content-Length": "0", Connection: "close" };
+        if (status === 407) headers["Proxy-Authenticate"] = 'Basic realm="page"';
+        res.writeHead(status, FIXED_REASON[status], headers);
+        res.end();
+      };
+      tally(client);
+      if (!authorized(req.headers["proxy-authorization"])) {
+        answer(407);
+        return;
+      }
+      const parsed = absoluteTarget(req.url ?? "");
+      const admitted = admit(parsed === undefined ? undefined : keyOfUrl(parsed.url), parsed?.target, client);
+      admitted.then(
+        shield(x.fail, (a: Awaited<typeof admitted>) => {
+          if (a === "gone") {
+            client.destroy();
             return;
           }
-          res.writeHead(upRes.statusCode ?? 502, upRes.statusMessage, upRes.rawHeaders);
-          upRes.pipe(res);
-        });
-        // The body is counted as it is passed on (a "data" listener before the pipe would drop it).
-        req.on("data", () => tally(client));
-        req.on("end", () => tally(client));
-        req.pipe(out);
-      });
-    });
+          if (typeof a === "string") {
+            answer(403);
+            return;
+          }
+          const { url, target } = parsed!;
+          const up = openUpstream(a.ip, target.port, client);
+          x.up = up;
+          let connected = false;
+          up.once("close", shield(x.fail, () => {
+            if (!connected) answer(502);
+          }));
+          up.once("connect", shield(x.fail, () => {
+            connected = true;
+            if (closed || client.destroyed) {
+              up.destroy();
+              return;
+            }
+            // Connected to the checked address already: the request only writes into this socket.
+            const out = http.request({
+              method: req.method,
+              path: `${url.pathname}${url.search}`,
+              headers: headerPairs(req.rawHeaders, url).flat(),
+              setHost: false,
+              createConnection: () => up,
+            });
+            out.on("error", shield(x.fail, () => x.fail()));
+            out.on("response", shield(x.fail, (upRes: http.IncomingMessage) => {
+              upRes.on("error", shield(x.fail, () => client.destroy()));
+              upRes.on("data", shield(x.fail, () => tally(up)));
+              upRes.on("end", shield(x.fail, () => {
+                tally(up);
+                up.destroy();
+              }));
+              if (closed || client.destroyed) {
+                up.destroy();
+                return;
+              }
+              const status = upRes.statusCode ?? 0;
+              const reason = upRes.statusMessage ?? "";
+              // A status or a reason phrase that cannot be passed on, and an origin asking for proxy credentials.
+              if (!passable(status, reason) || status === 407) {
+                x.fail();
+                return;
+              }
+              res.writeHead(status, reason, withoutProxyAuthenticate(upRes.rawHeaders));
+              upRes.pipe(res);
+            }));
+            // The body is counted as it is passed on (a "data" listener before the pipe would drop it).
+            req.on("data", shield(x.fail, () => tally(client)));
+            req.on("end", shield(x.fail, () => tally(client)));
+            req.pipe(out);
+          }));
+        }),
+        () => x.fail(),
+      );
+    })();
   });
 
-  // An absolute-URI request with `Upgrade` (a WebSocket over plain http): the same checks, then raw both ways.
+  // An absolute-URI request with `Upgrade` (a WebSocket over plain http): the same checks; the upstream's 101 is
+  // read and passed on without Proxy-Authenticate, then raw both ways; any other answer gets the fixed 502.
   server.on("upgrade", (req: http.IncomingMessage, client: net.Socket, head: Buffer) => {
-    tally(client);
-    if (!authorized(req.headers["proxy-authorization"])) {
-      client.end(REASON_407);
-      return;
-    }
-    const parsed = absoluteTarget(req.url ?? "");
-    void admit(parsed === undefined ? undefined : keyOfUrl(parsed.url), parsed?.target, client).then((a) => {
-      if (a === "gone") {
-        client.destroy();
+    const x = exchangeOf(client);
+    shield(x.fail, () => {
+      tally(client);
+      if (!authorized(req.headers["proxy-authorization"])) {
+        x.sent = true;
+        client.end(REASON_407);
         return;
       }
-      if (typeof a === "string") {
-        client.end(REASON_403);
-        return;
-      }
-      const up = openUpstream(a.ip, parsed!.target.port);
-      let connected = false;
-      up.write(rawHead(req, parsed!.url));
-      up.once("connect", () => {
-        connected = true;
-        join(client, up, head);
-      });
-      up.once("close", () => {
-        if (!connected && !client.destroyed) client.end(REASON_502);
-      });
-    });
+      const parsed = absoluteTarget(req.url ?? "");
+      const admitted = admit(parsed === undefined ? undefined : keyOfUrl(parsed.url), parsed?.target, client);
+      admitted.then(
+        shield(x.fail, (a: Awaited<typeof admitted>) => {
+          if (a === "gone") {
+            client.destroy();
+            return;
+          }
+          if (typeof a === "string") {
+            x.sent = true;
+            client.end(REASON_403);
+            return;
+          }
+          const { url, target } = parsed!;
+          const up = openUpstream(a.ip, target.port, client);
+          x.up = up;
+          let connected = false;
+          up.once("connect", shield(x.fail, () => {
+            connected = true;
+            if (closed || client.destroyed) {
+              up.destroy();
+              return;
+            }
+            const out = http.request({
+              method: req.method,
+              path: `${url.pathname}${url.search}`,
+              headers: headerPairs(req.rawHeaders, url).flat(),
+              setHost: false,
+              createConnection: () => up,
+            });
+            out.on("error", shield(x.fail, () => x.fail()));
+            out.on("response", shield(x.fail, (upRes: http.IncomingMessage) => {
+              upRes.on("error", () => {});
+              x.fail();
+            }));
+            out.on("upgrade", shield(x.fail, (upRes: http.IncomingMessage, upSocket: net.Socket, upHead: Buffer) => {
+              const reason = upRes.statusMessage ?? "";
+              if (closed || client.destroyed || upSocket !== up || !passable(101, reason)) {
+                x.fail();
+                return;
+              }
+              let text = `HTTP/1.1 101 ${reason}\r\n`;
+              for (const [name, value] of pairsOf(withoutProxyAuthenticate(upRes.rawHeaders))) {
+                if (!HEADER_NAME.test(name) || /[\r\n\0]/u.test(value)) {
+                  x.fail();
+                  return;
+                }
+                text += `${name}: ${value}\r\n`;
+              }
+              x.sent = true;
+              client.write(`${text}\r\n`, "latin1");
+              if (upHead.length > 0) client.write(upHead);
+              join(client, up, head, x.fail);
+            }));
+            out.end();
+          }));
+          up.once("close", shield(x.fail, () => {
+            if (!connected && !client.destroyed) x.fail();
+          }));
+        }),
+        () => x.fail(),
+      );
+    })();
   });
 
   // A tunnel: the same checks on `host:port`; nothing inside is read or rewritten.
   server.on("connect", (req: http.IncomingMessage, client: net.Socket, head: Buffer) => {
-    tally(client);
-    if (!authorized(req.headers["proxy-authorization"])) {
-      client.end(REASON_407);
-      return;
-    }
-    const target = authorityTarget(req.url ?? "");
-    const key = target === undefined ? undefined : connectKey(target.host, target.port);
-    void admit(key, target, client).then((a) => {
-      if (a === "gone") {
-        client.destroy();
+    const x = exchangeOf(client);
+    shield(x.fail, () => {
+      tally(client);
+      if (!authorized(req.headers["proxy-authorization"])) {
+        x.sent = true;
+        client.end(REASON_407);
         return;
       }
-      if (typeof a === "string") {
-        client.end(REASON_403);
-        return;
-      }
-      const up = openUpstream(a.ip, target!.port);
-      let connected = false;
-      up.once("connect", () => {
-        connected = true;
-        if (closed || client.destroyed) {
-          up.destroy();
-          return;
-        }
-        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        join(client, up, head);
-      });
-      up.once("close", () => {
-        if (!connected && !client.destroyed) client.end(REASON_502);
-      });
-    });
+      const target = authorityTarget(req.url ?? "");
+      const key = target === undefined ? undefined : connectKey(target.host, target.port);
+      const admitted = admit(key, target, client);
+      admitted.then(
+        shield(x.fail, (a: Awaited<typeof admitted>) => {
+          if (a === "gone") {
+            client.destroy();
+            return;
+          }
+          if (typeof a === "string") {
+            x.sent = true;
+            client.end(REASON_403);
+            return;
+          }
+          const up = openUpstream(a.ip, target!.port, client);
+          x.up = up;
+          let connected = false;
+          up.once("connect", shield(x.fail, () => {
+            connected = true;
+            if (closed || client.destroyed) {
+              up.destroy();
+              return;
+            }
+            x.sent = true;
+            client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            join(client, up, head, x.fail);
+          }));
+          up.once("close", shield(x.fail, () => {
+            if (!connected && !client.destroyed) x.fail();
+          }));
+        }),
+        () => x.fail(),
+      );
+    })();
   });
 
   await new Promise<void>((done, fail) => {
@@ -467,8 +643,16 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     stats: () => ({
       requests,
       bytes,
-      refused: refused.map((r) => ({ reason: r.reason, mainFrame: r.first && r.key !== undefined && mainKeys.has(r.key) })),
+      refused: refused.map((r) => ({ reason: r.reason, mainFrame: r.key !== undefined && mainKeys.has(r.key) })),
     }),
+    /**
+     * The most recent refusal recorded for this address (plain http: the exact address without its fragment;
+     * https: the host and port of the CONNECT), or undefined when none was. CONTRACT for the caller (Task 4): ask
+     * only after the browser reported that the main-frame navigation FAILED, or that it was answered with status
+     * 403 on plain http; the answer is then the reason. A page that loaded is never asked about, so a later refused
+     * tunnel to the same host cannot turn it into a refused page. Every address asked about marks its refusals
+     * `mainFrame` in `stats().refused`.
+     */
     isMainRefused(address: string): Refusal | undefined {
       let url: URL;
       try {
@@ -481,7 +665,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
       else if (url.protocol === "http:") key = keyOfUrl(url);
       else return undefined;
       mainKeys.add(key);
-      return firstOutcome.get(key) ?? undefined;
+      return lastRefusal.get(key);
     },
     close(): void {
       closed = true;
