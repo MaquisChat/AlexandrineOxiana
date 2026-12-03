@@ -32,7 +32,7 @@ import type { ProjectState } from "./state.js";
 import { foldName, namesIn } from "./io.js";
 import { runMutation } from "./mutate.js";
 import { maybeCrash } from "./seams.js";
-import { shredIndexCopies } from "../index/rebuild.js";
+import { markRebuildsOvertaken, rebuildSwapsSettled, shredIndexCopies } from "../index/rebuild.js";
 import { readSourceFile, writeSourceFile } from "./sources.js";
 import type { RepoCore } from "./state.js";
 
@@ -109,6 +109,11 @@ export async function destroyAssets(
     { action: "delete" },
     async (tx) => {
       if (input.onlyDue) await assertDue(core, projectId, st, input.onlyDue, input.plan);
+      // R871: at the commit (before the re-index below), a rebuild pass running now has read what is destroyed here:
+      // it is marked overtaken and never becomes the index. A pass already putting its file in place is waited for,
+      // so the re-index writes into the index then in place.
+      tx.onCommit(() => markRebuildsOvertaken(core.root));
+      tx.index(() => rebuildSwapsSettled(core.root));
       const destroyed: Array<{ asset: Asset; sourceId: string }> = [];
       for (const item of input.plan) {
         const cur: SourceFile = await readSourceFile(core, st, item.sourceId);

@@ -502,6 +502,9 @@ describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the in
           const own = indexNamed().filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`) && !f.includes("0190f0f0"));
           await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
           ownDuring = indexNamed().filter((f) => own.includes(f));
+          // R871: right after the destruction the live index finds nothing and holds no byte of it.
+          expect(found(WORD)).toEqual([]);
+          expect((await rawIndexBytes()).includes(WORD)).toBe(false);
           expect(ownDuring.length).toBeGreaterThan(0);
           expect(ownDuring).toEqual(own);
           expect(indexNamed().some((f) => f.includes("0190f0f0") || f.includes(".corrupt-"))).toBe(false);
@@ -513,8 +516,127 @@ describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the in
     expect(found(WORD)).toEqual([]);
     expect(found("harbour")).toEqual([sf.source.id]);
     expect(indexNamed().filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`))).toEqual([]);
-    handle.db.pragma("wal_checkpoint(TRUNCATE)");
     expect((await rawIndexBytes()).includes(WORD)).toBe(false);
+  });
+});
+
+describe("FR-833 second follow-up (R871): a rebuild pass that a destruction overtakes never becomes the index", () => {
+  async function sources(n: number, word = (i: number) => `zarquentil${"abcdefgh"[i]}x`) {
+    const p = await makeProject(kit, GOV(false));
+    const out: SourceFile[] = [];
+    for (let i = 0; i < n; i++) {
+      const sf = await rawSource(p);
+      await derived(p, sf, "ocr-text", "txt", `${word(i)} harbour ledger`);
+      expect(found(word(i))).toEqual([sf.source.id]);
+      out.push(sf);
+    }
+    return { p, list: out, words: out.map((_, i) => word(i)) };
+  }
+  /** The live index finds none of `words` and its three files hold no byte of them (`searchable`: the handle is open). */
+  async function clean(words: string[], searchable = true) {
+    if (searchable) for (const w of words) expect(found(w), w).toEqual([]);
+    const raw = await rawIndexBytes();
+    for (const w of words) expect(raw.includes(w), `bytes: ${w}`).toBe(false);
+  }
+  const own = () => readdirSync(kit.lib.root).filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`) && !/-(wal|shm|journal)$/.test(f));
+
+  it("a destruction inside the pass: the pass's file is destroyed (overwritten), never put in place; a second pass builds; no word at any step", async () => {
+    const { p, list, words } = await sources(1);
+    const { link } = await import("node:fs/promises");
+    const outside = join(kit.tmp, "overtaken-link");
+    let passes = 0;
+    const seen: string[] = [];
+    const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: async () => {
+          passes++;
+          seen.push(`complete-${passes}`);
+          if (passes === 1) {
+            const mine = own();
+            expect(mine).toHaveLength(1);
+            await link(join(kit.lib.root, mine[0]!), outside);
+            await destroyRaw(kit.repo, p.id, [list[0]!.assets[0]!.id], "tester", { includeDerived: true });
+          }
+          await clean(words);
+        },
+        beforeRename: async () => {
+          seen.push(`rename-${passes}`);
+          await clean(words);
+        },
+        afterClose: async () => {
+          seen.push(`closed-${passes}`);
+          await clean(words, false);
+        },
+      },
+    });
+    // The first pass ended at its check (no close, no rename); the second put its file in place.
+    expect(seen).toEqual(["complete-1", "rename-1", "complete-2", "rename-2", "closed-2"]);
+    expect(r).not.toHaveProperty("overtaken");
+    await clean(words);
+    expect(found("harbour")).toEqual([list[0]!.source.id]);
+    expect(own()).toEqual([]);
+    const bytes = await readFile(outside);
+    expect(bytes.length).toBeGreaterThan(0);
+    expect(bytes.every((b) => b === 0)).toBe(true);
+    expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
+  });
+
+  it("the other order: a destruction committed during the swap re-indexes into the new file once it is in place; no word when it returns, nor after", async () => {
+    const { p, list, words } = await sources(1);
+    const { rebuildSeams } = await import("./rebuild.js");
+    let committed!: () => void;
+    const commit = new Promise<void>((r) => (committed = r));
+    rebuildSeams.onOvertaken = () => committed();
+    let pending: Promise<void> | undefined;
+    let after: { found: string[]; bytes: boolean } | undefined;
+    let passes = 0;
+    try {
+      await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+        force: true,
+        rebuild: {
+          beforeComplete: () => {
+            passes++;
+          },
+          afterClose: async () => {
+            if (passes !== 1) return;
+            // The pass has checked its mark and closed the live index: the destruction commits now, mid-swap.
+            pending = destroyRaw(kit.repo, p.id, [list[0]!.assets[0]!.id], "tester", { includeDerived: true }).then(async () => {
+              after = { found: found(words[0]!), bytes: (await rawIndexBytes()).includes(words[0]!) };
+            });
+            await commit;
+          },
+        },
+      });
+      await pending;
+    } finally {
+      rebuildSeams.onOvertaken = undefined;
+    }
+    expect(kit.repo.indexErrors).toEqual([]);
+    expect(after).toEqual({ found: [], bytes: false });
+    await clean(words);
+    expect(found("harbour")).toEqual([list[0]!.source.id]);
+  });
+
+  it("overtaken on every pass up to the limit: the old index stays in place, still marked, with no destroyed word", async () => {
+    const { p, list, words } = await sources(3);
+    let passes = 0;
+    const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: async () => {
+          await destroyRaw(kit.repo, p.id, [list[passes]!.assets[0]!.id], "tester", { includeDerived: true });
+          passes++;
+          await clean(words.slice(0, passes));
+        },
+      },
+    });
+    expect(passes).toBe(3);
+    expect(r).toMatchObject({ overtaken: true });
+    expect(getMeta(handle.db, "needsRebuild")).toBe("forced");
+    expect(own()).toEqual([]);
+    await clean(words);
+    expect(found("harbour").sort()).toEqual(list.map((x) => x.source.id).sort());
   });
 });
 
