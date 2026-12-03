@@ -1,13 +1,13 @@
 /**
- * FR-825 probe (no product change): a LOCK of an ENCRYPTED project through the service's lock route while the media
- * worker works on one of its files, for each kind of job the service starts on such a file: a single transcription
- * started from a source, a transcription from the project's transcription list, OCR of a scanned PDF, a viewing copy
- * of a photo and of a video, and a link capture's download. The real worker client runs against an in-process
- * stand-in that HOLDS each job (it answers "running" until released, "cancelled" once asked to cancel) and writes its
- * outputs in the clear into the `out` folder it is given, as the real worker does. Every file under the library's
- * folder is read: during the job, when the lock's answer has come back, a few polls later, and once the held job is
- * released. These tests state what IS today; where something of the locked project is still readable on disk after
- * the lock has answered (R30, R50), the assertion of the present behaviour carries `FR-825: this is the fault`.
+ * FR-825: a LOCK of an ENCRYPTED project through the service's lock route while the media worker works on one of its
+ * files ends the job, for each kind of job the service starts on such a file: a single transcription started from a
+ * source, a transcription from the project's transcription list, OCR of a scanned PDF, a viewing copy of a photo and of
+ * a video, and a link capture's download. When the lock route has answered, nothing of the project is left in the clear
+ * under the library's folder, and the worker has been (or is being) asked once to cancel. The real worker client runs
+ * against an in-process stand-in that HOLDS each job (it answers "running" until released, "cancelled" once asked to
+ * cancel) and writes its outputs in the clear into the `out` folder it is given, as the real worker does. Every file
+ * under the library's folder is read: during the job, when the lock's answer has come back, a few polls later, and once
+ * the held job is released.
  */
 import { createServer, type Server } from "node:http";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -90,7 +90,7 @@ async function heldWorker(): Promise<HeldWorker> {
     };
     if (req.method === "POST" && req.url === "/jobs") {
       const job: HeldJob = { id: `h${jobs.length + 1}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false };
-      await writeOutputs(job);
+      await writeOutputs(job).catch(() => {}); // a place taken away: the real worker's tool would fail the same way
       jobs.push(job);
       return send(202, { id: job.id });
     }
@@ -269,8 +269,8 @@ async function lockDuringHeldJob(pid: string, type: string, startJob: () => Prom
 /** The decrypted input: named as the stored original without `.enc` (e.g. "2026-12-03 Unknown - talk.mp3.mp3"). */
 const IN = (_name: string) => ".tmp/worker-<id>/in/<stored name>";
 
-describe("FR-825 probe, service: the lock route while the worker holds a job of an encrypted project", () => {
-  it("3a. a single transcription started from a source: not cancelled at the worker; the recording and transcript stay plain after the lock answered, until the job ends by itself", async () => {
+describe("FR-825, service: the lock route while the worker holds a job of an encrypted project", () => {
+  it("3a. a single transcription started from a source: nothing plain when the lock has answered; the worker is asked once to cancel", async () => {
     const pid = await encryptedService();
     const { sid } = await source(pid, "audio", "talk.mp3");
     const seen = await lockDuringHeldJob(pid, "audio.transcribe", async () => {
@@ -278,14 +278,14 @@ describe("FR-825 probe, service: the lock route while the worker holds a job of 
     });
     const plain = [IN("talk.mp3"), ".tmp/worker-<id>/out/segments.json", ".tmp/worker-<id>/out/transcript.vtt"];
     expect(seen.during).toEqual(plain);
-    // FR-825: this is the fault — plain after the lock answered, and still plain polls later (the job is never asked to stop).
-    expect(seen.atAnswer).toEqual(plain);
-    expect(seen.later).toEqual(plain);
-    expect(seen.cancelAsks).toBe(0);
+    // FR-825: nothing plain once the lock has answered, nor later; the job is asked once to stop.
+    expect(seen.atAnswer).toEqual([]);
+    expect(seen.later).toEqual([]);
+    expect(seen.cancelAsks).toBe(1);
     expect(seen.afterRelease).toEqual([]);
   });
 
-  it("3b. a transcription from the project's transcription list: the loop ends, the job does not; plain after the lock answered, until the job ends by itself", async () => {
+  it("3b. a transcription from the project's transcription list: the loop and the job end; nothing plain when the lock has answered", async () => {
     const pid = await encryptedService();
     await source(pid, "audio", "talk.mp3");
     const seen = await lockDuringHeldJob(pid, "audio.transcribe", async () => {
@@ -294,14 +294,14 @@ describe("FR-825 probe, service: the lock route while the worker holds a job of 
     });
     const plain = [IN("talk.mp3"), ".tmp/worker-<id>/out/segments.json", ".tmp/worker-<id>/out/transcript.vtt"];
     expect(seen.during).toEqual(plain);
-    // FR-825: this is the fault — the list's `cut` ends the loop's wait, not the worker's job.
-    expect(seen.atAnswer).toEqual(plain);
-    expect(seen.later).toEqual(plain);
-    expect(seen.cancelAsks).toBe(0);
+    // FR-825: the worker's job ends with the list's loop.
+    expect(seen.atAnswer).toEqual([]);
+    expect(seen.later).toEqual([]);
+    expect(seen.cancelAsks).toBe(1);
     expect(seen.afterRelease).toEqual([]);
   });
 
-  it("3c. OCR of a scanned PDF (the OCR queue): nothing at the lock reaches it; the PDF and its text stay plain until the job ends by itself", async () => {
+  it("3c. OCR of a scanned PDF (the OCR queue): the lock ends it; nothing plain when the lock has answered", async () => {
     const pid = await encryptedService();
     const { sid } = await source(pid, "report", "scan.pdf", Buffer.from("%PDF-1.4\n"));
     const seen = await lockDuringHeldJob(pid, "pdf.ocr", async () => {
@@ -309,10 +309,10 @@ describe("FR-825 probe, service: the lock route while the worker holds a job of 
     });
     const plain = [IN("scan.pdf"), ".tmp/worker-<id>/out/ocr.pdf", ".tmp/worker-<id>/out/ocr.pdf.txt"];
     expect(seen.during).toEqual(plain);
-    // FR-825: this is the fault.
-    expect(seen.atAnswer).toEqual(plain);
-    expect(seen.later).toEqual(plain);
-    expect(seen.cancelAsks).toBe(0);
+    // FR-825: ended at the lock.
+    expect(seen.atAnswer).toEqual([]);
+    expect(seen.later).toEqual([]);
+    expect(seen.cancelAsks).toBe(1);
     expect(seen.afterRelease).toEqual([]);
   });
 
@@ -320,7 +320,7 @@ describe("FR-825 probe, service: the lock route while the worker holds a job of 
     ["image.proxy", "image", "photo.jpg", Buffer.from([0xff, 0xd8, 0xff, 0xe0]), "proxy.jpg"],
     ["video.proxy", "video", "clip.mp4", Buffer.from([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]), "proxy.mp4"],
   ] as const) {
-    it(`3d. a viewing copy (${type}, the proxy queue): nothing at the lock reaches it; the original and the copy stay plain until the job ends by itself`, async () => {
+    it(`3d. a viewing copy (${type}, the proxy queue): the lock ends it; nothing plain when the lock has answered`, async () => {
       const pid = await encryptedService();
       const { sid, assetId } = await source(pid, kind, name, head);
       const repo = svc!.state.session!.repo;
@@ -331,15 +331,52 @@ describe("FR-825 probe, service: the lock route while the worker holds a job of 
       });
       const plain = [IN(name), `.tmp/worker-<id>/out/${out}`];
       expect(seen.during).toEqual(plain);
-      // FR-825: this is the fault.
-      expect(seen.atAnswer).toEqual(plain);
-      expect(seen.later).toEqual(plain);
-      expect(seen.cancelAsks).toBe(0);
+      // FR-825: ended at the lock.
+      expect(seen.atAnswer).toEqual([]);
+      expect(seen.later).toEqual([]);
+      expect(seen.cancelAsks).toBe(1);
       expect(seen.afterRelease).toEqual([]);
     });
   }
 
-  it("3e. a link capture's download: the lock ends the capture, the worker is asked to cancel, and its plain download is gone within a poll or so — but is still there when the lock's answer comes back", async () => {
+  it("3f. the unlock afterwards (ruling 3): an OCR and a viewing copy cut by the lock are still pending in their source, and their queues run them again at the unlock", async () => {
+    const pid = await encryptedService();
+    const repo = svc!.state.session!.repo;
+    const pdf = await source(pid, "report", "scan.pdf", Buffer.from("%PDF-1.4\n"));
+    const img = await source(pid, "image", "photo.jpg", Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    await editPendingProxies(repo, pid, img.sid, () => [{ id: newId(), type: "image.proxy", assetId: img.assetId, location: "keep", queuedAt: new Date().toISOString() }]);
+    const jobsOf = (type: string) => worker!.jobs.filter((j) => j.body.type === type);
+    expect(await ocrQueueFor(repo).enqueue(pid, pdf.sid)).toBe(1);
+    proxyQueueFor(repo).enqueue(pid, img.sid);
+    await until(() => jobsOf("pdf.ocr").some((j) => j.polls > 0) && jobsOf("image.proxy").some((j) => j.polls > 0));
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(await plainFiles()).toEqual([]);
+    await ocrQueueFor(repo).idle();
+    await proxyQueueFor(repo).idle();
+    await until(async () => (await workDirs()).length === 0);
+    expect(jobsOf("pdf.ocr").map((j) => j.cancelAsks)).toEqual([1]);
+    expect(jobsOf("image.proxy").map((j) => j.cancelAsks)).toEqual([1]);
+
+    worker!.release();
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    // Not failed, still pending in its source: each queue finds its job again at the unlock and runs it (once).
+    // The job journal's R142 rerun of the cut job runs too (NEEDS A RULING in the FR-825 report): with no finish step,
+    // its sealed output goes to its first caller's work folder, which nobody stores from (removed at the next open).
+    await until(() => jobsOf("pdf.ocr").length === 3 && jobsOf("image.proxy").length === 3);
+    await svc!.state.idle();
+    await ocrQueueFor(repo).idle();
+    await proxyQueueFor(repo).idle();
+    const sfPdf = await repo.getSource(pid, pdf.sid);
+    expect(sfPdf.assets.filter((a) => a.kind === "ocr-text")).toHaveLength(1);
+    expect(sfPdf.pendingOcr ?? []).toEqual([]);
+    const sfImg = await repo.getSource(pid, img.sid);
+    expect((sfImg.pendingProxies ?? []).filter((j) => j.failed?.code === "PROJECT_LOCKED")).toEqual([]);
+    expect(jobsOf("pdf.ocr").map((j) => j.cancelAsks)).toEqual([1, 0, 0]);
+    expect(jobsOf("image.proxy").map((j) => j.cancelAsks)).toEqual([1, 0, 0]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("3e. a link capture's download (ruling 7): the lock ends the capture, the worker is asked once to cancel, and its plain download is gone when the lock's answer comes back", async () => {
     const pid = await encryptedService();
     const seen = await lockDuringHeldJob(pid, "capture.download", async () => {
       const r = await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: [YT] } });
@@ -347,8 +384,8 @@ describe("FR-825 probe, service: the lock route while the worker holds a job of 
     });
     const plain = [".tmp/worker-<id>/out/dQw4w9WgXcQ.info.json", ".tmp/worker-<id>/out/dQw4w9WgXcQ.mp4"];
     expect(seen.during).toEqual(plain);
-    // FR-825: this is the fault (short-lived) — the lock answers before the cancel has reached the worker and the folder is removed.
-    expect(seen.atAnswer).toEqual(plain);
+    // FR-825: gone when the lock has answered.
+    expect(seen.atAnswer).toEqual([]);
     expect(seen.cancelAsks).toBe(1);
     expect(seen.later).toEqual([]);
     expect(seen.afterRelease).toEqual([]);
