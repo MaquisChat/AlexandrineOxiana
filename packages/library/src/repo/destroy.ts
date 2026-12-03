@@ -168,6 +168,13 @@ export async function destroyAssets(
           if (pending.length) sf.pendingProxies = pending;
           else delete sf.pendingProxies;
         }
+        // FR-832 (R864 6): the pending OCR entries of the files destroyed here go too, failed or not.
+        const gone = new Set(assets.filter((a, j) => a !== cur.assets[j]).map((a) => a.id));
+        const ocr = (cur.pendingOcr ?? []).filter((j) => !gone.has(j.assetId));
+        if (cur.pendingOcr) {
+          if (ocr.length) sf.pendingOcr = ocr;
+          else delete sf.pendingOcr;
+        }
         await writeSourceFile(core, tx, sf);
         for (const a of cur.assets) {
           const after = assets.find((x) => x.id === a.id)!;
