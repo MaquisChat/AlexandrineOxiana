@@ -852,8 +852,7 @@ export class WorkerClient {
       if (cut.at && cut.posted && !cut.ended) {
         this.tail(tmp, cut, workerId, posting, projectId);
       } else {
-        // FR-834: a folder a destruction of the input reaches here (before it could be set aside) is overwritten first.
-        await (destroyStop.aborted ? shredPath(tmp) : fsp.rm(tmp, { recursive: true, force: true })).catch(() => {});
+        await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
         heldTemp.delete(`worker-${id}`);
         // FR-834: a job a destruction cut is offered again only once the destruction failed (ruling 5).
         if (cut.at && cut.by !== "destroy") life.cutEnded = true;
