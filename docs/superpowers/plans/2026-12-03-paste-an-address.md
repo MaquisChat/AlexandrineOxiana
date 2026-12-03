@@ -540,6 +540,13 @@ it("the Optional tools screen has no trial section and the trial route answers 4
 - **For Task 4:** `allowLoopback` is true only when `NODE_ENV === "test"` and `AO_TEST_PAGE_LOOPBACK === "1"`; Task 3 reads neither.
 - **For Task 4:** the browser-level test of Task 3's scenario (a redirect, a sub-resource, a frame and a WebSocket to a private address; the private server counts 0 connections) is Task 4's to add, through the real browser.
 
+**Rulings by the coordinator (Ruling R855, 3 December 2026), after Task 3's adversarial review:**
+
+- **For Task 4 (replaces the R853 line on `isMainRefused`):** `isMainRefused(url)` answers the MOST RECENT refusal recorded for that address's key (the exact address for plain http; host and port for https), or `undefined` when none was ever refused. Task 4 asks it ONLY after the browser reported that the main-frame navigation failed, or was answered with status 403 on plain http (a refused plain-http main frame arrives in the browser as an ordinary page with status 403, so the proxy's record is the only way to tell it from the site's own 403). A page that loaded is never asked about.
+- **For Task 4:** the reviewer's probe through real Chromium (seventeen routes to a private server: 0 connections; nothing around the proxy) is the model for Task 4's browser-level test; its list of routes is in `docs/review/final-review/task-P2S3-t3-review.md`, press point 9. `::1` could not be probed on the build machine (no IPv6 loopback): Task 4's test skips it there and the Mac list covers it.
+- An upstream answer 407 reaches the browser as the proxy's fixed 502; `PROXY_HEADER_TIMEOUT_MS = 10_000` is a fourth exported time-out.
+- The address rule refuses seven more special-purpose ranges (`192.88.99.0/24`, `100::/64`, `100:0:0:1::/64`, `2001:2::/48`, `2001:10::/28`, `3fff::/20`, `5f00::/16`), in the port and (FR-829) in the shell.
+
 ## Nobody can test this here
 
 Part 1, the trial build (Optional tools screen, last section):
