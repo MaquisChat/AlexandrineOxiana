@@ -219,3 +219,44 @@ Commits:
 
 ### Uncertain
 - The send no longer has an abort signal. A worker that takes a send and never answers it leaves one pending fetch, and its tail, for the life of the process. The place stays held. Nothing waits for it, and it holds no key.
+
+## Diagnosis of test 5 (coordinator's request)
+
+**Head 705bbea.** Not pushed. `git status --short` is empty.
+
+**The cause is in the test file (its stand-in worker), not in the product.**
+
+### Evidence
+- I put a temporary log in test 5 at the 20 s time-out. It recorded what `a1`, `a2` and `b` had settled to, the stand-in's jobs with their input and `polls`, its request log, `heldTemp`, `activeTemp`, the client's `tails`, `lateTails`, `active` and `records`, and the work folders.
+- **Smallest sequence first:** tests 1, 2a, 2b, 3, 3b, 4 and 5 with `-t`, three runs: 3 passed. It did not reproduce.
+- **Whole-file runs:** 10 runs in all (4, then 6). Two of them timed out:
+  - first: jobs `[["h1","A-interview.m4a",3587 polls],["h1","B-interview.m4a",0 polls],["h3","A-interview.m4a",1793]]`;
+  - second: `[["h1","A",1811],["h2","A",3622],["h2","B",0]]`.
+- In both:
+  - two jobs had the SAME id;
+  - the requests were only `POST /jobs` ×3, then GETs of the two distinct ids;
+  - none of `a1`, `a2` or `b` had settled;
+  - `tails` and `lateTails` were 0, and nothing of an earlier test was held.
+- The job whose id was a duplicate and that came second in the list had 0 polls. Its twin had double polls: the client's GETs for both reached the first job with that id.
+
+### Cause
+- The stand-in `heldWorker` named a job `h${jobs.length + 1}` when its POST arrived (`fr825-worker-lock.test.ts`, the POST branch). It pushed the job into `jobs` only after `await onPost(job)` (`writeTranscript`, which is asynchronous).
+- Test 5 sends three jobs at once. When a second POST arrived before the first had been pushed, both got the same id.
+- `jobs.find(id)` then always answered for the first, so the other job's `polls` stayed 0. `until(... every polls > 0)` timed out after 20 s.
+- It depends on how the three POSTs interleave with the file writes. That is timing, not an earlier test's state: that is why `-t` did not reproduce it and the whole file did now and then.
+- The second look's probe P3 ("ten jobs to start") is the same race.
+- **The product is right:** it polls by the id the worker answered with. The real worker's ids are unique.
+
+### Fix
+- `fr825-worker-lock.test.ts:105` and `:124`: a counter `lastId`, taken when each POST arrives (`h${++lastId}`).
+- Ids are unchanged for sends one at a time, so no assertion changed.
+- The temporary log was removed (the file was restored with `git checkout --` before the fix).
+
+### Found, not changed
+- `apps/library-service/src/fr825-service-lock.test.ts:95` has the same pattern: the id is taken from `jobs.length + 1`, and the job is pushed after `await writeOutputs(job)`. It can race the same way when sends arrive together.
+- The stand-ins of `transcription-jobs.test.ts:83` and `transcription-list-routes.test.ts:96` push synchronously, so they are safe.
+- **Recommendation:** the same one-line fix in the service file.
+
+### Runs (foreground, `nice -n 10`)
+- Before the fix, whole file with the log: 10 runs, 2 failed (test 5, duplicate ids as above). With `-t` on tests 1–5: 3 of 3 passed.
+- After the fix, whole `src/fr825-worker-lock.test.ts`: 5 runs, each 42 passed (42).
