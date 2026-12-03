@@ -1427,11 +1427,58 @@ describe("FR-825 second fix round (R866): the place stays held when nobody confi
     const [dir] = await workDirs();
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0, 10_000); // the tail cancelled, and asks how the job stands
     expect(cancels(worker)).toHaveLength(1);
+    await pause(LOCK_TAIL_POLL_MS / 2); // between two status requests
     await client.close();
     await client.tailsEnded();
     await pause(LOCK_TAIL_POLL_MS + 300);
     expect(cancels(worker)).toEqual(["POST /jobs/h1/cancel"]);
     expect(await placeOf(dir!)).toBe("held");
+    expect(quiet.seen).toEqual([]);
+    expect(quiet.logged()).toBe(0);
+  });
+
+  it("25d. (R866 2) close() does not wait for a tail that began after it: a close still waiting for another job's write when the bound ends returns once that write is done, before the late cancel is sent", async () => {
+    const a = await encryptedInput("A");
+    const { project: p } = await repo.createProject({ name: "P", governanceYaml: "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\ncaptureMethods: [manual_upload]\n", encryption: { enabled: false } });
+    const plainInput = join(files, "plain.m4a");
+    await writeFile(plainInput, `audio bytes ${IN_MARK}`);
+    const quiet = watchQuiet();
+    let client!: WorkerClient;
+    let closing: Promise<void> | undefined;
+    const worker = await heldWorker(async (job) => {
+      await writeTranscript(job);
+      if (job.body.input === plainInput) {
+        job.released = true; // the plain project's job ends at once ...
+        return;
+      }
+      await repo.lockProject(a.pid); // ... A's is locked while it is being sent, and answered after 3 s
+      setTimeout(() => {
+        closing = client.close();
+      }, 100);
+      await pause(3_000);
+    });
+    client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    // The plain project's job is held in its finish step (a write the close waits for).
+    let entered!: () => void;
+    const inFinish = new Promise<void>((r) => (entered = r));
+    let letGo!: () => void;
+    const held = new Promise<void>((r) => (letGo = r));
+    const plain = client
+      .submit(p.id, { type: "audio.transcribe", input: plainInput, output: join(files, "p", "transcript"), params: {}, finish: async () => { entered(); await held; } })
+      .catch((e: unknown) => e);
+    await inFinish;
+    const err = await client.submit(a.pid, transcribe(a.input, "a")).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError); // the bound has ended: A's tail has begun, after the close
+    expect(closing).toBeDefined();
+    letGo();
+    await closing;
+    expect(cancels(worker)).toEqual([]); // the close did not wait for the late tail (A's send is not answered yet)
+    await plain;
+    await until(() => cancels(worker).length > 0, 10_000);
+    await client.tailsEnded();
+    expect(cancels(worker)).toEqual(["POST /jobs/h2/cancel"]);
+    expect(await placeOf((await workDirs())[0]!)).toBe("held");
     expect(quiet.seen).toEqual([]);
     expect(quiet.logged()).toBe(0);
   });
