@@ -140,3 +140,36 @@ The file wraps `node:fs`'s `renameSync`, the queues' stores (`addOcrAsset`, `add
 
 ## Permission refusals
 None. Every run was in the foreground. The mutation helper `mutate.py` and the run helper `run.sh` are in my scratchpad, not in the worktree.
+
+## Follow-up (Ruling R892)
+
+Head **c6765a5** `test(library): the wait for a job ending at its own deadline is pinned (FR-834 review, R892)`. The only product lines that changed are the seam and a comment.
+
+### What was added
+- **Seam.** `worker-client.ts:1325` `cutSeams.afterDeadline`, called at `:1048`. It runs at the end of `endForLock` for a job a destruction cut, after the job's own deadline has passed with no confirmation from the worker, and before the job ends. It is inert outside NODE_ENV "test", in the style of `publishSeams` and `queueSeams`. A test sets it to a 300 ms delay, or to a promise it holds, which makes a job that does not end.
+- **Comment.** `destroy-jobs.ts:213-215` now says the wait is "at most one more bound IN ALL". It is: every hit waits in parallel inside `Promise.all`, each starting its second wait from the same first bound. Test B1 checks this with three jobs.
+- **Tests,** in `fr834-review-fix.test.ts:826ff` (3 new; the file now has 16). Each uses polling jobs on a worker that never confirms a cancel.
+
+| test | what it shows | time |
+|---|---|---|
+| **A** | A FAILED destruction (seam throws), with three jobs each ending 300 ms after the destruction's first timer. When `destroyRaw` has rejected: all three have settled, the hard links read zeros, and the set-aside folders are gone. Time is ≥ bound + 250 ms and < 2 bounds. | about 2.3 s |
+| **B1** | A SUCCESSFUL destruction, with three jobs that do not end. It returns between 3 bounds − 50 ms and 3 bounds + 1 s. The test races `destroyRaw` against its own timer of 4 bounds + 2 s. The folders are overwritten and gone; the jobs end once released. | 6.05–6.2 s |
+| **B2** | A FAILED destruction, with one job that does not end. It returns between 2 bounds − 50 ms and 2 bounds + 1 s, again raced against the test's own timer. The links still read the original bytes after the return. Once the job is released and ends, its folder is overwritten and gone. | about 4.0 s |
+
+### Mutation runs
+| # | mutation | result |
+|---|---|---|
+| MF10 | the extra wait removed (`destroy-jobs.ts:216`) | **killed** by assertion, three tests: A (links `[false,false,false]`), B1 (4055 ms < 3 bounds − 50), B2 (2004 ms < 2 bounds − 50) |
+| MF12 | that wait multiplied per job (`boundMs * hits.length`), three jobs that never end | **killed**: B1 by its own race ("still waiting"), not by the test time-out. Test N does NOT cover this mutation, because its stuck jobs are in their finish step and are not waited for there. |
+
+For MF10 the file was restored from a copy I made, because the seam was not yet committed; the copy was then removed by name. MF12 was restored with `git checkout`.
+
+### Runs (foreground, `nice -n 10`, the package's own time-outs)
+- `src/fr834-review-fix.test.ts`: 16/16 three times (38.1 s, 38.1 s, 38.4 s), steady. Slowest test: B1, 6.2 s.
+- `src/fr834-destroy-ends-jobs.test.ts`: 27/27 three times (30.9 s, 31.2 s, 31.0 s), steady. Slowest test: 13, 4.1 s.
+- `src/fr825-worker-lock.test.ts`: 42/42, 73.1 s (slowest test: 25c, 5.2 s).
+- Both typechecks clean.
+- `git status --short`: empty.
+
+### Uncertain
+- The first run of the three new tests failed once in B1: its race said "still waiting" after more than 10 s. I added a timing log to find the stall and ran the three tests five more times, then the whole file three times: every run passed, with B1 at 6.05–6.2 s. I could not reproduce or explain that failure; machine load is possible. The log lines were removed before the commit.
