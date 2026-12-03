@@ -2,6 +2,7 @@
  * Task 51 (R31): worker job records live in each project's job journal; the `jobs` table of
  * library.sqlite is a cache that a rebuild fills from the journals.
  */
+import { readdirSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +17,7 @@ import {
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import type { Repo } from "./repo/index.js";
 import { encryptBytes } from "./repo/io.js";
+import { migrationsUrl } from "./resources.js";
 import { projectDataKey } from "./repo/repo.js";
 import { openTestRepo } from "./repo/testing.js";
 import { scanIncompleteLines } from "./repo/incomplete-lines.js";
@@ -323,12 +325,15 @@ describe("upgrade of a library made before the journal", () => {
   }
 
   it("migration 0003 drops import_batches and marks existing job rows; a new database is not marked", async () => {
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    // Every migration ran (0003 among them): the version is the newest migration's number, never pinned to one.
+    const newest = Math.max(...readdirSync(migrationsUrl()).filter((f) => /^\d{4}\.sql$/.test(f)).map((f) => Number(f.slice(0, 4))));
+    expect(newest).toBeGreaterThanOrEqual(3);
+    expect(getMeta(handle.db, "schemaVersion")).toBe(String(newest));
     const tables = () => (handle.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name);
     expect(tables()).not.toContain("import_batches");
     expect(getMeta(handle.db, "jobsLegacy")).toBeUndefined();
     await legacyIndex([["old", "p", "pdf.ocr", "done", "{}"]]);
-    expect(getMeta(handle.db, "schemaVersion")).toBe("3");
+    expect(getMeta(handle.db, "schemaVersion")).toBe(String(newest)); // from 2, 0003 and every later one ran
     expect(tables()).not.toContain("import_batches");
     expect(getMeta(handle.db, "jobsLegacy")).toBe("1");
   });
