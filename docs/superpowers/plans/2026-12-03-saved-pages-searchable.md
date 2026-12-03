@@ -147,6 +147,8 @@ it("the page's HTML refused (only the screenshot kept): no text, the capture sti
 
 ---
 
+**Note by the coordinator (Ruling R859, 3 December 2026), still to do for Task 2:** when FR-832 (a destruction checks its plan inside the change) is merged into `r24-join`, merge `r24-join` into this stage's join branch and add one test beside `capture/browser-capture-text.test.ts`: a captured page linked to a participant; the destruction's change held until the page's text job has stored its text; after `destroyRaw(..., { includeDerived: true })` the `page-text` is destroyed, its file is gone, search no longer finds its words, and the certificate lists it (the second look's probe P1, `docs/review/final-review/task-P2S2-t2-second-look.md`).
+
 ### Task 3: Details from the page
 
 **Process:** lighter (R825): field values and their evidence on a new source, through the existing governed create.
