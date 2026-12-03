@@ -1,0 +1,279 @@
+[
+ {
+  "id": "sentences4",
+  "kind": "sentences",
+  "title": "To read when you have time: the new sentences for Instagram stories and for comments on picture posts (a design, nothing built)",
+  "intro": "You asked for these two additions on 3 December, each behind a switch that is off by default and says its risk. This is their design's wording: 19 entries, 18 new and one that changes an existing sentence (CM4). The most important are ST2, ST3 and CM2: the words that explain the risk where the switch is turned on. In them, {date} is a day, and {n} and {s} are numbers. The full design is in the repository: docs/superpowers/specs/2026-12-03-instagram-stories-comments-design.md. Please answer the sections above first; this one is for a later piece of Phase 2.",
+  "checks": [
+   {
+    "id": "igsent-1",
+    "title": "Instagram stories (ST1 to ST12)",
+    "why": "The switch in the project's rules with its risk, the option in a profile capture, and what the app says when stories cannot be saved.",
+    "items": [
+     {
+      "n": "ST1",
+      "role": "the switch's label, in the project's rules",
+      "text": "\"Instagram stories: posts Instagram shows for 24 hours, saved with your browser's sign-in\""
+     },
+     {
+      "n": "ST2",
+      "role": "the risk, under the label",
+      "text": "\"Stories are meant to disappear after 24 hours; saving one keeps what its author chose not to keep. Instagram shows the person who posts a story a list of the accounts that viewed it. The app does not tell Instagram that you viewed a story, and in a test on {date} the saving account was not on that list. Instagram can change this at any time, so the app cannot promise it.\""
+     },
+     {
+      "n": "ST3",
+      "role": "the risk, second paragraph",
+      "text": "\"Stories of a private account are saved only if your account follows it. Stories shared with a “close friends” list are saved if your account is on it. Both are especially private: your protocol should say whether you may keep them.\""
+     },
+     {
+      "n": "ST4",
+      "role": "the title of the dialog that asks for a reason",
+      "text": "\"Turning on Instagram stories for this project\""
+     },
+     {
+      "n": "ST5",
+      "role": "an option in a profile capture",
+      "text": "\"Also save the profile's current stories\""
+     },
+     {
+      "n": "ST6",
+      "role": "the hint under that option",
+      "text": "\"Needs your browser's sign-in. Instagram keeps stories for 24 hours, so a daily check saves them only if the app is open when the check is due; stories posted and removed while the app is closed are missed.\""
+     },
+     {
+      "n": "ST7",
+      "role": "when the switch is off",
+      "text": "\"Saving Instagram stories is switched off in this project's rules. Turn on “Instagram stories” on the Governance screen to use it.\""
+     },
+     {
+      "n": "ST8",
+      "role": "when no browser sign-in is chosen",
+      "text": "\"Stories can be saved only with your browser's sign-in. Choose your browser under the sign-in option first.\""
+     },
+     {
+      "n": "ST9",
+      "role": "when nothing was saved",
+      "text": "\"No stories were saved: this profile has none at the moment, or your account cannot see them.\""
+     },
+     {
+      "n": "ST10",
+      "role": "the result",
+      "text": "\"1 story saved.\" / \"{n} stories saved.\""
+     },
+     {
+      "n": "ST11",
+      "role": "under a weekly check",
+      "text": "\"Stories are not saved by weekly checks: they are gone after 24 hours.\""
+     },
+     {
+      "n": "ST12",
+      "role": "the label on a saved story",
+      "text": "\"Story, posted {date}. Instagram shows stories for 24 hours.\""
+     }
+    ],
+    "options": [
+     "These are fine",
+     "I want changes (see my note)",
+     "I have not read these yet"
+    ],
+    "minutes": 4
+   },
+   {
+    "id": "igsent-2",
+    "title": "Comments on Instagram picture posts (CM1 to CM7)",
+    "why": "The switch in the project's rules with its risk, and what the app says about comments it could not save or saved only in part.",
+    "items": [
+     {
+      "n": "CM1",
+      "role": "the switch's label, in the project's rules",
+      "text": "\"Comments on Instagram picture posts, fetched with your browser's sign-in\""
+     },
+     {
+      "n": "CM2",
+      "role": "the risk, under the label",
+      "text": "\"Fetching comments is what Instagram limits most strictly. Each picture post with comments means two more requests from your account, and Instagram may slow down, restrict or close an account it believes is automated. Comments are other people's words and names, written without research in mind. Instagram sends only the first part of a post's comments; the app saves that part and says how many it saved.\""
+     },
+     {
+      "n": "CM3",
+      "role": "the title of the dialog that asks for a reason",
+      "text": "\"Turning on comments on Instagram picture posts for this project\""
+     },
+     {
+      "n": "CM4",
+      "role": "changes an existing sentence: (was \"Off unless you need them. Comments are other people's personal data: saving them always needs a legal basis, and they are kept as a separate file of each post.\")",
+      "text": "\"Off unless you need them. Comments are other people's personal data: saving them always needs a legal basis, and they are kept as a separate file of each post. On Instagram, comments on picture posts are saved only when this project's rules allow it.\""
+     },
+     {
+      "n": "CM5",
+      "role": "when the switch is off",
+      "text": "\"Comments on Instagram picture posts are switched off in this project's rules, so none were saved for this post.\""
+     },
+     {
+      "n": "CM6",
+      "role": "when only part was saved (also for videos and reels)",
+      "text": "\"{s} of {n} comments were saved: Instagram sends only the first part of a post's comments.\""
+     },
+     {
+      "n": "CM7",
+      "role": "when Instagram refuses the comments",
+      "text": "\"The post was saved without its comments: Instagram refused them.\""
+     }
+    ],
+    "options": [
+     "These are fine",
+     "I want changes (see my note)",
+     "I have not read these yet"
+    ],
+    "minutes": 3
+   }
+  ]
+ },
+ {
+  "id": "decisions2",
+  "kind": "decisions",
+  "title": "To decide when you have time: eight questions about the two Instagram additions",
+  "intro": "Four questions about saving 24-hour stories (B1 to B4) and four about comments on picture posts (C1 to C4). My recommendation is marked, with the reason in the question's text. One thing comes before any of it is built: a check on your Mac with two Instagram accounts, to see whether the person who posted a story finds your account among its viewers. I read the tool's code: it never sends Instagram the “seen” message. Whether Instagram counts the fetching itself, only that check can show. It needs a small trial build, which I make once you have approved the design.",
+  "checks": [
+   {
+    "id": "dec-IB1",
+    "title": "Stories, B1. Where the switch for saving stories lives",
+    "why": "A switch in a project's rules travels with the project, every change of it is written to the audit log, and a project that never asked for stories never gets them.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "In each project's rules, so the project must allow it.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "In the app's settings on this computer."
+     },
+     {
+      "letter": "c",
+      "text": "Both."
+     }
+    ]
+   },
+   {
+    "id": "dec-IB2",
+    "title": "Stories, B2. What one saved story becomes",
+    "why": "A profile can post several stories a day. As separate sources, each has its own date and can be cited on its own.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "One source for each story picture or video, in the profile's collection.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "One source per profile per day, with all that day's stories as its files."
+     }
+    ]
+   },
+   {
+    "id": "dec-IB3",
+    "title": "Stories, B3. Stories and the scheduled checks",
+    "why": "A story is gone after 24 hours, and the app does not check while it is closed. A daily check adds no new timing and no more requests; a weekly one would miss most stories.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "“Also save current stories” only with daily checks; the screen says what is missed.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "Also offer a check every 12 hours for stories: fewer missed, twice the requests from your account."
+     },
+     {
+      "letter": "c",
+      "text": "Stories only when you press a button."
+     }
+    ]
+   },
+   {
+    "id": "dec-IB4",
+    "title": "Stories, B4. If the check on your Mac shows that the poster DOES see your account among the viewers",
+    "why": "Being seen could expose your research and the people in it.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "Do not build stories.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "Build it, and the switch says plainly that the poster will see your account."
+     }
+    ]
+   },
+   {
+    "id": "dec-IC1",
+    "title": "Comments, C1. Which tool fetches the comments of a picture post",
+    "why": "The tool the app already uses for video comments (yt-dlp) gets the first part of a post's comments, without replies, with two requests per post, in the form the app already reads. Fetching everything means many more requests from your account, which is what Instagram limits most strictly.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "The tool the app already has: the first part of the comments, no replies, two requests per post.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "A further free tool (instaloader): all comments with their replies, many more requests and more risk to your account."
+     },
+     {
+      "letter": "c",
+      "text": "The browser extension: only the comments you have opened on screen."
+     }
+    ]
+   },
+   {
+    "id": "dec-IC2",
+    "title": "Comments, C2. Where the switch for picture-post comments lives",
+    "why": "The same reasons as for stories (B1).",
+    "options": [
+     {
+      "letter": "a",
+      "text": "In each project's rules.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "In the app's settings on this computer."
+     }
+    ]
+   },
+   {
+    "id": "dec-IC3",
+    "title": "Comments, C3. The commenters' profile pictures",
+    "why": "Each comment arrives with the web address of its writer's profile picture. It is not needed to read a comment, and it is more personal data.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "Remove each commenter's profile-picture address before storing.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "Keep it as the tool gives it."
+     }
+    ]
+   },
+   {
+    "id": "dec-IC4",
+    "title": "Comments, C4. Picture-post comments without a sign-in",
+    "why": "Signed out, Instagram gives only the few comments that come with the post, and no account of yours is at risk.",
+    "options": [
+     {
+      "letter": "a",
+      "text": "Allowed: the few comments that come with the post are saved.",
+      "recommended": true
+     },
+     {
+      "letter": "b",
+      "text": "Picture-post comments only with your browser's sign-in."
+     }
+    ]
+   }
+  ]
+ }
+]
