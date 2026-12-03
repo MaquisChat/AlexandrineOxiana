@@ -1,5 +1,7 @@
 {
   "build": 23,
+  "ready": false,
+  "notice": "Build 23 is not out yet. You can read the checks now; please start them once I say in the chat that the build is ready. A few details here may still change before then (the dates that end in “UTC”).",
   "sections": [
     {
       "id": "start",
@@ -16,7 +18,12 @@
             "Look at the mark in front of each name (green tick, red cross or a spinning circle)."
           ],
           "expect": "Both runs named \"Build request 23: …\" have a green tick.",
-          "options": ["Both green", "One or both red", "Still running", "I cannot find them"],
+          "options": [
+            "Both green",
+            "One or both red",
+            "Still running",
+            "I cannot find them"
+          ],
           "from": "part 23",
           "minutes": 3
         },
@@ -31,7 +38,12 @@
             "In the Finder open each downloaded file. Count how many times you had to unzip each one."
           ],
           "expect": "The app file opens to the app after unzipping. Note it if you had to unzip the extension twice.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 4 and part 8, kept for build 23",
           "minutes": 5
         },
@@ -45,7 +57,12 @@
             "If you are asked to \"Choose a library\", choose a folder on your Mac's own disk and go on."
           ],
           "expect": "The app opens to the library screen, with your projects listed on the left under \"Projects\", and no error window.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 3
         }
@@ -67,7 +84,12 @@
             "Go back to the library and wait until the video appears among the project's sources."
           ],
           "expect": "The video appears in the project. Open it: it plays inside the app, and its picture is clear (larger and sharper than in earlier builds).",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17 and the Phase 2 caution",
           "minutes": 5
         },
@@ -82,7 +104,12 @@
             "When it is done, open the source and press \"Open the transcript\"."
           ],
           "expect": "The progress line says \"measuring…\" and then gives a time left that looks sensible. The transcript opens with the words of the video, and the recording plays beside it.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 5
         },
@@ -97,7 +124,12 @@
             "Press \"Start\" and watch the progress line move until the videos are in the library."
           ],
           "expect": "An estimate appears first (number of videos, disk space, time). After \"Start\", the progress line moves, and each video ends up in the project.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 9
         },
@@ -112,7 +144,12 @@
             "Read what the library says about the capture, then press \"Resume downloads\"."
           ],
           "expect": "The library says the capture \"…was interrupted…\" and nothing is downloading. After \"Resume downloads\" the downloading carries on.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 4
         },
@@ -127,7 +164,12 @@
             "In the app open your test project and look for the new source."
           ],
           "expect": "The extension says it is paired, and the page you saved appears as a new source in the project you chose.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 4",
           "minutes": 5
         },
@@ -140,7 +182,12 @@
             "Paste the same channel address as before and press \"Capture profile\" again."
           ],
           "expect": "The estimate says that the videos already in the project are not downloaded again. If nothing new was added, it reads \"Nothing new to download: every video listed is already in this project.\"",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 3
         }
@@ -163,7 +210,12 @@
             "Zoom in a long way (past 200%) and look at the text."
           ],
           "expect": "The selected words get a coloured highlight, the toolbar goes away, and the highlight is still there when you scroll away and back. The text stays sharp when zoomed.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 4",
           "minutes": 5
         },
@@ -178,7 +230,12 @@
             "Look at the queue and at what the app holds for each reference."
           ],
           "expect": "Each reference ends with a PDF added, or with a plain sentence saying why not. At least one PDF is the right file for its reference.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 4",
           "minutes": 5
         }
@@ -200,7 +257,12 @@
             "Plug the disk back in and wait."
           ],
           "expect": "A notice says \"The folder your library is kept in cannot be found.\" and nothing is saved meanwhile. After you plug the disk in, the library opens again by itself, on the screen you were on.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 5
         },
@@ -215,7 +277,12 @@
             "Read the words that replace the buttons."
           ],
           "expect": "It reads \"Withdrawn on\", then the date, then the word UTC, for example \"Withdrawn on 2026-12-04 UTC\" (a day ahead of your own day in the evening).",
-          "options": ["It ends with UTC", "It shows a date without UTC", "No label appeared", "I could not try this"],
+          "options": [
+            "It ends with UTC",
+            "It shows a date without UTC",
+            "No label appeared",
+            "I could not try this"
+          ],
           "from": "part 23",
           "minutes": 3
         },
@@ -230,7 +297,12 @@
             "Look at the label or file name of the new file."
           ],
           "expect": "The label carries the day and time and ends with UTC, for example \"pdf added 2026-12-04 0215 UTC\" for a file added at 8:15 pm US Central on 3 December.",
-          "options": ["It ends with UTC", "It shows a date without UTC", "No label appeared", "I could not try this"],
+          "options": [
+            "It ends with UTC",
+            "It shows a date without UTC",
+            "No label appeared",
+            "I could not try this"
+          ],
           "from": "part 23",
           "minutes": 3
         },
@@ -244,7 +316,12 @@
             "Read what the screen says about the backup."
           ],
           "expect": "The button shows \"Backing up…\" and then a sentence says that a backup was made. The state of the backups is written in sentences, not codes.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 16",
           "minutes": 2
         }
@@ -265,7 +342,12 @@
             "Open your test project and look at its sources, the transcript and the PDF highlight you made."
           ],
           "expect": "The app opens without a long wait or an error. The videos, the transcript, the saved page and the highlight are all still there.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 3
         },
@@ -279,7 +361,12 @@
             "Wait about a minute and look at the progress."
           ],
           "expect": "Within about a minute the screen follows again and the progress carries on from where it was.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 16 and part 17",
           "minutes": 4
         }
@@ -299,7 +386,12 @@
             "Open each one in the app and play it."
           ],
           "expect": "Each plays inside the app. \"Audio only\" plays sound without a picture.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 8
         },
@@ -313,7 +405,12 @@
             "Read the question, then press \"Transcribe them\"."
           ],
           "expect": "The app says how many it will transcribe, then puts them on the transcription list and starts.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 3
         },
@@ -326,7 +423,12 @@
             "When the run ends, press \"Show them\" on its line."
           ],
           "expect": "The two real videos are captured. The made-up address shows its own error, and the run went on.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 4
         },
@@ -339,7 +441,12 @@
             "Straight away start a second channel in the same way."
           ],
           "expect": "The second one waits its turn and starts when the first has finished.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 17",
           "minutes": 6
         },
@@ -353,7 +460,12 @@
             "Press \"Copy the reading\" on a certificate, then paste it into a text document."
           ],
           "expect": "The pasted text reads as a sentence-by-sentence account of the certificate.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 18",
           "minutes": 3
         },
@@ -366,7 +478,12 @@
             "Watch the progress line. Press \"Stop\", then press \"Check again\"."
           ],
           "expect": "A progress line moves, \"Stop\" ends it, and \"Check again\" starts it afresh.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 16",
           "minutes": 3
         },
@@ -380,7 +497,12 @@
             "Then unplug it again, wait more than 10 minutes, and plug it back."
           ],
           "expect": "Back within 10 minutes: still unlocked, no passphrase asked. After more than 10 minutes: locked, its screens closed, and the notice says the projects were locked.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 14
         },
@@ -394,7 +516,12 @@
             "Rename the folder back."
           ],
           "expect": "The notice \"The folder your library is kept in cannot be found.\" appears and nothing is re-created under the old name. After you rename it back, the library opens again.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 4
         },
@@ -407,7 +534,12 @@
             "Unplug the disk, plug it back within a few minutes, then save the note."
           ],
           "expect": "The note is saved once the library is back, with the words you typed.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 5
         },
@@ -420,7 +552,12 @@
             "Wake it and look at the app."
           ],
           "expect": "The library comes back smoothly. If an unlocked encrypted project was locked, say so in your answer.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 5
         },
@@ -434,7 +571,12 @@
             "Give the project a protocol that ends today, then look at \"How sources may come in from the web\" and the sentences under it."
           ],
           "expect": "The card says the protocol has expired, and that a capture from the web is refused.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 23",
           "minutes": 6,
           "unconfirmed": true
@@ -448,7 +590,12 @@
             "Open it on the first Mac, leave it open, then try to open the same library on the second."
           ],
           "expect": "The second Mac says the library is open on the first.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 23",
           "minutes": 6
         },
@@ -462,7 +609,12 @@
             "Look for the notice at the top, press \"Stop waiting\", then switch the network on and try to save."
           ],
           "expect": "A notice about the library's folder appears after about half a minute. \"Stop waiting\" clears it, and saving works again when the share is back.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "parts 19 to 22",
           "minutes": 8
         },
@@ -476,7 +628,12 @@
             "Then choose a folder on your Mac's own disk."
           ],
           "expect": "A note appears for the cloud folder and no note for the folder on the disk.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 20",
           "minutes": 4
         },
@@ -489,7 +646,12 @@
             "Quit the app and open it again, then open the library."
           ],
           "expect": "The library opens as usual.",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 21",
           "minutes": 3
         },
@@ -502,7 +664,12 @@
             "While it starts, copy thirty more files into that folder."
           ],
           "expect": "The files come in, and no message says \"most files disappeared\".",
-          "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"],
+          "options": [
+            "It worked as described",
+            "It worked, but something looked wrong",
+            "It did not work",
+            "I could not try this"
+          ],
           "from": "part 22",
           "minutes": 5
         }

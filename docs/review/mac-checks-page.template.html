@@ -1,0 +1,703 @@
+<title>Mac Checks, Build 23</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --surface: #ffffff;
+    --ink: #161b2c;
+    --muted: #586177;
+    --line: #dde2ee;
+    --accent: #26479f;
+    --accent-ink: #ffffff;
+    --accent-soft: #e7ecfa;
+    --good: #1c7449;
+    --good-soft: #e2f2e8;
+    --warn: #975000;
+    --warn-soft: #fbedd8;
+    --skip: #586177;
+    --skip-soft: #eceff6;
+    --shadow: 0 1px 2px rgba(22, 27, 44, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0e1220;
+      --surface: #161b2d;
+      --ink: #e7eaf5;
+      --muted: #9aa4bb;
+      --line: #293049;
+      --accent: #93abf2;
+      --accent-ink: #0e1220;
+      --accent-soft: #1c274a;
+      --good: #72d0a0;
+      --good-soft: #132f22;
+      --warn: #f0b266;
+      --warn-soft: #38290f;
+      --skip: #9aa4bb;
+      --skip-soft: #1e2438;
+      --shadow: none;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0e1220;
+    --surface: #161b2d;
+    --ink: #e7eaf5;
+    --muted: #9aa4bb;
+    --line: #293049;
+    --accent: #93abf2;
+    --accent-ink: #0e1220;
+    --accent-soft: #1c274a;
+    --good: #72d0a0;
+    --good-soft: #132f22;
+    --warn: #f0b266;
+    --warn-soft: #38290f;
+    --skip: #9aa4bb;
+    --skip-soft: #1e2438;
+    --shadow: none;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  .wrap {
+    max-width: 720px;
+    margin: 0 auto;
+    padding-top: 28px;
+    padding-bottom: 96px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  h1, h2, h3 { font-family: "Space Grotesk", Inter, system-ui, sans-serif; line-height: 1.25; margin: 0; }
+  h1 { font-size: 28px; font-weight: 600; letter-spacing: -0.01em; }
+  h2 { font-size: 21px; font-weight: 600; }
+  h3 { font-size: 17px; font-weight: 600; }
+  p { margin: 0; }
+  a { color: var(--accent); overflow-wrap: anywhere; }
+  .eyebrow { color: var(--accent); font-size: 13px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 6px; }
+  .lede { color: var(--muted); margin-top: 10px; }
+  .notice {
+    margin-top: 16px; padding: 12px 14px; border-radius: 10px;
+    background: var(--warn-soft); color: var(--ink); border: 1px solid var(--line);
+  }
+  .notice strong { color: var(--warn); }
+
+  .bar {
+    position: sticky; top: 0; z-index: 5;
+    margin: 20px -8px 0; padding: 10px 12px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .bar-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bar-text { flex: 1 1 220px; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .bar-sub { color: var(--muted); font-weight: 400; }
+  .track { height: 6px; border-radius: 3px; background: var(--skip-soft); display: flex; overflow: hidden; margin-top: 8px; }
+  .track span { display: block; height: 100%; }
+  .track .g { background: var(--good); }
+  .track .w { background: var(--warn); }
+  .track .s { background: var(--skip); opacity: 0.55; }
+  .save { font-size: 13px; color: var(--muted); margin-top: 6px; min-height: 1.4em; }
+  .save.err { color: var(--warn); }
+  button {
+    font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+    border-radius: 8px; padding: 8px 12px; border: 1px solid var(--accent);
+    background: var(--accent); color: var(--accent-ink);
+  }
+  button.quiet { background: transparent; color: var(--accent); border-color: transparent; padding: 4px 6px; font-weight: 500; }
+  button:focus-visible, a:focus-visible, summary:focus-visible, textarea:focus-visible, input:focus-visible + span {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+
+  section, details.sec { margin-top: 36px; }
+  .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .sec-count { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sec-intro { color: var(--muted); margin-top: 6px; }
+  details.sec > summary { cursor: pointer; list-style: none; padding: 14px; border: 1px dashed var(--line); border-radius: 12px; background: var(--surface); }
+  details.sec > summary::-webkit-details-marker { display: none; }
+  details.sec > summary .hint { display: block; color: var(--accent); font-size: 14px; font-weight: 600; margin-top: 8px; }
+  details.sec[open] > summary .hint { display: none; }
+
+  .card {
+    margin-top: 14px; padding: 16px; background: var(--surface);
+    border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .card, section, details.sec { scroll-margin-top: 110px; }
+  .card[data-state="good"] { border-left-color: var(--good); }
+  .card[data-state="warn"] { border-left-color: var(--warn); }
+  .card[data-state="skip"] { border-left-color: var(--skip); }
+  .card-head { display: flex; gap: 10px; align-items: baseline; }
+  .num { color: var(--muted); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; min-width: 1.6em; }
+  .card-head h3 { flex: 1; }
+  .min { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .why { color: var(--muted); margin-top: 6px; font-size: 15px; }
+  .tag { display: inline-block; margin-top: 8px; font-size: 13px; padding: 2px 8px; border-radius: 999px; background: var(--skip-soft); color: var(--muted); }
+  ol.steps { margin: 12px 0 0; padding-left: 22px; }
+  ol.steps li { margin-top: 4px; overflow-wrap: anywhere; }
+  .expect { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); }
+  .expect b { display: block; font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin-bottom: 2px; }
+  fieldset { border: 0; margin: 14px 0 0; padding: 0; min-width: 0; }
+  legend { padding: 0; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  .opts { display: grid; gap: 6px; }
+  .opt { position: relative; display: block; cursor: pointer; }
+  .opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .opt span {
+    display: block; padding: 10px 12px 10px 38px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface); position: relative;
+  }
+  .opt span::before {
+    content: ""; position: absolute; left: 12px; top: 50%; width: 16px; height: 16px; margin-top: -8px;
+    border-radius: 50%; border: 2px solid var(--muted); background: var(--surface);
+  }
+  .opt:hover span { border-color: var(--muted); }
+  .opt input:checked + span { font-weight: 600; }
+  .opt[data-kind="good"] input:checked + span { background: var(--good-soft); border-color: var(--good); }
+  .opt[data-kind="good"] input:checked + span::before { border-color: var(--good); background: var(--good); box-shadow: inset 0 0 0 3px var(--good-soft); }
+  .opt[data-kind="warn"] input:checked + span { background: var(--warn-soft); border-color: var(--warn); }
+  .opt[data-kind="warn"] input:checked + span::before { border-color: var(--warn); background: var(--warn); box-shadow: inset 0 0 0 3px var(--warn-soft); }
+  .opt[data-kind="skip"] input:checked + span { background: var(--skip-soft); border-color: var(--skip); }
+  .opt[data-kind="skip"] input:checked + span::before { border-color: var(--skip); background: var(--skip); box-shadow: inset 0 0 0 3px var(--skip-soft); }
+  .note-row { margin-top: 10px; }
+  .note-row label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 4px; }
+  textarea {
+    width: 100%; min-height: 44px; resize: vertical; font: inherit; font-size: 16px; color: var(--ink);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  }
+  .card-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; min-height: 28px; }
+  .from { color: var(--muted); font-size: 12px; }
+
+  .copybox { margin-top: 10px; display: none; }
+  .copybox.on { display: block; }
+  .copybox textarea { min-height: 160px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  .end { margin-top: 40px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+  .end p + p { margin-top: 8px; }
+  @media (max-width: 480px) {
+    h1 { font-size: 24px; }
+    .card { padding: 14px 12px; }
+    .bar { margin-left: 0; margin-right: 0; padding: 8px 10px; }
+    .bar-row { gap: 8px; flex-wrap: nowrap; align-items: flex-start; }
+    .bar-text { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+    .bar button { font-size: 13px; padding: 6px 10px; white-space: nowrap; }
+    .save { font-size: 12px; }
+  }
+</style>
+
+<div class="wrap">
+  <header>
+    <p class="eyebrow">Alexandrine Oxiana</p>
+    <h1 id="page-title">Mac checks</h1>
+    <p class="lede">Go down the list on your Mac. For each check, do the steps, then click what happened. Your answers are saved as you click, so you can stop and come back. A note is never required, but helps when something looked wrong.</p>
+    <div class="notice" id="notice" hidden></div>
+  </header>
+
+  <div class="bar" role="region" aria-label="Progress">
+    <div class="bar-row">
+      <div class="bar-text" id="bar-text">Loading…</div>
+      <button type="button" id="copy-btn">Copy my answers</button>
+    </div>
+    <div class="track" aria-hidden="true"><span class="g" id="t-g"></span><span class="w" id="t-w"></span><span class="s" id="t-s"></span></div>
+    <div class="save" id="save" aria-live="polite"></div>
+    <div class="copybox" id="copybox">
+      <label for="copytext" class="save">Select all of this and copy it, then paste it into the chat:</label>
+      <textarea id="copytext" readonly></textarea>
+    </div>
+  </div>
+
+  <main id="main"></main>
+
+  <div class="end">
+    <p><strong>When you are done</strong> (or have done as much as you want), say so in the chat. I can read the answers you clicked here; you do not need to copy them unless this page says they were saved on this device only.</p>
+    <p>Anything marked "something looked wrong" or "did not work" is what I will look at first.</p>
+  </div>
+</div>
+
+<script type="application/json" id="checks">__CHECKS_JSON__</script>
+<script>
+(function () {
+  "use strict";
+  var data = JSON.parse(document.getElementById("checks").textContent);
+  var BUILD = data.build;
+  var LOCAL_KEY = "mac-checks-build-" + BUILD;
+  var NOTE_MAX = 4000;
+
+  var checks = [];      // flat list: {id, title, options, core, ...}
+  var byId = {};
+  var state = {};       // id -> {choice: number|null, label, note, at}
+  var ui = {};          // id -> {card, radios[], note, clear}
+  var secUi = [];       // {section, countEl}
+
+  var db = null;
+  var mode = "loading"; // "db" | "local" | "loading"
+  var queue = {};       // id -> body | null (delete)
+  var busy = {};
+  var noteTimer = {};
+  var noteDirty = {};
+  var saveFailed = false;
+  var stale = false;
+  var loadTimer = null;
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function kindOf(check, idx) {
+    if (idx == null) return "";
+    if (idx === 0) return "good";
+    var label = check.options[idx] || "";
+    if (/^(I could not|I cannot|Still running)/.test(label)) return "skip";
+    return "warn";
+  }
+
+  // Text with https:// addresses turned into links; everything else stays text.
+  function appendLinked(parent, text) {
+    var parts = String(text).split(/(https:\/\/[^\s]+)/);
+    parts.forEach(function (part) {
+      if (/^https:\/\//.test(part)) {
+        var a = el("a", null, part);
+        a.href = part;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        parent.appendChild(a);
+      } else if (part) {
+        parent.appendChild(document.createTextNode(part));
+      }
+    });
+  }
+
+  function minutesText(n) { return n + " min"; }
+
+  // ---------- build the page ----------
+  function build() {
+    document.getElementById("page-title").textContent = "Mac checks for build " + BUILD;
+    if (data.notice) {
+      var nb = document.getElementById("notice");
+      var strong = el("strong", null, data.ready ? "Note. " : "Not ready yet. ");
+      nb.appendChild(strong);
+      nb.appendChild(document.createTextNode(data.notice));
+      nb.hidden = false;
+    }
+    var main = document.getElementById("main");
+    var n = 0;
+    data.sections.forEach(function (sec) {
+      var optional = sec.id === "more";
+      var total = sec.checks.reduce(function (a, c) { return a + (c.minutes || 0); }, 0);
+      var holder, body;
+      var head = el("div", "sec-head");
+      var h2 = el("h2", null, sec.title);
+      var count = el("span", "sec-count");
+      head.appendChild(h2);
+      head.appendChild(count);
+      var intro = el("p", "sec-intro", sec.intro || "");
+      if (optional) {
+        holder = el("details", "sec");
+        var sum = el("summary");
+        sum.appendChild(head);
+        sum.appendChild(intro);
+        sum.appendChild(el("span", "hint", "Show these " + sec.checks.length + " optional checks (about " + total + " minutes in all)"));
+        holder.appendChild(sum);
+        body = holder;
+      } else {
+        holder = el("section");
+        holder.appendChild(head);
+        holder.appendChild(intro);
+        body = holder;
+      }
+      holder.id = "sec-" + sec.id;
+      sec.checks.forEach(function (c) {
+        n += 1;
+        var check = {
+          id: c.id, title: c.title, options: c.options, core: !optional,
+          minutes: c.minutes || 0, number: n
+        };
+        checks.push(check);
+        byId[c.id] = check;
+        body.appendChild(card(c, check));
+      });
+      secUi.push({ section: sec, countEl: count, total: total });
+      main.appendChild(holder);
+    });
+  }
+
+  function card(c, check) {
+    var art = el("article", "card");
+    art.id = "check-" + c.id;
+    var head = el("div", "card-head");
+    head.appendChild(el("span", "num", check.number + "."));
+    head.appendChild(el("h3", null, c.title));
+    head.appendChild(el("span", "min", minutesText(check.minutes)));
+    art.appendChild(head);
+    if (c.why) art.appendChild(el("p", "why", c.why));
+    if (c.unconfirmed) art.appendChild(el("span", "tag", "The names on screen may differ a little from these steps"));
+    var ol = el("ol", "steps");
+    (c.steps || []).forEach(function (s) {
+      var li = el("li");
+      appendLinked(li, s);
+      ol.appendChild(li);
+    });
+    art.appendChild(ol);
+    var ex = el("div", "expect");
+    ex.appendChild(el("b", null, "You should see"));
+    var exText = el("span");
+    appendLinked(exText, c.expect || "");
+    ex.appendChild(exText);
+    art.appendChild(ex);
+
+    var fs = el("fieldset");
+    fs.appendChild(el("legend", null, "What happened?"));
+    var opts = el("div", "opts");
+    var radios = [];
+    c.options.forEach(function (label, idx) {
+      var lab = el("label", "opt");
+      lab.setAttribute("data-kind", kindOf(check, idx));
+      var input = document.createElement("input");
+      input.type = "radio";
+      input.name = "opt-" + c.id;
+      input.value = String(idx);
+      input.addEventListener("change", function () {
+        if (input.checked) choose(c.id, idx);
+      });
+      lab.appendChild(input);
+      lab.appendChild(el("span", null, label));
+      opts.appendChild(lab);
+      radios.push(input);
+    });
+    fs.appendChild(opts);
+    art.appendChild(fs);
+
+    var noteRow = el("div", "note-row");
+    var noteLabel = el("label", null, "Note (optional): what did you see?");
+    var note = document.createElement("textarea");
+    note.id = "note-" + c.id;
+    note.rows = 1;
+    note.maxLength = NOTE_MAX;
+    noteLabel.htmlFor = note.id;
+    note.addEventListener("input", function () { noteTyped(c.id); });
+    note.addEventListener("blur", function () { noteCommit(c.id); });
+    noteRow.appendChild(noteLabel);
+    noteRow.appendChild(note);
+    art.appendChild(noteRow);
+
+    var foot = el("div", "card-foot");
+    foot.appendChild(el("span", "from", c.from ? "From " + c.from + " of the review" : ""));
+    var clear = el("button", "quiet", "Clear my answer");
+    clear.type = "button";
+    clear.hidden = true;
+    clear.addEventListener("click", function () { clearAnswer(c.id); });
+    foot.appendChild(clear);
+    art.appendChild(foot);
+
+    ui[c.id] = { card: art, radios: radios, note: note, clear: clear };
+    return art;
+  }
+
+  // ---------- state and rendering ----------
+  function paint(id) {
+    var a = state[id];
+    var u = ui[id];
+    var check = byId[id];
+    if (!u || !check) return;
+    var choice = a && typeof a.choice === "number" ? a.choice : null;
+    u.radios.forEach(function (r, idx) { r.checked = idx === choice; });
+    u.card.setAttribute("data-state", kindOf(check, choice));
+    if (document.activeElement !== u.note && !noteDirty[id]) {
+      u.note.value = a && a.note ? a.note : "";
+    }
+    u.clear.hidden = !a;
+  }
+
+  function summary() {
+    var core = checks.filter(function (c) { return c.core; });
+    var counts = { good: 0, warn: 0, skip: 0 };
+    var left = 0;
+    core.forEach(function (c) {
+      var a = state[c.id];
+      var k = a && typeof a.choice === "number" ? kindOf(c, a.choice) : "";
+      if (k) counts[k] += 1; else left += c.minutes;
+    });
+    var done = counts.good + counts.warn + counts.skip;
+    var extraDone = checks.filter(function (c) {
+      return !c.core && state[c.id] && typeof state[c.id].choice === "number";
+    }).length;
+    var text = document.getElementById("bar-text");
+    text.textContent = "";
+    text.appendChild(document.createTextNode(done + " of " + core.length + " checks answered"));
+    var bits = [];
+    if (counts.warn) bits.push(counts.warn + " to look at");
+    if (counts.skip) bits.push(counts.skip + " not tried");
+    if (left) bits.push("about " + left + " min left");
+    if (extraDone) bits.push(extraDone + " optional");
+    if (done === core.length && !left) bits.unshift("all done");
+    if (bits.length) text.appendChild(el("span", "bar-sub", " · " + bits.join(" · ")));
+    var pct = function (x) { return (100 * x / core.length) + "%"; };
+    document.getElementById("t-g").style.width = pct(counts.good);
+    document.getElementById("t-w").style.width = pct(counts.warn);
+    document.getElementById("t-s").style.width = pct(counts.skip);
+
+    secUi.forEach(function (s) {
+      var d = s.section.checks.filter(function (c) {
+        return state[c.id] && typeof state[c.id].choice === "number";
+      }).length;
+      s.countEl.textContent = d + " of " + s.section.checks.length + " · about " + s.total + " min";
+    });
+  }
+
+  function saveStatus() {
+    var node = document.getElementById("save");
+    var pending = Object.keys(queue).length > 0 || Object.keys(busy).some(function (k) { return busy[k]; });
+    node.className = "save";
+    if (mode === "loading") {
+      node.textContent = stale ? "Your saved answers cannot be reached yet. You can still read the checks." : "Looking for your saved answers…";
+      if (stale) node.className = "save err";
+    } else if (mode === "local") {
+      node.textContent = "Saved on this device only. When you are done, press “Copy my answers” and paste them into the chat.";
+    } else if (saveFailed) {
+      node.textContent = "The last answer could not be saved. When you are done, press “Copy my answers” and paste them into the chat.";
+      node.className = "save err";
+    } else if (pending) {
+      node.textContent = "Saving…";
+    } else if (stale) {
+      node.textContent = "Your saved answers cannot be reached right now; what is shown may be out of date.";
+      node.className = "save err";
+    } else {
+      node.textContent = "Answers are saved as you click.";
+    }
+  }
+
+  // ---------- user actions ----------
+  function touch(id) {
+    var a = state[id] || { choice: null, label: "", note: "" };
+    a.at = new Date().toISOString();
+    state[id] = a;
+    return a;
+  }
+
+  function choose(id, idx) {
+    var a = touch(id);
+    a.choice = idx;
+    a.label = byId[id].options[idx];
+    persist(id);
+    paint(id);
+    summary();
+  }
+
+  function clearAnswer(id) {
+    clearTimeout(noteTimer[id]);
+    noteDirty[id] = false;
+    delete state[id];
+    ui[id].note.value = "";
+    persist(id);
+    paint(id);
+    summary();
+  }
+
+  function noteTyped(id) {
+    noteDirty[id] = true;
+    clearTimeout(noteTimer[id]);
+    noteTimer[id] = setTimeout(function () { noteCommit(id); }, 900);
+  }
+
+  function noteCommit(id) {
+    clearTimeout(noteTimer[id]);
+    if (!noteDirty[id]) return;
+    noteDirty[id] = false;
+    var value = ui[id].note.value.slice(0, NOTE_MAX);
+    var before = state[id] ? state[id].note || "" : "";
+    if (value === before) return;
+    if (!state[id] && !value) return;
+    var a = touch(id);
+    a.note = value;
+    if (a.choice == null && !a.note) delete state[id];
+    persist(id);
+    ui[id].clear.hidden = !state[id];
+  }
+
+  // ---------- saving ----------
+  function bodyFor(id) {
+    var a = state[id];
+    if (!a) return null;
+    return { build: BUILD, choice: a.choice, label: a.label || "", note: a.note || "", at: a.at };
+  }
+
+  function persist(id) {
+    mirrorLocal();
+    if (!db || mode === "local") { saveStatus(); return; }
+    queue[id] = bodyFor(id);
+    flush(id);
+    saveStatus();
+  }
+
+  function mirrorLocal() {
+    try { localStorage.setItem(LOCAL_KEY, JSON.stringify(state)); } catch (e) { /* not available */ }
+  }
+
+  function readLocal() {
+    try {
+      var raw = localStorage.getItem(LOCAL_KEY);
+      if (!raw) return;
+      var saved = JSON.parse(raw);
+      Object.keys(saved || {}).forEach(function (id) { applyRemote(id, saved[id]); });
+    } catch (e) { /* not available */ }
+  }
+
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  async function writeOnce(id, body) {
+    var ref = db.doc("answers/" + id);
+    if (body === null) await ref.delete(); else await ref.set(body);
+  }
+
+  async function flush(id) {
+    if (busy[id]) return;
+    busy[id] = true;
+    while (Object.prototype.hasOwnProperty.call(queue, id)) {
+      var body = queue[id];
+      delete queue[id];
+      try {
+        try {
+          await writeOnce(id, body);
+        } catch (e) {
+          var code = e && e.code;
+          var transient = code === "unavailable" || !/^(invalid_argument|resource_exhausted|quota_exceeded|revoked|not_granted|capability_disabled|capability_removed|transform_error)$/.test(code || "");
+          if (!transient) throw e;
+          await wait(600 + Math.random() * 900);
+          await writeOnce(id, body);
+        }
+        saveFailed = false;
+      } catch (e2) {
+        saveFailed = true;
+      }
+    }
+    busy[id] = false;
+    saveStatus();
+  }
+
+  // A saved answer arriving from the store (or from this device's copy).
+  function applyRemote(id, v) {
+    var check = byId[id];
+    if (!check) return;
+    if (!v || typeof v !== "object") {
+      if (state[id]) { delete state[id]; paint(id); }
+      return;
+    }
+    var choice = typeof v.choice === "number" && v.choice >= 0 && v.choice < check.options.length && Math.floor(v.choice) === v.choice ? v.choice : null;
+    var note = typeof v.note === "string" ? v.note.slice(0, NOTE_MAX) : "";
+    if (choice == null && !note) {
+      if (state[id]) { delete state[id]; paint(id); }
+      return;
+    }
+    state[id] = {
+      choice: choice,
+      label: choice == null ? "" : check.options[choice],
+      note: note,
+      at: typeof v.at === "string" ? v.at.slice(0, 40) : ""
+    };
+    paint(id);
+  }
+
+  function locked(id) {
+    return Object.prototype.hasOwnProperty.call(queue, id) || busy[id] || noteDirty[id];
+  }
+
+  function onSnap(snap) {
+    var confirmed = !snap.metadata.fromCache;
+    if (confirmed) { clearTimeout(loadTimer); stale = false; }
+    if (mode === "loading") mode = "db";
+    var seen = {};
+    snap.docs.forEach(function (d) {
+      seen[d.id] = true;
+      if (!locked(d.id)) applyRemote(d.id, d.data());
+    });
+    if (confirmed) {
+      Object.keys(state).forEach(function (id) {
+        if (!seen[id] && !locked(id)) applyRemote(id, null);
+      });
+    }
+    summary();
+    saveStatus();
+  }
+
+  function onSnapError() {
+    clearTimeout(loadTimer);
+    if (mode === "loading") { mode = "local"; readLocal(); summary(); }
+    else { stale = true; }
+    saveStatus();
+  }
+
+  async function start() {
+    build();
+    summary();
+    saveStatus();
+    var store = null;
+    try {
+      store = window.claude && typeof window.claude.use === "function" ? await window.claude.use("db") : null;
+    } catch (e) { store = null; }
+    if (!store) {
+      mode = "local";
+      readLocal();
+      summary();
+      saveStatus();
+      return;
+    }
+    db = store;
+    loadTimer = setTimeout(function () { stale = true; saveStatus(); }, 10000);
+    try {
+      db.collection("answers").onSnapshot(onSnap, onSnapError);
+    } catch (e) {
+      onSnapError();
+    }
+  }
+
+  // ---------- copy my answers ----------
+  function answersText() {
+    var lines = ["Mac checks, build " + BUILD + " — my answers"];
+    var open = [];
+    checks.forEach(function (c) {
+      var a = state[c.id];
+      var has = a && typeof a.choice === "number";
+      if (!has && !(a && a.note)) { if (c.core) open.push(c.id); return; }
+      var k = has ? kindOf(c, a.choice) : "";
+      var mark = k === "good" ? "[OK]" : k === "warn" ? "[LOOK]" : k === "skip" ? "[NOT TRIED]" : "[NOTE ONLY]";
+      var line = mark + " " + c.id + " " + c.title + (has ? " — " + a.label : "");
+      if (a.note) line += " | Note: " + a.note.replace(/\s+/g, " ").trim();
+      lines.push(line);
+    });
+    if (open.length) lines.push("Not answered (" + open.length + "): " + open.join(", "));
+    return lines.join("\n");
+  }
+
+  function copyAnswers() {
+    Object.keys(noteDirty).forEach(function (id) { if (noteDirty[id]) noteCommit(id); });
+    var text = answersText();
+    var btn = document.getElementById("copy-btn");
+    var box = document.getElementById("copybox");
+    var area = document.getElementById("copytext");
+    function shown() {
+      area.value = text;
+      box.className = "copybox on";
+      area.focus();
+      area.select();
+    }
+    function done() {
+      btn.textContent = "Copied. Paste it into the chat";
+      setTimeout(function () { btn.textContent = "Copy my answers"; }, 4000);
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, shown);
+      } else { shown(); }
+    } catch (e) { shown(); }
+  }
+
+  document.getElementById("copy-btn").addEventListener("click", copyAnswers);
+  start();
+})();
+</script>
