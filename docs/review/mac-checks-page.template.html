@@ -163,6 +163,12 @@
   .opt[data-kind="warn"] input:checked + span::before { border-color: var(--warn); background: var(--warn); box-shadow: inset 0 0 0 3px var(--warn-soft); }
   .opt[data-kind="skip"] input:checked + span { background: var(--skip-soft); border-color: var(--skip); }
   .opt[data-kind="skip"] input:checked + span::before { border-color: var(--skip); background: var(--skip); box-shadow: inset 0 0 0 3px var(--skip-soft); }
+  .opt[data-kind="chosen"] input:checked + span { background: var(--accent-soft); border-color: var(--accent); }
+  .opt[data-kind="chosen"] input:checked + span::before { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px var(--accent-soft); }
+  .opt span { overflow-wrap: anywhere; }
+  .opt .letter { font-weight: 700; margin-right: 4px; }
+  .opt .rec { display: inline-block; margin-left: 6px; font-style: normal; font-size: 13px; font-weight: 600; color: var(--accent); }
+  .card[data-state="chosen"] { border-left-color: var(--accent); }
   .sents { margin-top: 12px; display: grid; gap: 8px; }
   .sent { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
   .sent-head { display: flex; gap: 8px; align-items: baseline; font-size: 13px; color: var(--muted); }
@@ -278,6 +284,18 @@
     });
   }
 
+  function hasChoice(a) {
+    return !!a && (typeof a.choice === "number" || (typeof a.choice === "string" && a.choice !== ""));
+  }
+
+  // The option of a decision with this letter, or null.
+  function decOption(check, letter) {
+    for (var i = 0; i < check.options.length; i++) {
+      if (check.options[i].letter === letter) return check.options[i];
+    }
+    return null;
+  }
+
   function minutesText(n) { return n + " min"; }
 
   // ---------- build the page ----------
@@ -295,6 +313,7 @@
     data.sections.forEach(function (sec) {
       var optional = sec.id === "more";
       var aside = sec.kind === "sentences";
+      var decision = sec.kind === "decisions";
       var total = sec.checks.reduce(function (a, c) { return a + (c.minutes || 0); }, 0);
       var holder, body;
       var head = el("div", "sec-head");
@@ -319,16 +338,16 @@
       }
       holder.id = "sec-" + sec.id;
       sec.checks.forEach(function (c) {
-        if (!aside) n += 1;
+        if (!aside && !decision) n += 1;
         var check = {
-          id: c.id, title: c.title, options: c.options, core: !optional && !aside, aside: aside,
-          minutes: c.minutes || 0, number: aside ? "" : n + "."
+          id: c.id, title: c.title, options: c.options, core: !optional && !aside && !decision, aside: aside, decision: decision,
+          minutes: c.minutes || 0, number: aside || decision ? "" : n + "."
         };
         checks.push(check);
         byId[c.id] = check;
         body.appendChild(card(c, check));
       });
-      secUi.push({ section: sec, countEl: count, total: total });
+      secUi.push({ section: sec, countEl: count, total: total, decision: decision });
       main.appendChild(holder);
     });
   }
@@ -339,11 +358,13 @@
     var head = el("div", "card-head");
     if (check.number) head.appendChild(el("span", "num", check.number));
     head.appendChild(el("h3", null, c.title));
-    head.appendChild(el("span", "min", minutesText(check.minutes)));
+    if (!check.decision) head.appendChild(el("span", "min", minutesText(check.minutes)));
     art.appendChild(head);
     if (c.why) art.appendChild(el("p", "why", c.why));
     if (c.unconfirmed) art.appendChild(el("span", "tag", "The names on screen may differ a little from these steps"));
-    if (c.items) {
+    if (check.decision) {
+      /* a decision has a question and lettered options only */
+    } else if (c.items) {
       var sents = el("div", "sents");
       c.items.forEach(function (it) {
         var row = el("div", "sent");
@@ -372,21 +393,35 @@
     }
 
     var fs = el("fieldset");
-    fs.appendChild(el("legend", null, c.items ? "Are these fine?" : "What happened?"));
+    fs.appendChild(el("legend", null, check.decision ? "Pick one answer" : c.items ? "Are these fine?" : "What happened?"));
     var opts = el("div", "opts");
     var radios = [];
     c.options.forEach(function (label, idx) {
       var lab = el("label", "opt");
-      lab.setAttribute("data-kind", kindOf(check, idx));
       var input = document.createElement("input");
       input.type = "radio";
       input.name = "opt-" + c.id;
-      input.value = String(idx);
-      input.addEventListener("change", function () {
-        if (input.checked) choose(c.id, idx);
-      });
+      var body;
+      if (check.decision) {
+        lab.setAttribute("data-kind", "chosen");
+        input.value = label.letter;
+        body = el("span");
+        body.appendChild(el("b", "letter", label.letter + "."));
+        body.appendChild(document.createTextNode(" " + label.text));
+        if (label.recommended) body.appendChild(el("em", "rec", "recommended"));
+        input.addEventListener("change", function () {
+          if (input.checked) choose(c.id, label.letter);
+        });
+      } else {
+        lab.setAttribute("data-kind", kindOf(check, idx));
+        input.value = String(idx);
+        body = el("span", null, label);
+        input.addEventListener("change", function () {
+          if (input.checked) choose(c.id, idx);
+        });
+      }
       lab.appendChild(input);
-      lab.appendChild(el("span", null, label));
+      lab.appendChild(body);
       opts.appendChild(lab);
       radios.push(input);
     });
@@ -394,7 +429,7 @@
     art.appendChild(fs);
 
     var noteRow = el("div", "note-row");
-    var noteLabel = el("label", null, c.items ? "Note: which numbers, and what should change?" : "Note (optional): what did you see?");
+    var noteLabel = el("label", null, check.decision ? "Note (optional): anything you want to add?" : c.items ? "Note: which numbers, and what should change?" : "Note (optional): what did you see?");
     var note = document.createElement("textarea");
     note.id = "note-" + c.id;
     note.rows = 1;
@@ -425,9 +460,15 @@
     var u = ui[id];
     var check = byId[id];
     if (!u || !check) return;
-    var choice = a && typeof a.choice === "number" ? a.choice : null;
-    u.radios.forEach(function (r, idx) { r.checked = idx === choice; });
-    u.card.setAttribute("data-state", kindOf(check, choice));
+    if (check.decision) {
+      var letter = a && typeof a.choice === "string" ? a.choice : null;
+      u.radios.forEach(function (r) { r.checked = r.value === letter; });
+      u.card.setAttribute("data-state", letter ? "chosen" : "");
+    } else {
+      var choice = a && typeof a.choice === "number" ? a.choice : null;
+      u.radios.forEach(function (r, idx) { r.checked = idx === choice; });
+      u.card.setAttribute("data-state", kindOf(check, choice));
+    }
     if (document.activeElement !== u.note && !noteDirty[id]) {
       u.note.value = a && a.note ? a.note : "";
     }
@@ -445,7 +486,7 @@
     });
     var done = counts.good + counts.warn + counts.skip;
     var extraDone = checks.filter(function (c) {
-      return !c.core && !c.aside && state[c.id] && typeof state[c.id].choice === "number";
+      return !c.core && !c.aside && !c.decision && state[c.id] && typeof state[c.id].choice === "number";
     }).length;
     var text = document.getElementById("bar-text");
     text.textContent = "";
@@ -460,6 +501,11 @@
       var asideDone = aside.filter(function (c) { return state[c.id] && typeof state[c.id].choice === "number"; }).length;
       bits.push("sentences " + asideDone + " of " + aside.length);
     }
+    var decs = checks.filter(function (c) { return c.decision; });
+    if (decs.length) {
+      var decDone = decs.filter(function (c) { return hasChoice(state[c.id]); }).length;
+      bits.push("decisions " + decDone + " of " + decs.length);
+    }
     if (done === core.length && !left) bits.unshift("all done");
     if (bits.length) text.appendChild(el("span", "bar-sub", " · " + bits.join(" · ")));
     var pct = function (x) { return (100 * x / core.length) + "%"; };
@@ -469,9 +515,9 @@
 
     secUi.forEach(function (s) {
       var d = s.section.checks.filter(function (c) {
-        return state[c.id] && typeof state[c.id].choice === "number";
+        return hasChoice(state[c.id]);
       }).length;
-      s.countEl.textContent = d + " of " + s.section.checks.length + " · about " + s.total + " min";
+      s.countEl.textContent = d + " of " + s.section.checks.length + (s.decision ? "" : " · about " + s.total + " min");
     });
   }
 
@@ -508,7 +554,7 @@
   function choose(id, idx) {
     var a = touch(id);
     a.choice = idx;
-    a.label = byId[id].options[idx];
+    a.label = byId[id].decision ? decOption(byId[id], idx).text : byId[id].options[idx];
     persist(id);
     paint(id);
     summary();
@@ -613,7 +659,10 @@
       if (state[id]) { delete state[id]; paint(id); }
       return;
     }
-    var choice = typeof v.choice === "number" && v.choice >= 0 && v.choice < check.options.length && Math.floor(v.choice) === v.choice ? v.choice : null;
+    var choice;
+    if (check.decision) {
+      choice = typeof v.choice === "string" && decOption(check, v.choice) ? v.choice : null;
+    } else choice = typeof v.choice === "number" && v.choice >= 0 && v.choice < check.options.length && Math.floor(v.choice) === v.choice ? v.choice : null;
     var note = typeof v.note === "string" ? v.note.slice(0, NOTE_MAX) : "";
     if (choice == null && !note) {
       if (state[id]) { delete state[id]; paint(id); }
@@ -621,7 +670,7 @@
     }
     state[id] = {
       choice: choice,
-      label: choice == null ? "" : check.options[choice],
+      label: choice == null ? "" : check.decision ? decOption(check, choice).text : check.options[choice],
       note: note,
       at: typeof v.at === "string" ? v.at.slice(0, 40) : ""
     };
@@ -687,8 +736,14 @@
     var open = [];
     checks.forEach(function (c) {
       var a = state[c.id];
-      var has = a && typeof a.choice === "number";
-      if (!has && !(a && a.note)) { if (c.core || c.aside) open.push(c.id); return; }
+      var has = hasChoice(a);
+      if (!has && !(a && a.note)) { if (c.core || c.aside || c.decision) open.push(c.id); return; }
+      if (c.decision) {
+        var dl = c.id + " " + c.title + ": " + (has ? "(" + a.choice + ") " + a.label : "(no choice)");
+        if (a.note) dl += " | Note: " + a.note.replace(/\s+/g, " ").trim();
+        lines.push(dl);
+        return;
+      }
       var k = has ? kindOf(c, a.choice) : "";
       var mark = k === "good" ? "[OK]" : k === "warn" ? "[LOOK]" : k === "skip" ? "[NOT TRIED]" : "[NOTE ONLY]";
       var line = mark + " " + c.id + " " + c.title + (has ? " — " + a.label : "");
