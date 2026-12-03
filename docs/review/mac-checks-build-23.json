@@ -1,7 +1,7 @@
 {
   "build": 23,
   "ready": true,
-  "notice": "Build 23 was pushed on 3 December at 6:28 am Central. Start with the first card of \"Getting and starting build 23\": if the two runs on GitHub are not both green, stop there and tell me. The first three sections (the new sentences of stage 1 and of stage 2, and six decisions) need no Mac and can be answered at any time.",
+  "notice": "Build 23 was pushed on 3 December at 6:28 am Central. Start with the first card of \"Getting and starting build 23\": if the two runs on GitHub are not both green, stop there and tell me. The first four sections (the new sentences of stages 1, 2 and 3, and eleven decisions) need no Mac and can be answered at any time. Added on 3 December, 9:05 am Central: the sentences and five questions for stage 3 (saving a web page from a pasted address).",
   "sections": [
     {
       "id": "sentences",
@@ -487,10 +487,411 @@
       ]
     },
     {
+      "id": "sentences3",
+      "kind": "sentences",
+      "title": "To read now: the new sentences for saving a web page from its address (stage 3)",
+      "intro": "Stage 3 lets you paste a web address on the Capture screen. The app opens the page once in a separate browser that it downloads for this purpose (signed out, with nothing of yours) and saves a picture of the whole page, a PDF and the page's text. These are all the words it would add: 63 entries, 62 new and one that changes a stage 2 sentence (P28 replaces N2). The first group (P1 to P17) belongs to a small trial build whose only job is to check that the browser works on your Mac; those words go away again in a later build. No screen with these words is built until you have answered. In them, {n}, {w}, {h} and {s} are numbers, {size} is a size such as “105 MB”, {status} is the number the site answered (such as 404), {reason} is the app's own reason and {note} is the page cleaner's.",
+      "checks": [
+        {
+          "id": "s3sent-1",
+          "title": "The trial build (P1 to P17)",
+          "why": "A first small build downloads the browser and makes one PDF and one picture of a public test page, so that you can confirm it works on your Mac before anything is built on it. Nothing is added to a library.",
+          "items": [
+            {
+              "n": "P1",
+              "role": "heading",
+              "text": "\"Trial: the browser for saving web pages (temporary)\""
+            },
+            {
+              "n": "P2",
+              "role": "sentence",
+              "text": "\"This trial downloads the browser the app will use to save web pages (about 105 MB) and uses it once to make a PDF and a picture of one public test page, https://example.com/. Nothing is added to a library. It is here only to check that the browser works on this Mac, and it goes in a later build.\""
+            },
+            {
+              "n": "P3",
+              "role": "buttons",
+              "text": "\"Download the browser and try it\" · \"Try it again\""
+            },
+            {
+              "n": "P4",
+              "role": "progress",
+              "text": "\"Downloading the browser…\" · \"Starting the browser and opening the test page…\""
+            },
+            {
+              "n": "P5",
+              "role": "sentence",
+              "text": "\"The browser works on this computer. It made a PDF of {n} page ({size}) and a picture of {w} × {h} pixels in {s} seconds.\" (\"{n} pages\" for more than one)"
+            },
+            {
+              "n": "P6",
+              "role": "details heading and lines",
+              "text": "\"Details for the developers\" · \"Browser: {version}\" · \"Signature: {signature}\" · \"The download was marked as quarantined: yes\" / \"… no\""
+            },
+            {
+              "n": "P7",
+              "role": "button",
+              "text": "\"Copy the details\""
+            },
+            {
+              "n": "P8",
+              "role": "sentence",
+              "text": "\"macOS marked the downloaded browser as quarantined and the app could not clear the mark, so it was not started. Nothing was installed.\""
+            },
+            {
+              "n": "P9",
+              "role": "sentence",
+              "text": "\"macOS stopped the browser as soon as it started, which usually means it did not accept the browser's signature. The browser cannot be used on this Mac yet.\""
+            },
+            {
+              "n": "P10",
+              "role": "sentence",
+              "text": "\"The downloaded browser is not made for this kind of Mac, so it could not start.\""
+            },
+            {
+              "n": "P11",
+              "role": "sentence",
+              "text": "\"The browser could not be started, because the app's tools folder does not allow programs to run.\""
+            },
+            {
+              "n": "P12",
+              "role": "sentence",
+              "text": "\"The browser started but did not answer within 30 seconds, so it was stopped.\""
+            },
+            {
+              "n": "P13",
+              "role": "sentence",
+              "text": "\"The browser started but could not open the test page within 30 seconds. Check the internet connection, then try again.\""
+            },
+            {
+              "n": "P14",
+              "role": "sentence",
+              "text": "\"The browser opened the test page but could not make a PDF of it.\""
+            },
+            {
+              "n": "P15",
+              "role": "sentence",
+              "text": "\"The browser made the PDF but could not make the picture of the page.\""
+            },
+            {
+              "n": "P16",
+              "role": "sentence",
+              "text": "\"The browser stopped unexpectedly during the trial.\""
+            },
+            {
+              "n": "P17",
+              "role": "sentence",
+              "text": "\"If macOS showed a message or asked for a permission during the trial, write down what it said: that is part of what this trial checks.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s3sent-2",
+          "title": "The Optional tools screen and the first-use question (P18 to P26)",
+          "why": "The browser is an optional tool like the others: offered when first needed, downloaded once, checked before every use, removable.",
+          "items": [
+            {
+              "n": "P18",
+              "role": "name",
+              "text": "\"Browser for saving web pages\""
+            },
+            {
+              "n": "P19",
+              "role": "purpose",
+              "text": "\"Opens a web address you paste on the Capture screen in a separate browser, signed out and with nothing of yours, and saves a picture of the whole page, a PDF and its text (Chrome Headless Shell, from Chrome for Testing).\""
+            },
+            {
+              "n": "P20",
+              "role": "without",
+              "text": "\"Web pages cannot be saved from a pasted address; they can still be saved with the browser extension.\""
+            },
+            {
+              "n": "P21",
+              "role": "notice",
+              "text": "\"This browser is published by Google under the Chromium licences for automated use. The app downloads the exact version it was built with and checks it before every use.\""
+            },
+            {
+              "n": "P22",
+              "role": "missing",
+              "text": "\"The browser for saving web pages is not installed on this computer, so pasted addresses cannot be saved.\""
+            },
+            {
+              "n": "P23",
+              "role": "activity",
+              "text": "\"Save web pages from their address\" — hint \"Paste a web address on the Capture screen and keep the page as a picture, a PDF and its text.\""
+            },
+            {
+              "n": "P24",
+              "role": "offer",
+              "text": "\"Saving a pasted address needs the browser for saving web pages, a download of about {size} used only for this. It is downloaded once from Google's Chrome for Testing site and checked before every use.\" — button \"Download the browser\"; progress \"Downloading the browser… {n}%\""
+            },
+            {
+              "n": "P25",
+              "role": "outdated",
+              "text": "\"This version of the app needs a newer browser for saving web pages, because the one on this computer may have known security faults. Update it on the Optional tools screen (about {size}).\""
+            },
+            {
+              "n": "P26",
+              "role": "changed",
+              "text": "\"The browser for saving web pages on this computer is not the one the app downloaded (one of its files has changed), so it was not started. Remove it on the Optional tools screen and download it again.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s3sent-3",
+          "title": "The Governance screen (P27 to P29)",
+          "why": "Saving a pasted address is its own switch in a project's rules, off until you turn it on, and it needs the legal basis for web pages.",
+          "items": [
+            {
+              "n": "P27",
+              "role": "method",
+              "text": "\"Pasted addresses: web pages the app opens and saves in its own browser\""
+            },
+            {
+              "n": "P28",
+              "role": "changes a stage 2 sentence (N2): label",
+              "text": "\"Default legal basis for web pages (saved with the browser extension or from a pasted address; recorded with each page that gives none)\""
+            },
+            {
+              "n": "P29",
+              "role": "need",
+              "text": "\"Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 1
+        },
+        {
+          "id": "s3sent-4",
+          "title": "The Capture screen: “Save a web page” (P30 to P39, P42)",
+          "why": "The address box, its buttons, and what it says before anything is opened.",
+          "items": [
+            {
+              "n": "P30",
+              "role": "heading",
+              "text": "\"Save a web page\""
+            },
+            {
+              "n": "P31",
+              "role": "sentence",
+              "text": "\"Paste the address of a web page. The app opens it once in its own browser, signed out and with nothing of yours, and saves a picture of the whole page, a PDF, its text and its details.\""
+            },
+            {
+              "n": "P32",
+              "role": "label and buttons",
+              "text": "\"Web page address\" · \"Save the page\" · \"Stop\""
+            },
+            {
+              "n": "P33",
+              "role": "hint",
+              "text": "\"For a page behind a sign-in or a consent banner, use the browser extension instead: it saves the page as you see it.\""
+            },
+            {
+              "n": "P34",
+              "role": "off",
+              "text": "\"Saving pasted addresses is switched off in this project's rules. Turn on “Pasted addresses” on the Governance screen to use it.\""
+            },
+            {
+              "n": "P35",
+              "role": "progress",
+              "text": "\"Opening the page…\" · \"Saving the page…\""
+            },
+            {
+              "n": "P36",
+              "role": "done",
+              "text": "\"The page is saved: a picture, a PDF and its text.\" — link \"Show it in the library\"; when the HTML was refused: \"The page is saved as a picture and a PDF; its HTML was not kept: {note}\""
+            },
+            {
+              "n": "P37",
+              "role": "legal field",
+              "text": "\"Legal basis for this page\" — hint \"This project's rules need a legal basis for web pages that can identify people, and give no default. It is recorded with the page.\""
+            },
+            {
+              "n": "P38",
+              "role": "sentence",
+              "text": "\"Enter the legal basis for this page. This project's rules need one for web pages that can identify people, and they give no default.\""
+            },
+            {
+              "n": "P39",
+              "role": "sentence",
+              "text": "\"Paste the address of a web page.\""
+            },
+            {
+              "n": "P42",
+              "role": "sentence",
+              "text": "\"This is a YouTube, Instagram or TikTok address. Capture it under “Capture links” or “Capture profile” above, which save the post with its details.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s3sent-5",
+          "title": "What was not saved, or only partly, and why (P43 to P57)",
+          "why": "Refusals, limits reached, and pages that come out empty or blocked.",
+          "items": [
+            {
+              "n": "P43",
+              "role": "sentence",
+              "text": "\"The page was not saved: its address leads to this computer or to a private network (such as a home or office network), which the app's browser never opens.\""
+            },
+            {
+              "n": "P44",
+              "role": "sentence",
+              "text": "\"Some parts of the page were not loaded, because they are on this computer or on a private network; the saved copy shows the page without them.\""
+            },
+            {
+              "n": "P45",
+              "role": "sentence",
+              "text": "\"The page was not saved: its address uses a port other than the usual web ports (80 and 443), which the app's browser does not open.\""
+            },
+            {
+              "n": "P46",
+              "role": "sentence",
+              "text": "\"The page did not answer within 30 seconds, so nothing was saved. Try again later.\""
+            },
+            {
+              "n": "P47",
+              "role": "sentence",
+              "text": "\"The page was still loading after 30 seconds; it is saved as it was then.\""
+            },
+            {
+              "n": "P48",
+              "role": "sentence",
+              "text": "\"Saving the page took longer than 90 seconds, so it was stopped and nothing was saved.\""
+            },
+            {
+              "n": "P49",
+              "role": "sentence",
+              "text": "\"The picture shows only the top of the page (16,384 pixels), because the page is longer than that.\""
+            },
+            {
+              "n": "P50",
+              "role": "sentence",
+              "text": "\"The PDF holds only the first 100 pages of this page.\""
+            },
+            {
+              "n": "P51",
+              "role": "sentence",
+              "text": "\"The page loaded more than 100 MB, so loading was stopped there; the page is saved as it was then.\""
+            },
+            {
+              "n": "P52",
+              "role": "sentence",
+              "text": "\"The page used more memory than the app allows (1.5 GB), so it was stopped and nothing was saved.\""
+            },
+            {
+              "n": "P53",
+              "role": "sentence",
+              "text": "\"The page's PDF was larger than 50 MB, so it was not kept; the picture and the text were.\""
+            },
+            {
+              "n": "P54",
+              "role": "sentence",
+              "text": "\"The page's picture was larger than 25 MB, so it was not kept; the PDF and the text were.\""
+            },
+            {
+              "n": "P55",
+              "role": "sentence",
+              "text": "\"The address answered “{status}” (for example, page not found). The page is saved as the site showed it.\""
+            },
+            {
+              "n": "P56",
+              "role": "sentence",
+              "text": "\"The saved page looks empty or blocked: the site may need a sign-in, show a consent banner, or refuse automated browsers. To save it as you see it, use the browser extension.\""
+            },
+            {
+              "n": "P57",
+              "role": "sentence",
+              "text": "\"The address leads to a file to download, not a web page, so nothing was saved. To keep a file from the web, download it and add it to the library.\""
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 3
+        },
+        {
+          "id": "s3sent-6",
+          "title": "Stopping, and the rest (P59 to P66)",
+          "why": "What the screen says when a save is stopped, by you, by a lock or by a close, and when the browser fails.",
+          "items": [
+            {
+              "n": "P59",
+              "role": "sentence",
+              "text": "\"Another page is being saved. Wait until it has finished, then try again.\""
+            },
+            {
+              "n": "P60",
+              "role": "sentence",
+              "text": "\"Stopped. Nothing was saved.\""
+            },
+            {
+              "n": "P61",
+              "role": "sentence",
+              "text": "\"Stopped because the project was locked. Nothing of the page was kept.\""
+            },
+            {
+              "n": "P62",
+              "role": "sentence",
+              "text": "\"Stopped because the library was closed or moved. Nothing was saved.\""
+            },
+            {
+              "n": "P63",
+              "role": "sentence",
+              "text": "\"The app's browser stopped unexpectedly while opening the page, so nothing was saved. Try again; if it happens again, the page may be too heavy for it.\""
+            },
+            {
+              "n": "P64",
+              "role": "sentence",
+              "text": "\"The browser for saving web pages could not be started: {one of P9–P12}\""
+            },
+            {
+              "n": "P65",
+              "role": "sentence",
+              "text": "\"The page was not saved: {reason}\""
+            },
+            {
+              "n": "P66",
+              "role": "file label",
+              "text": "\"page PDF\" (beside the existing \"page screenshot\" and \"page snapshot\")"
+            }
+          ],
+          "options": [
+            "These are fine",
+            "I want changes (see my note)",
+            "I have not read these yet"
+          ],
+          "minutes": 2
+        }
+      ]
+    },
+    {
       "id": "decisions",
       "kind": "decisions",
-      "title": "To decide now: six questions with lettered answers",
-      "intro": "Each question has two or three answers; pick one. My recommendation is marked, with the reason in the question's text. Nothing a person can see is built on a recommendation before you have answered. A to E are about saved pages and saved comments (stage 2); 38 is about encrypted projects and comes from a fault found on 3 December.",
+      "title": "To decide now: eleven questions with lettered answers",
+      "intro": "Each question has two or three answers; pick one. My recommendation is marked, with the reason in the question's text. Nothing a person can see is built on a recommendation before you have answered. A to E are about saved pages and saved comments (stage 2); 38 is about encrypted projects and comes from a fault found on 3 December; the five marked “Stage 3” are about saving a web page from a pasted address (stage 3's own question E is the same as 38).",
       "checks": [
         {
           "id": "dec-A",
@@ -593,6 +994,86 @@
             {
               "letter": "c",
               "text": "As (a), and the app warns when a library that holds an encrypted project lies in a folder that a sync service copies."
+            }
+          ]
+        },
+        {
+          "id": "dec-3A",
+          "title": "Stage 3, A. When a newer version of the app needs a newer browser for saving web pages",
+          "why": "The app downloads one exact version of this browser and checks it before every use. A later version of the app will name a newer one, because an old browser may have known security faults, and this browser opens pages written by strangers.",
+          "options": [
+            {
+              "letter": "a",
+              "text": "Pasted addresses are refused until you download the update (about 105 MB); a sentence says so.",
+              "recommended": true
+            },
+            {
+              "letter": "b",
+              "text": "The old browser keeps working, and the Optional tools screen offers the update."
+            }
+          ]
+        },
+        {
+          "id": "dec-3B",
+          "title": "Stage 3, B. A pasted address that answers with an error (page not found, server error)",
+          "why": "Sometimes the error page is itself the evidence, for example for a post that was taken down.",
+          "options": [
+            {
+              "letter": "a",
+              "text": "Save the page as the site showed it, with a note that the address answered an error.",
+              "recommended": true
+            },
+            {
+              "letter": "b",
+              "text": "Save nothing, and say why."
+            }
+          ]
+        },
+        {
+          "id": "dec-3C",
+          "title": "Stage 3, C. A YouTube, Instagram or TikTok address pasted into the web-page box",
+          "why": "These have their own captures (“Capture links” and “Capture profile”), with their own rules and details. Opened signed out in the app's browser they mostly show a sign-in wall.",
+          "options": [
+            {
+              "letter": "a",
+              "text": "Refuse it there and point to “Capture links” or “Capture profile”.",
+              "recommended": true
+            },
+            {
+              "letter": "b",
+              "text": "Save it as an ordinary web page."
+            }
+          ]
+        },
+        {
+          "id": "dec-3D",
+          "title": "Stage 3, D. How the PDF of a saved page looks",
+          "why": "A site can have a separate layout for printing, which often leaves parts of the page out.",
+          "options": [
+            {
+              "letter": "a",
+              "text": "As on screen, with backgrounds, so that it matches the picture.",
+              "recommended": true
+            },
+            {
+              "letter": "b",
+              "text": "As the site would print it."
+            }
+          ]
+        },
+        {
+          "id": "dec-3F",
+          "title": "Stage 3, F. Opening a project in an OLDER build of the app after “Pasted addresses” was switched on in its rules",
+          "why": "An older build does not know this new way of capturing. It then cannot read that project's rules, so it refuses every change in that project, and it cannot read a pasted page's record. Nothing is damaged, and the newer build reads everything.",
+          "options": [
+            {
+              "letter": "a",
+              "text": "Accept this; the build's note says so.",
+              "recommended": true
+            },
+            {
+              "letter": "b",
+              "text": "Record pasted pages under the browser extension's method instead. Older builds keep working, but a project's rules can then not allow the one and refuse the other."
             }
           ]
         }
