@@ -624,6 +624,11 @@ describe("R142 fix round 2: a rerun happens once", () => {
     const second = client(w).resumePending(project.id, { prepare }); // the second unlock's
     await Promise.all([first, second]);
     await client(w).resumePending(project.id, { prepare }); // a lock may have sent one back to wait: offered again
+    // FR-825 (R857 3): the job the lock cut may be offered again by its own client once it has ended (not awaited here):
+    // wait, with a time-out, until its rerun is recorded (by the stand-in and in the journal) before asserting.
+    for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 5))) {
+      if (completed.sort().includes(0) && (await statuses(project)).every((x) => x === "done")) break;
+    }
     expect(completed.sort()).toEqual([0, 1]);
     expect(await statuses(project)).toEqual(["done", "done"]);
   });
