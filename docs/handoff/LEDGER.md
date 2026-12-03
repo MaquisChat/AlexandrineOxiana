@@ -3023,3 +3023,9 @@ The review is `docs/review/final-review/task-FR821-review.md` (range a7bc58a..f5
 5. **The two citation tests of `server.test.ts`** that failed in that worktree: not caused by these changes (the reviewer: with the citation styles present they pass at a7bc58a); that worktree lacks the downloaded styles.
 6. **The report's worry that the sealing zero-fills the caller's buffer** is unfounded (the reviewer's probe; nothing reads the buffers afterwards anyway).
 7. **Next:** the test fixer (`task-FR821-fix-brief.md`), then a second look by a fresh reviewer; then the branch is ready for the build after 23.
+
+2026-12-03 13:13 UTC — **Ruling R842 — FR-821 and FR-824 are ACCEPTED (`fr-821-capture-temp` at 0c8d831, pushed as `held/fr-821-capture-temp`): a saved page and an edited transcript of an encrypted project are sealed in the temporary folder.**
+
+1. **The full process is complete:** built with tests seen failing first; one adversarial review of both (0 Critical, 0 Important, 5 Minor; the product code held); a test-only fix round (0c8d831); a second look by a fresh reviewer: READY (`docs/review/final-review/task-FR821-second-look.md`). The four mutations the fix round was to close are killed (9, 2, 5 and 3 tests fail); no assertion was weakened; both suites steady three times of three.
+2. **Left, listed under FR-821:** the page test's HTML is ASCII only (a wrong encoding at the sealing would keep the page sealed but corrupt it, uncaught), and no test asserts the temporary files' mode. Closed when the branches for the build after 23 are joined. The ruled survivors (an empty folder before a locked project is refused; a plain write overwritten before any seam) stay.
+3. **Not in a build yet.** The branch is `r23-join` plus four commits; it joins FR-825's mend for the build after 23.
