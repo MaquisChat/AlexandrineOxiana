@@ -350,6 +350,8 @@ export class ProxyQueue {
         return await this.fail(projectId, sourceId, job, "LOCATION_MISMATCH", attempts);
       }
       await storeSeam("proxy");
+      // FR-834 (R891 1): an item a destruction of its file cut does not store (pending, as when cut in any other step).
+      if (held.signal.aborted) return { ...base, ok: false, code: "PENDING" };
       const added = await addProxyAsset(
         this.repo,
         projectId,

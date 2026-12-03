@@ -760,7 +760,7 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(await plainInTmp()).toEqual([]);
   });
 
-  it("13. a job held in its finish step (not bounded by the worker): the destruction waits no longer than the bound for it; its folder (the published transcript) is destroyed all the same", async () => {
+  it("13. a job held in its finish step (not bounded by the worker): the destruction waits for it no longer than two bounds in all (R891 1); its folder (the published transcript) is destroyed all the same", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p);
     const original = sf.assets[0]!;
@@ -783,7 +783,9 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     kit.clock.now = DAY;
     const t0 = Date.now();
     await destroyRaw(kit.repo, p.id, [original.id], "tester");
-    expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS - 200);
+    const took = Date.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(2 * LOCK_CANCEL_BOUND_MS - 50);
+    expect(took).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS + 1_000);
     expect((await overwritten(links)).every(Boolean)).toBe(true);
     expect(await plainInTmp()).toEqual([]);
     release();
@@ -943,7 +945,7 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
       });
     }
 
-    it(`${kind} (iii): while its store waits in the write queue: the folder overwritten within the bound, before the change; nothing under .tmp when the destruction returns`, async () => {
+    it(`${kind} (iii): while its store waits in the write queue: the folder is not overwritten under the waiting item (R891 1), and is once it has ended; nothing under .tmp when the destruction returns`, async () => {
       const p = await makeProject(kit, GOVQ(false));
       const worker = await heldWorker(writeAny, "ok");
       const { c } = client(worker);
@@ -961,7 +963,7 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
       expect(links.length).toBeGreaterThan(0);
       let seen: boolean[] = [];
       retentionSeams.betweenPlanAndChange = async () => {
-        // Before the change: the waiting item's folder is already overwritten.
+        // At the bound the item (its store waiting) has not ended: its folder is not overwritten under it (R891 1).
         seen = await overwritten(links);
         turn.open();
       };
@@ -970,7 +972,8 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
       await destroyRaw(kit.repo, p.id, [original.id], "tester");
       expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS);
       await held;
-      expect(seen).toEqual(links.map(() => true));
+      expect(seen).toEqual(links.map(() => false));
+      expect(await overwritten(links)).toEqual(links.map(() => true));
       expect(await walkFiles(tmpDir())).toEqual([]);
       expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
       expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);

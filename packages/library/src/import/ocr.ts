@@ -258,6 +258,8 @@ export class OcrQueue {
       const text = r.files.find((f) => /\.txt(\.enc)?$/i.test(f));
       if (!text) return { ...base, ok: false, code: "NO_TEXT" };
       await storeSeam("ocr");
+      // FR-834 (R891 1): an item a destruction of its file cut does not store (pending, as when cut in any other step).
+      if (held.signal.aborted) return { ...base, ok: false, code: "PENDING" };
       const added = await addOcrAsset(
         this.repo,
         projectId,

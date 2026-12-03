@@ -5,7 +5,7 @@
  * (`beginDestruction`), covers the files of each attempt's plan (`coverPlan`), then, before its change, ends every
  * running job on a covered file together (`endJobsOn`): each job is asked to stop (it sends the worker its ONE cancel and
  * waits at most LOCK_CANCEL_BOUND_MS, as at a lock), sets its work folder aside, and the destruction overwrites and
- * unlinks every file of it with its own `shredPath`. While a destruction is registered, a job on a covered file is
+ * unlinks every file of it with its own `shredPath`, once the job has ended (R891: never under work that still runs). While a destruction is registered, a job on a covered file is
  * refused before anything of the file is read (`enterJob` gives null). When it returns (`endDestruction`), each ended job
  * is told how it went: ended for good after a destruction that went through, pending (offered again) after one that failed.
  * Leftovers of a crashed process are not in scope: the next start's sweep removes them.
@@ -36,11 +36,18 @@ interface RunningJob extends JobInputRef {
   readonly done: Promise<void>;
   /** The job's run has ended. */
   left: boolean;
+  /** The job is in a step that reads its work folder and does not end at a stop (a worker job's publishing and finish step). */
+  busy: boolean;
   /** The folder the job set aside when the destruction cut it (shredded by the destruction). */
   aside?: string;
   /** Told how the destruction that ended it went. */
   after?: (destroyed: boolean) => Promise<void> | void;
   ended?: Destruction;
+  /** The overwrite and removal of what it set aside, once begun (begun once only). */
+  shred?: Promise<void>;
+  /** Resolves once the destruction that cut it has dealt with what it set aside. */
+  readonly shredded: Promise<void>;
+  readonly markShredded: () => void;
 }
 
 /** A destruction in progress (opaque to its caller). */
@@ -62,6 +69,10 @@ export interface JobHandle {
   onAfter(fn: (destroyed: boolean) => Promise<void> | void): void;
   /** The job's run has ended. */
   leave(): void;
+  /** Resolves once the destruction that cut the job has overwritten and removed what it set aside (or tried to). */
+  readonly shredded: Promise<void>;
+  /** The job enters (true) or leaves (false) a step that reads its work folder and does not end at a stop. */
+  busy(on: boolean): void;
 }
 
 /** Test seam (NODE_ENV "test"): an OCR or viewing-copy item after its worker job, before it stores the result. */
@@ -95,15 +106,21 @@ export function enterJob(j: JobInputRef): JobHandle | null {
   if (beingDestroyed(j)) return null;
   let leave!: () => void;
   const done = new Promise<void>((r) => (leave = r));
-  const entry: RunningJob = { ...j, stop: new AbortController(), done, left: false };
+  let markShredded!: () => void;
+  const shredded = new Promise<void>((r) => (markShredded = r));
+  const entry: RunningJob = { ...j, stop: new AbortController(), done, left: false, busy: false, shredded, markShredded };
   running.add(entry);
   return {
+    shredded,
     signal: entry.stop.signal,
     setAside: (path) => {
       entry.aside = path;
     },
     onAfter: (fn) => {
       entry.after = fn;
+    },
+    busy: (on) => {
+      entry.busy = on;
     },
     leave: () => {
       entry.left = true;
@@ -141,8 +158,48 @@ function within(p: Promise<unknown>, ms: number): Promise<void> {
 }
 
 /**
+ * Overwrites and removes what a job or queue item set aside (once; `shredPath`). A queue's folder: its empty file is
+ * removed and its name freed once the item has ended (nothing writes there after).
+ */
+function destroyAside(j: RunningJob): Promise<void> {
+  j.shred ??= (async () => {
+    const aside = j.aside;
+    j.aside = undefined;
+    try {
+      if (aside === undefined) return;
+      // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
+      const inPlace = heldTemp.has(basename(aside));
+      try {
+        await shredPath(aside);
+      } finally {
+        if (inPlace) placeHolder(aside);
+        else activeTemp.delete(basename(aside));
+      }
+    } finally {
+      j.markShredded();
+      const folder = j.folder;
+      if (folder !== undefined) {
+        const free = () => {
+          try {
+            rmSync(folder, { force: true });
+          } catch {
+            // not the empty file (taken again meanwhile): left to the next sweep
+          }
+          heldTemp.delete(basename(folder));
+        };
+        if (j.left) free();
+        else void j.done.then(free);
+      }
+    }
+  })();
+  return j.shred;
+}
+
+/**
  * Before the destruction's change: every running job on a covered file is ended, all together, each waited for at most
- * `boundMs`; the work folder each set aside is overwritten and removed (`shredPath`).
+ * `boundMs` (one bound in all). R891 1: what the jobs that have ended set aside is overwritten and removed now; what a job
+ * still running set aside stays aside, its name held, and is overwritten and removed when that job ends (nothing is
+ * overwritten under work that still runs), or by `endDestruction` after a change that went through.
  */
 export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> {
   const hits = [...running].filter((j) => !j.ended && covers(d, j));
@@ -153,34 +210,11 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
       j.stop.abort();
       if (j.folder !== undefined) j.aside = setAsideAndHold(j.folder);
       await within(j.done, boundMs);
-      const aside = j.aside;
-      j.aside = undefined;
-      try {
-        if (aside === undefined) return;
-        // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
-        const inPlace = heldTemp.has(basename(aside));
-        try {
-          await shredPath(aside);
-        } finally {
-          if (inPlace) placeHolder(aside);
-          else activeTemp.delete(basename(aside));
-        }
-      } finally {
-        // A queue's folder: its empty file is removed and its name freed once the item has ended (nothing writes there after).
-        const folder = j.folder;
-        if (folder !== undefined) {
-          const free = () => {
-            try {
-              rmSync(folder, { force: true });
-            } catch {
-              // not the empty file (taken again meanwhile): left to the next sweep
-            }
-            heldTemp.delete(basename(folder));
-          };
-          if (j.left) free();
-          else void j.done.then(free);
-        }
-      }
+      // A worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment later): its
+      // end is waited for (at most one more bound). A queue item, or a job in its publishing or finish step, is not.
+      if (!j.left && j.folder === undefined && !j.busy) await within(j.done, boundMs);
+      if (j.left) await destroyAside(j);
+      else void j.done.then(() => destroyAside(j)).catch(() => {});
     }),
   );
 }
@@ -188,10 +222,17 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
 /**
  * The destruction has returned: each job it ended is told how it went (after a change that went through, before new
  * jobs are let in again; after a failure, once they are). A job that has ended is told now (its journal write waited for
- * at most `boundMs`); one still in a step that does not end at a stop (its finish step) is told when it ends, without
- * the destruction waiting for it.
+ * at most `boundMs`); one still in a step that does not end at a stop (its finish step) is told when it ends.
+ * R891 1: after a change that went through, the jobs still running are waited for at most one more bound in all, and
+ * what any of them set aside is then overwritten and removed, ended or not; after a failure nothing is waited for, and
+ * nothing is overwritten under a job still running (it is when that job ends).
  */
 export async function endDestruction(d: Destruction, destroyed: boolean, boundMs: number): Promise<void> {
+  if (destroyed && d.ended.length) {
+    const open = d.ended.filter((j) => !j.left);
+    if (open.length) await within(Promise.all(open.map((j) => j.done)), boundMs);
+    await Promise.all(d.ended.map((j) => destroyAside(j).catch(() => {})));
+  }
   const told = (j: RunningJob) => Promise.resolve(j.after?.(destroyed)).catch(() => {});
   const tell = () =>
     Promise.all(
@@ -210,7 +251,7 @@ export async function endDestruction(d: Destruction, destroyed: boolean, boundMs
  * A job cut by a destruction: its work folder is moved aside at once (to a `worker-…` name a sweep would remove after a
  * crash; in use meanwhile) and an empty file takes its place, its name held (as `holdPlace` does at a lock), so that the
  * worker's late `mkdir -p` and writes fail. Synchronous. Returns where the folder now is (the path itself when it could
- * not be moved: it is then destroyed in place and the empty file put there afterwards, by `endJobsOn`); undefined when there was no folder.
+ * not be moved: it is then destroyed in place and the empty file put there afterwards, by the destruction); undefined when there was no folder.
  */
 export function setAsideAndHold(path: string): string | undefined {
   heldTemp.add(basename(path));

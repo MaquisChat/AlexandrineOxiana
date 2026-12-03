@@ -218,4 +218,29 @@ describe("FR-834, service: the destruction route while the worker runs a transcr
     await svc!.state.idle();
     expect(await plainFiles()).toEqual([]);
   });
+
+  it("R891 3 (M-2): the ended transcription shows stopped, nothing saved AT ONCE, before the destruction has returned", async () => {
+    const worker = await heldWorker();
+    await start({ worker: provider(worker.endpoint), autoStartWorker: true });
+    expect((await call({ method: "POST", url: "/libraries", body: { path: libRoot(), name: "Lib" } })).status).toBe(200);
+    const pr = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: GOV, encryption: { enabled: false } } });
+    expect(pr.status, pr.body).toBe(200);
+    const pid = pr.json.project.id as string;
+    await until(() => !!svc!.state.session?.workerClient);
+    await svc!.state.idle();
+    const a = await source(pid, "a.mp3");
+    const started = await call({ method: "POST", url: `/projects/${pid}/sources/${a.sid}/transcribe`, body: { model: "small" } });
+    expect(started.status, started.body).toBe(202);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    let during: { status: number; json: any } | undefined;
+    retentionSeams.betweenPlanAndChange = async () => {
+      // The job has been ended (the worker confirmed its cancel); the destruction has not returned (its change is next).
+      during = await call({ url: `/projects/${pid}/sources/${a.sid}/transcription` });
+    };
+    const r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [a.assetId], confirm: true } });
+    expect(r.status, r.body).toBe(200);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(during?.status).toBe(200);
+    expect(during?.json.job).toMatchObject({ status: "cancelled", error: { code: "CANCELLED", message: "The transcription was stopped before it finished. Nothing was saved." } });
+  });
 });

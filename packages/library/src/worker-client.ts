@@ -688,12 +688,15 @@ export class WorkerClient {
     };
     // FR-834 (ruling 4): a destruction of the input moves the work folder aside at once (the destruction overwrites and
     // removes it) and holds its place with an empty file, as the lock does.
+    // R891 2: when it could not be moved aside, the folder is the destruction's to overwrite in place (`leftInPlace`).
+    let leftInPlace = false;
     const onDestroy = () => {
       if (cut.at) return;
       cut.at = Date.now();
       cut.by = "destroy";
       const aside = setAsideAndHold(tmp);
       if (aside !== undefined) ending.setAside(aside);
+      leftInPlace = aside === tmp;
     };
     // FR-825 (R852 2): what the tail needs if the worker has not said within the bound that the job stopped.
     let workerId: string | undefined;
@@ -785,6 +788,9 @@ export class WorkerClient {
       await endIfCut();
       // Publishing, the finish step and the `done` line are one guarded write (M8, M9): a closed
       // client starts none of them (the job stays pending), and `close()` waits for all of them.
+      // FR-834 (R891 1): publishing and the finish step read the work folder and do not end at a stop: a destruction
+      // does not overwrite the folder under them (it waits for the job's end, or overwrites it then).
+      ending.busy(true);
       return await this.write(async () => {
         // R400 (b): checked again just before publishing (a link planted while the job ran).
         if (!(await outputInWork(root, job))) throw inputNotFound();
@@ -805,6 +811,7 @@ export class WorkerClient {
           if (endedBy()) await unpublish();
           throw err;
         }
+        // FR-834 (R891 1): the check before the finish step: a job cut (by a destruction or a lock) does not call it.
         if (endedBy()) await unpublish();
         const meta = rewritePaths(state.result?.meta ?? {}, outDir, finalBase) as Record<string, unknown>;
         const result: JobResult = { id, type: job.type, output: job.output, files, meta, encrypted: dataKey !== null };
@@ -849,7 +856,12 @@ export class WorkerClient {
       this.active.delete(id);
       // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
       // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
-      if (cut.at && cut.posted && !cut.ended) {
+      if (leftInPlace) {
+        // FR-834 (R891 2): a folder a destruction cut that could not be moved aside is left to the destruction, which
+        // overwrites it in place and removes it; then its place is released, or waited for by the tail as at a lock.
+        if (cut.posted && !cut.ended) void ending.shredded.then(() => this.tail(tmp, cut, workerId, posting, projectId));
+        else void ending.shredded.then(() => releasePlace(tmp));
+      } else if (cut.at && cut.posted && !cut.ended) {
         this.tail(tmp, cut, workerId, posting, projectId);
       } else {
         await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
