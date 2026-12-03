@@ -114,3 +114,56 @@ None. One test run was moved to the background by the tool's default 2-minute li
 - `@ao/library-service` `src/fr834-service-destroy.test.ts` 1; `src/fr825-service-lock.test.ts` 8; `src/transcription-jobs.test.ts` 40; `src/log-fields.test.ts` 13; destruction-route files `src/media.test.ts` 35, `src/fieldwork-governance.test.ts` 31, `src/close-during-attach.test.ts` 14, `src/server.test.ts` 167 passed, 1 skipped, 2 failed (the two known citation tests, no `pnpm fetch-csl` in the worktree).
 - `pnpm --filter @ao/library typecheck` and `--filter @ao/library-service typecheck`: clean.
 - `git status --short`: empty.
+
+## Follow-up (Ruling R882)
+
+Commit **915df41** `fix(library): a destruction covers the OCR and viewing-copy queues' own folders (FR-834)` (head). Product code: 69 changed lines (destroy-jobs.ts, import/ocr.ts, import/proxies.ts, worker-client.ts: test seam only). How the queues store their result is unchanged.
+
+**Point 6, the order "destruction first, then a lock"**: test 10a already asserts the overwrite in that order with hard links: `fr834-destroy-ends-jobs.test.ts:658` `expect(await overwritten(links)).toEqual([true, true, true])`.
+
+### A. What I chose, and why
+The queue item registers itself and its own folder with the registry for the item's whole span. I did not add a separate `shredPath` in the queue's `finally`. That choice alone would leave the folder readable from the worker job's end until the store is refused. Because the store waits in the write queue, that refusal comes after the destruction has returned.
+- `ocr.ts:243`, `proxies.ts:321`: `enterJob({ root, projectId, inputAsset: { sourceId, assetId }, folder: work })`, before the folder is made. The item matches by its original's asset, always (the asset rule of ruling 1). While a destruction of that file runs, `null` means the item does not start: no folder, result `PENDING`.
+- `destroy-jobs.ts:154` (`endJobsOn`): at the abort, in the same tick, the folder is set aside with `setAsideAndHold`. An empty file holds its name, so a later write by the item's own steps fails. The destruction waits for the item at most the bound (the same `within` as for jobs, all together). It then overwrites and removes the aside folder with `shredPath`. Its empty file is removed and its name freed once the item has ended: at once, or when it ends (`destroy-jobs.ts:172`).
+- `ocr.ts:286`, `proxies.ts:381`: an item cut by a destruction ends `PENDING`, whatever step failed. It is not recorded as failed. After a success the destruction's own change drops the entry (FR-832). After a failure it stays pending and runs again (test below).
+- `ocr.ts:295`, `proxies.ts:393`: the `finally` leaves a cut folder to the destruction. Otherwise the folder is removed with `fsp.rm`, as today. Without a destruction there is no extra overwrite.
+- **No deadlock**: `endJobsOn` runs before the destruction puts its change in the write queue. Its wait is bounded. A store waiting behind another change (test iii), or behind the destruction's own change, therefore costs at most the bound. That store then finds the empty file in place of its folder, fails, and the item ends `PENDING`.
+- **What a store already copying keeps**: a store that opened its file before the cut finishes its copy from the open descriptor, because the folder is shredded only after the item ends or the bound expires. Its asset is then stored, just as if the store had finished first.
+- Seams: `destroy-jobs.ts:68` `queueSeams.beforeStore` (`ocr.ts:260`, `proxies.ts:352`); `worker-client.ts:1306/1312` `publishSeams.afterFile`. Both run only when NODE_ENV is "test".
+
+### Tests (`fr834-destroy-ends-jobs.test.ts:824ff`, 11 new; the file now has 27)
+Hard links are taken beforehand and read as zeros over their full length.
+
+| test | what it shows | before the change (seam only) |
+|---|---|---|
+| ocr (i), proxy (i) | Destruction while the worker job runs: the queue's own folder (a file put there) and the job's folder are overwritten; no queue folder; nothing readable under `.tmp`; only empty files left; all gone after the worker confirms. The entry is dropped; the result is PENDING; one cancel. | failed (the queue file was not overwritten) |
+| ocr (ii), proxy (ii), proxy (ii) ENCRYPTED | After the worker job, before the store: the published files are overwritten (in the encrypted case, the decrypted `check.jpg` too); nothing under `.tmp` when `destroyRaw` returns; no derived asset; entry dropped. | failed (never held; timed out) |
+| ocr (iii), proxy (iii) | Store waiting in the write queue (held by another turn): the folder is overwritten before the change (checked in `betweenPlanAndChange`); the destruction returns in < 2×bound; nothing under `.tmp`. | failed (not overwritten) |
+| ocr, proxy: no destruction | Folder removed plainly: the links still hold the bytes; result stored. | passed (guard) |
+| ocr: destruction fails | Entry stays pending, not failed; `resumePending` runs it to its end. | passed (guard) |
+| B: during the publishing step | The first published file (linked when published) is overwritten and gone; result `JobEndedByDestructionError`. | passed (it tests code already there); killed by Q6 |
+
+### Mutations (each alone, restored with `git checkout -- <file>`, whole FR-834 file)
+| # | mutation | result |
+|---|---|---|
+| Q1a / Q1b | queue folder not covered (OCR / proxy) | killed: 4 / 4 |
+| Q2 | registry removes the queue folder with `rm` (no overwrite) | killed: 7 |
+| Q2b | the queue's `finally` removes plainly even when cut | **survived**: it removes only the empty file, because the content was already moved aside. It differs only when the move aside fails (the folder is then shredded in place), which no test reaches. |
+| Q3a / Q3b | overwrite also without a destruction (OCR / proxy) | killed: 1 / 1 |
+| Q4a / Q4b | cover dropped after the worker job | killed: 2 / 3 |
+| Q5 | bound not applied to the queue item | killed: 2 (iii hangs) |
+| Q6 | publishing-step overwrite replaced by `rm` | killed: 1 (B) |
+| Q7 | cut item not mapped to PENDING (OCR) | killed: 2 |
+| Q8 | queue folder's empty file never freed | killed: 8 |
+
+### Runs (foreground, `nice -n 10`, one at a time)
+- FR-834 file: 27/27 ×3 (≈28 s each).
+- import/attach 82, import/queues-closed 2, service-support 31, job-journal-paths 26, repo/lock-guards 7. These are the files that drive the two queues; neither queue has a test file of its own.
+- retention-ocr-pending 5, fr825-worker-lock 42.
+- Service: fr834-service-destroy 1, fr825-service-lock 8.
+- Both typechecks clean. `git status --short` empty.
+
+### Needs a ruling or is uncertain
+1. Q2b (above): keep the guard; no test pins it.
+2. A store still copying when the bound expires (its write queue turn longer than 2 s) reads a file being overwritten. If the destruction then fails, that store could record zeros. This needs a store slower than the bound at that exact moment. Not built; options: an end check in the store (changes how the queues store, so it is out of scope here).
+3. A tool still writing through an open descriptor after the cut writes into an unlinked inode (not readable by path), as for the worker's folder.
