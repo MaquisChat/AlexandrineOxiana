@@ -12,6 +12,7 @@
  * read at each seam (as FR-821's sealed-capture test does).
  */
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -333,8 +334,11 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
     const before = await snapshot();
 
+    const [dir] = await workDirs();
     const locking = repo.lockProject(pid);
-    // FR-825: the work folder is gone as soon as lockProject has returned (even before its promise settles).
+    // FR-825: the work folder is gone as soon as lockProject has returned (checked before anything else runs).
+    expect(existsSync(join(lib.root, ".tmp", dir!, "in"))).toBe(false);
+    expect(existsSync(join(lib.root, ".tmp", dir!, "out"))).toBe(false);
     expect(await plainFiles()).toEqual([]);
     await locking;
     expect(repo.isUnlocked(pid)).toBe(false);
@@ -626,6 +630,25 @@ describe("FR-825, engine: the lock of an encrypted project ends its worker jobs"
     expect(await plainFiles()).toEqual([]);
     expect(await workDirs()).toEqual([]);
     expect(worker.jobs[0]!.cancelAsks).toBe(0); // the worker had already ended the job
+    await repo.unlockProject(pid, "pw");
+    expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+  });
+
+  it("10c. a lock that lands while the outputs are being sealed, after the first is written: what was written is removed again; nothing published, cancelled-locked", async () => {
+    const { pid, folder, input } = await encryptedInput();
+    const worker = await heldWorker(writeOcr);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    copySeam.before = async (src) => {
+      if (!src.endsWith(join("out", "ocr.pdf.txt"))) return; // the second output; ocr.pdf is sealed and written by now
+      copySeam.before = undefined;
+      expect(await walk(join(files, "ocr"))).toEqual(["ocr.pdf"]);
+      repo.lockProject(pid);
+    };
+    const err = await client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output: join(files, "ocr", "ocr.pdf"), params: {} }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(await walk(join(files, "ocr"))).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
     await repo.unlockProject(pid, "pw");
     expect(await journal(pid, folder)).toEqual([{ kind: "pdf.ocr", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
   });

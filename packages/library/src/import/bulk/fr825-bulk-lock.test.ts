@@ -5,6 +5,7 @@
  * once the run has ended. The run's work folder is removed at the lock itself (its lock stop), not when the run next
  * notices the lock; the run then ends as it does for a lock. A project that is not encrypted keeps its folder.
  */
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -156,8 +157,10 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     const during = await plainFiles();
     expect(during).toEqual([".tmp/batch-<id>/zip-1/notes.pdf"]);
 
+    const [dir] = await batchDirs();
     const locking = repo.lockProject(p.id);
-    // FR-825: gone as soon as lockProject has returned, while the run is still held.
+    // FR-825: gone as soon as lockProject has returned (checked before anything else runs), while the run is still held.
+    expect(existsSync(join(lib.root, ".tmp", dir!))).toBe(false);
     expect(await plainFiles()).toEqual([]);
     expect(await batchDirs()).toEqual([]);
     await locking;
