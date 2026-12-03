@@ -627,16 +627,23 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
   it("overtaken on every pass up to the limit: the old index stays in place, still marked, with no destroyed word", async () => {
     const { p, list, words } = await sources(3);
     let passes = 0;
+    // Each destruction, and the check made when it returns (the live index holds none of the words destroyed so far).
+    const returned: Promise<void>[] = [];
     const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
       force: true,
       rebuild: {
-        beforeComplete: async () => {
-          await destroyRaw(kit.repo, p.id, [list[passes]!.assets[0]!.id], "tester", { includeDerived: true });
+        beforeComplete: async (signal: AbortSignal) => {
+          const k = passes + 1;
+          const destruction = destroyRaw(kit.repo, p.id, [list[passes]!.assets[0]!.id], "tester", { includeDerived: true });
+          returned.push(destruction.then(() => clean(words.slice(0, k))));
           passes++;
-          await clean(words.slice(0, passes));
+          // As a busy pass meets its next check (R880): the destruction stops this pass, which then ends as overtaken.
+          await Promise.race([destruction, new Promise<void>((res) => (signal.aborted ? res() : signal.addEventListener("abort", () => res(), { once: true })))]);
         },
       },
     });
+    await Promise.all(returned);
+    expect(returned).toHaveLength(3);
     expect(passes).toBe(3);
     expect(r).toMatchObject({ overtaken: true });
     expect(getMeta(handle.db, "needsRebuild")).toBe("forced");
