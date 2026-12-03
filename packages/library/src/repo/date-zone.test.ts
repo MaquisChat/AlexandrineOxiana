@@ -103,12 +103,12 @@ describe("protocol dates in the project's zone (R160 as amended)", () => {
   }, 60_000);
 });
 
-describe("FR-807: a source folder's date, when no issued date is known, is the day it was captured as the researcher reads it", () => {
+describe("FR-807, decision 37 (c): a source folder's date, when no issued date is known, is the bare UTC day of the capture", () => {
+  // The folder name carries no "UTC" (R824); neither the project's time zone nor the computer's enters (at 10:30 UTC
+  // on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago).
   for (const c of [
-    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
-    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
-    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
-    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+    { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03" },
+    { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03" },
   ]) {
     it(`${c.what}: ${c.day}`, async () => {
       kit.clock.now = new Date(c.at);
@@ -118,7 +118,10 @@ describe("FR-807: a source folder's date, when no issued date is known, is the d
       const sf = await addSource(kit, kit.repo.getProject(p.id), { title: "A capture" });
       // The stored instant stays the UTC text it is; only the folder's name reads the day.
       expect(sf.source.provenance.capturedAt).toBe(c.at);
-      expect(sf.source.folder.slice(sf.source.folder.lastIndexOf("/") + 1)).toMatch(new RegExp(`^${c.day} `, "u"));
+      const folderName = sf.source.folder.slice(sf.source.folder.lastIndexOf("/") + 1);
+      expect(folderName).toMatch(new RegExp(`^${c.day} `, "u"));
+      expect(folderName).not.toMatch(/UTC/u); // bare: the folder's date carries no word
+
     });
   }
 });

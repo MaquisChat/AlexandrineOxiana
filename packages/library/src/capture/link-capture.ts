@@ -39,7 +39,7 @@ import type { IndexDb } from "../index/db.js";
 import { findSourceBy, getMeta } from "../index/db.js";
 import { activeTemp } from "../tmp-registry.js";
 import { decryptBytes, encryptBytes } from "../repo/io.js";
-import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, repoTz, type Repo } from "../repo/repo.js";
+import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import type { SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
@@ -397,7 +397,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
   /** `info` is already stripped. */
   async function refresh(projectId: string, sourceId: string, info: Record<string, unknown>, work: string, encrypted: boolean): Promise<void> {
     const at = repoClock(repo)(); // the repository's clock, one reading for the stored instant and the label (FR-807)
-    const stamp = eventStamp(at, repo.getProject(projectId), repoTz(repo)); // as the researcher reads it (FR-807)
+    const stamp = eventStamp(at); // in UTC, saying so (FR-807, decision 37 c)
     const path = await writeSnapshot(work, "refresh.platform-metadata.json", info, projectId, encrypted);
     await repo.addOriginalAsset(projectId, sourceId, {
       fromPath: path,

@@ -1175,7 +1175,7 @@ export function createProfileCapture(core: CaptureCore) {
     try {
       const key = projectDataKey(repo, projectId);
       const path = await core.writeJson(work, "edit.platform-metadata.json", now, projectId, !!key);
-      const stamp = eventStamp(at, repo.getProject(projectId), repoTz(repo)); // as the researcher reads it (FR-807)
+      const stamp = eventStamp(at); // in UTC, saying so (FR-807, decision 37 c)
       await repo.addOriginalAsset(projectId, sourceId, {
         fromPath: path,
         kind: "platform-metadata",

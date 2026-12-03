@@ -453,7 +453,7 @@ export async function withdrawConsent(
           cause: { kind: "consent-withdrawal", consentIds: [c.id] },
           fields: {},
           reasons: [
-            `Consent from participant ${p?.code ?? "(unknown)"} (scope: ${c.scope}) was withdrawn on ${eventDay(tx.at, tx.state.project, core.tz)}${why}. ` +
+            `Consent from participant ${p?.code ?? "(unknown)"} (scope: ${c.scope}) was withdrawn on ${eventDay(tx.at)}${why}. ` +
               "Decide whether this source may still be kept or used; nothing has been deleted.",
           ],
         });

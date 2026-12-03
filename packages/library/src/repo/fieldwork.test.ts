@@ -194,13 +194,12 @@ describe("consent withdrawal (R97)", () => {
     await expect(repo.withdrawConsent(pid, c.id)).rejects.toBeInstanceOf(InvalidInputError);
   });
 
-  // FR-710, FR-807: the review's sentence dates the withdrawal by the day it means (`eventDay`): in the project's time
-  // zone when one is set, else the computer's (R160 as amended), never the UTC day of the stored instant.
+  // FR-710, FR-807, decision 37 (c) (R824): the review's sentence dates the withdrawal by the UTC day and says "UTC";
+  // neither the project's time zone nor the computer's enters (at 10:30 UTC on 3 December it is already the 4th in
+  // Kiritimati and still the 2nd in Pago Pago).
   for (const c of [
-    { what: "the computer's day, not UTC's (Chicago, 20:00 local)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
-    { what: "the computer's day (Auckland, 08:00 local)", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
-    { what: "the project's day (Chicago computer, Auckland project)", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
-    { what: "the computer's day at the spring change (Chicago, 01:59:57 local)", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+    { what: "the UTC day, saying so (Pago Pago computer, Kiritimati project)", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03 UTC" },
+    { what: "the UTC day, saying so (Kiritimati computer, Pago Pago project)", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03 UTC" },
   ]) {
     it(`FR-710: the review's sentence dates a withdrawal by ${c.what}`, async () => {
       const at = c.at;

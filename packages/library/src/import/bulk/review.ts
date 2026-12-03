@@ -16,7 +16,7 @@ import { BIBLIO_FIELDS, biblioOf, eventStamp, newId, primary, recheckSourceFile,
 import { NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import type { ReviewEntry } from "../../repo/review.js";
 import { storeRequest } from "../../repo/sources.js";
-import { importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, repoTz, type Repo } from "../../repo/repo.js";
+import { importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
 import type { LookupResult } from "../../lookup/index.js";
 import { PRIVATE_MODE, appendJournal, fileName, findBatch, readJournal, runListeners, type JournalEntry } from "./batch.js";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
@@ -189,7 +189,7 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
         }
         const have = new Set(tgt.assets.map((a) => a.sha256));
         const added = [];
-        const label = eventStamp(tx.at, tx.state.project, repoTz(repo)); // as the researcher reads it (FR-807)
+        const label = eventStamp(tx.at); // in UTC, saying so (FR-807, decision 37 c)
         for (const a of cur.assets.filter((x) => x.role === "original")) {
           if (have.has(a.sha256)) continue;
           have.add(a.sha256);

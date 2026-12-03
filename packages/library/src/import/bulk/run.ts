@@ -102,7 +102,6 @@ import {
   type Repo,
   projectDateZone,
   repoClock,
-  repoTz,
   recoveryPendingProjects,
 } from "../../repo/repo.js";
 import { activeTemp } from "../../tmp-registry.js";
@@ -2695,7 +2694,7 @@ class Run {
   private async addFiles(ops: Parameters<Parameters<typeof importChange>[3]>[0], cur: SourceFile, inputs: SourceInputFile[]): Promise<Asset[]> {
     const have = new Set(cur.assets.map((a) => a.sha256));
     const added: Asset[] = [];
-    const label = eventStamp(ops.tx.at, ops.tx.state.project, repoTz(this.repo)); // as the researcher reads it (FR-807)
+    const label = eventStamp(ops.tx.at); // in UTC, saying so (FR-807, decision 37 c)
     for (const f of inputs) {
       // FR-780 (R715): inside the change: given up only once a stop was asked and the file gave nothing for SOURCE_STALL_MS.
       const stop = ops.tx.sourceStop();

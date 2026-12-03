@@ -788,7 +788,7 @@ export async function resolveHeldFile(core: RepoCore, projectId: string, reviewI
           ext: kind,
           mime: mimeFor(kind),
           // R347 c: a free copy fetched in the app's own window is a "fetched copy" (no service gave it).
-          label: `${method === "library_access" ? "library copy" : e.heldFile.acquired.via === "sign-in-window" ? "fetched copy" : "free copy"} ${eventDay(tx.at, tx.state.project, core.tz)}`,
+          label: `${method === "library_access" ? "library copy" : e.heldFile.acquired.via === "sign-in-window" ? "fetched copy" : "free copy"} ${eventDay(tx.at)}`,
           acquired: { ...e.heldFile.acquired, check: checkOf(e.heldFile) },
         });
         await tx.trash(rel);

@@ -416,13 +416,12 @@ describe("attachFiles: drop on the library", () => {
 });
 
 describe("attachFiles: drop onto a source", () => {
-  // FR-807: the label in an added original's file name ("<kind> added YYYY-MM-DD HHMM") is when it was added as the
-  // researcher reads it (`eventStamp`): the repository's clock, in the project's time zone when set, else the computer's.
+  // FR-807, decision 37 (c) (R824): the label in an added original's file name is "<kind> added YYYY-MM-DD HHMM UTC":
+  // the repository's clock, the UTC day and time, saying so; neither the project's time zone nor the computer's enters
+  // (at 10:30 UTC on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago).
   for (const c of [
-    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-03 2000" },
-    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, stamp: "2026-12-04 0800" },
-    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", stamp: "2026-12-04 1500" },
-    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, stamp: "2027-03-14 0159" },
+    { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", stamp: "2026-12-03 1030 UTC" },
+    { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", stamp: "2026-12-03 1030 UTC" },
   ]) {
     it(`FR-807: ${c.what} labels the added original "image added ${c.stamp}"`, async () => {
       const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => new Date(c.at), tz: c.tz });
@@ -438,7 +437,7 @@ describe("attachFiles: drop onto a source", () => {
   }
 
   it("FR-807: a new source's capture instant and its folder's date come from the repository's clock (one reading), not the real one", async () => {
-    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago; the real clock is elsewhere
+    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago, the 4th in UTC; the real clock is elsewhere
     const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => new Date(at), tz: "America/Chicago" });
     const a = createAttach({ repo: r, http });
     const { project: p } = await r.createProject({ name: "Clock", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
@@ -447,10 +446,28 @@ describe("attachFiles: drop onto a source", () => {
     expect(sf.source.provenance.capturedAt).toBe(at);
     const parts = sf.assets[0]!.path.split("/");
     const folder = parts[parts.indexOf("Sources") + 1]!;
-    expect(folder).toMatch(/^2026-12-03 /u);
+    expect(folder).toMatch(/^2026-12-04 /u); // the bare UTC day (decision 37 c), no word
+    expect(folder).not.toMatch(/UTC/u);
   });
 
-  it("FR-807: on the night the clocks go back, the repeated hour gives the same label; the second file's name takes \" (2)\"", async () => {
+  it("FR-807: two files added in the same UTC minute get the same label; the second file's name takes \" (2)\" after the word UTC", async () => {
+    let now = new Date("2026-11-01T06:30:10.000Z"); // 01:30 CDT in Chicago
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => now, tz: "America/Chicago" });
+    const a = createAttach({ repo: r, http });
+    const { project: p } = await r.createProject({ name: "Same minute", governanceYaml: NO_LOOKUP_GOV, encryption: { enabled: false } });
+    const [made] = await a.attachFiles(p.id, [await put("slides.pdf", await slidesPdf())]);
+    const one = await put("one.pdf", await buildPdf({ title: "One", lines: ["One"] }));
+    const two = await put("two.pdf", await buildPdf({ title: "Two", lines: ["Two"] }));
+    expect((await a.attachFiles(p.id, [one], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
+    now = new Date("2026-11-01T06:30:50.000Z"); // the same UTC minute
+    expect((await a.attachFiles(p.id, [two], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
+    const names = (await r.getSource(p.id, made!.sourceId!)).assets.map((x) => x.path.slice(x.path.lastIndexOf("/") + 1)).filter((n) => n.includes(" added "));
+    expect(names).toHaveLength(2);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0630 UTC.pdf"))).toHaveLength(1);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0630 UTC (2).pdf"))).toHaveLength(1);
+  });
+
+  it("FR-807: an hour that repeats on the clock in Chicago (the night the clocks go back) is two different UTC labels", async () => {
     let now = new Date("2026-11-01T06:30:00.000Z"); // 01:30 CDT in Chicago
     const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => now, tz: "America/Chicago" });
     const a = createAttach({ repo: r, http });
@@ -462,9 +479,8 @@ describe("attachFiles: drop onto a source", () => {
     now = new Date("2026-11-01T07:30:00.000Z"); // 01:30 CST, an hour later
     expect((await a.attachFiles(p.id, [two], { toSourceId: made!.sourceId! }))[0]).toMatchObject({ outcome: "attached" });
     const names = (await r.getSource(p.id, made!.sourceId!)).assets.map((x) => x.path.slice(x.path.lastIndexOf("/") + 1)).filter((n) => n.includes(" added "));
-    expect(names).toHaveLength(2);
-    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0130.pdf"))).toHaveLength(1);
-    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0130 (2).pdf"))).toHaveLength(1);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0630 UTC.pdf"))).toHaveLength(1);
+    expect(names.filter((n) => n.endsWith(" - pdf added 2026-11-01 0730 UTC.pdf"))).toHaveLength(1);
   });
 
   it("adds the file as an original of that source (metadata unchanged); the same file again is a duplicate", async () => {

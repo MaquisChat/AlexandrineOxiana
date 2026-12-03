@@ -107,13 +107,3 @@ export function dateRuleZone(project: { timeZone?: string | undefined }, rule: D
   if (rule === "retention") return "UTC";
   return computerZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
-
-/**
- * THE zone in which the day (and time) something happened is written for a person to read: a sentence, a screen, the
- * label and file name of an original, a source folder's date (FR-807). Read as the project's other dates are (R160 as
- * amended): its time zone when one is set and names a zone, else the computer's. The owner has not yet confirmed this
- * for these places (their decision 37): this line alone holds the choice, and every such place follows it.
- */
-export function eventZone(project: { timeZone?: string | undefined }, computerZone: string | undefined): string {
-  return dateRuleZone(project, "protocol", computerZone);
-}

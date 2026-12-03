@@ -234,18 +234,16 @@ describe("captureUrl", () => {
     const snaps = fileOf(sf, "platform-metadata");
     expect(snaps).toHaveLength(2);
     expect(snaps.every((a) => a.role === "original" && typeof a.metadata?.capturedAt === "string")).toBe(true);
-    expect(base(snaps[1]!.path)).toMatch(/platform-metadata \d{4}-\d{2}-\d{2} \d{4}\.json$/);
+    expect(base(snaps[1]!.path)).toMatch(/platform-metadata \d{4}-\d{2}-\d{2} \d{4} UTC\.json$/);
     expect(fileOf(sf, "video")).toHaveLength(1);
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
   });
 
-  // FR-807: a refreshed snapshot's label ("platform-metadata YYYY-MM-DD HHMM") is when it was taken as the researcher
-  // reads it (`eventStamp`): in the project's time zone when one is set, else the computer's; never the UTC text.
+  // FR-807, decision 37 (c) (R824): a refreshed snapshot's label is "platform-metadata YYYY-MM-DD HHMM UTC": the UTC
+  // day and time, saying so; neither the project's time zone nor the computer's enters (at 10:30 UTC on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago).
   for (const c of [
-    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, stamp: "2026-12-03 2000" },
-    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, stamp: "2026-12-04 0800" },
-    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", stamp: "2026-12-04 1500" },
-    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, stamp: "2027-03-14 0159" },
+    { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", stamp: "2026-12-03 1030 UTC" },
+    { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", stamp: "2026-12-03 1030 UTC" },
   ]) {
     it(`FR-807: ${c.what} labels a refreshed snapshot "platform-metadata ${c.stamp}"`, async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date(c.at) });
@@ -275,7 +273,7 @@ describe("captureUrl", () => {
     expect(await cap.captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed" });
     const snaps = fileOf(await r.getSource(p.id, first.sourceId!), "platform-metadata");
     expect(snaps[1]!.metadata?.capturedAt).toBe("2026-12-04T03:15:00.000Z");
-    expect(base(snaps[1]!.path)).toMatch(/ - platform-metadata 2026-12-03 2115\.json$/u);
+    expect(base(snaps[1]!.path)).toMatch(/ - platform-metadata 2026-12-04 0315 UTC\.json$/u);
   });
 
   it("finds duplicates without an index by reading the project's sources", async () => {

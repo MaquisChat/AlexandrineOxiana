@@ -1,10 +1,16 @@
 /**
- * An instant as a person reads it: its day and time in a zone (FR-807). Platform-neutral: no node: imports.
- * The instants themselves stay the ISO UTC text they are stored as; only what is written for a person to read moves.
+ * An instant as a person reads it: its day and time (FR-807). Platform-neutral: no node: imports.
+ * The instants themselves stay the ISO UTC text they are stored as.
+ *
+ * The owner's decision 37 is (c) (Ruling R824): the day and time something happened, where the app writes it for a
+ * person to read (a sentence, a screen, the label and file name of an original), stay the UTC day and time and say so
+ * with the word "UTC" (`eventStamp`, `eventDay`). So a date that carries "UTC" is UTC; a date without it is the
+ * project's day (its time zone, else the computer's: R160 as amended, `dateRuleZone`). The one exception is a source
+ * folder's date (`eventDayForFolderName`): the bare UTC day, as the folder name's own form has no room for the word.
  */
-import { dateRuleZone, eventZone } from "./model/project.js";
+import { dateRuleZone } from "./model/project.js";
 
-export { dateRuleZone, eventZone };
+export { dateRuleZone };
 
 /** `YYYY-MM-DD HHmm` in `tz` (the researcher's), as dated file names write it. */
 export function formatModified(date: Date, tz?: string): string {
@@ -26,12 +32,19 @@ export function dayIn(at: Date, tz: string): string {
   return formatModified(at, tz).slice(0, 10);
 }
 
-/** When something happened, `YYYY-MM-DD HHmm`, in the zone `eventZone` decides (labels and names a person reads). */
-export function eventStamp(at: Date | string, project: { timeZone?: string | undefined }, computerZone: string | undefined): string {
-  return formatModified(typeof at === "string" ? new Date(at) : at, eventZone(project, computerZone));
+const instant = (at: Date | string): Date => (typeof at === "string" ? new Date(at) : at);
+
+/** When something happened, `YYYY-MM-DD HHmm UTC`: the UTC day and time, saying so (labels and names a person reads). */
+export function eventStamp(at: Date | string): string {
+  return `${formatModified(instant(at), "UTC")} UTC`;
 }
 
-/** The day something happened, `YYYY-MM-DD`, in the zone `eventZone` decides (a sentence or a screen a person reads). */
-export function eventDay(at: Date | string, project: { timeZone?: string | undefined }, computerZone: string | undefined): string {
-  return eventStamp(at, project, computerZone).slice(0, 10);
+/** The day something happened, `YYYY-MM-DD UTC`: the UTC day, saying so (a sentence or a screen a person reads). */
+export function eventDay(at: Date | string): string {
+  return `${dayIn(instant(at), "UTC")} UTC`;
+}
+
+/** The bare UTC day, `YYYY-MM-DD`, used only for a source folder's date when no issued date is known. */
+export function eventDayForFolderName(at: Date | string): string {
+  return dayIn(instant(at), "UTC");
 }

@@ -35,12 +35,11 @@ describe("browser capture: a blank legal basis is none (R415 d)", () => {
   });
 });
 
-describe("FR-807: a page joined to a downloaded source is labelled with the day it was captured as the researcher reads it", () => {
+describe("FR-807, decision 37 (c): a page joined to a downloaded source is labelled with the UTC day it was captured, saying so", () => {
+  // Neither the project's time zone nor the computer's enters (R824) (at 10:30 UTC on 3 December it is the 4th in Kiritimati, the 2nd in Pago Pago).
   for (const c of [
-    { what: "a Chicago computer at 20:00 on 3 December", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: null, day: "2026-12-03" },
-    { what: "an Auckland computer at 08:00 on 4 December", at: "2026-12-03T19:00:00.000Z", tz: "Pacific/Auckland", zone: null, day: "2026-12-04" },
-    { what: "a Chicago computer, the project set to Pacific/Auckland", at: "2026-12-04T02:00:00.000Z", tz: "America/Chicago", zone: "Pacific/Auckland", day: "2026-12-04" },
-    { what: "a Chicago computer at the spring change", at: "2027-03-14T07:59:57.000Z", tz: "America/Chicago", zone: null, day: "2027-03-14" },
+    { what: "a Pago Pago computer, the project set to Pacific/Kiritimati", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Pago_Pago", zone: "Pacific/Kiritimati", day: "2026-12-03 UTC" },
+    { what: "a Kiritimati computer, the project set to Pacific/Pago_Pago", at: "2026-12-03T10:30:00.000Z", tz: "Pacific/Kiritimati", zone: "Pacific/Pago_Pago", day: "2026-12-03 UTC" },
   ]) {
     it(`${c.what}: "page screenshot ${c.day}"`, async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date(c.at) });
@@ -62,7 +61,7 @@ describe("FR-807: a page joined to a downloaded source is labelled with the day 
 
 describe("FR-807: a browser capture reads the repository's clock, once, for what it stores and what it labels", () => {
   it("the page's label day and the stored instants come from the repository's clock, not the real one", async () => {
-    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago; the real clock is elsewhere
+    const at = "2026-12-04T02:00:00.000Z"; // 20:00 on 3 December in Chicago, the 4th in UTC; the real clock is elsewhere
     kit.clock.now = new Date(at);
     await kit.reopen({ tz: "America/Chicago" });
     const p = await makeProject(kit, GOV);
@@ -71,7 +70,7 @@ describe("FR-807: a browser capture reads the repository's clock, once, for what
     const r = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org/post", screenshotPng: tinyPng().toString("base64") }, { linkCapture });
     expect(r.status).toBe("merged");
     const shot = (await kit.repo.getSource(p.id, sf.source.id)).assets.find((a) => a.kind === "screenshot")!;
-    expect(shot.path.slice(shot.path.lastIndexOf("/") + 1)).toMatch(/ - page screenshot 2026-12-03\.png$/u);
+    expect(shot.path.slice(shot.path.lastIndexOf("/") + 1)).toMatch(/ - page screenshot 2026-12-04 UTC\.png$/u);
     // A page captured on its own: its source's capture instant is the same clock's.
     const own = await captureBrowserPage(kit.repo, p.id, { url: "https://example.org/other", screenshotPng: tinyPng().toString("base64") });
     expect((await kit.repo.getSource(p.id, own.sourceId!)).source.provenance.capturedAt).toBe(at);
