@@ -33,6 +33,7 @@ import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
 import {
   DestructionInProgressError,
   JobEndedByDestructionError,
+  JobInterruptedError,
   LOCK_CANCEL_BOUND_MS,
   WorkerClient,
   WorkerJobError,
@@ -781,5 +782,35 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(await plainInTmp()).toEqual([]);
     release();
     await t.run;
+  });
+  it("14. a job left pending on a planned file (interrupted earlier) is not run, nor prepared, by a resubmission during the destruction; nothing is reported for it and nothing is sent", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    const ac = new AbortController();
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    const first = c.submit(p.id, { ...job, signal: ac.signal }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort(new JobInterruptedError());
+    expect(await first).toBeInstanceOf(JobInterruptedError);
+    expect((await journalOf(p)).map((r) => r.status)).toEqual(["running"]);
+    let prepared = 0;
+    let during: unknown;
+    retentionSeams.betweenPlanAndChange = async () => {
+      during = await c.resumePending(p.id, {
+        prepare: (rec) => {
+          prepared++;
+          return transcriptionRerun(kit.repo, rec);
+        },
+      });
+    };
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(during).toEqual([]);
+    expect(prepared).toBe(0);
+    expect(worker.jobs).toHaveLength(1);
   });
 });
