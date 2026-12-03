@@ -142,3 +142,101 @@ None. `destroyed-text.test.ts`, `index.test.ts` and `rebuild-interrupted.test.ts
 | `pnpm --filter @ao/library-service typecheck` | exit 0 |
 
 **Process note.** My first batch of five mutation runs (one foreground command running them one after another) was moved to the background by the harness when the coordinator's message arrived. I did not ask for this. I started nothing else until it finished, and it completed normally. The mutation driver lived in a scratch folder of my own (`fr833fix` in my session scratchpad); it and the folder were removed by exact name. The reviewer's probe file was not touched.
+
+## Follow-up (Ruling R880)
+
+Commits (not pushed): f7801c3 (the fix, its tests, one changed line of an existing test) and cea04b0 (two new tests sharpened so that a fault fails an assertion, not a throw). Head **cea04b0**. `git status --short` is empty.
+
+### What was built
+- **A stop for each pass.** Each entry of the running-pass registry (`RunningPass`, rebuild.ts:64–71) carries:
+  - its own `stop` (an `AbortController`);
+  - an `ended` promise, which resolves in the pass's `finally` once its files are discarded or in place (rebuild.ts:407).
+- **The pass's signal.** It combines the close (`opts.signal`) and `stop` (`AbortSignal.any`, rebuild.ts:297). It is checked:
+  - between sources (`populate`);
+  - before and after `beforeComplete`;
+  - after `beforeRename`.
+
+  The two seams are handed the signal. That is the only change to the `RebuildOptions` seam types, and existing callers ignore the argument.
+- **The trigger.** `markRebuildsOvertaken(root)` (rebuild.ts:111) marks each pass of THAT library that is not swapping, stops it with a `RebuildOvertaken` reason (rebuild.ts:78), and returns the passes' `ended` promises.
+- **How a stopped pass ends.** The catch discards its files as before (shred, plus the side handles of R874). When the error is that pass's own `RebuildOvertaken` reason and the library is not closing (rebuild.ts:380), the pass returns `{ indexed: 0, lockedProjects: [], errors: [], overtaken: true }` (:399). `rebuildIndexIfNeeded` then starts the next pass exactly as after an overtaken pass today.
+  - **Overtaken and closed at once: the close wins.** The rebuild rejects with the close's own reason, as today (:400–401). The files are discarded either way.
+- **The bounded wait.** `REBUILD_DISCARD_WAIT_MS = 10_000` is exported (rebuild.ts:88). `rebuildDiscardsSettled(passes, ms)` (rebuild.ts:129) waits for those passes to end, or until the bound. It never rejects, and it clears its timer.
+- **destroy.ts:117–124.** The commit hook keeps the overtaken passes' promises. The first index hook awaits `rebuildDiscardsSettled(overtook)` and then `rebuildSwapsSettled` as before.
+- **(m3)** The start's leftover removal skips files owned by a pass running in this process (rebuild.ts:280).
+- **(m4)** The comment now names `openToOverwrite`.
+- **Test seam `rebuildSeams.beforeDiscard`**, honoured only under `NODE_ENV === "test"`. It holds an overtaken pass's discard (:335, :381).
+
+### What the destruction holds during its index hooks, and why the wait cannot deadlock
+- Index hooks run inside `runMutation`'s `core.serial(...)` (repo/mutate.ts:504, hooks at :610–616), so the destruction holds the library's write queue.
+- `destroyRaw` runs inside `withProjectMaintenance` (retention.ts:334), so it also holds that project's maintenance hold.
+- The txn marker is finished before the hooks (`log.finish`, mutate.ts:601). No job-journal turn is held: `serialize` in job-journal.ts covers only an append or a compaction call.
+- A rebuild pass takes none of these:
+  - `rebuild.ts` reads files by root (`readSource`, `readJobJournal`, `computeStamps`) and never goes through `core.serial` or a maintenance hold;
+  - the service runs it as a plain promise outside the queue (`state.ts:1110–1136`).
+- From its next check, a stopped pass needs only its own connection and its own files to discard: `nextDb.close()`, `shredIndexFiles`, then `finally`.
+- So no production order deadlocks. The bound covers a pass stalled elsewhere (a slow disk) and test seams that hold the pass while waiting on the destruction.
+  - That last order is tested by the bound test.
+  - It is also met by five older tests whose seam awaits the destruction inside the pass. They now pass after the bound (about 10 s each, unedited).
+
+### Tests (new file `src/index/destroyed-text-overtaken.test.ts`, 10 tests)
+Each seam races the destruction against the pass's signal, as a busy pass meets its next check.
+
+| Test | On 50f3de8 |
+|---|---|
+| Whole picture, destruction at `beforeComplete`: at `destroyRaw`'s return no `library.sqlite*` file holds the Latin, Cyrillic or CJK forms; the rebuild resolves with 2 passes, not overtaken, mark cleared | failed (5 forms in the pass's `-wal`) |
+| The same at `beforeRename` | failed (5 forms in the pass's file) |
+| Overtaken and closed: rejects (abort); 1 pass; nothing left at the return | failed |
+| Two destructions during one pass | failed |
+| A destruction during the second pass | failed |
+| Another library's pass: has its signal, not aborted, the destruction returns in under half the bound; 1 pass | failed (no signal handed) |
+| A pass at its rename when the destruction commits: the swap wins; nothing in any file at the return | passed (guard) |
+| The bound: discard held; the destruction returns after ≥ bound − 50 ms; no index error; the pass's file still there; after release the rebuild resolves (2 passes) and the links read as zeros | failed (no constant; returned at once) |
+| (m3) A second rebuild started inside a running pass (its own pass stops by a throw): the first pass completes | failed ("file is not a database") |
+| (m1) Symbolic links with each prefix (to an outside file, an outside folder, the live index, and a dangling one) are removed; targets intact; live index sound | passed (a guard of R874 3; killed by S12 and S8) |
+
+### Existing tests
+- **Changed: one line, plus its comment.** In `destroyed-text.test.ts`, the R871 test "a destruction inside the pass":
+  - before: `expect(seen).toEqual(["complete-1", "rename-1", "complete-2", "rename-2", "closed-2"])`
+  - after: `["complete-1", "complete-2", "rename-2", "closed-2"]`
+
+  The overtaken pass now stops at the check after `beforeComplete`, so it never reaches its rename seam. The claim that the first pass never closed or renamed is unchanged.
+- **Unedited but slower (about 10 s each), because their seam awaits the destruction while holding the pass**, so the destruction proceeds only after the bound:
+  - R868 3 "a rebuild running during the destruction" (its check that the pass's own file still exists at the return holds there for that reason);
+  - R871 "overtaken on every pass" (3 × 10 s);
+  - in `destroyed-text-files`: the abort-after-destruction test, the fails-with-another-error test, and the G4-window test.
+
+  `destroyed-text.test.ts` now takes about 61 s, and `destroyed-text-files.test.ts` about 36 s.
+
+### Mutations (each alone on `destroyed-text-overtaken.test.ts`, restored with `git checkout`)
+
+| Mutation | Killed by |
+|---|---|
+| No abort (today's behaviour) | 6 tests (forms in the pass's file at the return; the bound test's link not zeros) |
+| Abort without the wait | 5 tests (forms at the return; the bound test: 34 ms < bound) |
+| The wait unbounded | the bound test, by its own bound ("still waiting after 3 bounds" ≠ "returned") |
+| An overtaken stop treated as a close | 5 tests (the whole-picture tests by `toMatchObject` on "rejected: …") |
+| Another library's pass aborted | the other-library test (2 passes ≠ 1) |
+| S16 (the start does not skip running passes) | the m3 test (`toMatchObject` on "rejected: file is not a database") |
+| S12 (symbolic links left in place) | the m1 test (8 links remain) |
+| S8 (`stat` in place of `lstat`) | the m1 test (4 links remain) |
+
+### Runs (each alone, in the foreground, `nice -n 10`)
+
+| Run | Result |
+|---|---|
+| `destroyed-text.test.ts`, three times | 26/26 each time (60.7 s, 60.6 s, 60.5 s): steady |
+| `destroyed-text-files.test.ts`, three times | 14/14 each time (35.9 s, 35.8 s, 35.8 s): steady |
+| `destroyed-text-overtaken.test.ts`, three times | 10/10 each time (15.1 s, 15.0 s, 14.7 s): steady |
+| `index.test.ts` | 60 passed |
+| `rebuild-interrupted.test.ts` | 13 passed |
+| `retention.test.ts` | 23 passed |
+| `retention-closing.test.ts` | 10 passed |
+| `lock-mid-read.test.ts -t "index/"` | 3 passed, 41 skipped |
+| Service `open-library.test.ts` | 28 passed |
+| Typecheck, library and service | exit 0 |
+
+### Uncertain / for a ruling
+- **Five older tests now take the 10 s bound.** Their seams hold the pass while they await the destruction. Making them race the pass's signal would bring them back to under 1 s, but it would edit five existing tests. I left them unedited, as the brief prefers.
+- **An overtaken pass stopped mid-walk returns `indexed: 0`** (no partial count). Nothing reads that field for an overtaken result.
+- **m2 is not built (listed).**
+- My mutation driver was kept in a scratch folder of my own (`fr833r880`), which was removed by its exact names. The second look's probe file was not touched.
