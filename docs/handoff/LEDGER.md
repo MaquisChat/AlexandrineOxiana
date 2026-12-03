@@ -3011,3 +3011,15 @@ The findings are `docs/review/final-review/task-FR824-sweep.md` (19 places read,
 5. **Bulk Import's working folder** is removed at the lock itself. **Not built here:** crash leftovers at a read-only opening (a second process must not sweep what the first still uses; FR-826 (5) stays listed), the ExifTool check copies, Find's downloads, and where the working copy lives (the owner's decision 38: the lock rule holds wherever it lives).
 6. **FULL process:** the probes become the mend's tests; then a fresh adversarial review, a fixer, a second look. Branch `fr-825-lock-ends-jobs` on `fr-825-probe`; for the build after 23 with FR-821 and FR-824.
 7. **Told to the owner now:** this is the serious one of the family, and it is proved.
+
+2026-12-03 12:59 UTC — **Ruling R841 — the adversarial review of FR-821 and FR-824 (a saved page and an edited transcript sealed in the temporary folder): READY WITH FIXES, and every fix is in the tests.**
+
+The review is `docs/review/final-review/task-FR821-review.md` (range a7bc58a..f534651): 0 Critical, 0 Important, 5 Minor; 24 mutations, 8 survived. The product code of both mends held against every probe: nothing of the page or the transcript in the clear at any seam, the stored bytes and hashes as before, a locked project answered 423 as before.
+
+1. **M1, fixed (tests):** the "no work folder left" checks filtered by a registry that the product empties in any case, so a folder left on disk was not seen. They list the folders on disk now.
+2. **M2, fixed (tests):** an encrypted capture with only a screenshot, only HTML, or HTML refused and the screenshot kept, gets its test (the product is right on all three; a mutation survived).
+3. **M3, fixed (tests):** the edited transcript's test text is not ASCII only (a byte-order mark, accents, CJK, an emoji, a lone surrogate), so that a wrong encoding at the sealing is caught.
+4. **M4, M5, not built:** an empty folder made before a locked project is refused exposes nothing; a plain write overwritten before any seam cannot be seen by a walk, and the code makes one write.
+5. **The two citation tests of `server.test.ts`** that failed in that worktree: not caused by these changes (the reviewer: with the citation styles present they pass at a7bc58a); that worktree lacks the downloaded styles.
+6. **The report's worry that the sealing zero-fills the caller's buffer** is unfounded (the reviewer's probe; nothing reads the buffers afterwards anyway).
+7. **Next:** the test fixer (`task-FR821-fix-brief.md`), then a second look by a fresh reviewer; then the branch is ready for the build after 23.
