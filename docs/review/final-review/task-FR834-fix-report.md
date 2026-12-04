@@ -173,3 +173,80 @@ For MF10 the file was restored from a copy I made, because the seam was not yet 
 
 ### Uncertain
 - The first run of the three new tests failed once in B1: its race said "still waiting" after more than 10 s. I added a timing log to find the stall and ran the three tests five more times, then the whole file three times: every run passed, with B1 at 6.05–6.2 s. I could not reproduce or explain that failure; machine load is possible. The log lines were removed before the commit.
+
+## Follow-up (Ruling R894)
+
+Head **46b2198** `fix(library): a later destruction takes over a job an earlier failed one cut; a rerun never moves to another recording (FR-834 second look)`. It is based on c6765a5.
+
+### What was built
+1. **The take-over (I-1, option a),** in `packages/library/src/destroy-jobs.ts`.
+   - `:86-87`: a `WeakSet` `failedOnes` holds the destructions that have returned failed. They are added at `:254` (`endDestruction`, before `destructions.delete`).
+   - `:207-210`: `endJobsOn` also takes a running job whose `ended` is a failed destruction that is over. It becomes this destruction's (`j.ended = d`, pushed to `d.ended`). After that it is waited for, overwritten and told like any job it cut itself.
+   - `:213, :217`: the folder is not set aside again. The aside from the first cut is the one dealt with, and the abort is idempotent.
+   - `:248`: the earlier destruction's late telling (`void j.done.then(...)`) tells only if `j.ended === d` still, so a job a later destruction took is skipped.
+   - A job of a destruction that SUCCEEDED is never taken over: it was told and overwritten already.
+2. **A rerun never moves to another recording,** in `packages/library/src/transcription-jobs.ts:85-111`.
+   - When the record's `job.entity` names an asset of the source that is `destroyed`, `transcriptionRerun` ends the record by calling `cancelPendingJob(repo, projectId, id)`, which writes `cancelled` CANCELLED (the existing sentence). It then returns undefined.
+   - **What the callers do with undefined.** In the library, `resumePending` runs the job as recorded. In the service, `rerun()` returns an already-aborted signal. In both, the run's journal claim (compare-and-set, the first step of `runClaimed`, before any folder, decryption or send) then finds the record ended: `NotClaimed`, nothing reported, nothing prepared or sent.
+   - Neither caller's own undefined path ends the record before work begins. The service cancels only after the claim, the folder and an encrypted input's decryption. The library would fail it INPUT_NOT_FOUND or run it. So the end is written in `transcriptionRerun` itself, which is a small change, not a larger one.
+   - The fallback to `recordingOf(sf)` stays for a record that names no recording, or one not in the source.
+3. **Tests only (M-b).** No fault was found, so no product code was changed for them.
+
+### Tests (`packages/library/src/fr834-review-fix.test.ts`, 9 new; the file now has 25)
+The new tests start at `:925`; the helper `heldInFinish` is at `:927`.
+
+| test | line | what it shows | on c6765a5 |
+|---|---|---|---|
+| **X1** | :952 | Destruction 1 fails at the seam; destruction 2 of the same original succeeds. At destruction 2's change the links still read the original bytes. `destroyRaw` returns within the test's own race (3 bounds + 2 s), taking between 2 bounds − 50 ms and 2 bounds + 1 s. At the return the links read zeros, nothing plain is in `.tmp`, and the certificate names the original. Once the job ends, its record is `cancelled` CANCELLED, nothing is offered, there is no second worker job and no transcript. | **failed** by assertion: took 35 ms, not ≥ 3950 (destruction 2 did not take the job) |
+| **X2** | :989 | Both destructions fail. The job is not overwritten under it, and is once it ends. Its record stays pending (`running`) and is offered once. | passed (on c6765a5 only destruction 1 owned the job). Kills the "late telling not skipped" mutation (offered twice). |
+| **X3** | :1013 | The job ended between the two destructions. The second succeeds and does not touch it: still offered once, and the record is as the first left it. | passed (a guard) |
+| **R1** | :1040 | A pending record (a worker that was down) whose recording is then destroyed, with a second recording in the source. `resumePending` with `transcriptionRerun` (the test's race is 1.5 s): no worker job, no work folder, no transcript, the record `cancelled` CANCELLED, nothing offered. | **failed** by assertion: the worker got a job on the second recording |
+| **P7** | :1063 | An encrypted project; a lock during the success's second wait (seam held); the job ends while locked. At the unlock, `resumePending` gives the record `cancelled` CANCELLED and no rerun. Once the held place is freed (`releasePlace`), a second `resumePending` still runs nothing. | **failed** by assertion: the journal record was not cancelled |
+| **PB2 (OCR)** | :1102 | The rename of the item's folder fails with EPERM; the item ends during the destruction. When `destroyRaw` returns the links read zeros, nothing is stored, and the place is freed afterwards. | passed (kills S20) |
+| **PB3** | :1134 | The rename fails with EPERM, and the worker never confirms. When `destroyRaw` returns the links read zeros; the place is an empty file whose name is held; a late `mkdir -p` of the worker's output folder fails. | passed (kills S8) |
+| **PB4** | :1160 | The rename fails with EPERM, and the worker confirms at once. In the same tick as the job's end, the place is still held, because it is released only after the overwrite. Then the links read zeros, and the place is freed. | passed (kills S10) |
+| **S6** | :1188 | Two jobs in finish steps, let go 300 ms and 1500 ms after a successful change. Polled every 5 ms: neither folder reads zeros before its own job has ended. At the return both jobs have ended and both folders read zeros. | passed (kills S6) |
+
+Existing test showing that a record whose recording is NOT destroyed still reruns: `packages/library/src/transcription-jobs.test.ts:79`, "a transcription left pending is run again with its finish step: the transcript is stored once". It passes.
+
+### Mutation table
+Each mutation was applied alone, the whole file was run, and the file was restored with `git -C <worktree> checkout -- <file>`. Each one failed by an assertion.
+
+| mutation | where | result |
+|---|---|---|
+| the take-over removed (filter back to `!j.ended`) | destroy-jobs.ts:210 | **killed**: X1 (took 26 ms, not ≥ 3950) |
+| the earlier destruction's late telling not skipped | destroy-jobs.ts:249 | **killed**: X1 (offers `[p]`, not `[]`), X2 (offered twice) |
+| a taken-over job overwritten under itself at once | destroy-jobs.ts:216 | **killed**: X1 and X2 (links not intact at the change / under the job) |
+| the fallback to another recording put back | transcription-jobs.ts:105-108 | **killed**: R1 (a worker job on the second recording), P7 (record not cancelled) |
+| S6: the success wait as `Promise.race` | destroy-jobs.ts:240 | **killed**: S6. Settled was `[true, false]`: the destruction returned at about 300 ms, before job 2 ended. The 5 ms poll did not catch the overwrite itself, because it came in the same moment as the return. |
+| S8: no empty file after the in-place overwrite | destroy-jobs.ts:179 | **killed**: PB3 (no place-holding file left) |
+| S10: the place released at once, not after the overwrite | worker-client.ts:863 | **killed**: PB4 (not held at the job's end) |
+| S20: the OCR item's `finally` removes its folder plainly | import/ocr.ts:297 | **killed**: PB2 (links `[false, false]`) |
+
+### Listed, not built
+- S13: a set-aside folder's `activeTemp` name never freed. This is memory only.
+- S14: a left job's journal write unbounded.
+- OCR and proxy reruns shown as failed (FR-838).
+- B1's one unexplained failure (FR-823).
+
+### Runs (foreground, `nice -n 10`, the package's own time-outs)
+| file or check | result | duration | slowest test |
+|---|---|---|---|
+| `src/fr834-review-fix.test.ts` (three runs) | 25/25 each time, steady | 63.1 s, 63.3 s, 62.8 s | P7, 7.05 s |
+| `src/fr834-destroy-ends-jobs.test.ts` (three runs) | 27/27 each time, steady | 29.0 s, 28.8 s, 29.4 s | 13, 4.1 s |
+| `src/fr825-worker-lock.test.ts` | 42/42 | 71.3 s | 25c, 5.2 s |
+| `src/worker-client.test.ts` | 30 passed, 2 skipped | | |
+| `src/job-journal.test.ts` | 28/28 | | |
+| `src/job-journal-paths.test.ts` | 26/26 | | |
+| `src/transcription-jobs.test.ts` (library) | 15/15 | | |
+| Service `src/fr834-service-destroy.test.ts` | 2/2 | | |
+| Service `src/fr825-service-lock.test.ts` | 8/8 | | |
+| Service `src/transcription-jobs.test.ts` | 40/40 | | |
+| Service `src/transcription-list-routes.test.ts` | 24/24 | | |
+| Both typechecks | clean | | |
+
+- **Changed test lines.** No test that existed at d1053bb changed. Of the tests added since, the only changed lines are the two imports in `fr834-review-fix.test.ts`: `:30` adds `releasePlace`, and `:32` adds `WorkerUnavailableError`.
+
+### Uncertain / for a ruling
+- **NEEDS A RULING (small).** `transcriptionRerun` now writes to the journal (`cancelPendingJob`), outside the client's write queue and without the client's index. The claim is compare-and-set, so it is safe against a concurrent rerun. The index row is set right at the next `resumePending` (`refreshJobRows`). If the index must change at once, `transcriptionRerun` would need the client, which is a larger change.
+- X2 and X3 passed on c6765a5, as expected. They pin the telling and the take-over's limits, and X2 kills a mutation.
