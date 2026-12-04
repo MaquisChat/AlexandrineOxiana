@@ -167,6 +167,8 @@ import {
   type Repo,
 } from "./repo/repo.js";
 import { toRel } from "./repo/txn.js";
+import { beginDestruction, coverPlan, endDestruction, endJobsOn, type Destruction } from "./destroy-jobs.js";
+import { LOCK_CANCEL_BOUND_MS } from "./worker-client.js";
 import { isDue, projectTimeZone } from "./retention-date.js";
 import type { DestructionOldCopiesPending } from "@ao/shared";
 
@@ -342,7 +344,31 @@ export function destroyRawHeld(repo: Repo, hold: MaintenanceHold, projectId: str
   return withProjectMaintenance(repo, projectId, (h) => destroyRawLocked(repo, h, projectId, assetIds, by, opts), hold);
 }
 
+/**
+ * FR-834 (rulings 1-3, 5): from before the plan until the destruction returns, no worker job starts on a file of the plan
+ * (this process); before the change, the jobs running on one are ended and their work folders destroyed. Then the jobs it
+ * ended are told how it went: its change went through (they end for good), or not (they stay pending and are offered again).
+ */
 async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: string, assetIds: string[], by: string, opts: DestroyOptions): Promise<DestroyResult> {
+  const ending = beginDestruction(repoLibrary(repo).root, projectId);
+  const done = { changed: false };
+  try {
+    return await destroyRawPlanned(repo, hold, projectId, assetIds, by, opts, ending, done);
+  } finally {
+    await endDestruction(ending, done.changed, LOCK_CANCEL_BOUND_MS);
+  }
+}
+
+async function destroyRawPlanned(
+  repo: Repo,
+  hold: MaintenanceHold,
+  projectId: string,
+  assetIds: string[],
+  by: string,
+  opts: DestroyOptions,
+  ending: Destruction,
+  done: { changed: boolean },
+): Promise<DestroyResult> {
   if (typeof by !== "string" || !by.trim()) throw new TypeError("by: the person destroying the data must be named");
   const wanted = new Set(assetIds);
   if (wanted.size === 0) throw new TypeError("no assets to destroy");
@@ -352,6 +378,7 @@ async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: st
   const attemptOnce = async (attempt: number) => {
     // Which source holds each asset, and what goes with it.
     const plan = new Map<string, Set<string>>();
+    const planned: Array<{ sourceId: string; assetId: string; path: string }> = [];
     const found = new Set<string>();
     const names = new Set<string>();
     const paths = new Set<string>();
@@ -371,10 +398,13 @@ async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: st
         if (!set.has(a.id)) continue;
         names.add(baseName(a.path));
         paths.add(a.path);
+        planned.push({ sourceId: sid, assetId: a.id, path: a.path });
       }
       plan.set(sid, set);
     }
     for (const id of wanted) if (!found.has(id)) throw new NotFoundError("Asset", id);
+    // FR-834 (ruling 2): no job starts on a file of this plan (nor of an earlier attempt's) from now on.
+    coverPlan(ending, planned);
 
     const { tz, policy } = await lookupPolicyInfo(repo, projectId);
     const strays = await strayCopies(root, names);
@@ -388,6 +418,8 @@ async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: st
     // Decided once, here too (R379): the old copies of the library left by a move that hold any of these files.
     const copies = await holdingOldCopies(repo, { projectId, paths: [...paths], assetIds: allIds, projectName: repo.getProject(projectId).name, keyId: repo.getProject(projectId).encryption.keyId });
     const copiesSaid = copies.notDestroyed.length > 0 || copies.unchecked;
+    // FR-834 (rulings 3, 4): the jobs running on a file of the plan are ended, together, before the change.
+    await endJobsOn(ending, LOCK_CANCEL_BOUND_MS);
     await testSeam(retentionSeams.betweenPlanAndChange, { projectId, attempt, hold });
     const res = await destroyProjectAssets(repo, projectId, {
       plan: [...plan.entries()].map(([sourceId, ids]) => ({ sourceId, assetIds: [...ids] })),
@@ -428,6 +460,7 @@ async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: st
         notice: DESTRUCTION_NOTICE,
       }),
     });
+    done.changed = true;
     return { res, strays, toRemove, unreadable, containing, copies, copiesSaid };
   };
   let made: Awaited<ReturnType<typeof attemptOnce>>;
