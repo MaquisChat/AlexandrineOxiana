@@ -83,6 +83,8 @@ export async function storeSeam(kind: "ocr" | "proxy"): Promise<void> {
 
 const running = new Set<RunningJob>();
 const destructions = new Set<Destruction>();
+/** Destructions that have returned failed (R894 1: a job one of them cut and that still runs is taken over by the next). */
+const failedOnes = new WeakSet<Destruction>();
 
 const assetKey = (sourceId: string, assetId: string) => `${sourceId}\u0000${assetId}`;
 
@@ -202,13 +204,17 @@ function destroyAside(j: RunningJob): Promise<void> {
  * overwritten under work that still runs), or by `endDestruction` after a change that went through.
  */
 export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> {
-  const hits = [...running].filter((j) => !j.ended && covers(d, j));
+  // R894 1: a job still running that an earlier destruction cut, and that destruction is over (it failed), is taken
+  // over: it is this destruction's from now on (waited for, overwritten and told as one it cut itself). What it set
+  // aside at the first cut is the one folder dealt with; nothing is set aside again.
+  const hits = [...running].filter((j) => (!j.ended || (failedOnes.has(j.ended) && !destructions.has(j.ended))) && covers(d, j));
   await Promise.all(
     hits.map(async (j) => {
+      const takenOver = j.ended !== undefined;
       j.ended = d;
       d.ended.push(j);
       j.stop.abort();
-      if (j.folder !== undefined) j.aside = setAsideAndHold(j.folder);
+      if (j.folder !== undefined && !takenOver) j.aside = setAsideAndHold(j.folder);
       await within(j.done, boundMs);
       // R892 1: a worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment
       // later): its end is waited for, at most one more bound IN ALL (the hits wait together, each from the same first
@@ -239,11 +245,13 @@ export async function endDestruction(d: Destruction, destroyed: boolean, boundMs
     Promise.all(
       d.ended.map((j) => {
         if (j.left) return within(told(j), boundMs);
-        void j.done.then(() => told(j));
+        // R894 1: told when it ends, unless a later destruction has taken it over by then (that one tells it).
+        void j.done.then(() => (j.ended === d ? told(j) : undefined));
         return undefined;
       }),
     );
   if (destroyed) await tell();
+  else failedOnes.add(d);
   destructions.delete(d);
   if (!destroyed) await tell();
 }

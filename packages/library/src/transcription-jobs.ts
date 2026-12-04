@@ -21,7 +21,7 @@ import { NotFoundError } from "./repo/errors.js";
 import { beingDestroyed } from "./destroy-jobs.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
 import { storeTranscript, type StoredTranscript, type TranscriptionParams } from "./transcript-store.js";
-import { DestructionInProgressError, type ResumeExtras, type WorkerJob } from "./worker-client.js";
+import { cancelPendingJob, DestructionInProgressError, type ResumeExtras, type WorkerJob } from "./worker-client.js";
 
 export type { StoredTranscript, TranscriptionParams } from "./transcript-store.js";
 
@@ -85,7 +85,9 @@ export async function transcriptionJob(
 /**
  * For a pending transcription run again: its input and output worked out from the library as it
  * is now, and the finish step that stores its transcript. Undefined for a record that is not a
- * transcription of a known source (the client then reruns it as recorded).
+ * transcription of a known source (the client then reruns it as recorded), and for one whose own
+ * recording was destroyed: that record is first ended here as cancelled (FR-834, R894 2), so the
+ * rerun's claim finds it ended and nothing runs.
  */
 export async function transcriptionRerun(repo: Repo, rec: JobRecord, onStored?: (s: StoredTranscript) => void): Promise<ResumeExtras | undefined> {
   if (rec.kind !== TRANSCRIBE_KIND || !rec.about?.sourceId || !rec.job) return undefined;
@@ -97,7 +99,15 @@ export async function transcriptionRerun(repo: Repo, rec: JobRecord, onStored?: 
     throw err;
   });
   const mediaId = rec.job.entity?.type === "asset" ? rec.job.entity.id : undefined;
-  const media = sf?.assets.find((a) => a.id === mediaId && a.status !== "destroyed") ?? (sf ? recordingOf(sf) : undefined);
+  const named = mediaId === undefined ? undefined : sf?.assets.find((a) => a.id === mediaId);
+  // FR-834 (R894 2): a transcription whose own recording was destroyed is never run on another recording of the source:
+  // its record is ended here (cancelled, as a job its destruction ended), and nothing is prepared or run; the rerun's
+  // claim of the record then finds it ended. The fallback below stays for a record that names no recording of the source.
+  if (named?.status === "destroyed") {
+    await cancelPendingJob(repo, rec.projectId, rec.id);
+    return undefined;
+  }
+  const media = (named && named.status !== "destroyed" ? named : undefined) ?? (sf ? recordingOf(sf) : undefined);
   if (!sf || !media) return undefined;
   const params: TranscriptionParams = {
     ...(typeof rec.job.params.model === "string" ? { model: rec.job.params.model } : {}),

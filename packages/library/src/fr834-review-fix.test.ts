@@ -27,9 +27,9 @@ import { ProxyQueue } from "./import/proxies.js";
 import { readJobJournal } from "./job-journal.js";
 import { editPendingProxies, projectDataKey, writeQueueTurn } from "./repo/repo.js";
 import { destroyRaw, retentionSeams } from "./retention.js";
-import { heldTemp } from "./tmp-registry.js";
+import { heldTemp, releasePlace } from "./tmp-registry.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
-import { cutSeams, publishSeams, JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, type JobResult, type WorkerJob } from "./worker-client.js";
+import { cutSeams, publishSeams, JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerUnavailableError, type JobResult, type WorkerJob } from "./worker-client.js";
 
 const hooks = vi.hoisted(() => ({
   /** `renameSync` fails with EPERM for a source path this matches. */
@@ -917,6 +917,314 @@ describe("FR-834 (R892 1): before its change, a destruction waits for a job outs
     hold.open();
     expect(await runs[0]!.run).toBeInstanceOf(JobEndedByDestructionError);
     await until(async () => (await overwritten(links)).every(Boolean) && (await asideGone()));
+    expect(await plainInTmp()).toEqual([]);
+  });
+});
+
+// ---------- Ruling R894 1: a later destruction takes over a job an earlier, failed one cut ----------
+
+/** A transcription of the source's first recording, held in its finish step; its folder's hard links. */
+async function heldInFinish(p: Project, sf: SourceFile) {
+  const worker = await heldWorker(writeAny, "ok");
+  const { c, offers } = client(worker);
+  const id = randomUUID();
+  const base = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+  const inFinish = gate();
+  const leave = gate();
+  releases.push(() => leave.open());
+  const t = track(c, p, {
+    ...base,
+    finish: async (r: JobResult) => {
+      inFinish.open();
+      await leave.opened;
+      await base.finish!(r);
+    },
+  });
+  await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+  worker.jobs[0]!.released = true;
+  await inFinish.opened;
+  const links = await linksTo(join(tmpDir(), `worker-${id}`));
+  expect(links.length).toBeGreaterThan(0);
+  return { worker, c, offers, id, t, links, leave };
+}
+
+describe("FR-834 (R894 1): a destruction takes over a job that an earlier, failed destruction of the same file cut", () => {
+  it("X1. destruction 1 fails at the seam, destruction 2 of the same original succeeds: nothing is overwritten under the job before the change; when destroyRaw returns (within two bounds and a margin) its folder reads zeros and the certificate names the original; once the job ends its record is cancelled and nothing is offered again", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p, 1);
+    const original = sf.assets[0]!;
+    const { worker, offers, id, t, links, leave } = await heldInFinish(p, sf);
+    let attempt = 0;
+    let intactAtChange: boolean[] | undefined;
+    retentionSeams.betweenPlanAndChange = async () => {
+      if (attempt++ === 0) throw new Error("refused for the test");
+      intactAtChange = await intact(links);
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    expect(t.settled()).toBe(false);
+    const t0 = Date.now();
+    const d2 = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    const outcome = await race(d2, 3 * B + 2_000);
+    const took = Date.now() - t0;
+    expect(outcome).toBe("returned");
+    const r2 = await d2;
+    expect(intactAtChange).toEqual(links.map(() => true));
+    expect(took).toBeGreaterThanOrEqual(2 * B - 50);
+    expect(took).toBeLessThan(2 * B + 1_000);
+    expect(t.settled()).toBe(false);
+    expect(await overwritten(links)).toEqual(links.map(() => true));
+    expect(await plainInTmp()).toEqual([]);
+    expect(JSON.stringify(r2.original)).toContain(original.id);
+    leave.open();
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    await until(async () => (await journalOf(p))[0]?.status === "cancelled");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await journalOf(p)).toEqual([{ id, status: "cancelled", error: "CANCELLED" }]);
+    expect(offers).toEqual([]);
+    expect(worker.jobs).toHaveLength(1);
+    expect(await derivedOf(p, sf.source.id)).toEqual([]);
+  });
+
+  it("X2. both destructions fail: the job is not overwritten under it, is once it ends; its record stays pending and is offered again ONCE", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p, 1);
+    const original = sf.assets[0]!;
+    const { offers, id, t, links, leave } = await heldInFinish(p, sf);
+    retentionSeams.betweenPlanAndChange = async () => {
+      throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    expect(t.settled()).toBe(false);
+    expect(await intact(links)).toEqual(links.map(() => true));
+    leave.open();
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    await until(async () => (await overwritten(links)).every(Boolean));
+    await until(() => offers.length > 0);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(offers).toEqual([p.id]);
+    expect(await journalOf(p)).toEqual([{ id, status: "running", error: undefined }]);
+    await until(async () => (await entries(`worker-${id}`)).length === 0);
+    expect(await plainInTmp()).toEqual([]);
+  });
+
+  it("X3. a job that ended BETWEEN the two destructions is not touched by the second: told once (offered once), its record as the first left it", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p, 1);
+    const original = sf.assets[0]!;
+    const { offers, id, t, links, leave } = await heldInFinish(p, sf);
+    let attempt = 0;
+    retentionSeams.betweenPlanAndChange = async () => {
+      if (attempt++ === 0) throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    leave.open();
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    await until(async () => (await overwritten(links)).every(Boolean));
+    await until(() => offers.length > 0);
+    const before = await journalOf(p);
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(offers).toEqual([p.id]);
+    expect(await journalOf(p)).toEqual(before);
+    expect(before).toEqual([{ id, status: "running", error: undefined }]);
+  });
+});
+
+// ---------- Ruling R894 2: a rerun never moves to another recording ----------
+
+describe("FR-834 (R894 2): a pending transcription is never run on another recording because its own was destroyed", () => {
+  it("R1. a pending record whose recording is destroyed, a second recording in the source: the rerun prepares and starts nothing, stores nothing, and the record ends cancelled", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p, 1);
+    const original = sf.assets[0]!;
+    const down = await heldWorker(writeAny);
+    await closers.pop()!();
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    await expect(new WorkerClient({ repo: kit.repo, worker: down, pollMs: POLL_MS }).submit(p.id, job)).rejects.toBeInstanceOf(WorkerUnavailableError);
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    const worker = await heldWorker(writeAny, "ok");
+    const { c, offers } = client(worker);
+    const resumed = c.resumePending(p.id, { prepare: (rec) => transcriptionRerun(kit.repo, rec) });
+    await race(resumed, 1_500);
+    expect(worker.jobs.map((j) => j.body.input)).toEqual([]);
+    expect(await resumed).toEqual([]);
+    expect(await entries(`worker-${id}`)).toEqual([]);
+    expect(await derivedOf(p, sf.source.id)).toEqual([]);
+    expect(await journalOf(p)).toEqual([{ id, status: "cancelled", error: "CANCELLED" }]);
+    expect(offers).toEqual([]);
+  });
+
+  it("P7. an encrypted project locked during the success's second wait; the job ends while locked; at the unlock the record ends cancelled and no rerun starts, also once the held place is freed", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p, 1);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "never");
+    const { c } = client(worker);
+    const id = randomUUID();
+    const t = track(c, p, await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const hold = gate();
+    releases.push(() => hold.open());
+    cutSeams.afterDeadline = () => hold.opened;
+    kit.clock.now = DAY;
+    const d = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    await until(() => isDestroyed(p, sf.source.id, original.id), 20_000);
+    await kit.repo.lockProject(p.id);
+    await d;
+    hold.open();
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    await new Promise((r) => setTimeout(r, 300));
+    await kit.repo.unlockProject(p.id, "correct horse battery staple");
+    const rerun = { prepare: (rec: Parameters<typeof transcriptionRerun>[1]) => transcriptionRerun(kit.repo, rec) };
+    await c.resumePending(p.id, rerun);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(worker.jobs).toHaveLength(1);
+    expect(await journalOf(p)).toEqual([{ id, status: "cancelled", error: "CANCELLED" }]);
+    // The held place freed (as the tail does once the worker says the job ended): still nothing runs.
+    releasePlace(join(tmpDir(), `worker-${id}`));
+    expect(await c.resumePending(p.id, rerun)).toEqual([]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(worker.jobs).toHaveLength(1);
+    expect(await derivedOf(p, sf.source.id)).toEqual([]);
+    expect(await journalOf(p)).toEqual([{ id, status: "cancelled", error: "CANCELLED" }]);
+  });
+});
+
+// ---------- Ruling R894 3: what the second look found unpinned ----------
+
+describe("FR-834 (R894 3): a folder overwritten in place, and the success's wait for each job", () => {
+  it("PB2 (OCR). the move aside of the item's folder fails (EPERM) and the item ends during the destruction: the destruction overwrites the folder in place (hard links read zeros) before it returns; the item does not remove it plainly", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const atStore = gate();
+    const go = gate();
+    releases.push(() => go.open());
+    queueSeams.beforeStore = async () => {
+      atStore.open();
+      await go.opened;
+    };
+    const { sf, original, result } = await queued("ocr", p, c);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    worker.jobs[0]!.released = true;
+    await atStore.opened;
+    const [qdir] = await entries(PREFIX.ocr);
+    const links = await linksTo(join(tmpDir(), qdir!));
+    expect(links.length).toBeGreaterThan(0);
+    hooks.renameFails = (from) => from.endsWith(qdir!);
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    await until(() => heldTemp.has(qdir!));
+    go.open();
+    expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+    await destroying;
+    expect(hooks.stores.ocr).toBe(0);
+    expect(await overwritten(links)).toEqual(links.map(() => true));
+    expect(await derivedOf(p, sf.source.id)).toEqual([]);
+    expect(await plainInTmp()).toEqual([]);
+    await until(async () => (await entries(PREFIX.ocr)).length === 0 && !heldTemp.has(qdir!));
+  });
+
+  it("PB3. the move aside fails (EPERM) and the worker never confirms the cancel: the folder is overwritten in place; the empty file is put back after it, so a late write of the worker cannot make the folder again; the place stays held", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "never");
+    const { c } = client(worker);
+    const id = randomUUID();
+    const t = track(c, p, await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${id}`;
+    const links = await linksTo(join(tmpDir(), dir));
+    expect(links.length).toBeGreaterThan(0);
+    hooks.renameFails = (from) => from.endsWith(dir);
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await overwritten(links)).toEqual(links.map(() => true));
+    expect(await entries(dir)).toEqual([dir]);
+    const st = await stat(join(tmpDir(), dir));
+    expect(st.isFile() && st.size === 0).toBe(true);
+    expect(heldTemp.has(dir)).toBe(true);
+    // The worker's late write (`mkdir -p` of its output folder) fails on the empty file.
+    await expect(mkdir(join(tmpDir(), dir, "out"), { recursive: true })).rejects.toThrow();
+    expect(await plainInTmp()).toEqual([]);
+  });
+
+  it("PB4. the move aside fails (EPERM) and the worker confirms at once: when the job has ended, its place is still held until the destruction has overwritten the folder", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const id = randomUUID();
+    const dir = `worker-${id}`;
+    let heldAtEnd: boolean | undefined;
+    const run = c.submit(p.id, await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id })).then(
+      () => undefined,
+      (e: unknown) => {
+        heldAtEnd = heldTemp.has(dir); // the same tick as the job's end: before any overwrite has finished
+        return e;
+      },
+    );
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const links = await linksTo(join(tmpDir(), dir));
+    hooks.renameFails = (from) => from.endsWith(dir);
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(await run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(heldAtEnd).toBe(true);
+    await destroying;
+    expect(await overwritten(links)).toEqual(links.map(() => true));
+    await until(async () => (await entries(dir)).length === 0 && !heldTemp.has(dir));
+  });
+
+  it("S6. two jobs in finish steps released 300 ms and 1500 ms after a successful change: neither folder is overwritten before its own job's end, and both read zeros when destroyRaw returns", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const leaves = [gate(), gate()];
+    for (const l of leaves) releases.push(() => l.open());
+    let inFinish = 0;
+    const jobs = leaves.map((l) =>
+      inFolderJob(original, async () => {
+        inFinish++;
+        await l.opened;
+      }),
+    );
+    const runs = jobs.map((j) => track(c, p, j.job));
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    for (const j of worker.jobs) j.released = true;
+    await until(() => inFinish === 2);
+    const links = [await linksTo(join(tmpDir(), jobs[0]!.dir)), await linksTo(join(tmpDir(), jobs[1]!.dir))];
+    retentionSeams.betweenPlanAndChange = async () => {
+      // The change follows at once: each finish step is let go this long after it.
+      setTimeout(() => leaves[0]!.open(), 300);
+      setTimeout(() => leaves[1]!.open(), 1_500);
+    };
+    kit.clock.now = DAY;
+    let returned = false;
+    const under: number[] = [];
+    const d = destroyRaw(kit.repo, p.id, [original.id], "tester").finally(() => void (returned = true));
+    while (!returned) {
+      for (const i of [0, 1]) {
+        const settled = runs[i]!.settled();
+        if (!settled && (await overwritten(links[i]!)).some(Boolean) && !runs[i]!.settled()) under.push(i);
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await d;
+    expect(under).toEqual([]);
+    expect(runs.map((r) => r.settled())).toEqual([true, true]);
+    for (const l of links) expect(await overwritten(l)).toEqual(l.map(() => true));
     expect(await plainInTmp()).toEqual([]);
   });
 });
