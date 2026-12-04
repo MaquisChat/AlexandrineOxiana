@@ -1,0 +1,63 @@
+{
+ "b24-3": {
+  "id": "b24-3",
+  "title": "Destroy raw data: what goes and what stays (corrected a second time on 3 December, 7:58 pm Central)",
+  "why": "My corrected card still left out steps: it did not say that the date must be saved, that the Governance screen must be closed and opened again before the list shows anything, or that only a project that holds identifiable information has anything due. I am sorry; you would have been stuck at step 4. This time every step was traced through the screens' own code before I wrote it. The card shows what “Destroy raw data” does today.",
+  "steps": [
+   "Use a NEW TEST project only: this destroys every original file of the project. Press “New project”. Leave the four boxes “University IRB”, “GDPR”, “HIPAA” and “Funder DMP” unticked, and leave “This project holds identifiable information about people” ticked. (Only such a project ever has anything due for destruction, and it is always encrypted.) Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”.",
+   "Drop a short recording on the Library's drop zone (or press “Choose files…”) and wait for “Added as a new source”. Click its title, press “Play the recording and transcribe it”, then “Re-transcribe” (the button has this name even the first time). Wait for the transcript and note a rare word of it.",
+   "Search for the rare word and check that the source is found.",
+   "Press “Back to library”, then “Governance and records”. In “Retention and destruction”, set “Destroy raw data after” to yesterday's date or earlier. Press “Save changes” at the bottom of the screen and wait for “Saved.”",
+   "Leave the screen and open it again: “Back to library”, then “Governance and records”. This cannot be skipped: the list is not read again when you save (a fault, now on my list). Under “Due for destruction” the recording is now listed, with “(1 file)”.",
+   "Press “Destroy raw data”, read the dialog, type destroy, and press “Destroy permanently”. The dialog shows no progress while it works; wait until it closes.",
+   "Search for the rare word again, open the source, and try to play the recording."
+  ],
+  "expect": "The dialog says: “Transcripts and other text made from them are kept.” After it closes, the screen says “Nothing is due for destruction.” and a new entry stands under “Destruction certificates”. On the source's transcript screen you read “This source has no recording to play. Its transcript is shown below.” The transcript is still in the project, and search still finds the source by the rare word: “Destroy raw data” removes original files and their viewing copies, not the texts made from them (decision 39 asks whether that should change). One more thing you may meet, in every build so far: the transcript can still be opened for editing, but saving the edit is refused. Decision 40 asks what you want there. Wrong would be: nothing is listed under “Due for destruction” after you reopened the screen; the recording still plays; the app shows an error.",
+  "options": [
+   "It worked as described",
+   "It worked, but something looked wrong",
+   "It did not work",
+   "I could not try this"
+  ],
+  "from": "part 24",
+  "minutes": 12
+ },
+ "b24-4": {
+  "id": "b24-4",
+  "title": "The destruction certificate (corrected a second time on 3 December, 7:58 pm Central)",
+  "why": "My corrected card said the certificate names the recording. On the screen it does not: it gives the number of files. The names are in the certificate file itself. This card now says what the screen shows.",
+  "steps": [
+   "Right after card 3, stay on the Governance screen (or open it again: “Governance and records”).",
+   "Look at the newest entry under “Destruction certificates”."
+  ],
+  "expect": "The entry is headed “Destruction certificate” with a file name. Under it: “1 file destroyed on (time) by (your name).” The number counts the recording and any viewing copy the app had made of it; the transcript is not counted, because it was kept. Then one or more lines about the backups, the line “This certificate matches the project's audit log.”, a note that begins “Each file was overwritten with zeros and then deleted. This is a best effort”, the words “Saved as” with the certificate's file, and a button “Copy the reading”. The screen shows how many files were destroyed, not their names. Wrong would be: no new entry; “0 files”; or the line “This certificate is not confirmed by the project's audit log.”",
+  "options": [
+   "It worked as described",
+   "It worked, but something looked wrong",
+   "It did not work",
+   "I could not try this"
+  ],
+  "from": "part 24",
+  "minutes": 3
+ },
+ "dec-40": {
+  "id": "dec-40",
+  "title": "40. After “Destroy raw data”, a kept transcript can no longer be corrected. What should happen?",
+  "why": "Found on 3 December while tracing the screens for these cards; it is in every build you have. When a recording has been destroyed, its transcript is kept, and the transcript screen still offers “Edit” and “Save edits as a new version”. But every save is refused, with: “Your edits were not saved and are still here. Something changed in the meantime. The file this would be made from is no longer there.” The cause is an old rule of the engine: nothing may be made again from destroyed raw data. It was meant to stop a new transcription or scan reading of a destroyed file, and it also catches a person's own corrections. I recommend a: researchers correct and anonymise transcripts long after the recordings had to go, and an edit takes nothing from the recording. Because it changes a rule about destroyed data, I would build a with the full review process.",
+  "options": [
+   {
+    "letter": "a",
+    "text": "Allow it: a kept transcript can still be edited and saved as a new version after its recording is destroyed. No new sentence.",
+    "recommended": true
+   },
+   {
+    "letter": "b",
+    "text": "Keep refusing, but say so honestly: the editing buttons are not shown for such a transcript, and one sentence says why (a new sentence, for you to read first)."
+   },
+   {
+    "letter": "c",
+    "text": "Leave it as it is."
+   }
+  ]
+ }
+}

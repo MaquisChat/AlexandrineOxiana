@@ -139,3 +139,32 @@ Yes for the viewer and the work lines, by events, not polling.
 - Cannot see in that case: the sentence "The transcription was stopped before it finished. Nothing was saved." It is drawn only where the screen's copy of the source still has the recording, such as a viewer left open during the destruction.
 - Cannot see: any Governance message about a stopped transcription, any spinner in the dialog, any running indicator for OCR or viewing copies, any project-wide list of OCR failures, any per-recording row in the transcription list (one counted line only; a cancelled recording just leaves the total).
 - Can check in Finder: `<library>/.tmp/` for `worker-<id>` (an empty file after the destruction) and, briefly, `worker-<id>-<uuid>`.
+
+---
+
+## 10. Editing a kept transcript after its recording is destroyed
+
+**Answer in one line: the viewer still OFFERS editing, but every save is refused by the engine. A kept transcript cannot be edited into a new version once its recording is destroyed.**
+
+**1. Is editing offered?** Yes. None of the editing controls is inside the `media ?` branch or gated on the recording:
+- Timed transcript: each segment has a button `Edit` (aria-label "Edit segment at {time}"), drawn for every segment, off only while a save runs (TranscriptViewer.tsx:929-930). The list is drawn on `!locked && transcript?.timed` (line 869). Only the "Follow playback" box (line 856, `&& media`) and the clickable segment time (a plain, non-button time without media) depend on the recording.
+- Untimed transcript: button "Edit text" (line 844), then a "Text of this version" box.
+- Once something is changed: buttons "Save edits as a new version" and "Discard edits", and the words "Edits not saved yet." (lines 790-799). "Save edits as a new version" is off only while saving.
+- I found no speaker-name or mark controls in the viewer (searched for "speaker"); the only editing is segment text or whole text.
+- While viewing a version, the unchanged segments keep their machine flags ("Flagged for review: …") as before.
+
+**2. What a save sends and what happens.**
+- Client: `api.save` = `POST /projects/{id}/sources/{sid}/transcripts` with `{ format: "vtt"|"txt", text, basedOn }` (UI/api/transcripts.ts:55; TranscriptViewer.tsx:503-507). Service route: SVC/routes/sources.ts:518-532, which calls `addTranscriptVersion`.
+- Engine (LIB/transcript-segments.ts:376-456): with `basedOn`, the new version's `derivation.parents` are copied from the edited version's own parents (line 390). A machine transcript's parents are `[media.id]`, the recording (LIB/transcript-store.ts:53). A human edit inherits the same list. So the parent is the destroyed recording.
+- `repo.addDerivedAsset` (LIB/repo/assets.ts:100-108) checks every parent: if it is missing or has status "destroyed" it throws, with the comment "Nothing may be derived again from destroyed raw data (R92 I4)": `DestroyedParentError` for a destroyed one (LIB/repo/errors.ts:198-202), `MissingParentError` for a gone one. Nothing is written.
+- The service maps both to 409 CONFLICT "The file this would be made from is no longer there." (SVC/errors.ts:186).
+- Exception, not the normal case: a transcript version whose `parents` list is empty would use itself as parent (transcript-segments.ts:390) and not be refused. Machine transcripts always carry the recording, so I did not find that case in normal use.
+- **On screen after pressing save:** a red alert `Your edits were not saved and are still here. Something changed in the meantime. The file this would be made from is no longer there.` (TranscriptViewer.tsx:522; the lead "Something changed in the meantime." comes from UI/api/library.ts:490, CONFLICT, then the service message). The edits stay in the boxes; "Save edits as a new version" can be pressed again with the same result. No notice "Saved as a new version" appears.
+
+**3. Other actions on a kept transcript that write something (one line each).**
+- Export of the transcript: NOT DETERMINED. The viewer has no export button (searched "export" in TranscriptViewer.tsx: only the module's own exports). I did not trace the project export screens.
+- Quoting or annotating a passage: not offered in the viewer (no quote, note or code control found there). NOT DETERMINED for other screens; I found no screen in `packages/ui/src/screens` named for quotes, notes or coding.
+- Translation: no translation screen or button exists in `packages/ui/src` (only a governance processing line, governanceModel.ts:28); not offered.
+- "Re-transcribe": not drawn without the recording (Section 4); on a stale screen it is refused 400 "This source has no video or audio file to transcribe."
+
+Not traced: that `basedOn` always names a version with the recording as parent for every kind of transcript in older libraries (NOT DETERMINED for transcripts made by older versions of the app).
