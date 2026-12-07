@@ -129,6 +129,8 @@ export * from "./index/index.js";
 
 export {
   JOB_OPS,
+  DestructionInProgressError,
+  JobEndedByDestructionError,
   JobInterruptedError,
   WorkerClient,
   cancelPendingJob,
