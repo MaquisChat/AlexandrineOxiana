@@ -301,6 +301,50 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
     expect(await plainFiles()).toEqual([]);
   });
 
+  it("D2b (R928 second look S-1, probe PR11). a lock while the unpacking is in flight: at the dry scan's end the empty file that already holds the place is left as it is, not held a second time, so no late write can land in it", async () => {
+    const p = await encrypted();
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "b.zip"), buildZip([{ name: "notes.pdf", data: await markedPdf() }]));
+    // As D2: the unpacking of b.zip is held before it writes its first entry (its room check on the dry folder).
+    const inFlight = gate();
+    const letGo = gate();
+    let held = false;
+    bulkSpaceSeams.freeSpace = async (dir) => {
+      if (!held && basename(dir).startsWith("batch-dry-")) {
+        held = true;
+        inFlight.open();
+        await letGo.opened;
+      }
+      return Number.MAX_SAFE_INTEGER;
+    };
+    const dry = bulk.dryRun(p.id, folderAdapter(src));
+    dry.catch(() => {});
+    await inFlight.opened;
+    const [name] = await dryDirs();
+    await repo.lockProject(p.id);
+    expect(await placeOf(name!)).toBe("held");
+    // As P2: from here on, the held place removed again (its empty file) lets the extraction's `mkdir -p` and its write
+    // land before the empty file is written again (the thread pool's gap), simulated here.
+    let landed = false;
+    syncHooks.afterRmSync = (path) => {
+      if (landed || basename(path) !== name) return;
+      landed = true;
+      mkdirSync(join(path, "zip-9"), { recursive: true });
+      writeFileSync(join(path, "zip-9", "notes.pdf"), `late ${MARK}`);
+    };
+    await expectLocked(dry);
+    syncHooks.afterRmSync = undefined; // (the release's own removal below is not such a gap)
+    expect(landed).toBe(false);
+    expect(await placeOf(name!)).toBe("held");
+    expect(await plainFiles()).toEqual([]);
+    const released = new Promise<string>((res) => (releaseSeam.on = res));
+    letGo.open();
+    expect(basename(await released)).toBe(name);
+    expect(await placeOf(name!)).toBe("none");
+    expect(await plainFiles()).toEqual([]);
+  });
+
   it("D3. a lock during the policy step: the scan is never asked; nothing made or held", async () => {
     const p = await encrypted();
     const govPath = join(lib.root, p.folder, "governance.yaml");
@@ -508,6 +552,71 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
     expect(place).toBe("held");
     expect(await dryDirs()).toEqual([]);
     expect(heldTemp.has(name!)).toBe(false);
+  });
+
+  it("Q4b (R928 fix rulings Part 4, Q4, the dry scan). an unpacking given up is still in flight and a lock lands during the dry scan's own last removal: after the answer the place is the empty file, and it is released when the unpacking answers", async () => {
+    const p = await encrypted();
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "b.zip"), buildZip([{ name: "notes.pdf", data: await markedPdf() }]));
+    const inFlight = gate();
+    const unpackGo = gate();
+    let heldUnpack = false;
+    bulkSpaceSeams.freeSpace = async (dir) => {
+      if (!heldUnpack && basename(dir).startsWith("batch-dry-")) {
+        heldUnpack = true;
+        inFlight.open();
+        await unpackGo.opened;
+      }
+      return Number.MAX_SAFE_INTEGER;
+    };
+    // An adapter over the folder adapter that gives up its own scan while b.zip is being unpacked, then ends: the dry
+    // scan reaches its end with that unpacking still in flight.
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr831-q4b.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        const own = new AbortController();
+        const inner = folderAdapter(src).scan(own.signal, ctx)[Symbol.asyncIterator]();
+        const first = inner.next();
+        await inFlight.opened;
+        own.abort();
+        await first.catch(() => undefined);
+      },
+    };
+    const atRm = gate();
+    const rmGo = gate();
+    let name: string | undefined;
+    fsHooks.beforeRm = async (path) => {
+      if (name !== undefined || !/[/\\]\.tmp[/\\]batch-dry-[^/\\]+$/u.test(path)) return;
+      name = basename(path);
+      atRm.open();
+      await rmGo.opened;
+    };
+    const late: string[] = [];
+    let locked = false;
+    fsHooks.afterMkdir = (path) => {
+      if (locked && name !== undefined && path.includes(name)) late.push(path);
+    };
+    const dry = bulk.dryRun(p.id, adapter);
+    dry.catch(() => {});
+    await atRm.opened;
+    locked = true;
+    await repo.lockProject(p.id);
+    rmGo.open();
+    await expectLocked(dry);
+    // The dry scan has ended; the unpacking given up has not answered: the place is the empty file, and held.
+    expect(heldTemp.has(name!)).toBe(true);
+    expect(await placeOf(name!)).toBe("held");
+    expect(await plainFiles()).toEqual([]);
+    const released = new Promise<string>((res) => (releaseSeam.on = res));
+    unpackGo.open();
+    expect(basename(await released)).toBe(name);
+    expect(late).toEqual([]);
+    expect(await placeOf(name!)).toBe("none");
+    expect(heldTemp.has(name!)).toBe(false);
+    expect(await dryDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
   });
 });
 
@@ -827,71 +936,6 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     expect(await placeOf(name!)).toBe("none");
     expect(heldTemp.has(name!)).toBe(false);
     expect(await runDirs()).toEqual([]);
-    expect(await plainFiles()).toEqual([]);
-  });
-
-  it("Q4b (R928 fix rulings Part 4, Q4, the dry scan). an unpacking given up is still in flight and a lock lands during the dry scan's own last removal: after the answer the place is the empty file, and it is released when the unpacking answers", async () => {
-    const p = await encrypted();
-    const src = join(tmp, "src");
-    await mkdir(src, { recursive: true });
-    await writeFile(join(src, "b.zip"), buildZip([{ name: "notes.pdf", data: await markedPdf() }]));
-    const inFlight = gate();
-    const unpackGo = gate();
-    let heldUnpack = false;
-    bulkSpaceSeams.freeSpace = async (dir) => {
-      if (!heldUnpack && basename(dir).startsWith("batch-dry-")) {
-        heldUnpack = true;
-        inFlight.open();
-        await unpackGo.opened;
-      }
-      return Number.MAX_SAFE_INTEGER;
-    };
-    // An adapter over the folder adapter that gives up its own scan while b.zip is being unpacked, then ends: the dry
-    // scan reaches its end with that unpacking still in flight.
-    const adapter: ImportSourceAdapter = {
-      kind: "zip",
-      location: "synthetic-fr831-q4b.zip",
-      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
-        const own = new AbortController();
-        const inner = folderAdapter(src).scan(own.signal, ctx)[Symbol.asyncIterator]();
-        const first = inner.next();
-        await inFlight.opened;
-        own.abort();
-        await first.catch(() => undefined);
-      },
-    };
-    const atRm = gate();
-    const rmGo = gate();
-    let name: string | undefined;
-    fsHooks.beforeRm = async (path) => {
-      if (name !== undefined || !/[/\\]\.tmp[/\\]batch-dry-[^/\\]+$/u.test(path)) return;
-      name = basename(path);
-      atRm.open();
-      await rmGo.opened;
-    };
-    const late: string[] = [];
-    let locked = false;
-    fsHooks.afterMkdir = (path) => {
-      if (locked && name !== undefined && path.includes(name)) late.push(path);
-    };
-    const dry = bulk.dryRun(p.id, adapter);
-    dry.catch(() => {});
-    await atRm.opened;
-    locked = true;
-    await repo.lockProject(p.id);
-    rmGo.open();
-    await expectLocked(dry);
-    // The dry scan has ended; the unpacking given up has not answered: the place is the empty file, and held.
-    expect(heldTemp.has(name!)).toBe(true);
-    expect(await placeOf(name!)).toBe("held");
-    expect(await plainFiles()).toEqual([]);
-    const released = new Promise<string>((res) => (releaseSeam.on = res));
-    unpackGo.open();
-    expect(basename(await released)).toBe(name);
-    expect(late).toEqual([]);
-    expect(await placeOf(name!)).toBe("none");
-    expect(heldTemp.has(name!)).toBe(false);
-    expect(await dryDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
   });
 });
