@@ -114,6 +114,7 @@ import { LOCATED_MEDIA, resolveItem, type Resolution } from "../resolve.js";
 import { BIB_DOUBTS } from "../bib-blocks.js";
 import { approvedFolders, rememberApprovedFolders } from "../approved-folders.js";
 import { serialStore, storeTurn } from "../project-queue.js";
+import { dropStoredCopies } from "../../stored-copies.js";
 import { findSidecars } from "../sidecar.js";
 import {
   BOOKKEEPING,
@@ -2196,6 +2197,8 @@ class Run {
         })),
         rule.hook,
       );
+      // FR-837 (R896 1b): the stored group's own files in the batch's work folder (Zotero Web downloads) go at once.
+      for (const [i, sf] of stored.entries()) await this.dropStored(sf, group[i]!.inputs);
       this.pending = this.pending.slice(flushLines);
       dedupe.dropPending(group.map((q) => q.placeholder));
       const needOcr: string[] = [];
@@ -2279,12 +2282,30 @@ class Run {
         await appendJournal(tx, this.projectRel, this.rec.dir, [...this.pending.slice(0, flush), entry]);
       },
     );
+    // FR-837 (R896 1a): the stored item's own files in the batch's work folder (an unpacked archive entry) go at once.
+    await this.dropStored(sf, inputs);
     this.pending = this.pending.slice(flush);
     this.createdIds.add(sf.source.id);
     dedupe.add(sf);
     this.startProxies(sf);
     if (this.rec.options.ocr && r.needsOcr && inputs.length) await this.ocr([sf.source.id]);
     return entry!;
+  }
+
+  /**
+   * FR-837 (R896 1): right after a store, the stored item's files that lie in this run's work folder are removed
+   * (overwritten when a destruction of what was stored is in progress); a file outside it (a folder batch's own, a linked
+   * one) is never touched. Never throws.
+   */
+  private async dropStored(sf: SourceFile, inputs: SourceInputFile[]): Promise<void> {
+    if (!this.workDir) return;
+    await dropStoredCopies({
+      root: repoLibrary(this.repo).root,
+      projectId: this.projectId,
+      work: this.workDir,
+      paths: inputs.map((f) => f.path),
+      assets: sf.assets.map((a) => ({ sourceId: sf.source.id, assetId: a.id })),
+    });
   }
 
   /**

@@ -94,6 +94,20 @@ function covers(d: Destruction, j: JobInputRef): boolean {
   return j.input !== undefined && d.paths.has(resolve(j.input));
 }
 
+/**
+ * FR-837 (R896 1e): whether a destruction is in progress in this project that covers any of these assets, or, when no
+ * asset is named, any destruction in progress in the project at all. Asked by work that has just stored a file, at the
+ * moment it removes its own working copy of it (overwritten when this holds, else unlinked).
+ */
+export function destroyingIn(root: string, projectId: string, assets?: ReadonlyArray<{ sourceId: string; assetId: string }>): boolean {
+  const r = resolve(root);
+  for (const d of destructions) {
+    if (d.root !== r || d.projectId !== projectId) continue;
+    if (!assets || assets.some((a) => d.assets.has(assetKey(a.sourceId, a.assetId)))) return true;
+  }
+  return false;
+}
+
 /** Whether a destruction in progress covers this input (a job on it does not start). */
 export function beingDestroyed(j: JobInputRef): boolean {
   for (const d of destructions) if (covers(d, j)) return true;
