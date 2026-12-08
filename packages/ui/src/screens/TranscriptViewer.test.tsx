@@ -1938,6 +1938,33 @@ describe("FR-862: Re-transcribe waits for the first read of the installed tools;
     expect(picker().value).toBe("medium");
   });
 
+  /** The screen with its first-read bound at `ms` (the test seam the screen's other first reads use). */
+  async function openWithin(tools: ToolsApi, ms: number) {
+    const svc = transcriptService();
+    server.use(...svc.handlers);
+    render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" tools={tools} firstReadMs={ms} />);
+    await screen.findByText("Hello and welcome.");
+    return svc;
+  }
+
+  it("R28 F5: a tools read that never answers holds the button only until the first-read bound; then it is enabled and the list shows medium", async () => {
+    await openWithin({ catalogue: () => new Promise(() => {}) } as unknown as ToolsApi, 1500);
+    expect(button().disabled).toBe(true);
+    await waitFor(() => expect(button().disabled).toBe(false), { timeout: 5000 });
+    expect(picker().value).toBe("medium");
+  });
+
+  it("R28 F5: a tools answer that comes after the bound still moves the list to the installed model and marks the others", async () => {
+    let answer!: (r: unknown) => void;
+    await openWithin({ catalogue: () => new Promise((r) => (answer = r)) } as unknown as ToolsApi, 1500);
+    await waitFor(() => expect(button().disabled).toBe(false), { timeout: 5000 });
+    expect(picker().value).toBe("medium");
+    await act(async () => answer({ tools: ["tiny", "medium"].map((m) => ({ id: `speech-${m}`, installed: m === "tiny", usable: m === "tiny" })) }));
+    expect(picker().value).toBe("tiny");
+    expect([...picker().options].find((o) => o.value === "medium")?.textContent).toMatch(/\(not installed\)/);
+    expect(button().disabled).toBe(false);
+  });
+
   it("when it is not known which models are installed, a move to tiny keeps the line", async () => {
     await openWith({ catalogue: () => Promise.reject(new Error("not reachable")) } as unknown as ToolsApi);
     await waitFor(() => expect(button().disabled).toBe(false));

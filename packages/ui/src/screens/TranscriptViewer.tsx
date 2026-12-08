@@ -176,7 +176,7 @@ export function TranscriptViewer(props: TranscriptViewerProps) {
 
 function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: TranscriptViewerProps) {
   /** FR-862: toolsPending while the first read of the installed tools has neither answered nor failed. */
-  const { installed: installedModels, pending: toolsPending } = useSpeechModelsRead(tools);
+  const { installed: installedModels, pending: toolsPending } = useSpeechModelsRead(tools, firstReadMs);
   const id = useId();
   const key = `${projectId}\u0000${sourceId}`;
   const keyRef = useRef(key);
