@@ -1965,6 +1965,48 @@ describe("FR-862: Re-transcribe waits for the first read of the installed tools;
     expect(button().disabled).toBe(false);
   });
 
+  /** A catalogue read that behaves like the real client: it rejects when its signal is aborted. */
+  const abortable = (): { tools: ToolsApi; answer: (r: unknown) => void; signals: AbortSignal[] } => {
+    let answer: (r: unknown) => void = () => {};
+    const signals: AbortSignal[] = [];
+    const tools = {
+      catalogue: (signal?: AbortSignal) =>
+        new Promise((resolve, reject) => {
+          answer = resolve;
+          if (signal) {
+            signals.push(signal);
+            signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          }
+        }),
+    } as unknown as ToolsApi;
+    return { tools, answer: (r) => answer(r), signals };
+  };
+
+  it("R28 C1: the bound does not cancel the tools request: with a read that rejects when aborted, the answer after the bound still moves the list", async () => {
+    const held = abortable();
+    await openWithin(held.tools, 1500);
+    await waitFor(() => expect(button().disabled).toBe(false), { timeout: 5000 });
+    expect(held.signals[0]?.aborted).toBe(false);
+    await act(async () => held.answer({ tools: ["tiny", "medium"].map((m) => ({ id: `speech-${m}`, installed: m === "tiny", usable: m === "tiny" })) }));
+    expect(picker().value).toBe("tiny");
+    expect([...picker().options].find((o) => o.value === "medium")?.textContent).toMatch(/\(not installed\)/);
+  });
+
+  it("R28 C2: leaving the screen before the bound clears every timer set for the bound", async () => {
+    const BOUND = 987654;
+    const set = vi.spyOn(globalThis, "setTimeout");
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    const held = abortable();
+    const svc = transcriptService();
+    server.use(...svc.handlers);
+    const view = render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" tools={held.tools} firstReadMs={BOUND} />);
+    await screen.findByText("Hello and welcome.");
+    const ids = set.mock.calls.flatMap((c, i) => (c[1] === BOUND ? [set.mock.results[i]!.value] : []));
+    expect(ids.length).toBeGreaterThan(0);
+    view.unmount();
+    for (const id of ids) expect(clear.mock.calls.some((c) => c[0] === id)).toBe(true);
+  });
+
   it("when it is not known which models are installed, a move to tiny keeps the line", async () => {
     await openWith({ catalogue: () => Promise.reject(new Error("not reachable")) } as unknown as ToolsApi);
     await waitFor(() => expect(button().disabled).toBe(false));
