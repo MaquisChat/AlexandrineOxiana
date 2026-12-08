@@ -90,6 +90,8 @@ const fsHooks = vi.hoisted(() => ({
   onMkdir: undefined as undefined | ((path: string) => void),
   /** FR-849 (Ruling R918 5): told of each realpath, lstat, stat, open and rm, with its path. */
   onCall: undefined as undefined | ((op: string, path: string) => void),
+  /** FR-849 (Ruling R920 3): a realpath of a path this matches fails (as EIO would); the matcher decides how often. */
+  realpathFails: undefined as undefined | ((path: string) => boolean),
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -109,7 +111,10 @@ vi.mock("node:fs/promises", async (orig) => {
       fsHooks.onCall?.(op, String(path));
       return (fn as (...a: unknown[]) => unknown)(path, ...rest);
     }) as T;
-  const realpath = told("realpath", real.realpath);
+  const realpath = told("realpath", (async (path: unknown, ...rest: unknown[]) => {
+    if (fsHooks.realpathFails?.(String(path))) throw Object.assign(new Error("EIO: i/o error, realpath"), { code: "EIO" });
+    return (real.realpath as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+  }) as typeof real.realpath);
   const lstat = told("lstat", real.lstat);
   const stat = told("stat", real.stat);
   const open = told("open", real.open);
@@ -182,6 +187,7 @@ afterEach(async () => {
   fsHooks.beforeRm = undefined;
   fsHooks.onMkdir = undefined;
   fsHooks.onCall = undefined;
+  fsHooks.realpathFails = undefined;
   shredSeams.failFor = undefined;
   retentionSeams.betweenPlanAndChange = undefined;
   secrets.restore();
@@ -1741,5 +1747,86 @@ describe("FR-849 (Ruling R919 2): the drop's own guards", () => {
     expect(r.state).toBe("finished");
     expect(r.counts.duplicates).toBe(1);
     expect(seen.afterEach[1]!.exists).toEqual({ "a.pdf": false, "b.pdf": false, "b-extra.pdf": false, "c.pdf": true });
+  });
+});
+
+// ---------- Ruling R920 (the second look at FR-849): a duplicate in a linked library; the fallback; a file already gone ----------
+
+describe("FR-849 (Ruling R920): the drop in a linked library, when the work folder's real path cannot be read, and past a file already gone", () => {
+  it("T1L (Ruling R920 2). as T1, the library reached through a symbolic link (the adapters hand the work folder's files in its spelled form): when the scan asks for c, b's unpacked file (the duplicate's own copy) is gone and c's is there", async () => {
+    await useLinkedLibrary();
+    const p = await project();
+    const a = await marked("Entry a", F849.a);
+    const seen = newSeen();
+    const r = await (await bulk.startBatch(p.id, archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen))).done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.duplicates).toBe(1);
+    expect(await sourcesWithBytes(p, a)).toBe(1);
+    // The files were handed over as spelled through the link, not by their real path.
+    expect(seen.paths.get("b.pdf")!.startsWith(lib.root)).toBe(true);
+    expect(seen.paths.get("b.pdf")!.startsWith(await realpath(lib.root))).toBe(false);
+    expect(seen.afterEach[1]!.exists).toEqual({ "a.pdf": false, "b.pdf": false, "c.pdf": true });
+  });
+
+  it("OWN3F (Ruling R920 3, the second look's SL-2). as OWN3, the realpath of the work folder failing once, when it is made: no realpath, lstat, stat, open or removal is made on the folder's own files after their group is stored; the batch finishes; the archive's entry is gone before the archive's folder is removed", async () => {
+    const p = await project();
+    const src = join(tmp, `own-${randomUUID()}`);
+    await mkdir(src, { recursive: true });
+    const own = [join(src, "a.pdf"), join(src, "b.pdf")];
+    await writeFile(own[0]!, await marked("Own a", "FR849-own-a-Fs3Kd9"));
+    await writeFile(own[1]!, await marked("Own b", "FR849-own-b-Lx6Tp4"));
+    await writeFile(join(src, "c.zip"), buildZip([{ name: "c.pdf", data: await marked("Entry c", F849.c) }]));
+    const watched = new Set([...own, ...(await Promise.all(own.map((f) => realpath(f))))]);
+    const isWork = (path: string) => /[/\\]\.tmp[/\\]batch-[^/\\]+$/u.test(path);
+    // Armed when the work folder is made; the next realpath of it (the one right after, in ensureWorkDir) fails.
+    let armed = false;
+    let failed = 0;
+    fsHooks.onMkdir = (path) => {
+      if (isWork(path) && failed === 0) armed = true;
+    };
+    fsHooks.realpathFails = (path) => {
+      if (!armed || !isWork(path)) return false;
+      armed = false;
+      failed++;
+      return true;
+    };
+    let stored = false;
+    const calls: string[] = [];
+    fsHooks.onCall = (op, path) => {
+      if (stored && watched.has(path)) calls.push(`${op} ${path}`);
+    };
+    hooks.afterGroup = () => {
+      stored = true;
+    };
+    let atArchiveEnd: string[] | undefined;
+    fsHooks.beforeRm = async (path) => {
+      if (/[/\\]\.tmp[/\\]batch-[^/\\]+[/\\]zip-\d+$/u.test(path)) atArchiveEnd = await walk(path);
+    };
+    const r = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+    expect(failed).toBe(1);
+    expect(r.state).toBe("finished");
+    expect(r.counts.created + r.counts.needsReview).toBe(3);
+    expect(stored).toBe(true);
+    expect(calls).toEqual([]);
+    expect(own.every((f) => existsSync(f))).toBe(true);
+    expect(atArchiveEnd).toEqual([]);
+    expect(await inTmp(F849.c)).toEqual([]);
+  });
+
+  it("MF1G (Ruling R920 4, the second look's SL-3). as MF1, b's first file already removed before b is yielded and its second file of no known type (so not stored): when the scan asks for c, b's second file is gone, and c's is there", async () => {
+    const p = await project();
+    const a = await marked("Entry a", F849.a);
+    const seen = newSeen();
+    const extra = { name: "b-extra.bin", bytes: oddBytes("FR849-entry-b-extra-odd-Wd7Lm3") };
+    const adapter = archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a, extra }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen, {
+      before: async (name) => {
+        if (name === "b.pdf") await rm(seen.paths.get("b.pdf")!);
+      },
+    });
+    const h = await bulk.startBatch(p.id, adapter);
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    expect((await linesOf(p, h.batchId)).get(entryKey("b.pdf"))).toBeDefined();
+    expect(seen.afterEach[1]!.exists).toEqual({ "a.pdf": false, "b.pdf": false, "b-extra.bin": false, "c.pdf": true });
   });
 });
