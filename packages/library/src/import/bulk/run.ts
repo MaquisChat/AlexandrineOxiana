@@ -149,7 +149,7 @@ import { BatchDedupe } from "./dedupe.js";
 import { applyMerge, missingFields, type MarkRecord, type MergeRecord } from "./merge.js";
 import { OUTSIDE_NOTE, OUTSIDE_REASON, OutsidePolicy, approvalHashes } from "./outside.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
-import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRealRoot, onFolderPath, realOrNearest } from "../../fs/inside-library.js";
+import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRealRoot, onFolderPath, realOrNearest, within } from "../../fs/inside-library.js";
 import { isClosed } from "../../library.js";
 import { reportLabel, writeBatchReport } from "./report.js";
 import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
@@ -870,6 +870,8 @@ class Run {
   /** FR-512: this run was stopped by a rules refusal. */
   private deniedByRules = false;
   private workDir: string | null = null;
+  /** FR-849 (R919 1): the work folder's real path, read once when it is made (the spelled one when it cannot be read). */
+  private workReal: string | null = null;
   /** File notes per item key (ScanItem.fileNotes), added to the item's journal line. */
   private fileNotes = new Map<string, string[]>();
   /** Files outside the adapter's roots need approval (R67); undefined when the adapter declares no roots. */
@@ -1014,6 +1016,7 @@ class Run {
     await fsp.rm(dir, { recursive: true, force: true });
     await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
+    this.workReal = await fsp.realpath(dir).catch(() => dir);
     this.workDir = dir;
     return dir;
   }
@@ -1229,6 +1232,8 @@ class Run {
           }
           if (this.passes(item.key)) {
             if (!passedBy.has(item.key)) done++; // counted already when the adapter passed it by (R426 a)
+            // FR-849 (R918): its line is in the journal; nothing of this run has read its files (a re-unpacked entry).
+            await this.dropItemCopies(item);
             continue;
           }
           if (this.cancelled) break;
@@ -1236,6 +1241,8 @@ class Run {
           this.feed.emit(progress(item.key));
           const entry = await this.item(item, dedupe, watchdog);
           if (entry) this.latest.set(entry.key, entry); // queued items are recorded when their group is stored
+          // FR-849 (R918): the item's outcome is final (whatever it is): its own files in the work folder go now.
+          if (entry) await this.dropItemCopies(item);
           done++;
           this.feed.emit(progress());
           if (this.pending.length >= 200) await this.checkpoint("running");
@@ -2098,9 +2105,15 @@ class Run {
     return { inputs: kept, fail: false };
   }
 
-  /** Stores go through the project's queue (R81 I4). */
-  private flush(): Promise<void> {
-    return serialStore(this.repo, this.projectId, () => this.flushInner());
+  /**
+   * Stores go through the project's queue (R81 I4). FR-849 (R918): once the store has returned, every item of the group
+   * has its final line (stored, a duplicate or merge at the recheck, failed at revalidation, or stored or failed one by
+   * one), so the group's own files in the work folder go, outside the store's turn. On a throw nothing is removed.
+   */
+  private async flush(): Promise<void> {
+    const queued = this.group;
+    await serialStore(this.repo, this.projectId, () => this.flushInner());
+    for (const q of queued) await this.dropItemCopies(q.item);
   }
 
   /** The project queue turn of this run's last store. */
@@ -2298,8 +2311,47 @@ class Run {
    * one) is never touched. Never throws.
    */
   private async dropStored(inputs: SourceInputFile[]): Promise<void> {
-    if (!this.workDir) return;
-    await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work: this.workDir, paths: inputs.map((f) => f.path) });
+    const work = this.workDir;
+    if (!work) return;
+    // FR-849 (R918 5): only a path inside the work folder by its spelling reaches a system call (never a person's file).
+    // R919 1: inside it as spelled, or inside its real path (the inputs are real paths; the library may be reached
+    // through a symbolic link).
+    const real = this.workReal ?? work;
+    const inWork = (p: string) => within(work, p) || within(real, p);
+    await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work, paths: inputs.map((f) => f.path).filter((p) => inWork(resolve(p))) });
+  }
+
+  /**
+   * FR-849 (R918): an item whose outcome is final, whatever it is (stored, a duplicate, refused, failed, unchanged,
+   * deleted here, passed by on a resume), has its own files in the run's work folder removed through FR-837's helper
+   * (overwritten when a destruction is in progress in the project). A file is skipped when its path does not lie in the
+   * work folder by its spelling (checked before any system call), when an abandoned read is still outstanding in its
+   * folder, when another item of the run owns it, or when the lock has taken the folder. Never throws (the item's files
+   * are read inside: an adapter's item whose files cannot be listed has already failed for that reason).
+   */
+  private async dropItemCopies(item: Pick<ScanItem, "files" | "key">): Promise<void> {
+    try {
+      const work = this.workDir;
+      if (!work || this.cutAtLock) return;
+      const workReal = this.workReal ?? work;
+      const key = item.key;
+      const paths: string[] = [];
+      for (const f of item.files) {
+        const p = resolve(f.path);
+        if (!within(work, p)) continue;
+        // R920 1: a given-up read registers the real path; its real spelling is worked out lexically (no call on `p`).
+        if (sourceFolderOutstanding(p) || sourceFolderOutstanding(join(workReal, relative(work, p)))) continue;
+        const real = await fsp.realpath(p).catch(() => null);
+        if (real === null) continue;
+        const owner = this.fileOwners.get(real);
+        if (owner !== undefined && owner !== key) continue;
+        paths.push(p);
+      }
+      if (!paths.length) return;
+      await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work, paths });
+    } catch {
+      // left to the archive's end or the run's cleanup, as before
+    }
   }
 
   /**
