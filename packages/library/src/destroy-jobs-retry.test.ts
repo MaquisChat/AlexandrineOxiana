@@ -265,6 +265,23 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     expect(retrySeams.held()).toEqual([]);
   });
 
+  it("M1. a lock after the library's close has begun (its drain is under way): the folder is removed when the lock has answered, nothing is left at the set-aside path, and the drain still ends", async () => {
+    retrySeams.delaysMs = [5_000, 5_000, 5_000, 5_000];
+    failing((path) => basename(path) === "a.txt");
+    const { aside, drains, stop } = await cutAndEnd({ "a.txt": "plain A", "b.txt": "plain B" });
+    expect(retrySeams.held()).toEqual([aside]);
+    expect(drains).toHaveLength(1);
+    // The close's drain begins (it marks the folder ended and waits), then the project is locked: no await between.
+    const draining = drains[0]!();
+    stop.abort();
+    const atLock = existsSync(aside);
+    await draining;
+    expect(atLock).toBe(false);
+    expect(existsSync(aside)).toBe(false);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+  });
+
   it("R9. no hold-up: with the real delays, endDestruction returns at once after a failure, and the owner's timer does not keep the process alive", async () => {
     retrySeams.delaysMs = undefined;
     failing((path) => basename(path) === "a.txt");

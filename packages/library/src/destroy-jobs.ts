@@ -412,10 +412,13 @@ async function removeBounded(e: LeftAside): Promise<void> {
   }
 }
 
-/** The project's lock (inside `lockProject`: its stop's abort runs this synchronously): the folder is removed now. Never throws. */
+/**
+ * The project's lock (inside `lockProject`: its stop's abort runs this synchronously): the folder is removed now, also
+ * when a close has already begun to end it (that close's wait and removal come later). Never throws.
+ */
 function endAtLock(e: LeftAside): void {
   try {
-    if (e.over) return;
+    if (e.settled) return;
     e.over = true;
     clearTimer(e);
   } catch {
