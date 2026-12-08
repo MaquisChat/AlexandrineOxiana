@@ -39,10 +39,11 @@ vi.mock("../../tmp-registry.js", async (orig) => {
   };
 });
 
-/** A pass-through `node:fs/promises` with seams before a removal, after a folder is made, and before a file is read. */
+/** A pass-through `node:fs/promises` with seams before a removal, before and after a folder is made, and before a file is read. */
 const fsHooks = vi.hoisted(() => ({
   beforeRm: undefined as undefined | ((path: string) => Promise<void>),
   afterMkdir: undefined as undefined | ((path: string) => void),
+  beforeMkdir: undefined as undefined | ((path: string) => void),
   beforeReadFile: undefined as undefined | ((path: string) => Promise<void>),
 }));
 vi.mock("node:fs/promises", async (orig) => {
@@ -52,6 +53,7 @@ vi.mock("node:fs/promises", async (orig) => {
     return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
   }) as typeof real.rm;
   const mkdir = (async (path: unknown, ...rest: unknown[]) => {
+    fsHooks.beforeMkdir?.(String(path));
     const out = await (real.mkdir as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
     fsHooks.afterMkdir?.(String(path));
     return out;
@@ -218,6 +220,7 @@ afterEach(async () => {
   releaseSeam.on = undefined;
   fsHooks.beforeRm = undefined;
   fsHooks.afterMkdir = undefined;
+  fsHooks.beforeMkdir = undefined;
   fsHooks.beforeReadFile = undefined;
   syncHooks.afterRmSync = undefined;
   delete bulkSpaceSeams.freeSpace;
@@ -671,6 +674,104 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     expect(isStaleWorkDir(name!)).toBe(true);
     expect(await runDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
+  });
+
+  it("P4c (R928 fix rulings Part 4, F-4). a lock during a SUSPENDED run's own last removal: nothing plain once lockProject has returned; after the run's end nothing lies at the path and its name is no longer held", async () => {
+    const p = await encrypted();
+    const reached = gate();
+    const go = gate();
+    let written = false;
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr825-p4c.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        const work = await ctx!.workDir();
+        await writeFile(join(work, "copy.bin"), `copy ${MARK}`);
+        written = true;
+        yield { key: "synthetic:p4c-a", files: [] };
+        reached.open();
+        await go.opened;
+        yield { key: "synthetic:p4c-b", files: [] };
+        yield { key: "synthetic:p4c-c", files: [] };
+      },
+    };
+    const atRm = gate();
+    const letGo = gate();
+    let name: string | undefined;
+    fsHooks.beforeRm = async (path) => {
+      if (!written || name !== undefined || !isRunDir(path)) return;
+      name = basename(path);
+      atRm.open();
+      await letGo.opened;
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    await reached.opened;
+    const suspended = h.suspend();
+    go.open();
+    await atRm.opened;
+    expect(await plainFiles()).toEqual([".tmp/batch-<id>/copy.bin"]);
+    const locking = repo.lockProject(p.id);
+    expect(await plainFiles()).toEqual([]);
+    await locking;
+    letGo.open();
+    const r = await suspended;
+    expect(r.state).toBe("paused");
+    expect(await plainFiles()).toEqual([]);
+    expect(await placeOf(name!)).toBe("none");
+    expect(heldTemp.has(name!)).toBe(false);
+  });
+
+  it("F6 (R928 fix rulings Part 4, F-6 / Q3, a probe kept). a lock between ensureWorkDir's removal and its mkdir: the mkdir fails under the lock's empty file and the batch stops on that error, not on the lock (today's behaviour)", async () => {
+    // TODAY'S BEHAVIOUR, pinned on purpose (Ruling R928 fix rulings Part 4, F-6 / Q3 (b)): the real run's ensureWorkDir does
+    // not turn a failed mkdir into the lock's reason (the dry scan's C.1.4b does), so the batch stops with the mkdir's own
+    // error (EEXIST) and its "stopped" note, not the lock's note. The coordinator lists this with FR-831; when that entry
+    // is mended, this test changes with it.
+    const p = await encrypted();
+    let name: string | undefined;
+    let locking: Promise<void> | undefined;
+    fsHooks.beforeMkdir = (path) => {
+      if (name !== undefined || !isRunDir(path)) return;
+      name = basename(path);
+      // The lock lands after ensureWorkDir's removal and before its mkdir: the listener writes the empty file there.
+      locking = repo.lockProject(p.id);
+    };
+    let call: unknown;
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr825-f6.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        // As the archive adapters: the work folder's refusal ends the scan.
+        await ctx!.workDir().catch((e: unknown) => {
+          call = e;
+          throw e;
+        });
+        yield { key: "synthetic:f6", files: [] };
+      },
+    };
+    const debug: string[] = [];
+    const withDebug = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle, debug: (n) => void debug.push(n) });
+    const h = await withDebug.startBatch(p.id, adapter);
+    const r = await h.done;
+    await locking;
+    expect(name).toMatch(/^batch-/u);
+    // The mkdir met the lock's empty file: its own error, not the lock's.
+    expect((call as { code?: string }).code).toBe("EEXIST");
+    expect((call as object).constructor.name).toBe("Error");
+    expect(r.state).toBe("failed");
+    expect(r.counts.items).toBe(0);
+    // The batch stopped on that error (its "stopped" note), not on the lock (whose note would come with ProjectLockedError).
+    const stopped = debug.filter((d) => d.startsWith("bulk import stopped:"));
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]).toContain("code=EEXIST");
+    expect(stopped[0]).not.toContain("ProjectLockedError");
+    // Nothing at the path, the name no longer held; the record could not be saved under the lock.
+    expect(await placeOf(name!)).toBe("none");
+    expect(heldTemp.has(name!)).toBe(false);
+    expect(await plainFiles()).toEqual([]);
+    await repo.unlockProject(p.id, "pw");
+    const rep = await bulk.batchReport(p.id, h.batchId);
+    expect(rep.state).toBe("interrupted");
+    expect(rep.notes).toEqual([]);
   });
 
   it("Q4a (R928 fix rulings Part 4, Q4). a cancel leaves an unpacking in flight and a lock lands during the run's own last removal: after the run's end the place is the empty file, and it is released when the unpacking answers", async () => {
