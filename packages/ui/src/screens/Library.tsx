@@ -409,6 +409,38 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   /** The work lines follow this screen's own event stream (R679 A2). */
   const feed = useEventFeed();
 
+  /** FR-852 (5): per transcription line, the number of the last event about it; and how many such events have come. */
+  const jobEvents = useRef(new Map<string, number>());
+  const jobEventCount = useRef(0);
+  /**
+   * FR-852 (5), FR-847 (4): the transcriptions the service holds as running or waiting seed the line (with the progress
+   * the service knows) and prune it (a transcription it no longer lists); a line an event spoke of meanwhile is left to
+   * the events. Read when the screen opens, right after a lock succeeds and when the event stream opens again; only
+   * transcriptions, never another kind of job.
+   */
+  const readTranscriptions = useCallback(() => {
+    const from = jobEventCount.current;
+    const touched = (key: string) => (jobEvents.current.get(key) ?? 0) > from;
+    api.runningTranscriptions().then(
+      (list) => {
+        const listed = new Map(list.map((t) => [`transcription:${t.jobId}`, t]));
+        setJobs((jobs) => {
+          const kept = jobs.filter((j) => !j.key.startsWith("transcription:") || listed.has(j.key) || touched(j.key));
+          const added = [...listed]
+            .filter(([key]) => !touched(key) && !kept.some((j) => j.key === key))
+            .map(([key, t]): Job => ({ key, label: JOB_LABELS.transcription!, done: Math.round(Math.min(1, Math.max(0, t.progress ?? 0)) * 100), total: 100 }));
+          return added.length || kept.length !== jobs.length ? [...kept, ...added] : jobs;
+        });
+      },
+      () => {
+        // no answer: the line goes on following the events
+      },
+    );
+  }, [api]);
+  const readTranscriptionsRef = useRef(readTranscriptions);
+  readTranscriptionsRef.current = readTranscriptions;
+  useEffect(() => readTranscriptions(), [readTranscriptions]);
+
   // ---- service events: library state, index progress, background jobs ----
   useEffect(() => {
     const ac = new AbortController();
@@ -421,7 +453,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       // read again (as FR-750's screens do). The first opening, with the first reads still out, reads nothing more.
       const onOpen = () => {
         feed.opened();
-        if (again) readAgainRef.current();
+        if (again) {
+          readAgainRef.current();
+          readTranscriptionsRef.current();
+        }
       };
       try {
         for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
@@ -466,6 +501,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             }
             else {
               const key = `${d.kind ?? "job"}:${d.jobId ?? ""}`;
+              if (d.kind === "transcription") jobEvents.current.set(key, ++jobEventCount.current);
               const finished = d.finished === true || d.done >= d.total;
               const job: Job = { key, label: JOB_LABELS[d.kind ?? ""] ?? "Working", done: d.done, total: d.total };
               setJobs((list) => (finished ? list.filter((j) => j.key !== key) : [...list.filter((j) => j.key !== key), job]));
@@ -890,6 +926,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                   try {
                     await api.projects.lock(project.id);
                     markLocked(project.id);
+                    readTranscriptions();
                   } finally {
                     locking.current = false;
                   }
