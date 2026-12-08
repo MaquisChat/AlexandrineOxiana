@@ -381,3 +381,74 @@ def test_unfetched_finished_jobs_expire(worker, tmp_path, monkeypatch):
     time.sleep(0.01)
     worker.submit("capture.download", "https://www.youtube.com/watch?v=abc123", str(tmp_path / "d"), {"tool": "yt-dlp"})
     assert job_id not in worker.server.manager.jobs
+
+
+# ---------- FR-825 point 4: `returnText` (the transcript handed over in the job's result) ----------
+
+
+def test_transcription_return_text_must_be_a_boolean(worker, tmp_path):
+    for bad in ("yes", 1, None, ["true"]):
+        status, body = worker.request("POST", "/jobs", {"type": "audio.transcribe", "input": str(tmp_path / "a.wav"), "output": str(tmp_path / "t"), "params": {"returnText": bad}})
+        assert status == 400, bad
+        assert body["error"]["code"] == "INVALID_REQUEST"
+    status, _ = worker.request("POST", "/jobs", {"type": "audio.transcribe", "input": str(tmp_path / "a.wav"), "output": str(tmp_path / "t"), "params": {"returnText": True}})
+    assert status == 202
+
+
+def test_return_text_travels_in_the_done_answer_and_is_forgotten_there(worker, tmp_path, monkeypatch):
+    from ao_worker import app
+
+    texts = {"segments.json": '[{"text": "x"}]', "transcript.vtt": "WEBVTT\n\nx\n"}
+
+    def stand_in(job, ctx):
+        assert job.params.get("returnText") is True
+        return {"output": job.output, "meta": {"model": "tiny"}, "texts": dict(texts)}
+
+    monkeypatch.setitem(app.HANDLERS, "audio.transcribe", stand_in)
+    job_id = worker.submit("audio.transcribe", str(tmp_path / "a.wav"), str(tmp_path / "t"), {"returnText": True})
+    body = worker.wait(job_id, 15)
+    assert body["status"] == "done"
+    assert body["result"]["texts"] == texts
+    status, _ = worker.request("GET", f"/jobs/{job_id}")
+    assert status == 404
+
+
+def test_return_text_leaves_no_word_in_the_log_or_on_disk(worker, tmp_path, monkeypatch, caplog):
+    """R-1: a transcription asked to return its text: the worker's log (every logger of the worker, at DEBUG) and every
+    file under the job's folders hold no word of the transcript; the words travel only in the done answer."""
+    from types import SimpleNamespace
+
+    import faster_whisper
+    import numpy as np
+
+    from ao_worker import transcribe
+
+    words = "FR825-worker-words-Qp4Zr8"
+
+    class Model:
+        def transcribe(self, audio, **_kw):
+            segs = [SimpleNamespace(start=0.0, end=5.0, text=f"{words} one", avg_logprob=-0.2, no_speech_prob=0.01, compression_ratio=1.2, words=None),
+                    SimpleNamespace(start=5.0, end=10.0, text=f"{words} two", avg_logprob=-0.2, no_speech_prob=0.01, compression_ratio=1.2, words=None)]
+            return iter(segs), SimpleNamespace(language="en")
+
+        def detect_language(self, _speech):
+            return "en", 0.99, []
+
+    audio = np.zeros(10 * transcribe.SAMPLE_RATE, dtype=np.float32)
+    monkeypatch.setattr(faster_whisper, "decode_audio", lambda _p, sampling_rate: audio)
+    monkeypatch.setattr(transcribe, "speech_regions", lambda a: [(0.0, len(a) / transcribe.SAMPLE_RATE)])
+    monkeypatch.setattr(transcribe, "_load_model", lambda name, compute_type: Model())
+    caplog.set_level(logging.DEBUG, logger="ao_worker")
+    src = tmp_path / "job" / "in" / "talk.wav"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(b"RIFF")
+    out = tmp_path / "job" / "out"
+    job = worker.run("audio.transcribe", str(src), str(out), {"model": "tiny", "returnText": True}, timeout=30)
+    assert job["status"] == "done", job
+    assert words in job["result"]["texts"]["transcript.vtt"]
+    assert words in job["result"]["texts"]["segments.json"]
+    assert caplog.records  # the job was logged ...
+    assert words not in caplog.text  # ... with no word of the transcript
+    on_disk = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert all(words.encode() not in p.read_bytes() for p in on_disk), on_disk
+    assert not out.exists()

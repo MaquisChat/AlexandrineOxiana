@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { verifyChain, type Project, type SourceFile } from "@ao/core";
+import { newId, verifyChain, type Project, type SourceFile } from "@ao/core";
 import { backupProject, listBackups, restoreBackup } from "./export/backup.js";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "./export/test-kit.js";
 import { SimulatedCrash, seams } from "./repo/testing.js";
@@ -11,7 +11,7 @@ import { findSourceBy, indexSource, openIndex } from "./index/db.js";
 import { shredSeams } from "./fs/shred.js";
 import { backupSeams } from "./export/backup.js";
 import { DESTRUCTION_NOTICE, destroyRaw, readDestruction, resumeDestruction, retentionDue } from "./retention.js";
-import { setProjectTimeZone } from "./repo/repo.js";
+import { editPendingProxies, setProjectTimeZone } from "./repo/repo.js";
 
 let kit: Kit;
 beforeEach(async () => {
@@ -473,5 +473,32 @@ describe("R94", () => {
     expect(existsSync(abs(back.assets[0]!.path))).toBe(false);
     const manifest = JSON.parse(await readFile(join(kit.lib.root, restored.folder, "manifest.json"), "utf8"));
     expect(manifest.sources[0].files).not.toContain(back.assets[0]!.path);
+  });
+});
+
+describe("FR-832's test gap (design FR837R892 G3): a destruction's pending viewing copies", () => {
+  it("only the destroyed file's pending viewing copy goes; when none is left the list itself goes", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const a = await scratchFile(kit, "photo-a.jpg", "RAW photo A");
+    const b = await scratchFile(kit, "photo-b.jpg", "RAW photo B");
+    const sf = await addSource(kit, p, {
+      type: "interview",
+      title: "Two photos",
+      identifiable: true,
+      files: [
+        { path: a, role: "original", handling: "copy" },
+        { path: b, role: "original", handling: "copy" },
+      ],
+    });
+    const [A, B] = sf.assets;
+    const entry = (assetId: string) => ({ id: newId(), type: "image.proxy" as const, assetId, location: "keep" as const, queuedAt: "2026-11-10T09:30:00.000Z" });
+    const forA = entry(A!.id);
+    const forB = entry(B!.id);
+    await editPendingProxies(kit.repo, p.id, sf.source.id, () => [forA, forB]);
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    await destroyRaw(kit.repo, p.id, [A!.id], "tester");
+    expect((await kit.repo.getSource(p.id, sf.source.id)).pendingProxies).toEqual([forB]);
+    await destroyRaw(kit.repo, p.id, [B!.id], "tester");
+    expect(Object.keys(await kit.repo.getSource(p.id, sf.source.id))).not.toContain("pendingProxies");
   });
 });

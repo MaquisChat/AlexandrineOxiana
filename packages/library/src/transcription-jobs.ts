@@ -17,6 +17,7 @@ import type { Asset, SourceFile } from "@ao/core";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { NoMediaError } from "./capture/link-capture.js";
 import { readJobJournal, type JobRecord } from "./job-journal.js";
+import type { IndexDb } from "./index/db.js";
 import { NotFoundError } from "./repo/errors.js";
 import { beingDestroyed } from "./destroy-jobs.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
@@ -89,7 +90,12 @@ export async function transcriptionJob(
  * recording was destroyed: that record is first ended here as cancelled (FR-834, R894 2), so the
  * rerun's claim finds it ended and nothing runs.
  */
-export async function transcriptionRerun(repo: Repo, rec: JobRecord, onStored?: (s: StoredTranscript) => void): Promise<ResumeExtras | undefined> {
+export async function transcriptionRerun(
+  repo: Repo,
+  rec: JobRecord,
+  onStored?: (s: StoredTranscript) => void,
+  index?: { readonly db: IndexDb },
+): Promise<ResumeExtras | undefined> {
   if (rec.kind !== TRANSCRIBE_KIND || !rec.about?.sourceId || !rec.job) return undefined;
   const sourceId = rec.about.sourceId;
   // Only a source that is really gone ends the rerun (the caller cancels it); any other failure to
@@ -104,7 +110,7 @@ export async function transcriptionRerun(repo: Repo, rec: JobRecord, onStored?: 
   // its record is ended here (cancelled, as a job its destruction ended), and nothing is prepared or run; the rerun's
   // claim of the record then finds it ended. The fallback below stays for a record that names no recording of the source.
   if (named?.status === "destroyed") {
-    await cancelPendingJob(repo, rec.projectId, rec.id);
+    await cancelPendingJob(repo, rec.projectId, rec.id, index); // FR-838 (3): its jobs row too
     return undefined;
   }
   const media = (named && named.status !== "destroyed" ? named : undefined) ?? (sf ? recordingOf(sf) : undefined);

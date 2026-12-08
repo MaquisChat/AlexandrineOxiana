@@ -4,7 +4,7 @@ import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { LOOKUP_WAITING_TEXT, attachClosedSentence } from "@ao/shared";
-import { CURRENT_RW, libraryHandlers, PROJECTS, server, SOURCES, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
+import { CURRENT_RW, hang, libraryHandlers, PROJECTS, server, SOURCES, sseAttempts, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
 import { Library } from "./Library";
 
@@ -1099,5 +1099,398 @@ describe("FR-795: Lock project while the library's folder is gone", () => {
     // A plain project is not touched.
     expect(within(nav).getByRole("button", { name: /Dissertation/ }).textContent).not.toMatch(/Locked/);
     expect(svc.seen.locks).toBe(0);
+  });
+});
+
+/**
+ * FR-852 (5), FR-847 (4): the line "Transcribing recordings n/100" is also seeded and pruned from the service's list of
+ * the transcriptions running or waiting (GET /jobs, `transcriptions`), read when the screen opens, right after a lock
+ * succeeds and when the event stream opens again. Only transcriptions: nothing else the service lists adds a line.
+ */
+describe("FR-852: the transcription line is read from the service", () => {
+  const STATE = { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: {} };
+  const running = (jobId: string, projectId: string, progress?: number) => ({ jobId, projectId, status: progress === undefined ? "queued" : "running", ...(progress !== undefined ? { progress } : {}) });
+  const jobsAnswer = (transcriptions: unknown[], more: Record<string, unknown> = {}) => ({ workerReady: true, imports: [], proxyFailures: [], ocrFailures: [], transcriptions, ...more });
+
+  it("shows on open when the service lists a run and no event has come; a waiting one shows at 0", async () => {
+    server.use(http.get(url("/jobs"), () => HttpResponse.json(jobsAnswer([running("j1", "p1", 0.4), running("j2", "p1")]))), ...libraryHandlers());
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 40\/100/)).toBeTruthy();
+    expect(screen.getByText(/Transcribing recordings 0\/100/)).toBeTruthy();
+  });
+
+  it("goes at once after a successful lock, read again from the service", async () => {
+    let reads = 0;
+    let locked = false;
+    server.use(
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer(locked ? [] : [running("j1", "p2", 0.05)]));
+      }),
+      http.post(url("/projects/:id/unlock"), () => HttpResponse.json({ unlocked: true })),
+      http.post(url("/projects/:id/lock"), () => {
+        locked = true;
+        return HttpResponse.json({ unlocked: false });
+      }),
+      ...libraryHandlers(),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    await user.type(await screen.findByLabelText("Passphrase or recovery code"), "pw");
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    const lock = await screen.findByRole("button", { name: "Lock project" });
+    expect(screen.getByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    const atLock = reads;
+    await user.click(lock);
+    expect(await screen.findByLabelText("Passphrase or recovery code")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText(/Transcribing recordings/)).toBeNull());
+    expect(reads).toBe(atLock + 1);
+  });
+
+  it("an event still updates the number after the service's answer", async () => {
+    let answered: () => void = () => {};
+    const served = new Promise<void>((r) => (answered = r));
+    const enc = new TextEncoder();
+    const frame = (type: string, data: unknown) => enc.encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    server.use(
+      http.get(url("/jobs"), () => {
+        setTimeout(answered, 50);
+        return HttpResponse.json(jobsAnswer([running("j1", "p1", 0.4)]));
+      }),
+      http.get(url("/events"), () => {
+        const stream = new ReadableStream<Uint8Array>({
+          async start(c) {
+            c.enqueue(frame("library.state", STATE));
+            await served;
+            c.enqueue(frame("job.progress", { kind: "transcription", jobId: "j1", projectId: "p1", done: 60, total: 100, finished: false }));
+          },
+        });
+        return new HttpResponse(stream, { headers: { "content-type": "text/event-stream" } });
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 40\/100/)).toBeTruthy();
+    expect(await screen.findByText(/Transcribing recordings 60\/100/)).toBeTruthy();
+    expect(screen.queryByText(/Transcribing recordings 40\/100/)).toBeNull();
+  });
+
+  it("is read again when the event stream opens again: a run listed then shows, one no longer listed goes", async () => {
+    let answer: unknown[] = [running("j1", "p1", 0.3)];
+    const ev = sseAttempts(() => [{ type: "library.state", data: STATE }]);
+    server.use(ev.handler, http.get(url("/jobs"), () => HttpResponse.json(jobsAnswer(answer))), ...libraryHandlers());
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 30\/100/)).toBeTruthy();
+    answer = [running("j2", "p1", 0.7)];
+    ev.drop();
+    expect(await screen.findByText(/Transcribing recordings 70\/100/, {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/Transcribing recordings 30\/100/)).toBeNull();
+  });
+
+  it("a text recognition, viewing copy or import the service reports adds no line", async () => {
+    server.use(
+      http.get(url("/jobs"), () =>
+        HttpResponse.json(
+          jobsAnswer([], {
+            imports: [{ batchId: "b1", projectId: "p1" }],
+            proxyFailures: [{ sourceId: "s1", assetId: "a1", type: "video.proxy", code: "TOOL_NOT_INSTALLED", tool: "ffmpeg" }],
+            ocrFailures: [{ sourceId: "s1", assetId: "a2", code: "TOOL_NOT_INSTALLED", tool: "ocr" }],
+          }),
+        ),
+      ),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    });
+    const indicator = screen.getByRole("status", { name: "Background jobs" });
+    expect(indicator.textContent).toBe("");
+    expect(screen.queryByText(/Recognising text|Making viewing copies|Importing \d/)).toBeNull();
+  });
+
+  /** Unlocks "Clinic interviews" (p2) through the screen and locks it again; resolves once the lock's read has been sent. */
+  async function unlockAndLock(reads: () => number) {
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    await user.type(await screen.findByLabelText("Passphrase or recovery code"), "pw");
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    const lock = await screen.findByRole("button", { name: "Lock project" });
+    const atLock = reads();
+    await user.click(lock);
+    expect(await screen.findByLabelText("Passphrase or recovery code")).toBeTruthy();
+    await waitFor(() => expect(reads()).toBe(atLock + 1));
+  }
+  const settle = () =>
+    act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 20));
+    });
+  const lockHandlers = () => [
+    http.post(url("/projects/:id/unlock"), () => HttpResponse.json({ unlocked: true })),
+    http.post(url("/projects/:id/lock"), () => HttpResponse.json({ unlocked: false })),
+  ];
+
+  it("a line made by an event goes after a successful lock when the service no longer lists the run (R28 finding 1)", async () => {
+    let reads = 0;
+    const ev = sseAttempts(() => [
+      { type: "library.state", data: STATE },
+      { type: "job.progress", data: { kind: "transcription", jobId: "j1", projectId: "p2", done: 5, total: 100, finished: false } },
+    ]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      ...lockHandlers(),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    expect(screen.getByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    await unlockAndLock(() => reads);
+    await waitFor(() => expect(screen.queryByText(/Transcribing recordings/)).toBeNull());
+  });
+
+  it("an earlier read that answers after the lock's read brings no line back (R28 finding 2)", async () => {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    server.use(
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([running("j1", "p2", 0.05)]));
+        }
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      ...lockHandlers(),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await unlockAndLock(() => reads);
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+  });
+
+  it("a read that answers [] leaves a line of another kind made by an event (R28 finding 5)", async () => {
+    let reads = 0;
+    const ev = sseAttempts((n) =>
+      n === 1
+        ? [
+            { type: "library.state", data: STATE },
+            { type: "job.progress", data: { kind: "ocr", jobId: "o1", projectId: "p1", done: 3, total: 10, finished: false } },
+            { type: "job.progress", data: { kind: "transcription", jobId: "j9", projectId: "p1", done: 20, total: 100, finished: false } },
+          ]
+        : [{ type: "library.state", data: STATE }],
+    );
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Recognising text 3\/10/)).toBeTruthy();
+    expect(await screen.findByText(/Transcribing recordings 20\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    ev.drop();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 5000 });
+    // the read on reconnect was applied: the transcription it no longer lists has gone
+    await waitFor(() => expect(screen.queryByText(/Transcribing recordings/)).toBeNull());
+    expect(screen.getByText(/Recognising text 3\/10/)).toBeTruthy();
+  });
+
+  it.each([
+    ["without transcriptions", { workerReady: true, imports: [], proxyFailures: [], ocrFailures: [] }, false],
+    ["with transcriptions as a string", { ...jobsAnswer([]), transcriptions: "j2" }, false],
+    ["with an entry that has no jobId", jobsAnswer([{ projectId: "p1", status: "running", progress: 0.5 }]), true],
+  ])("an answer %s adds no line and throws nothing (R28 finding 7)", async (_what, malformed, isList) => {
+    let reads = 0;
+    server.use(
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(malformed);
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("");
+    // R28 second rulings (C1): an answer without a list rejects ("not known"); a list keeps only entries with a jobId
+    if (isList) await expect(testApi().runningTranscriptions()).resolves.toEqual([]);
+    else await expect(testApi().runningTranscriptions()).rejects.toThrow();
+  });
+
+  /** The open read is held and lists a run of p1; the stream drops and the reconnect read is answered by `second`. */
+  async function heldOpenThenReconnect(second: () => Promise<Response> | Response) {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    const ev = sseAttempts(() => [{ type: "library.state", data: STATE }]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([running("j1", "p1", 0.4)]));
+        }
+        return second();
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    ev.drop();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 5000 });
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+  }
+
+  it("an older read's answer is used when the newer reconnect read fails (R28 second rulings, T-a1)", async () => {
+    await heldOpenThenReconnect(() => serviceError(500, "INTERNAL", "The service failed."));
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 40/100");
+  });
+
+  it("an older read's answer is used when the newer reconnect read never answers (R28 second rulings, T-a2)", async () => {
+    await heldOpenThenReconnect(async () => {
+      await hang();
+      return HttpResponse.error();
+    });
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 40/100");
+  });
+
+  it("an older read that answers [] after a newer read seeded the line leaves the line (R28 second rulings, T-b)", async () => {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    const ev = sseAttempts(() => [{ type: "library.state", data: STATE }]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([]));
+        }
+        return HttpResponse.json(jobsAnswer([running("j1", "p1", 0.4)]));
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    ev.drop();
+    expect(await screen.findByText(/Transcribing recordings 40\/100/, {}, { timeout: 5000 })).toBeTruthy();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 40/100");
+  });
+
+  it("a read sent before a lock brings no line back when the lock's own read fails (R28 second rulings, T-c)", async () => {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    server.use(
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([running("j1", "p2", 0.05)]));
+        }
+        return serviceError(500, "INTERNAL", "The service failed.");
+      }),
+      ...lockHandlers(),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await unlockAndLock(() => reads);
+    await settle();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+  });
+
+  it.each([
+    ["without transcriptions", { workerReady: true, imports: [], proxyFailures: [], ocrFailures: [] }],
+    ["with transcriptions as a string", { ...jobsAnswer([]), transcriptions: "j2" }],
+  ])("an answer %s leaves a line made by an event and adds none (R28 second rulings, T-d1)", async (_what, malformed) => {
+    let reads = 0;
+    const ev = sseAttempts((n) =>
+      n === 1
+        ? [
+            { type: "library.state", data: STATE },
+            { type: "job.progress", data: { kind: "transcription", jobId: "j9", projectId: "p1", done: 20, total: 100, finished: false } },
+          ]
+        : [{ type: "library.state", data: STATE }],
+    );
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(malformed);
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 20\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    ev.drop();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 5000 });
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 20/100");
+  });
+
+  it("an entry without a jobId is left out and the good entry's line shows (R28 second rulings, T-d2)", async () => {
+    let reads = 0;
+    server.use(
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([{ projectId: "p1", status: "running", progress: 0.5 }, running("j1", "p1", 0.3)]));
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 30\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 30/100");
   });
 });

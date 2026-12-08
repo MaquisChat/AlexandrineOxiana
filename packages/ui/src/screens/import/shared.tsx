@@ -72,7 +72,8 @@ export function errorText(err: unknown): string {
   if (err instanceof ApiClientError) {
     const message = messageOf(err);
     // FR-795 (R776): a LIBRARY_OFFLINE with a message (the folder gone, S6; "No library is open.") is said in it alone.
-    const lead = unavailableInOwnWords(err) || (err.code === "LIBRARY_OFFLINE" && message) ? undefined : CODE_TEXT[err.code];
+    // FR-847: a POLICY_DENIED with the service's own sentence is said in it (and its reason) alone: the lead says the same thing.
+    const lead = unavailableInOwnWords(err) || ((err.code === "LIBRARY_OFFLINE" || err.code === "POLICY_DENIED") && message) ? undefined : CODE_TEXT[err.code];
     const reason = reasonForPeople(err);
     const parts = [lead, message === lead ? undefined : message, reason ? `(${reason})` : undefined];
     return parts.filter(Boolean).join(" ");

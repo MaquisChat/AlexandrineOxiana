@@ -1,6 +1,7 @@
 /**
  * Names of `<Library>/.tmp` work folders in use by this process (`capture-<id>`, `worker-<id>`,
- * `batch-<id>`, `find-<id>`). Sweeps (repository open, worker client resume) remove other such folders as leftovers.
+ * `batch-<id>`, `batch-dry-<id>`, `find-<id>`). Sweeps (repository open, worker client resume) remove other such folders
+ * as leftovers.
  */
 import { lstatSync, rmSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -18,8 +19,9 @@ export const heldTemp = new Set<string>();
 
 /**
  * A work folder left by interrupted work, never resumed from: link captures (`capture-*`), worker
- * jobs (`worker-*`), Bulk Import's unpacked archives (`batch-*`; a resumed batch unpacks again) and free-copy
- * downloads (`find-*`; Find and acquire, F10: a download is never resumed). Never one in use, nor one whose place is held.
+ * jobs (`worker-*`), Bulk Import's unpacked archives (`batch-*`; a resumed batch unpacks again; `batch-dry-*` is the
+ * dry scan's folder, whose place a lock holds as it holds a run's, FR-831) and free-copy downloads (`find-*`; Find and
+ * acquire, F10: a download is never resumed). Never one in use, nor one whose place is held.
  */
 export function isStaleWorkDir(name: string): boolean {
   return (name.startsWith("capture-") || name.startsWith("worker-") || name.startsWith("batch-") || name.startsWith("find-")) && !activeTemp.has(name) && !heldTemp.has(name);

@@ -153,6 +153,14 @@ export interface LibraryState {
   notices?: DeviceNotice[];
 }
 
+/** FR-852 (5): a transcription the service holds as running or waiting (GET /jobs, `transcriptions`). */
+export interface RunningTranscription {
+  jobId: string;
+  projectId: string;
+  status: "queued" | "running";
+  progress?: number;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -448,6 +456,13 @@ export function libraryApi(client: ApiClient) {
        * let go by the stop is `cancelled` with no reason. `stopped: false` when the service knows no running attach by it.
        */
       stopAttach: (pid: string, attachId: string) => r<{ stopped: boolean }>("POST", `${proj(pid)}/attach/stop`, { body: { attachId } }),
+    },
+    /** FR-852 (5): the transcriptions the service holds as running or waiting, of unlocked projects (GET /jobs). */
+    runningTranscriptions: async () => {
+      const list = (await r<{ transcriptions?: unknown }>("GET", "/jobs")).transcriptions;
+      // R28 (second rulings, C1): an answer without a list is "not known", not "nothing runs": the call rejects
+      if (!Array.isArray(list)) throw new TypeError("transcriptions");
+      return list.filter((t): t is RunningTranscription => !!t && typeof (t as RunningTranscription).jobId === "string");
     },
     /** The project's whole review queue (Task 67): how many entries wait (only the total is asked for). */
     reviewQueue: {

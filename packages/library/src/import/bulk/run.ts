@@ -53,6 +53,7 @@
  * requires encryption at rest or that are encrypted. Files unpacked from archives are always copied.
  */
 import { randomBytes } from "node:crypto";
+import { lstatSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { libraryVersion } from "../../resources.js";
@@ -1017,6 +1018,12 @@ class Run {
     await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
     this.workReal = await fsp.realpath(dir).catch(() => dir);
+    // R928 Part 4 (design FR831-856 H point 3): a lock while the folder was being made may have removed the place before
+    // the folder landed in it: held again, and refused (as the dry scan's workDir, FR-831).
+    if (this.cutAtLock) {
+      holdPlace(dir);
+      throw new ProjectLockedError(this.projectId);
+    }
     this.workDir = dir;
     return dir;
   }
@@ -1045,12 +1052,44 @@ class Run {
     if (heldTemp.has(this.workName)) {
       // FR-825 (R852 7): a place the lock holds is released here only when no unpacking into it is still in flight;
       // else the one that answers last releases it (`removeLateUnpacking`). A folder made in it meanwhile (a run
-      // under the same name) is removed, and the place held again.
-      if (unpackingInFlight(this.workName)) holdPlace(dir);
-      else releasePlace(dir);
+      // under the same name) is removed, and the place held again. R928 Part 4 (design FR831-856 H point 2): only a
+      // folder; the empty file that holds the place is left as it is (removing and writing it again would open a gap in
+      // which a late `mkdir -p` lands).
+      if (unpackingInFlight(this.workName)) {
+        let folder = false;
+        try {
+          folder = lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
+        } catch {
+          // unreadable: left as it is
+        }
+        if (folder) holdPlace(dir);
+      } else releasePlace(dir);
       return;
     }
     if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  /**
+   * R928 fix rulings Part 4 (F-1; as the dry scan's end, design FR831-856 C.1.6d): called right after the lock listener
+   * is removed, once `cleanup` has returned. A lock during cleanup's own removal held the place, and that removal then
+   * took the empty file with it: the name is released here when no unpacking into it is in flight. (Q4) When one is in
+   * flight and no regular file lies at the path (nothing, or a folder), the place is held again, so that its late
+   * `mkdir -p` cannot land; an empty file that is there is left as it is.
+   */
+  private releaseAfterCleanup(): void {
+    if (!this.cutAtLock || !heldTemp.has(this.workName)) return;
+    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+    if (!unpackingInFlight(this.workName)) {
+      releasePlace(dir);
+      return;
+    }
+    let file = true;
+    try {
+      file = lstatSync(dir, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      // unreadable: left as it is
+    }
+    if (!file) holdPlace(dir);
   }
 
   private counts(): BatchCounts {
@@ -1323,11 +1362,14 @@ class Run {
       // FR-767: Bulk Import, the Zotero Web import, its resume and the Zotero sync alike: locked while a lookup of the
       // run was in the air, its late answer is not kept in memory.
       forgetSensitiveIfLocked(this.repo, this.deps.http, this.projectId);
-      this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
       await watchdog.close();
     }
+    // R928 Part 4 (design FR831-856 H point 4): the lock listener stays on until the work folder's last removal is done
+    // (here, and after the after-stop store and the clean-up below): a lock during them removes the folder at once.
     if (state === "paused" && this.suspending) {
       await this.cleanup();
+      this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
+      this.releaseAfterCleanup();
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
       this.feed.end();
@@ -1343,6 +1385,8 @@ class Run {
         // FR-701 (iv): the work folder goes only once the group in hand is stored: its items' files (a Zotero Web
         // download) are in it, and a scan that stopped the run (a full disk, a cancel) left them queued.
         await this.cleanup();
+        this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
+        this.releaseAfterCleanup();
       }
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
@@ -1415,9 +1459,12 @@ class Run {
    * FR-780 (R715): a read of a file given up at a stop, as the condition that stopped it — the project's lock
    * (ProjectLockedError), the library's closing or a suspend (a closing cut), the cancel (an AbortError); a copy given up
    * because ANOTHER project was locked: its folder did not answer (SourceFolderNotAnsweringError). FR-783 (R735 8): a
-   * copy the person stopped waiting for is the same condition, so the batch stops, resumable. Anything else as is.
+   * copy the person stopped waiting for is the same condition, so the batch stops, resumable. A wiped key is the
+   * project's lock. Anything else as is.
    */
   private stopCondition(err: unknown): unknown {
+    // FR-856 (R928 Q1): a key a lock wiped while a read decrypted (KeyWipedError) is this project's lock (R386 a).
+    if (isLockedRefusal(err) && !(err instanceof ProjectLockedError)) return new ProjectLockedError(this.projectId);
     if (!(err instanceof SourceAbandonedError)) return err;
     if (err.reason instanceof SourceWaitStoppedError) return new SourceFolderNotAnsweringError();
     if (err.reason instanceof ProjectLockedError && err.reason.projectId !== this.projectId) return new SourceFolderNotAnsweringError();
@@ -2107,8 +2154,9 @@ class Run {
 
   /**
    * Stores go through the project's queue (R81 I4). FR-849 (R918): once the store has returned, every item of the group
-   * has its final line (stored, a duplicate or merge at the recheck, failed at revalidation, or stored or failed one by
-   * one), so the group's own files in the work folder go, outside the store's turn. On a throw nothing is removed.
+   * has its final line (stored, a duplicate or merge at the recheck, failed at the recheck (FR-856), failed at
+   * revalidation, or stored or failed one by one), so the group's own files in the work folder go, outside the store's
+   * turn. On a throw nothing is removed.
    */
   private async flush(): Promise<void> {
     const queued = this.group;
@@ -2162,7 +2210,15 @@ class Run {
       const still: Queued[] = [];
       for (const q of queued) {
         dedupe.dropPending([q.placeholder]); // its own placeholder must not match itself
-        const e = await this.recheck(q, dedupe);
+        // FR-856 (R928): a merge decided here whose change is refused (or fails) fails this item alone, as the fallback
+        // loop below does; a stop of the batch is rethrown by `itemError` as it is (the rest of the group then leaves
+        // this run without a line, and a resume takes it up). A failed item's placeholder is not put back.
+        let e: JournalEntry | null;
+        try {
+          e = await this.recheck(q, dedupe);
+        } catch (caught) {
+          e = this.itemError(q.item, caught);
+        }
         if (e) this.latest.set(q.item.key, e);
         else {
           dedupe.addPending(q.placeholder, candidateKey(q.r, q.prep.shas));
@@ -3306,6 +3362,15 @@ export async function dryRun(
   const name = `batch-dry-${newId()}`;
   const dir = join(repoLibrary(repo).root, ".tmp", name);
   let made = false;
+  // FR-831 (R928; as FR-825's `Run.cleanupAtLock`): at the lock of an encrypted project, inside `lockProject` (its lock
+  // stop's abort runs this at once), the dry scan's work folder (unpacked archive entries, all plain) is removed and an
+  // empty file holds its place, so that an unpacking still in flight cannot make it again; nothing makes it afterwards.
+  let cutAtLock = false;
+  const atLock = (): void => {
+    cutAtLock = true;
+    activeTemp.delete(name);
+    holdPlace(dir);
+  };
   const seenSha = new Set<string>();
   const seenIds = new Set<string>();
   let linkedBytes = 0;
@@ -3319,12 +3384,27 @@ export async function dryRun(
     return h;
   };
   const ac = new AbortController();
+  lockStop.addEventListener("abort", atLock, { once: true });
   try {
+    // FR-831: locked while the policy was read (before the listener): the scan is never asked.
+    if (lockStop.aborted) throw locked();
     const scan = adapter.scan(AbortSignal.any([ac.signal, lockStop]), {
       workDir: async () => {
+        // FR-831: after the lock the place is held; nothing makes the folder again.
+        if (cutAtLock || lockStop.aborted) throw lockStop.reason;
         if (!made) {
           activeTemp.add(name);
-          await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+          try {
+            await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+          } catch (err) {
+            throw cutAtLock ? lockStop.reason : err;
+          }
+          // FR-831: a lock while the folder was being made may have removed the place before the folder landed in it:
+          // held again (no unpacking into this name can be in flight yet), and refused.
+          if (cutAtLock) {
+            holdPlace(dir);
+            throw lockStop.reason;
+          }
           made = true;
         }
         return dir;
@@ -3440,8 +3520,30 @@ export async function dryRun(
   } finally {
     // R729 N2: the name first, then the folder (as `Run.cleanup`).
     activeTemp.delete(name);
-    if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    // FR-831: the lock listener stays on through this removal: a lock during it removes the folder and holds its place
+    // at once.
+    if (!cutAtLock && made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    lockStop.removeEventListener("abort", atLock);
+    // FR-831: a place the lock holds is released here only when no unpacking into it is in flight; else the one that
+    // answers last releases it (`removeLateUnpacking`). A dry name is never used again, so an empty file that holds the
+    // place is not held a second time. R928 fix rulings Part 4 (Q4): a lock during the removal above held the place and
+    // that removal then took the empty file with it: with an unpacking in flight and no regular file at the path
+    // (nothing, or a folder), the place is held again, so that its late `mkdir -p` cannot land.
+    if (cutAtLock && heldTemp.has(name)) {
+      if (!unpackingInFlight(name)) releasePlace(dir);
+      else {
+        let file = true;
+        try {
+          file = lstatSync(dir, { throwIfNoEntry: false })?.isFile() === true;
+        } catch {
+          // unreadable: left as it is
+        }
+        if (!file) holdPlace(dir);
+      }
+    }
   }
+  // R708 I1: a dry scan locked at any time before this point answers the locked refusal, never a summary.
+  if (lockStop.aborted) throw locked();
   return summary;
 }
 

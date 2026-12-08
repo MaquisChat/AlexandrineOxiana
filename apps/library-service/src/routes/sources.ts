@@ -181,6 +181,8 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     if (q.type !== undefined && !SourceType.safeParse(q.type).success) throw badRequest(`"${q.type}" is not a source type.`);
     // While the index is rebuilt (or cannot be written), the list says so (D8).
     const index = s.indexStatus ? { index: s.indexStatus } : {};
+    // FR-835: while a rebuilt index is put in place its handle is closed for a moment: answered as during a rebuild.
+    if (s.index && !s.index.isOpen && s.indexStatus?.state === "rebuilding") return { total: 0, items: [], index: s.indexStatus };
     if (s.index) {
       const found = search(s.index.db, {
         projectId,

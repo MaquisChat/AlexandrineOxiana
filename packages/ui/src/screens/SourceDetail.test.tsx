@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -799,6 +799,48 @@ describe("SourceDetail: how a file was got (F18b; R340 e)", () => {
     // The parts from the record are outside text: bidi-isolated.
     const parts = file("userinfo").querySelectorAll(".ao-source__acquired [dir=auto]");
     expect([...parts].map((p) => p.textContent)).toEqual(["ezproxy.example.edu:8443", `Nov ${new Date(AT).getDate()}, 2026`]);
+  });
+});
+
+// FR-846 A: after "Destroy raw data" a file's record stays with status "destroyed"; its line says so, without a size.
+describe("SourceDetail: a destroyed file's line (FR-846 A)", () => {
+  const AT = "2026-12-07T12:00:00.000Z";
+  const live = { ...SOURCE_FILE.assets[0]!, id: "live", path: "Dissertation/Sources/s1/live.pdf" };
+  const gone = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    ...SOURCE_FILE.assets[0]!, id, kind: "audio", path: `Dissertation/Sources/s1/${name}`, encrypted: true, bytes: 2048, status: "destroyed", ...extra,
+  });
+  async function filesWith(assets: unknown[]) {
+    server.use(http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json({ ...SOURCE_FILE, assets })), http.get(url("/styles"), () => HttpResponse.json(STYLES)));
+    render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    const list = (await within(region).findByRole("heading", { name: "Files" })).nextElementSibling as HTMLElement;
+    return [...list.querySelectorAll(":scope > li")] as HTMLElement[];
+  }
+
+  it("a destroyed file's line says destroyed on its date and shows no size and no 'encrypted'", async () => {
+    const [liveLi, goneLi] = await filesWith([live, gone("gone", "talk.m4a", { destroyedAt: AT })]);
+    expect(goneLi!.textContent).toContain("destroyed on ");
+    expect(goneLi!.textContent).toContain(`Dec ${new Date(AT).getDate()}, 2026`);
+    expect(goneLi!.textContent).toBe(`talk.m4a audio · destroyed on Dec ${new Date(AT).getDate()}, 2026`);
+    expect(goneLi!.textContent).not.toContain("2 KB");
+    expect(goneLi!.textContent).not.toContain("encrypted");
+    expect(liveLi!.textContent).toBe("live.pdf pdf · 1 KB");
+  });
+
+  it("a destroyed file with no recorded date says destroyed", async () => {
+    const [li] = await filesWith([gone("gone", "talk.m4a")]);
+    expect(li!.textContent).toContain("destroyed");
+    expect(li!.textContent).not.toContain("destroyed on");
+    expect(li!.textContent).toBe("talk.m4a audio · destroyed");
+    cleanup();
+    const [bad] = await filesWith([gone("gone2", "talk2.m4a", { destroyedAt: "not a date" })]);
+    expect(bad!.textContent).toBe("talk2.m4a audio · destroyed");
+  });
+
+  it("the name of a destroyed file is shown as text", async () => {
+    const [li] = await filesWith([gone("gone", "<b>x.m4a", { destroyedAt: AT })]);
+    expect(li!.textContent).toContain("<b>x.m4a");
+    expect(li!.querySelector("b")).toBeNull();
   });
 });
 

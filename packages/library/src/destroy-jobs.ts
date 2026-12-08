@@ -9,12 +9,19 @@
  * refused before anything of the file is read (`enterJob` gives null). When it returns (`endDestruction`), each ended job
  * is told how it went: ended for good after a destruction that went through, pending (offered again) after one that failed.
  * Leftovers of a crashed process are not in scope: the next start's sweep removes them.
+ *
+ * FR-837 (Ruling R892, design FR837R892, Ruling R928): a set-aside folder whose overwrite fails is not left to the next
+ * sweep's plain removal. Its name stays in use and an owner in this process (`leftAside`) tries again after 2, 10, 60 and
+ * 300 seconds (`shredPath` carrying on past a file that fails, the folder's identity checked before each try); it ends
+ * at the project's lock (the folder removed inside the lock), at the library's close (a bounded wait and a bounded
+ * removal), or after the last try with a bounded plain removal. A folder left in place is moved to a set-aside name as
+ * soon as it can be. The owner writes nothing but zeros into its own folder and removes it: no library change.
  */
 import { randomUUID } from "node:crypto";
-import { renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { folderStill, openForOverwrite, overwriteThrough, shredPath } from "./fs/shred.js";
+import { folderStill, openForOverwrite, overwriteThrough, shredPath, type FileId } from "./fs/shred.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
 /** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
@@ -41,6 +48,8 @@ interface RunningJob extends JobInputRef {
   busy: boolean;
   /** The folder the job set aside when the destruction cut it (shredded by the destruction). */
   aside?: string;
+  /** FR-837: the identity of what was set aside, taken when it was set aside. */
+  asideId?: FileId;
   /** Told how the destruction that ended it went. */
   after?: (destroyed: boolean) => Promise<void> | void;
   ended?: Destruction;
@@ -51,6 +60,21 @@ interface RunningJob extends JobInputRef {
   readonly markShredded: () => void;
 }
 
+/**
+ * FR-837 (R892): how the owner of a folder whose overwrite failed ends, given by the destruction (retention.ts builds
+ * these, so that this module does not import the library's handle).
+ */
+export interface Ends {
+  /** The project's lock stop (an encrypted project's; a plain project's never aborts): at its abort the folder is removed at once. */
+  lockStop?: AbortSignal;
+  /** The library's close has begun. */
+  closed: () => boolean;
+  /** Registers the drain the library's close runs (once per library; later calls do nothing). */
+  watchClose: (drain: () => Promise<void>) => void;
+  /** The bound of a wait or a removal at the close, and of the removal after the last try. */
+  boundMs: number;
+}
+
 /** A destruction in progress (opaque to its caller). */
 export interface Destruction {
   readonly root: string;
@@ -58,6 +82,7 @@ export interface Destruction {
   readonly assets: Set<string>;
   readonly paths: Set<string>;
   readonly ended: RunningJob[];
+  readonly ends?: Ends;
 }
 
 /** What a registered job is given. */
@@ -130,6 +155,7 @@ export function enterJob(j: JobInputRef): JobHandle | null {
     signal: entry.stop.signal,
     setAside: (path) => {
       entry.aside = path;
+      entry.asideId = idOf(path);
     },
     onAfter: (fn) => {
       entry.after = fn;
@@ -145,9 +171,9 @@ export function enterJob(j: JobInputRef): JobHandle | null {
   };
 }
 
-/** A destruction begins (before its plan is made). */
-export function beginDestruction(root: string, projectId: string): Destruction {
-  const d: Destruction = { root: resolve(root), projectId, assets: new Set(), paths: new Set(), ended: [] };
+/** A destruction begins (before its plan is made). `ends`: how the owner of a folder whose overwrite failed ends (FR-837). */
+export function beginDestruction(root: string, projectId: string, ends?: Ends): Destruction {
+  const d: Destruction = { root: resolve(root), projectId, assets: new Set(), paths: new Set(), ended: [], ...(ends ? { ends } : {}) };
   destructions.add(d);
   return d;
 }
@@ -173,24 +199,19 @@ function within(p: Promise<unknown>, ms: number): Promise<void> {
 }
 
 /**
- * Overwrites and removes what a job or queue item set aside (once; `shredPath`). A queue's folder: its empty file is
- * removed and its name freed once the item has ended (nothing writes there after).
+ * Overwrites and removes what a job or queue item set aside (once; `shredPath`, carrying on past a file that fails). A
+ * queue's folder: its empty file is removed and its name freed once the item has ended (nothing writes there after).
+ * FR-837 (R892): when the overwrite fails, the folder goes to its owner (`leaveAside`), which tries again; its name stays
+ * in use meanwhile, and a folder left in place keeps its place held (the job's end step waits) until the owner has moved
+ * it aside or ended. The failure is still thrown: before the change it fails the destruction; after it, it is swallowed.
  */
 function destroyAside(j: RunningJob): Promise<void> {
   j.shred ??= (async () => {
     const aside = j.aside;
+    let id = j.asideId;
     j.aside = undefined;
-    try {
-      if (aside === undefined) return;
-      // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
-      const inPlace = heldTemp.has(basename(aside));
-      try {
-        await shredPath(aside);
-      } finally {
-        if (inPlace) placeHolder(aside);
-        else activeTemp.delete(basename(aside));
-      }
-    } finally {
+    j.asideId = undefined;
+    const finishJob = () => {
       j.markShredded();
       const folder = j.folder;
       if (folder !== undefined) {
@@ -205,9 +226,260 @@ function destroyAside(j: RunningJob): Promise<void> {
         if (j.left) free();
         else void j.done.then(free);
       }
+    };
+    if (aside === undefined) return finishJob();
+    // The folder could not be moved aside (it is the held name itself): destroyed in place, then the empty file put there.
+    const inPlace = heldTemp.has(basename(aside));
+    const done = () => {
+      if (inPlace) placeHolder(aside);
+      else activeTemp.delete(basename(aside));
+      finishJob();
+    };
+    id ??= idOf(aside);
+    // Nothing there: nothing to overwrite (as a missing folder always was).
+    if (id === undefined) return done();
+    try {
+      await shredPath(aside, id, { carryOn: true });
+    } catch (err) {
+      leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
+      if (!inPlace) finishJob();
+      throw err;
     }
+    done();
   })();
   return j.shred;
+}
+
+// ---------- FR-837 (R892): the owner of a set-aside folder whose overwrite failed ----------
+
+/** After the first try: the tries again (Ruling R928, Q1). */
+const RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000];
+
+/** Test seams (inert outside NODE_ENV "test"). */
+export const retrySeams: {
+  /** The delays of the tries again, in place of RETRY_DELAYS_MS. */
+  delaysMs?: number[];
+  /** Stands in for the removal at the close and after the last try. */
+  rm?: (path: string) => Promise<void>;
+  /** The paths the owner holds now. */
+  held: () => string[];
+  /** For each held path whose next try waits: whether its timer keeps the process alive. */
+  timersRef: () => boolean[];
+} = {
+  held: () => (process.env.NODE_ENV === "test" ? [...leftAside.keys()] : []),
+  timersRef: () => (process.env.NODE_ENV === "test" ? [...leftAside.values()].flatMap((e) => (e.timer ? [e.timer.hasRef()] : [])) : []),
+};
+
+interface LeftAside {
+  /** Where the folder is now (a set-aside name, or its own held name while it is in place). */
+  path: string;
+  /** Its identity when it was set aside: nothing else is overwritten or removed. */
+  readonly id: FileId;
+  inPlace: boolean;
+  readonly root: string;
+  readonly ends?: Ends;
+  /** The job's end step, deferred while the folder is in place (its place stays held until then). */
+  finish?: () => void;
+  tries: number;
+  timer?: ReturnType<typeof setTimeout>;
+  inFlight?: Promise<void>;
+  /** Ended (a lock, a close, the last try): no try begins or goes on after. */
+  over: boolean;
+  settled: boolean;
+  offLock?: () => void;
+}
+
+/** The folders whose overwrite failed, by where they are now (in memory: a restart's sweep overwrites set-aside names). */
+const leftAside = new Map<string, LeftAside>();
+
+const retryDelays = () => (process.env.NODE_ENV === "test" && retrySeams.delaysMs ? retrySeams.delaysMs : RETRY_DELAYS_MS);
+
+/** The identity of what is at `path` now (`lstat`, links not followed); undefined when nothing is there. Never throws. */
+function idOf(path: string): FileId | undefined {
+  try {
+    const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return st ? { dev: st.dev, ino: st.ino } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** As shred.ts's identity check (Windows: the inode alone, Ruling R918 Q1). */
+function sameId(now: FileId | undefined, id: FileId): boolean {
+  return now !== undefined && now.ino === id.ino && (process.platform === "win32" || now.dev === id.dev);
+}
+
+/** The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). */
+function leaveAside(e: LeftAside): void {
+  // A folder in place is moved to a set-aside name at once if it can be now (a crash then leaves a name the sweep overwrites).
+  if (e.inPlace) moveOut(e);
+  if (e.ends?.lockStop?.aborted) return endAtLock(e);
+  if (e.ends?.closed()) {
+    void endAtClose(e);
+    return;
+  }
+  leftAside.set(e.path, e);
+  const stop = e.ends?.lockStop;
+  if (stop) {
+    const onLock = () => endAtLock(e);
+    stop.addEventListener("abort", onLock, { once: true });
+    e.offLock = () => stop.removeEventListener("abort", onLock);
+  }
+  e.ends?.watchClose(drainRoot(e.root));
+  schedule(e);
+}
+
+/** A folder in place is moved to a set-aside name (its name in use first, as `setAsideAndHold`); stays in place if it cannot be. Synchronous. */
+function moveOut(e: LeftAside): void {
+  try {
+    if (!sameId(idOf(e.path), e.id)) return;
+    const next = `${e.path}-${randomUUID()}`;
+    activeTemp.add(basename(next));
+    try {
+      renameSync(e.path, next);
+    } catch {
+      activeTemp.delete(basename(next));
+      return;
+    }
+    placeHolder(e.path);
+    if (leftAside.get(e.path) === e) {
+      leftAside.delete(e.path);
+      leftAside.set(next, e);
+    }
+    e.path = next;
+    e.inPlace = false;
+    const finish = e.finish;
+    e.finish = undefined;
+    finish?.();
+  } catch {
+    // left as it is: the next try sees it again
+  }
+}
+
+function schedule(e: LeftAside): void {
+  if (e.over) return;
+  const timer = setTimeout(() => tryAgain(e), retryDelays()[e.tries] ?? 0);
+  timer.unref?.();
+  e.timer = timer;
+}
+
+function clearTimer(e: LeftAside): void {
+  if (e.timer) clearTimeout(e.timer);
+  e.timer = undefined;
+}
+
+/** One more try: the identity is decided here (never from a failure's kind); every failure of the walk is tried again. */
+function tryAgain(e: LeftAside): void {
+  e.timer = undefined;
+  if (e.over) return;
+  if (e.ends?.closed()) {
+    void endAtClose(e);
+    return;
+  }
+  e.tries++;
+  e.inFlight = (async () => {
+    if (e.inPlace) moveOut(e);
+    const now = idOf(e.path);
+    // Nothing left, or not ours any more (swapped under the name): nothing is touched, the name is let go (R906 6).
+    if (!sameId(now, e.id)) return settle(e);
+    try {
+      await shredPath(e.path, e.id, { carryOn: true });
+    } catch {
+      if (e.over) return;
+      if (e.tries < retryDelays().length) schedule(e);
+      else await giveUp(e);
+      return;
+    }
+    if (e.over) return;
+    settle(e);
+  })().catch(() => {});
+}
+
+/** After the last try: a plain removal (identity checked, bounded; Ruling R928, Q2); the name is let go. */
+async function giveUp(e: LeftAside): Promise<void> {
+  await removeBounded(e);
+  settle(e);
+}
+
+/** Removes the folder if it is still the one set aside, waiting at most the bound (a drive gone does not hold anything up). Never throws. */
+async function removeBounded(e: LeftAside): Promise<void> {
+  try {
+    if (!sameId(idOf(e.path), e.id)) return;
+    const rm = process.env.NODE_ENV === "test" && retrySeams.rm ? retrySeams.rm : (p: string) => fsp.rm(p, { recursive: true, force: true });
+    await within(rm(e.path), e.ends?.boundMs ?? 2_000);
+  } catch {
+    // left: its name is let go and the next opening's sweep overwrites it
+  }
+}
+
+/**
+ * The project's lock (inside `lockProject`: its stop's abort runs this synchronously): the folder is removed now, also
+ * when a close has already begun to end it (that close's wait and removal come later). Never throws.
+ */
+function endAtLock(e: LeftAside): void {
+  try {
+    if (e.settled) return;
+    e.over = true;
+    clearTimer(e);
+  } catch {
+    return;
+  }
+  try {
+    if (sameId(idOf(e.path), e.id)) rmSync(e.path, { recursive: true, force: true });
+  } catch {
+    // (on Windows a file held open cannot be removed: the holdPlace limit)
+  }
+  try {
+    settle(e);
+  } catch {
+    // nothing more can be done here
+  }
+}
+
+/** The library's close (or a failure after it began; Ruling R928, Q5): a bounded wait for a try in flight, a bounded removal. Never rejects. */
+async function endAtClose(e: LeftAside): Promise<void> {
+  try {
+    if (e.over) return;
+    e.over = true;
+    clearTimer(e);
+    await within(e.inFlight ?? Promise.resolve(), e.ends?.boundMs ?? 2_000);
+    await removeBounded(e);
+  } catch {
+    // ended all the same
+  }
+  try {
+    settle(e);
+  } catch {
+    // nothing more can be done here
+  }
+}
+
+/** The drain a library's close runs: every folder of that library its owner holds is ended. */
+function drainRoot(root: string): () => Promise<void> {
+  return () =>
+    Promise.all([...leftAside.values()].filter((e) => e.root === root).map((e) => endAtClose(e))).then(
+      () => undefined,
+      () => undefined,
+    );
+}
+
+/** The owner is done with the folder (once): its name is let go (a folder in place gets its empty file back) and the job's end step runs. */
+function settle(e: LeftAside): void {
+  if (e.settled) return;
+  e.settled = true;
+  e.over = true;
+  if (leftAside.get(e.path) === e) leftAside.delete(e.path);
+  try {
+    e.offLock?.();
+  } catch {
+    // a listener already gone
+  }
+  clearTimer(e);
+  if (e.inPlace) placeHolder(e.path);
+  else activeTemp.delete(basename(e.path));
+  const finish = e.finish;
+  e.finish = undefined;
+  finish?.();
 }
 
 /**
@@ -227,7 +499,10 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
       j.ended = d;
       d.ended.push(j);
       j.stop.abort();
-      if (j.folder !== undefined && !takenOver) j.aside = setAsideAndHold(j.folder);
+      if (j.folder !== undefined && !takenOver) {
+        j.aside = setAsideAndHold(j.folder);
+        if (j.aside !== undefined) j.asideId = idOf(j.aside);
+      }
       await within(j.done, boundMs);
       // R892 1: a worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment
       // later): its end is waited for, at most one more bound IN ALL (the hits wait together, each from the same first
@@ -245,7 +520,8 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
  * at most `boundMs`); one still in a step that does not end at a stop (its finish step) is told when it ends.
  * R891 1: after a change that went through, the jobs still running are waited for at most one more bound in all, and
  * what any of them set aside is then overwritten and removed, ended or not; after a failure nothing is waited for, and
- * nothing is overwritten under a job still running (it is when that job ends).
+ * nothing is overwritten under a job still running (it is when that job ends). FR-837 (R892): a failed overwrite is no
+ * longer only swallowed here: the folder has gone to its owner, which tries again.
  */
 export async function endDestruction(d: Destruction, destroyed: boolean, boundMs: number): Promise<void> {
   if (destroyed && d.ended.length) {

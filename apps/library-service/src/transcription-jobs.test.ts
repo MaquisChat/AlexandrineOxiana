@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkerClient, WorkerUnavailableError, deviceDeps, type Deps, type WorkerToolsClient } from "@ao/library";
 import type { TranscriptListResponse, TranscriptionJob, TranscriptResponse } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
@@ -862,6 +862,82 @@ describe("fix round 1", () => {
   });
 });
 
+describe("FR-852 (5), FR-847 (4): GET /jobs lists the transcriptions that are running or waiting, per project", () => {
+  const listed = async (q = "") => {
+    const r = await call({ url: `/jobs${q}` });
+    expect(r.status, r.body).toBe(200);
+    return r.json.transcriptions as Array<Record<string, unknown>>;
+  };
+
+  it("none before a start and none after the end; a running one with its progress; only transcriptions, nothing more of them", async () => {
+    worker = await stubWorker();
+    await start({ worker: provider(worker), autoStartWorker: false });
+    const { pid } = await library();
+    const sid = await audioSource(pid);
+    expect(await listed()).toEqual([]);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    await until(async () => (await stateOf(pid, sid))?.progress === 0.75);
+    expect(await listed()).toEqual([{ jobId, projectId: pid, status: "running", progress: 0.75 }]);
+    expect(await listed(`?projectId=${pid}`)).toEqual([{ jobId, projectId: pid, status: "running", progress: 0.75 }]);
+    worker.release();
+    await until(async () => (await stateOf(pid, sid))?.status === "done");
+    expect(await listed()).toEqual([]);
+  });
+
+  it("a waiting one (queued, before the media helper has taken it) is listed without progress", async () => {
+    worker = await stubWorker();
+    worker.postDelayMs = 1500;
+    await start({ worker: provider(worker), autoStartWorker: false });
+    const { pid } = await library();
+    const sid = await audioSource(pid);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    expect(await listed()).toEqual([{ jobId, projectId: pid, status: "queued" }]);
+  });
+
+  it("a locked project's transcription is not listed, and nothing of it is said; another project's run still is", async () => {
+    worker = await stubWorker();
+    await start({ worker: provider(worker), autoStartWorker: true });
+    const { pid } = await library(true);
+    const sid = await audioSource(pid);
+    await until(() => !!svc!.state.session?.workerClient);
+    await svc!.state.idle();
+    const other = await call({ method: "POST", url: "/projects", body: { name: "Other", governanceYaml: GOV, encryption: { enabled: false } } });
+    const pid2 = other.json.project.id as string;
+    const sid2 = await audioSource(pid2);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    const { jobId: jobId2 } = (await call({ method: "POST", url: `/projects/${pid2}/sources/${sid2}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    await until(async () => (await stateOf(pid, sid))?.status === "running");
+    expect((await listed()).map((t) => t.jobId).sort()).toEqual([jobId, jobId2].sort());
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect((await listed()).map((t) => t.jobId)).toEqual([jobId2]);
+    const mine = await call({ url: `/jobs?projectId=${pid}` });
+    expect(mine.json.transcriptions).toEqual([]);
+    expect(mine.body).not.toContain(jobId);
+    expect(mine.body).not.toContain(sid);
+  });
+
+  it("Transcriptions.running lists no run of a project that is not unlocked now, and none of another library (R28 findings 3, 4)", async () => {
+    worker = await stubWorker();
+    await start({ worker: provider(worker), autoStartWorker: false });
+    const { pid } = await library();
+    const sid = await audioSource(pid);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    await until(async () => (await stateOf(pid, sid))?.status === "running");
+    const s = svc!.state.session!;
+    expect(svc!.state.transcriptions.running(s.lib).map((t) => t.jobId)).toEqual([jobId]);
+    // another library object: nothing of this one's runs
+    expect(svc!.state.transcriptions.running({})).toEqual([]);
+    // the project reads as locked (the registry still holds the run): it is not listed
+    const spy = vi.spyOn(s.repo, "isUnlocked").mockImplementation((id: string) => id !== pid);
+    try {
+      expect(svc!.state.transcriptions.running(s.lib)).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(svc!.state.transcriptions.running(s.lib).map((t) => t.jobId)).toEqual([jobId]);
+  });
+});
+
 describe("N-5: a close stops the rerun of interrupted jobs", () => {
   it("a close in the middle of a rerun of many jobs: nothing is written after it returns, the rest run once at the next open, and it does not wait 30 s", async () => {
     worker = await stubWorker();
@@ -1101,5 +1177,61 @@ describe("R513 M2 (FR-733): the move's refusals, as before and in the old order"
     expect(answer(r).error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
     expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ running: false, failed: { attempt: "a-1" } });
     expect(await audits(pid)).toEqual(before);
+  });
+});
+
+describe("FR-838 (3), through the service: the rerun of a transcription whose recording was destroyed", () => {
+  const DUE_GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2020-01-01
+captureMethods: [manual_upload]
+`;
+
+  it("a transcription left pending, its recording destroyed: the service's rerun leaves the index's jobs row cancelled, not queued", async () => {
+    worker = await stubWorker();
+    await start({ worker: provider(worker), autoStartWorker: true, closeGraceMs: 100 });
+    expect((await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Lib"), name: "Lib" } })).status).toBe(200);
+    const r = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: DUE_GOV, encryption: { enabled: false } } });
+    expect(r.status, r.body).toBe(200);
+    const pid = r.json.project.id as string;
+    const dir = join(tmp, "in");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "talk.mp3"), Buffer.alloc(64, 1));
+    const sf = await svc!.state.session!.repo.createSource(
+      pid,
+      { projectIds: [pid], type: "audio", title: { variants: [{ lang: "en", kind: "original", value: "Talk" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: join(dir, "talk.mp3"), role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: true } },
+    );
+    const sid = sf.source.id;
+    await until(() => !!svc!.state.session?.workerClient);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    await until(async () => (await stateOf(pid, sid))?.status === "running");
+    await svc!.close(); // the run is interrupted: it stays pending in the journal
+    svc = undefined;
+    const rowOf = () => svc!.state.session!.index!.db.prepare("SELECT status FROM jobs WHERE id = ?").get(jobId) as { status: string } | undefined;
+    // Without the media helper: the recording is destroyed; the record is still pending and its row says so.
+    await start();
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    const d = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [sf.assets[0]!.id], confirm: true } });
+    expect(d.status, d.body).toBe(200);
+    expect(["queued", "running"]).toContain(rowOf()?.status);
+    await svc!.close();
+    svc = undefined;
+    // With the media helper: the service's own rerun ends the record, and the index's row with it.
+    worker.release();
+    await start({ worker: provider(worker), autoStartWorker: true });
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    await until(async () => (await stateOf(pid, sid))?.status === "cancelled");
+    await svc!.state.idle();
+    expect(worker.runs).toHaveLength(1);
+    expect(rowOf()?.status).toBe("cancelled");
   });
 });

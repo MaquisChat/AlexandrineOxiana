@@ -142,13 +142,27 @@ export function SourceToolNotice({ file }: { file: unknown }) {
  * known (no tools api, the catalogue cannot be read, or it has not answered yet). Read once.
  */
 export function useSpeechModels(api: ToolsApi | undefined): Partial<Record<string, boolean>> | undefined {
+  return useSpeechModelsRead(api).installed;
+}
+
+/**
+ * The same, and whether the first read of the catalogue is still under way (FR-862): `pending` is true from the
+ * start until the read has answered or failed, or until `pendingMs` has passed (R28 F5: then it counts as not known;
+ * a later answer still marks the models); false when there is no tools api (nothing is read).
+ */
+export function useSpeechModelsRead(api: ToolsApi | undefined, pendingMs?: number): { installed: Partial<Record<string, boolean>> | undefined; pending: boolean } {
   const [installed, setInstalled] = useState<Partial<Record<string, boolean>> | undefined>();
+  const [settled, setSettled] = useState(false);
   useEffect(() => {
     if (!api) return;
     let live = true;
     const ac = new AbortController();
+    const bound = pendingMs === undefined ? undefined : setTimeout(() => {
+      if (live) setSettled(true);
+    }, pendingMs);
     api.catalogue(ac.signal).then(
       (r) => {
+        if (live) setSettled(true);
         if (!live || !Array.isArray(r.tools)) return;
         const out: Partial<Record<string, boolean>> = {};
         for (const t of r.tools) {
@@ -159,14 +173,16 @@ export function useSpeechModels(api: ToolsApi | undefined): Partial<Record<strin
       },
       () => {
         // Not known (a plain browser, or the media helper is not running): models are offered as they are.
+        if (live) setSettled(true);
       },
     );
     return () => {
       live = false;
+      clearTimeout(bound);
       ac.abort();
     };
-  }, [api]);
-  return installed;
+  }, [api, pendingMs]);
+  return { installed, pending: api !== undefined && !settled };
 }
 
 /** An option's words: "(not installed)" added when the catalogue says so. */

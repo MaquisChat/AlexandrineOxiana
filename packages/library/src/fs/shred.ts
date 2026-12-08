@@ -19,8 +19,13 @@
  * and back is named here (Ruling R920 Q-2): a folder renamed away and back around a walk's re-check ends that walk as if
  * it were gone, and a file left in it is then removed without an overwrite by the caller's removal. Only a program of
  * the same user can make these swaps, inside folders only that user can write.
+ *
+ * FR-833 (round 28): the synchronous twins (`openForOverwriteSync`, `overwriteDetachedSync`) exist for the index's
+ * write-ahead log, which is opened before a synchronous SQLite step and written after it. An overwrite through a held
+ * handle writes only into a file that no name reaches any more (its link count is 0), and the guarded open refuses a
+ * file that has a second name (link count above 1): a file a person reaches through a hard link is never zeroed.
  */
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, writeSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 
@@ -50,7 +55,7 @@ export class NotTheCheckedFile extends Error {
  * Whether `st` is the file `id` names. Windows (Ruling R918 Q1): the inode (file id) alone, as the device number of a
  * by-name and a by-handle answer may come from different structures; a rename cannot cross volumes there.
  */
-function sameFile(st: { dev: bigint; ino: bigint }, id: FileId): boolean {
+export function sameFile(st: { dev: bigint; ino: bigint }, id: FileId): boolean {
   return st.ino === id.ino && (process.platform === "win32" || st.dev === id.dev);
 }
 
@@ -98,6 +103,64 @@ export async function openForOverwrite(path: string, seen: FileId): Promise<fsp.
   return openChecked(path, seen);
 }
 
+/**
+ * The synchronous guarded open for an overwrite (FR-833 round 28): the regular file at `path`, opened as `openChecked`
+ * opens it, with exactly one name (link count 1). Undefined when the seam `failFor` matches, the path is absent or not a
+ * regular file, the open fails (a symbolic link at the last part included), or the opened file is not the one checked
+ * or has a second name (closed with nothing written). Never throws.
+ */
+export function openForOverwriteSync(path: string): number | undefined {
+  if (shredSeams.failFor?.(path)) return undefined;
+  let seen;
+  try {
+    seen = lstatSync(path, { bigint: true });
+  } catch {
+    return undefined;
+  }
+  if (!seen.isFile()) return undefined;
+  let fd: number;
+  try {
+    fd = openSync(path, OVERWRITE_FLAGS);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (st.isFile() && sameFile(st, seen) && st.nlink === 1n) return fd;
+  } catch {
+    // refused below
+  }
+  try {
+    closeSync(fd);
+  } catch {
+    // nothing was written
+  }
+  return undefined;
+}
+
+/**
+ * Overwrites with zeros (its whole length, then fsync) the file open at `fd`, only when no name reaches it any more
+ * (link count 0): true when written, false when a name still reaches it (nothing written). Does not close `fd`. An I/O
+ * error is thrown (the caller catches it).
+ */
+export function overwriteDetachedSync(fd: number): boolean {
+  const st = fstatSync(fd, { bigint: true });
+  if (st.nlink !== 0n) return false;
+  const size = Number(st.size);
+  const zeros = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
+  for (let off = 0; off < size; ) {
+    const n = Math.min(zeros.length, size - off);
+    off += writeSync(fd, zeros, 0, n, off);
+  }
+  fsyncSync(fd);
+  return true;
+}
+
+/** True when no name reaches the file open at `fh` any more (link count 0). */
+export async function hasNoName(fh: fsp.FileHandle): Promise<boolean> {
+  return (await fh.stat({ bigint: true })).nlink === 0n;
+}
+
 /** Overwrites the regular file `seen` names at `path` and closes it (the close comes before any removal). */
 async function overwriteFile(path: string, seen: FileId): Promise<void> {
   const fh = await openChecked(path, seen);
@@ -117,9 +180,12 @@ export async function folderStill(path: string, id: FileId): Promise<void> {
 /**
  * Overwrites and removes the file or folder at `path` (missing: nothing to do). `expect`, when given, is the identity
  * found when the path was collected: what is at the path now must be that (FR-851, a destruction's stray copies).
- * Stops at its first failure.
+ * Stops at its first failure, unless `carryOn` is given (FR-837, Ruling R892: its one caller is the overwrite of a work
+ * folder a destruction set aside, `destroyAside` and its owner's tries in destroy-jobs.ts): then a folder's walk goes on
+ * past a child that failed, every other child is overwritten and removed, and the first failure is thrown at the end
+ * with the folder left in place. A folder that is no longer the one walked still ends the walk at once.
  */
-export async function shredPath(path: string, expect?: FileId): Promise<void> {
+export async function shredPath(path: string, expect?: FileId, opts: { carryOn?: boolean } = {}): Promise<void> {
   let st;
   try {
     st = await fsp.lstat(path, { bigint: true });
@@ -129,16 +195,31 @@ export async function shredPath(path: string, expect?: FileId): Promise<void> {
   }
   if (expect !== undefined && !sameFile(st, expect)) throw new NotTheCheckedFile("other");
   if (st.isDirectory()) {
+    let failed = false;
+    let first: unknown;
     for (const name of await fsp.readdir(path)) {
       try {
         await folderStill(path, st);
       } catch (err) {
         // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          if (failed) throw first;
+          return;
+        }
         throw err;
       }
-      await shredPath(join(path, name));
+      if (!opts.carryOn) {
+        await shredPath(join(path, name));
+        continue;
+      }
+      try {
+        await shredPath(join(path, name), undefined, opts);
+      } catch (err) {
+        if (!failed) first = err;
+        failed = true;
+      }
     }
+    if (failed) throw first;
     await fsp.rm(path, { recursive: true, force: true });
     return;
   }

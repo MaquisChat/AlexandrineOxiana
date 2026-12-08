@@ -21,13 +21,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newId, type Asset, type Project, type SourceFile } from "@ao/core";
 import { addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
-import { beingDestroyed, queueSeams } from "./destroy-jobs.js";
+import { beingDestroyed, isSetAsideName, queueSeams } from "./destroy-jobs.js";
+import { shredSeams } from "./fs/shred.js";
 import { OcrQueue } from "./import/ocr.js";
 import { ProxyQueue } from "./import/proxies.js";
 import { readJobJournal } from "./job-journal.js";
 import { editPendingProxies, projectDataKey, writeQueueTurn } from "./repo/repo.js";
 import { destroyRaw, retentionSeams } from "./retention.js";
-import { heldTemp, releasePlace } from "./tmp-registry.js";
+import { activeTemp, heldTemp, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
 import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
 import { cutSeams, publishSeams, JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerUnavailableError, type JobResult, type WorkerJob } from "./worker-client.js";
 
@@ -98,6 +99,7 @@ afterEach(async () => {
   publishSeams.afterFile = undefined;
   cutSeams.afterDeadline = undefined;
   hooks.renameFails = undefined;
+  shredSeams.failFor = undefined;
   hooks.ocrStore = undefined;
   hooks.beforeClaim = undefined;
   for (const c of closers.splice(0)) await c();
@@ -1226,5 +1228,34 @@ describe("FR-834 (R894 3): a folder overwritten in place, and the success's wait
     expect(runs.map((r) => r.settled())).toEqual([true, true]);
     for (const l of links) expect(await overwritten(l)).toEqual(l.map(() => true));
     expect(await plainInTmp()).toEqual([]);
+  });
+});
+
+describe("FR-834 S13 (Ruling R894 4): the set-aside name is let go after a successful overwrite", () => {
+  it("S13. a destruction that cut a job and moved its folder aside, and overwrote it: no set-aside name stays in use, and a sweep would take that name", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const id = randomUUID();
+    const t = track(c, p, await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${id}`;
+    // Where the destruction overwrote: the folder's set-aside name (the overwrite is let through, only seen).
+    const seen: string[] = [];
+    shredSeams.failFor = (path) => {
+      seen.push(path);
+      return false;
+    };
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    const asideNames = [...new Set(seen.filter((s) => s.startsWith(join(tmpDir(), `${dir}-`))).map((s) => s.slice(tmpDir().length + 1).split(/[\\/]/u)[0]!))];
+    expect(asideNames).toHaveLength(1);
+    expect(asideNames[0]!.startsWith(`${dir}-`)).toBe(true);
+    expect(isSetAsideName(asideNames[0]!)).toBe(true);
+    expect([...activeTemp].filter(isSetAsideName)).toEqual([]);
+    expect(isStaleWorkDir(asideNames[0]!)).toBe(true);
   });
 });

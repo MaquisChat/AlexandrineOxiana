@@ -5,7 +5,7 @@ import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, type Stamps } from "./changes.js";
 import {
-  checkpointTruncateRetrying, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
+  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
 import { readExtractedText, readSource, textToIndex, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js";
@@ -185,7 +185,14 @@ export function createIndexSink(
       purgeProject(handle.db, projectId);
     },
     async checkpointLog() {
-      await checkpointTruncateRetrying(() => handle.db, opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))));
+      // FR-833 round 28: the log is emptied and the file that held it zeroed (`IndexHandle.scrubLog`); busy, three tries
+      // 200 ms apart, then owed and retried in the background by the handle. Never throws (R868 1 a).
+      const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      for (let i = 0; ; i++) {
+        const r = handle.isOpen ? handle.scrubLog() : "busy";
+        if (r !== "busy" || i + 1 >= 3) return;
+        await sleep(200);
+      }
     },
     indexReviewItem(row) {
       upsertReviewItem(handle.db, row);

@@ -4,7 +4,7 @@
  * crash inside the change, and in an index written by older code (repaired once by a rebuild at its first open).
  */
 import Database from "better-sqlite3";
-import { readFileSync, readdirSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,12 +14,14 @@ import { destroyRaw } from "../retention.js";
 import { migrationsUrl } from "../resources.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { INDEX_FILE, IndexHandle, getMeta, indexProject, indexSource, setMeta } from "./db.js";
-import { openIndexChecked, rebuildIndexIfNeeded } from "./rebuild.js";
+import { openIndexChecked, rebuildIndexIfNeeded, rebuildSeams } from "./rebuild.js";
 import { search } from "./search.js";
 import { createIndexSink, recordStamps } from "./sink.js";
 
 let kit: Kit;
 let handle: IndexHandle;
+/** Read descriptors the tests hold (`holdOpen`): closed only after the pass and the handle are closed. */
+let held: number[] = [];
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr833-");
@@ -28,13 +30,36 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   seams.crashAt = undefined;
+  for (const k of Object.keys(rebuildSeams)) delete (rebuildSeams as Record<string, unknown>)[k];
   try {
     handle.close();
   } catch {
     // already closed
   }
+  for (const fd of held.splice(0)) closeSync(fd);
   await kit.close();
 });
+
+/**
+ * A read descriptor held on `path`: it tells an overwrite from a plain removal. (FR-833 round 28: a hard link would give
+ * the file a second name, and a file with a second name is never written now.)
+ */
+function holdOpen(path: string): number {
+  const fd = openSync(path, "r");
+  held.push(fd);
+  return fd;
+}
+/** What a held descriptor reads over the file's whole current length. */
+function readHeld(fd: number): Buffer {
+  const size = fstatSync(fd).size;
+  const b = Buffer.alloc(size);
+  for (let off = 0; off < size; ) {
+    const n = readSync(fd, b, off, size - off, off);
+    if (n === 0) break;
+    off += n;
+  }
+  return b;
+}
 
 const GOV = (encrypted: boolean) => `identifiability:
   containsIdentifiable: true
@@ -460,10 +485,8 @@ describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the in
     // Neighbours that are not the app's kept-aside copies.
     await writeFile(join(kit.lib.root, `${INDEX_FILE}.backup`), "a neighbour");
     await writeFile(join(kit.lib.root, "notes-library.sqlite.corrupt-x"), "another neighbour");
-    // A second name for the corrupt copy's bytes, outside the library: tells an overwrite from a plain removal.
-    const { link } = await import("node:fs/promises");
-    const outside = join(kit.tmp, "corrupt-link");
-    await link(corrupt, outside);
+    // A descriptor held on the corrupt copy: tells an overwrite from a plain removal.
+    const outside = holdOpen(corrupt);
     return { p, sf, corrupt, leftover, outside };
   }
   const indexNamed = () => readdirSync(kit.lib.root).filter((f) => f.startsWith(INDEX_FILE)).sort();
@@ -480,7 +503,7 @@ describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the in
       expect(await readFile(join(kit.lib.root, `${INDEX_FILE}.backup`), "utf8")).toBe("a neighbour");
       expect(readdirSync(kit.lib.root).filter((f) => !f.startsWith(INDEX_FILE)).sort()).toEqual(before);
       expect(await readFile(join(kit.lib.root, "notes-library.sqlite.corrupt-x"), "utf8")).toBe("another neighbour");
-      const zeros = await readFile(outside);
+      const zeros = readHeld(outside);
       expect(zeros.length).toBeGreaterThan(0);
       expect(zeros.every((b) => b === 0)).toBe(true);
       if (includeDerived) {
@@ -490,6 +513,7 @@ describe("FR-833 follow-up (R868 3): a destruction overwrites and removes the in
   }
 
   it("a rebuild running during the destruction keeps its own file; it then builds again, and the index holds no destroyed word", async () => {
+    rebuildSeams.discardWaitMs = 100; // the seam holds the pass while it awaits the destruction (FR-833 round 28, G4)
     const { p, sf } = await setUp();
     let once = false;
     let ownDuring: string[] = [];
@@ -541,9 +565,9 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
   const own = () => readdirSync(kit.lib.root).filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`) && !/-(wal|shm|journal)$/.test(f));
 
   it("a destruction inside the pass: the pass's file is destroyed (overwritten), never put in place; a second pass builds; no word at any step", async () => {
+    rebuildSeams.discardWaitMs = 100; // the seam holds the pass while it awaits the destruction (FR-833 round 28, G4)
     const { p, list, words } = await sources(1);
-    const { link } = await import("node:fs/promises");
-    const outside = join(kit.tmp, "overtaken-link");
+    let outside = -1;
     let passes = 0;
     const seen: string[] = [];
     const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
@@ -555,7 +579,7 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
           if (passes === 1) {
             const mine = own();
             expect(mine).toHaveLength(1);
-            await link(join(kit.lib.root, mine[0]!), outside);
+            outside = holdOpen(join(kit.lib.root, mine[0]!));
             await destroyRaw(kit.repo, p.id, [list[0]!.assets[0]!.id], "tester", { includeDerived: true });
           }
           await clean(words);
@@ -577,7 +601,7 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
     await clean(words);
     expect(found("harbour")).toEqual([list[0]!.source.id]);
     expect(own()).toEqual([]);
-    const bytes = await readFile(outside);
+    const bytes = readHeld(outside);
     expect(bytes.length).toBeGreaterThan(0);
     expect(bytes.every((b) => b === 0)).toBe(true);
     expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
@@ -585,7 +609,6 @@ describe("FR-833 second follow-up (R871): a rebuild pass that a destruction over
 
   it("the other order: a destruction committed during the swap re-indexes into the new file once it is in place; no word when it returns, nor after", async () => {
     const { p, list, words } = await sources(1);
-    const { rebuildSeams } = await import("./rebuild.js");
     let committed!: () => void;
     const commit = new Promise<void>((r) => (committed = r));
     rebuildSeams.onOvertaken = () => committed();
