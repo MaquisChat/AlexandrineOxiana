@@ -1,3 +1,4 @@
+> **Replaced on 8 December by [test-build-26.md](test-build-26.md).** One step here was wrong: in T2, step 7, clicking the PDF's title again does not show anything new; press “Close” in the source's panel and then click the title.
 # Build 25: what to test, and everything I need from you, in one file
 
 Written 7 December, 9:12 pm US Central.
