@@ -1072,10 +1072,24 @@ class Run {
   /**
    * R928 fix rulings Part 4 (F-1; as the dry scan's end, design FR831-856 C.1.6d): called right after the lock listener
    * is removed, once `cleanup` has returned. A lock during cleanup's own removal held the place, and that removal then
-   * took the empty file with it: the name is released here when no unpacking into it is in flight.
+   * took the empty file with it: the name is released here when no unpacking into it is in flight. (Q4) When one is in
+   * flight and no regular file lies at the path (nothing, or a folder), the place is held again, so that its late
+   * `mkdir -p` cannot land; an empty file that is there is left as it is.
    */
   private releaseAfterCleanup(): void {
-    if (this.cutAtLock && heldTemp.has(this.workName) && !unpackingInFlight(this.workName)) releasePlace(join(repoLibrary(this.repo).root, ".tmp", this.workName));
+    if (!this.cutAtLock || !heldTemp.has(this.workName)) return;
+    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+    if (!unpackingInFlight(this.workName)) {
+      releasePlace(dir);
+      return;
+    }
+    let file = true;
+    try {
+      file = lstatSync(dir, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      // unreadable: left as it is
+    }
+    if (!file) holdPlace(dir);
   }
 
   private counts(): BatchCounts {
@@ -3511,8 +3525,22 @@ export async function dryRun(
     if (!cutAtLock && made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     lockStop.removeEventListener("abort", atLock);
     // FR-831: a place the lock holds is released here only when no unpacking into it is in flight; else the one that
-    // answers last releases it (`removeLateUnpacking`). A dry name is never used again, so it is not held a second time.
-    if (cutAtLock && heldTemp.has(name) && !unpackingInFlight(name)) releasePlace(dir);
+    // answers last releases it (`removeLateUnpacking`). A dry name is never used again, so an empty file that holds the
+    // place is not held a second time. R928 fix rulings Part 4 (Q4): a lock during the removal above held the place and
+    // that removal then took the empty file with it: with an unpacking in flight and no regular file at the path
+    // (nothing, or a folder), the place is held again, so that its late `mkdir -p` cannot land.
+    if (cutAtLock && heldTemp.has(name)) {
+      if (!unpackingInFlight(name)) releasePlace(dir);
+      else {
+        let file = true;
+        try {
+          file = lstatSync(dir, { throwIfNoEntry: false })?.isFile() === true;
+        } catch {
+          // unreadable: left as it is
+        }
+        if (!file) holdPlace(dir);
+      }
+    }
   }
   // R708 I1: a dry scan locked at any time before this point answers the locked refusal, never a summary.
   if (lockStop.aborted) throw locked();
