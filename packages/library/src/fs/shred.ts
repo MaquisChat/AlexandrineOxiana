@@ -19,8 +19,13 @@
  * and back is named here (Ruling R920 Q-2): a folder renamed away and back around a walk's re-check ends that walk as if
  * it were gone, and a file left in it is then removed without an overwrite by the caller's removal. Only a program of
  * the same user can make these swaps, inside folders only that user can write.
+ *
+ * FR-833 (round 28): the synchronous twins (`openForOverwriteSync`, `overwriteDetachedSync`) exist for the index's
+ * write-ahead log, which is opened before a synchronous SQLite step and written after it. An overwrite through a held
+ * handle writes only into a file that no name reaches any more (its link count is 0), and the guarded open refuses a
+ * file that has a second name (link count above 1): a file a person reaches through a hard link is never zeroed.
  */
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, writeSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 
@@ -96,6 +101,64 @@ async function openChecked(path: string, seen: FileId): Promise<fsp.FileHandle> 
 export async function openForOverwrite(path: string, seen: FileId): Promise<fsp.FileHandle> {
   if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");
   return openChecked(path, seen);
+}
+
+/**
+ * The synchronous guarded open for an overwrite (FR-833 round 28): the regular file at `path`, opened as `openChecked`
+ * opens it, with exactly one name (link count 1). Undefined when the seam `failFor` matches, the path is absent or not a
+ * regular file, the open fails (a symbolic link at the last part included), or the opened file is not the one checked
+ * or has a second name (closed with nothing written). Never throws.
+ */
+export function openForOverwriteSync(path: string): number | undefined {
+  if (shredSeams.failFor?.(path)) return undefined;
+  let seen;
+  try {
+    seen = lstatSync(path, { bigint: true });
+  } catch {
+    return undefined;
+  }
+  if (!seen.isFile()) return undefined;
+  let fd: number;
+  try {
+    fd = openSync(path, OVERWRITE_FLAGS);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (st.isFile() && sameFile(st, seen) && st.nlink === 1n) return fd;
+  } catch {
+    // refused below
+  }
+  try {
+    closeSync(fd);
+  } catch {
+    // nothing was written
+  }
+  return undefined;
+}
+
+/**
+ * Overwrites with zeros (its whole length, then fsync) the file open at `fd`, only when no name reaches it any more
+ * (link count 0): true when written, false when a name still reaches it (nothing written). Does not close `fd`. An I/O
+ * error is thrown (the caller catches it).
+ */
+export function overwriteDetachedSync(fd: number): boolean {
+  const st = fstatSync(fd, { bigint: true });
+  if (st.nlink !== 0n) return false;
+  const size = Number(st.size);
+  const zeros = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
+  for (let off = 0; off < size; ) {
+    const n = Math.min(zeros.length, size - off);
+    off += writeSync(fd, zeros, 0, n, off);
+  }
+  fsyncSync(fd);
+  return true;
+}
+
+/** True when no name reaches the file open at `fh` any more (link count 0). */
+export async function hasNoName(fh: fsp.FileHandle): Promise<boolean> {
+  return (await fh.stat({ bigint: true })).nlink === 0n;
 }
 
 /** Overwrites the regular file `seen` names at `path` and closes it (the close comes before any removal). */

@@ -10,10 +10,11 @@
  */
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { primary, type ConsentRecord, type Collection, type Participant, type Project, type Session, type SourceFile, type SourceType, type Tag } from "@ao/core";
 import type { ReviewItemRow } from "../repo/review.js";
+import { openForOverwriteSync, overwriteDetachedSync } from "../fs/shred.js";
 import { migrationsUrl } from "../resources.js";
 import { annotationChunks, cjkBigrams } from "./text.js";
 
@@ -42,11 +43,21 @@ export interface SourceRow {
   annotationsPartial?: true;
 }
 
+/** How long a busy log waits before it is tried again in the background (FR-833 round 28, Ruling R-Q2: 30 s). */
+export const LOG_RETRY_MS = 30_000;
+
 /** Owns the live connection so a rebuild can swap it; everything that writes must go through it. */
 export class IndexHandle {
   private conn: IndexDb;
-  constructor(readonly root: string) {
-    this.conn = openIndex(root);
+  private readonly logRetryMs: number;
+  /** A scrub of the log is owed (it was busy, or WAL could not be restored): retried by `timer`. */
+  private owed = false;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  constructor(readonly root: string, opts: { logRetryMs?: number } = {}) {
+    this.logRetryMs = opts.logRetryMs ?? LOG_RETRY_MS;
+    const o = openIndexScrubbed(join(root, INDEX_FILE));
+    this.conn = o.db;
+    if (o.scrub === "busy" || !o.walRestored) this.owe();
   }
   get db(): IndexDb {
     return this.conn;
@@ -54,23 +65,56 @@ export class IndexHandle {
   get isOpen(): boolean {
     return this.conn.open;
   }
+  /** True while a scrub of the log is owed (read by tests). */
+  get logOwed(): boolean {
+    return this.owed;
+  }
   /**
-   * Closes the connection, first emptying the write-ahead log into the file (FR-833, R868 1 b): a checkpoint a
-   * destruction owes (it stayed busy) is made here. A checkpoint that fails here is left to the next open.
+   * Empties the write-ahead log and zeroes the file that held it (`scrubLog`). Busy, or WAL not restored: owed, and
+   * tried again in the background every `logRetryMs` until it succeeds or the index closes. Never throws.
+   */
+  scrubLog(opts: { wait?: boolean } = {}): LogScrub {
+    const r = scrubLog(this.conn, opts);
+    if (r.scrub === "busy" || !r.walRestored) this.owe();
+    else {
+      this.owed = false;
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    return r.scrub;
+  }
+  /** Marks the scrub owed and starts the one retry timer (never more than one; none on a closed connection). */
+  private owe(): void {
+    this.owed = true;
+    if (!this.conn.open || this.timer !== undefined) return;
+    this.timer = setTimeout(() => this.tick(), this.logRetryMs);
+    this.timer.unref?.();
+  }
+  /** The background retry: one try without the busy wait (a refused try costs about a millisecond). */
+  private tick(): void {
+    this.timer = undefined;
+    if (!this.conn.open) return;
+    this.scrubLog({ wait: false });
+  }
+  /**
+   * Closes the connection, first emptying the write-ahead log (FR-833, R868 1 b): the log is emptied by a short switch
+   * of journal mode and the detached file zeroed (FR-833 round 28); refused (another connection attached): TRUNCATE as
+   * before. The retry timer goes first, so none survives a close. A scrub that is busy here is left to the next open.
    */
   close(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
     if (!this.conn.open) return;
-    try {
-      checkpointTruncate(this.conn);
-    } catch {
-      // busy or failing: the next open makes it
-    }
+    scrubLog(this.conn);
     this.conn.close();
   }
   /** Closes the current connection (if open) and opens `<root>/library.sqlite` again. */
   reopen(): IndexDb {
     this.close();
-    this.conn = openIndex(this.root);
+    const o = openIndexScrubbed(join(this.root, INDEX_FILE));
+    this.conn = o.db;
+    if (o.scrub === "busy" || !o.walRestored) this.owe();
+    else this.owed = false;
     return this.conn;
   }
 }
@@ -82,6 +126,11 @@ export function openIndex(root: string): IndexDb {
 
 /** Opens the index at an explicit path (rebuild uses a temporary file). */
 export function openIndexAt(path: string): IndexDb {
+  return openIndexScrubbed(path).db;
+}
+
+/** `openIndexAt`, with the result of the open's scrub of the log (the handle owes it when busy). */
+function openIndexScrubbed(path: string): { db: IndexDb; scrub: LogScrub; walRestored: boolean } {
   const db = new Database(path, { timeout: 1000 });
   try {
     db.pragma("journal_mode = WAL");
@@ -94,15 +143,12 @@ export function openIndexAt(path: string): IndexDb {
     db.close();
     throw err;
   }
-  // FR-833 (R868 1 b): every open empties the log into the file before the index is used (cheap when it is empty), so
-  // a checkpoint a destruction owed — it stayed busy, or the process ended first — is made now. Busy or failing, the
-  // open goes on: the log is emptied at the close or the next open.
-  try {
-    checkpointTruncate(db);
-  } catch {
-    // left for the close or the next open
-  }
-  return db;
+  // FR-833 (R868 1 b; round 28): every open empties the log before the index is used (nothing to do when it is absent or
+  // empty), so a scrub a destruction owed — it stayed busy, or the process ended first — is made now: a short switch of
+  // journal mode lets SQLite empty and unlink the log, and the detached file is zeroed. Refused (another connection
+  // attached): TRUNCATE as before. Busy, the open goes on and the handle retries in the background.
+  const r = scrubLog(db);
+  return { db, ...r };
 }
 
 /** Throws unless a `wal_checkpoint(TRUNCATE)` fully succeeded. */
@@ -112,24 +158,131 @@ export function checkpointTruncate(db: IndexDb): void {
 }
 
 /**
- * `checkpointTruncate`, tried again while busy: at most `tries` tries, `gapMs` apart. True when the log was emptied.
- * Never throws (a destruction is done whether or not its checkpoint could be made; R868 1 a).
+ * What a scrub of the log did. `scrubbed`: no frame is left in any file, and the log that held them (if any) was zeroed
+ * or never held words; `emptied`: the switch was refused and TRUNCATE succeeded (the frames in no file, their blocks
+ * freed unzeroed); `busy`: the log may still hold frames in the file.
  */
-export async function checkpointTruncateRetrying(
-  db: () => IndexDb,
-  sleep: (ms: number) => Promise<void>,
-  tries = 3,
-  gapMs = 200,
-): Promise<boolean> {
-  for (let i = 0; ; i++) {
+export type LogScrub = "scrubbed" | "emptied" | "busy";
+
+/** Test seam, honoured only when NODE_ENV is "test": runs between the scrub's two switches of journal mode. */
+export const indexSeams: { betweenSwitches?: () => void } = {};
+
+const modeOf = (db: IndexDb): string => String(db.pragma("main.journal_mode", { simple: true }));
+
+/**
+ * Empties the index's write-ahead log and zeroes the file that held it (FR-833 round 28). Synchronous throughout: no
+ * other JavaScript runs between its steps. The log is opened first through the guarded open (one name only); a short
+ * switch of `main`'s journal mode to DELETE lets SQLite checkpoint completely and unlink the log (it refuses while
+ * another connection is attached), the switch back to WAL and one read of `main` make the new side files, and the held
+ * descriptor is then zeroed only when no name reaches it. Refused: TRUNCATE as before. On Windows: TRUNCATE (FR-833's
+ * Windows half). `wait: false` turns the busy wait off for the TRUNCATE (the background retry never blocks). Never throws.
+ */
+export function scrubLog(db: IndexDb, opts: { wait?: boolean } = {}): { scrub: LogScrub; walRestored: boolean } {
+  try {
+    if (!db.open || db.inTransaction) return { scrub: "busy", walRestored: true };
+  } catch {
+    return { scrub: "busy", walRestored: true };
+  }
+  const wal = `${db.name}-wal`;
+  let nothingToZero = false;
+  zero: {
+    if (process.platform === "win32") {
+      nothingToZero = true;
+      break zero;
+    }
+    let mode: string;
     try {
-      const conn = db();
-      if (!conn.open) return false;
-      checkpointTruncate(conn);
-      return true;
+      mode = modeOf(db);
     } catch {
-      if (i + 1 >= tries) return false;
-      await sleep(gapMs);
+      break zero;
+    }
+    if (mode === "wal") {
+      let size = 0;
+      try {
+        size = lstatSync(wal).size;
+      } catch {
+        size = 0; // absent
+      }
+      if (size === 0) {
+        nothingToZero = true;
+        break zero;
+      }
+    }
+    const fd = openForOverwriteSync(wal);
+    let left = false;
+    try {
+      try {
+        db.pragma("main.journal_mode = DELETE");
+      } catch {
+        // refused (another connection attached, a statement running): read back below
+      }
+      try {
+        left = modeOf(db) === "delete";
+      } catch {
+        left = false;
+      }
+      if (!left) break zero;
+      if (process.env.NODE_ENV === "test") indexSeams.betweenSwitches?.();
+      try {
+        db.pragma("main.journal_mode = WAL");
+      } catch {
+        // refused: read back below, owed
+      }
+      let walRestored = false;
+      try {
+        walRestored = modeOf(db) === "wal";
+      } catch {
+        walRestored = false;
+      }
+      try {
+        db.prepare("SELECT 1 FROM main.meta LIMIT 1").get(); // the new -wal and -shm exist, as after an open
+      } catch {
+        // the next use makes them
+      }
+      let zeroed = false;
+      if (fd !== undefined) {
+        try {
+          zeroed = overwriteDetachedSync(fd);
+        } catch {
+          // freed with its bytes, as before
+        }
+      }
+      return { scrub: zeroed ? "scrubbed" : "emptied", walRestored };
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // closed
+        }
+      }
+    }
+  }
+  // The fallback: today's TRUNCATE.
+  let previous: unknown;
+  try {
+    if (opts.wait === false) {
+      previous = db.pragma("busy_timeout", { simple: true });
+      db.pragma("busy_timeout = 0");
+    }
+    const r = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
+    let walRestored = true;
+    try {
+      walRestored = modeOf(db) === "wal";
+    } catch {
+      walRestored = false;
+    }
+    if (r[0] && r[0].busy !== 0) return { scrub: "busy", walRestored };
+    return { scrub: nothingToZero ? "scrubbed" : "emptied", walRestored };
+  } catch {
+    return { scrub: "busy", walRestored: true };
+  } finally {
+    if (previous !== undefined) {
+      try {
+        db.pragma(`busy_timeout = ${Number(previous)}`);
+      } catch {
+        // closed
+      }
     }
   }
 }
