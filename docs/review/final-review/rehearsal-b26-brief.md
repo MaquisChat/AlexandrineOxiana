@@ -4,6 +4,18 @@ The app's owner (a non-programmer) follows "check cards" on a Mac: numbered step
 
 You build nothing for the product and commit nothing.
 
+## ROLES (this rehearsal is done by several agents; your first message says which role is yours)
+
+`r26-join` is at commit 85f70f9. Files of this rehearsal (all under `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/` unless a full path is given):
+
+- **SETUP** (one agent, first): does the first bullet of "Where and how" (moves the checkout to build 26, installs, rebuilds what the harness needs), proves the harness works with ONE tiny spec `e2e/zz-rehearsal-setup.spec.ts` (open the app, read one heading), finds out by reading the harness (not by trying) whether TWO spec files can be run at the same time by two agents in this one checkout without disturbing each other (ports, library folders, any global set-up or clean-up the e2e command does, any step that ends "stale" processes), and writes `rehearsal-b26-setup.md`: the exact command to run one spec file, how the harness is driven, the stand-ins, and "PARALLEL: safe / not safe" with the reason. Removes its own spec. Runs no scenario.
+- **GROUP A** (destruction): scenarios B1, B2, B4, in that order. Spec `e2e/zz-rehearsal-A.spec.ts`, helpers `e2e/zz-rehearsal-A-*`; evidence files `A-<scenario>-<step>.png` and `.txt`; report `rehearsal-b26-A.md`.
+- **GROUP B** (transcription and imports): scenarios B3, B6, B7, B8, B5, in that order. Spec `e2e/zz-rehearsal-B.spec.ts`, helpers `e2e/zz-rehearsal-B-*`; evidence files `B-<scenario>-<step>.png` and `.txt`; report `rehearsal-b26-B.md`.
+- GROUPS do NOT move the checkout, install or rebuild: SETUP has done it; read `rehearsal-b26-setup.md` first and use its command. The other group may be working in the same checkout at the same time: touch only files whose names carry YOUR letter; never end a process you did not start yourself (no `pkill`, no `killall`; only process ids your own run started); at the end `git status --short` must show no file of yours (the other group's files may be there).
+- **Evidence at every step that matters: the screenshot AND, under the same name with `.txt`, the `innerText` of the page (or of the dialog or card you quote from), written by the spec itself.** A second agent, who has not seen the app, will check every sentence you quote against these `.txt` files by exact match. A quote with no `.txt` file behind it counts as not rehearsed.
+- Test output goes to a log file in the scratchpad folder (`> …/rehearsal-b26/<letter>-run-<n>.log 2>&1`); read it with the Read tool, `grep` or `tail`. Never pipe a test run into `rev` or `head`.
+- Each group's report ends with its own **CARDS** and **FAULTS MET** sections for the cards it walked (see "Report").
+
 ## What build 26 changes (hints to confirm or refute, not facts)
 1. **Governance screen, "Retention and destruction":** after a successful "Save changes" the list under "Due for destruction" is read again at once (in build 25 it went on saying "Nothing is due for destruction." until the screen was left and opened again). A time zone typed into the card's field and not yet saved with "Save time zone" stays in the field after "Save changes".
 2. **Transcript screen, "Speech model":** the list no longer always starts on "medium". It shows the model of a transcription that is running or waiting; otherwise "medium" if that is installed (or if it is not known which are); otherwise the most accurate installed model; a model the person picked is kept while the screen is open.
@@ -30,6 +42,10 @@ You build nothing for the product and commit nothing.
 **B5. Working copies (nothing a person should notice).** (a) Drop a PDF on the Library's drop zone into a project that accepts it; (b) import a folder holding a ZIP archive with two small PDFs through the Import wizard (find how the wizard takes an archive; if it does not take one here, import the folder of PDFs and say so); (c) if the first rehearsal's stand-in downloader can be used, capture one link on the Capture screen. After each: is everything stored and shown as before (the report line, the source's "Files" list), and what does `<library>/.tmp/` hold right after the work ends? Then close and start the app again (as the harness allows): does it open as before?
 
 **B6. If time is left: the owner's first card (lock during a transcription), once through,** to see that nothing in it changed besides the "Speech model" sentence.
+
+**B7. The owner's second card on build 26, once through, step by step as written** in the first report's CARDS section: every "you should see" sentence still exactly so?
+
+**B8. The owner's fifth card on build 26, once through, step by step as written:** every "you should see" sentence still exactly so?
 
 **Also note, wherever you meet it:** anything that looks broken or confusing to a person on the way; anything that differs from the first report without being one of the three changes above.
 
