@@ -114,3 +114,57 @@ None that blocked the build. One reading to confirm: ruling 1e is built per ASSE
 No test of the suite took more than 10 s (a third of the 30 s time-out). One early run of the working-copies file, against a stub before the build, showed T1 at 14 s and T4 at 10 s (two earlier tests in the same run had hung on the not-yet-existing seam); alone, T4 took 181 ms, and every run at head took under 1 s.
 
 Scratch files I made: `/tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad/` (`mut.py`, `runt.sh`, `runf.sh`, `fr837-wc.bak`, `run-*.json`), in my own session scratchpad; nothing in a shared folder.
+
+## Follow-up (rulings A and B)
+
+**New head: 3954f45** (e5caa2d Ruling A, 3954f45 Ruling B). Not pushed; `git status --short` empty. No test that exists at d7bc7aa was changed. Where this section and the sections above disagree, this one holds (the `assets` field and E2's old expectation are gone).
+
+### Ruling A: overwrite whenever any destruction is in progress in the project
+- `destroy-jobs.ts:103` `destroyingIn(root, projectId)`: true if any registered destruction has this root and project. The `assets` parameter is gone; nothing else used it.
+- `stored-copies.ts`: the `assets` field is gone from `StoredCopies`; the call is `destroyingIn(c.root, c.projectId)`.
+- Callers: `import/bulk/run.ts` `dropStored(inputs)` (the `sf` parameter went with `assets`; the group store now iterates `group`, which matches `stored` item for item), `capture/link-capture.ts:627`, and the U1 test call. Nothing else needed `assets`.
+- Tests in `fr837-bulk-copies.test.ts`:
+  - E2 inverted: a destruction of another source's file in the same project means the hard link reads zeros over its full length. Seen failing before the build, by assertion.
+  - E3 added: a destruction in another project of the same library means the copy is unlinked and its hard link still reads its bytes. It passed before the build; it guards against the project id not being compared.
+  - A1 stays as the guard against blanket overwriting.
+
+### Ruling B: a capture's stored captions and transcript leave `capture-<uuid>/` at once
+Nothing in `captureOne` reads those files after their store:
+- A caption path `f` is used only as `fromPath` of its own store (`capture/link-capture.ts:640`). After the loop, only the `captionsFailed` note is read (:662).
+- The transcription's `r.files` are read only by `storeTranscript` (`transcript-store.ts:42-65`). Its result holds library paths, and `transcribe()` (:446) does not read it.
+- There is no retry in `captureOne`. The capture's `transcribe` step reads the stored media in the library, not the folder.
+- `profile-capture.ts` sees only the outcome of `captureItem`.
+
+Built:
+- `capture/link-capture.ts:658`: after each caption's successful store, `dropStoredCopies({ root, projectId, work, paths: [f] })`.
+- `capture/link-capture.ts:437-440`: in `runTranscription`, after `storeTranscript`, `dropStoredCopies({ root, projectId, work, paths: r.files })`.
+  - `runTranscription` is shared with `transcribeSource` (the CLI's transcription of a stored source). There the same removal now happens just before that work folder's own removal.
+
+Tests in `fr837-capture-copies.test.ts`, all seen failing first by assertion:
+- C1 (changed; it is my own test): held in its transcription. No file in the folder equals a stored original's or the stored captions' bytes. The source has one platform-captions asset during the hold and keeps it afterwards; the outcome is `created`.
+- C2 (new): the transcription runs and is stored, and the capture is held at its folder's removal. The hold is a test-only wrapper of `fs/promises` `rm`; no product seam was needed. Both transcript files (vtt, json) are stored, and no file in the folder equals any stored asset's bytes.
+- C3 (new): a destruction of another source in the project is planned and held before its change at the moment the captions are stored. A hard link to the captions file, taken before their store, reads zeros over its full length while the capture is held in its transcription.
+
+### Mutation rows (each alone, restored with `git checkout`)
+| mutation | file run | failing tests | how |
+|---|---|---|---|
+| A: `destroyingIn` always true | bulk | A1, E3 (2) | assertion |
+| A: `destroyingIn` always false | bulk | E1, E2 (2) | assertion |
+| A: project id not compared (root only) | bulk | E3 (1) | assertion |
+| B: removal after a caption's store dropped | capture | C1, C2, C3 (3) | assertion |
+| B: removal after the transcript's store dropped | capture | C2 (1) | assertion |
+
+### Runs (head 3954f45, each file alone in the foreground, nice -n 10, no `--testTimeout`)
+| file | result | slowest test |
+|---|---|---|
+| import/bulk/fr837-bulk-copies.test.ts ×3 | 8/8 ×3 | A1 656 / 699 / 784 ms |
+| capture/fr837-capture-copies.test.ts ×3 | 3/3 ×3 | C1 323 / 323 / 402 ms |
+| fr837-working-copies.test.ts ×3 | 10/10 ×3 | T1 243 ms; T4 170 / 129 ms |
+| capture/link-capture.test.ts | 70 passed, 1 skipped | I7/M5 772 ms |
+| capture/link-capture-locked.test.ts | 3 passed | 76 ms |
+| capture/profile-capture.test.ts | 69 passed (file 105 s) | I1 3582 ms |
+| import/bulk/bulk.test.ts | 134 passed | "keeps a batch tag and a batch collection…" 2711 ms |
+| import/zotero-web.test.ts | 99 passed | "since is recorded only when nothing failed…" 712 ms |
+| `pnpm --filter @ao/library typecheck` | exit 0 | |
+
+No test took more than 10 s. **NEEDS A RULING:** none.
