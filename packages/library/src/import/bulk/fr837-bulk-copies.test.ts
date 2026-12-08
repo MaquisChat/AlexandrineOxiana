@@ -12,7 +12,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
@@ -44,6 +44,8 @@ import Database from "better-sqlite3";
 import { rememberApprovedFolders } from "../approved-folders.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture.mjs";
+import { serialStore } from "../project-queue.js";
+import { noteAbandonedRead } from "../../fs/source-stop.js";
 
 const hooks = vi.hoisted(() => ({
   /** Single stores so far (1-based in the hooks). */
@@ -54,6 +56,8 @@ const hooks = vi.hoisted(() => ({
   after: undefined as undefined | ((n: number, sf: SourceFile) => Promise<void>),
   /** Group stores so far. */
   groups: 0,
+  /** FR-849: awaited after a group store has gone through (before the run goes on). */
+  afterGroup: undefined as undefined | (() => Promise<void> | void),
 }));
 vi.mock("../../repo/repo.js", async (orig) => {
   const real = await orig<typeof import("../../repo/repo.js")>();
@@ -66,9 +70,11 @@ vi.mock("../../repo/repo.js", async (orig) => {
       await hooks.after?.(n, sf);
       return sf;
     },
-    createSourcesRefusing: (...a: Parameters<typeof real.createSourcesRefusing>) => {
+    createSourcesRefusing: async (...a: Parameters<typeof real.createSourcesRefusing>) => {
       hooks.groups++;
-      return real.createSourcesRefusing(...a);
+      const out = await real.createSourcesRefusing(...a);
+      await hooks.afterGroup?.();
+      return out;
     },
   };
 });
@@ -76,17 +82,44 @@ const fsHooks = vi.hoisted(() => ({
   /** A removal (`fs/promises` rm) of a path this matches fails (as EACCES would); counted. */
   rmFails: undefined as undefined | ((path: string) => boolean),
   failedRms: 0,
+  /** FR-849: the paths of the removals that failed (an entry's file may be tried again once its item's outcome is final). */
+  failedPaths: new Set<string>(),
+  /** FR-849: awaited before each removal (`rm`), with its path. */
+  beforeRm: undefined as undefined | ((path: string) => Promise<void>),
+  /** FR-849: told after a folder is made (`mkdir`), with its path. */
+  onMkdir: undefined as undefined | ((path: string) => void),
+  /** FR-849 (Ruling R918 5): told of each realpath, lstat, stat, open and rm, with its path. */
+  onCall: undefined as undefined | ((op: string, path: string) => void),
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   const rm = (async (path: unknown, ...rest: unknown[]) => {
+    fsHooks.onCall?.("rm", String(path));
+    await fsHooks.beforeRm?.(String(path));
     if (fsHooks.rmFails?.(String(path))) {
       fsHooks.failedRms++;
+      fsHooks.failedPaths.add(String(path));
       throw Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" });
     }
     return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
   }) as typeof real.rm;
-  return { ...real, default: { ...real, rm }, rm };
+  const told =
+    <T>(op: string, fn: T): T =>
+    ((path: unknown, ...rest: unknown[]) => {
+      fsHooks.onCall?.(op, String(path));
+      return (fn as (...a: unknown[]) => unknown)(path, ...rest);
+    }) as T;
+  const realpath = told("realpath", real.realpath);
+  const lstat = told("lstat", real.lstat);
+  const stat = told("stat", real.stat);
+  const open = told("open", real.open);
+  const mkdir = (async (path: unknown, ...rest: unknown[]) => {
+    const out = await (real.mkdir as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+    fsHooks.onMkdir?.(String(path));
+    return out;
+  }) as typeof real.mkdir;
+  const over = { rm, realpath, lstat, stat, open, mkdir };
+  return { ...real, default: { ...real, ...over }, ...over };
 });
 
 const FAST = 2 ** 10;
@@ -142,6 +175,14 @@ afterEach(async () => {
   for (const r of releases.splice(0)) r();
   hooks.before = undefined;
   hooks.after = undefined;
+  hooks.afterGroup = undefined;
+  fsHooks.rmFails = undefined;
+  fsHooks.failedRms = 0;
+  fsHooks.failedPaths.clear();
+  fsHooks.beforeRm = undefined;
+  fsHooks.onMkdir = undefined;
+  fsHooks.onCall = undefined;
+  shredSeams.failFor = undefined;
   retentionSeams.betweenPlanAndChange = undefined;
   secrets.restore();
   await agent.close();
@@ -546,6 +587,14 @@ interface Entry {
   name: string;
   bytes: Buffer;
   doi?: string;
+  /** FR-849: the item's key (default: an archive entry's, `<archive>!/<name>`). */
+  key?: string;
+  /** FR-849: the folder under the work folder the file is written to (default `zip-1`). */
+  dir?: string;
+  /** FR-849: false gives the item no reference metadata. */
+  meta?: false;
+  /** FR-849: the item names the file of this earlier entry (nothing is written for it). */
+  same?: string;
 }
 interface Seen {
   /** The entries' unpacked paths, by name. */
@@ -563,9 +612,14 @@ function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Prom
     kind: "zip",
     location: "synthetic-fr837-archive.zip",
     async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
-      const dir = join(await ctx!.workDir(), "zip-1");
-      await mkdir(dir, { recursive: true });
+      const work = await ctx!.workDir();
       for (const e of entries) {
+        if (e.same) {
+          seen.paths.set(e.name, seen.paths.get(e.same)!);
+          continue;
+        }
+        const dir = join(work, e.dir ?? "zip-1");
+        await mkdir(dir, { recursive: true });
         const path = join(dir, e.name);
         await writeFile(path, e.bytes);
         seen.paths.set(e.name, path);
@@ -574,9 +628,9 @@ function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Prom
       for (const e of entries) {
         await hooksIn.before?.(e.name);
         yield {
-          key: `synthetic-fr837-archive.zip!/${e.name}`,
+          key: e.key ?? `synthetic-fr837-archive.zip!/${e.name}`,
           files: [{ path: seen.paths.get(e.name)!, mime: "application/pdf", bytes: e.bytes.length }],
-          referenceMetadata: referenceMetadata({ type: "article-journal", title: e.doi ? "Merged here" : `Entry ${e.name}`, ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }),
+          ...(e.meta === false ? {} : { referenceMetadata: referenceMetadata({ type: "article-journal", title: e.doi ? "Merged here" : `Entry ${e.name}`, ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }) }),
         };
         seen.afterEach.push({ name: e.name, exists: Object.fromEntries([...seen.paths].map(([n, p]) => [n, existsSync(p)])) });
       }
@@ -604,7 +658,7 @@ describe("FR-837 (R906 1): an archive entry merged into an existing source leave
     expect(stored[0]!.equals(merged)).toBe(true);
   });
 
-  it("M2. a merge whose change is refused (the rules changed before it): the entry's unpacked file is kept, as before FR-837", async () => {
+  it("T5 (FR-849; M2 inverted, Ruling R918 1). a merge whose change is refused (the rules changed before it): the item fails, and the entry's unpacked file is gone when the scan moves on", async () => {
     const p = await project();
     await existingByDoi(p);
     const seen = newSeen();
@@ -616,7 +670,7 @@ describe("FR-837 (R906 1): an archive entry merged into an existing source leave
     });
     const r = await (await bulk.startBatch(p.id, adapter, { duplicates: "merge" })).done;
     expect(r.counts).toMatchObject({ merged: 0, failed: 1 });
-    expect(seen.afterEach).toEqual([{ name: "merged.pdf", exists: { "merged.pdf": true } }]);
+    expect(seen.afterEach).toEqual([{ name: "merged.pdf", exists: { "merged.pdf": false } }]);
   });
 
   it("M3. a destruction in progress in the project when the merge has stored the entry: its unpacked file is overwritten (a hard link taken beforehand reads zeros over its full length)", async () => {
@@ -744,7 +798,7 @@ describe("FR-837 (R906 2): a removal that fails does not fail the import", () =>
     const works = await run();
     fsHooks.rmFails = (path) => /[/\\]batch-[^/\\]+[/\\]zip-\d+[/\\][^/\\]+\.pdf$/u.test(path);
     const fails = await run();
-    expect(fsHooks.failedRms).toBe(3);
+    expect(fsHooks.failedPaths.size).toBe(3); // FR-849: each entry's own removal failed (tried again at its final outcome)
     expect(fails).toEqual(works);
     expect(works.counts.created + works.counts.needsReview).toBe(3);
     expect(unhandled).toEqual([]);
@@ -1097,4 +1151,452 @@ describe("FR-837 (R912 2): an item marked gone from Zotero and seen again unchan
     expect(r.counts).toMatchObject({ backInZotero: 1, backInZoteroUpdated: 0, updated: 0, unchanged: 0 });
     expect((await repo.getSource(p.id, sid)).source.availability).toEqual(earlier);
   });
+});
+
+// ---------- FR-849 (Ruling R918): an item's own work-folder files go once its outcome is final, whatever it is ----------
+
+const F849 = {
+  a: "FR849-entry-a-Jt4Lw8",
+  c: "FR849-entry-c-Pq7Xs2",
+  next: "FR849-next-entry-Ub5Mk3",
+  one: "FR849-queued-one-Vd8Rn6",
+  two: "FR849-queued-two-Cy3Hf9",
+  three: "FR849-archive-three-Ks2Wq4",
+  odd: "FR849-odd-bytes-Ze6Gt1",
+} as const;
+/** Bytes of no type `file-type` knows (plain text after two control bytes). */
+const oddBytes = (mark: string) => Buffer.from(`\u0001\u0002 ${mark} ${"no known kind of file ".repeat(40)}`);
+
+/** The newest journal line of each item of the batch, by item key. */
+async function linesOf(p: Project, batchId: string): Promise<Map<string, { key: string; outcome: string; reason?: string; notes?: string[]; sourceId?: string }>> {
+  const report = await bulk.batchReport(p.id, batchId);
+  const dir = join(lib.root, p.folder, "imports", `batch-${String(report.number).padStart(4, "0")}`);
+  const out = new Map<string, { key: string; outcome: string; reason?: string; notes?: string[]; sourceId?: string }>();
+  for (const l of (await readFile(join(dir, "journal.jsonl"), "utf8")).split("\n")) {
+    if (!l.trim()) continue;
+    const e = JSON.parse(l) as { key?: string; outcome?: string };
+    if (typeof e.key === "string" && typeof e.outcome === "string") out.set(e.key, e as { key: string; outcome: string });
+  }
+  return out;
+}
+const entryKey = (name: string) => `synthetic-fr837-archive.zip!/${name}`;
+const sourcesWithBytes = async (p: Project, bytes: Buffer) => {
+  let n = 0;
+  for (const id of repo.listSourceIds(p.id)) if ((await storedBytes(p, id)).some((b) => b.equals(bytes))) n++;
+  return n;
+};
+const fingerprint849 = async (path: string) => {
+  const s = await stat(path);
+  return { bytes: await readFile(path), id: [s.ino, s.size, s.mtimeMs] };
+};
+const provenance849 = () => ({ captureMethod: "manual_upload" as const, capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public" as const, basis: "test basis" }, identifiable: false });
+/** A source of `p` holding `bytes` as its original (stored by another writer than the batch). */
+async function storedElsewhere(p: Project, bytes: Buffer, title = "Stored elsewhere") {
+  const f = join(tmp, `elsewhere-${randomUUID()}.pdf`);
+  await writeFile(f, bytes);
+  return repo.createSource(
+    p.id,
+    {
+      projectIds: [p.id],
+      type: "article-journal",
+      title: { variants: [{ lang: "en", kind: "original", value: title }] },
+      creators: [],
+      identifiers: {},
+      caseAttributes: {},
+      availability: { status: "available" },
+      collectionIds: [],
+      tagIds: [],
+      participantIds: [],
+    },
+    [{ path: f, role: "original", handling: "copy" }],
+    { provenance: provenance849() },
+  );
+}
+
+describe("FR-849 (R918): an archive entry skipped as a duplicate leaves the work folder when it is decided", () => {
+  it("T1. archive [a.pdf, b.pdf (a's bytes), c.pdf]: one duplicate; when the scan asks for c, a's and b's unpacked files are gone and c's is there; the project holds one source with a's bytes", async () => {
+    const p = await project();
+    const a = await marked("Entry a", F849.a);
+    const seen = newSeen();
+    const r = await (await bulk.startBatch(p.id, archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen))).done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.duplicates).toBe(1);
+    expect(await sourcesWithBytes(p, a)).toBe(1);
+    expect(seen.afterEach[1]!.exists).toEqual({ "a.pdf": false, "b.pdf": false, "c.pdf": true });
+  });
+
+  it("T2. as T1, a hard link to b's unpacked file taken once it is written, no destruction anywhere: after the run the link still reads b's bytes (unlinked, never overwritten)", async () => {
+    const p = await project();
+    const a = await marked("Entry a", F849.a);
+    const seen = newSeen();
+    let b: Awaited<ReturnType<typeof linkTo>> | undefined;
+    const adapter = archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen, {
+      written: async () => {
+        b = await linkTo(seen.paths.get("b.pdf")!);
+      },
+    });
+    const r = await (await bulk.startBatch(p.id, adapter)).done;
+    expect(r.counts.duplicates).toBe(1);
+    expect(await intact(b!)).toBe(true);
+  });
+
+  for (const overwriteFails of [false, true]) {
+    const T3 = "T3. as T1, a destruction of another source of the project planned and held before its change when b is decided: a hard link to b's unpacked file reads zeros over its full length; once the destruction has returned, no file under .tmp holds a's bytes";
+    const T14 = "T14 (worst X1). as T3, the overwrite of b failing: b's unpacked file is gone when the scan moves on; the counts are as without the failure";
+    it(overwriteFails ? T14 : T3, async () => {
+      const p = await project();
+      const a = await marked("Entry a", F849.a);
+      const seen = newSeen();
+      let b: Awaited<ReturnType<typeof linkTo>> | undefined;
+      let release: (() => Promise<unknown>) | undefined;
+      if (overwriteFails) shredSeams.failFor = (path) => /[/\\]b\.pdf$/u.test(path);
+      const adapter = archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen, {
+        before: async (name) => {
+          if (name !== "b.pdf") return;
+          b = await linkTo(seen.paths.get("b.pdf")!);
+          release = await holdDestruction(p);
+        },
+      });
+      const r = await (await bulk.startBatch(p.id, adapter)).done;
+      expect(r.state).toBe("finished");
+      expect(r.counts).toMatchObject({ duplicates: 1, failed: 0 });
+      expect(r.counts.created + r.counts.needsReview).toBe(2);
+      expect(seen.afterEach[1]!.exists["b.pdf"]).toBe(false);
+      if (!overwriteFails) expect(await zeroed(b!)).toBe(true);
+      expect(await release!()).toMatchObject({ certificate: expect.anything() });
+      expect(await inTmp(F849.a)).toEqual([]);
+    });
+  }
+
+  it("T4. an existing source with a DOI; archive [x.pdf (that DOI), next.pdf], duplicates skipped: one duplicate, its line says so; x's unpacked file is gone when the scan asks for next; the existing source has no new file", async () => {
+    const p = await project();
+    const target = await existingByDoi(p);
+    const seen = newSeen();
+    const h = await bulk.startBatch(p.id, archiveOf([{ name: "x.pdf", bytes: await marked("Merged here", "FR849-doi-entry-Bn2Yc7"), doi: DOI }, { name: "next.pdf", bytes: await marked("Next", F849.next) }], seen), { duplicates: "skip" });
+    const r = await h.done;
+    expect(r.counts.duplicates).toBe(1);
+    expect((await linesOf(p, h.batchId)).get(entryKey("x.pdf"))).toMatchObject({ outcome: "duplicate", reason: "A source with the same DOI or ISBN is already in the project." });
+    expect((await repo.getSource(p.id, target.source.id)).assets).toEqual([]);
+    expect(seen.afterEach[0]!.exists).toEqual({ "x.pdf": false, "next.pdf": true });
+  });
+
+  it("T6. archive [odd.bin (bytes of no known type), next.pdf], each with reference metadata: odd.bin's item is stored without a file, with the note 'attached file type not supported'; its unpacked file is gone when the scan asks for next", async () => {
+    const p = await project();
+    const seen = newSeen();
+    const h = await bulk.startBatch(p.id, archiveOf([{ name: "odd.bin", bytes: oddBytes(F849.odd) }, { name: "next.pdf", bytes: await marked("Next", F849.next) }], seen));
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    const line = (await linesOf(p, h.batchId)).get(entryKey("odd.bin"))!;
+    expect(["created", "needs-review"]).toContain(line.outcome);
+    expect(line.notes).toContain("attached file type not supported");
+    expect((await repo.getSource(p.id, line.sourceId!)).assets).toEqual([]);
+    expect(seen.afterEach[0]!.exists).toEqual({ "odd.bin": false, "next.pdf": true });
+  });
+});
+
+describe("FR-849 (R918): queued items' files go when their group's store has returned", () => {
+  const queued = async (): Promise<Entry[]> => [
+    { name: "one.pdf", bytes: await marked("Queued one", F849.one), key: "synthetic:one", dir: "zotero-web/ONE00001", meta: false },
+    { name: "two.pdf", bytes: await marked("Queued two", F849.two), key: "synthetic:two", dir: "zotero-web/TWO00002" },
+    { name: "three.pdf", bytes: await marked("Archive three", F849.three) },
+  ];
+
+  it("T7. items one and two queued; before three (an archive entry, which stores the group first) another writer stores a source holding one's bytes: one reads duplicate; when the scan asks past three, one's and two's files are gone; two is stored with its file's bytes", async () => {
+    const p = await project();
+    const entries = await queued();
+    const seen = newSeen();
+    const h = await bulk.startBatch(
+      p.id,
+      archiveOf(entries, seen, {
+        before: async (name) => {
+          if (name === "three.pdf") await serialStore(repo, p.id, () => storedElsewhere(p, entries[0]!.bytes));
+        },
+      }),
+    );
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    const lines = await linesOf(p, h.batchId);
+    expect(lines.get("synthetic:one")).toMatchObject({ outcome: "duplicate" });
+    const two = lines.get("synthetic:two")!;
+    expect(["created", "needs-review"]).toContain(two.outcome);
+    const stored = await storedBytes(p, two.sourceId!);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.equals(entries[1]!.bytes)).toBe(true);
+    expect(seen.afterEach[2]!.exists).toMatchObject({ "one.pdf": false, "two.pdf": false });
+  });
+
+  for (const destroying of [false, true]) {
+    it(`T8 (worst V1, ${destroying ? "a destruction of another source held in the project" : "plain"}). as T7 without the other writer, one's file replaced by a symbolic link to a person's file before the group is stored: one fails as changed; the person's file is byte-identical with the same inode, size and modification time`, async () => {
+      const p = await project();
+      const entries = await queued();
+      const personDir = join(tmp, `person-${randomUUID()}`);
+      await mkdir(personDir);
+      const person = join(personDir, "interview.pdf");
+      await writeFile(person, await marked("Interview", "FR849-person-linked-Rw3Ja5"));
+      const before = await fingerprint849(person);
+      const release = destroying ? await holdDestruction(p) : undefined;
+      const seen = newSeen();
+      const h = await bulk.startBatch(
+        p.id,
+        archiveOf(entries, seen, {
+          before: async (name) => {
+            if (name !== "three.pdf") return;
+            const one = seen.paths.get("one.pdf")!;
+            await rm(one);
+            await symlink(person, one);
+          },
+        }),
+      );
+      const r = await h.done;
+      if (release) expect(await release()).toMatchObject({ certificate: expect.anything() });
+      expect(r.state).toBe("finished");
+      expect((await linesOf(p, h.batchId)).get("synthetic:one")).toMatchObject({ outcome: "failed", reason: "The file changed during the import, so it was not imported." });
+      expect(existsSync(person)).toBe(true);
+      const after = await fingerprint849(person);
+      expect(after.bytes.equals(before.bytes)).toBe(true);
+      expect(after.id).toEqual(before.id);
+    });
+  }
+
+  it("T9 (guard). item one queued owning w/one.pdf; item two naming the same file, without reference metadata: two fails (its file left out as the same file as another item in this batch); one is stored with its file's bytes", async () => {
+    const p = await project();
+    const one = await marked("Queued one", F849.one);
+    const seen = newSeen();
+    const h = await bulk.startBatch(
+      p.id,
+      archiveOf(
+        [
+          { name: "one.pdf", bytes: one, key: "synthetic:one", dir: "w" },
+          { name: "two.pdf", bytes: one, key: "synthetic:two", same: "one.pdf", meta: false },
+        ],
+        seen,
+      ),
+    );
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    const lines = await linesOf(p, h.batchId);
+    const two = lines.get("synthetic:two")!;
+    // Its only file was left out as "same file as another item in this batch"; with no reference metadata left, its line
+    // carries that file's reason.
+    expect(two).toMatchObject({ outcome: "failed", reason: "The same file is already in the project." });
+    const first = lines.get("synthetic:one")!;
+    expect(["created", "needs-review"]).toContain(first.outcome);
+    const stored = await storedBytes(p, first.sourceId!);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.equals(one)).toBe(true);
+  });
+});
+
+describe("FR-849 (R918): an item passed by on a resume leaves the work folder at once", () => {
+  it("T11. archive [a, b, c]; suspended after a, then resumed with the same adapter: in the resumed run, when b is about to be yielded, a's re-unpacked file no longer exists; the counts are as an uninterrupted run's", async () => {
+    const p = await project();
+    const entries = [
+      { name: "a.pdf", bytes: await marked("Entry a", F849.a) },
+      { name: "b.pdf", bytes: await marked("Entry b", "FR849-entry-b-Hm9Qe2") },
+      { name: "c.pdf", bytes: await marked("Entry c", F849.c) },
+    ];
+    const started = bulk.startBatch(p.id, archiveOf(entries, newSeen()));
+    hooks.after = async (n) => {
+      if (n === 1) void (await started).suspend();
+    };
+    const h = await started;
+    expect((await h.done).state).toBe("paused");
+    hooks.after = undefined;
+    const seen = newSeen();
+    let aAtB: boolean | undefined;
+    const resumed = await bulk.resumeBatch(
+      p.id,
+      h.batchId,
+      archiveOf(entries, seen, {
+        before: async (name) => {
+          if (name === "b.pdf") aAtB = existsSync(seen.paths.get("a.pdf")!);
+        },
+      }),
+    );
+    const r = await resumed.done;
+    expect(r.state).toBe("finished");
+    expect(r.counts).toMatchObject({ duplicates: 0, failed: 0 });
+    expect(r.counts.created + r.counts.needsReview).toBe(3);
+    expect(aAtB).toBe(false);
+  });
+});
+
+describe("FR-849 (R918): a person's own files are never touched, whatever the item's outcome", () => {
+  for (const destroying of [false, true]) {
+    it(`T12 (worst P1, ${destroying ? "a destruction of another source held in the project" : "plain"}). a folder batch with an archive in it, one folder file a duplicate of a stored source and one of no known type: the person's files are byte-identical with the same inode, size and modification time`, async () => {
+      const p = await project();
+      const dup = await marked("Duplicate", `FR849-person-dup-${destroying}`);
+      await storedElsewhere(p, dup);
+      const src = join(tmp, `own-${randomUUID()}`);
+      await mkdir(src, { recursive: true });
+      const own = [join(src, "dup.pdf"), join(src, "odd.bin")];
+      await writeFile(own[0]!, dup);
+      await writeFile(own[1]!, oddBytes(`FR849-person-odd-${destroying}`));
+      await writeFile(join(src, "c.zip"), buildZip([{ name: "c.pdf", data: await marked("Entry c", F849.c) }]));
+      const before = await Promise.all(own.map(fingerprint849));
+      const release = destroying ? await holdDestruction(p) : undefined;
+      const r = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+      if (release) expect(await release()).toMatchObject({ certificate: expect.anything() });
+      expect(r.counts.duplicates).toBeGreaterThanOrEqual(1);
+      const after = await Promise.all(own.map(fingerprint849));
+      expect(after.map((f) => f.bytes)).toEqual(before.map((f) => f.bytes));
+      expect(after.map((f) => f.id)).toEqual(before.map((f) => f.id));
+    });
+
+    it(`T12 (the Zotero Local twin, ${destroying ? "a destruction of another source held in the project" : "plain"}). a storage file whose item is a duplicate of a stored source: the file in the person's Zotero storage folder is byte-identical with the same inode, size and modification time`, async () => {
+      const ZGOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+captureMethods: [manual_upload, zotero_import]
+processing:
+  metadata_lookup: []
+`;
+      const dataDir = join(tmp, "Zotero");
+      const linkedDir = join(tmp, "Elsewhere");
+      const pdf = await marked("Okafor", `FR849-person-storage-${destroying}`);
+      const fx = buildZoteroFixture(dataDir, { pdf, linkedPdf: await marked("Adebayo", `FR849-person-linked-${destroying}`), linkedDir });
+      const p = (await repo.createProject({ name: `P${Math.random().toString(36).slice(2, 7)}`, governanceYaml: ZGOV, encryption: { enabled: false } })).project;
+      await storedElsewhere(p, pdf);
+      const before = await fingerprint849(fx.storagePdf);
+      const release = destroying ? await holdDestruction(p) : undefined;
+      const r = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), { approveOutside: { folders: [linkedDir] } })).done;
+      if (release) expect(await release()).toMatchObject({ certificate: expect.anything() });
+      expect(r.counts.duplicates).toBeGreaterThanOrEqual(1);
+      expect(existsSync(fx.storagePdf)).toBe(true);
+      const after = await fingerprint849(fx.storagePdf);
+      expect(after.bytes.equals(before.bytes)).toBe(true);
+      expect(after.id).toEqual(before.id);
+    });
+  }
+
+  it("OWN3 (Ruling R918 5). a folder batch with an archive in it: once the group of the folder's own files is stored, no realpath, lstat, stat, open or removal is made on those files", async () => {
+    const p = await project();
+    const src = join(tmp, `own-${randomUUID()}`);
+    await mkdir(src, { recursive: true });
+    const own = [join(src, "a.pdf"), join(src, "b.pdf")];
+    await writeFile(own[0]!, await marked("Own a", "FR849-own-a-Fs3Kd9"));
+    await writeFile(own[1]!, await marked("Own b", "FR849-own-b-Lx6Tp4"));
+    await writeFile(join(src, "c.zip"), buildZip([{ name: "c.pdf", data: await marked("Entry c", F849.c) }]));
+    const watched = new Set([...own, ...(await Promise.all(own.map((f) => realpath(f))))]);
+    let stored = false;
+    const calls: string[] = [];
+    fsHooks.onCall = (op, path) => {
+      if (stored && watched.has(path)) calls.push(`${op} ${path}`);
+    };
+    hooks.afterGroup = () => {
+      stored = true;
+    };
+    const r = await (await bulk.startBatch(p.id, folderAdapter(src))).done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.created + r.counts.needsReview).toBe(3);
+    expect(stored).toBe(true);
+    expect(calls).toEqual([]);
+    expect(own.every((f) => existsSync(f))).toBe(true);
+  });
+});
+
+describe("FR-849 (R918): a failure while the copies go fails nothing", () => {
+  it("T13. as T1 plus T6's entry, every removal of an unpacked entry failing (EACCES): the same state, counts and stored files as when the removals work; nothing is left unhandled", async () => {
+    const unhandled = listenUnhandled();
+    const run = async () => {
+      const p = await project();
+      const a = await marked("Entry a", F849.a);
+      const r = await (await bulk.startBatch(p.id, archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }, { name: "odd.bin", bytes: oddBytes(F849.odd) }], newSeen()))).done;
+      const shas = (await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)))).flatMap((s) => s.assets.map((x) => x.sha256)).sort();
+      return { state: r.state, counts: r.counts, shas };
+    };
+    const works = await run();
+    fsHooks.rmFails = (path) => /[/\\]batch-[^/\\]+[/\\]zip-\d+[/\\][^/\\]+$/u.test(path);
+    const fails = await run();
+    expect(fsHooks.failedRms).toBeGreaterThanOrEqual(2);
+    expect(fails).toEqual(works);
+    expect(works.counts.duplicates).toBe(1);
+    expect(unhandled).toEqual([]);
+  });
+});
+
+describe("FR-849 (R918): a lock after a duplicate was decided", () => {
+  it("T15 (worst L1). an encrypted project, locked when c is about to be yielded, after b was decided a duplicate: the batch ends on the lock's path; nothing is unhandled; once the place is released no file under .tmp holds b's bytes", async () => {
+    const unhandled = listenUnhandled();
+    const ENC = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: required
+captureMethods: [manual_upload]
+processing:
+  metadata_lookup: []
+`;
+    const { project: p } = await repo.createProject({ name: "Enc849", governanceYaml: ENC, encryption: { enabled: true, passphrase: "pw" } });
+    const a = await marked("Entry a", F849.a);
+    const seen = newSeen();
+    const debugNotes: string[] = [];
+    const withDebug = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle, debug: (n) => void debugNotes.push(n) });
+    const h = await withDebug.startBatch(
+      p.id,
+      archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen, {
+        before: async (name) => {
+          if (name === "c.pdf") await repo.lockProject(p.id);
+        },
+      }),
+    );
+    const r = await h.done;
+    // The lock's path (state "failed", no item's failure; ProjectLockedError, whose note is "The project was locked during
+    // the import; unlock it and resume the batch."). The locked project's batch record cannot be written, so the note
+    // itself is not read back here (as in bulk-abandon's lock case).
+    expect(r.state).toBe("failed");
+    expect(r.counts).toMatchObject({ duplicates: 1, failed: 0 });
+    expect(debugNotes.filter((n) => n.startsWith("bulk import stopped:")).map((n) => n.split("\n")[0])).toEqual(["bulk import stopped: kind=ProjectLockedError class=ProjectLockedError"]);
+    expect(await inTmp(F849.a)).toEqual([]);
+    expect(await batchDirs()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+});
+
+describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item found unchanged", () => {
+  const U = "user:42";
+  let restoreNet: () => void;
+  beforeAll(() => {
+    restoreNet = guardNetwork();
+  });
+  afterAll(() => {
+    restoreNet();
+  });
+  const zdeps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+
+  for (const abandoned of [false, true]) {
+    const T10 = "T10. an attachment of a type not imported, so its part is not kept: run 2 (nothing changed in Zotero, the whole library read) downloads it once more, answers unchanged, and its download is gone before the batch's own end removes the work folder";
+    const T16 = "T16 (guard). as T10, an abandoned read registered in the attachment's download folder before the item is yielded: the download is still there when the batch's own end removes the work folder";
+    it(abandoned ? T16 : T10, async () => {
+      const z = new FakeZotero();
+      await setSecret("zotero-api-key", z.key);
+      const p = await project();
+      const zweb = { libraryType: "user" as const, libraryId: "42", dispatcher: z.agent, sleep: async () => {} };
+      const item = z.addItem(U, { itemType: "journalArticle", title: "Survey data" });
+      const att = z.addItem(U, { itemType: "attachment", contentType: "application/octet-stream", filename: "survey.bin", title: "Data" }, { parent: item, file: { bytes: oddBytes("FR849-zotero-odd-Np5Wd2") } });
+      const first = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+      expect([first.counts.created + first.counts.needsReview, first.counts.failed]).toEqual([1, 0]);
+      z.requests.length = 0;
+
+      let settle = () => {};
+      const never = new Promise<void>((r) => (settle = r));
+      onTestFinished(() => settle());
+      if (abandoned)
+        fsHooks.onMkdir = (path) => {
+          if (/[/\\]zotero-web[/\\]/u.test(path) && path.endsWith(att)) noteAbandonedRead(join(path, "held-read"), never);
+        };
+      let atEnd: string[] | undefined;
+      fsHooks.beforeRm = async (path) => {
+        if (/[/\\]\.tmp[/\\]batch-[^/\\]+$/u.test(path)) atEnd = await walk(path);
+      };
+      const r = await (await startZoteroWebImport(zdeps(), p.id, { ...zweb, full: true })).done;
+      fsHooks.beforeRm = undefined;
+      fsHooks.onMkdir = undefined;
+      expect(r.counts).toMatchObject({ unchanged: 1, failed: 0 });
+      expect(z.requests.filter((q) => q.path.endsWith(`/items/${att}/file`)).length).toBe(1);
+      const inAtt = atEnd!.filter((f) => f.startsWith(`zotero-web/${att}/`));
+      if (abandoned) expect(inAtt).toEqual([`zotero-web/${att}/survey.bin`]);
+      else expect(inAtt).toEqual([]);
+    });
+  }
 });
