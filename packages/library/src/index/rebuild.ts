@@ -693,8 +693,8 @@ export async function openIndexChecked(
     await fsp.access(dbPath);
   } catch {
     started = "missing";
-    // A WAL without its database is no use to the new one.
-    for (const s of ["-wal", "-shm"]) await fsp.rm(dbPath + s, { force: true });
+    // A WAL without its database is no use to the new one (FR-833 round 28, Q4: overwritten before its name goes).
+    for (const s of ["-wal", "-shm"]) await shredIndexFile(dbPath + s);
   }
   let handle: IndexHandle | undefined;
   try {

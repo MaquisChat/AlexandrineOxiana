@@ -691,3 +691,16 @@ describe("FR-833 round 28 (point 4): the rebuild's test gaps", () => {
     expect(done).toBe(true);
   });
 });
+
+describe("FR-833 round 28 (Ruling Q4): the plain removals beside this path overwrite first", () => {
+  it("Q4a: a log found without its database is zeroed before its name goes (openIndexChecked, the database missing)", async () => {
+    handle.close();
+    for (const s of ["", "-wal", "-shm"]) await rm(dbPath() + s, { force: true });
+    await writeFile(walPath(), Buffer.from("qfourawalword in a log left without its database ".repeat(200)));
+    const fd = hold(walPath());
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    expect(checked.needsRebuild).toBe("missing");
+    readsZeros(fd, "the log without its database");
+  });
+});
