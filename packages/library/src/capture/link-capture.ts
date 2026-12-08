@@ -33,7 +33,7 @@
  */
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { applyVerification, eventStamp, nonBlank, verifyDraft, type Asset, type Provenance, type SourceFile } from "@ao/core";
 import type { IndexDb } from "../index/db.js";
 import { findSourceBy, getMeta } from "../index/db.js";
@@ -516,7 +516,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     const root = repoLibrary(repo).root;
     const { work, done } = await makeWork();
     try {
-      // 5. Download. The raw tool output (info JSON with request headers) stays in this folder.
+      // 5. Download. The raw tool output (info JSON with request headers) stays in this folder until its stripped form is made (FR-848).
       let result: JobResult;
       try {
         result = await download(projectId, c, opts, work, !!existing || !!item?.metadataOnly, !existing && !!item?.includeComments, control?.signal ?? item?.signal);
@@ -535,6 +535,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const toolVersion = typeof meta.toolVersion === "string" && meta.toolVersion ? meta.toolVersion : "unknown";
       const tool = (toolName === "gallery-dl" ? "gallery-dl" : "yt-dlp") as CaptureTool;
       const raw = infoFiles.length ? await readJson(infoFiles[0]!, result.encrypted, projectId) : undefined;
+      // FR-848: the raw info has been read for the last time (into memory); every info file leaves the work folder now,
+      // read or not, and whether it could be read or not.
+      await dropStoredCopies({ root, projectId, work, paths: infoFiles });
       // Only the stripped form ever leaves the work folder.
       const stored = stripSnapshot(raw ?? {}, { localPrefixes: [root] });
       const snap = verificationSnapshot(stored, c, tool);
@@ -560,12 +563,15 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const media: string[] = [];
       const thumbs: string[] = [];
       const captions: string[] = [];
+      /** FR-848: the downloads the capture stores as nothing (removed before the store, call B below). */
+      const others: string[] = [];
       const hasAV = files.some((f) => VIDEO_EXT.has(extOf(f)) || AUDIO_EXT.has(extOf(f)));
       for (const f of files) {
         const ext = extOf(f);
         if (CAPTION_EXT.has(ext)) captions.push(f);
         else if (VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext)) media.push(f);
         else if (IMAGE_EXT.has(ext)) (tool === "yt-dlp" && hasAV ? thumbs : media).push(f);
+        else others.push(f);
       }
       const enc = result.encrypted ? { encrypted: true } : {};
       // The quality asked for is recorded with the recording itself (only when it was asked of the downloader).
@@ -587,6 +593,10 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         const path = await writeSnapshot(work, `comments-${i}.platform-comments.json`, stripSnapshot(list, { localPrefixes: [root] }), projectId, result.encrypted);
         inputs.push({ path, role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt: at }, ...enc });
       }
+      // FR-848: the raw comment lists (their stripped forms are written) and the downloaded files nothing stores leave
+      // before the source exists. A path that is also an input or a caption is never handed in.
+      const keep = new Set([...inputs.map((f) => resolve(f.path)), ...captions.map((f) => resolve(f))]);
+      await dropStoredCopies({ root, projectId, work, paths: [...commentFiles, ...others].filter((f) => !keep.has(resolve(f))) });
       const provenance: Provenance = {
         captureMethod: "downloader",
         capturedAt: at,

@@ -8,6 +8,9 @@
  * is in progress in the project at that moment (`destroyingIn`; Ruling A), the copy is overwritten before it is removed
  * (`shredPath`; a failed overwrite still removes it); otherwise it is unlinked. Nothing here throws: a removal that fails
  * fails neither the import nor the capture (the work folder's own removal at the end of the work still follows).
+ *
+ * FR-848: a link capture also hands in its raw tool output (the info JSON, the raw comment lists, the downloads it stores
+ * as nothing) as soon as their last read is done, before the source is stored, under the same rules.
  */
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
@@ -21,7 +24,7 @@ export interface StoredCopies {
   projectId: string;
   /** The work's own folder under `<root>/.tmp/`. */
   work: string;
-  /** The files just stored (as given to the store). */
+  /** The files just stored, or a capture's raw tool output once its last read is done (FR-848). */
   paths: Iterable<string>;
 }
 
