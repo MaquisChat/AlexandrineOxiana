@@ -155,6 +155,15 @@ function AcquiredLine({ asset }: { asset: Asset }) {
   );
 }
 
+// FR-846 A: a file whose raw data was destroyed keeps its record; its line says so, without the size of a file that is gone.
+function destroyedWords(asset: Asset): string | undefined {
+  const { status, destroyedAt } = asset as { status?: unknown; destroyedAt?: unknown };
+  if (status !== "destroyed") return undefined;
+  const when = typeof destroyedAt === "string" ? new Date(destroyedAt) : undefined;
+  const valid = when && !Number.isNaN(when.getTime());
+  return `${asset.kind} · destroyed${valid ? ` on ${ACQUIRED_DATE.format(when)}` : ""}`;
+}
+
 function formatBytes(n: number | undefined): string {
   if (n === undefined) return "";
   if (n < 1024) return `${n} bytes`;
@@ -734,7 +743,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
             <ul className="ao-plain-list">
               {file.assets.map((a) => (
                 <li key={a.id}>
-                  <UserText>{baseName(a.path)}</UserText> <span className="ao-muted">{[a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
+                  <UserText>{baseName(a.path)}</UserText> <span className="ao-muted">{destroyedWords(a) ?? [a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
                   <AcquiredLine asset={a} />
                 </li>
               ))}
