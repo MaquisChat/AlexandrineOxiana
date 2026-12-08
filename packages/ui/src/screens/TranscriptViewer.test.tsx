@@ -1851,3 +1851,170 @@ describe("FR-847: the Speech model list starts on a model that is installed", ()
     });
   });
 });
+
+describe("FR-862: Re-transcribe waits for the first read of the installed tools; the not-installed line goes when the list moves", () => {
+  const LINE = /The speech model “medium” is not installed on this computer, so nothing was transcribed with it\./;
+  const toolsWith = (installed: string[]): ToolsApi =>
+    ({ catalogue: () => Promise.resolve({ tools: ["tiny", "small", "medium", "large-v3"].map((m) => ({ id: `speech-${m}`, installed: installed.includes(m), usable: installed.includes(m) })) }) }) as unknown as ToolsApi;
+  async function openWith(tools: ToolsApi) {
+    const svc = transcriptService();
+    server.use(...svc.handlers);
+    render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" tools={tools} />);
+    await screen.findByText("Hello and welcome.");
+    return svc;
+  }
+  const picker = () => screen.getByLabelText("Speech model") as HTMLSelectElement;
+  const button = () => screen.getByRole("button", { name: "Re-transcribe" }) as HTMLButtonElement;
+  /** The service refuses a start: the speech model "medium" is not installed. */
+  const refuseMedium = () =>
+    server.use(http.post(url("/projects/:id/sources/:sid/transcribe"), () => serviceErrorBody(409, "TOOL_NOT_INSTALLED", "A tool this needs is not installed on this computer.", "speech-medium")));
+
+  it("the button is disabled while the tools read is pending and enabled once it answers", async () => {
+    let answer!: (r: unknown) => void;
+    await openWith({ catalogue: () => new Promise((r) => (answer = r)) } as unknown as ToolsApi);
+    expect(button().disabled).toBe(true);
+    await act(async () => answer({ tools: ["tiny", "medium"].map((m) => ({ id: `speech-${m}`, installed: true, usable: true })) }));
+    expect(button().disabled).toBe(false);
+    expect(picker().value).toBe("medium");
+  });
+
+  it("the tools read fails: the button is enabled and the list shows medium", async () => {
+    let fail!: (e: unknown) => void;
+    await openWith({ catalogue: () => new Promise((_, f) => (fail = f)) } as unknown as ToolsApi);
+    expect(button().disabled).toBe(true);
+    await act(async () => fail(new Error("not reachable")));
+    expect(button().disabled).toBe(false);
+    expect(picker().value).toBe("medium");
+  });
+
+  it("with the tools read held, a click sends no request to start a transcription", async () => {
+    const svc = await openWith({ catalogue: () => new Promise(() => {}) } as unknown as ToolsApi);
+    await userEvent.setup().click(button());
+    fireEvent.click(button());
+    await new Promise((r) => setTimeout(r, 30));
+    expect(svc.log.transcribed).toEqual([]);
+  });
+
+  it("a refusal line for medium goes when the list moves to tiny, an installed model", async () => {
+    await openWith(toolsWith(["tiny", "medium"]));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    refuseMedium();
+    const user = userEvent.setup();
+    await user.click(button());
+    expect(await screen.findByText(LINE)).toBeTruthy();
+    await user.selectOptions(picker(), "tiny");
+    expect(screen.queryByText(LINE)).toBeNull();
+  });
+
+  it("the line stays while the list does not move, and when it moves to a model that is not installed", async () => {
+    await openWith(toolsWith(["tiny", "medium"]));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    refuseMedium();
+    const user = userEvent.setup();
+    await user.click(button());
+    expect(await screen.findByText(LINE)).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(picker().value).toBe("medium");
+    expect(screen.queryByText(LINE)).toBeTruthy();
+    await user.selectOptions(picker(), "small");
+    expect(screen.queryByText(LINE)).toBeTruthy();
+  });
+
+  it("R28 F1: a refusal of another kind (the rules forbid it) stays when the list moves to tiny, an installed model", async () => {
+    await openWith(toolsWith(["tiny", "medium"]));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    server.use(http.post(url("/projects/:id/sources/:sid/transcribe"), () => serviceErrorBody(403, "POLICY_DENIED", "This project's rules do not allow that.")));
+    const user = userEvent.setup();
+    await user.click(button());
+    await waitFor(() => expect(screen.queryByRole("alert")?.textContent).toMatch(/rules do not allow/));
+    await user.selectOptions(picker(), "tiny");
+    expect(picker().value).toBe("tiny");
+    expect(screen.queryByRole("alert")?.textContent).toMatch(/rules do not allow/);
+  });
+
+  it("R28 F2: a tools answer without a tools list settles the read: the button is enabled and the list shows medium", async () => {
+    await openWith({ catalogue: () => Promise.resolve({}) } as unknown as ToolsApi);
+    await waitFor(() => expect(button().disabled).toBe(false));
+    expect(picker().value).toBe("medium");
+  });
+
+  /** The screen with its first-read bound at `ms` (the test seam the screen's other first reads use). */
+  async function openWithin(tools: ToolsApi, ms: number) {
+    const svc = transcriptService();
+    server.use(...svc.handlers);
+    render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" tools={tools} firstReadMs={ms} />);
+    await screen.findByText("Hello and welcome.");
+    return svc;
+  }
+
+  it("R28 F5: a tools read that never answers holds the button only until the first-read bound; then it is enabled and the list shows medium", async () => {
+    await openWithin({ catalogue: () => new Promise(() => {}) } as unknown as ToolsApi, 1500);
+    expect(button().disabled).toBe(true);
+    await waitFor(() => expect(button().disabled).toBe(false), { timeout: 5000 });
+    expect(picker().value).toBe("medium");
+  });
+
+  it("R28 F5: a tools answer that comes after the bound still moves the list to the installed model and marks the others", async () => {
+    let answer!: (r: unknown) => void;
+    await openWithin({ catalogue: () => new Promise((r) => (answer = r)) } as unknown as ToolsApi, 1500);
+    await waitFor(() => expect(button().disabled).toBe(false), { timeout: 5000 });
+    expect(picker().value).toBe("medium");
+    await act(async () => answer({ tools: ["tiny", "medium"].map((m) => ({ id: `speech-${m}`, installed: m === "tiny", usable: m === "tiny" })) }));
+    expect(picker().value).toBe("tiny");
+    expect([...picker().options].find((o) => o.value === "medium")?.textContent).toMatch(/\(not installed\)/);
+    expect(button().disabled).toBe(false);
+  });
+
+  /** A catalogue read that behaves like the real client: it rejects when its signal is aborted. */
+  const abortable = (): { tools: ToolsApi; answer: (r: unknown) => void; signals: AbortSignal[] } => {
+    let answer: (r: unknown) => void = () => {};
+    const signals: AbortSignal[] = [];
+    const tools = {
+      catalogue: (signal?: AbortSignal) =>
+        new Promise((resolve, reject) => {
+          answer = resolve;
+          if (signal) {
+            signals.push(signal);
+            signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          }
+        }),
+    } as unknown as ToolsApi;
+    return { tools, answer: (r) => answer(r), signals };
+  };
+
+  it("R28 C1: the bound does not cancel the tools request: with a read that rejects when aborted, the answer after the bound still moves the list", async () => {
+    const held = abortable();
+    await openWithin(held.tools, 1500);
+    await waitFor(() => expect(button().disabled).toBe(false), { timeout: 5000 });
+    expect(held.signals[0]?.aborted).toBe(false);
+    await act(async () => held.answer({ tools: ["tiny", "medium"].map((m) => ({ id: `speech-${m}`, installed: m === "tiny", usable: m === "tiny" })) }));
+    expect(picker().value).toBe("tiny");
+    expect([...picker().options].find((o) => o.value === "medium")?.textContent).toMatch(/\(not installed\)/);
+  });
+
+  it("R28 C2: leaving the screen before the bound clears every timer set for the bound", async () => {
+    const BOUND = 987654;
+    const set = vi.spyOn(globalThis, "setTimeout");
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    const held = abortable();
+    const svc = transcriptService();
+    server.use(...svc.handlers);
+    const view = render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" tools={held.tools} firstReadMs={BOUND} />);
+    await screen.findByText("Hello and welcome.");
+    const ids = set.mock.calls.flatMap((c, i) => (c[1] === BOUND ? [set.mock.results[i]!.value] : []));
+    expect(ids.length).toBeGreaterThan(0);
+    view.unmount();
+    for (const id of ids) expect(clear.mock.calls.some((c) => c[0] === id)).toBe(true);
+  });
+
+  it("when it is not known which models are installed, a move to tiny keeps the line", async () => {
+    await openWith({ catalogue: () => Promise.reject(new Error("not reachable")) } as unknown as ToolsApi);
+    await waitFor(() => expect(button().disabled).toBe(false));
+    refuseMedium();
+    const user = userEvent.setup();
+    await user.click(button());
+    expect(await screen.findByText(LINE)).toBeTruthy();
+    await user.selectOptions(picker(), "tiny");
+    expect(screen.queryByText(LINE)).toBeTruthy();
+  });
+});

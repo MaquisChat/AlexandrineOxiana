@@ -33,8 +33,8 @@ import { errorText, isProjectLocked, type SourceFile } from "../api/library";
 import { TRANSCRIPTION_MODELS, transcriptionJobOf, type TranscriptApi, type TranscriptionModel } from "../api/transcripts";
 import { MediaTicketPlayer, NO_RECORDING_SENTENCE, type PlayerControl } from "../components/MediaTicketPlayer";
 import { isPlayableRecording } from "../components/TranscriptLink";
-import { MissingToolNotice, modelOptionLabel, SpeechModelNotice, useSpeechModels } from "../components/MissingToolNotice";
-import { DEFAULT_SPEECH_MODEL, type ToolsApi } from "../api/tools";
+import { MissingToolNotice, missingToolOf, modelOptionLabel, SpeechModelNotice, useSpeechModelsRead } from "../components/MissingToolNotice";
+import { DEFAULT_SPEECH_MODEL, speechSize, type ToolsApi } from "../api/tools";
 import { UserText } from "../components/UserText";
 import { blockNavigation } from "../navigation";
 import { buildVtt, flagLabels, formatTime, segmentAt, versionEntries, type VersionEntry } from "./transcriptModel";
@@ -175,7 +175,8 @@ export function TranscriptViewer(props: TranscriptViewerProps) {
 }
 
 function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: TranscriptViewerProps) {
-  const installedModels = useSpeechModels(tools);
+  /** FR-862: toolsPending while the first read of the installed tools has neither answered nor failed. */
+  const { installed: installedModels, pending: toolsPending } = useSpeechModelsRead(tools, firstReadMs);
   const id = useId();
   const key = `${projectId}\u0000${sourceId}`;
   const keyRef = useRef(key);
@@ -227,6 +228,13 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
     setFollowed(undefined);
   }
   const model: TranscriptionModel = chosenModel ?? runModel ?? endedModel ?? startingModel(installedModels);
+  // FR-862: a refused start's "… is not installed …" line goes once the list shows another model that is installed
+  // (worked out while rendering, so the line is never shown beside that model); in any other case it stays.
+  const refusedModel = transcribeFailure ? speechSize(missingToolOf(failedWith)?.tool ?? "") : undefined;
+  if (refusedModel !== undefined && refusedModel !== model && installedModels?.[model] === true) {
+    setTranscribeFailure(undefined);
+    setFailedWith(undefined);
+  }
   const jobRef = useRef(job);
   jobRef.current = job;
   /**
@@ -999,7 +1007,7 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
                   type="button"
                   ref={transcribeButton}
                   onClick={() => void transcribe()}
-                  disabled={busy || installedModels?.[model] === false}
+                  disabled={busy || toolsPending || installedModels?.[model] === false}
                   aria-describedby={busy ? `${id}-run` : undefined}
                 >
                   Re-transcribe
