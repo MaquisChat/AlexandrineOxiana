@@ -9,14 +9,14 @@
  * `endJobsOn` and `endDestruction` called directly. Hard links made beforehand (outside `.tmp`) show what was overwritten.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, renameSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { basename, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { beginDestruction, coverPlan, endDestruction, endJobsOn, enterJob, removeStaleEntry, retrySeams } from "./destroy-jobs.js";
-import { shredSeams } from "./fs/shred.js";
-import { activeTemp, isStaleWorkDir } from "./tmp-registry.js";
+import { shredPath, shredSeams } from "./fs/shred.js";
+import { activeTemp, heldTemp, isStaleWorkDir } from "./tmp-registry.js";
 
 let root: string;
 let tmpd: string;
@@ -69,6 +69,23 @@ const zeros = async (l: Linked) => {
   return b.length === l.bytes.length && b.length > 0 && b.every((x) => x === 0);
 };
 const plain = async (l: Linked) => (await readFile(l.link)).equals(l.bytes);
+
+/**
+ * Another folder is put under the name `at` (what was there is renamed away), with one file of someone else's words;
+ * returns a hard link to that file. Synchronous, so that it can run inside a seam.
+ */
+function swapInSync(at: string): Linked {
+  renameSync(at, join(root, `moved-away-${randomUUID()}`));
+  mkdirSync(at);
+  const bytes = Buffer.from("someone else's words");
+  writeFileSync(join(at, "theirs.txt"), bytes);
+  const into = join(root, "links", randomUUID());
+  mkdirSync(into, { recursive: true });
+  const l = join(into, "theirs.txt");
+  linkSync(join(at, "theirs.txt"), l);
+  return { name: "theirs.txt", link: l, bytes };
+}
+const swapIn = async (at: string) => swapInSync(at);
 
 /** Counts the calls of `failFor` per path and refuses those `refuse` says to (the n-th call for that path, from 1). */
 function failing(refuse: (path: string, n: number) => boolean) {
@@ -226,7 +243,10 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     });
     stop = new AbortController();
     stops.push(stop);
-    const { aside, h } = await cutAndEnd({ "a.txt": "plain A", "b.txt": "plain B" }, { lockStop: stop.signal });
+    // The job's end step frees the queue folder's held name (its one `heldTemp.delete` of that name): a spy counts its runs.
+    const frees = vi.spyOn(heldTemp, "delete");
+    onTestFinished(() => frees.mockRestore());
+    const { aside, h, folder } = await cutAndEnd({ "a.txt": "plain A", "b.txt": "plain B" }, { lockStop: stop.signal });
     expect(retrySeams.held()).toEqual([aside]);
     await settleWithin(1_000, () => count(join(aside, "a.txt")) >= 2);
     await sleep(300);
@@ -238,6 +258,8 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     let shredded = false;
     await Promise.race([h.shredded.then(() => void (shredded = true)), sleep(50)]);
     expect(shredded).toBe(true);
+    // The end step ran exactly once.
+    expect(frees.mock.calls.filter(([name]) => name === basename(folder))).toHaveLength(1);
   });
 
   it("R7b. a failure after the library's close has begun: removed at once, the name let go", async () => {
@@ -282,6 +304,79 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     expect(activeTemp.has(basename(aside))).toBe(false);
   });
 
+  it("I1. the top swapped under the set-aside name while the timer waits, then the lock: nothing of the new folder is touched, and the name is let go", async () => {
+    retrySeams.delaysMs = [5_000, 5_000, 5_000, 5_000];
+    failing((path, n) => basename(path) === "a.txt" && n === 1);
+    const { aside, stop } = await cutAndEnd({ "a.txt": "plain A" });
+    expect(retrySeams.held()).toEqual([aside]);
+    const theirs = await swapIn(aside);
+    stop.abort();
+    expect(existsSync(aside) && lstatSync(aside).isDirectory()).toBe(true);
+    expect(existsSync(join(aside, "theirs.txt"))).toBe(true);
+    expect(await plain(theirs)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+  });
+
+  it("I2a. the top swapped under the set-aside name during the last try: the plain removal after it touches nothing of the new folder, and the name is let go", async () => {
+    let theirs: Linked | undefined;
+    const count = failing((path, n) => {
+      if (basename(path) !== "a.txt") return false;
+      // The fifth call is the last try (one try and four more): the top is swapped in under it, then this try fails.
+      if (n === 5) theirs = swapInSync(dirname(path));
+      return true;
+    });
+    const { aside } = await cutAndEnd({ "a.txt": "plain A" });
+    expect(retrySeams.held()).toEqual([aside]);
+    await settleWithin(2_000, () => retrySeams.held().length === 0);
+    await sleep(100);
+    expect(count(join(aside, "a.txt"))).toBe(5);
+    expect(theirs).toBeDefined();
+    expect(existsSync(aside) && lstatSync(aside).isDirectory()).toBe(true);
+    expect(existsSync(join(aside, "theirs.txt"))).toBe(true);
+    expect(await plain(theirs!)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+  });
+
+  it("I2b. the top swapped under the set-aside name before the close's drain: the drain's removal touches nothing of the new folder, and the name is let go", async () => {
+    retrySeams.delaysMs = [5_000, 5_000, 5_000, 5_000];
+    failing((path) => basename(path) === "a.txt");
+    const { aside, drains } = await cutAndEnd({ "a.txt": "plain A" });
+    expect(retrySeams.held()).toEqual([aside]);
+    const theirs = await swapIn(aside);
+    await drains[0]!();
+    expect(existsSync(aside) && lstatSync(aside).isDirectory()).toBe(true);
+    expect(existsSync(join(aside, "theirs.txt"))).toBe(true);
+    expect(await plain(theirs)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+  });
+
+  it("M5. nothing is at the set-aside path when it is set aside (removed before its identity is taken): the name is let go and the end step runs", async () => {
+    const input = join(root, "in-m5.mp3");
+    await writeFile(input, "input");
+    const h = enterJob({ root, projectId: "p1", input })!;
+    const aside = join(tmpd, `worker-${randomUUID()}-${randomUUID()}`);
+    await mkdir(aside);
+    // As the worker client does at the cut (setAsideAndHold, then setAside), with the folder removed in between.
+    h.signal.addEventListener("abort", () => {
+      activeTemp.add(basename(aside));
+      rmSync(aside, { recursive: true, force: true });
+      h.setAside(aside);
+    });
+    const d = beginDestruction(root, "p1", { closed: () => false, watchClose: () => {}, boundMs: 300 });
+    coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: "in-m5.mp3" }]);
+    await endJobsOn(d, 20);
+    h.leave();
+    await endDestruction(d, true, 300);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+    expect(retrySeams.held()).toEqual([]);
+    let shredded = false;
+    await Promise.race([h.shredded.then(() => void (shredded = true)), sleep(50)]);
+    expect(shredded).toBe(true);
+  });
+
   it("R9. no hold-up: with the real delays, endDestruction returns at once after a failure, and the owner's timer does not keep the process alive", async () => {
     retrySeams.delaysMs = undefined;
     failing((path) => basename(path) === "a.txt");
@@ -290,6 +385,42 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     expect(Date.now() - t0).toBeLessThan(1_000);
     expect(retrySeams.held()).toEqual([aside]);
     expect(retrySeams.timersRef()).toEqual([false]);
+  });
+});
+
+describe("FR-837 (R892): shredPath with carryOn", () => {
+  it("I4. a sub-folder swapped for a link to an outside folder during the walk ends that folder's walk at once: nothing outside is overwritten or removed", async () => {
+    const dir = join(root, "walk");
+    const sub = join(dir, "sub");
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, "x.txt"), "plain X");
+    writeFileSync(join(sub, "y.txt"), "plain Y");
+    const outside = join(root, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "x.txt"), "outside X, not the walk's");
+    writeFileSync(join(outside, "y.txt"), "outside Y, not the walk's");
+    const kept = await linksTo(outside);
+    let swapped = false;
+    shredSeams.failFor = (path) => {
+      if (swapped || dirname(path) !== sub) return false;
+      // The first file of the sub-folder: the sub-folder is swapped for a link to the outside folder, then this file fails.
+      renameSync(sub, join(root, "sub-away"));
+      symlinkSync(outside, sub, "dir");
+      swapped = true;
+      return true;
+    };
+    const st = lstatSync(dir, { bigint: true });
+    const err = await shredPath(dir, { dev: st.dev, ino: st.ino }, { carryOn: true }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(swapped).toBe(true);
+    expect(err).toBeInstanceOf(Error);
+    for (const l of kept) {
+      expect(existsSync(join(outside, l.name)), l.name).toBe(true);
+      expect(await plain(l), l.name).toBe(true);
+    }
+    expect(lstatSync(sub).isSymbolicLink()).toBe(true);
   });
 });
 
