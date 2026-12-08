@@ -556,6 +556,7 @@ describe("FR-833 round 28 (point 3): an index file with a second name is never w
     await destroy(p, sf);
     expect(kit.repo.indexErrors).toEqual([]);
     expect(names()).not.toContain(`${INDEX_FILE}.corrupt-x`);
+    expect(spy.opened.map((o) => o.path)).not.toContain(corrupt); // the name only: nothing opened on the live index (R-5)
     expect(readFileSync(dbPath()).subarray(0, 16).toString("latin1")).toBe("SQLite format 3\0");
     const z = zeroPages();
     expect(z.zero).toBeLessThanOrEqual(z.free);
@@ -579,6 +580,7 @@ describe("FR-833 round 28 (point 3): an index file with a second name is never w
     await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true });
     expect(passFiles()).toEqual([]);
     expect(readFileSync(own, "utf8")).toBe("a person's own thesis");
+    expect(spy.opened.map((o) => o.path)).not.toContain(name); // the name only: nothing opened
   });
 
   it("H3: a link made between the lstat and the open is refused on the handle: nothing written, the name removed", async () => {
@@ -632,9 +634,13 @@ describe("FR-833 round 28 (point 3): an index file with a second name is never w
     })).rejects.toThrow(/checkpoint/);
     readsZeros(fd, "the pass's log");
     expect(passFiles()).toEqual([]);
-    const side = spy.opened.find((o) => o.path === wal);
-    expect(side).toBeDefined();
-    expect(spy.writes.filter((w) => w.fh === side!.fh)).toEqual([]);
+    // Every handle opened on the log before its shredding by name (the final step's, the failing pass's side handle) was
+    // never written while a name reached it; the last one is the shredding's own, by name.
+    const onWal = spy.opened.filter((o) => o.path === wal).map((o) => o.fh);
+    expect(onWal.length).toBeGreaterThanOrEqual(2);
+    const sides = onWal.slice(0, -1);
+    expect(spy.writes.filter((w) => sides.includes(w.fh) && w.nlink > 0n)).toEqual([]);
+    expect(spy.writes.filter((w) => w.fh === onWal.at(-1)).length).toBe(1);
   });
 });
 
