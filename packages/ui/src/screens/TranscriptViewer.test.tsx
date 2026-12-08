@@ -1920,6 +1920,24 @@ describe("FR-862: Re-transcribe waits for the first read of the installed tools;
     expect(screen.queryByText(LINE)).toBeTruthy();
   });
 
+  it("R28 F1: a refusal of another kind (the rules forbid it) stays when the list moves to tiny, an installed model", async () => {
+    await openWith(toolsWith(["tiny", "medium"]));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    server.use(http.post(url("/projects/:id/sources/:sid/transcribe"), () => serviceErrorBody(403, "POLICY_DENIED", "This project's rules do not allow that.")));
+    const user = userEvent.setup();
+    await user.click(button());
+    await waitFor(() => expect(screen.queryByRole("alert")?.textContent).toMatch(/rules do not allow/));
+    await user.selectOptions(picker(), "tiny");
+    expect(picker().value).toBe("tiny");
+    expect(screen.queryByRole("alert")?.textContent).toMatch(/rules do not allow/);
+  });
+
+  it("R28 F2: a tools answer without a tools list settles the read: the button is enabled and the list shows medium", async () => {
+    await openWith({ catalogue: () => Promise.resolve({}) } as unknown as ToolsApi);
+    await waitFor(() => expect(button().disabled).toBe(false));
+    expect(picker().value).toBe("medium");
+  });
+
   it("when it is not known which models are installed, a move to tiny keeps the line", async () => {
     await openWith({ catalogue: () => Promise.reject(new Error("not reachable")) } as unknown as ToolsApi);
     await waitFor(() => expect(button().disabled).toBe(false));
