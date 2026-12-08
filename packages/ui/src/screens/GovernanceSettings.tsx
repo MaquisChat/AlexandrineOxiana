@@ -1297,6 +1297,8 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
+  // Another project: a zone typed for the last one is not carried over (the read below then takes the new answer).
+  useEffect(() => setZone(null), [projectId]);
   const [tzBusy, setTzBusy] = useState(false);
   const [tzSaved, setTzSaved] = useState(false);
   const [tzError, setTzError] = useState<string | null>(null);
@@ -1310,16 +1312,16 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
     };
   }, []);
   const load = useCallback(() => {
-    void reloadKey; // a successful "Save changes" in the parent changes this, and the list is read again (FR-843)
     api.retention(projectId).then(
       (r) => {
         if (!current.current.live || current.current.projectId !== projectId) return;
         setDue(r);
-        setZone({ saved: r.timeZone ?? null, input: r.timeZone ?? "" });
+        // A zone typed and not saved is kept (FR-843); the first read and the read after "Save time zone" take the answer's.
+        setZone((z) => ({ saved: r.timeZone ?? null, input: z && z.input !== (z.saved ?? "") ? z.input : (r.timeZone ?? "") }));
       },
       (err: unknown) => setError(err instanceof Error ? err.message : "What is due could not be listed."),
     );
-  }, [api, projectId, reloadKey]);
+  }, [api, projectId]);
   const saveZone = async () => {
     if (!zone || tzSending.current || whyId) return; // one request per click, however fast the clicks; none while nothing may change
     tzSending.current = true;
@@ -1343,7 +1345,8 @@ function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 
       if (current.current.live) setTzBusy(false);
     }
   };
-  useEffect(load, [load]);
+  // A successful "Save changes" in the parent changes `reloadKey`, and the list is read again (FR-843).
+  useEffect(load, [load, reloadKey]);
   const assetIds = due?.due.flatMap((d) => d.assetIds) ?? [];
   const destroy = async () => {
     if (whyId) return;
