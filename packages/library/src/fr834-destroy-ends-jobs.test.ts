@@ -1,0 +1,1065 @@
+/**
+ * FR-834: a destruction ends the media worker's jobs that run on its files, and destroys their work folders.
+ *
+ * While the worker runs a job on a file, the job's work folder `<library>/.tmp/worker-<id>/` holds the worker's results
+ * (a transcript, OCR text, a viewing copy) and, in an encrypted project, a decrypted copy of the input. A destruction of
+ * that file (and of what was made from it) ends every such job before its change, as a lock ends an encrypted project's
+ * job (one cancel, a wait bounded by LOCK_CANCEL_BOUND_MS, the job's promise settled), in plain projects too; every file
+ * of the work folder is overwritten and then unlinked with the destruction's own `shredPath`, and an empty file holds the
+ * folder's place until the worker says the job ended. From before the plan until the destruction has returned, no new
+ * job starts on a file of the plan. After a destruction that went through, the ended job is never run again (its journal
+ * record is ended "cancelled"); after one that failed, it stays pending and runs again.
+ *
+ * The worker is an in-process stand-in (as in fr825-worker-lock.test.ts) that HOLDS each job ("running" until released)
+ * and writes its outputs in the clear into the `out` folder it is given, as the real worker does.
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { createServer, type Server, type ServerResponse } from "node:http";
+import { link, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { newId, verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
+import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, type Kit } from "./export/test-kit.js";
+import { queueSeams } from "./destroy-jobs.js";
+import { shredSeams } from "./fs/shred.js";
+import { OcrQueue } from "./import/ocr.js";
+import { ProxyQueue } from "./import/proxies.js";
+import { readJobJournal } from "./job-journal.js";
+import { NoMediaError } from "./capture/link-capture.js";
+import { DestroyPlanStaleError, ProjectLockedError } from "./repo/errors.js";
+import { editPendingProxies, projectDataKey, writeQueueTurn } from "./repo/repo.js";
+import { SimulatedCrash } from "./repo/testing.js";
+import { destroyRaw, retentionSeams } from "./retention.js";
+import { heldTemp } from "./tmp-registry.js";
+import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
+import {
+  publishSeams,
+  DestructionInProgressError,
+  JobEndedByDestructionError,
+  JobInterruptedError,
+  LOCK_CANCEL_BOUND_MS,
+  WorkerClient,
+  WorkerJobError,
+  type JobResult,
+  type WorkerJob,
+} from "./worker-client.js";
+
+const TOKEN = "stub-token-0123456789";
+const POLL_MS = 10;
+/** The recording's bytes (the job's input); found in the clear only in a plain project's stored file or a decrypted copy. */
+const IN_MARK = "FR834-input-audio-Pq7Wd3";
+/** The worker's output text (a participant's words): written plain by the worker into `out`. */
+const OUT_MARK = "FR834-output-words-Kx2Hb9";
+
+let kit: Kit;
+const closers: Array<() => Promise<void> | void> = [];
+const unhandled: unknown[] = [];
+const onUnhandled = (e: unknown) => void unhandled.push(e);
+
+beforeEach(async () => {
+  kit = await makeKit("ao-fr834-");
+  unhandled.length = 0;
+  process.on("unhandledRejection", onUnhandled);
+  process.on("uncaughtException", onUnhandled);
+});
+afterEach(async () => {
+  retentionSeams.betweenPlanAndChange = undefined;
+  shredSeams.failFor = undefined;
+  queueSeams.beforeStore = undefined;
+  publishSeams.afterFile = undefined;
+  process.off("unhandledRejection", onUnhandled);
+  process.off("uncaughtException", onUnhandled);
+  for (const c of closers.splice(0)) await c();
+  await kit.close();
+});
+
+const GOV = (encrypted: boolean) => `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: ${encrypted ? "required" : "optional"}
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-12-01
+captureMethods: [manual_upload]
+`;
+
+// ---------- the stand-in worker (as fr825-worker-lock.test.ts's) ----------
+
+interface HeldJob {
+  id: string;
+  body: { type: string; input: string; output: string; params: Record<string, unknown> };
+  polls: number;
+  cancelAsks: number;
+  cancelled: boolean;
+  released: boolean;
+}
+
+/**
+ * "ok" ends the job "cancelled" at once; "never" never answers the cancel, nor any poll after it; "slow" answers the
+ * cancel at once but goes on reporting the job "running" until the test ends it (`stop`).
+ */
+type CancelMode = "ok" | "never" | "slow";
+
+async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { onCancel?: (job: HeldJob) => void | Promise<void> } = {}) {
+  const jobs: HeldJob[] = [];
+  let lastId = 0;
+  const requests: string[] = [];
+  const hanging: ServerResponse[] = [];
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { code: "UNAUTHORIZED", message: "no" } });
+    requests.push(`${req.method} ${req.url}`);
+    if (req.method === "POST" && req.url === "/jobs") {
+      const job: HeldJob = { id: `h${++lastId}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false, released: false };
+      await onPost(job).catch(() => {});
+      jobs.push(job);
+      return send(202, { id: job.id });
+    }
+    const m = /^\/jobs\/([^/]+)(\/cancel)?$/.exec(req.url ?? "");
+    const job = jobs.find((j) => j.id === m?.[1]);
+    if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
+    if (m![2]) {
+      job.cancelAsks++;
+      await opts.onCancel?.(job);
+      if (cancelMode === "never") {
+        job.cancelled = true;
+        hanging.push(res);
+        return;
+      }
+      if (cancelMode !== "slow") job.cancelled = true;
+      return send(202, { id: job.id, status: "running" });
+    }
+    job.polls++;
+    if (job.cancelled && cancelMode === "never") {
+      hanging.push(res);
+      return;
+    }
+    if (job.cancelled) return send(200, { id: job.id, status: "cancelled", progress: 0.5 });
+    if (!job.released) return send(200, { id: job.id, status: "running", progress: 0.5 });
+    return send(200, { id: job.id, status: "done", progress: 1, result: { output: job.body.output, meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0 } } });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const close = () =>
+    new Promise<void>((r) => {
+      for (const h of hanging.splice(0)) h.destroy();
+      server.closeAllConnections();
+      server.close(() => r());
+    });
+  closers.push(close);
+  return {
+    baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    token: TOKEN,
+    jobs,
+    requests,
+    close,
+    stop: (job: HeldJob) => {
+      job.cancelled = true;
+    },
+  };
+}
+
+/** The transcriber's outputs, written in the clear into the folder the worker is given (as `transcribe.py` does). */
+async function writeTranscript(job: HeldJob): Promise<void> {
+  await mkdir(job.body.output, { recursive: true });
+  await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`);
+  await writeFile(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]));
+}
+
+/** A file output (a viewing copy, OCR's PDF and its text), written in the clear. */
+async function writeFileOutput(job: HeldJob): Promise<void> {
+  await mkdir(join(job.body.output, ".."), { recursive: true });
+  await writeFile(job.body.output, `${job.body.type} ${OUT_MARK}`);
+  if (job.body.type === "pdf.ocr") await writeFile(`${job.body.output}.txt`, OUT_MARK);
+}
+
+const writeAny = (job: HeldJob) => (job.body.type === "audio.transcribe" ? writeTranscript(job) : writeFileOutput(job));
+
+// ---------- helpers ----------
+
+async function until(fn: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await fn())) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+async function walkFiles(dir: string, base = ""): Promise<string[]> {
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const rel = base ? `${base}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...(await walkFiles(join(dir, e.name), rel)));
+    else out.push(rel);
+  }
+  return out;
+}
+
+const tmpDir = () => join(kit.lib.root, ".tmp");
+const abs = (rel: string) => join(kit.lib.root, ...rel.split("/"));
+
+/** Every file under the library's `.tmp` holding the given marks in the clear. */
+async function plainInTmp(marks: string[] = [IN_MARK, OUT_MARK]): Promise<string[]> {
+  const found: string[] = [];
+  for (const rel of await walkFiles(tmpDir())) {
+    const raw = await readFile(join(tmpDir(), rel)).catch(() => null);
+    if (raw && marks.some((m) => raw.includes(m))) found.push(rel);
+  }
+  return found.sort();
+}
+
+/** Every file of the whole library holding the mark in the clear. */
+async function plainAnywhere(mark: string): Promise<string[]> {
+  const found: string[] = [];
+  for (const rel of await walkFiles(kit.lib.root)) {
+    const raw = await readFile(join(kit.lib.root, rel)).catch(() => null);
+    if (raw && raw.includes(mark)) found.push(rel);
+  }
+  return found.sort();
+}
+
+/** Hard links (outside the library) to each file now in `dir`: an overwrite in place shows through them, an unlink does not. */
+async function linksTo(dir: string): Promise<Array<{ name: string; link: string; size: number }>> {
+  const out: Array<{ name: string; link: string; size: number }> = [];
+  const into = join(kit.tmp, "links", randomUUID());
+  await mkdir(into, { recursive: true });
+  for (const rel of await walkFiles(dir)) {
+    const l = join(into, rel.split("/").join("__"));
+    await link(join(dir, rel), l);
+    out.push({ name: rel, link: l, size: (await stat(l)).size });
+  }
+  return out;
+}
+
+/** Whether each linked file now holds only zeros, at its full length (overwritten in place). */
+async function overwritten(links: Array<{ link: string; size: number }>): Promise<boolean[]> {
+  const out: boolean[] = [];
+  for (const l of links) {
+    const b = await readFile(l.link);
+    out.push(b.length === l.size && l.size > 0 && b.every((x) => x === 0));
+  }
+  return out;
+}
+
+const workEntries = async () => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith("worker-")).sort();
+
+async function rawSource(p: Project, extra = 0, mark = IN_MARK): Promise<SourceFile> {
+  const files = [{ path: await scratchFile(kit, "interview.mp3", `RAW interview audio bytes ${mark}`), role: "original" as const, handling: "copy" as const }];
+  for (let i = 0; i < extra; i++) files.push({ path: await scratchFile(kit, `second-${i}.mp3`, `RAW second recording ${i} FR834-second-${i}`), role: "original", handling: "copy" });
+  return addSource(kit, p, { type: "interview", title: "Interview one", identifiable: true, files });
+}
+
+async function deriveFrom(p: Project, sourceId: string, parent: string, kind: string, ext: string, body: string): Promise<Asset> {
+  const f = await scratchFile(kit, `d.${ext}`, body);
+  const [a] = await kit.repo.addDerivedAssets(p.id, sourceId, [
+    {
+      fromPath: f,
+      kind,
+      tool: "test",
+      ext,
+      derivation: { parents: [parent], operation: kind, provider: "test", ranAt: "local", params: {}, at: kit.clock.now.toISOString(), triggeredBy: "tester" },
+    },
+  ]);
+  return a!;
+}
+
+/** A job on a stored file (its path), its output in a work folder of its own under `.tmp`. */
+const fileJob = (a: Asset, type: WorkerJob["type"] = "pdf.ocr", over: Partial<WorkerJob> = {}): WorkerJob => ({
+  type,
+  input: abs(a.path),
+  inputEncrypted: a.encrypted,
+  output: join(tmpDir(), `out-${randomUUID()}`, type === "pdf.ocr" ? "ocr.pdf" : "proxy.jpg"),
+  params: {},
+  ...over,
+});
+
+const destroyEvents = (events: AuditEvent[]) => events.filter((e) => e.action === "delete" && (e.details as { op?: string }).op === "retention.destroy");
+const statusOf = async (p: Project, sid: string, id: string) => (await kit.repo.getSource(p.id, sid)).assets.find((a) => a.id === id)?.status;
+async function certAssets(p: Project, path: string): Promise<string[]> {
+  const c = JSON.parse((await plainOf(kit, p, path.slice(kit.lib.root.length + 1).split("\\").join("/"))).toString("utf8")) as { assets: Array<{ assetId: string }> };
+  return c.assets.map((a) => a.assetId).sort();
+}
+async function journalOf(p: Project) {
+  const parsed = await readJobJournal(kit.lib.root, kit.repo.getProject(p.id).folder, p.id, projectDataKey(kit.repo, p.id));
+  return [...parsed.records.values()].map((r) => ({ id: r.id, kind: r.kind, status: r.status, error: r.error, kept: r.job !== undefined }));
+}
+
+function client(worker: { baseUrl: string; token: string }) {
+  const c = new WorkerClient({ repo: kit.repo, worker, pollMs: POLL_MS });
+  const offers: string[] = [];
+  c.setReoffer((pid) => void offers.push(pid));
+  closers.push(() => c.close());
+  return { c, offers };
+}
+
+/** Starts a transcription of the source's recording (the real job, with its finish step that stores the transcript). */
+async function transcribe(c: WorkerClient, p: Project, sf: SourceFile) {
+  const id = randomUUID();
+  const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+  let settled = false;
+  const run = c
+    .submit(p.id, job)
+    .then((v: JobResult) => v, (e: unknown) => e)
+    .finally(() => {
+      settled = true;
+    });
+  return { id, run, settled: () => settled };
+}
+
+function track(c: WorkerClient, p: Project, job: WorkerJob) {
+  let settled = false;
+  const run = c
+    .submit(p.id, job)
+    .then((v: JobResult) => v, (e: unknown) => e)
+    .finally(() => {
+      settled = true;
+    });
+  return { run, settled: () => settled };
+}
+
+const DAY = new Date("2026-12-02T10:15:00.000Z");
+
+describe("FR-834: a destruction ends the worker jobs on its files and destroys their work folders", () => {
+  it("1. a PLAIN project: a transcription running on the original, destroyed with derived files: the job has settled, its folder's files were overwritten then unlinked, an empty file holds the place, a late write fails, nothing plain in .tmp, one cancel; certificate and audit chain right", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "slow");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    const links = await linksTo(join(tmpDir(), dir));
+    expect(links.map((l) => l.name).sort()).toEqual(["out/segments.json", "out/transcript.vtt"]);
+    expect(await plainInTmp([OUT_MARK])).toEqual([`${dir}/out/segments.json`, `${dir}/out/transcript.vtt`]);
+    const shredded: string[] = [];
+    shredSeams.failFor = (path) => {
+      shredded.push(path);
+      return false;
+    };
+
+    kit.clock.now = DAY;
+    const r = await destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true });
+    // The job has settled by the time the destruction returns.
+    expect(t.settled()).toBe(true);
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    // Every file of the work folder was overwritten in place (zeros at its full length) by shredPath, then unlinked.
+    expect(await overwritten(links)).toEqual([true, true]);
+    expect(shredded.filter((s) => s.includes(`${dir}-`)).map((s) => s.slice(s.indexOf(`${dir}-`) + dir.length + 1).replace(/^[^/\\]+[/\\]/, "")).sort()).toEqual(["out/segments.json", "out/transcript.vtt"]);
+    // The empty file holds the folder's place while the worker has not said the job ended; the worker's late write fails.
+    expect(await workEntries()).toEqual([dir]);
+    const st = await stat(join(tmpDir(), dir));
+    expect(st.isFile()).toBe(true);
+    expect(st.size).toBe(0);
+    expect(heldTemp.has(dir)).toBe(true);
+    await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
+    expect(await plainInTmp()).toEqual([]);
+    expect(await plainAnywhere(IN_MARK)).toEqual([]);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    // The destruction itself is as it is without a job.
+    expect(await certAssets(p, r.certificatePath)).toEqual([original.id]);
+    const events = await auditEvents(kit, p);
+    expect(verifyChain(events).ok).toBe(true);
+    expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+    expect(destroyEvents(events)).toHaveLength(1);
+    expect(await statusOf(p, sf.source.id, original.id)).toBe("destroyed");
+    // The worker now says the job stopped: the place is freed; still one cancel.
+    worker.stop(worker.jobs[0]!);
+    await c.tailsEnded();
+    expect(await workEntries()).toEqual([]);
+    expect(heldTemp.has(dir)).toBe(false);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("2. an ENCRYPTED, unlocked project: the decrypted copy of the input and the plain outputs are overwritten then unlinked; nothing plain is left", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    expect(original.encrypted).toBe(true);
+    const worker = await heldWorker(writeTranscript, "slow");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    const links = await linksTo(join(tmpDir(), dir));
+    expect(links.map((l) => l.name.replace(/^in\/.*$/, "in/<input>")).sort()).toEqual(["in/<input>", "out/segments.json", "out/transcript.vtt"]);
+    expect((await plainInTmp([IN_MARK])).length).toBe(1);
+
+    kit.clock.now = DAY;
+    const r = await destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true });
+    expect(t.settled()).toBe(true);
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await overwritten(links)).toEqual([true, true, true]);
+    expect(await plainAnywhere(IN_MARK)).toEqual([]);
+    expect(await plainAnywhere(OUT_MARK)).toEqual([]);
+    expect((await stat(join(tmpDir(), dir))).size).toBe(0);
+    await expect(writeTranscript(worker.jobs[0]!)).rejects.toThrow();
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(c.heldKeys).toBe(0);
+    expect(await certAssets(p, r.certificatePath)).toEqual([original.id]);
+    expect(verifyChain(await auditEvents(kit, p)).ok).toBe(true);
+    worker.stop(worker.jobs[0]!);
+    await c.tailsEnded();
+    expect(await workEntries()).toEqual([]);
+  });
+
+  it("3. a worker that never answers: two jobs (the original's and its viewing copy's) are ended together; the destruction returns within the bound plus a margin, the folders are destroyed, the names stay held", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const proxy = await deriveFrom(p, sf.source.id, original.id, "proxy", "jpg", `PROXY ${IN_MARK}`);
+    const worker = await heldWorker(writeAny, "never");
+    const { c } = client(worker);
+    const a = await transcribe(c, p, sf);
+    const b = track(c, p, fileJob(proxy, "image.proxy"));
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    const links = [...(await linksTo(join(tmpDir(), `worker-${a.id}`)))];
+    const dirs = await workEntries();
+    expect(dirs).toHaveLength(2);
+    for (const d of dirs) if (d !== `worker-${a.id}`) links.push(...(await linksTo(join(tmpDir(), d))));
+
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    const took = Date.now() - t0;
+    expect(a.settled() && b.settled()).toBe(true);
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 50);
+    // Ended together: not one bound after another.
+    expect(took).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS - 200);
+    expect(await a.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await b.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect((await overwritten(links)).every(Boolean)).toBe(true);
+    expect(worker.jobs.map((j) => j.cancelAsks)).toEqual([1, 1]);
+    expect(await workEntries()).toEqual(dirs);
+    for (const d of dirs) {
+      expect((await stat(join(tmpDir(), d))).size).toBe(0);
+      expect(heldTemp.has(d)).toBe(true);
+    }
+    expect(await plainInTmp()).toEqual([]);
+    expect(await plainAnywhere(IN_MARK)).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("4a. with derived files: a job on the viewing copy and a job on a derived text are both ended", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const proxy = await deriveFrom(p, sf.source.id, original.id, "proxy", "jpg", "PROXY bytes");
+    const text = await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", "derived words");
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const onProxy = track(c, p, fileJob(proxy, "image.proxy"));
+    const onText = track(c, p, fileJob(text, "pdf.ocr"));
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    kit.clock.now = DAY;
+    const r = await destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true });
+    expect(await onProxy.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await onText.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(worker.jobs.map((j) => j.cancelAsks)).toEqual([1, 1]);
+    expect(await certAssets(p, r.certificatePath)).toEqual([original.id, proxy.id, text.id].sort());
+    expect(await plainInTmp([OUT_MARK])).toEqual([]);
+    expect(await workEntries()).toEqual([]);
+  });
+
+  it("4b. without derived files: the job on the viewing copy is ended; the job on the derived text (not in the plan) is left running and stores its result", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const proxy = await deriveFrom(p, sf.source.id, original.id, "proxy", "jpg", "PROXY bytes");
+    const text = await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", "derived words");
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const onProxy = track(c, p, fileJob(proxy, "image.proxy"));
+    let finished = 0;
+    const onText = track(c, p, fileJob(text, "pdf.ocr", { finish: async () => void finished++ }));
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    const textJob = worker.jobs.find((j) => j.body.type === "pdf.ocr")!;
+    kit.clock.now = DAY;
+    const r = await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(await onProxy.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(onText.settled()).toBe(false);
+    expect(textJob.cancelAsks).toBe(0);
+    expect(await certAssets(p, r.certificatePath)).toEqual([original.id, proxy.id].sort());
+    textJob.released = true;
+    const res = (await onText.run) as JobResult;
+    expect(res.files.map((f) => f.slice(f.lastIndexOf("/") + 1)).sort()).toEqual(["ocr.pdf", "ocr.pdf.txt"]);
+    expect(finished).toBe(1);
+  });
+
+  it("5. a job on another original of the same source (not destroyed) and a transcription of another source are left running; they finish and store their results", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p, 1);
+    const [a, b] = sf.assets;
+    const other = await rawSource(p, 0, "FR834-other-source");
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    let finished = 0;
+    const onB = track(c, p, fileJob(b!, "pdf.ocr", { finish: async () => void finished++ }));
+    const onOther = await transcribe(c, p, other);
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [a!.id], "tester", { includeDerived: true });
+    expect(onB.settled() || onOther.settled()).toBe(false);
+    expect(worker.jobs.map((j) => j.cancelAsks)).toEqual([0, 0]);
+    for (const j of worker.jobs) j.released = true;
+    expect(((await onB.run) as JobResult).files).toHaveLength(2);
+    expect(finished).toBe(1);
+    expect(((await onOther.run) as JobResult).files).toHaveLength(2);
+    const stored = (await kit.repo.getSource(p.id, other.source.id)).assets.filter((x) => x.kind === "transcript");
+    expect(stored.length).toBeGreaterThan(0);
+    expect(await statusOf(p, sf.source.id, b!.id)).toBeUndefined();
+  });
+
+  it("6. a new job on a planned file, started between the plan and the change: refused (typed), nothing sent, nothing copied, no folder made, no record; after the destruction it is refused as today", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const id = randomUUID();
+    let refused: unknown;
+    let viaTranscription: unknown;
+    let entriesDuring: string[] = [];
+    retentionSeams.betweenPlanAndChange = async () => {
+      refused = await c.submit(p.id, { ...fileJob(original, "audio.transcribe"), output: join(tmpDir(), `worker-${id}`, "transcript"), id }).catch((e: unknown) => e);
+      viaTranscription = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id: randomUUID() }).catch((e: unknown) => e);
+      entriesDuring = await workEntries();
+    };
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(refused).toBeInstanceOf(DestructionInProgressError);
+    expect(viaTranscription).toBeInstanceOf(DestructionInProgressError);
+    expect(worker.requests).toEqual([]);
+    expect(entriesDuring).toEqual([]);
+    expect(await journalOf(p)).toEqual([]);
+    expect(await plainAnywhere(IN_MARK)).toEqual([]);
+    // After it: refused as today (the recording is destroyed: the transcription's job cannot be made).
+    expect(await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id: randomUUID() }).catch((e: unknown) => e)).toBeInstanceOf(NoMediaError);
+  });
+
+  it("7. a late derived file makes the plan stale (FR-832) and a job runs on that late file: the next attempt ends it and destroys its folder", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    let late: Asset | undefined;
+    let onLate: ReturnType<typeof track> | undefined;
+    let links: Array<{ name: string; link: string; size: number }> = [];
+    const attempts: number[] = [];
+    retentionSeams.betweenPlanAndChange = async ({ attempt }) => {
+      attempts.push(attempt);
+      if (attempt !== 0) return;
+      late = await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", "late words");
+      onLate = track(c, p, fileJob(late, "pdf.ocr"));
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      const [d] = await workEntries();
+      links = await linksTo(join(tmpDir(), d!));
+      // The late file is not in this attempt's plan: its job is not refused and not ended.
+      expect(worker.jobs[0]!.cancelAsks).toBe(0);
+    };
+    kit.clock.now = DAY;
+    const r = await destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true });
+    expect(attempts).toEqual([0, 1]);
+    expect(await onLate!.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(links.length).toBeGreaterThan(0);
+    expect((await overwritten(links)).every(Boolean)).toBe(true);
+    expect(await plainInTmp([OUT_MARK])).toEqual([]);
+    expect(await certAssets(p, r.certificatePath)).toEqual([original.id, late!.id].sort());
+  });
+
+  it("8. every attempt stale: the destruction fails; the ended job is still pending, is offered again and resumePending runs it again; new jobs on those files are allowed again", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c, offers } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    retentionSeams.betweenPlanAndChange = async ({ attempt }) => void (await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", `late ${attempt}`));
+    kit.clock.now = DAY;
+    const err = await destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DestroyPlanStaleError);
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await journalOf(p)).toEqual([{ id: t.id, kind: "audio.transcribe", status: "running", error: undefined, kept: true }]);
+    expect(offers).toEqual([p.id]);
+    retentionSeams.betweenPlanAndChange = undefined;
+    // Run again, with its finish step (as the app's rerun gives it).
+    const ran = c.resumePending(p.id, { prepare: (rec) => transcriptionRerun(kit.repo, rec) });
+    await until(() => worker.jobs.length === 2 && worker.jobs[1]!.polls > 0);
+    worker.jobs[1]!.released = true;
+    const out = await ran;
+    expect(out.map((o) => ({ id: o.id, ok: o.result !== undefined }))).toEqual([{ id: t.id, ok: true }]);
+    expect((await journalOf(p)).map((r) => r.status)).toEqual(["done"]);
+    // A new job on the same file is not refused.
+    const again = track(c, p, fileJob(original, "pdf.ocr"));
+    await until(() => worker.jobs.length === 3);
+    worker.jobs[2]!.released = true;
+    expect(((await again.run) as JobResult).files).toHaveLength(2);
+  });
+
+  it("9. after a destruction that went through: resumePending, the client's re-offer and a restart never run the ended job; the journal shows it ended (cancelled), never failed", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c, offers } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await journalOf(p)).toEqual([{ id: t.id, kind: "audio.transcribe", status: "cancelled", error: "CANCELLED", kept: false }]);
+    expect(offers).toEqual([]);
+    expect(await c.resumePending(p.id)).toEqual([]);
+    expect(await c.resumePending()).toEqual([]);
+    // A restart: a new client on the same library, the default re-offer.
+    const kit2 = await kit.reopen();
+    const fresh = new WorkerClient({ repo: kit2, worker, pollMs: POLL_MS });
+    closers.push(() => fresh.close());
+    expect(await fresh.resumePending()).toEqual([]);
+    expect(worker.jobs).toHaveLength(1);
+    expect((await journalOf(p)).filter((r) => r.status === "failed")).toEqual([]);
+  });
+
+  it("10a. a lock of the project while the destruction is ending its job: one cancel in all, nothing unhandled, the folder destroyed, the name released once the worker says the job ended", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    let locked = false;
+    const worker = await heldWorker(writeTranscript, "slow", {
+      onCancel: async () => {
+        locked = true;
+        await kit.repo.lockProject(p.id);
+      },
+    });
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    const links = await linksTo(join(tmpDir(), dir));
+    kit.clock.now = DAY;
+    const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
+    expect(locked).toBe(true);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(t.settled()).toBe(true);
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await overwritten(links)).toEqual([true, true, true]);
+    expect(await plainInTmp()).toEqual([]);
+    expect(heldTemp.has(dir)).toBe(true);
+    worker.stop(worker.jobs[0]!);
+    await c.tailsEnded();
+    expect(heldTemp.has(dir)).toBe(false);
+    expect(await workEntries()).toEqual([]);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(unhandled).toEqual([]);
+    // The destruction did not happen: the job stays pending and runs again at the unlock.
+    await kit.repo.unlockProject(p.id, "correct horse battery staple");
+    expect((await journalOf(p)).map((r) => r.status)).toEqual(["running"]);
+  });
+
+  it("10b. a destruction while a lock is ending the same job (lock, unlock, destroy within the bound): one cancel in all, nothing unhandled, nothing readable, the name released once; the ended job never runs again", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "slow");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    await kit.repo.lockProject(p.id);
+    await kit.repo.unlockProject(p.id, "correct horse battery staple");
+    expect(t.settled()).toBe(false); // the lock's bound has not run out
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(t.settled()).toBe(true);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await plainAnywhere(IN_MARK)).toEqual([]);
+    expect(await plainInTmp()).toEqual([]);
+    expect((await stat(join(tmpDir(), dir))).size).toBe(0);
+    worker.stop(worker.jobs[0]!);
+    await c.tailsEnded();
+    expect(heldTemp.has(dir)).toBe(false);
+    expect(await workEntries()).toEqual([]);
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(unhandled).toEqual([]);
+    expect(await journalOf(p)).toEqual([{ id: t.id, kind: "audio.transcribe", status: "cancelled", error: "CANCELLED", kept: false }]);
+    expect(await c.resumePending(p.id)).toEqual([]);
+    expect(worker.jobs).toHaveLength(1);
+  });
+
+  it("11. a crash between the jobs' end and the destruction's change: at the next start nothing of the folder is readable, and the job (its destruction did not happen) runs again", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    const links = await linksTo(join(tmpDir(), dir));
+    let plainAtCrash: string[] = ["not looked"];
+    retentionSeams.betweenPlanAndChange = async () => {
+      plainAtCrash = await plainInTmp();
+      throw new SimulatedCrash("the process died between the jobs' end and the change");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toBeInstanceOf(SimulatedCrash);
+    expect(plainAtCrash).toEqual([]);
+    expect(await overwritten(links)).toEqual([true, true]);
+    retentionSeams.betweenPlanAndChange = undefined;
+    await c.close();
+    const again = await kit.reopen();
+    expect(await plainInTmp()).toEqual([]);
+    expect(existsSync(join(tmpDir(), dir))).toBe(false);
+    expect(await statusOf(p, sf.source.id, original.id)).toBeUndefined();
+    const fresh = new WorkerClient({ repo: again, worker, pollMs: POLL_MS });
+    closers.push(() => fresh.close());
+    const ran = fresh.resumePending(p.id, { prepare: (rec) => transcriptionRerun(again, rec) });
+    await until(() => worker.jobs.length === 2 && worker.jobs[1]!.polls > 0);
+    worker.jobs[1]!.released = true;
+    expect((await ran).map((o) => ({ id: o.id, ok: o.result !== undefined }))).toEqual([{ id: t.id, ok: true }]);
+  });
+  it("12. a PLAIN project whose caller's own cancel the worker never answers (it waits for ever, as before FR-834): the destruction still ends the job within the bound, with no second cancel", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "never");
+    const { c } = client(worker);
+    const ac = new AbortController();
+    const t = track(c, p, fileJob(original, "pdf.ocr", { signal: ac.signal }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort();
+    await until(() => worker.jobs[0]!.cancelAsks === 1);
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS - 200);
+    expect(t.settled()).toBe(true);
+    const err = await t.run;
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(await plainInTmp()).toEqual([]);
+  });
+
+  it("13. a job held in its finish step (not bounded by the worker): the destruction waits for it no longer than two bounds in all (R891 1); its folder (the published transcript) is destroyed all the same", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let inFinish = false;
+    const id = randomUUID();
+    const t = track(c, p, { ...fileJob(original, "audio.transcribe"), id, output: join(tmpDir(), `worker-${id}`, "transcript"), finish: async () => {
+      inFinish = true;
+      await held;
+    } });
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    worker.jobs[0]!.released = true;
+    await until(() => inFinish);
+    const links = await linksTo(join(tmpDir(), `worker-${id}`));
+    expect(links.length).toBeGreaterThan(0);
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    const took = Date.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(2 * LOCK_CANCEL_BOUND_MS - 50);
+    expect(took).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS + 1_000);
+    expect((await overwritten(links)).every(Boolean)).toBe(true);
+    expect(await plainInTmp()).toEqual([]);
+    release();
+    await t.run;
+  });
+  it("14. a job left pending on a planned file (interrupted earlier) is not run, nor prepared, by a resubmission during the destruction; nothing is reported for it and nothing is sent", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    const ac = new AbortController();
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    const first = c.submit(p.id, { ...job, signal: ac.signal }).catch((e: unknown) => e);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort(new JobInterruptedError());
+    expect(await first).toBeInstanceOf(JobInterruptedError);
+    expect((await journalOf(p)).map((r) => r.status)).toEqual(["running"]);
+    let prepared = 0;
+    let during: unknown;
+    retentionSeams.betweenPlanAndChange = async () => {
+      during = await c.resumePending(p.id, {
+        prepare: (rec) => {
+          prepared++;
+          return transcriptionRerun(kit.repo, rec);
+        },
+      });
+    };
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    expect(during).toEqual([]);
+    expect(prepared).toBe(0);
+    expect(worker.jobs).toHaveLength(1);
+  });
+});
+
+// ---------- Ruling R882: the OCR and viewing-copy queues' own folders; a destruction during the publishing step ----------
+
+/** As GOV, with the location rule "keep" (a viewing copy is then stored without reading its tags). */
+const GOVQ = (encrypted: boolean) => `${GOV(encrypted)}sharing:
+  locationMetadata: keep
+`;
+
+type QueueKind = "ocr" | "proxy";
+const PREFIX: Record<QueueKind, string> = { ocr: "worker-ocr-", proxy: "worker-proxy-" };
+const queueEntries = async (kind: QueueKind) => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith(PREFIX[kind]));
+
+/** A source with one original (a scanned PDF for OCR, a photo for a viewing copy), its queue entry, and its queue running on `c`. */
+async function queued(kind: QueueKind, p: Project, c: WorkerClient) {
+  const name = kind === "ocr" ? "scan.pdf" : "photo.jpg";
+  const sf = await addSource(kit, p, {
+    type: "interview",
+    title: "Queued one",
+    identifiable: true,
+    files: [{ path: await scratchFile(kit, name, `RAW ${name} bytes ${IN_MARK}`), role: "original", handling: "copy" }],
+  });
+  const original = sf.assets[0]!;
+  let result: Promise<unknown>;
+  if (kind === "ocr") {
+    const q = new OcrQueue({ repo: kit.repo, worker: c, attempts: 1 });
+    closers.push(() => q.dispose());
+    const results: unknown[] = [];
+    q.onResult((r) => void results.push(r));
+    await q.enqueue(p.id, sf.source.id);
+    result = q.idle().then(() => results);
+  } else {
+    await editPendingProxies(kit.repo, p.id, sf.source.id, () => [{ id: newId(), type: "image.proxy", assetId: original.id, location: "keep", queuedAt: "2026-11-10T09:30:00.000Z" }]);
+    const q = new ProxyQueue({ repo: kit.repo, worker: c, attempts: 1 });
+    closers.push(() => q.dispose());
+    const results: unknown[] = [];
+    q.onResult((r) => void results.push(r));
+    q.enqueue(p.id, sf.source.id);
+    result = q.idle().then(() => results);
+  }
+  return { sf, original, result };
+}
+
+const pendingOf = async (kind: QueueKind, p: Project, sid: string) => {
+  const sf = await kit.repo.getSource(p.id, sid);
+  return (kind === "ocr" ? sf.pendingOcr : sf.pendingProxies) ?? [];
+};
+
+/** Every file under `.tmp` is empty (an empty file holding a worker folder's place until the worker says its job ended). */
+async function onlyEmptyInTmp(): Promise<boolean> {
+  for (const rel of await walkFiles(tmpDir())) if ((await stat(join(tmpDir(), rel))).size > 0) return false;
+  return true;
+}
+
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => (open = r));
+  return { open, opened };
+}
+
+describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy queues' own folders", () => {
+  for (const kind of ["ocr", "proxy"] as const) {
+    it(`${kind} (i): while its worker job runs: the queue's folder (and the job's) overwritten then removed; nothing readable under .tmp when the destruction returns; the entry dropped`, async () => {
+      const p = await makeProject(kit, GOVQ(false));
+      const worker = await heldWorker(writeAny, "ok");
+      const { c } = client(worker);
+      const { sf, original, result } = await queued(kind, p, c);
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      const [qdir] = await queueEntries(kind);
+      expect(qdir).toBeDefined();
+      // Content in the queue's own folder while the job runs (as a step of the queue may leave there).
+      await writeFile(join(tmpDir(), qdir!, "partial.bin"), `partial ${OUT_MARK}`);
+      const links = [];
+      for (const d of await workEntries()) links.push(...(await linksTo(join(tmpDir(), d))));
+      expect(links.some((l) => l.name === "partial.bin")).toBe(true);
+      kit.clock.now = DAY;
+      await destroyRaw(kit.repo, p.id, [original.id], "tester");
+      expect(await overwritten(links)).toEqual(links.map(() => true));
+      expect(await queueEntries(kind)).toEqual([]);
+      expect(heldTemp.has(qdir!)).toBe(false);
+      expect(await plainInTmp()).toEqual([]);
+      expect(await onlyEmptyInTmp()).toBe(true);
+      expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+      expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+      expect(worker.jobs[0]!.cancelAsks).toBe(1);
+      await c.tailsEnded();
+      expect(await walkFiles(tmpDir())).toEqual([]);
+    });
+
+    for (const encrypted of kind === "proxy" ? [false, true] : [false]) {
+      it(`${kind} (ii)${encrypted ? " ENCRYPTED" : ""}: after its worker job, before the store: the published files${encrypted ? " and the decrypted check copy" : ""} overwritten then removed; nothing under .tmp when the destruction returns`, async () => {
+        const p = await makeProject(kit, GOVQ(encrypted), encrypted);
+        const worker = await heldWorker(writeAny, "ok");
+        const { c } = client(worker);
+        const atStore = gate();
+        const go = gate();
+        queueSeams.beforeStore = async () => {
+          atStore.open();
+          await go.opened;
+        };
+        const { sf, original, result } = await queued(kind, p, c);
+        await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+        worker.jobs[0]!.released = true;
+        await atStore.opened;
+        const [qdir] = await queueEntries(kind);
+        const links = await linksTo(join(tmpDir(), qdir!));
+        expect(links.length).toBeGreaterThan(0);
+        if (encrypted) expect(links.map((l) => l.name)).toContain("check.jpg");
+        else expect((await plainInTmp([OUT_MARK])).length).toBeGreaterThan(0);
+        kit.clock.now = DAY;
+        const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
+        // The store goes on once the destruction has reached the item.
+        await until(() => heldTemp.has(qdir!));
+        go.open();
+        await destroying;
+        expect(await overwritten(links)).toEqual(links.map(() => true));
+        expect(await walkFiles(tmpDir())).toEqual([]);
+        expect(heldTemp.has(qdir!)).toBe(false);
+        expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+        expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+        expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toEqual([]);
+      });
+    }
+
+    it(`${kind} (iii): while its store waits in the write queue: the folder is not overwritten under the waiting item (R891 1), and is once it has ended; nothing under .tmp when the destruction returns`, async () => {
+      const p = await makeProject(kit, GOVQ(false));
+      const worker = await heldWorker(writeAny, "ok");
+      const { c } = client(worker);
+      const atStore = gate();
+      queueSeams.beforeStore = async () => atStore.open();
+      const { sf, original, result } = await queued(kind, p, c);
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      // Another change holds the write queue: the store will wait behind it.
+      const turn = gate();
+      const held = writeQueueTurn(kit.repo)(() => turn.opened);
+      worker.jobs[0]!.released = true;
+      await atStore.opened;
+      const [qdir] = await queueEntries(kind);
+      const links = await linksTo(join(tmpDir(), qdir!));
+      expect(links.length).toBeGreaterThan(0);
+      let seen: boolean[] = [];
+      retentionSeams.betweenPlanAndChange = async () => {
+        // At the bound the item (its store waiting) has not ended: its folder is not overwritten under it (R891 1).
+        seen = await overwritten(links);
+        turn.open();
+      };
+      kit.clock.now = DAY;
+      const t0 = Date.now();
+      await destroyRaw(kit.repo, p.id, [original.id], "tester");
+      expect(Date.now() - t0).toBeLessThan(2 * LOCK_CANCEL_BOUND_MS);
+      await held;
+      expect(seen).toEqual(links.map(() => false));
+      expect(await overwritten(links)).toEqual(links.map(() => true));
+      expect(await walkFiles(tmpDir())).toEqual([]);
+      expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+      expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+      expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toEqual([]);
+    });
+
+    it(`${kind}: with no destruction near it, the folder is removed plainly (not overwritten) and the result stored`, async () => {
+      const p = await makeProject(kit, GOVQ(false));
+      const worker = await heldWorker(writeAny, "ok");
+      const { c } = client(worker);
+      let links: Awaited<ReturnType<typeof linksTo>> = [];
+      queueSeams.beforeStore = async () => {
+        const [qdir] = await queueEntries(kind);
+        links = await linksTo(join(tmpDir(), qdir!));
+      };
+      const { sf, result } = await queued(kind, p, c);
+      await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+      worker.jobs[0]!.released = true;
+      expect(await result).toEqual([expect.objectContaining({ ok: true })]);
+      expect(links.length).toBeGreaterThan(0);
+      expect(await overwritten(links)).toEqual(links.map(() => false));
+      expect(await queueEntries(kind)).toEqual([]);
+      expect(await pendingOf(kind, p, sf.source.id)).toEqual([]);
+      expect((await kit.repo.getSource(p.id, sf.source.id)).assets.filter((a) => a.role === "derived")).toHaveLength(1);
+    });
+  }
+
+  it("ocr: a destruction that FAILS after it reached the item: the entry stays pending (not failed) and runs again to its end", async () => {
+    const p = await makeProject(kit, GOVQ(false));
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const { sf, original, result } = await queued("ocr", p, c);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    retentionSeams.betweenPlanAndChange = async () => {
+      throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [original.id], "tester")).rejects.toThrow("refused for the test");
+    retentionSeams.betweenPlanAndChange = undefined;
+    expect(await result).toEqual([expect.objectContaining({ ok: false, code: "PENDING" })]);
+    const left = await pendingOf("ocr", p, sf.source.id);
+    expect(left).toHaveLength(1);
+    expect(left[0]!.failed).toBeUndefined();
+    expect(await queueEntries("ocr")).toEqual([]);
+    const q = new OcrQueue({ repo: kit.repo, worker: c, attempts: 1 });
+    closers.push(() => q.dispose());
+    const again = q.resumePending(p.id);
+    await until(() => worker.jobs.length >= 2 && worker.jobs[worker.jobs.length - 1]!.polls > 0);
+    for (const j of worker.jobs) j.released = true;
+    const out = await again;
+    expect(out.some((r) => r.ok)).toBe(true);
+    expect(await pendingOf("ocr", p, sf.source.id)).toEqual([]);
+  });
+});
+
+describe("FR-834 (Ruling R882 B): a destruction during the publishing step", () => {
+  it("what the job already published when the destruction cut it is overwritten before it is removed", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeAny, "ok");
+    const { c } = client(worker);
+    const job = fileJob(original, "pdf.ocr");
+    const t = track(c, p, job);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const first = gate();
+    const go = gate();
+    let links: Awaited<ReturnType<typeof linksTo>> = [];
+    publishSeams.afterFile = async () => {
+      if (links.length) return;
+      links = await linksTo(join(job.output, ".."));
+      first.open();
+      await go.opened;
+    };
+    worker.jobs[0]!.released = true;
+    await first.opened;
+    expect(links.length).toBe(1);
+    const dir = (await workEntries())[0]!;
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
+    await until(() => heldTemp.has(dir));
+    go.open();
+    await destroying;
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(await overwritten(links)).toEqual([true]);
+    expect(existsSync(join(job.output, "..", links[0]!.name))).toBe(false);
+    expect(await plainInTmp()).toEqual([]);
+  });
+});

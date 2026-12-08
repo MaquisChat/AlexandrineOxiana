@@ -154,7 +154,12 @@ function termMatches(db: IndexDb, tables: Array<[string, string]>, cap: number, 
 /** Weights of source_text's columns for bm25: source_id, project_id, title_all, creators, container, extracted_text, cjk_bigrams. */
 const RECORD_WEIGHTS = "0, 0, 10, 4, 4, 1, 1";
 
-/** R161 (a): while the index awaits a rebuild (an older index was migrated) every answer says so. */
+/**
+ * R161 (a): while the index awaits a rebuild (an older index was migrated) every answer says so. Not for the
+ * "destroyed-text" mark (FR-833, R868 4): that index is complete (the rebuild only rewrites its file), so no answer
+ * says it is incomplete.
+ */
 function incomplete(db: IndexDb): { incomplete?: true } {
-  return getMeta(db, "needsRebuild") !== undefined ? { incomplete: true } : {};
+  const mark = getMeta(db, "needsRebuild");
+  return mark !== undefined && mark !== "destroyed-text" ? { incomplete: true } : {};
 }

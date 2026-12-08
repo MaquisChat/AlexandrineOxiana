@@ -202,6 +202,18 @@ export class DestroyedParentError extends Error {
   }
 }
 
+/**
+ * FR-832 (R859): a destruction's plan no longer covers what goes with its originals — a derived file (or a viewing
+ * proxy) was stored after the plan was made. The governed change wrote, destroyed and recorded nothing; the
+ * destruction makes its plan again from the start (an internal error, not a sentence a person reads).
+ */
+export class DestroyPlanStaleError extends Error {
+  override name = "DestroyPlanStaleError";
+  constructor() {
+    super("the destruction's plan is out of date: a file derived from a planned original was stored after the plan was made");
+  }
+}
+
 /** A review entry was already decided (two decisions at once: the first one stands, R176). */
 export class ReviewEntryDecidedError extends Error {
   override name = "ReviewEntryDecidedError";

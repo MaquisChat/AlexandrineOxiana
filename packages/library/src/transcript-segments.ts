@@ -35,8 +35,9 @@ import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { Asset } from "@ao/core";
 import type { Repo } from "./repo/repo.js";
-import { repoLibrary } from "./repo/repo.js";
-import { InvalidInputError, NotFoundError } from "./repo/errors.js";
+import { projectDataKey, repoLibrary } from "./repo/repo.js";
+import { InvalidInputError, NotFoundError, ProjectLockedError, isLockedRefusal } from "./repo/errors.js";
+import { encryptBytes } from "./repo/io.js";
 import { ASSET_TEXT_MAX_BYTES, readAssetText, transcriptVersions } from "./source-actions.js";
 import { activeTemp } from "./tmp-registry.js";
 
@@ -404,6 +405,10 @@ export async function addTranscriptVersion(
       throw new InvalidInputError("the transcript is too long to store with the check result of each segment; split it into shorter versions");
     }
   }
+  // FR-824 (R30, R50): in an encrypted project the text waits in the work folder sealed with the project's key, in its one
+  // file format, as a saved page's files do (FR-821); the store takes it as already sealed. A locked project throws
+  // ProjectLockedError here, before anything is written.
+  const key = projectDataKey(repo, projectId);
   const root = repoLibrary(repo).root;
   const name = `worker-edit-${randomUUID()}`;
   const work = join(root, ".tmp", name);
@@ -411,9 +416,19 @@ export async function addTranscriptVersion(
   try {
     await fsp.mkdir(work, { recursive: true, mode: 0o700 });
     const file = join(work, `transcript.${input.format}`);
-    await fsp.writeFile(file, text, { mode: 0o600 });
+    let bytes: string | Buffer = text;
+    if (key) {
+      try {
+        bytes = await encryptBytes(key.key, key.keyId, text);
+      } catch (err) {
+        // A lock landing now wipes the key: answered as for a locked project, as FR-821 does (FR-700).
+        throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
+      }
+    }
+    await fsp.writeFile(file, bytes, { mode: 0o600 });
     return await repo.addDerivedAsset(projectId, sourceId, {
       fromPath: file,
+      ...(key ? { fromEncrypted: true } : {}),
       kind: "transcript",
       ...(input.lang ? { lang: input.lang } : {}),
       tool: "human-edit",

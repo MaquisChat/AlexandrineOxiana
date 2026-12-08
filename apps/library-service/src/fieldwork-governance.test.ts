@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SourceDraft } from "@ao/core";
 import { deviceDeps, type Deps } from "@ao/library";
 import { createService, type LibraryService } from "./server.js";
+import { DESTROY_PLAN_RETRIES, retentionSeams } from "../../../packages/library/src/retention.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -207,6 +208,31 @@ describe("retention (spec 6.3(5))", () => {
     expect((await call({ url: `/projects/${pid}/retention` })).json.due).toEqual([]);
   });
 
+  it("FR-832: a plan made stale on every attempt (a derived file stored each time) answers the generic 500 and destroys nothing", async () => {
+    const { sourceId, assetId } = await newSource();
+    const repo = svc.state.session!.repo;
+    const text = join(tmp, "late.txt");
+    await writeFile(text, "late words");
+    let attempts = 0;
+    retentionSeams.betweenPlanAndChange = async () => {
+      attempts++;
+      await repo.addDerivedAssets(pid, sourceId, [
+        { fromPath: text, kind: "ocr-text", tool: "t", ext: "txt", derivation: { parents: [assetId], operation: "ocr", provider: "t", ranAt: "local", params: {}, at: new Date().toISOString(), triggeredBy: "t" } },
+      ]);
+    };
+    let r;
+    try {
+      r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [assetId], confirm: true, includeDerived: true } });
+    } finally {
+      retentionSeams.betweenPlanAndChange = undefined;
+    }
+    expect(attempts).toBe(DESTROY_PLAN_RETRIES + 1);
+    expect(r.status, r.body).toBe(500);
+    expect(r.json.error).toEqual({ code: "INTERNAL", message: "Something went wrong. Nothing was changed by this request unless it says otherwise." });
+    expect((await call({ url: `/projects/${pid}/retention` })).json.due).toMatchObject([{ sourceId, assetIds: [assetId] }]);
+    expect((await call({ url: `/projects/${pid}/retention/certificates` })).json.certificates).toEqual([]);
+  });
+
   it("R147: the certificate is shown as written, with its amendments and the resulting status, at the destruction and afterwards", async () => {
     const { assetId } = await newSource();
     const b = await call({ method: "POST", url: `/projects/${pid}/backups` });
@@ -234,6 +260,26 @@ describe("retention (spec 6.3(5))", () => {
       { certificateFile: r.json.certificateFile, certificateSha256: expect.stringMatching(/^[0-9a-f]{64}$/), verified: true, original: r.json.original, certificate: r.json.certificate, amendments: r.json.amendments, status: "deleted", outstanding: [] },
     ]);
     expect(list.body).not.toContain(tmp);
+  });
+
+  it("FR-833: after a destruction with derived files, the search route no longer finds the source by the destroyed text's words", async () => {
+    const { sourceId, assetId } = await newSource();
+    const ocr = join(tmp, "ocr.txt");
+    await writeFile(ocr, "the gravelmoth ledger of the harbour");
+    await svc.state.session!.repo.addDerivedAsset(pid, sourceId, {
+      fromPath: ocr, kind: "ocr-text", tool: "t", ext: "txt",
+      derivation: { parents: [assetId], operation: "ocr", provider: "local", ranAt: "local", params: {}, at: new Date().toISOString(), triggeredBy: "tester" },
+    });
+    const before = await call({ url: `/projects/${pid}/sources?text=gravelmoth` });
+    expect(before.status, before.body).toBe(200);
+    expect(before.json.items.map((i: { id: string }) => i.id)).toEqual([sourceId]);
+    const r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [assetId], confirm: true, includeDerived: true } });
+    expect(r.status, r.body).toBe(200);
+    const after = await call({ url: `/projects/${pid}/sources?text=gravelmoth` });
+    expect(after.status, after.body).toBe(200);
+    expect(after.json).toMatchObject({ total: 0, items: [] });
+    // The source itself is still there, found by its title.
+    expect((await call({ url: `/projects/${pid}/sources?text=harbour%20master` })).json.items.map((i: { id: string }) => i.id)).toEqual([sourceId]);
   });
 
   it("the project's time zone (R93): GET retention shows it (null: UTC); PUT /time-zone sets a real zone or clears it", async () => {

@@ -11,7 +11,8 @@
  * own browser-captured source and the download's outcome is reported.
  *
  * Everything goes through the governed repository; the inputs are written only to a private work
- * folder under the library's `.tmp/` (0700, swept if the process dies).
+ * folder under the library's `.tmp/` (0700, swept if the process dies), sealed with the project's key
+ * in an encrypted project (FR-821).
  *
  * SECURITY (R101, binding for Tasks 33/34): a stored HTML snapshot is only ever rendered in a
  * sandboxed iframe (no allow-scripts, no allow-same-origin, CSP script-src 'none', separate origin
@@ -22,8 +23,9 @@ import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
-import { InvalidInputError } from "../repo/errors.js";
-import { addCapturedOriginal, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
+import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
+import { encryptBytes } from "../repo/io.js";
+import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import { classifyUrl } from "./platforms.js";
@@ -137,6 +139,10 @@ export async function captureBrowserPage(
       htmlNote = err.message;
     }
   }
+  // FR-821 (R30, R50): in an encrypted project the page's files wait in the work folder sealed with the project's key, in
+  // its one file format, as link capture's do; the store takes them as already sealed. A locked project throws
+  // ProjectLockedError here, before anything is written.
+  const key = projectDataKey(repo, projectId);
   const root = repoLibrary(repo).root;
   const name = `capture-${randomUUID()}`;
   const work = join(root, ".tmp", name);
@@ -144,14 +150,26 @@ export async function captureBrowserPage(
   try {
     await fsp.mkdir(work, { recursive: true, mode: 0o700 });
     const files: Array<{ path: string; kind: string; ext: string; mime: string; label: string }> = [];
+    const put = async (p: string, data: Buffer | string) => {
+      let bytes = data;
+      if (key) {
+        try {
+          bytes = await encryptBytes(key.key, key.keyId, data);
+        } catch (err) {
+          // A lock landing now wipes the key: answered as for a locked project, as link capture does (FR-700).
+          throw isLockedRefusal(err) ? new ProjectLockedError(projectId) : err;
+        }
+      }
+      await fsp.writeFile(p, bytes, { mode: 0o600 });
+    };
     if (png) {
       const p = join(work, "screenshot.png");
-      await fsp.writeFile(p, png, { mode: 0o600 });
+      await put(p, png);
       files.push({ path: p, kind: "screenshot", ext: "png", mime: "image/png", label: "page screenshot" });
     }
     if (html) {
       const p = join(work, "page.html");
-      await fsp.writeFile(p, html, { mode: 0o600 });
+      await put(p, html);
       files.push({ path: p, kind: "html-snapshot", ext: "html", mime: "text/html", label: "page snapshot" });
     }
     const at = repoClock(repo)().toISOString(); // the repository's clock, one reading for what is stored and labelled (FR-807)
@@ -163,7 +181,7 @@ export async function captureBrowserPage(
       if (download.sourceId && download.status !== "failed") {
         const sourceId = download.sourceId;
         for (const f of files) {
-          await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at)}` }, "browser_capture", {
+          await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at)}`, ...(key ? { fromEncrypted: true } : {}) }, "browser_capture", {
             platform: classifyUrl(url.href).platform,
           });
         }
@@ -216,7 +234,7 @@ export async function captureBrowserPage(
     const sf: SourceFile = await repo.createSource(
       projectId,
       draft,
-      files.map((f) => ({ path: f.path, role: "original" as const, handling: "copy" as const, kind: f.kind, ext: f.ext, mime: f.mime })),
+      files.map((f) => ({ path: f.path, role: "original" as const, handling: "copy" as const, kind: f.kind, ext: f.ext, mime: f.mime, ...(key ? { encrypted: true } : {}) })),
       { provenance, fieldEvidence: evidence },
     );
     await repo.recheckSource(projectId, sf.source.id);

@@ -141,13 +141,17 @@ def speech_regions(audio) -> list[tuple[float, float]]:
     return [(c["start"] / SAMPLE_RATE, c["end"] / SAMPLE_RATE) for c in get_speech_timestamps(audio, VadOptions())]
 
 
-def window_languages(model, audio, regions, fallback: str) -> list[str]:
-    """Language per 30 s window, detected on that window's speech (fallback when it has too little)."""
+def window_languages(model, audio, regions, fallback: str, check_cancelled=None) -> list[str]:
+    """Language per 30 s window, detected on that window's speech (fallback when it has too little).
+
+    `check_cancelled` (FR-825) is called before each window: a cancelled job stops within one window."""
     import numpy as np
 
     n_windows = max(1, -(-len(audio) // (WINDOW_SEC * SAMPLE_RATE)))
     out = []
     for w in range(n_windows):
+        if check_cancelled is not None:
+            check_cancelled()
         ws, we = w * WINDOW_SEC, (w + 1) * WINDOW_SEC
         chunks = [audio[int(max(a, ws) * SAMPLE_RATE): int(min(b, we) * SAMPLE_RATE)] for a, b in regions if b > ws and a < we]
         speech = np.concatenate(chunks) if chunks else np.zeros(0, dtype=audio.dtype)
@@ -185,6 +189,10 @@ def run(job: Job, ctx: JobContext) -> dict:
     out = Path(job.output)
     if not src.is_file():
         raise JobError("INPUT_NOT_FOUND", "the input file does not exist")
+    # FR-825: a cancel is looked for between every stage (a lock of the project asks for one; the app has removed the
+    # job's folder and waits for the job to end): before and after the decoding and the model's loading, between the
+    # windows of the language detection and the segments of the flagging, and before anything is written.
+    ctx.check_cancelled()
     try:
         audio = decode_audio(str(src), sampling_rate=SAMPLE_RATE)
     except Exception as e:  # PyAV raises its own error types for undecodable input
@@ -193,6 +201,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     ctx.check_cancelled()
     regions = speech_regions(audio)
     ctx.progress(0.02)
+    ctx.check_cancelled()
     model = _load_model(p["model"], p["computeType"])
     ctx.check_cancelled()
     ctx.progress(0.05)
@@ -223,12 +232,13 @@ def run(job: Job, ctx: JobContext) -> dict:
         langs = [language] * max(1, len(raw))
         seg_lang = lambda s: language  # noqa: E731
     else:
-        langs = window_languages(model, audio, regions, info.language) if raw else []
+        langs = window_languages(model, audio, regions, info.language, ctx.check_cancelled) if raw else []
         seg_lang = lambda s: langs[min(len(langs) - 1, int(((s["start"] + s["end"]) / 2) // WINDOW_SEC))]  # noqa: E731
     for s in raw:
         s["lang"] = seg_lang(s)
 
-    flagged = flag_segments(raw, regions)
+    ctx.check_cancelled()
+    flagged = flag_segments(raw, regions, ctx.check_cancelled)
     ordered = [
         {k: s[k] for k in ("start", "end", "text", "lang", "avgLogprob", "noSpeechProb", "compressionRatio", "flags")}
         | ({"words": s["words"]} if "words" in s else {})
@@ -239,6 +249,7 @@ def run(job: Job, ctx: JobContext) -> dict:
         if s["lang"] not in detected:
             detected.append(s["lang"])
 
+    ctx.check_cancelled()
     out.mkdir(parents=True, exist_ok=True)
     (out / "segments.json").write_text(json.dumps(ordered, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / "transcript.vtt").write_text(to_vtt(ordered), encoding="utf-8")

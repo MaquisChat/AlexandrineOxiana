@@ -27,6 +27,7 @@ export {
   LibraryClosedError,
   CloseInsideChangeError,
   DestroyedParentError,
+  DestroyPlanStaleError,
   FieldworkInUseError,
   ReviewEntryDecidedError,
   MissingParentError,
