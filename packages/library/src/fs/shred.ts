@@ -6,11 +6,51 @@
  * This is a best effort, and the destruction certificate says so: on SSDs (wear levelling), on
  * copy-on-write file systems (APFS, Btrfs, ZFS), with snapshots, and in folders a cloud sync
  * client or a backup tool copies, earlier copies of the bytes can survive an overwrite.
+ *
+ * FR-851: an overwrite acts only on the file that was checked. Every open for an overwrite is the one guarded open
+ * (`openChecked`): it does not follow a symbolic link at the last part of the path (O_NOFOLLOW; not on Windows), it does
+ * not wait on a FIFO (O_NONBLOCK), and the opened file must be a regular file with the identity the caller's `lstat`
+ * found (same inode, and same device except on Windows), else it is closed with nothing written. A walk checks its
+ * folder again before each child; after a file's overwrite its name is checked again before it is removed.
+ * What this does NOT close (Node has no `openat` or `unlinkat`): a folder in the middle of the path swapped in the
+ * moment between two adjacent calls (a check and an open, a check and an unlink), a timed swap there and back, a folder
+ * above where a walk starts, Node's own recursive removal (`fsp.rm` with `recursive`), and a hard link to another file
+ * renamed in (refused now, but a later pass by name takes it for the app's own: Ruling R906 point 6). Only a program of
+ * the same user can make these swaps, inside folders only that user can write.
  */
+import { constants } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 
 const CHUNK = 1024 * 1024;
+
+/** Read and write; never through a symbolic link at the last part (where the system has the flag); never waiting on a FIFO. */
+const OVERWRITE_FLAGS = constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+/** A file's identity as an exact (bigint) `lstat` gave it. */
+export interface FileId {
+  dev: bigint;
+  ino: bigint;
+}
+
+/**
+ * What was found at a path is not what was checked there (a link at the last part, another file, a folder that is no
+ * longer the walked one). Internal: it carries no system code, so a person is never shown words of its own for it.
+ */
+export class NotTheCheckedFile extends Error {
+  constructor(readonly kind: "link" | "other" | "folder") {
+    super("the file found is not the one checked");
+    this.name = "NotTheCheckedFile";
+  }
+}
+
+/**
+ * Whether `st` is the file `id` names. Windows (Ruling R918 Q1): the inode (file id) alone, as the device number of a
+ * by-name and a by-handle answer may come from different structures; a rename cannot cross volumes there.
+ */
+function sameFile(st: { dev: bigint; ino: bigint }, id: FileId): boolean {
+  return st.ino === id.ino && (process.platform === "win32" || st.dev === id.dev);
+}
 
 /** Test seam: overwriting fails for the paths it matches (as an I/O error would). */
 export const shredSeams: { failFor?: (path: string) => boolean } = {};
@@ -26,17 +66,39 @@ export async function overwriteThrough(fh: fsp.FileHandle): Promise<void> {
   await fh.sync();
 }
 
-/**
- * Opens the file at `path` for an overwrite through the handle (`overwriteThrough`), e.g. before it is replaced by a
- * rename (FR-833, R874 2). The seam `failFor` makes the open fail.
- */
-export async function openForOverwrite(path: string): Promise<fsp.FileHandle> {
-  if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");
-  return fsp.open(path, "r+");
+/** The one guarded open (see the module comment): the regular file `seen` names, opened for writing, or `NotTheCheckedFile`. */
+async function openChecked(path: string, seen: FileId): Promise<fsp.FileHandle> {
+  let fh: fsp.FileHandle;
+  try {
+    fh = await fsp.open(path, OVERWRITE_FLAGS);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ELOOP") throw new NotTheCheckedFile("link");
+    throw err;
+  }
+  const st = await fh.stat({ bigint: true }).catch(async (err: unknown) => {
+    await fh.close();
+    throw err;
+  });
+  if (!st.isFile() || !sameFile(st, seen)) {
+    await fh.close();
+    throw new NotTheCheckedFile("other");
+  }
+  return fh;
 }
 
-async function overwriteFile(path: string): Promise<void> {
-  const fh = await fsp.open(path, "r+");
+/**
+ * Opens the file at `path` for an overwrite through the handle (`overwriteThrough`), e.g. before it is replaced by a
+ * rename (FR-833, R874 2). `seen` is the identity of the caller's own `lstat` of `path` (`{ bigint: true }`): the opened
+ * file must be that regular file (FR-851). The seam `failFor` makes the open fail, before anything is opened.
+ */
+export async function openForOverwrite(path: string, seen: FileId): Promise<fsp.FileHandle> {
+  if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");
+  return openChecked(path, seen);
+}
+
+/** Overwrites the regular file `seen` names at `path` and closes it (the close comes before any removal). */
+async function overwriteFile(path: string, seen: FileId): Promise<void> {
+  const fh = await openChecked(path, seen);
   try {
     await overwriteThrough(fh);
   } finally {
@@ -44,21 +106,46 @@ async function overwriteFile(path: string): Promise<void> {
   }
 }
 
-/** Overwrites and removes the file or folder at `path` (missing: nothing to do). */
-export async function shredPath(path: string): Promise<void> {
+/** The folder at `path` is still the one walked (`id`), else `NotTheCheckedFile("folder")`; an lstat error is thrown as it is. */
+export async function folderStill(path: string, id: FileId): Promise<void> {
+  const st = await fsp.lstat(path, { bigint: true });
+  if (!st.isDirectory() || !sameFile(st, id)) throw new NotTheCheckedFile("folder");
+}
+
+/**
+ * Overwrites and removes the file or folder at `path` (missing: nothing to do). `expect`, when given, is the identity
+ * found when the path was collected: what is at the path now must be that (FR-851, a destruction's stray copies).
+ * Stops at its first failure.
+ */
+export async function shredPath(path: string, expect?: FileId): Promise<void> {
   let st;
   try {
-    st = await fsp.lstat(path);
+    st = await fsp.lstat(path, { bigint: true });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw err;
   }
+  if (expect !== undefined && !sameFile(st, expect)) throw new NotTheCheckedFile("other");
   if (st.isDirectory()) {
-    for (const name of await fsp.readdir(path)) await shredPath(join(path, name));
+    for (const name of await fsp.readdir(path)) {
+      await folderStill(path, st);
+      await shredPath(join(path, name));
+    }
     await fsp.rm(path, { recursive: true, force: true });
     return;
   }
   if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");
-  if (st.isFile()) await overwriteFile(path);
+  if (st.isFile()) {
+    await overwriteFile(path, st);
+    // After a long overwrite, the name must still be that file before it is removed (a folder above it swapped meanwhile).
+    let now;
+    try {
+      now = await fsp.lstat(path, { bigint: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    if (!now.isFile() || !sameFile(now, st)) throw new NotTheCheckedFile("other");
+  }
   await fsp.rm(path, { force: true });
 }

@@ -22,7 +22,7 @@
 import { createHash } from "node:crypto";
 import type { Asset, SourceFile } from "@ao/core";
 import { withCollisionSuffix } from "@ao/core";
-import { shredPath } from "../fs/shred.js";
+import { shredPath, type FileId } from "../fs/shred.js";
 import { readExtractedText, textAtDestruction } from "../index/load.js";
 import { effectivePolicy, parseGovernance } from "@ao/core";
 import { isDue } from "../retention-date.js";
@@ -98,8 +98,8 @@ export interface DestroyInput {
    * names that the plan does not hold makes the plan stale (DestroyPlanStaleError, nothing written).
    */
   includeDerived: boolean;
-  /** Absolute paths of stray copies in `.tmp/trash-*` to overwrite and remove. */
-  strayCopies: string[];
+  /** Absolute paths of stray copies in `.tmp/trash-*` to overwrite and remove, each with the identity found when it was collected (FR-851). */
+  strayCopies: Array<{ path: string; seen: FileId }>;
   /** File name stem of the certificate for the change's time, e.g. "destruction-2026-12-02 1015". */
   certificateStem: (at: Date) => string;
   /** The certificate's content, given the destroyed assets as recorded (before marking). */
@@ -208,7 +208,8 @@ export async function destroyAssets(
         await sink.checkpointLog?.();
       });
       // Orphan copies in the scratch space (not part of any transaction that could restore them).
-      for (const p of input.strayCopies) await shredPath(p);
+      // FR-851: only the file found then (a folder on its path swapped meanwhile is refused; the change fails, nothing committed).
+      for (const s of input.strayCopies) await shredPath(s.path, s.seen);
       const dir = `${st.rel}/retention`;
       await tx.mkdir(dir);
       const taken = await namesIn(core.abs(dir));
