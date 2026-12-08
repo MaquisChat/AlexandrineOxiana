@@ -52,6 +52,8 @@ export interface SourceDetailProps {
   onLocked?: () => void;
   /** Changing it reads the source again (a project-wide recheck finished, R99). */
   refreshKey?: number;
+  /** FR-853: changing it (the person clicked this source's title again) reads the source again, unless "Edit details" is open. */
+  readAgain?: number;
   /** How long to wait between reads of the record after "Try again" (tests shorten it). */
   retryPollMs?: number;
   /** FR-756: how long a read of the record is waited for before it is given up (smaller in tests). */
@@ -208,7 +210,7 @@ type RetryState = { state: "idle"; error?: string } | { state: "running" } | { s
 /** Reads of the record after "Try again" before the screen stops following the work. */
 const RETRY_READS = 60;
 
-export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
+export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
   const [file, setFile] = useState<VerifiedSource | undefined>();
   const [error, setError] = useState<string | undefined>();
   /** FR-756: the record's last read got no answer (none in time, or none at all): its sentence, with "Try again". */
@@ -227,6 +229,15 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   /** Bumped when a file was added to this source from its watched folder: the record is read again (R239 a). */
   const [reloads, setReloads] = useState(0);
   const id = useId();
+  /** FR-853: a click on the title of the open source reads it again, but never while the form holds typed words. */
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const readAgainSeen = useRef(readAgain);
+  useEffect(() => {
+    if (readAgainSeen.current === readAgain) return;
+    readAgainSeen.current = readAgain;
+    if (!editingRef.current) setReloads((n) => n + 1);
+  }, [readAgain]);
 
   // Read again only when the source changes (not when the parent re-renders with a new api object).
   const apiRef = useRef(api);

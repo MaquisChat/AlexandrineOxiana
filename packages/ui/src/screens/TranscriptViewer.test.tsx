@@ -1691,4 +1691,33 @@ describe("FR-847: the Speech model list starts on a model that is installed", ()
     await waitFor(() => expect(picker().value).toBe("tiny"));
     expect(screen.queryByText(NOTICE)).toBeNull();
   });
+
+  describe("FR-852 point 1: the list stays on the model of the run that ended", () => {
+    const endRun = (svc: ReturnType<typeof transcriptService>, running: ReturnType<typeof job>) => act(() => svc.update({ ...running, status: "done", progress: 1, result: { files: [], flaggedSegments: 0 }, updatedAt: new Date(Date.now() + 1000).toISOString() }));
+
+    it("a run the list was following ends: the list stays on that run's model", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      endRun(svc, running);
+      await screen.findByText(/The new transcript is ready/);
+      expect(picker().value).toBe("tiny");
+    });
+
+    it("the person's pick after the run ended is kept over the ended run's model", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium", "large-v3"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      endRun(svc, running);
+      await screen.findByText(/The new transcript is ready/);
+      await userEvent.setup().selectOptions(picker(), "large-v3");
+      expect(picker().value).toBe("large-v3");
+    });
+
+    it("a run that had already ended before the screen opened does not move the list", async () => {
+      await openWith(toolsWith(["tiny", "medium"]), { job: job({ model: "tiny", status: "done", result: { files: [], flaggedSegments: 0 } }) });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(picker().value).toBe("medium");
+    });
+  });
 });

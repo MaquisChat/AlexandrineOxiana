@@ -214,7 +214,18 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   /** Said with the run (e.g. a start refused because one is already going). */
   const [jobNote, setJobNote] = useState<string | undefined>();
   const runModel = isPending(job) ? TRANSCRIPTION_MODELS.find((m) => m === job.model) : undefined;
-  const model: TranscriptionModel = chosenModel ?? runModel ?? startingModel(installedModels);
+  /** FR-852: the model of the run that last ended while this screen was open; the list stays on it until the person picks. */
+  const [endedModel, setEndedModel] = useState<TranscriptionModel | undefined>();
+  const lastRun = useRef<{ jobId: string; model: TranscriptionModel } | undefined>(undefined);
+  useEffect(() => {
+    if (runModel && job) {
+      lastRun.current = { jobId: job.jobId, model: runModel };
+    } else if (lastRun.current && job && job.jobId === lastRun.current.jobId) {
+      setEndedModel(lastRun.current.model);
+      lastRun.current = undefined;
+    }
+  }, [job, runModel]);
+  const model: TranscriptionModel = chosenModel ?? runModel ?? endedModel ?? startingModel(installedModels);
   const jobRef = useRef(job);
   jobRef.current = job;
   /**

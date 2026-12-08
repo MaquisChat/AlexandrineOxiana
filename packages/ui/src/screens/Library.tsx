@@ -151,6 +151,14 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [filter, setFilter] = useState<{ text: string; collection?: string | undefined; tag?: string | undefined }>({ text: "" });
   const [sources, setSources] = useState<SourcePage | undefined>();
   const [openSource, setOpenSource] = useState<string | undefined>();
+  /** FR-853: bumped when the title of the source whose panel is open is clicked again: the panel reads it again. */
+  const [titleClicks, setTitleClicks] = useState(0);
+  const openSourceRef = useRef(openSource);
+  openSourceRef.current = openSource;
+  const openFromTable = useCallback((id: string) => {
+    if (id === openSourceRef.current) setTitleClicks((n) => n + 1);
+    else setOpenSource(id);
+  }, []);
   const [outcomes, setOutcomes] = useState<AttachOutcome[] | undefined>();
   /** "Resolve…" (R27) is open; focus goes back to the button that opened it. */
   const [resolving, setResolving] = useState<{ from: HTMLElement | null } | null>(null);
@@ -1311,7 +1319,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                 <SourceTable
                   items={sources.items}
                   total={sources.total}
-                  onOpen={setOpenSource}
+                  onOpen={openFromTable}
                   selectedId={openSource}
                   incomplete={sources.incomplete}
                   limited={sources.limited}
@@ -1329,7 +1337,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             )}
             {openSource && (
               <div className="ao-library__detail">
-                <SourceDetail api={api} projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} firstReadMs={firstReadMs} />
+                <SourceDetail api={api} projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={titleClicks} firstReadMs={firstReadMs} />
               </div>
             )}
           </>
