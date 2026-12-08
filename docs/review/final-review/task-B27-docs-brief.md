@@ -9,7 +9,7 @@ Times: files keep UTC; a time told to the owner is US Central and is READ FROM T
 (`TZ=America/Chicago date +"%-I:%M %P"`), never from memory.
 
 Sources (read what each piece names; take every fact from them or from this brief, invent nothing):
-- `R/docs/handoff/LEDGER.md`: the entries `Ruling R918` to `Ruling R925` (`grep -n "Ruling R9[12][0-9] —"`;
+- `R/docs/handoff/LEDGER.md`: the entries `Ruling R918` to `Ruling R926` (`grep -n "Ruling R9[12][0-9] —"`;
   each entry is a block of a few long lines). They are the record of what was ruled, built, reviewed and verified.
 - `R/docs/review/final-review/task-R27-fix-rulings.md`, `task-R27-fix2-rulings.md`, `task-R27-fix3-rulings.md`
   (my rulings on the reviews), and for each of `FR848`, `FR849`, `FR851`, `SCREENS` the papers
@@ -17,7 +17,7 @@ Sources (read what each piece names; take every fact from them or from this brie
   `-closing-check.md`; for FR849 also `-third-look.md`, `-fix3-report.md`.
 - `R/docs/review/final-review/rehearsal-b27.md` (the rehearsal of build 27: sections 1, 2, 5, 6, 7) and
   `rehearsal-b27-critic.md`; `R/.superpowers/sdd/PLAN/rehearsal-b27-settle.md` and
-  `R/.superpowers/sdd/PLAN/task-B27-settle-rulings.md` (the second, short rehearsal and my rulings on it).
+  `R/.superpowers/sdd/PLAN/rehearsal-b27-settle-2.md` and `R/.superpowers/sdd/PLAN/task-B27-settle-rulings.md` (the second and third, short rehearsals and my rulings on them); `R/.superpowers/sdd/PLAN/task-R28-scope.md` (what is built next).
 
 ## Piece 1: the fault list — `R/docs/review/final-review/final-review-list.md`
 
@@ -31,7 +31,7 @@ ADDING a dated sentence at the end (do not rewrite their history, do not touch a
   the owner's two destruction tests on build 27 are its first run on a Mac; a library in a cloud-synced folder is
   not covered.
 - **FR-852**: it holds six points. Add: `**8 December 2026 (Ruling R923):** point 1 is BUILT, in build 27 (the
-  list stays on the model of a run that has ended). Points 2 to 6 are not built.`
+  list stays on the model of a run that has ended). Points 2 and 5 are being built in round 28 (Ruling R926); points 3, 4 and 6 are not built.`
 Do not add or renumber entries. If the settle rulings (`task-B27-settle-rulings.md`) have a part
 "LIST ENTRIES", do exactly what it says (it may ask for one new entry or one added sentence); if it has none,
 do nothing more here.
@@ -93,7 +93,8 @@ source and report it):
   and 659 claims; 6 and 11 sent back), the steps were done again, and checked again; a last agent went through
   every step and sentence of the six cards: of 107, 94 were walked on build 27, 10 were changed and are covered
   by the new wording, and 3 (two points) were open. Those two points were then done again in a second, short
-  rehearsal; take its result from `rehearsal-b27-settle.md` and my rulings.
+  rehearsal, and one follow-up question in a third; take their results from `rehearsal-b27-settle.md`,
+  `rehearsal-b27-settle-2.md` and my rulings.
   What was seen: changes (4) and (5) work as described; five destructions (two of them while a transcription
   was held) went through with the same box, certificate and words as before, and the working folder was empty
   right after and a minute later; change (1) was seen in the folder's file listings; change (2) cannot be seen
@@ -113,8 +114,12 @@ source and report it):
 - **Things only you can check:** the Mac build's green tick; a destruction on a Mac (T3, T6); a real speech
   model and a recording of several minutes; Finder; a post with a real video saved with the extension in your
   own browser; a real quit of the Mac app.
-- **Listed, not built:** FR-850, FR-852 points 2 to 6, FR-854 to FR-861 (and the older ones the list holds).
-  Next I take up those that need no answer from the owner.
+- **Being built now (round 28):** say it in plain words from the last part of the settle rulings and from
+  sections A and B of `task-R28-scope.md` (eight branches: four under the full process, four small). Say in
+  one or two sentences what waits for the owner (its section D) and that one large item (each transcription in
+  its own process, so that a lock ends it at once) is not started without the owner's word.
+- **Listed, not built:** everything else the list holds (FR-850, FR-854, FR-855, FR-857 to FR-861 and older
+  ones); the scope paper says for each what it waits for.
 - **Waiting for you:** the codes in `docs/review/test-build-27.md` (the six tests T1 to T6; `M`; `R1` to `R3`
   or `S a`; `D41`, `D40`, `D39`, `D38`), and the question on speed from part 26 (A = keep a third fresh
   reviewer after a change that follows the second look; B = I check it; my recommendation is B). Until it is
