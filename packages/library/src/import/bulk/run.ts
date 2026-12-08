@@ -2550,6 +2550,8 @@ class Run {
     const marked = target.source.availability.zotero !== undefined;
     const markOnly = marked && !anything && !preAnn.backfilled.length;
     if (!anything && !preAnn.backfilled.length && !marked) {
+      // FR-837 (R910 1): nothing to change, so nothing is stored; the item's downloads (copies of files the source holds) go as well.
+      await this.dropStored(inputs);
       return this.queue({ key: item.key, outcome: "unchanged", sourceId, ...(kept.length ? { merge: emptyRecord(kept) } : {}), ...(preAnn.dropped ? { annotationsDropped: preAnn.dropped } : {}), ...(preAnn.deletedHere ? { annotationsDeletedHere: preAnn.deletedHere } : {}) }, target.assets);
     }
     const tagIds = [...(await this.namedTags(item.tags, item.tagColors)), ...structTags];

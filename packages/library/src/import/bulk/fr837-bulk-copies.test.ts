@@ -38,6 +38,7 @@ import { createBulkImport, folderAdapter, zipAdapter, type BulkImport } from "./
 import type { ImportSourceAdapter, ScanItem } from "./index.js";
 import { referenceMetadata } from "../refman.js";
 import { FakeZotero, guardNetwork } from "../../../tests/zotero/fake-zotero.js";
+import { shredSeams } from "../../fs/shred.js";
 
 const hooks = vi.hoisted(() => ({
   /** Single stores so far (1-based in the hooks). */
@@ -744,3 +745,194 @@ describe("FR-837 (R906 2): a removal that fails does not fail the import", () =>
     expect(unhandled).toEqual([]);
   });
 });
+
+// ---------- Ruling R910 1 (m-A): an update that finds nothing to change drops its downloads too ----------
+
+describe("FR-837 (R910 1): an update's downloads go whether or not it finds anything to change", () => {
+  const U = "user:42";
+  let restoreNet: () => void;
+  beforeAll(() => {
+    restoreNet = guardNetwork();
+  });
+  afterAll(() => {
+    restoreNet();
+  });
+  const zdeps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+
+  /** A later item stored on its own (a located photo): the run is held at its store's start. Returns its attachment key. */
+  async function laterPhoto(z: FakeZotero): Promise<string> {
+    const tiffPath = join(tmp, "camera.tif");
+    await buildCameraTiff(tiffPath);
+    const photo = z.addItem(U, { itemType: "journalArticle", title: "Located photo" });
+    return z.addItem(U, { itemType: "attachment", contentType: "image/tiff", filename: "c.tif" }, { parent: photo, file: { bytes: await readFile(tiffPath) } });
+  }
+
+  it("UN1 (the second look's SLB4). an attachment whose metadata changed and whose file did not, imported again (unchanged): its download is gone while the run is held at a later item; after a destroyRaw of the stored asset has returned, no file under .tmp holds its bytes", async () => {
+    const z = new FakeZotero();
+    await setSecret("zotero-api-key", z.key);
+    const p = await project();
+    const zweb = { libraryType: "user" as const, libraryId: "42", dispatcher: z.agent, sleep: async () => {} };
+    const MARK = "FR837-zotero-same-file-Kq2Vb8";
+    const item = z.addItem(U, { itemType: "journalArticle", title: "Feeding the City" });
+    const att = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "okafor.pdf", title: "PDF" }, { parent: item, file: { bytes: await marked("Feeding the City", MARK) } });
+    const first = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+    expect([first.counts.created + first.counts.needsReview, first.counts.failed]).toEqual([1, 0]);
+    const sid = repo.listSourceIds(p.id)[0]!;
+    const assetId = originalOf(await repo.getSource(p.id, sid)).id;
+
+    // The stand-in lists the newest first: the article and its attachment, edited last, come before the photo.
+    const photoAtt = await laterPhoto(z);
+    z.editItem(U, att, { title: "PDF renamed" });
+    z.editItem(U, item, { title: "Feeding the City" });
+
+    const atSingle = gate();
+    const go = gate();
+    let atHold: { files: string[]; withMark: string[]; assets: number } | undefined;
+    hooks.before = async () => {
+      atHold = { files: await walk(tmpDir()), withMark: await inTmp(MARK), assets: (await repo.getSource(p.id, sid)).assets.length };
+      atSingle.open();
+      await go.opened;
+    };
+    const h = await startZoteroWebImport(zdeps(), p.id, zweb);
+    await atSingle.opened;
+    expect(await batchDirs()).toHaveLength(1); // the batch still runs
+    expect(atHold!.assets).toBe(1); // nothing was stored for the article
+    expect(atHold!.files.some((f) => new RegExp(`^batch-[^/]+/zotero-web/${photoAtt}/`, "u").test(f))).toBe(true); // the item in hand's own download is there
+    expect(atHold!.files.filter((f) => f.includes(`/zotero-web/${att}/`))).toEqual([]);
+    expect(atHold!.withMark).toEqual([]);
+    const destroyed = await destroyRaw(repo, p.id, [assetId], "tester");
+    expect(destroyed).toMatchObject({ certificate: expect.anything() });
+    expect(await inTmp(MARK)).toEqual([]);
+    go.open();
+    const r = await h.done;
+    expect(r.counts).toMatchObject({ unchanged: 1, updated: 0 });
+  });
+
+  it("UN2 (the second look's N3). an update that stores one NEW file while the item also carries a file the source already holds: both downloads are gone right after the update's change (held at a later item's store)", async () => {
+    const z = new FakeZotero();
+    await setSecret("zotero-api-key", z.key);
+    const p = await project();
+    const zweb = { libraryType: "user" as const, libraryId: "42", dispatcher: z.agent, sleep: async () => {} };
+    const HELD = "FR837-zotero-held-file-Wm7Tc3";
+    const NEW = "FR837-zotero-new-file-Qa9Lx5";
+    const item = z.addItem(U, { itemType: "journalArticle", title: "Feeding the City" });
+    const held = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "okafor.pdf", title: "PDF" }, { parent: item, file: { bytes: await marked("Feeding the City", HELD) } });
+    const first = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+    expect([first.counts.created + first.counts.needsReview, first.counts.failed]).toEqual([1, 0]);
+    const sid = repo.listSourceIds(p.id)[0]!;
+
+    const photoAtt = await laterPhoto(z);
+    const added = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "appendix.pdf", title: "Appendix" }, { parent: item, file: { bytes: await marked("Appendix", NEW) } });
+    z.editItem(U, held, { title: "PDF renamed" }); // a new attachment version: downloaded again, its file the same
+    z.editItem(U, item, { title: "Feeding the City" });
+
+    const atSingle = gate();
+    const go = gate();
+    let atHold: { files: string[]; withHeld: string[]; withNew: string[]; assets: number } | undefined;
+    hooks.before = async () => {
+      atHold = { files: await walk(tmpDir()), withHeld: await inTmp(HELD), withNew: await inTmp(NEW), assets: (await repo.getSource(p.id, sid)).assets.length };
+      atSingle.open();
+      await go.opened;
+    };
+    const h = await startZoteroWebImport(zdeps(), p.id, zweb);
+    await atSingle.opened;
+    expect(await batchDirs()).toHaveLength(1); // the batch still runs
+    expect(atHold!.assets).toBe(2); // the update's change has gone through (the new file added)
+    expect(atHold!.files.some((f) => new RegExp(`^batch-[^/]+/zotero-web/${photoAtt}/`, "u").test(f))).toBe(true); // the item in hand's own download is there
+    expect(atHold!.files.filter((f) => f.includes(`/zotero-web/${held}/`) || f.includes(`/zotero-web/${added}/`))).toEqual([]);
+    expect([atHold!.withHeld, atHold!.withNew]).toEqual([[], []]);
+    go.open();
+    const r = await h.done;
+    expect(r.counts.updated).toBe(1);
+  });
+});
+
+// ---------- Ruling R910 2 (m-B): a failing overwrite falls back to a plain removal ----------
+
+describe("FR-837 (R910 2): while a destruction runs in the project, an overwrite that fails still removes the stored entry at once", () => {
+  it("FB1 (the second look's SLB3b). each stored archive entry is unlinked at once although its overwrite fails (held at the third store: [gone, gone, there]); the import's counts are the same as when the overwrite works", async () => {
+    onTestFinished(() => {
+      shredSeams.failFor = undefined;
+    });
+    const entryRe = /[/\\]batch-[^/\\]+[/\\]zip-\d+[/\\][^/\\]+\.pdf$/u;
+    const run = async (overwriteFails: boolean) => {
+      const p = await project();
+      const release = await holdDestruction(p);
+      let failedOverwrites = 0;
+      shredSeams.failFor = overwriteFails
+        ? (path) => {
+            if (!entryRe.test(path)) return false;
+            failedOverwrites++;
+            return true;
+          }
+        : undefined;
+      const seen: string[] = [];
+      hooks.calls = 0;
+      const atThird = gate();
+      const go = gate();
+      hooks.before = async (n, inputs) => {
+        seen.push(inputs[0]!.path);
+        if (n === 3) {
+          atThird.open();
+          await go.opened;
+        }
+      };
+      const h = await bulk.startBatch(p.id, zipAdapter(await threeEntryZip()));
+      await atThird.opened;
+      const atHold = seen.map((s) => existsSync(s));
+      go.open();
+      const r = await h.done;
+      hooks.before = undefined;
+      shredSeams.failFor = undefined;
+      expect(await release()).toMatchObject({ certificate: expect.anything() });
+      return { atHold, state: r.state, counts: r.counts, failedOverwrites };
+    };
+    const works = await run(false);
+    const fails = await run(true);
+    expect(works.atHold).toEqual([false, false, true]);
+    expect(fails.atHold).toEqual([false, false, true]);
+    expect(fails.failedOverwrites).toBeGreaterThanOrEqual(2);
+    expect({ state: fails.state, counts: fails.counts }).toEqual({ state: works.state, counts: works.counts });
+    expect(works.counts.created + works.counts.needsReview).toBe(3);
+  });
+});
+
+/** Holds a destruction of another source of `p` before its change (a destruction in progress in the project); returns its release. */
+async function holdDestruction(p: Project): Promise<() => Promise<unknown>> {
+  const f = join(tmp, `other-${randomUUID()}.pdf`);
+  await writeFile(f, await marked("Other", `FR837-other-${randomUUID()}`));
+  const other = await repo.createSource(
+    p.id,
+    {
+      projectIds: [p.id],
+      type: "article-journal",
+      title: { variants: [{ lang: "en", kind: "original", value: "Other" }] },
+      creators: [],
+      identifiers: {},
+      caseAttributes: {},
+      availability: { status: "available" },
+      collectionIds: [],
+      tagIds: [],
+      participantIds: [],
+    },
+    [{ path: f, role: "original", handling: "copy" }],
+    { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public", basis: "test basis" }, identifiable: false } },
+  );
+  const planned = gate();
+  const change = gate();
+  retentionSeams.betweenPlanAndChange = async () => {
+    planned.open();
+    await change.opened;
+  };
+  const destroying = destroyRaw(repo, p.id, [originalOf(other).id], "tester").then(
+    (v) => v,
+    (e: unknown) => e,
+  );
+  await planned.opened;
+  return async () => {
+    change.open();
+    const r = await destroying;
+    retentionSeams.betweenPlanAndChange = undefined;
+    return r;
+  };
+}
