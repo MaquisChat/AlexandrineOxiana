@@ -12,13 +12,15 @@
  * removes it); every other stale folder is removed plainly, as before.
  */
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { link, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
 import { addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
 import { isSetAsideName, queueSeams, setAsideAndHold } from "./destroy-jobs.js";
 import { shredSeams } from "./fs/shred.js";
+import { dropStoredCopies } from "./stored-copies.js";
 import { destroyRaw, retentionSeams } from "./retention.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 import { addTranscriptVersion } from "./transcript-segments.js";
@@ -244,6 +246,29 @@ describe("FR-837 (R896 2): the transcript edit registers itself like an OCR queu
     expect(await entries("worker-edit-")).toEqual([]);
     change.open();
     await destroying;
+  });
+});
+
+// ---------- Ruling 1d, the shared helper: only a file inside the work's own folder ----------
+
+describe("FR-837 (R896 1d): the shared helper removes only a file whose real path lies inside the work's own folder", () => {
+  it("U1. a file elsewhere under .tmp, a person's file outside the library, and a symbolic link in the work folder that leads to that file: none is touched; a file of the work folder goes", async () => {
+    const p = await makeProject(kit, GOV);
+    const work = join(tmpDir(), `capture-${randomUUID()}`);
+    const elsewhere = join(tmpDir(), `capture-${randomUUID()}`);
+    await mkdir(work, { recursive: true });
+    await mkdir(elsewhere, { recursive: true });
+    const own = join(work, "media.mp4");
+    const neighbour = join(elsewhere, "media.mp4");
+    const persons = join(kit.tmp, "my-files", "interview.mp3");
+    await mkdir(join(kit.tmp, "my-files"), { recursive: true });
+    for (const f of [own, neighbour, persons]) await writeFile(f, `bytes of ${f} ${MARK}`);
+    const viaLink = join(work, "linked.mp3");
+    await symlink(persons, viaLink);
+    await dropStoredCopies({ root: kit.lib.root, projectId: p.id, work, paths: [own, neighbour, persons, viaLink], assets: [] });
+    expect(existsSync(own)).toBe(false);
+    expect(await readFile(neighbour, "utf8").catch(() => "gone")).toBe(`bytes of ${neighbour} ${MARK}`);
+    expect(await readFile(persons, "utf8").catch(() => "gone")).toBe(`bytes of ${persons} ${MARK}`);
   });
 });
 
