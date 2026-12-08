@@ -2452,6 +2452,8 @@ class Run {
       const next = this.withPendingProxies(item.key, ann.added.length ? { ...merged.next, annotations: [...merged.next.annotations, ...ann.added] } : merged.next, this.pendingForAdded(plan, newInputs, prep.shaOf, added, rule.mode()), rule.mode(), unread);
       return { next, record: ann.added.length ? { ...merged.record, addedAnnotationIds: ann.added.map((a) => a.id) } : merged.record, outcome: "merged" };
     }, () => ({ ...(dropped ? { annotationsDropped: dropped } : {}), ...(deletedHere ? { annotationsDeletedHere: deletedHere } : {}) }), rule.hook);
+    // FR-837 (R906 1): the item's own files in the batch's work folder (an unpacked archive entry) go once the merge is stored.
+    await this.dropStored(v.inputs);
     dedupe.add(out.sf);
     this.startProxies(out.sf);
     return out.entry;
@@ -2654,6 +2656,8 @@ class Run {
       rule.hook,
       marked ? { marked: "back" } : undefined,
     );
+    // FR-837 (R906 1): the item's own files in the batch's work folder (a Zotero Web download) go once the update is stored.
+    await this.dropStored(inputs);
     this.startProxies(out.sf);
     return out.entry;
   }

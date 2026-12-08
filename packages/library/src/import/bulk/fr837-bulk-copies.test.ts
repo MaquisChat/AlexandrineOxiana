@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, onTestFinished } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
 import { buildCameraTiff, buildPdf, buildZip } from "../../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../../crypto/keys.js";
@@ -34,6 +35,9 @@ import { setSecret } from "../../secrets.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
 import { ZOTERO_STORAGE_HOSTS, startZoteroWebImport } from "../zotero-web.js";
 import { createBulkImport, folderAdapter, zipAdapter, type BulkImport } from "./index.js";
+import type { ImportSourceAdapter, ScanItem } from "./index.js";
+import { referenceMetadata } from "../refman.js";
+import { FakeZotero, guardNetwork } from "../../../tests/zotero/fake-zotero.js";
 
 const hooks = vi.hoisted(() => ({
   /** Single stores so far (1-based in the hooks). */
@@ -61,6 +65,22 @@ vi.mock("../../repo/repo.js", async (orig) => {
       return real.createSourcesRefusing(...a);
     },
   };
+});
+const fsHooks = vi.hoisted(() => ({
+  /** A removal (`fs/promises` rm) of a path this matches fails (as EACCES would); counted. */
+  rmFails: undefined as undefined | ((path: string) => boolean),
+  failedRms: 0,
+}));
+vi.mock("node:fs/promises", async (orig) => {
+  const real = await orig<typeof import("node:fs/promises")>();
+  const rm = (async (path: unknown, ...rest: unknown[]) => {
+    if (fsHooks.rmFails?.(String(path))) {
+      fsHooks.failedRms++;
+      throw Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" });
+    }
+    return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
+  }) as typeof real.rm;
+  return { ...real, default: { ...real, rm }, rm };
 });
 
 const FAST = 2 ** 10;
@@ -476,5 +496,251 @@ describe("FR-837 (R896 1b): a stored group's Zotero Web downloads go as soon as 
     expect(downloadedAtStore!.filter((f) => f.includes("GRPATT01"))).toEqual([]);
     go.open();
     await h.done;
+  });
+});
+
+// ---------- Ruling R906 1: a merge and an update drop their stored copies at once ----------
+
+/** Unhandled rejections and uncaught exceptions while the test runs (listened for until it ends). */
+function listenUnhandled(): unknown[] {
+  const seen: unknown[] = [];
+  const on = (e: unknown) => void seen.push(e);
+  process.on("unhandledRejection", on);
+  process.on("uncaughtException", on);
+  onTestFinished(() => {
+    process.off("unhandledRejection", on);
+    process.off("uncaughtException", on);
+  });
+  return seen;
+}
+
+const DOI = "10.5555/ao.fr837.merge";
+
+/** An existing source in `p` that a record with DOI below is merged into (no files). */
+const existingByDoi = (p: Project) =>
+  repo.createSource(
+    p.id,
+    {
+      projectIds: [p.id],
+      type: "article-journal",
+      title: { variants: [{ lang: "en", kind: "original", value: "Merged here" }] },
+      creators: [],
+      identifiers: { doi: DOI },
+      caseAttributes: {},
+      availability: { status: "available" },
+      collectionIds: [],
+      tagIds: [],
+      participantIds: [],
+    },
+    [],
+    { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public", basis: "test basis" }, identifiable: false } },
+  );
+
+interface Entry {
+  name: string;
+  bytes: Buffer;
+  doi?: string;
+}
+interface Seen {
+  /** The entries' unpacked paths, by name. */
+  paths: Map<string, string>;
+  /** For each entry: whether each entry's unpacked file existed when the engine asked for the item AFTER it. */
+  afterEach: Array<{ name: string; exists: Record<string, boolean> }>;
+}
+/**
+ * An archive as the zip adapter gives it (kind "zip", keys "<archive>!/<entry>"): every entry is unpacked at once into
+ * the batch's work folder (`zip-1/`), then yielded in order. `written` runs once every entry is unpacked; `before` runs
+ * before each entry is yielded. After each yield (the engine done with that item), which unpacked files still exist is noted.
+ */
+function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Promise<void>; before?: (name: string) => Promise<void> } = {}): ImportSourceAdapter {
+  return {
+    kind: "zip",
+    location: "synthetic-fr837-archive.zip",
+    async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+      const dir = join(await ctx!.workDir(), "zip-1");
+      await mkdir(dir, { recursive: true });
+      for (const e of entries) {
+        const path = join(dir, e.name);
+        await writeFile(path, e.bytes);
+        seen.paths.set(e.name, path);
+      }
+      await hooksIn.written?.();
+      for (const e of entries) {
+        await hooksIn.before?.(e.name);
+        yield {
+          key: `synthetic-fr837-archive.zip!/${e.name}`,
+          files: [{ path: seen.paths.get(e.name)!, mime: "application/pdf", bytes: e.bytes.length }],
+          referenceMetadata: referenceMetadata({ type: "article-journal", title: e.doi ? "Merged here" : `Entry ${e.name}`, ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }),
+        };
+        seen.afterEach.push({ name: e.name, exists: Object.fromEntries([...seen.paths].map(([n, p]) => [n, existsSync(p)])) });
+      }
+    },
+  };
+}
+const newSeen = (): Seen => ({ paths: new Map(), afterEach: [] });
+const storedBytes = async (p: Project, sourceId: string) =>
+  Promise.all((await repo.getSource(p.id, sourceId)).assets.filter((a) => a.role === "original").map((a) => readFile(join(lib.root, ...a.path.split("/")))));
+
+describe("FR-837 (R906 1): an archive entry merged into an existing source leaves the work folder at once", () => {
+  it("M1. an entry merged by DOI: its unpacked file is gone when the scan moves to the next entry (not only at the archive's end); the asset the merge stored is byte-identical to the entry", async () => {
+    const p = await project();
+    const target = await existingByDoi(p);
+    const merged = await marked("Merged here", "FR837-merged-entry-Wb3Kd8");
+    const next = await marked("Next entry", "FR837-next-entry-Lp6Qz2");
+    const seen = newSeen();
+    const h = await bulk.startBatch(p.id, archiveOf([{ name: "merged.pdf", bytes: merged, doi: DOI }, { name: "next.pdf", bytes: next }], seen), { duplicates: "merge" });
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.merged).toBe(1);
+    expect(seen.afterEach[0]).toEqual({ name: "merged.pdf", exists: { "merged.pdf": false, "next.pdf": true } });
+    const stored = await storedBytes(p, target.source.id);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.equals(merged)).toBe(true);
+  });
+
+  it("M2. a merge whose change is refused (the rules changed before it): the entry's unpacked file is kept, as before FR-837", async () => {
+    const p = await project();
+    await existingByDoi(p);
+    const seen = newSeen();
+    const govPath = join(lib.root, p.folder, "governance.yaml");
+    const adapter = archiveOf([{ name: "merged.pdf", bytes: await marked("Merged here", "FR837-refused-merge-Ty4Nc9"), doi: DOI }], seen, {
+      written: async () => {
+        await writeFile(govPath, (await readFile(govPath, "utf8")).replace("captureMethods: [manual_upload, zotero_import]", "captureMethods: [zotero_import]"));
+      },
+    });
+    const r = await (await bulk.startBatch(p.id, adapter, { duplicates: "merge" })).done;
+    expect(r.counts).toMatchObject({ merged: 0, failed: 1 });
+    expect(seen.afterEach).toEqual([{ name: "merged.pdf", exists: { "merged.pdf": true } }]);
+  });
+
+  it("M3. a destruction in progress in the project when the merge has stored the entry: its unpacked file is overwritten (a hard link taken beforehand reads zeros over its full length)", async () => {
+    const p = await project();
+    await existingByDoi(p);
+    const otherFile = join(tmp, "other.pdf");
+    await writeFile(otherFile, await marked("Other", "FR837-merge-other-Rv5Hs3"));
+    const other = await repo.createSource(
+      p.id,
+      {
+        projectIds: [p.id],
+        type: "article-journal",
+        title: { variants: [{ lang: "en", kind: "original", value: "Other" }] },
+        creators: [],
+        identifiers: {},
+        caseAttributes: {},
+        availability: { status: "available" },
+        collectionIds: [],
+        tagIds: [],
+        participantIds: [],
+      },
+      [{ path: otherFile, role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public", basis: "test basis" }, identifiable: false } },
+    );
+    const planned = gate();
+    const change = gate();
+    retentionSeams.betweenPlanAndChange = async () => {
+      planned.open();
+      await change.opened;
+    };
+    const destroying = destroyRaw(repo, p.id, [originalOf(other).id], "tester").then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    await planned.opened;
+    const seen = newSeen();
+    let unpacked: Awaited<ReturnType<typeof linkTo>> | undefined;
+    const adapter = archiveOf([{ name: "merged.pdf", bytes: await marked("Merged here", "FR837-merge-destroying-Gm2Xw7"), doi: DOI }], seen, {
+      written: async () => {
+        unpacked = await linkTo(seen.paths.get("merged.pdf")!);
+      },
+    });
+    const r = await (await bulk.startBatch(p.id, adapter, { duplicates: "merge" })).done;
+    expect(r.counts.merged).toBe(1);
+    expect(seen.afterEach).toEqual([{ name: "merged.pdf", exists: { "merged.pdf": false } }]);
+    expect(await zeroed(unpacked!)).toBe(true);
+    change.open();
+    expect(await destroying).toMatchObject({ certificate: expect.anything() });
+  });
+});
+
+describe("FR-837 (R906 1): a Zotero Web attachment that changed, imported again (the item UPDATED), leaves the work folder at once", () => {
+  const U = "user:42";
+  let restoreNet: () => void;
+  beforeAll(() => {
+    restoreNet = guardNetwork();
+  });
+  afterAll(() => {
+    restoreNet();
+  });
+
+  it("U1. the new download is gone right after the update's change, while the batch still runs (held at a later item's store); the stored asset is byte-identical to it", async () => {
+    const z = new FakeZotero();
+    await setSecret("zotero-api-key", z.key);
+    const p = await project();
+    const zweb = { libraryType: "user" as const, libraryId: "42", dispatcher: z.agent, sleep: async () => {} };
+    const deps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+    const item = z.addItem(U, { itemType: "journalArticle", title: "Feeding the City" });
+    const att = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "okafor.pdf" }, { parent: item, file: { bytes: await marked("Feeding the City", "FR837-zotero-first-Bc8Np4") } });
+    const first = await (await startZoteroWebImport(deps(), p.id, zweb)).done;
+    expect([first.counts.created + first.counts.needsReview, first.counts.failed]).toEqual([1, 0]);
+
+    // A later item stored on its own (a located photo), where the batch is held at its store's start (the store itself is
+    // then refused by the project's location rule, which does not matter here). The stand-in lists the newest first: the
+    // article, edited last, comes before the photo.
+    const tiffPath = join(tmp, "camera.tif");
+    await buildCameraTiff(tiffPath);
+    const photo = z.addItem(U, { itemType: "journalArticle", title: "Located photo" });
+    const photoAtt = z.addItem(U, { itemType: "attachment", contentType: "image/tiff", filename: "c.tif" }, { parent: photo, file: { bytes: await readFile(tiffPath) } });
+    const NEW = "FR837-zotero-changed-Hd5Rk2";
+    const changed = await marked("Feeding the City", NEW);
+    z.replaceFile(U, att, changed);
+    z.editItem(U, item, { date: "2024-03-15" });
+
+    const atSingle = gate();
+    const go = gate();
+    let atHold: { files: string[]; withNew: string[]; updatedAssets: number } | undefined;
+    hooks.before = async () => {
+      const sid = repo.listSourceIds(p.id)[0]!;
+      atHold = { files: await walk(tmpDir()), withNew: await inTmp(NEW), updatedAssets: (await repo.getSource(p.id, sid)).assets.length };
+      atSingle.open();
+      await go.opened;
+    };
+    const h = await startZoteroWebImport(deps(), p.id, zweb);
+    await atSingle.opened;
+    expect(await batchDirs()).toHaveLength(1); // the batch still runs
+    expect(atHold!.updatedAssets).toBe(2); // the update's change has gone through (the new file added)
+    expect(atHold!.files.some((f) => new RegExp(`^batch-[^/]+/zotero-web/${photoAtt}/`, "u").test(f))).toBe(true); // the item in hand's own download is there
+    expect(atHold!.files.filter((f) => f.includes(`/zotero-web/${att}/`))).toEqual([]);
+    expect(atHold!.withNew).toEqual([]);
+    go.open();
+    const r = await h.done;
+    expect(r.counts.updated).toBe(1);
+    const sid = repo.listSourceIds(p.id)[0]!;
+    const stored = await storedBytes(p, sid);
+    expect(stored.some((b) => b.equals(changed))).toBe(true);
+  });
+});
+
+// ---------- Ruling R906 2 (1f): a removal that fails fails nothing ----------
+
+describe("FR-837 (R906 2): a removal that fails does not fail the import", () => {
+  it("F1. three entries whose removals all fail (EACCES): the batch answers exactly as when they work (same counts, the same files stored); nothing is left unhandled", async () => {
+    const unhandled = listenUnhandled();
+    onTestFinished(() => {
+      fsHooks.rmFails = undefined;
+      fsHooks.failedRms = 0;
+    });
+    const run = async () => {
+      const p = await project();
+      const r = await (await bulk.startBatch(p.id, zipAdapter(await threeEntryZip()))).done;
+      const shas = (await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)))).flatMap((s) => s.assets.map((a) => a.sha256)).sort();
+      return { state: r.state, counts: r.counts, shas };
+    };
+    const works = await run();
+    fsHooks.rmFails = (path) => /[/\\]batch-[^/\\]+[/\\]zip-\d+[/\\][^/\\]+\.pdf$/u.test(path);
+    const fails = await run();
+    expect(fsHooks.failedRms).toBe(3);
+    expect(fails).toEqual(works);
+    expect(works.counts.created + works.counts.needsReview).toBe(3);
+    expect(unhandled).toEqual([]);
   });
 });
