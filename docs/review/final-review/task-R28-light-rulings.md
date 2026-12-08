@@ -132,7 +132,7 @@ notes become one point on the FR-852 entry, to be mended together, not one by on
 | P3: two locks in a row, the second lock's read fails: the first locked project's line stays | Accepted (not a regression: the failed-read case); noted. |
 | P4: the screen also learns of a lock in other ways than the button (a refused action, a child screen): then no count is raised and no read is sent, so a held read can bring a locked project's line back, and a line it had stays | Not built now. The mend when built: the count and the read move to the one place where the screen marks a project locked (`markLocked`), so that every way of learning of a lock behaves the same; with it the test of P1 in its new wording (a lock that FAILS marks nothing and raises nothing). |
 
-My own check (Ruling R930's answer B does not apply here; this is the lighter process): with the rejection of a
+My own check: with the rejection of a
 malformed answer undone, four tests of `Library.test.tsx` fail; with the `applied` check removed, test T-b fails.
 
 ## 8. `r28-transcript-start` (worktree `.claude/worktrees/fr-834`, head e4dd6af): CLOSED
