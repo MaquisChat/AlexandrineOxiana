@@ -566,3 +566,20 @@ describe("FR-837 (R906 7): a sweep's overwrite of a set-aside folder carries on 
     });
   }
 });
+
+describe("FR-837 (R910 3): a sweep's overwrite of a set-aside folder is finished before the folder is removed", () => {
+  for (const [label, sweep] of sweeps) {
+    it(`S5 (${label}). a set-aside folder holding 48 files in two levels: when the sweep has returned, every file reads zeros over its full length (hard links taken beforehand), and the folder is gone`, async () => {
+      const dir = join(tmpDir(), `worker-proxy-${randomUUID()}-${randomUUID()}`);
+      for (const sub of ["in", join("in", "parts")]) {
+        await mkdir(join(dir, sub), { recursive: true });
+        for (let i = 0; i < 24; i++) await writeFile(join(dir, sub, `part-${i}.bin`), Buffer.alloc(16 * 1024 + i, `decrypted ${MARK} ${sub} ${i} `));
+      }
+      const links = await linksTo(dir);
+      expect(links).toHaveLength(48);
+      await sweep();
+      expect(await overwritten(links)).toEqual(links.map(() => true));
+      expect(await readdir(tmpDir())).toEqual([]);
+    });
+  }
+});
