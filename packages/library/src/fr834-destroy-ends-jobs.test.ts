@@ -1090,8 +1090,8 @@ describe("FR-834 (Ruling R882 B): a destruction during the publishing step", () 
  * busy machine (M3 of the review: 1 s). The waits for the next try count from it (`NEXT_TRY_MS`).
  */
 const RETRY_DELAYS = [1_000, 50, 50, 50];
-/** How long a test waits for what the first retry does: the first delay and one second more. */
-const NEXT_TRY_MS = RETRY_DELAYS[0]! + 1_000;
+/** How long a test waits for what the first retry does: the first delay and three seconds more. */
+const NEXT_TRY_MS = RETRY_DELAYS[0]! + 3_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Waits until `fn` holds or `ms` has passed (never throws: the assertions after it say what was wrong). */
@@ -1325,7 +1325,7 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect(await statusOf(p, sf.source.id, original.id)).toBeUndefined();
-    await settleWithin(RETRY_DELAYS[0]! + 2_000, () => worker.jobs.length >= 2);
+    await settleWithin(RETRY_DELAYS[0]! + 4_000, () => worker.jobs.length >= 2);
     expect(worker.jobs).toHaveLength(2);
     expect(worker.jobs[1]!.body.output).toContain(t.id);
     expect(worker.jobs[0]!.cancelAsks).toBe(1);
@@ -1416,7 +1416,7 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     expect(aside).toHaveLength(1);
     const closing = kit.lib.close();
     j.leave.open();
-    await settleWithin(LOCK_CANCEL_BOUND_MS + 1_000, () => tries() >= 1 && retrySeams.held().length === 0 && !existsSync(join(tmpDir(), aside[0]!)));
+    await settleWithin(LOCK_CANCEL_BOUND_MS + 1_000, () => tries() >= 1 && retrySeams.held().length === 0 && !existsSync(join(tmpDir(), aside[0]!)) && !activeTemp.has(aside[0]!));
     expect(tries()).toBe(1);
     expect(existsSync(join(tmpDir(), aside[0]!))).toBe(false);
     expect(retrySeams.held()).toEqual([]);

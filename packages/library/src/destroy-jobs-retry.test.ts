@@ -14,9 +14,24 @@ import { link, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "nod
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { beginDestruction, coverPlan, endDestruction, endJobsOn, enterJob, removeStaleEntry, retrySeams } from "./destroy-jobs.js";
+import { beginDestruction, coverPlan, endDestruction, endJobsOn, enterJob, removeStaleEntry, retrySeams, setAsideAndHold } from "./destroy-jobs.js";
 import { shredPath, shredSeams } from "./fs/shred.js";
 import { activeTemp, heldTemp, isStaleWorkDir } from "./tmp-registry.js";
+
+// `renameSync` is wrapped (pass-through unless a test sets the hook), as in fr834-destroy-ends-jobs.test.ts: a folder
+// whose rename is refused is left in place.
+const hooks = vi.hoisted(() => ({
+  /** `renameSync` fails with EPERM for a source path this matches. */
+  renameFails: undefined as undefined | ((from: string) => boolean),
+}));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const renameSync = ((from: unknown, to: unknown) => {
+    if (hooks.renameFails?.(String(from))) throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+    return real.renameSync(from as string, to as string);
+  }) as typeof real.renameSync;
+  return { ...real, default: { ...real, renameSync }, renameSync };
+});
 
 let root: string;
 let tmpd: string;
@@ -34,6 +49,7 @@ afterEach(async () => {
   shredSeams.failFor = undefined;
   retrySeams.delaysMs = undefined;
   retrySeams.rm = undefined;
+  hooks.renameFails = undefined;
   await rm(root, { recursive: true, force: true });
 });
 
@@ -351,6 +367,45 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     expect(await plain(theirs)).toBe(true);
     expect(retrySeams.held()).toEqual([]);
     expect(activeTemp.has(basename(aside))).toBe(false);
+  });
+
+  it("I7. a folder left in place (its rename refused), locked while its timer waits: when the lock has answered the folder is gone, the place is the empty file and its name held", async () => {
+    retrySeams.delaysMs = [5_000, 5_000, 5_000, 5_000];
+    failing((path) => basename(path) === "a.txt");
+    // A worker job (no queue folder) whose work folder `worker-<id>` cannot be moved aside: it is left in place.
+    const id = randomUUID();
+    const place = join(tmpd, `worker-${id}`);
+    mkdirSync(place);
+    writeFileSync(join(place, "a.txt"), "plain A");
+    writeFileSync(join(place, "b.txt"), "plain B");
+    const input = join(root, `in-${id}.mp3`);
+    writeFileSync(input, "input");
+    hooks.renameFails = (from) => from === place;
+    const h = enterJob({ root, projectId: "p1", input })!;
+    // As the worker client does at the cut.
+    h.signal.addEventListener("abort", () => {
+      const a = setAsideAndHold(place);
+      if (a !== undefined) h.setAside(a);
+    });
+    const stop = new AbortController();
+    stops.push(stop);
+    const d = beginDestruction(root, "p1", { lockStop: stop.signal, closed: () => false, watchClose: () => {}, boundMs: 300 });
+    coverPlan(d, [{ sourceId: "s1", assetId: id, path: `in-${id}.mp3` }]);
+    await endJobsOn(d, 20);
+    h.leave();
+    await endDestruction(d, true, 300);
+    const isEmptyFile = () => {
+      const st = lstatSync(place, { throwIfNoEntry: false });
+      return st !== undefined && st.isFile() && st.size === 0;
+    };
+    expect(retrySeams.held()).toEqual([place]);
+    expect(lstatSync(place).isDirectory()).toBe(true);
+    stop.abort();
+    expect(isEmptyFile()).toBe(true);
+    await sleep(200);
+    expect(isEmptyFile()).toBe(true);
+    expect(heldTemp.has(basename(place))).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
   });
 
   it("M5. nothing is at the set-aside path when it is set aside (removed before its identity is taken): the name is let go and the end step runs", async () => {
