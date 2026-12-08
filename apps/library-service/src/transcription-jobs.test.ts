@@ -1103,3 +1103,59 @@ describe("R513 M2 (FR-733): the move's refusals, as before and in the old order"
     expect(await audits(pid)).toEqual(before);
   });
 });
+
+describe("FR-838 (3), through the service: the rerun of a transcription whose recording was destroyed", () => {
+  const DUE_GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2020-01-01
+captureMethods: [manual_upload]
+`;
+
+  it("a transcription left pending, its recording destroyed: the service's rerun leaves the index's jobs row cancelled, not queued", async () => {
+    worker = await stubWorker();
+    await start({ worker: provider(worker), autoStartWorker: true, closeGraceMs: 100 });
+    expect((await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Lib"), name: "Lib" } })).status).toBe(200);
+    const r = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: DUE_GOV, encryption: { enabled: false } } });
+    expect(r.status, r.body).toBe(200);
+    const pid = r.json.project.id as string;
+    const dir = join(tmp, "in");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "talk.mp3"), Buffer.alloc(64, 1));
+    const sf = await svc!.state.session!.repo.createSource(
+      pid,
+      { projectIds: [pid], type: "audio", title: { variants: [{ lang: "en", kind: "original", value: "Talk" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: join(dir, "talk.mp3"), role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: true } },
+    );
+    const sid = sf.source.id;
+    await until(() => !!svc!.state.session?.workerClient);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    await until(async () => (await stateOf(pid, sid))?.status === "running");
+    await svc!.close(); // the run is interrupted: it stays pending in the journal
+    svc = undefined;
+    const rowOf = () => svc!.state.session!.index!.db.prepare("SELECT status FROM jobs WHERE id = ?").get(jobId) as { status: string } | undefined;
+    // Without the media helper: the recording is destroyed; the record is still pending and its row says so.
+    await start();
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    const d = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [sf.assets[0]!.id], confirm: true } });
+    expect(d.status, d.body).toBe(200);
+    expect(["queued", "running"]).toContain(rowOf()?.status);
+    await svc!.close();
+    svc = undefined;
+    // With the media helper: the service's own rerun ends the record, and the index's row with it.
+    worker.release();
+    await start({ worker: provider(worker), autoStartWorker: true });
+    expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    await until(async () => (await stateOf(pid, sid))?.status === "cancelled");
+    await svc!.state.idle();
+    expect(worker.runs).toHaveLength(1);
+    expect(rowOf()?.status).toBe("cancelled");
+  });
+});

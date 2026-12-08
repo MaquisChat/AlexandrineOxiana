@@ -81,6 +81,16 @@ describe("FR-835: a search in the moment a rebuilt index is put in place", () =>
     expect("index" in r.json).toBe(false);
   });
 
+  it("a rebuild running with the index handle open: the items are listed, with the rebuilding status", async () => {
+    const pid = await projectWithSource();
+    svc.state.session!.indexStatus = { state: "rebuilding", done: 3, total: 9 };
+    const r = await call("GET", `/projects/${pid}/sources?limit=100`);
+    expect(r.status, JSON.stringify(r.json)).toBe(200);
+    expect(r.json.total).toBe(1);
+    expect(r.json.items.map((i: { title: string }) => i.title)).toEqual(["Field notes"]);
+    expect(r.json.index).toEqual({ state: "rebuilding", done: 3, total: 9 });
+  });
+
   it("the index handle closed and no rebuild running: the answer is as before (an error)", async () => {
     const pid = await projectWithSource();
     svc.state.session!.index!.close();

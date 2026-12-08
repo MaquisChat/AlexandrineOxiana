@@ -8,7 +8,8 @@
  * (3) A transcription the rerun ends because its recording was destroyed leaves no `queued` row in the index's jobs.
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
@@ -57,6 +58,19 @@ async function okWorker(seen: StubJob[]) {
   return stubWorker(
     async (job) => {
       seen.push(job);
+      await mkdir(dirname(job.body.output), { recursive: true });
+      await writeFile(job.body.output, "out");
+      return { status: "done", result: { output: job.body.output, meta: {} } };
+    },
+    { closers },
+  );
+}
+/** A worker that, like the real one, fails a job whose input does not exist, else writes its output. */
+async function strictWorker(seen: StubJob[]) {
+  return stubWorker(
+    async (job) => {
+      seen.push(job);
+      if (!existsSync(job.body.input)) return { status: "failed", error: { code: "INPUT_NOT_FOUND", message: "the input file does not exist" } };
       await mkdir(dirname(job.body.output), { recursive: true });
       await writeFile(job.body.output, "out");
       return { status: "done", result: { output: job.body.output, meta: {} } };
@@ -173,6 +187,95 @@ describe("FR-838 (1): a pending OCR or viewing-copy record whose input was destr
     expect(seen.map((j) => j.body.input).sort()).toEqual([abs(scan.path), asset.linked!.absolutePath].sort());
     expect(out.map((o) => o.error)).toEqual([undefined, undefined]);
     expect((await journalOf(p)).map((r) => r.status)).toEqual(["done", "done"]);
+  });
+});
+
+describe("FR-838 (1): a pending record whose input is missing but not destroyed is settled as before", () => {
+  /** The rerun fails the record once as a missing input; asked again, nothing more happens. */
+  async function failsOnceAsMissing(p: Project, id: string): Promise<void> {
+    const out = await client(await strictWorker([])).resumePending(p.id);
+    expect(out.map((o) => (o.error as { code?: string } | undefined)?.code)).toEqual(["INPUT_NOT_FOUND"]);
+    expect(await journalOf(p)).toEqual([{ id, status: "failed", error: "INPUT_NOT_FOUND" }]);
+    expect(await client(await strictWorker([])).resumePending(p.id)).toEqual([]);
+  }
+
+  it("a record naming only a path, whose file was removed outside the app while its asset is live: fails once as a missing input", async () => {
+    const p = await makeProject(kit, GOV);
+    const original = (await copiedScan(p)).assets[0]!;
+    const id = await leavePending(p, { type: "pdf.ocr", input: abs(original.path), output: tmpOut("worker-ocr-", "ocr.pdf"), params: {} });
+    await rm(abs(original.path), { force: true });
+    await failsOnceAsMissing(p, id);
+  });
+
+  it("a record naming only a path that matches no asset, whose file is gone: fails once as a missing input", async () => {
+    const p = await makeProject(kit, GOV);
+    await copiedScan(p);
+    const stray = join(kit.lib.root, "stray", "scan.pdf");
+    await mkdir(dirname(stray), { recursive: true });
+    await writeFile(stray, "stray bytes");
+    const id = await leavePending(p, { type: "pdf.ocr", input: stray, output: tmpOut("worker-ocr-", "ocr.pdf"), params: {} });
+    await rm(stray, { force: true });
+    await failsOnceAsMissing(p, id);
+  });
+
+  it("a record naming only a path whose file is gone, when reading the sources fails: settled as before (fails once as a missing input)", async () => {
+    const p = await makeProject(kit, GOV);
+    const original = (await copiedScan(p)).assets[0]!;
+    const id = await leavePending(p, { type: "pdf.ocr", input: abs(original.path), output: tmpOut("worker-ocr-", "ocr.pdf"), params: {} });
+    await rm(abs(original.path), { force: true });
+    const read = vi.spyOn(kit.repo, "getSource").mockRejectedValueOnce(new Error("the source could not be read"));
+    await failsOnceAsMissing(p, id);
+    expect(read).toHaveBeenCalled();
+  });
+
+  it("a record naming only a path whose file is gone, at which a LINKED asset (destroyed) lies: not taken for a destroyed copy, fails once as a missing input", async () => {
+    const p = await makeProject(kit, GOV);
+    const inside = join(kit.lib.root, "linked", "photo.jpg");
+    await mkdir(dirname(inside), { recursive: true });
+    await writeFile(inside, "RAW photo bytes");
+    const sf = await addSource(kit, p, { type: "interview", title: "Photo", identifiable: true, files: [{ path: inside, role: "original", handling: "link" }] });
+    const asset = sf.assets[0]!;
+    expect(asset.linked).toBeDefined();
+    const id = await leavePending(p, { type: "image.proxy", input: inside, output: tmpOut("worker-proxy-", "proxy.jpg"), params: {} });
+    await rm(inside, { force: true });
+    readAsDestroyed(sf.source.id, asset.id);
+    await failsOnceAsMissing(p, id);
+  });
+
+  it("a transcription naming no recording, whose stored path is a destroyed copy, is rerun on the source's other recording and not cancelled", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await addSource(kit, p, {
+      type: "interview",
+      title: "Interview",
+      identifiable: true,
+      files: [
+        { path: await scratchFile(kit, "first.mp3", "RAW first audio"), role: "original", handling: "copy" },
+        { path: await scratchFile(kit, "second.mp3", "RAW second audio"), role: "original", handling: "copy" },
+      ],
+    });
+    const [first, second] = sf.assets;
+    const id = randomUUID();
+    const { entity: _named, ...job } = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    expect(job.input).toBe(abs(first!.path));
+    await leavePending(p, job);
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [first!.id], "tester");
+    expect(existsSync(abs(first!.path))).toBe(false);
+    const seen: StubJob[] = [];
+    const w = await stubWorker(
+      async (j) => {
+        seen.push(j);
+        await mkdir(j.body.output, { recursive: true });
+        await writeFile(join(j.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: "Hi.", lang: "en", flags: [] }]));
+        await writeFile(join(j.body.output, "transcript.vtt"), "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi.\n");
+        return { status: "done", result: { output: j.body.output, meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0 } } };
+      },
+      { closers },
+    );
+    const out = await client(w).resumePending(p.id, { prepare: (rec) => transcriptionRerun(kit.repo, rec, undefined, handle) });
+    expect(seen.map((j) => j.body.input)).toEqual([abs(second!.path)]);
+    expect(out.map((o) => o.error)).toEqual([undefined]);
+    expect(await journalOf(p)).toEqual([{ id, status: "done", error: undefined }]);
   });
 });
 
