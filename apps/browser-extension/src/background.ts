@@ -96,9 +96,11 @@ async function injectContent(tabId: number): Promise<void> {
   await browser.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
 }
 
-function errorText(e: unknown): string {
+export function errorText(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 401) return "The desktop app no longer knows this extension. Pair it again.";
+    // FR-847: a refused capture also says what is missing; only POLICY_DENIED's reason is written for people (the others are code words).
+    if (e.code === "POLICY_DENIED" && e.reason?.trim()) return `${e.message} (${e.reason})`;
     return e.message;
   }
   const m = e instanceof Error ? e.message : String(e);
