@@ -5,7 +5,7 @@
  *
  * Only a file whose REAL path lies inside the work's own folder, itself under `<library>/.tmp/`, is ever removed: a folder
  * batch's files and a linked file are the person's own, outside the library, and are never touched. When a destruction
- * of what was stored is in progress at that moment (`destroyingIn`), the copy is overwritten before it is removed
+ * is in progress in the project at that moment (`destroyingIn`; Ruling A), the copy is overwritten before it is removed
  * (`shredPath`; a failed overwrite still removes it); otherwise it is unlinked. Nothing here throws: a removal that fails
  * fails neither the import nor the capture (the work folder's own removal at the end of the work still follows).
  */
@@ -23,8 +23,6 @@ export interface StoredCopies {
   work: string;
   /** The files just stored (as given to the store). */
   paths: Iterable<string>;
-  /** What the store made of them (the destruction asked for these). */
-  assets: ReadonlyArray<{ sourceId: string; assetId: string }>;
 }
 
 /** Removes the stored files that lie in the work's own folder (see the module comment). Never throws. */
@@ -36,7 +34,7 @@ export async function dropStoredCopies(c: StoredCopies): Promise<void> {
     for (const p of c.paths) {
       const real = await fsp.realpath(p).catch(() => null);
       if (real === null || !within(work, real)) continue;
-      const removal = destroyingIn(c.root, c.projectId, c.assets) ? shredPath(real).catch(() => fsp.rm(real, { force: true })) : fsp.rm(real, { force: true });
+      const removal = destroyingIn(c.root, c.projectId) ? shredPath(real).catch(() => fsp.rm(real, { force: true })) : fsp.rm(real, { force: true });
       await removal.catch(() => {});
     }
   } catch {

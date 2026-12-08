@@ -96,16 +96,14 @@ function covers(d: Destruction, j: JobInputRef): boolean {
 }
 
 /**
- * FR-837 (R896 1e): whether a destruction is in progress in this project that covers any of these assets, or, when no
- * asset is named, any destruction in progress in the project at all. Asked by work that has just stored a file, at the
- * moment it removes its own working copy of it (overwritten when this holds, else unlinked).
+ * FR-837 (R896 1e, Ruling A): whether any destruction is in progress in this project of this library. Asked by work that
+ * has just stored a file, at the moment it removes its own working copy of it (overwritten when this holds, else
+ * unlinked). The whole project, not the stored asset: a destruction plans again inside its change when a file arrived
+ * meanwhile (FR-832), so a file stored during one can be covered a moment after this was asked.
  */
-export function destroyingIn(root: string, projectId: string, assets?: ReadonlyArray<{ sourceId: string; assetId: string }>): boolean {
+export function destroyingIn(root: string, projectId: string): boolean {
   const r = resolve(root);
-  for (const d of destructions) {
-    if (d.root !== r || d.projectId !== projectId) continue;
-    if (!assets || assets.some((a) => d.assets.has(assetKey(a.sourceId, a.assetId)))) return true;
-  }
+  for (const d of destructions) if (d.root === r && d.projectId === projectId) return true;
   return false;
 }
 

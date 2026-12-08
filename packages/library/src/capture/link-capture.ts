@@ -624,7 +624,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
           : {}),
       });
       // FR-837 (R896 1c): the files just stored leave the work folder at once (what is not stored yet stays until it is).
-      await dropStoredCopies({ root, projectId, work, paths: inputs.map((f) => f.path), assets: sf.assets.map((a) => ({ sourceId: sf.source.id, assetId: a.id })) });
+      await dropStoredCopies({ root, projectId, work, paths: inputs.map((f) => f.path) });
 
       // 7. Captions and transcript. The source exists now: a failure here is reported, never as "nothing saved".
       const notes: string[] = [];

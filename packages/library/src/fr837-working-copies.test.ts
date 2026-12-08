@@ -277,7 +277,7 @@ describe("FR-837 (R896 1d): the shared helper removes only a file whose real pat
     for (const f of [own, neighbour, persons]) await writeFile(f, `bytes of ${f} ${MARK}`);
     const viaLink = join(work, "linked.mp3");
     await symlink(persons, viaLink);
-    await dropStoredCopies({ root: kit.lib.root, projectId: p.id, work, paths: [own, neighbour, persons, viaLink], assets: [] });
+    await dropStoredCopies({ root: kit.lib.root, projectId: p.id, work, paths: [own, neighbour, persons, viaLink] });
     expect(existsSync(own)).toBe(false);
     expect(await readFile(neighbour, "utf8").catch(() => "gone")).toBe(`bytes of ${neighbour} ${MARK}`);
     expect(await readFile(persons, "utf8").catch(() => "gone")).toBe(`bytes of ${persons} ${MARK}`);

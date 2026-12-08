@@ -324,66 +324,71 @@ describe("FR-837 (R896 1e): the removal overwrites when a destruction of what wa
     expect((await h.done).state).toBe("finished");
   });
 
-  it("E2. a destruction in progress in the project of ANOTHER source's file (not what was stored): the unpacked file is unlinked, not overwritten (no blanket overwriting)", async () => {
-    const p = await project();
-    const otherFile = join(tmp, "other.pdf");
-    await writeFile(otherFile, await marked("Other", "FR837-other-Kd2Wq6"));
-    const other = await repo.createSource(
-      p.id,
-      {
-        projectIds: [p.id],
-        type: "article-journal",
-        title: { variants: [{ lang: "en", kind: "original", value: "Other" }] },
-        creators: [],
-        identifiers: {},
-        caseAttributes: {},
-        availability: { status: "available" },
-        collectionIds: [],
-        tagIds: [],
-        participantIds: [],
-      },
-      [{ path: otherFile, role: "original", handling: "copy" }],
-      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public", basis: "test basis" }, identifiable: false } },
-    );
-    const zip = await threeEntryZip();
-    let unpacked: Awaited<ReturnType<typeof linkTo>> | undefined;
-    let path = "";
-    const planned = gate();
-    const change = gate();
-    retentionSeams.betweenPlanAndChange = async () => {
-      planned.open();
-      await change.opened;
-    };
-    let destroying: Promise<unknown> | undefined;
-    const atSecond = gate();
-    const go = gate();
-    hooks.before = async (n, inputs) => {
-      if (n === 1) {
-        path = inputs[0]!.path;
-        unpacked = await linkTo(path);
-      }
-      if (n === 2) {
-        atSecond.open();
-        await go.opened;
-      }
-    };
-    hooks.after = async (n) => {
-      if (n !== 1) return;
-      destroying = destroyRaw(repo, p.id, [originalOf(other).id], "tester").then(
-        (v) => v,
-        (e: unknown) => e,
+  const E2 = "E2 (Ruling A). a destruction in progress in the SAME project, of ANOTHER source's file (not what was stored): the unpacked file is overwritten (a hard link taken beforehand reads zeros over its full length)";
+  const E3 = "E3 (Ruling A). a destruction in progress in ANOTHER project of the same library: the unpacked file is unlinked, not overwritten (its hard link still reads its bytes)";
+  for (const where of ["same", "other"] as const) {
+    it(where === "same" ? E2 : E3, async () => {
+      const p = await project();
+      const q = where === "same" ? p : await project();
+      const otherFile = join(tmp, "other.pdf");
+      await writeFile(otherFile, await marked("Other", "FR837-other-Kd2Wq6"));
+      const other = await repo.createSource(
+        q.id,
+        {
+          projectIds: [q.id],
+          type: "article-journal",
+          title: { variants: [{ lang: "en", kind: "original", value: "Other" }] },
+          creators: [],
+          identifiers: {},
+          caseAttributes: {},
+          availability: { status: "available" },
+          collectionIds: [],
+          tagIds: [],
+          participantIds: [],
+        },
+        [{ path: otherFile, role: "original", handling: "copy" }],
+        { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public", basis: "test basis" }, identifiable: false } },
       );
-      await planned.opened;
-    };
-    const h = await bulk.startBatch(p.id, zipAdapter(zip));
-    await atSecond.opened;
-    expect(existsSync(path)).toBe(false);
-    expect(await intact(unpacked!)).toBe(true);
-    change.open();
-    expect(await destroying).toMatchObject({ certificate: expect.anything() });
-    go.open();
-    expect((await h.done).state).toBe("finished");
-  });
+      const zip = await threeEntryZip();
+      let unpacked: Awaited<ReturnType<typeof linkTo>> | undefined;
+      let path = "";
+      const planned = gate();
+      const change = gate();
+      retentionSeams.betweenPlanAndChange = async () => {
+        planned.open();
+        await change.opened;
+      };
+      let destroying: Promise<unknown> | undefined;
+      const atSecond = gate();
+      const go = gate();
+      hooks.before = async (n, inputs) => {
+        if (n === 1) {
+          path = inputs[0]!.path;
+          unpacked = await linkTo(path);
+        }
+        if (n === 2) {
+          atSecond.open();
+          await go.opened;
+        }
+      };
+      hooks.after = async (n) => {
+        if (n !== 1) return;
+        destroying = destroyRaw(repo, q.id, [originalOf(other).id], "tester").then(
+          (v) => v,
+          (e: unknown) => e,
+        );
+        await planned.opened;
+      };
+      const h = await bulk.startBatch(p.id, zipAdapter(zip));
+      await atSecond.opened;
+      expect(existsSync(path)).toBe(false);
+      expect(await (where === "same" ? zeroed(unpacked!) : intact(unpacked!))).toBe(true);
+      change.open();
+      expect(await destroying).toMatchObject({ certificate: expect.anything() });
+      go.open();
+      expect((await h.done).state).toBe("finished");
+    });
+  }
 });
 
 // ---------- 1d: the person's own files ----------
