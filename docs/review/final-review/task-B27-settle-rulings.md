@@ -62,3 +62,19 @@ working folder's overwrite that failed is tried again (FR-837's listed point); t
 lock half, FR-856). Lighter process: the “Transcribing recordings” line on the Library screen (FR-852 points 2
 and 5); FR-862; four small engine points (FR-838, FR-836, FR-832's list, FR-835); two refusal texts that say a
 sentence twice or leave out the reason (FR-847 points 1 and 3). Nothing in the owner's file waits for them.
+
+## Amended after the check of the cards (coordinator, 8 December, ruled with R927)
+
+The checker of the cards found every ordered change applied word for word and four weak points in wording that
+was mine or older. All four are taken; the page and `docs/review/test-build-27.md` carry the final text:
+- **S-1, final:** after "…the list may show “medium” for a moment after the screen opens," the card adds
+  `with no “(not installed)” after any name,` (so that an unmarked “medium” is not read as installed).
+  Evidence: `S-S1-timeline-1.txt` (the first moment shows no mark on any entry).
+- **Card T1, "You should see", step 4:** `and (unless you pressed too early, see the fault below) no line saying
+  “… is not installed on this computer. …”` (the first clause no longer contradicts the fault named after it).
+- **Card T4 (`b24-4`), step 1:** `Do this during the card before: right after its step 6 and before its step 7,
+  stay on the Governance screen and look at the newest entry under “Destruction certificates”.` (the older
+  wording "Right after step 6 of the card before" could not be followed by someone who had walked T3 to its
+  end, because T3's steps 7 and 8 leave that screen; the rehearsal read the certificate right after step 6:
+  `A-C1-10f-after-destroy-card.txt`).
+- **The header paragraph of the one file** names the changed steps one by one and no longer calls them "small".
