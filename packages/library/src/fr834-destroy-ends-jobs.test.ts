@@ -96,6 +96,8 @@ interface HeldJob {
   cancelAsks: number;
   cancelled: boolean;
   released: boolean;
+  /** FR-825 point 4: what the stand-in's done answer carries as `texts` (absent when undefined). */
+  texts?: unknown;
 }
 
 /**
@@ -145,7 +147,7 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     }
     if (job.cancelled) return send(200, { id: job.id, status: "cancelled", progress: 0.5 });
     if (!job.released) return send(200, { id: job.id, status: "running", progress: 0.5 });
-    return send(200, { id: job.id, status: "done", progress: 1, result: { output: job.body.output, meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0 } } });
+    return send(200, { id: job.id, status: "done", progress: 1, result: { output: job.body.output, meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0 }, ...(job.texts !== undefined ? { texts: job.texts } : {}) } });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const close = () =>
@@ -172,6 +174,15 @@ async function writeTranscript(job: HeldJob): Promise<void> {
   await mkdir(job.body.output, { recursive: true });
   await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`);
   await writeFile(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]));
+}
+
+/** FR-825 point 4: the transcriber asked for its text hands it over in its done answer and writes nothing. */
+async function transcriptInMemory(job: HeldJob): Promise<void> {
+  if (job.body.params.returnText !== true) return writeTranscript(job);
+  job.texts = {
+    "segments.json": JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]),
+    "transcript.vtt": `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`,
+  };
 }
 
 /** A file output (a viewing copy, OCR's PDF and its text), written in the clear. */
@@ -1061,5 +1072,55 @@ describe("FR-834 (Ruling R882 B): a destruction during the publishing step", () 
     expect(await overwritten(links)).toEqual([true]);
     expect(existsSync(join(job.output, "..", links[0]!.name))).toBe(false);
     expect(await plainInTmp()).toEqual([]);
+  });
+});
+
+describe("FR-825 point 4: a destruction while an encrypted project's transcript is sealed from memory", () => {
+  it("a destruction of the recording while the texts are sealed: the job ends; every sealed text written was shredded and is gone; nothing readable of the transcript anywhere", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(transcriptInMemory, "ok");
+    const { c } = client(worker);
+    const id = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id });
+    // Published outside the job's own work folder, so that only the job's own removal reaches what it wrote.
+    const finalBase = join(tmpDir(), `out-${randomUUID()}`, "transcript");
+    const t = track(c, p, { ...job, output: finalBase });
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    expect(worker.jobs[0]!.body.params.returnText).toBe(true);
+    const first = gate();
+    const go = gate();
+    const sealed: string[] = [];
+    publishSeams.afterFile = async (dest) => {
+      sealed.push(dest);
+      if (sealed.length > 1) return;
+      first.open();
+      await go.opened;
+    };
+    const shredded: string[] = [];
+    shredSeams.failFor = (path) => {
+      shredded.push(path);
+      return false;
+    };
+    worker.jobs[0]!.released = true;
+    await first.opened;
+    expect(await plainAnywhere(OUT_MARK)).toEqual([]);
+    const dir = `worker-${id}`;
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester", { includeDerived: true });
+    await until(() => heldTemp.has(dir));
+    go.open();
+    const r = await destroying;
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(sealed.length).toBeGreaterThan(0);
+    for (const f of sealed) {
+      expect(shredded).toContain(f);
+      expect(existsSync(f)).toBe(false);
+    }
+    expect(await walkFiles(finalBase)).toEqual([]);
+    expect(await plainAnywhere(OUT_MARK)).toEqual([]);
+    expect(await plainAnywhere(IN_MARK)).toEqual([]);
+    expect(await certAssets(p, r.certificatePath)).toEqual([original.id]);
   });
 });

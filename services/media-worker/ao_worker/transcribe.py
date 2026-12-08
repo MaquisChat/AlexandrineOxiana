@@ -1,6 +1,7 @@
 """audio.transcribe: faster-whisper with VAD, per-segment language and hallucination flags.
 
-Output (in the `output` dir): `transcript.vtt` and `segments.json` (see README). Models live in
+Output (in the `output` dir): `transcript.vtt` and `segments.json` (see README). With `returnText` (FR-825 point 4)
+the two texts come back in the result's `texts` instead, and nothing is written. Models live in
 `AO_MODELS_DIR`, installed by the first-use tools dialogue (tools.py); a missing one fails the job with
 TOOL_NOT_INSTALLED. A transcription uses every CPU core.
 """
@@ -25,6 +26,8 @@ DEFAULTS = {
     # model: DEFAULT_SPEECH_MODEL in packages/shared (R158; tests/test_tools.py checks).
     "model": "medium", "language": "auto", "multilingual": True, "vad": True, "computeType": "int8",
     "wordTimestamps": True,
+    # FR-825 point 4: the two texts are returned in the result (`texts`), not written (an encrypted project's job).
+    "returnText": False,
 }
 SAMPLE_RATE = 16000
 WINDOW_SEC = 30
@@ -250,12 +253,19 @@ def run(job: Job, ctx: JobContext) -> dict:
             detected.append(s["lang"])
 
     ctx.check_cancelled()
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "segments.json").write_text(json.dumps(ordered, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out / "transcript.vtt").write_text(to_vtt(ordered), encoding="utf-8")
+    seg = json.dumps(ordered, ensure_ascii=False, indent=1)
+    vtt = to_vtt(ordered)
     flagged_count = sum(1 for s in ordered if s["flags"])
+    meta = {"model": p["model"], "detectedLanguages": detected, "durationSec": round(duration, 3), "flaggedCount": flagged_count}
+    if p["returnText"]:
+        # FR-825 point 4: nothing is written. Encoded strictly, as `write_text` would: a text the files could not hold
+        # fails the job the same way (INTERNAL).
+        seg.encode("utf-8")
+        vtt.encode("utf-8")
+        log.info("transcription job %s: %d segments, %d flagged", job.id, len(ordered), flagged_count)
+        return {"output": str(out), "meta": meta, "texts": {"segments.json": seg, "transcript.vtt": vtt}}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "segments.json").write_text(seg, encoding="utf-8")
+    (out / "transcript.vtt").write_text(vtt, encoding="utf-8")
     log.info("transcription job %s: %d segments, %d flagged", job.id, len(ordered), flagged_count)
-    return {
-        "output": str(out),
-        "meta": {"model": p["model"], "detectedLanguages": detected, "durationSec": round(duration, 3), "flaggedCount": flagged_count},
-    }
+    return {"output": str(out), "meta": meta}

@@ -116,7 +116,7 @@ def validate_job(body: object) -> tuple[str, str, str, dict]:
     if type_ == "audio.transcribe":
         _enum(params, "model", transcribe.MODELS)
         _enum(params, "computeType", transcribe.COMPUTE_TYPES)
-        for k in ("multilingual", "vad", "wordTimestamps"):
+        for k in ("multilingual", "vad", "wordTimestamps", "returnText"):
             _bool(params, k)
         lang = params.get("language", "auto")
         if not isinstance(lang, str) or (lang != "auto" and lang not in transcribe.language_codes()):

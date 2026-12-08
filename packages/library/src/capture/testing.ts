@@ -263,20 +263,29 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   return { status: "done", result: { output: out, meta } };
 }
 
-async function runTranscribe(body: SubmittedJob): Promise<Record<string, unknown>> {
-  const out = body.output;
-  await mkdir(out, { recursive: true });
-  const segments = [
+/** The stand-in transcriber's two texts. */
+const TRANSCRIPT_TEXTS = {
+  "segments.json": JSON.stringify([
     { start: 0, end: 2, text: "Welcome to the market.", lang: "en", avgLogprob: -0.2, noSpeechProb: 0.01, compressionRatio: 1.2, flags: [] },
     { start: 2, end: 4, text: "Thanks for watching!", lang: "en", avgLogprob: -1.4, noSpeechProb: 0.9, compressionRatio: 1.1, flags: ["outside-speech", "stock-phrase"] },
-  ];
-  await writeFile(join(out, "segments.json"), JSON.stringify(segments));
-  await writeFile(
-    join(out, "transcript.vtt"),
+  ]),
+  "transcript.vtt":
     "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome to the market.\n\nNOTE flags: outside-speech, stock-phrase\n\n00:00:02.000 --> 00:00:04.000\nThanks for watching!\n",
-  );
+};
+
+/**
+ * The stand-in transcriber: writes its two files into its output folder; with `inMemory` (FR-825 point 4) and a job
+ * that asks for its text (`params.returnText`), writes nothing and hands the two texts over in its result.
+ */
+async function runTranscribe(body: SubmittedJob, inMemory: boolean): Promise<Record<string, unknown>> {
+  const out = body.output;
   const model = (body.params.model as string | undefined) ?? "large-v3";
-  return { status: "done", result: { output: out, meta: { model, detectedLanguages: ["en"], durationSec: 4, flaggedCount: 1 } } };
+  const meta = { model, detectedLanguages: ["en"], durationSec: 4, flaggedCount: 1 };
+  if (inMemory && body.params.returnText === true) return { status: "done", result: { output: out, meta, texts: { ...TRANSCRIPT_TEXTS } } };
+  await mkdir(out, { recursive: true });
+  await writeFile(join(out, "segments.json"), TRANSCRIPT_TEXTS["segments.json"]);
+  await writeFile(join(out, "transcript.vtt"), TRANSCRIPT_TEXTS["transcript.vtt"]);
+  return { status: "done", result: { output: out, meta } };
 }
 
 /** Starts the stand-in worker on 127.0.0.1 (random port). */
@@ -286,6 +295,8 @@ export async function startToolWorker(
     missing?: string[];
     /** Whether the stand-in finds ffmpeg (default true), as the worker looks it up for each yt-dlp job. */
     ffmpeg?: boolean;
+    /** FR-825 point 4: a transcription that asks for its text (`returnText`) gets it in its result, no file written (default false). */
+    textInMemory?: boolean;
   } = {},
 ): Promise<ToolWorker> {
   const jobs = new Map<string, { type: string; final: Record<string, unknown> }>();
@@ -314,7 +325,7 @@ export async function startToolWorker(
         const tool =
           body.type === "capture.download" ? (body.params.tool === "gallery-dl" ? "image-downloader" : "video-downloader") : body.type === "audio.transcribe" ? `speech-${String(body.params.model ?? "large-v3")}` : "";
         if (tool && opts.missing?.includes(tool)) final = { status: "failed", error: { code: "TOOL_NOT_INSTALLED", message: `${tool} is not installed`, tool } };
-        else final = body.type === "capture.download" ? await runCapture(body, opts.ffmpeg !== false) : body.type === "audio.transcribe" ? await runTranscribe(body) : { status: "failed", error: { code: "UNSUPPORTED", message: "stub" } };
+        else final = body.type === "capture.download" ? await runCapture(body, opts.ffmpeg !== false) : body.type === "audio.transcribe" ? await runTranscribe(body, opts.textInMemory === true) : { status: "failed", error: { code: "UNSUPPORTED", message: "stub" } };
       } catch (err) {
         final = { status: "failed", error: { code: "STUB_ERROR", message: String(err) } };
       } finally {

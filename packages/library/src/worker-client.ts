@@ -23,6 +23,8 @@
  *   4. polling every 500 ms, progress forwarded; an aborted signal cancels the worker job.
  *   5. outputs are moved to the caller's `output` (encrypted with the project key when the project
  *      is encrypted or the decision requires it); the temp folder is removed in `finally`.
+ *      FR-825 point 4: an encrypted project's transcription asks the worker for its two texts in the
+ *      job's result instead of files, and they are written sealed from memory (never plain on disk).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -33,7 +35,7 @@ import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import type { Asset, EntityType, PolicyDecision, ProcessingOp } from "@ao/core";
 import { decryptStream, encryptStream } from "./crypto/format.js";
-import { copyFileAtomic, renameWithRetry } from "./fs/atomic.js";
+import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "./fs/atomic.js";
 import { insideFolder, insideLibrary, libraryRealRoot, realOrNearest } from "./fs/inside-library.js";
 import type { IndexDb } from "./index/db.js";
 import {
@@ -45,6 +47,7 @@ import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/err
 import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
+import { encryptBytes } from "./repo/io.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
 import { mediaWorkerSourceDir } from "./resources.js";
 
@@ -61,6 +64,12 @@ export const JOB_OPS: Record<WorkerJobType, ProcessingOp | null> = {
 
 /** Job types whose `output` is a folder; the others produce a file (pdf.ocr also `<output>.txt`). */
 const DIR_OUTPUTS: ReadonlySet<WorkerJobType> = new Set(["audio.transcribe", "capture.download"]);
+
+/**
+ * FR-825 point 4: job types whose results an encrypted project's job asks the worker to return as texts in its result
+ * (`params.returnText`), with the only names they may have; they are written sealed from memory, never plain.
+ */
+const TEXT_RESULTS: Partial<Record<WorkerJobType, readonly string[]>> = { "audio.transcribe": ["segments.json", "transcript.vtt"] };
 
 export interface WorkerJob {
   type: WorkerJobType;
@@ -248,7 +257,8 @@ interface WorkerJobState {
   id: string;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   progress?: number;
-  result?: { output: string; meta?: Record<string, unknown> };
+  /** `texts` (FR-825 point 4): parsed from the worker's answer, never trusted (see `takeTexts`). */
+  result?: { output: string; meta?: Record<string, unknown>; texts?: unknown };
   error?: { code: string; message: string; detail?: string; tool?: string; platformReason?: string };
 }
 
@@ -639,6 +649,9 @@ export class WorkerClient {
     // for its input, its sealed output and its journal lines; the copy is zeroed when it ends.
     const dataKey = live ? { key: Uint8Array.from(live.key), keyId: live.keyId } : null;
     if (dataKey) this.keys.set(id, dataKey);
+    // FR-825 point 4: an encrypted project's transcription takes its texts in memory (the only place this is decided;
+    // never recorded: every run decides again).
+    const inMemory = dataKey !== null ? TEXT_RESULTS[job.type] : undefined;
     // FR-825: the stop the lock of this encrypted project aborts at once (`lockStopOf`, as imports and lookups use);
     // a project that is not encrypted has no lock: none is taken, and its job runs on as before.
     const lockStop = dataKey ? this.repo.lockStopOf(projectId) : undefined;
@@ -743,7 +756,8 @@ export class WorkerClient {
       // the bound; then the job ends (cancelled-locked, below), the worker's answer or not.
       // R852 2 (M-3): the send itself is not given up at the bound: it goes on, and the tail cancels the worker's job by
       // the id that arrives. (Only the tail, once the client is closed, aborts it.)
-      posting = this.request<{ id: string }>("POST", "/jobs", { type: job.type, input, output: workerOutput, params: job.params ?? {} });
+      const params = inMemory ? { ...(job.params ?? {}), returnText: true } : (job.params ?? {});
+      posting = this.request<{ id: string }>("POST", "/jobs", { type: job.type, input, output: workerOutput, params });
       posting.catch(() => {}); // followed below, or by the tail
       let sendTimer: ReturnType<typeof setTimeout> | undefined;
       let onLockWhileSending: (() => void) | undefined;
@@ -788,11 +802,16 @@ export class WorkerClient {
       if (state.status === "failed") {
         throw workerError(state.error ?? { code: "FAILED", message: "the job failed" });
       }
+      // FR-825 point 4: the texts are taken out of the answer at once (only checked ones are kept); a malformed answer fails.
+      let texts = takeTexts(state, inMemory);
       // R142 (Task 62, I2): a job cannot finish on a project locked by now: nothing is published or
       // stored, it is recorded cancelled-locked (its job kept) and runs once at the next unlock.
       // FR-825: a job without a finish step too (OCR, viewing proxies): nothing is published after the lock.
       // FR-834: nor after a destruction of its input ended it.
       await endIfCut();
+      // FR-825 point 4: asked for its texts, the worker handed over neither texts nor files: failed (never done with
+      // nothing stored, never pending to run again for ever).
+      if (inMemory && !texts && (await walkFiles(outDir).catch(() => [])).length === 0) throw new WorkerJobError("FAILED", "the job failed");
       // Publishing, the finish step and the `done` line are one guarded write (M8, M9): a closed
       // client starts none of them (the job stays pending), and `close()` waits for all of them.
       // FR-834 (R891 1): publishing and the finish step read the work folder and do not end at a stop: a destruction
@@ -813,7 +832,9 @@ export class WorkerClient {
         };
         let files: string[];
         try {
-          files = await publish(outDir, finalBase, dataKey, written);
+          // FR-825 point 4: texts handed over in memory are sealed from it; files (an older worker's) are published.
+          files = texts ? await sealTexts(texts, finalBase, dataKey!, written) : await publish(outDir, finalBase, dataKey, written);
+          texts = undefined;
         } catch (err) {
           if (endedBy()) await unpublish();
           throw err;
@@ -1346,6 +1367,46 @@ async function publish(from: string, to: string, dataKey: { key: Uint8Array; key
         if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
         await copyFileAtomic(src, dest);
       }
+    }
+    written.push(dest);
+    if (publishSeams.afterFile && process.env.NODE_ENV === "test") await publishSeams.afterFile(dest);
+  }
+  return written;
+}
+
+/**
+ * FR-825 point 4: the texts of a worker's answer, taken out of it (the answer keeps none). Undefined when it holds none
+ * (a worker that wrote files, or none). Fails (FAILED) when texts come that were not asked for (`names` undefined), or
+ * are not exactly the asked names, each a string. Only the asked names are used, in their order (never a name of the answer).
+ */
+function takeTexts(state: WorkerJobState, names: readonly string[] | undefined): Array<[string, string]> | undefined {
+  const raw = state.result?.texts;
+  if (state.result) delete state.result.texts;
+  if (raw === undefined) return undefined;
+  const refused = () => new WorkerJobError("FAILED", "the job failed");
+  if (names === undefined) throw refused();
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw refused();
+  const given = raw as Record<string, unknown>;
+  const keys = Object.keys(given);
+  if (keys.length !== names.length || !names.every((n) => keys.includes(n))) throw refused();
+  if (!names.every((n) => typeof given[n] === "string")) throw refused();
+  return names.map((n) => [n, given[n] as string]);
+}
+
+/**
+ * FR-825 point 4: writes each text sealed with the project key to `<to>/<name>` (0600, atomically), pushing each to
+ * `written` as soon as it is in place; the plain bytes are zeroed once sealed. Nothing plain is written.
+ */
+async function sealTexts(items: ReadonlyArray<readonly [string, string]>, to: string, dataKey: { key: Uint8Array; keyId: string }, written: string[]): Promise<string[]> {
+  for (const [name, text] of items) {
+    const dest = join(to, name);
+    await fsp.mkdir(to, { recursive: true });
+    const plain = Buffer.from(text, "utf8");
+    try {
+      const sealed = await encryptBytes(dataKey.key, dataKey.keyId, plain);
+      await writeFileAtomic(dest, sealed, { mode: 0o600 });
+    } finally {
+      plain.fill(0);
     }
     written.push(dest);
     if (publishSeams.afterFile && process.env.NODE_ENV === "test") await publishSeams.afterFile(dest);
