@@ -853,7 +853,7 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
       location: "synthetic-fr831-q4b.zip",
       async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
         const own = new AbortController();
-        const inner = folderAdapter(src).scan(own.signal, ctx);
+        const inner = folderAdapter(src).scan(own.signal, ctx)[Symbol.asyncIterator]();
         const first = inner.next();
         await inFlight.opened;
         own.abort();
