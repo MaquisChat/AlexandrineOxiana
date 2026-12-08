@@ -119,3 +119,19 @@ until the close's bounded removal has ended; with it only the in-place case abov
   own speed limit under load and passes alone (said so if it happens).
 **QC: (b)**: L-6 is left to FR-851's tests.
 
+### Part 3, closed (the coordinator's own check)
+
+The three test changes were made by a fresh fixer in one tests-only commit (ee66614;
+`task-R28-FR837R892-fix3-report.md`): I7 (a folder left in place, locked while its timer waits: the folder is gone
+and the place holds the empty file), I5's added wait, the longer next-try waits; the E file passed three runs in a
+row (38 of 38 each). My own check at ee66614: the unit file passes 19 of 19; with `settle(e)` put before the
+`rmSync` in `endAtLock` (L7) I7 fails alone; with `endAtLock`'s guard put back to `over` M1 fails alone; the
+worktree is clean after each. **`fr-837-overwrite-retry` goes into build 28 at ee66614** (pushed as
+`held/fr-837-overwrite-retry`), **with FR-868 listed and not mended.**
+
+## The join
+
+`r28-join` (worktree `kg-join`) from `r27-join` 4a42077, nine merges, head 183c299 (56 files, 6,676 lines added, 236
+removed), pushed as `held/r28-join`. One collision, in `packages/library/src/fr834-destroy-ends-jobs.test.ts`
+(`fr-825-transcript-memory` and `fr-837-overwrite-retry` each added a group of tests at the same place): both kept;
+the file passes 39 of 39 on the join; the library's typecheck exits 0.
