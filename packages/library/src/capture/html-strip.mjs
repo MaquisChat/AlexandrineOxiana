@@ -982,7 +982,8 @@ export class SnapshotRefused extends Error {}
  */
 export function stripHtml(html) {
   // A byte order mark is not content (a browser's decoder drops it); left in, it would make text before the doctype.
-  const page = String(html).replace(/^\uFEFF/, "");
+  // FR-836: a lone surrogate (not half of a pair) becomes U+FFFD, as a browser's decoder makes it; left in, the parser throws.
+  const page = String(html).replace(/^\uFEFF/, "").replace(/\p{Cs}/gu, "\uFFFD");
   const why = prescan(page);
   if (why) throw new SnapshotRefused(why);
   let cur = stripOnce(page);

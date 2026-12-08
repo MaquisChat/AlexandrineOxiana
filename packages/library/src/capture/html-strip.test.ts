@@ -19,7 +19,7 @@ import {
   secretName as coreSecretName,
 } from "@ao/core";
 import { BROWSER_CAPTURE_LIMITS, stripHtmlSnapshot } from "./browser-capture.js";
-import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, TOKEN_PREFIXES, cleanUrl, secretName } from "./html-strip.mjs";
+import { KEY_PREFIXES, ORDINARY_WORDS, SECRET_WORDS, SIGNED_LINK_NAMES, TOKEN_PREFIXES, cleanUrl, secretName, stripHtml } from "./html-strip.mjs";
 
 const S = "SECRETX";
 const BYPASSES: Array<[string, string]> = [
@@ -572,4 +572,27 @@ console.log("AO_CHILD " + JSON.stringify(out));
     expect(r.firstMs).toBeLessThan(90_000);
     expect(r.again).toContain("Hello again");
   }, 150_000);
+});
+
+describe("FR-836: lone surrogates in a page are replaced by U+FFFD before it is cleaned", () => {
+  const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`;
+
+  it("two lone low surrogates in a row inside an attribute value: the page is cleaned, not refused", () => {
+    const out = stripHtml(`<p title="a\uDC00\uDC00b">x</p>`);
+    expect(out).toContain(`<p title="a\uFFFD\uFFFDb">x</p>`);
+    expect(/\p{Cs}/u.test(out)).toBe(false);
+  });
+
+  it("a lone high surrogate at the end of the text", () => {
+    const out = stripHtml(`<p>end \uD83D`);
+    expect(out).toContain("<p>end \uFFFD</p>");
+    expect(/\p{Cs}/u.test(out)).toBe(false);
+  });
+
+  it("a well-formed page with real emoji (surrogate pairs) comes out as before", () => {
+    const page = `<!doctype html><html><head><title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`;
+    expect(stripHtml(page)).toBe(
+      `<!DOCTYPE html><html><head>${CSP_META}<title>Smile \u{1F600}</title></head><body><p title="\u{1F44D} ok">Hello \u{1F600} world \u{1F30D}</p></body></html>`,
+    );
+  });
 });
