@@ -43,7 +43,7 @@ import {
 } from "./job-journal.js";
 import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
-import { beingDestroyed, enterJob, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
+import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
 import { mediaWorkerSourceDir } from "./resources.js";
@@ -1218,9 +1218,8 @@ export class WorkerClient {
       return;
     }
     for (const n of names) {
-      if (isStaleWorkDir(n) && !this.active.has(n.slice("worker-".length))) {
-        await fsp.rm(join(dir, n), { recursive: true, force: true }).catch(() => {});
-      }
+      // FR-837 (R896 3): a work folder a destruction had set aside is overwritten before it is removed.
+      if (isStaleWorkDir(n) && !this.active.has(n.slice("worker-".length))) await removeStaleEntry(join(dir, n));
     }
   }
 }

@@ -1,0 +1,326 @@
+/**
+ * FR-837 (Ruling R896 2, 3): the transcript edit registers itself with the destruction registry as an OCR queue item
+ * does, and the sweeps overwrite what a destruction had set aside.
+ *
+ * Ruling 2: `addTranscriptVersion` writes the edited text into `<library>/.tmp/worker-edit-<uuid>/` and stores it. It now
+ * registers that folder (`enterJob`, by the recording the version derives from) before the folder is made: during a
+ * destruction of that recording it is refused (`DestructionInProgressError`); an edit a destruction cuts never stores,
+ * and leaves its folder to the destruction, which overwrites it.
+ *
+ * Ruling 3: both sweeps of stale work folders (the writable open's, and `WorkerClient.removeStaleTemp` at every
+ * `resumePending`) overwrite a folder whose name `setAsideAndHold` made before they remove it (a failed overwrite still
+ * removes it); every other stale folder is removed plainly, as before.
+ */
+import { randomUUID } from "node:crypto";
+import { link, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project, SourceFile } from "@ao/core";
+import { addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
+import { isSetAsideName, queueSeams, setAsideAndHold } from "./destroy-jobs.js";
+import { shredSeams } from "./fs/shred.js";
+import { destroyRaw, retentionSeams } from "./retention.js";
+import { activeTemp, heldTemp } from "./tmp-registry.js";
+import { addTranscriptVersion } from "./transcript-segments.js";
+import { DestructionInProgressError, WorkerClient } from "./worker-client.js";
+
+const hooks = vi.hoisted(() => ({
+  /** `renameSync` fails with EPERM for a source path this matches. */
+  renameFails: undefined as undefined | ((from: string) => boolean),
+}));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const renameSync = ((from: unknown, to: unknown) => {
+    if (hooks.renameFails?.(String(from))) throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+    return real.renameSync(from as string, to as string);
+  }) as typeof real.renameSync;
+  return { ...real, default: { ...real, renameSync }, renameSync };
+});
+
+const MARK = "FR837-working-copy-Jx4Ns8";
+const GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-12-01
+captureMethods: [manual_upload]
+sharing:
+  locationMetadata: keep
+`;
+const DAY = new Date("2026-12-02T10:15:00.000Z");
+const VTT = `WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nThe edited words ${MARK}\n`;
+
+let kit: Kit;
+const releases: Array<() => void> = [];
+const closers: Array<() => Promise<void> | void> = [];
+
+beforeEach(async () => {
+  kit = await makeKit("ao-fr837-");
+});
+afterEach(async () => {
+  for (const r of releases.splice(0)) r();
+  retentionSeams.betweenPlanAndChange = undefined;
+  queueSeams.beforeStore = undefined;
+  shredSeams.failFor = undefined;
+  hooks.renameFails = undefined;
+  vi.restoreAllMocks();
+  for (const c of closers.splice(0)) await c();
+  await kit.close();
+});
+
+// ---------- helpers ----------
+
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => (open = r));
+  releases.push(open);
+  return { open, opened };
+}
+
+async function until(fn: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await fn())) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+async function walkFiles(dir: string, base = ""): Promise<string[]> {
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const rel = base ? `${base}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...(await walkFiles(join(dir, e.name), rel)));
+    else out.push(rel);
+  }
+  return out;
+}
+
+const tmpDir = () => join(kit.lib.root, ".tmp");
+const entries = async (prefix: string) => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith(prefix)).sort();
+
+type Linked = { link: string; size: number; bytes: Buffer };
+/** Hard links (outside the library) to each file now in `dir`: an overwrite in place shows through them, an unlink does not. */
+async function linksTo(dir: string): Promise<Linked[]> {
+  const out: Linked[] = [];
+  const into = join(kit.tmp, "links", randomUUID());
+  await mkdir(into, { recursive: true });
+  for (const rel of await walkFiles(dir)) {
+    const l = join(into, rel.split("/").join("__"));
+    await link(join(dir, rel), l);
+    const bytes = await readFile(l);
+    out.push({ link: l, size: bytes.length, bytes });
+  }
+  return out;
+}
+/** Whether each linked file now holds only zeros, at its full length (overwritten in place). */
+async function overwritten(links: Linked[]): Promise<boolean[]> {
+  return Promise.all(
+    links.map(async (l) => {
+      const b = await readFile(l.link);
+      return b.length === l.size && l.size > 0 && b.every((x) => x === 0);
+    }),
+  );
+}
+async function intact(links: Linked[]): Promise<boolean[]> {
+  return Promise.all(links.map(async (l) => (await readFile(l.link)).equals(l.bytes)));
+}
+
+async function recording(p: Project): Promise<SourceFile> {
+  const audio = await scratchFile(kit, "interview.mp3", `RAW interview audio bytes ${MARK}`);
+  return addSource(kit, p, { type: "interview", title: "Interview", identifiable: true, files: [{ path: audio, role: "original", handling: "copy" }] });
+}
+const transcriptsOf = async (p: Project, sid: string) => (await kit.repo.getSource(p.id, sid)).assets.filter((a) => a.kind === "transcript");
+
+// ---------- Ruling 2: the transcript edit ----------
+
+describe("FR-837 (R896 2): the transcript edit registers itself like an OCR queue item", () => {
+  it("T1. an edit asked for while a destruction of its recording is in progress is refused (DestructionInProgressError) before anything is written; nothing is stored", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const planned = gate();
+    const change = gate();
+    retentionSeams.betweenPlanAndChange = async () => {
+      planned.open();
+      await change.opened;
+    };
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
+    await planned.opened;
+    await expect(addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" })).rejects.toBeInstanceOf(DestructionInProgressError);
+    expect(await entries("worker-edit-")).toEqual([]);
+    change.open();
+    await destroying;
+    expect(await transcriptsOf(p, sf.source.id)).toEqual([]);
+  });
+
+  it("T2. an edit cut by a destruction of its recording before its store never stores; its folder (set aside under a name the sweeps know) is overwritten: a hard link taken beforehand reads zeros over its full length when destroyRaw has returned", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const store = vi.spyOn(kit.repo, "addDerivedAsset");
+    const atStore = gate();
+    const go = gate();
+    queueSeams.beforeStore = async (kind) => {
+      if (kind !== "edit") return;
+      atStore.open();
+      await go.opened;
+    };
+    const editing = addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" }).then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    await atStore.opened;
+    const [dir] = await entries("worker-edit-");
+    const links = await linksTo(join(tmpDir(), dir!));
+    expect(links).toHaveLength(1);
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
+    await until(() => heldTemp.has(dir!));
+    const names = await entries("worker-edit-");
+    expect(names).toHaveLength(2);
+    expect(names.map(isSetAsideName)).toEqual(names.map((n) => n !== dir));
+    go.open();
+    await destroying;
+    expect(await overwritten(links)).toEqual([true]);
+    expect(await editing).toBeInstanceOf(DestructionInProgressError);
+    expect(store).not.toHaveBeenCalled();
+    expect(await transcriptsOf(p, sf.source.id)).toEqual([]);
+    await until(async () => (await walkFiles(tmpDir())).length === 0 && !heldTemp.has(dir!));
+  });
+
+  it("T3. an edit cut while its folder cannot be moved aside (EPERM): the edit leaves the folder to the destruction, which overwrites it in place (a hard link reads zeros over its full length)", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const atStore = gate();
+    const go = gate();
+    queueSeams.beforeStore = async (kind) => {
+      if (kind !== "edit") return;
+      atStore.open();
+      await go.opened;
+    };
+    const editing = addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" }).then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    await atStore.opened;
+    const [dir] = await entries("worker-edit-");
+    const links = await linksTo(join(tmpDir(), dir!));
+    hooks.renameFails = (from) => from.endsWith(dir!);
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
+    await until(() => heldTemp.has(dir!));
+    go.open();
+    await destroying;
+    expect(await editing).toBeInstanceOf(DestructionInProgressError);
+    expect(await overwritten(links)).toEqual([true]);
+    expect(await transcriptsOf(p, sf.source.id)).toEqual([]);
+  });
+
+  it("T4. an edit with a destruction of ANOTHER source in progress in the project is stored as before", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const other = await recording(p);
+    const planned = gate();
+    const change = gate();
+    retentionSeams.betweenPlanAndChange = async () => {
+      planned.open();
+      await change.opened;
+    };
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [other.assets[0]!.id], "tester");
+    await planned.opened;
+    const v = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" });
+    expect(v.kind).toBe("transcript");
+    expect(await entries("worker-edit-")).toEqual([]);
+    change.open();
+    await destroying;
+  });
+});
+
+// ---------- Ruling 3: the sweeps ----------
+
+const KINDS = ["worker-", "worker-ocr-", "worker-proxy-", "worker-edit-"] as const;
+
+describe("FR-837 (R896 3): the names setAsideAndHold makes", () => {
+  it("N1. a set-aside folder of a worker job, an OCR item, a viewing-copy item and a transcript edit matches; the plain work folder of each kind, and other work folders, do not", async () => {
+    const dir = join(kit.tmp, "names");
+    await mkdir(dir, { recursive: true });
+    for (const kind of KINDS) {
+      const plain = join(dir, `${kind}${randomUUID()}`);
+      await mkdir(plain);
+      const aside = setAsideAndHold(plain);
+      try {
+        expect(aside).toBeDefined();
+        expect(aside).not.toBe(plain);
+        expect([kind, isSetAsideName(basename(aside!))]).toEqual([kind, true]);
+        expect([kind, isSetAsideName(basename(plain))]).toEqual([kind, false]);
+      } finally {
+        heldTemp.delete(basename(plain));
+        activeTemp.delete(basename(aside ?? plain));
+      }
+    }
+    for (const n of [`worker-export-${randomUUID()}`, `capture-${randomUUID()}`, `batch-${randomUUID()}`, `find-${randomUUID()}`, `trash-${randomUUID()}-0a1b2c`, `worker-${randomUUID()}.tmp`]) {
+      expect([n, isSetAsideName(n)]).toEqual([n, false]);
+    }
+  });
+});
+
+/** Leaves under `.tmp` (none in use) a set-aside folder of each kind and a plain stale `worker-<uuid>`, each holding a file. */
+async function leftovers() {
+  const aside: Linked[] = [];
+  const asideNames: string[] = [];
+  for (const kind of KINDS) {
+    const name = `${kind}${randomUUID()}-${randomUUID()}`;
+    await mkdir(join(tmpDir(), name, "in"), { recursive: true });
+    await writeFile(join(tmpDir(), name, "in", "input.mp3"), `decrypted input ${MARK} ${kind}`);
+    asideNames.push(name);
+    aside.push(...(await linksTo(join(tmpDir(), name))));
+  }
+  const plainName = `worker-${randomUUID()}`;
+  await mkdir(join(tmpDir(), plainName, "out"), { recursive: true });
+  await writeFile(join(tmpDir(), plainName, "out", "transcript.vtt"), `WEBVTT interrupted ${MARK}`);
+  const plain = await linksTo(join(tmpDir(), plainName));
+  return { aside, asideNames, plain, plainName };
+}
+
+const sweeps: Array<[string, () => Promise<unknown>]> = [
+  ["the writable open's sweep", () => kit.reopen()],
+  [
+    "WorkerClient.removeStaleTemp (resumePending)",
+    async () => {
+      const c = new WorkerClient({ repo: kit.repo, worker: { baseUrl: "http://127.0.0.1:9", token: "stub-token-0123456789" }, pollMs: 10 });
+      closers.push(() => c.close());
+      return c.resumePending();
+    },
+  ],
+];
+
+describe("FR-837 (R896 3): the sweeps overwrite what a destruction had set aside", () => {
+  for (const [label, sweep] of sweeps) {
+    it(`S1 (${label}). each set-aside folder is overwritten before it is removed (hard links read zeros over their full length); a plain stale worker folder is removed plainly (its hard link still reads its bytes)`, async () => {
+      const left = await leftovers();
+      expect(left.aside).toHaveLength(KINDS.length);
+      await sweep();
+      expect(await overwritten(left.aside)).toEqual(left.aside.map(() => true));
+      expect(await intact(left.plain)).toEqual([true]);
+      expect(await readdir(tmpDir())).toEqual([]);
+    });
+
+    it(`S2 (${label}). an overwrite that fails: the set-aside folder is still removed`, async () => {
+      const left = await leftovers();
+      shredSeams.failFor = (p) => left.asideNames.some((n) => p.includes(n));
+      await sweep();
+      expect(await readdir(tmpDir())).toEqual([]);
+    });
+  }
+});

@@ -12,6 +12,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { shredPath } from "./fs/shred.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
@@ -75,9 +76,9 @@ export interface JobHandle {
   busy(on: boolean): void;
 }
 
-/** Test seam (NODE_ENV "test"): an OCR or viewing-copy item after its worker job, before it stores the result. */
-export const queueSeams: { beforeStore?: (kind: "ocr" | "proxy") => Promise<void> } = {};
-export async function storeSeam(kind: "ocr" | "proxy"): Promise<void> {
+/** Test seam (NODE_ENV "test"): an OCR or viewing-copy item after its worker job, a transcript edit after writing its file; before the store. */
+export const queueSeams: { beforeStore?: (kind: "ocr" | "proxy" | "edit") => Promise<void> } = {};
+export async function storeSeam(kind: "ocr" | "proxy" | "edit"): Promise<void> {
   if (queueSeams.beforeStore && process.env.NODE_ENV === "test") await queueSeams.beforeStore(kind);
 }
 
@@ -292,6 +293,35 @@ export function setAsideAndHold(path: string): string | undefined {
   }
   placeHolder(path);
   return aside;
+}
+
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+/** A work folder `setAsideAndHold` moved aside: a worker job's, an OCR or viewing-copy item's or a transcript edit's, then `-<uuid>`. */
+const SET_ASIDE = new RegExp(`^worker-(?:(?:ocr|proxy|edit)-)?${UUID}-${UUID}$`);
+
+/**
+ * FR-837 (R896 3): whether a `.tmp` entry's name is one `setAsideAndHold` made (a folder a destruction set aside, to be
+ * overwritten). A sweep that finds one left (a crash while it was set aside, an overwrite that failed) overwrites it.
+ */
+export function isSetAsideName(name: string): boolean {
+  return SET_ASIDE.test(name);
+}
+
+/**
+ * FR-837 (R896 3): a sweep's removal of a stale `.tmp` entry: one a destruction had set aside is overwritten first
+ * (`shredPath`; if that fails it is removed plainly, so nothing is left readable by name); any other is removed plainly, as
+ * before (a start does not overwrite an interrupted import's gigabytes). Never throws.
+ */
+export async function removeStaleEntry(path: string): Promise<void> {
+  if (isSetAsideName(basename(path))) {
+    try {
+      await shredPath(path);
+      return;
+    } catch {
+      // removed plainly below
+    }
+  }
+  await fsp.rm(path, { recursive: true, force: true }).catch(() => {});
 }
 
 function placeHolder(path: string): void {
