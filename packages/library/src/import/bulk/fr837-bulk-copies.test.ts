@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { beforeAll, onTestFinished } from "vitest";
@@ -1621,10 +1621,21 @@ describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item fo
   });
   const zdeps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
 
-  for (const abandoned of [false, true]) {
+  for (const mode of ["none", "spelled", "real"] as const) {
+    const abandoned = mode !== "none";
     const T10 = "T10. an attachment of a type not imported, so its part is not kept: run 2 (nothing changed in Zotero, the whole library read) downloads it once more, answers unchanged, and its download is gone before the batch's own end removes the work folder";
     const T16 = "T16 (guard). as T10, an abandoned read registered in the attachment's download folder before the item is yielded: the download is still there when the batch's own end removes the work folder";
-    it(abandoned ? T16 : T10, async () => {
+    const T16L = "T16L (Ruling R920 1, the second look's SL-1). as T16, the library reached through a symbolic link and the abandoned read registered under the download folder's REAL path: the download is still there when the batch's own end removes the work folder";
+    it(mode === "real" ? T16L : abandoned ? T16 : T10, async () => {
+      // T16L: the run's own reads of a work file register its real path when given up (prepareFiles hashes the real one).
+      let toReal = (path: string) => path;
+      if (mode === "real") {
+        await useLinkedLibrary();
+        const spelled = lib.root;
+        const realRoot = await realpath(lib.root);
+        expect(realRoot).not.toBe(spelled);
+        toReal = (path) => join(realRoot, relative(spelled, path));
+      }
       const z = new FakeZotero();
       await setSecret("zotero-api-key", z.key);
       const p = await project();
@@ -1640,7 +1651,7 @@ describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item fo
       onTestFinished(() => settle());
       if (abandoned)
         fsHooks.onMkdir = (path) => {
-          if (/[/\\]zotero-web[/\\]/u.test(path) && path.endsWith(att)) noteAbandonedRead(join(path, "held-read"), never);
+          if (/[/\\]zotero-web[/\\]/u.test(path) && path.endsWith(att)) noteAbandonedRead(join(toReal(path), "held-read"), never);
         };
       let atEnd: string[] | undefined;
       fsHooks.beforeRm = async (path) => {

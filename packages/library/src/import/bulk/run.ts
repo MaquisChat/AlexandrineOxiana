@@ -2333,11 +2333,14 @@ class Run {
     try {
       const work = this.workDir;
       if (!work || this.cutAtLock) return;
+      const workReal = this.workReal ?? work;
       const key = item.key;
       const paths: string[] = [];
       for (const f of item.files) {
         const p = resolve(f.path);
-        if (!within(work, p) || sourceFolderOutstanding(p)) continue;
+        if (!within(work, p)) continue;
+        // R920 1: a given-up read registers the real path; its real spelling is worked out lexically (no call on `p`).
+        if (sourceFolderOutstanding(p) || sourceFolderOutstanding(join(workReal, relative(work, p)))) continue;
         const real = await fsp.realpath(p).catch(() => null);
         if (real === null) continue;
         const owner = this.fileOwners.get(real);
