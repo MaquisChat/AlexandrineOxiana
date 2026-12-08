@@ -10,6 +10,7 @@ import { setMedia } from "../test/media";
 import { navigate } from "../navigation";
 import { BASE, server, testClient, url, useMockService } from "../test/service";
 import { humanTranscript, humanVersion, job, machineTranscript, sourceFile, machineVersion, MACHINE_VERSIONS, SEGMENTS, serviceErrorBody, storedHumanTranscript, transcriptService } from "../test/msw-transcripts";
+import type { ToolsApi } from "../api/tools";
 import { TranscriptViewer } from "./TranscriptViewer";
 
 useMockService();
@@ -1635,5 +1636,59 @@ describe("TranscriptViewer — a locked project", () => {
     expect(await screen.findByText(/This project is locked/)).toBeTruthy();
     expect(onLocked).toHaveBeenCalled();
     expect(svc.log.tickets).toHaveLength(0);
+  });
+});
+
+describe("FR-847: the Speech model list starts on a model that is installed", () => {
+  const NOTICE = /is not installed on this computer/;
+  const toolsWith = (installed: string[], known: string[] = ["tiny", "small", "medium", "large-v3"]): ToolsApi =>
+    ({ catalogue: () => Promise.resolve({ tools: known.map((m) => ({ id: `speech-${m}`, installed: installed.includes(m), usable: installed.includes(m) })) }) }) as unknown as ToolsApi;
+  async function openWith(tools: ToolsApi | undefined, opts: Parameters<typeof transcriptService>[0] = {}) {
+    const svc = transcriptService(opts);
+    server.use(...svc.handlers);
+    const view = render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" {...(tools ? { tools } : {})} />);
+    await screen.findByText("Hello and welcome.");
+    return { svc, view };
+  }
+  const picker = () => screen.getByLabelText("Speech model") as HTMLSelectElement;
+
+  it("medium not installed, small and large-v3 installed: the list shows large-v3 and no notice", async () => {
+    await openWith(toolsWith(["small", "large-v3"]));
+    await waitFor(() => expect(picker().value).toBe("large-v3"));
+    expect(screen.queryByText(NOTICE)).toBeNull();
+  });
+
+  it("medium installed: the list shows medium", async () => {
+    await openWith(toolsWith(["tiny", "medium", "large-v3"]));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(picker().value).toBe("medium");
+    expect(screen.queryByText(NOTICE)).toBeNull();
+  });
+
+  it("nothing installed: the list shows medium, with the notice as before", async () => {
+    await openWith(toolsWith([]));
+    expect(await screen.findByText(NOTICE)).toBeTruthy();
+    expect(picker().value).toBe("medium");
+  });
+
+  it("not known which are installed: the list shows medium", async () => {
+    await openWith(undefined);
+    expect(picker().value).toBe("medium");
+    expect(screen.queryByText(NOTICE)).toBeNull();
+  });
+
+  it("the person's own choice stays when the installed models arrive", async () => {
+    let answer!: (r: unknown) => void;
+    const tools = { catalogue: () => new Promise((r) => (answer = r)) } as unknown as ToolsApi;
+    await openWith(tools);
+    await userEvent.setup().selectOptions(picker(), "tiny");
+    await act(async () => answer({ tools: ["small", "large-v3"].map((m) => ({ id: `speech-${m}`, installed: true, usable: true })) }));
+    expect(picker().value).toBe("tiny");
+  });
+
+  it("while a transcription of this source runs with a model, the list shows that model", async () => {
+    await openWith(toolsWith(["tiny", "medium"]), { job: job({ model: "tiny", status: "running" }) });
+    await waitFor(() => expect(picker().value).toBe("tiny"));
+    expect(screen.queryByText(NOTICE)).toBeNull();
   });
 });
