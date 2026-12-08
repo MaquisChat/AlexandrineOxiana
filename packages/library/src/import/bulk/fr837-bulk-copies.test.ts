@@ -595,6 +595,8 @@ interface Entry {
   meta?: false;
   /** FR-849: the item names the file of this earlier entry (nothing is written for it). */
   same?: string;
+  /** FR-849 (Ruling R919 2): a second file of the item, written beside the first. */
+  extra?: { name: string; bytes: Buffer };
 }
 interface Seen {
   /** The entries' unpacked paths, by name. */
@@ -623,13 +625,20 @@ function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Prom
         const path = join(dir, e.name);
         await writeFile(path, e.bytes);
         seen.paths.set(e.name, path);
+        if (e.extra) {
+          await writeFile(join(dir, e.extra.name), e.extra.bytes);
+          seen.paths.set(e.extra.name, join(dir, e.extra.name));
+        }
       }
       await hooksIn.written?.();
       for (const e of entries) {
         await hooksIn.before?.(e.name);
         yield {
           key: e.key ?? `synthetic-fr837-archive.zip!/${e.name}`,
-          files: [{ path: seen.paths.get(e.name)!, mime: "application/pdf", bytes: e.bytes.length }],
+          files: [
+            { path: seen.paths.get(e.name)!, mime: "application/pdf", bytes: e.bytes.length },
+            ...(e.extra ? [{ path: seen.paths.get(e.extra.name)!, mime: "application/pdf", bytes: e.extra.bytes.length }] : []),
+          ],
           ...(e.meta === false ? {} : { referenceMetadata: referenceMetadata({ type: "article-journal", title: e.doi ? "Merged here" : `Entry ${e.name}`, ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }) }),
         };
         seen.afterEach.push({ name: e.name, exists: Object.fromEntries([...seen.paths].map(([n, p]) => [n, existsSync(p)])) });
@@ -1213,6 +1222,27 @@ async function storedElsewhere(p: Project, bytes: Buffer, title = "Stored elsewh
   );
 }
 
+/**
+ * FR-849 (Ruling R919 1): this test's library is replaced by one reached through a symbolic link (its real folder lies
+ * elsewhere), so that the library's root as spelled is not its real path (a case R70 supports).
+ */
+async function useLinkedLibrary(): Promise<void> {
+  handle.close();
+  await lib.close();
+  ring.clear();
+  const real = join(tmp, "real-place");
+  await mkdir(real);
+  const via = join(tmp, "via-link");
+  await symlink(real, via);
+  ring = new KeyRing();
+  lib = await createLibrary(join(via, "Lib"), "Lib", deps());
+  handle = new IndexHandle(lib.root);
+  repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+  bulk = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+  expect(lib.root).toBe(join(via, "Lib"));
+  expect(await realpath(lib.root)).toBe(join(await realpath(real), "Lib"));
+}
+
 describe("FR-849 (R918): an archive entry skipped as a duplicate leaves the work folder when it is decided", () => {
   it("T1. archive [a.pdf, b.pdf (a's bytes), c.pdf]: one duplicate; when the scan asks for c, a's and b's unpacked files are gone and c's is there; the project holds one source with a's bytes", async () => {
     const p = await project();
@@ -1358,33 +1388,38 @@ describe("FR-849 (R918): queued items' files go when their group's store has ret
     });
   }
 
-  it("T9 (guard). item one queued owning w/one.pdf; item two naming the same file, without reference metadata: two fails (its file left out as the same file as another item in this batch); one is stored with its file's bytes", async () => {
-    const p = await project();
-    const one = await marked("Queued one", F849.one);
-    const seen = newSeen();
-    const h = await bulk.startBatch(
-      p.id,
-      archiveOf(
-        [
-          { name: "one.pdf", bytes: one, key: "synthetic:one", dir: "w" },
-          { name: "two.pdf", bytes: one, key: "synthetic:two", same: "one.pdf", meta: false },
-        ],
-        seen,
-      ),
-    );
-    const r = await h.done;
-    expect(r.state).toBe("finished");
-    const lines = await linesOf(p, h.batchId);
-    const two = lines.get("synthetic:two")!;
-    // Its only file was left out as "same file as another item in this batch"; with no reference metadata left, its line
-    // carries that file's reason.
-    expect(two).toMatchObject({ outcome: "failed", reason: "The same file is already in the project." });
-    const first = lines.get("synthetic:one")!;
-    expect(["created", "needs-review"]).toContain(first.outcome);
-    const stored = await storedBytes(p, first.sourceId!);
-    expect(stored).toHaveLength(1);
-    expect(stored[0]!.equals(one)).toBe(true);
-  });
+  for (const linked of [false, true]) {
+    const T9 = "T9 (guard). item one queued owning w/one.pdf; item two naming the same file, without reference metadata: two fails (its file left out as the same file as another item in this batch); one is stored with its file's bytes";
+    const T9L = "T9L (Ruling R919 2, the review's M2). as T9, the library reached through a symbolic link (so a file's spelled path is not its real path): one is still stored with its file's bytes (the owner is looked up by the real path)";
+    it(linked ? T9L : T9, async () => {
+      if (linked) await useLinkedLibrary();
+      const p = await project();
+      const one = await marked("Queued one", F849.one);
+      const seen = newSeen();
+      const h = await bulk.startBatch(
+        p.id,
+        archiveOf(
+          [
+            { name: "one.pdf", bytes: one, key: "synthetic:one", dir: "w" },
+            { name: "two.pdf", bytes: one, key: "synthetic:two", same: "one.pdf", meta: false },
+          ],
+          seen,
+        ),
+      );
+      const r = await h.done;
+      expect(r.state).toBe("finished");
+      const lines = await linesOf(p, h.batchId);
+      const two = lines.get("synthetic:two")!;
+      // Its only file was left out as "same file as another item in this batch"; with no reference metadata left, its line
+      // carries that file's reason.
+      expect(two).toMatchObject({ outcome: "failed", reason: "The same file is already in the project." });
+      const first = lines.get("synthetic:one")!;
+      expect(["created", "needs-review"]).toContain(first.outcome);
+      const stored = await storedBytes(p, first.sourceId!);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]!.equals(one)).toBe(true);
+    });
+  }
 });
 
 describe("FR-849 (R918): an item passed by on a resume leaves the work folder at once", () => {
@@ -1517,9 +1552,12 @@ describe("FR-849 (R918): a failure while the copies go fails nothing", () => {
 });
 
 describe("FR-849 (R918): a lock after a duplicate was decided", () => {
-  it("T15 (worst L1). an encrypted project, locked when c is about to be yielded, after b was decided a duplicate: the batch ends on the lock's path; nothing is unhandled; once the place is released no file under .tmp holds b's bytes", async () => {
-    const unhandled = listenUnhandled();
-    const ENC = `identifiability:
+  for (const at of ["c", "drop"] as const) {
+    const T15 = "T15 (worst L1). an encrypted project, locked when c is about to be yielded, after b was decided a duplicate: the batch ends on the lock's path; nothing is unhandled; once the place is released no file under .tmp holds b's bytes";
+    const T15D = "T15D (Ruling R919 3, the review's M1). as T15, the lock taken inside b's drop (just before the removal of b's unpacked file): the batch ends on the lock's path; nothing is unhandled; no file under .tmp holds b's bytes; once the lock is taken the run makes no further system call on its work folder";
+    it(at === "drop" ? T15D : T15, async () => {
+      const unhandled = listenUnhandled();
+      const ENC = `identifiability:
   containsIdentifiable: false
 encryption:
   atRest: required
@@ -1527,30 +1565,49 @@ captureMethods: [manual_upload]
 processing:
   metadata_lookup: []
 `;
-    const { project: p } = await repo.createProject({ name: "Enc849", governanceYaml: ENC, encryption: { enabled: true, passphrase: "pw" } });
-    const a = await marked("Entry a", F849.a);
-    const seen = newSeen();
-    const debugNotes: string[] = [];
-    const withDebug = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle, debug: (n) => void debugNotes.push(n) });
-    const h = await withDebug.startBatch(
-      p.id,
-      archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen, {
-        before: async (name) => {
-          if (name === "c.pdf") await repo.lockProject(p.id);
-        },
-      }),
-    );
-    const r = await h.done;
-    // The lock's path (state "failed", no item's failure; ProjectLockedError, whose note is "The project was locked during
-    // the import; unlock it and resume the batch."). The locked project's batch record cannot be written, so the note
-    // itself is not read back here (as in bulk-abandon's lock case).
-    expect(r.state).toBe("failed");
-    expect(r.counts).toMatchObject({ duplicates: 1, failed: 0 });
-    expect(debugNotes.filter((n) => n.startsWith("bulk import stopped:")).map((n) => n.split("\n")[0])).toEqual(["bulk import stopped: kind=ProjectLockedError class=ProjectLockedError"]);
-    expect(await inTmp(F849.a)).toEqual([]);
-    expect(await batchDirs()).toEqual([]);
-    expect(unhandled).toEqual([]);
-  });
+      const { project: p } = await repo.createProject({ name: "Enc849", governanceYaml: ENC, encryption: { enabled: true, passphrase: "pw" } });
+      const a = await marked("Entry a", F849.a);
+      const seen = newSeen();
+      const debugNotes: string[] = [];
+      // T15D: the lock is taken inside b's drop, just before its unpacked file is removed; from then on, every system call
+      // the run makes on a path inside its work folder is noted.
+      let lockedAt: string | undefined;
+      const afterLock: string[] = [];
+      if (at === "drop") {
+        fsHooks.onCall = (op, path) => {
+          if (lockedAt !== undefined && /[/\\]\.tmp[/\\]batch-[^/\\]+[/\\]/u.test(path)) afterLock.push(`${op} ${path}`);
+        };
+        fsHooks.beforeRm = async (path) => {
+          if (lockedAt !== undefined || !/[/\\]b\.pdf$/u.test(path)) return;
+          lockedAt = path;
+          await repo.lockProject(p.id);
+        };
+      }
+      const withDebug = createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle, debug: (n) => void debugNotes.push(n) });
+      const h = await withDebug.startBatch(
+        p.id,
+        archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen, {
+          before: async (name) => {
+            if (at === "c" && name === "c.pdf") await repo.lockProject(p.id);
+          },
+        }),
+      );
+      const r = await h.done;
+      // The lock's path (state "failed", no item's failure; ProjectLockedError, whose note is "The project was locked during
+      // the import; unlock it and resume the batch."). The locked project's batch record cannot be written, so the note
+      // itself is not read back here (as in bulk-abandon's lock case).
+      expect(r.state).toBe("failed");
+      expect(r.counts).toMatchObject({ duplicates: 1, failed: 0 });
+      expect(debugNotes.filter((n) => n.startsWith("bulk import stopped:")).map((n) => n.split("\n")[0])).toEqual(["bulk import stopped: kind=ProjectLockedError class=ProjectLockedError"]);
+      expect(await inTmp(F849.a)).toEqual([]);
+      expect(await batchDirs()).toEqual([]);
+      expect(unhandled).toEqual([]);
+      if (at === "drop") {
+        expect(lockedAt).toMatch(/[/\\]zip-1[/\\]b\.pdf$/u);
+        expect(afterLock).toEqual([]);
+      }
+    });
+  }
 });
 
 describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item found unchanged", () => {
@@ -1599,4 +1656,79 @@ describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item fo
       else expect(inAtt).toEqual([]);
     });
   }
+});
+
+// ---------- Ruling R919 (the review of FR-849): a library reached through a symbolic link; the drop's untested guards ----------
+
+describe("FR-849 (Ruling R919 1): in a library reached through a symbolic link, FR-837's own removal still runs in the store's turn", () => {
+  it("SL1. the library's root behind a symbolic link; archive [a.pdf, c.pdf]: when the store's turn of a has ended (before the run goes on), a's unpacked file is already gone; the batch finishes with both stored", async () => {
+    await useLinkedLibrary();
+    const p = await project();
+    const seen = newSeen();
+    const stored = gate();
+    const queued = gate();
+    hooks.after = async (n) => {
+      if (n !== 1) return;
+      stored.open();
+      await queued.opened;
+    };
+    const h = await bulk.startBatch(p.id, archiveOf([{ name: "a.pdf", bytes: await marked("Entry a", F849.a) }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen));
+    await stored.opened;
+    // Queued in the project's store queue behind the batch's turn (still held in its store): it runs as soon as that turn
+    // ends, before the run has gone on to anything that waits on the disk.
+    const atTurnEnd = serialStore(repo, p.id, async () => existsSync(seen.paths.get("a.pdf")!));
+    queued.open();
+    expect(await atTurnEnd).toBe(false);
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.created + r.counts.needsReview).toBe(2);
+    expect(seen.afterEach[0]!.exists).toEqual({ "a.pdf": false, "c.pdf": true });
+  });
+});
+
+describe("FR-849 (Ruling R919 2): the drop's own guards", () => {
+  it("TH1 (the review's I2). an archive entry whose list of files cannot be read a second time (its getter throws), in a batch with a work folder: the batch finishes, the item is stored with its file's bytes, nothing is left unhandled", async () => {
+    const unhandled = listenUnhandled();
+    const p = await project();
+    const bytes = await marked("Entry a", F849.a);
+    let reads = 0;
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr837-archive.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        const dir = join(await ctx!.workDir(), "zip-1");
+        await mkdir(dir, { recursive: true });
+        const path = join(dir, "a.pdf");
+        await writeFile(path, bytes);
+        const files = [{ path, mime: "application/pdf", bytes: bytes.length }];
+        yield {
+          key: entryKey("a.pdf"),
+          get files() {
+            if (++reads > 1) throw new Error("FR-849 test: the files of this item cannot be listed again");
+            return files;
+          },
+          referenceMetadata: referenceMetadata({ type: "article-journal", title: "Entry a", issued: "2020" }),
+        };
+      },
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    const r = await h.done;
+    expect(r.state).toBe("finished");
+    expect(reads).toBeGreaterThan(1); // the drop asked for them again
+    const line = (await linesOf(p, h.batchId)).get(entryKey("a.pdf"))!;
+    expect(["created", "needs-review"]).toContain(line.outcome);
+    expect(await storedBytes(p, line.sourceId!)).toEqual([bytes]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("MF1 (the review's I3). archive [a.pdf, b.pdf (a's bytes) with a second file b-extra.pdf, c.pdf]: b is a duplicate; when the scan asks for c, both of b's files are gone, and c's is there", async () => {
+    const p = await project();
+    const a = await marked("Entry a", F849.a);
+    const seen = newSeen();
+    const extra = { name: "b-extra.pdf", bytes: await marked("Entry b extra", "FR849-entry-b-extra-Qn4Tz8") };
+    const r = await (await bulk.startBatch(p.id, archiveOf([{ name: "a.pdf", bytes: a }, { name: "b.pdf", bytes: a, extra }, { name: "c.pdf", bytes: await marked("Entry c", F849.c) }], seen))).done;
+    expect(r.state).toBe("finished");
+    expect(r.counts.duplicates).toBe(1);
+    expect(seen.afterEach[1]!.exists).toEqual({ "a.pdf": false, "b.pdf": false, "b-extra.pdf": false, "c.pdf": true });
+  });
 });

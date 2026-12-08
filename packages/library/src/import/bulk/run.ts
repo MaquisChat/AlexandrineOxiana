@@ -870,6 +870,8 @@ class Run {
   /** FR-512: this run was stopped by a rules refusal. */
   private deniedByRules = false;
   private workDir: string | null = null;
+  /** FR-849 (R919 1): the work folder's real path, read once when it is made (the spelled one when it cannot be read). */
+  private workReal: string | null = null;
   /** File notes per item key (ScanItem.fileNotes), added to the item's journal line. */
   private fileNotes = new Map<string, string[]>();
   /** Files outside the adapter's roots need approval (R67); undefined when the adapter declares no roots. */
@@ -1014,6 +1016,7 @@ class Run {
     await fsp.rm(dir, { recursive: true, force: true });
     await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
+    this.workReal = await fsp.realpath(dir).catch(() => dir);
     this.workDir = dir;
     return dir;
   }
@@ -2311,7 +2314,11 @@ class Run {
     const work = this.workDir;
     if (!work) return;
     // FR-849 (R918 5): only a path inside the work folder by its spelling reaches a system call (never a person's file).
-    await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work, paths: inputs.map((f) => f.path).filter((p) => within(work, resolve(p))) });
+    // R919 1: inside it as spelled, or inside its real path (the inputs are real paths; the library may be reached
+    // through a symbolic link).
+    const real = this.workReal ?? work;
+    const inWork = (p: string) => within(work, p) || within(real, p);
+    await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work, paths: inputs.map((f) => f.path).filter((p) => inWork(resolve(p))) });
   }
 
   /**
