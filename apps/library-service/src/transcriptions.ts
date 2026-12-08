@@ -127,6 +127,24 @@ export class Transcriptions {
     return l && l.lib === lib ? { ...l.job } : undefined;
   }
 
+  /** FR-852 (5): the transcriptions this run holds as queued or running in the library, of unlocked projects only. */
+  running(lib: object): Array<Pick<TranscriptionJob, "jobId" | "projectId" | "status" | "progress">> {
+    const out: Array<Pick<TranscriptionJob, "jobId" | "projectId" | "status" | "progress">> = [];
+    for (const l of this.live.values()) {
+      if (l.lib !== lib || !this.active(l)) continue;
+      let unlocked = false;
+      try {
+        unlocked = l.unlocked();
+      } catch {
+        // the project is gone
+      }
+      if (!unlocked) continue;
+      const { jobId, projectId, status, progress } = l.job;
+      out.push({ jobId, projectId, status, ...(progress !== undefined ? { progress } : {}) });
+    }
+    return out;
+  }
+
   private active(l: Live | undefined): boolean {
     return !!l && (l.job.status === "queued" || l.job.status === "running");
   }

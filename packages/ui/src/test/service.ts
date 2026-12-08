@@ -24,6 +24,8 @@ export const server = setupServer(
   http.get(url("/events"), ({ request }) => openSilentEvents(request)),
   http.get(url("/libraries/suggested-folder"), () => HttpResponse.json({})),
   http.post(url("/libraries/folder-room"), () => HttpResponse.json({})),
+  // FR-852 (5): the Library screen asks which transcriptions run; none, unless a test gives its own.
+  http.get(url("/jobs"), () => HttpResponse.json({ workerReady: false, imports: [], proxyFailures: [], ocrFailures: [], transcriptions: [] })),
   // Whole channels (Task 9): the two switches' reads (Governance, Optional tools), with the service's defaults.
   ...switchDefaults(BASE),
 );
