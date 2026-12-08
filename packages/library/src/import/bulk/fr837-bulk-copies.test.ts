@@ -628,6 +628,8 @@ interface Entry {
   extra?: { name: string; bytes: Buffer };
   /** FR-856: the record's title (default: "Merged here" with a DOI, else "Entry <name>"). */
   title?: string;
+  /** FR-856 (R928 fix rulings Part 4, F-2): the record's ISBNs. */
+  isbn?: string[];
 }
 interface Seen {
   /** The entries' unpacked paths, by name. */
@@ -670,7 +672,7 @@ function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Prom
             { path: seen.paths.get(e.name)!, mime: "application/pdf", bytes: e.bytes.length },
             ...(e.extra ? [{ path: seen.paths.get(e.extra.name)!, mime: "application/pdf", bytes: e.extra.bytes.length }] : []),
           ],
-          ...(e.meta === false ? {} : { referenceMetadata: referenceMetadata({ type: "article-journal", title: e.title ?? (e.doi ? "Merged here" : `Entry ${e.name}`), ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }) }),
+          ...(e.meta === false ? {} : { referenceMetadata: referenceMetadata({ type: "article-journal", title: e.title ?? (e.doi ? "Merged here" : `Entry ${e.name}`), ...(e.doi ? { doi: e.doi } : {}), ...(e.isbn ? { isbn: e.isbn } : {}), issued: "2020" }) }),
         };
         seen.afterEach.push({ name: e.name, exists: Object.fromEntries([...seen.paths].map(([n, p]) => [n, existsSync(p)])) });
       }
@@ -2094,6 +2096,63 @@ describe("FR-856, a merge refused at the recheck", () => {
     });
   }
 
+  it("R1s (refused first; design F: q2 carries q1's DOI). the refused item's placeholder is not put back: q2, imported after that recheck, is stored once with its own line, not as a duplicate", async () => {
+    // q1 carries a DOI and an ISBN; the other writer's source carries only that ISBN, so q1 alone is merged there at the
+    // recheck (and refused). q2 carries q1's DOI: it matches q1's placeholder when it comes in, so the group is stored
+    // first (the recheck that refuses q1), and q2 is looked at again. With q1's placeholder put back (mutation F15) q2
+    // would match an item that was never stored.
+    const p = await project();
+    const ISBN = "9780306406157";
+    const bytes = { one: await marked("Queued one", F856.one), two: await marked("Queued two", F856.two), four: await marked("Archive four", F856.four) };
+    const entries: Entry[] = [
+      { name: "one.pdf", bytes: bytes.one, key: KEY856("one"), dir: "zotero-web/ONE00001", title: TITLE856.one, doi: DOI856.one, isbn: [ISBN] },
+      { name: "two.pdf", bytes: bytes.two, key: KEY856("two"), dir: "zotero-web/TWO00002", title: "Queued two", doi: DOI856.one },
+      { name: "four.pdf", bytes: bytes.four, title: "Archive four" },
+    ];
+    const adapter = archiveOf(entries, newSeen(), {
+      before: async (name) => {
+        if (name !== "two.pdf") return;
+        await serialStore(repo, p.id, async () => {
+          await repo.createSource(
+            p.id,
+            {
+              projectIds: [p.id],
+              type: "article-journal",
+              title: { variants: [{ lang: "en", kind: "original", value: TITLE856.one }] },
+              creators: [],
+              identifiers: { isbn: [ISBN] },
+              caseAttributes: {},
+              availability: { status: "available" },
+              collectionIds: [],
+              tagIds: [],
+              participantIds: [],
+            },
+            [],
+            { provenance: provenance849() },
+          );
+        });
+      },
+    });
+    const h = await bulk.startBatch(p.id, adapter, { duplicates: "merge" });
+    refuseMerges(p);
+    const r = await h.done;
+    const lines = await rawLines(p);
+    expect(r.state).toBe("finished");
+    expect(r.deniedByRules).toBeUndefined();
+    expect(keysOf(lines).sort()).toEqual([KEY856("one"), KEY856("two"), entryKey("four.pdf")].sort());
+    const denies = await mergeDenies(p);
+    expect(denies).toHaveLength(1);
+    const reason = denies[0]!.decision!.reason!;
+    expect(lines.find((l) => l.key === KEY856("one"))).toMatchObject({ outcome: "failed", reason });
+    // q2: its own line, stored once, neither a duplicate nor failed.
+    const two = lines.find((l) => l.key === KEY856("two"))!;
+    expect(["created", "needs-review"]).toContain(two.outcome);
+    await storedOnce(p, bytes.two);
+    await storedOnce(p, bytes.four);
+    expect(await sourcesWithSha(p, bytes.one)).toBe(0);
+    expect(r.counts).toMatchObject({ failed: 1, merged: 0, duplicates: 0 });
+  });
+
   const STOPS: Array<[string, (p: Project) => unknown]> = [
     ["a full disk (ENOSPC)", () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" })],
     ["a project that refuses every write (RecoveryPendingError)", (p) => new RecoveryPendingError(p.id)],
@@ -2151,6 +2210,27 @@ describe("FR-856, a merge refused at the recheck", () => {
     const lines = await rawLines(run.p);
     expect(keysOf(lines).filter((k) => k.startsWith("synthetic:"))).toEqual([]);
     expect(lines.filter((l) => l.outcome === "failed")).toEqual([]);
+  });
+
+  it("R2K-group (R928 fix rulings Part 4, F-3). a key wiped while the GROUP store decrypts, in an encrypted project, is the lock: no item of the group gets a line, and the group is not stored item by item", async () => {
+    const debug: string[] = [];
+    const run = await recheckBatch({ matched: [], noOtherWriter: true, encrypted: true, debug });
+    let thrown = 0;
+    hooks.groupThrows = () => {
+      thrown++;
+      return new KeyWipedError("k-wiped");
+    };
+    const r = await run.h.done;
+    hooks.groupThrows = undefined;
+    expect(thrown).toBeGreaterThan(0);
+    expect(r.state).toBe("failed");
+    const report = await bulk.batchReport(run.p.id, run.h.batchId);
+    expect(report.notes).toContain(LOCK_NOTE);
+    const lines = await rawLines(run.p);
+    expect(keysOf(lines).filter((k) => k.startsWith("synthetic:"))).toEqual([]);
+    expect(lines.filter((l) => l.outcome === "failed")).toEqual([]);
+    expect(debug.filter((n) => n.startsWith("bulk import group store failed"))).toEqual([]);
+    for (const q of ["one", "two", "three"] as const) expect(await sourcesWithSha(run.p, run.bytes[q])).toBe(0);
   });
 
   /** R2L's run: an encrypted project, locked while the merge at the recheck reads the matched item's file. */
@@ -2258,6 +2338,8 @@ describe("FR-856, a merge refused at the recheck", () => {
     for (const k of [KEY856("one"), KEY856("two"), KEY856("three"), entryKey("four.pdf")]) expect(keys.filter((x) => x === k)).toHaveLength(1);
     for (const q of ["one", "two", "three", "four"] as const) await storedOnce(run.p, run.bytes[q]);
     expect(await batchDirs()).toEqual([]);
+    // R928 fix rulings Part 4, F-5: nothing at all under .tmp (design E.2's assertion).
+    expect(await readdir(tmpDir()).catch(() => [] as string[])).toEqual([]);
   });
 
   it("R7. the group stored at the scan's end: a refused merge at the recheck no longer ends the batch", async () => {
