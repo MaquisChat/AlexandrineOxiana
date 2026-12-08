@@ -46,6 +46,8 @@ export function registerJobs(app: FastifyInstance, ctx: Ctx): void {
       imports: [...s.batches.entries()].filter(([, b]) => !want || b.projectId === want).map(([batchId, b]) => ({ batchId, projectId: b.projectId })),
       proxyFailures,
       ocrFailures,
+      // FR-852 (5): the transcriptions running or waiting, of the unlocked projects asked about (the Library screen's line).
+      transcriptions: state.transcriptions.running(s.lib).filter((t) => ids.includes(t.projectId)),
     };
   });
 
