@@ -1017,6 +1017,12 @@ class Run {
     await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
     this.workReal = await fsp.realpath(dir).catch(() => dir);
+    // R928 Part 4 (design FR831-856 H point 3): a lock while the folder was being made may have removed the place before
+    // the folder landed in it: held again, and refused (as the dry scan's workDir, FR-831).
+    if (this.cutAtLock) {
+      holdPlace(dir);
+      throw new ProjectLockedError(this.projectId);
+    }
     this.workDir = dir;
     return dir;
   }

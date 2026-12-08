@@ -496,3 +496,49 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
     expect(heldTemp.has(name!)).toBe(false);
   });
 });
+
+// ---------- Ruling R928 Part 4 Q4: three findings in FR-825's real run, each shown by a probe before its mend ----------
+
+/** Every `.tmp/batch-*` entry of a real run (not a dry scan's). */
+const runDirs = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("batch-") && !n.startsWith("batch-dry-"));
+/** A real run's work folder (`<library>/.tmp/batch-<id>`), not the batch's record folder (`imports/batch-0001`). */
+const isRunDir = (path: string) => /[/\\]\.tmp[/\\]batch-(?!dry-)[^/\\]+$/u.test(path);
+
+describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
+  it("P3 (design H point 3). a mkdir of the run's work folder that lands inside the lock's removal: no folder after workDir answers", async () => {
+    const p = await encrypted();
+    let name: string | undefined;
+    let locking: Promise<void> | undefined;
+    fsHooks.afterMkdir = (path) => {
+      if (name !== undefined || !isRunDir(path)) return;
+      name = basename(path);
+      // As D8: the lock runs here (the run's listener holds the place), then the thread pool's mkdir lands in the gap.
+      locking = repo.lockProject(p.id);
+      rmSync(path, { recursive: true, force: true });
+      mkdirSync(path);
+    };
+    let call: "resolved" | "rejected" | undefined;
+    let place: string | undefined;
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr825-p3.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        call = await ctx!.workDir().then(
+          () => "resolved" as const,
+          () => "rejected" as const,
+        );
+        place = await placeOf(name!);
+        yield { key: "synthetic:p3", files: [] };
+      },
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    const r = await h.done;
+    await locking;
+    expect(name).toMatch(/^batch-/u);
+    expect(call).toBe("rejected");
+    expect(place).toBe("held");
+    expect(r.state).toBe("failed");
+    expect(await runDirs()).toEqual([]);
+    expect(heldTemp.has(name!)).toBe(false);
+  });
+});
