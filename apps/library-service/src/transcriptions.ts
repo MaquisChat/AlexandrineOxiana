@@ -191,7 +191,7 @@ export class Transcriptions {
     let entry: Live | undefined;
     // Undefined only when the source or its recording is gone; any other error is thrown and the
     // record stays pending for the next resubmission (M12).
-    const extras = await transcriptionRerun(s.repo, rec, (st) => entry && this.stored(entry, st));
+    const extras = await transcriptionRerun(s.repo, rec, (st) => entry && this.stored(entry, st), s.index);
     if (!extras) {
       const ac = new AbortController();
       ac.abort();

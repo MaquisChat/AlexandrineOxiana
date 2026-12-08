@@ -587,7 +587,7 @@ describe("R400 (d): the stored paths' validation, and a destroyed linked asset",
     expect(existsSync(join(lib.root, ".tmp", "worker-proxy-e"))).toBe(false);
   });
 
-  it("a pending job on a linked asset destroyed meanwhile is not run: failed once as a missing input", async () => {
+  it("a pending job on a linked asset destroyed meanwhile is not run: ended quietly as cancelled (FR-838 1)", async () => {
     const p = await makeProject(false);
     const sf = await withOriginal(p, "linked.png", "png", "link");
     const asset = sf.assets[0]!;
@@ -602,8 +602,8 @@ describe("R400 (d): the stored paths' validation, and a destroyed linked asset",
     const seen: StubJob[] = [];
     const out = await clientOf(await okWorker(seen)).resumePending(p.id);
     expect(seen).toEqual([]);
-    expect(out.map((o) => (o.error as WorkerJobError).code)).toEqual(["INPUT_NOT_FOUND"]);
-    expect((await journalOf(p)).records.map((r) => [r.status, r.error])).toEqual([["failed", "INPUT_NOT_FOUND"]]);
+    expect(out).toEqual([]);
+    expect((await journalOf(p)).records.map((r) => [r.status, r.error])).toEqual([["cancelled", "CANCELLED"]]);
     expect(await clientOf(await okWorker(seen)).resumePending(p.id)).toEqual([]);
   });
 });
