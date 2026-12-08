@@ -129,3 +129,8 @@ source and report it):
 Where part 27 was put and its length in lines; the new top note; the sentences added to the five list entries;
 what you did for the settle rulings' parts; the count check; every fact of this brief that a source contradicts
 or that you could not find in the sources.
+
+## Note for a checker (added by the coordinator while the work ran)
+The writer's changes in `R/docs` may be committed before you look (a rule of this repository). So `git diff`
+may show nothing. The state BEFORE the writer's work is commit `9ea32b1`: compare with
+`git -C /home/user/AlexandrineOxiana diff 9ea32b1 -- docs/review/final-review-for-the-owner.md docs/review/final-review/final-review-list.md`.

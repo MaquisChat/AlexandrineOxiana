@@ -1,3 +1,5 @@
+> **Replaced on 8 December by [test-build-27.md](test-build-27.md).** Build 27 holds everything build 26 held; your answers so far stay valid.
+
 # Build 26: what to test, and everything I need from you, in one file
 
 Written 8 December, 1:21 am US Central.

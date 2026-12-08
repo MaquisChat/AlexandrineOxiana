@@ -101,3 +101,8 @@ line), and nothing else in that file:
 
 Report (short, no file dumps): what was changed where (counts), every OLD that was not found, the old/new of
 each title/intro/start-card string you changed, the check results, anything uncertain.
+
+## Note for a checker (added by the coordinator while the work ran)
+The writer's files in `R/docs` are committed as they appear (a rule of this repository). So `git diff` may show
+nothing. The state BEFORE the writer's work is commit `9ea32b1`: compare with
+`git -C /home/user/AlexandrineOxiana diff 9ea32b1 -- docs/review/test-build-26.md` (and likewise for other files).
