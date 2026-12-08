@@ -460,7 +460,9 @@ export function libraryApi(client: ApiClient) {
     /** FR-852 (5): the transcriptions the service holds as running or waiting, of unlocked projects (GET /jobs). */
     runningTranscriptions: async () => {
       const list = (await r<{ transcriptions?: unknown }>("GET", "/jobs")).transcriptions;
-      return Array.isArray(list) ? list.filter((t): t is RunningTranscription => !!t && typeof (t as RunningTranscription).jobId === "string") : [];
+      // R28 (second rulings, C1): an answer without a list is "not known", not "nothing runs": the call rejects
+      if (!Array.isArray(list)) throw new TypeError("transcriptions");
+      return list.filter((t): t is RunningTranscription => !!t && typeof (t as RunningTranscription).jobId === "string");
     },
     /** The project's whole review queue (Task 67): how many entries wait (only the total is asked for). */
     reviewQueue: {

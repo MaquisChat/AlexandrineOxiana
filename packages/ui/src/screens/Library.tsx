@@ -412,8 +412,14 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   /** FR-852 (5): per transcription line, the number of the last event about it; and how many such events have come. */
   const jobEvents = useRef(new Map<string, number>());
   const jobEventCount = useRef(0);
-  /** R28 (finding 2): each read of the running transcriptions takes a number; only the newest read's answer is used. */
+  /**
+   * R28 (finding 2, second rulings): each read of the running transcriptions takes a number; `applied` is the number of
+   * the newest read whose answer was used, and an answer of a lower number is dropped. `lockEpoch` goes up each time
+   * "Lock project" succeeds, before the lock's own read is sent; an answer to a read sent before that is dropped too.
+   */
   const readSeq = useRef(0);
+  const applied = useRef(0);
+  const lockEpoch = useRef(0);
   /**
    * FR-852 (5), FR-847 (4): the transcriptions the service holds as running or waiting seed the line (with the progress
    * the service knows) and prune it (a transcription it no longer lists); a line an event spoke of meanwhile is left to
@@ -424,9 +430,12 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     const from = jobEventCount.current;
     const touched = (key: string) => (jobEvents.current.get(key) ?? 0) > from;
     const n = ++readSeq.current;
+    const epoch = lockEpoch.current;
     api.runningTranscriptions().then(
       (list) => {
-        if (n !== readSeq.current) return; // a newer read was sent meanwhile: this older answer neither seeds nor prunes
+        // a newer read's answer was used, or a lock succeeded since this read was sent: it neither seeds nor prunes
+        if (n < applied.current || epoch !== lockEpoch.current) return;
+        applied.current = n;
         const listed = new Map(list.map((t) => [`transcription:${t.jobId}`, t]));
         setJobs((jobs) => {
           const kept = jobs.filter((j) => !j.key.startsWith("transcription:") || listed.has(j.key) || touched(j.key));
@@ -930,6 +939,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                   try {
                     await api.projects.lock(project.id);
                     markLocked(project.id);
+                    lockEpoch.current += 1;
                     readTranscriptions();
                   } finally {
                     locking.current = false;

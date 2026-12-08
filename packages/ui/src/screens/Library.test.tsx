@@ -4,7 +4,7 @@ import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { LOOKUP_WAITING_TEXT, attachClosedSentence } from "@ao/shared";
-import { CURRENT_RW, libraryHandlers, PROJECTS, server, SOURCES, sseAttempts, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
+import { CURRENT_RW, hang, libraryHandlers, PROJECTS, server, SOURCES, sseAttempts, TAGS, serviceError, testApi, url, useMockService } from "../test/service";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
 import { Library } from "./Library";
 
@@ -1319,10 +1319,10 @@ describe("FR-852: the transcription line is read from the service", () => {
   });
 
   it.each([
-    ["without transcriptions", { workerReady: true, imports: [], proxyFailures: [], ocrFailures: [] }],
-    ["with transcriptions as a string", { ...jobsAnswer([]), transcriptions: "j2" }],
-    ["with an entry that has no jobId", jobsAnswer([{ projectId: "p1", status: "running", progress: 0.5 }])],
-  ])("an answer %s adds no line and throws nothing (R28 finding 7)", async (_what, malformed) => {
+    ["without transcriptions", { workerReady: true, imports: [], proxyFailures: [], ocrFailures: [] }, false],
+    ["with transcriptions as a string", { ...jobsAnswer([]), transcriptions: "j2" }, false],
+    ["with an entry that has no jobId", jobsAnswer([{ projectId: "p1", status: "running", progress: 0.5 }]), true],
+  ])("an answer %s adds no line and throws nothing (R28 finding 7)", async (_what, malformed, isList) => {
     let reads = 0;
     server.use(
       http.get(url("/jobs"), () => {
@@ -1336,6 +1336,161 @@ describe("FR-852: the transcription line is read from the service", () => {
     await waitFor(() => expect(reads).toBe(1));
     await settle();
     expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("");
-    await expect(testApi().runningTranscriptions()).resolves.toEqual([]);
+    // R28 second rulings (C1): an answer without a list rejects ("not known"); a list keeps only entries with a jobId
+    if (isList) await expect(testApi().runningTranscriptions()).resolves.toEqual([]);
+    else await expect(testApi().runningTranscriptions()).rejects.toThrow();
+  });
+
+  /** The open read is held and lists a run of p1; the stream drops and the reconnect read is answered by `second`. */
+  async function heldOpenThenReconnect(second: () => Promise<Response> | Response) {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    const ev = sseAttempts(() => [{ type: "library.state", data: STATE }]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([running("j1", "p1", 0.4)]));
+        }
+        return second();
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    ev.drop();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 5000 });
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+  }
+
+  it("an older read's answer is used when the newer reconnect read fails (R28 second rulings, T-a1)", async () => {
+    await heldOpenThenReconnect(() => serviceError(500, "INTERNAL", "The service failed."));
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 40/100");
+  });
+
+  it("an older read's answer is used when the newer reconnect read never answers (R28 second rulings, T-a2)", async () => {
+    await heldOpenThenReconnect(async () => {
+      await hang();
+      return HttpResponse.error();
+    });
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 40/100");
+  });
+
+  it("an older read that answers [] after a newer read seeded the line leaves the line (R28 second rulings, T-b)", async () => {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    const ev = sseAttempts(() => [{ type: "library.state", data: STATE }]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([]));
+        }
+        return HttpResponse.json(jobsAnswer([running("j1", "p1", 0.4)]));
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    ev.drop();
+    expect(await screen.findByText(/Transcribing recordings 40\/100/, {}, { timeout: 5000 })).toBeTruthy();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 40/100");
+  });
+
+  it("a read sent before a lock brings no line back when the lock's own read fails (R28 second rulings, T-c)", async () => {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    server.use(
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([running("j1", "p2", 0.05)]));
+        }
+        return serviceError(500, "INTERNAL", "The service failed.");
+      }),
+      ...lockHandlers(),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await unlockAndLock(() => reads);
+    await settle();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+  });
+
+  it.each([
+    ["without transcriptions", { workerReady: true, imports: [], proxyFailures: [], ocrFailures: [] }],
+    ["with transcriptions as a string", { ...jobsAnswer([]), transcriptions: "j2" }],
+  ])("an answer %s leaves a line made by an event and adds none (R28 second rulings, T-d1)", async (_what, malformed) => {
+    let reads = 0;
+    const ev = sseAttempts((n) =>
+      n === 1
+        ? [
+            { type: "library.state", data: STATE },
+            { type: "job.progress", data: { kind: "transcription", jobId: "j9", projectId: "p1", done: 20, total: 100, finished: false } },
+          ]
+        : [{ type: "library.state", data: STATE }],
+    );
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(malformed);
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 20\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    ev.drop();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 5000 });
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 20/100");
+  });
+
+  it("an entry without a jobId is left out and the good entry's line shows (R28 second rulings, T-d2)", async () => {
+    let reads = 0;
+    server.use(
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([{ projectId: "p1", status: "running", progress: 0.5 }, running("j1", "p1", 0.3)]));
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 30\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("Transcribing recordings 30/100");
   });
 });
