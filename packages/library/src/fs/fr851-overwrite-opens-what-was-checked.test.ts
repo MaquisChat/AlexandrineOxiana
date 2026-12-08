@@ -8,14 +8,14 @@
  * name is checked again before it is removed after a long overwrite, and a destruction's stray trash copies keep the
  * identity they were found with. A file that was NOT swapped is never refused (NF12).
  *
- * No product seam: `node:fs/promises` is wrapped here. `lstat`, `open`, each opened handle's `close`, and `rm` take
- * one-shot hooks that swap names with synchronous `node:fs` calls at the exact moment between a check and a use.
+ * No product seam: `node:fs/promises` is wrapped here. `lstat` (after it answers, or after it fails), `open`, each
+ * opened handle's `close`, and `rm` take one-shot hooks that swap names with synchronous `node:fs` calls at the exact moment between a check and a use.
  * Every test asserts that its hook fired. The person's files lie outside the library; their bytes, size, modification
  * time and inode are compared before and after.
  */
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { constants, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { constants, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { link, lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,7 +28,7 @@ import { transcriptionJob } from "../transcription-jobs.js";
 import { WorkerClient } from "../worker-client.js";
 import { NotTheCheckedFile, openForOverwrite, overwriteThrough, shredPath, shredSeams } from "./shred.js";
 
-type Kind = "afterLstat" | "beforeOpen" | "afterClose" | "afterRm";
+type Kind = "afterLstat" | "lstatFailed" | "beforeOpen" | "afterClose" | "afterRm";
 interface Hook {
   kind: Kind;
   match: (path: string) => boolean;
@@ -53,7 +53,13 @@ vi.mock("node:fs/promises", async (orig) => {
     h.run(path);
   };
   const lstat = (async (p: Parameters<typeof real.lstat>[0], o?: Parameters<typeof real.lstat>[1]) => {
-    const st = await real.lstat(p, o as never);
+    let st;
+    try {
+      st = await real.lstat(p, o as never);
+    } catch (err) {
+      fire("lstatFailed", p);
+      throw err;
+    }
     fire("afterLstat", p);
     return st;
   }) as typeof real.lstat;
@@ -604,6 +610,43 @@ describe("FR-851 (Ruling R919 Q-B): a walked folder whose name is gone ends its 
     expect(h.fired).toBe(true);
     expect(r.ok ? "resolved" : (r.e as { code?: unknown }).code ?? r.e).toBe("resolved");
     expect(existsSync(dir)).toBe(false);
+  });
+});
+
+describe("FR-851 (Ruling R920 Q-1): the edges of a walk's re-check", () => {
+  it.skipIf(win)("NF19. a system error other than a gone name at the re-check (the walked folder's parent replaced by a plain file, ENOTDIR): the walk is refused with that error, and the file not yet reached is not removed", async () => {
+    const dir = await aside();
+    const T = join(dir, "T");
+    const F = join(T, "F");
+    await mkdir(F, { recursive: true });
+    await writeFile(join(F, "x.bin"), Buffer.alloc(16 * 1024, 1));
+    await writeFile(join(F, "y.bin"), Buffer.alloc(16 * 1024, 2));
+    const h = hook("afterRm", (x) => x.startsWith(F + sep), () => {
+      renameSync(T, `${T}.moved`);
+      writeFileSync(T, "a plain file where the folder was");
+    });
+    const r = await settle(shredPath(F));
+    expect(h.fired).toBe(true);
+    expect(r.ok ? "resolved" : (r.e as { code?: unknown }).code ?? r.e).toBe("ENOTDIR");
+    expect(readdirSync(join(`${T}.moved`, "F")).length).toBe(1);
+  });
+
+  it("NF20. the walk's start folder gone at the re-check, and a person's folder renamed in at that name afterwards: the walk ends without removing the folder at that name, the person's file present and identical", async () => {
+    const p = await persons(["notes.txt"]);
+    const before = snap(p.file("notes.txt"));
+    const dir = await aside();
+    const T = join(dir, "T");
+    await mkdir(T);
+    await writeFile(join(T, "x.bin"), Buffer.alloc(16 * 1024, 1));
+    await writeFile(join(T, "y.bin"), Buffer.alloc(16 * 1024, 2));
+    const away = hook("afterRm", (x) => x.startsWith(T + sep), () => renameSync(T, `${T}.moved`));
+    const back = hook("lstatFailed", (x) => x === T, () => renameSync(p.dir, T));
+    const r = await settle(shredPath(T));
+    expect(away.fired).toBe(true);
+    expect(back.fired).toBe(true);
+    expect(r.ok ? "resolved" : (r.e as { code?: unknown }).code ?? r.e).toBe("resolved");
+    expect(existsSync(join(T, "notes.txt"))).toBe(true);
+    expect(snap(join(T, "notes.txt"))).toEqual(before);
   });
 });
 

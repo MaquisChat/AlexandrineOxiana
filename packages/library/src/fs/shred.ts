@@ -15,7 +15,9 @@
  * What this does NOT close (Node has no `openat` or `unlinkat`): a folder in the middle of the path swapped in the
  * moment between two adjacent calls (a check and an open, a check and an unlink), a timed swap there and back, a folder
  * above where a walk starts, Node's own recursive removal (`fsp.rm` with `recursive`), and a hard link to another file
- * renamed in (refused now, but a later pass by name takes it for the app's own: Ruling R906 point 6). Only a program of
+ * renamed in (refused now, but a later pass by name takes it for the app's own: Ruling R906 point 6). One timed swap there
+ * and back is named here (Ruling R920 Q-2): a folder renamed away and back around a walk's re-check ends that walk as if
+ * it were gone, and a file left in it is then removed without an overwrite by the caller's removal. Only a program of
  * the same user can make these swaps, inside folders only that user can write.
  */
 import { constants } from "node:fs";
