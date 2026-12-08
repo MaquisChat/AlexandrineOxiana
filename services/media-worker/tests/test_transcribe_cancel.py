@@ -44,12 +44,13 @@ class StandInModel:
 DEFAULT_PARAMS = {"model": "tiny", "language": "auto"}
 
 
-def run_job(monkeypatch, tmp_path, model: StandInModel, *, on_decode=None, on_regions=None, loads: list | None = None, params: dict | None = None):
+def run_job(monkeypatch, tmp_path, model: StandInModel, *, on_decode=None, on_regions=None, loads: list | None = None, params: dict | None = None,
+            cancel_after_return: bool = True):
     audio = np.zeros(WINDOWS * transcribe.WINDOW_SEC * transcribe.SAMPLE_RATE, dtype=np.float32)
     src = tmp_path / "in.wav"
     src.write_bytes(b"RIFF")
     out = tmp_path / "out"
-    mgr = JobManager({"audio.transcribe": transcribe.run})
+    mgr = JobManager({"audio.transcribe": transcribe.run}, cancel_after_return=cancel_after_return)
 
     def decode(_path, sampling_rate):
         if on_decode:
@@ -247,6 +248,36 @@ def test_return_text_cancel_in_the_last_flagging_call_returns_no_text(monkeypatc
     monkeypatch.setattr(transcribe, "flag_segments", spy)
     job, out = run_job(monkeypatch, tmp_path, StandInModel(texts=WORDS), on_decode=lambda m: mgr_box.setdefault("mgr", m),
                        params={**DEFAULT_PARAMS, "returnText": True})
+    assert seen["segments"] > 0 and seen["checks"] == seen["segments"]
+    assert job.status == "cancelled"
+    assert job.result is None
+    assert not out.exists()
+
+
+def test_return_text_the_handler_itself_sees_the_cancel_before_returning_text(monkeypatch, tmp_path):
+    """F2 (R28 fix round): as the test above, on a manager that does NOT turn a handler's return after a cancel into
+    `cancelled` (`cancel_after_return=False`): the handler's own last `check_cancelled` comes before the texts are
+    returned, so the job still ends cancelled with no result."""
+    mgr_box: dict = {}
+    real_flag = hallucination.flag_segments
+    seen = {"checks": 0, "segments": 0}
+
+    def spy(segments, regions, check_cancelled=None):
+        seen["segments"] = len(segments)
+
+        def check():
+            if check_cancelled is not None:
+                check_cancelled()
+            seen["checks"] += 1
+            if seen["checks"] == len(segments):
+                cancel_all(mgr_box["mgr"])
+
+        return real_flag(segments, regions, check)
+
+    monkeypatch.setattr(transcribe, "flag_segments", spy)
+    job, out = run_job(monkeypatch, tmp_path, StandInModel(texts=WORDS), on_decode=lambda m: mgr_box.setdefault("mgr", m),
+                       params={**DEFAULT_PARAMS, "returnText": True}, cancel_after_return=False)
+    assert mgr_box["mgr"].cancel_after_return is False
     assert seen["segments"] > 0 and seen["checks"] == seen["segments"]
     assert job.status == "cancelled"
     assert job.result is None

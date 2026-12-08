@@ -1713,13 +1713,17 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     let inFinish: unknown;
     let recorded: Record<string, unknown> | undefined;
     const sealed: Record<string, Buffer> = {};
+    const modes: Record<string, string> = {};
     const run = client.submit(pid, {
       ...job,
       finish: async (r) => {
         finishes++;
         inFinish = await plainFiles(lib.root, [OUT_MARK]);
         recorded = (await recordOf(pid, folder, id))?.job?.params;
-        for (const f of r.files) sealed[basename(f)] = await readFile(f);
+        for (const f of r.files) {
+          sealed[basename(f)] = await readFile(f);
+          modes[basename(f)] = ((await stat(f)).mode & 0o777).toString(8);
+        }
         await job.finish!(r);
       },
     });
@@ -1741,6 +1745,8 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
       expect(sealed[name]!.subarray(0, MAGIC.length).equals(MAGIC)).toBe(true);
       expect((await decryptBytes(keyOf(pid), sealed[name]!)).toString("utf8")).toBe(MEMORY_TEXTS[name]);
     }
+    // F3 (R28 fix round): each sealed file is the owner's alone (0600), as the decrypted input is in test 1.
+    if (process.platform !== "win32") expect(modes).toEqual({ "segments.json": "600", "transcript.vtt": "600" });
     const stored = await storedTexts(pid, sid);
     expect(Object.keys(stored).sort()).toEqual(["segments.json", "transcript.vtt"]);
     for (const name of ["segments.json", "transcript.vtt"] as const) expect(stored[name]!.toString("utf8")).toBe(MEMORY_TEXTS[name]);
@@ -1858,8 +1864,9 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     const finalBase = join(files, "e32", "transcript");
     const atSeams: unknown[] = [];
     publishSeams.afterFile = async () => void atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
-    let atLock: unknown;
     let locking: Promise<void> | undefined;
+    // F4 (R28 fix round): no look is taken "at the lock": the lock has no awaited hook, so a walk started here would run
+    // on beside the job. Nothing being sealed at all (`atSeams`) and nothing plain afterwards are the guards.
     const err = await client
       .submit(pid, {
         ...job,
@@ -1867,17 +1874,12 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
         finish: async () => {},
         // The worker's done answer (progress 1) is the moment: the job ended, its texts are in the answer.
         onProgress: (p) => {
-          if (p === 1 && !locking) {
-            locking = repo.lockProject(pid);
-            void plainFiles(lib.root, [OUT_MARK]).then((f) => (atLock = f));
-          }
+          if (p === 1 && !locking) locking = repo.lockProject(pid);
         },
       })
       .catch((e: unknown) => e);
     await locking;
     expect(err).toBeInstanceOf(ProjectLockedError);
-    await until(() => atLock !== undefined);
-    expect(atLock).toEqual([]);
     expect(atSeams).toEqual([]);
     expect(await walk(finalBase)).toEqual([]);
     expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
@@ -2094,5 +2096,36 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     expect((await audit(folder)).stores).toHaveLength(1);
     expect(await versionsOf(pid, sid)).toHaveLength(2);
     expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+  });
+
+  it("41. a job not asked for text and answered done with an empty output is done as before (a plain project's transcription; an encrypted project's capture download)", async () => {
+    const worker = await heldWorker(async () => {}); // a worker that writes nothing and hands nothing over
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+
+    // (1) A plain project's transcription.
+    const plain = await recording("P", false);
+    const id1 = randomUUID();
+    const job1 = await transcriptionJob(repo, plain.pid, plain.sid, {}, { id: id1 });
+    let finished1: string[] | undefined;
+    const r1 = (await client.submit(plain.pid, { ...job1, finish: async (r) => void (finished1 = r.files) }).catch((e: unknown) => e)) as JobResult;
+    expect(worker.jobs[0]!.body.params).not.toHaveProperty("returnText");
+    expect(r1).not.toBeInstanceOf(Error);
+    expect(r1.files).toEqual([]);
+    expect(finished1).toEqual([]);
+    expect((await recordOf(plain.pid, plain.folder, id1))?.status).toBe("done");
+
+    // (2) An encrypted project's job of another type (a capture download).
+    const { pid, folder } = await encryptedInput("E41");
+    const id2 = randomUUID();
+    const r2 = (await client
+      .submit(pid, { id: id2, type: "capture.download", input: "https://www.youtube.com/watch?v=abc", output: join(files, "cap41"), params: { tool: "yt-dlp" }, finish: async () => {} })
+      .catch((e: unknown) => e)) as JobResult;
+    expect(worker.jobs[1]!.body.params).not.toHaveProperty("returnText");
+    expect(r2).not.toBeInstanceOf(Error);
+    expect(r2.files).toEqual([]);
+    expect(r2.encrypted).toBe(true);
+    expect((await recordOf(pid, folder, id2))?.status).toBe("done");
   });
 });
