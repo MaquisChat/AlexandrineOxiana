@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { beforeAll, onTestFinished } from "vitest";
@@ -1627,20 +1627,26 @@ describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item fo
   });
   const zdeps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
 
-  for (const mode of ["none", "spelled", "real"] as const) {
-    const abandoned = mode !== "none";
+  // R921 1 and 3: "linkedSpelled" is T16 in a linked library (the read registered under the SPELLED folder, as the run's
+  // own `this.read("stat", f.path)` would); "linkedNone" is T10 in a linked library (the real Zotero Web adapter).
+  for (const mode of ["none", "spelled", "real", "linkedSpelled", "linkedNone"] as const) {
+    const abandoned = mode === "spelled" || mode === "real" || mode === "linkedSpelled";
+    const linked = mode === "real" || mode === "linkedSpelled" || mode === "linkedNone";
     const T10 = "T10. an attachment of a type not imported, so its part is not kept: run 2 (nothing changed in Zotero, the whole library read) downloads it once more, answers unchanged, and its download is gone before the batch's own end removes the work folder";
-    const T16 = "T16 (guard). as T10, an abandoned read registered in the attachment's download folder before the item is yielded: the download is still there when the batch's own end removes the work folder";
-    const T16L = "T16L (Ruling R920 1, the second look's SL-1). as T16, the library reached through a symbolic link and the abandoned read registered under the download folder's REAL path: the download is still there when the batch's own end removes the work folder";
-    it(mode === "real" ? T16L : abandoned ? T16 : T10, async () => {
+    const T16 = "T16 (guard). as T10, an abandoned read registered in the attachment's download folder before the item is yielded: the download is still there when the batch's own end removes the work folder; no realpath, lstat, stat, open or removal is made on the download (under either spelling) after the read is registered";
+    const T16L = "T16L (Ruling R920 1, the second look's SL-1). as T16, the library reached through a symbolic link and the abandoned read registered under the download folder's REAL path: the download is still there when the batch's own end removes the work folder; no realpath, lstat, stat, open or removal is made on the download (under either spelling) after the read is registered";
+    const T16LS = "T16LS (Ruling R921 1, the third look's TL-1). as T16, the library reached through a symbolic link and the abandoned read registered under the download folder's SPELLED path: the download is still there when the batch's own end removes the work folder; no realpath, lstat, stat, open or removal is made on the download (under either spelling) after the read is registered";
+    const T10L = "T10L (Ruling R921 3, the third look's P3). as T10, the library reached through a symbolic link (the real Zotero Web adapter hands its download as spelled): the download is gone before the batch's own end removes the work folder";
+    const name = { none: T10, spelled: T16, real: T16L, linkedSpelled: T16LS, linkedNone: T10L }[mode];
+    it(name, async () => {
       // T16L: the run's own reads of a work file register its real path when given up (prepareFiles hashes the real one).
       let toReal = (path: string) => path;
-      if (mode === "real") {
+      if (linked) {
         await useLinkedLibrary();
         const spelled = lib.root;
         const realRoot = await realpath(lib.root);
         expect(realRoot).not.toBe(spelled);
-        toReal = (path) => join(realRoot, relative(spelled, path));
+        if (mode === "real") toReal = (path) => join(realRoot, relative(spelled, path));
       }
       const z = new FakeZotero();
       await setSecret("zotero-api-key", z.key);
@@ -1655,10 +1661,20 @@ describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item fo
       let settle = () => {};
       const never = new Promise<void>((r) => (settle = r));
       onTestFinished(() => settle());
-      if (abandoned)
-        fsHooks.onMkdir = (path) => {
-          if (/[/\\]zotero-web[/\\]/u.test(path) && path.endsWith(att)) noteAbandonedRead(join(toReal(path), "held-read"), never);
-        };
+      // The read is registered when the adapter has written the download and makes its own stat of it (zotero-web's
+      // hand-over, before the item is yielded). R921 2: from then on, every realpath, lstat, stat, open or removal of the
+      // download (as spelled or by its real path; both end so) is recorded.
+      const isDownload = (path: string) => /[/\\]zotero-web[/\\]/u.test(path) && path.endsWith(`${att}/survey.bin`);
+      let registered = false;
+      const onDownload: string[] = [];
+      fsHooks.onCall = (op, path) => {
+        if (!isDownload(path)) return;
+        if (registered) onDownload.push(`${op} ${path}`);
+        else if (abandoned && op === "stat") {
+          noteAbandonedRead(join(toReal(dirname(path)), "held-read"), never);
+          registered = true;
+        }
+      };
       let atEnd: string[] | undefined;
       fsHooks.beforeRm = async (path) => {
         if (/[/\\]\.tmp[/\\]batch-[^/\\]+$/u.test(path)) atEnd = await walk(path);
@@ -1666,11 +1682,15 @@ describe("FR-849 (R918): a Zotero Web attachment downloaded again for an item fo
       const r = await (await startZoteroWebImport(zdeps(), p.id, { ...zweb, full: true })).done;
       fsHooks.beforeRm = undefined;
       fsHooks.onMkdir = undefined;
+      fsHooks.onCall = undefined;
       expect(r.counts).toMatchObject({ unchanged: 1, failed: 0 });
       expect(z.requests.filter((q) => q.path.endsWith(`/items/${att}/file`)).length).toBe(1);
       const inAtt = atEnd!.filter((f) => f.startsWith(`zotero-web/${att}/`));
-      if (abandoned) expect(inAtt).toEqual([`zotero-web/${att}/survey.bin`]);
-      else expect(inAtt).toEqual([]);
+      if (abandoned) {
+        expect(registered).toBe(true);
+        expect(inAtt).toEqual([`zotero-web/${att}/survey.bin`]);
+        expect(onDownload).toEqual([]);
+      } else expect(inAtt).toEqual([]);
     });
   }
 });
@@ -1828,5 +1848,56 @@ describe("FR-849 (Ruling R920): the drop in a linked library, when the work fold
     expect(r.state).toBe("finished");
     expect((await linesOf(p, h.batchId)).get(entryKey("b.pdf"))).toBeDefined();
     expect(seen.afterEach[1]!.exists).toEqual({ "a.pdf": false, "b.pdf": false, "b-extra.bin": false, "c.pdf": true });
+  });
+});
+
+// ---------- Ruling R921 (the third look at FR-849): the real archive adapter in a linked library ----------
+
+describe("FR-849 (Ruling R921 3): the real folder and archive adapter in a library reached through a symbolic link", () => {
+  it("ZIPL (the third look's P4). the library and the person's folder each reached through a symbolic link, the folder holding a file of the person's and an archive [a.pdf, b.pdf (a's bytes), c.pdf]: the batch finishes with one duplicate; the work folder's files were handed as spelled; the duplicate's unpacked copy is gone before the archive's folder is removed; no realpath, lstat, stat, open or removal is made on the person's file after its group is stored", async () => {
+    await useLinkedLibrary();
+    const p = await project();
+    const realSrc = join(tmp, `own-real-${randomUUID()}`);
+    await mkdir(realSrc, { recursive: true });
+    const viaSrc = join(tmp, `own-via-${randomUUID()}`);
+    await symlink(realSrc, viaSrc);
+    expect(await realpath(viaSrc)).not.toBe(viaSrc);
+    const a = await marked("Entry a", F849.a);
+    const own = join(viaSrc, "own.pdf");
+    await writeFile(own, await marked("Own x", "FR849-own-x-Pr3Zq1"));
+    await writeFile(join(viaSrc, "c.zip"), buildZip([{ name: "a.pdf", data: a }, { name: "b.pdf", data: a }, { name: "c.pdf", data: await marked("Entry c", F849.c) }]));
+    const before = await fingerprint849(own);
+    const watched = new Set([own, await realpath(own)]);
+    let stored = false;
+    const calls: string[] = [];
+    fsHooks.onCall = (op, path) => {
+      if (stored && watched.has(path)) calls.push(`${op} ${path}`);
+    };
+    hooks.afterGroup = () => {
+      stored = true;
+    };
+    let atArchiveEnd: string[] | undefined;
+    const archiveFolders: string[] = [];
+    fsHooks.beforeRm = async (path) => {
+      if (/[/\\]\.tmp[/\\]batch-[^/\\]+[/\\]zip-\d+$/u.test(path)) {
+        atArchiveEnd = await walk(path);
+        archiveFolders.push(path);
+      }
+    };
+    const r = await (await bulk.startBatch(p.id, folderAdapter(viaSrc))).done;
+    fsHooks.onCall = undefined;
+    fsHooks.beforeRm = undefined;
+    expect(r.state).toBe("finished");
+    expect(r.counts.duplicates).toBe(1);
+    expect(archiveFolders.length).toBe(1);
+    // The archive's folder in the work folder is spelled through the library's link, not by its real path.
+    expect(archiveFolders.every((x) => x.startsWith(lib.root))).toBe(true);
+    expect(archiveFolders.some((x) => x.startsWith(join(tmp, "real-place")))).toBe(false);
+    expect(atArchiveEnd).toEqual([]);
+    expect(stored).toBe(true);
+    expect(calls).toEqual([]);
+    const after = await fingerprint849(own);
+    expect(after.bytes.equals(before.bytes)).toBe(true);
+    expect(after.id).toEqual(before.id);
   });
 });
