@@ -284,6 +284,71 @@ describe("FR-837 (R896 1d): the shared helper removes only a file whose real pat
   });
 });
 
+describe("FR-837 (R906 3): the shared helper removes regular files only, in both modes", () => {
+  type Mode = "plain" | "destroying";
+  /** Runs `fn` with no destruction near (plain) or while a destruction of another source of the project is held before its change. */
+  async function inMode(mode: Mode, p: Project, fn: () => Promise<void>): Promise<void> {
+    if (mode === "plain") return fn();
+    const other = await recording(p);
+    const planned = gate();
+    const change = gate();
+    retentionSeams.betweenPlanAndChange = async () => {
+      planned.open();
+      await change.opened;
+    };
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [other.assets[0]!.id], "tester").then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    await planned.opened;
+    await fn();
+    change.open();
+    expect(await destroying).toMatchObject({ certificate: expect.anything() });
+  }
+  const file = async (path: string, text: string) => {
+    await mkdir(join(path, ".."), { recursive: true });
+    await writeFile(path, text);
+    return { path, bytes: Buffer.from(text) };
+  };
+  const same = async (f: { path: string; bytes: Buffer }) => (await readFile(f.path).catch(() => null))?.equals(f.bytes) ?? false;
+
+  for (const mode of ["plain", "destroying"] as const) {
+    it(`H1 (${mode}). a directory inside the work folder handed in: nothing is removed; the other items' files in it are byte-identical`, async () => {
+      const p = await makeProject(kit, GOV);
+      const work = join(tmpDir(), `batch-${randomUUID()}`);
+      const others = [await file(join(work, "zip-1", "a.pdf"), `item a ${MARK}`), await file(join(work, "zip-1", "b.pdf"), `item b ${MARK}`)];
+      await inMode(mode, p, () => dropStoredCopies({ root: kit.lib.root, projectId: p.id, work, paths: [join(work, "zip-1")] }));
+      expect(await Promise.all(others.map(same))).toEqual([true, true]);
+    });
+
+    it(`H2 (${mode}). the work folder itself handed in, as a folder and as the empty file that holds its place at a lock: untouched`, async () => {
+      const p = await makeProject(kit, GOV);
+      const work = join(tmpDir(), `capture-${randomUUID()}`);
+      const inside = await file(join(work, "media.mp4"), `media ${MARK}`);
+      const held = join(tmpDir(), `capture-${randomUUID()}`);
+      await writeFile(held, "");
+      await inMode(mode, p, async () => {
+        await dropStoredCopies({ root: kit.lib.root, projectId: p.id, work, paths: [work] });
+        await dropStoredCopies({ root: kit.lib.root, projectId: p.id, work: held, paths: [held] });
+      });
+      expect(await same(inside)).toBe(true);
+      expect(existsSync(held)).toBe(true);
+    });
+
+    it(`H3 (${mode}). a path that runs THROUGH a symbolic link in the work folder to a person's folder outside the library: the person's file is still there, byte-identical`, async () => {
+      const p = await makeProject(kit, GOV);
+      const work = join(tmpDir(), `capture-${randomUUID()}`);
+      await mkdir(work, { recursive: true });
+      const persons = join(kit.tmp, "my-folder", randomUUID());
+      const theirs = await file(join(persons, "interview.mp3"), `a person's own recording ${MARK}`);
+      await symlink(persons, join(work, "link"));
+      await inMode(mode, p, () => dropStoredCopies({ root: kit.lib.root, projectId: p.id, work, paths: [join(work, "link", "interview.mp3")] }));
+      expect(await same(theirs)).toBe(true);
+    });
+  }
+});
+
 // ---------- Ruling 3: the sweeps ----------
 
 const KINDS = ["worker-", "worker-ocr-", "worker-proxy-", "worker-edit-"] as const;
