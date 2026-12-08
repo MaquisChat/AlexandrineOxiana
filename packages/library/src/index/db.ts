@@ -175,7 +175,8 @@ const modeOf = (db: IndexDb): string => String(db.pragma("main.journal_mode", { 
  * switch of `main`'s journal mode to DELETE lets SQLite checkpoint completely and unlink the log (it refuses while
  * another connection is attached), the switch back to WAL and one read of `main` make the new side files, and the held
  * descriptor is then zeroed only when no name reaches it. Refused: TRUNCATE as before. On Windows: TRUNCATE (FR-833's
- * Windows half). `wait: false` turns the busy wait off for the TRUNCATE (the background retry never blocks). Never throws.
+ * Windows half). `wait: false` turns the busy wait off for the whole scrub, both switches and the TRUNCATE (the
+ * background retry never blocks), and restores the earlier value after. Never throws.
  */
 export function scrubLog(db: IndexDb, opts: { wait?: boolean } = {}): { scrub: LogScrub; walRestored: boolean } {
   try {
@@ -183,6 +184,28 @@ export function scrubLog(db: IndexDb, opts: { wait?: boolean } = {}): { scrub: L
   } catch {
     return { scrub: "busy", walRestored: true };
   }
+  let previous: unknown;
+  try {
+    if (opts.wait === false) {
+      previous = db.pragma("busy_timeout", { simple: true });
+      db.pragma("busy_timeout = 0");
+    }
+    return scrubSteps(db);
+  } catch {
+    return { scrub: "busy", walRestored: true };
+  } finally {
+    if (previous !== undefined) {
+      try {
+        db.pragma(`busy_timeout = ${Number(previous)}`);
+      } catch {
+        // closed
+      }
+    }
+  }
+}
+
+/** `scrubLog`'s steps, with the connection's busy wait as the caller set it. */
+function scrubSteps(db: IndexDb): { scrub: LogScrub; walRestored: boolean } {
   const wal = `${db.name}-wal`;
   let nothingToZero = false;
   zero: {
@@ -259,12 +282,7 @@ export function scrubLog(db: IndexDb, opts: { wait?: boolean } = {}): { scrub: L
     }
   }
   // The fallback: today's TRUNCATE.
-  let previous: unknown;
   try {
-    if (opts.wait === false) {
-      previous = db.pragma("busy_timeout", { simple: true });
-      db.pragma("busy_timeout = 0");
-    }
     const r = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
     let walRestored = true;
     try {
@@ -276,14 +294,6 @@ export function scrubLog(db: IndexDb, opts: { wait?: boolean } = {}): { scrub: L
     return { scrub: nothingToZero ? "scrubbed" : "emptied", walRestored };
   } catch {
     return { scrub: "busy", walRestored: true };
-  } finally {
-    if (previous !== undefined) {
-      try {
-        db.pragma(`busy_timeout = ${Number(previous)}`);
-      } catch {
-        // closed
-      }
-    }
   }
 }
 

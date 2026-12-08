@@ -410,6 +410,42 @@ describe("FR-833 round 28: a busy log is retried in the background", () => {
     expect(await until(() => !handle.logOwed)).toBe(true);
   });
 
+  it("L8b: a tick in the B6 state (rollback mode, an outside reader in a read) never blocks; the busy wait is restored after each tick", async () => {
+    await handleWithRetry(20);
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'x')").run();
+    let r: Database.Database | undefined;
+    indexSeams.betweenSwitches = () => {
+      indexSeams.betweenSwitches = undefined;
+      r = outsideReader();
+    };
+    handle.scrubLog(); // its switch back waits the busy handler's second: before the measure
+    expect(r).toBeDefined();
+    expect(mode()).toBe("delete");
+    expect(handle.logOwed).toBe(true);
+    const ticks = vi.spyOn(handle, "scrubLog");
+    const timeouts = new Set<unknown>();
+    let longest = 0;
+    let last = Date.now();
+    const iv = setInterval(() => {
+      const now = Date.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+      timeouts.add(handle.db.pragma("busy_timeout", { simple: true }));
+    }, 5);
+    await new Promise((res) => setTimeout(res, 300));
+    clearInterval(iv);
+    r!.prepare("COMMIT").run();
+    r!.close();
+    expect(longest).toBeLessThan(200);
+    expect(ticks.mock.calls.length).toBeGreaterThanOrEqual(2); // ticks ran in the window, each while the reader read
+    expect([...timeouts]).toEqual([1000]);
+    expect(mode()).toBe("delete"); // WAL not restored while the reader read
+    expect(handle.logOwed).toBe(true); // still owed until the next tick
+    expect(await until(() => mode() === "wal" && !handle.logOwed)).toBe(true);
+    expect(handle.db.pragma("busy_timeout", { simple: true })).toBe(1000);
+    expect(integrity()).toBe("ok");
+  });
+
   /** A crash between the destruction and its scrub: the files rewritten as the process left them. */
   async function crashBeforeScrub(word: string) {
     const { p, sf } = await setUp(word);
