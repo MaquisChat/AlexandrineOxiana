@@ -436,7 +436,7 @@ describe("Bulk Import wizard", () => {
     await user.type(screen.getByRole("textbox", { name: "Folder path" }), "/data/papers");
     await user.click(screen.getByRole("button", { name: "Scan" }));
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("The project's rules do not allow this.");
+    expect(alert.textContent).not.toContain("The project's rules do not allow this.");
     expect(alert.textContent).toContain("Online lookup is not permitted in this project.");
     expect(alert.textContent).toContain("governance: lookups.online = never");
   });
