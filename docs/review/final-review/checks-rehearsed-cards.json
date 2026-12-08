@@ -1,0 +1,157 @@
+{
+ "written": "7 December 8:20 pm Central",
+ "cards": [
+  {
+   "id": "b24-1",
+   "title": "Lock an encrypted project during a transcription",
+   "why": "Build 24: locking a project now stops its transcription and removes the job's unsealed working copy at once; the transcription starts again by itself after the unlock. Rehearsed in the running app with a stand-in speech model. Not rehearsed: a real speech model, a recording of several minutes, Finder.",
+   "steps": [
+    "On the Library screen press “New project”. Type a name. Leave “University IRB”, “GDPR”, “HIPAA” and “Funder DMP” unticked, and leave “This project holds identifiable information about people” ticked (“Encrypt this project” is then ticked and grey). Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”.",
+    "Open “Governance and records”. In the box “Consent and provenance” click “Every identifiable source records its legal basis”. A box “Record a reason” opens: type a reason, type your name under “Approved by”, press “Record reason”. Press “Save changes” at the bottom, wait for “Saved.”, then press “Back to library”. (Without this step every file is refused with “Not added: Record a legal basis for identifiable data before storing it”. That is a fault I found in the rehearsal: decision 41.)",
+    "Drop a recording of a few minutes on “Drop PDFs, EPUBs, images, audio or video here to attach them.” Wait for the line “… — Stored; it needs review: Some details could not be confirmed, so the source is in the review queue.”",
+    "Click the recording's title in the list, then “Play the recording and transcribe it”. Under “Speech model” choose a model you have installed (the list starts on “medium”, whether or not it is installed). Press “Re-transcribe”.",
+    "While it transcribes, press “Back to library”, then “Lock project”.",
+    "If you want to see it yourself: look into the library's hidden folder .tmp in Finder now.",
+    "Type the passphrase into “Passphrase or recovery code” and press “Unlock”. Watch the top of the Library screen.",
+    "Click the recording's title, then “Play the recording and transcribe it”, and wait until it has finished."
+   ],
+   "expect": "Step 4: “Transcribing with the … model. This can take several minutes. …” and a button “Stop transcribing”. Step 5: the box “(project) is locked” appears at once, with “Passphrase or recovery code” and “Unlock”, and “Locked” stands beside the project's name; while it is locked nothing on the screen speaks of the transcription. Step 6: .tmp holds no folder with your recording in it (in the rehearsal it was empty right after the lock). Step 7: within a second or two “Transcribing recordings 5/100” (or another number) appears with a bar: the transcription has started again by itself. Step 8: “Transcribing with the … model …”, and when it ends “The new transcript is ready … It is shown below.” with the transcript. Normal, not a fault: while a transcription runs (before the lock, and again after the unlock) .tmp holds a folder “worker-…” with your recording in it. Wrong would be: a lock that hangs; a folder holding your recording in .tmp while the project is locked; no “Transcribing recordings” after the unlock.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 15
+  },
+  {
+   "id": "b24-2",
+   "title": "Lock during a scan reading",
+   "why": "Build 24: a lock also stops the text recognition of a scan and removes its working copy. Rehearsed with a 40-page scan, which was read in about 7 seconds: use a long scan and be quick. Not rehearsed: Finder, and the viewing copy of a video (that half of the old card is left out).",
+   "steps": [
+    "On the Library screen press “New project”. Type a name, leave the four boxes “University IRB”, “GDPR”, “HIPAA”, “Funder DMP” unticked, and UNTICK “This project holds identifiable information about people”. Leave “Encrypt this project” ticked. Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”. (Such a project takes files with no change on the Governance screen.)",
+    "Put a long scanned PDF that has no text in it (a hundred pages or more) alone in a folder.",
+    "On the Library screen press “Import”. Under “Import from” choose “Folder”, type the folder's path into “Folder path”, press “Scan”, then “Next”, then “Next”. On “Options”, under “After import”, see that “OCR scanned PDFs” is ticked. Press “Start import”.",
+    "Press “Back to library” at once and click the PDF's title.",
+    "While the line of step 4 still shows, press “Lock project”.",
+    "If you want to see it yourself: look into .tmp in Finder a few seconds later.",
+    "Type the passphrase and press “Unlock”. Click the PDF's title; click it again from time to time (the panel does not refresh by itself)."
+   ],
+   "expect": "Step 3: “Report and undo” with “Waiting for review 1” and “Files copied into the library 1”; the reading starts by itself. Step 4: under “Viewing copies and text recognition”: “Text recognition of … has not run yet. It runs in the background; …”. This line is the only sign that the reading is still going on. Step 5: “(project) is locked” appears at once. Step 6: .tmp holds no file of your PDF (in the rehearsal an empty folder or two stayed for a moment, and .tmp was empty within 3 seconds). Step 7: the reading starts again by itself; when it is done the “has not run yet” line is gone and “Files” has a new line with “ocr-text” in it. Wrong would be: your PDF in .tmp while the project is locked; the “has not run yet” line staying for ever.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 15
+  },
+  {
+   "id": "b24-3",
+   "title": "Destroy raw data: what goes and what stays",
+   "why": "Build 24: destroying a recording removes it, keeps its transcript, and the search still finds the transcript's words. Rehearsed in the running app with a stand-in speech model. Not rehearsed: a real speech model, the Mac's date picker (the date was typed).",
+   "steps": [
+    "Make a project and change its one rule exactly as in steps 1 and 2 of the first card of this section.",
+    "Drop a short recording and wait for “… — Stored; it needs review: …”. Click its title, then “Play the recording and transcribe it”, choose an installed “Speech model”, press “Re-transcribe” and wait for “The new transcript is ready …”. Note a rare word of the transcript.",
+    "Press “Back to library”. Type the word into “Search sources” above the list.",
+    "Open “Governance and records”. In the box “Retention and destruction” set “Destroy raw data after” to yesterday's date. Press “Save changes” and wait for “Saved.”.",
+    "Press “Back to library”, then open “Governance and records” again.",
+    "Press “Destroy raw data”. Read the box, type destroy into “Type destroy to confirm”, press “Destroy permanently”.",
+    "Press “Back to library”. Search for the word again. Click the recording's title, then “Open the transcript”.",
+    "Press “Edit” on one segment, change a word, press “Done”, then “Save edits as a new version”."
+   ],
+   "expect": "Step 3: “1 source”, your recording. Step 4: no reason is asked, and the box still says “Nothing is due for destruction.” (the list is not read again after a save: a known fault). Step 5: under “Due for destruction”: “(title) (1 file)”. Step 6: the box says “1 raw original will be overwritten and deleted, with the copies in this app's backups. This cannot be undone. Transcripts and other text made from them are kept.”; it shows no progress and closed in under a second in the rehearsal; then “Nothing is due for destruction.” and a new entry under “Destruction certificates” (the next card). Step 7: the search still finds the recording; the Transcript screen says “This source has no recording to play. Its transcript is shown below.”, shows the transcript, and under “Transcribe again” only “This source has no recording to transcribe.”; there is no player. Step 8: “Your edits were not saved and are still here. Something changed in the meantime. The file this would be made from is no longer there.” (whether a kept transcript should stay editable is decision 40). A known fault you will see at step 7: the source's “Files” list still shows the destroyed recording with its size, as if it were there. Wrong would be: nothing under “Due for destruction” at step 5; the recording still plays; the search no longer finds the transcript.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 15
+  },
+  {
+   "id": "b24-4",
+   "title": "The destruction certificate",
+   "why": "Every destruction writes a certificate; this card is what the screen shows of it. Rehearsed in the running app. Not rehearsed: which name your Mac puts after “by”.",
+   "steps": [
+    "Right after step 6 of the card before, stay on the Governance screen and look at the newest entry under “Destruction certificates”."
+   ],
+   "expect": "In this order: “Destruction certificate destruction-(date) (time).json.enc” (the certificate's own file name, not the recording's); “1 file destroyed on (a date and time written like 2026-12-08T02:06:47.646Z) by (a name).”; “(the same time) — Backups holding them: no listed backup held these files.” (when no backup holds them); “This certificate matches the project's audit log.”; a note beginning “Each file was overwritten with zeros and then deleted. This is a best effort”; “Saved as Projects/(project)/retention/destruction-….json.enc”; and a button “Copy the reading”. The screen gives the number of files, not their names. In the rehearsal the name after “by” was the computer's user; please tell me which name your Mac shows. Wrong would be: no new entry; “0 files”; the line “This certificate is not confirmed by the project's audit log.”",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 3
+  },
+  {
+   "id": "b24-5",
+   "title": "Save a page with a video post into an encrypted project",
+   "why": "Build 24: a page saved with the browser extension into an encrypted project is sealed while it is being stored. Rehearsed with the built extension in a scripted browser, a made-up Instagram post and a stand-in downloader. Not rehearsed: installing the extension in your own browser, a real platform page, a real video download, Finder.",
+   "steps": [
+    "On the Library screen press “New project”. Type a name. Leave “University IRB”, “GDPR”, “HIPAA” and “Funder DMP” unticked, and leave “This project holds identifiable information about people” ticked (“Encrypt this project” is then ticked and grey). Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”.",
+    "On the Library screen click “Browser extension”, then “Show a pairing code”. Note the port and the 6-digit code. In your browser click the extension's button; under “Pair with the desktop app” type both and press “Pair”.",
+    "In the app open “Governance and records”, box “Capture methods”. Three changes, each followed by “Save changes” and a wait for “Saved.”: (1) click “Browser capture: pages and posts saved with the browser extension”: a box “Record a reason” opens; type a reason and your name, press “Record reason”; (2) click “Downloader: videos and posts saved from their links on the Capture screen”: the same box; (3) into “Default legal basis for captures from the web (recorded with each capture that gives none)” type a basis, for example “Public task, GDPR Art. 6(1)(e)”, and press Enter: the same box once more.",
+    "In the browser open the page of ONE post that has a video (an Instagram post, a YouTube video or a TikTok). Click the extension's button. See that “Project” shows your project and “Also download media with the downloader” is ticked. Press “Capture this page” and keep the tab in front.",
+    "While it says “Capturing…”, look into .tmp in Finder: open the folder “capture-…” that holds page.html and screenshot.png, and try to open both files.",
+    "Wait until the popup has finished."
+   ],
+   "expect": "Step 2: “Paired with the desktop app (port …).” and, until step 3 is done, “No project allows browser capture. Allow it in a project's rules in the desktop app.” Step 4: “Capturing… keep this tab in front until it finishes.” Step 5: screenshot.png does not open as a picture and page.html does not open as a readable page (in the rehearsal both began with the letters AOENC1, the app's seal). Step 6: “Captured: saved to your library.”, .tmp is empty and the post is in the project's list. If you leave out the legal basis in step 3, the extension says only “This project's rules do not allow that.” (a known small fault: it does not name what is missing). Not rehearsed, from reading the code only: the video itself lies unsealed in a folder “worker-…” while it downloads and is removed when the capture ends. Wrong would be: screenshot.png opens as a picture, or page.html as readable text.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 24",
+   "minutes": 15
+  },
+  {
+   "id": "b25-1",
+   "title": "Build 25: destroy raw data while a transcription runs",
+   "why": "Build 25: destroying a recording now stops the transcription that is running on it and overwrites that job's working copy. Rehearsed in the running app with a stand-in speech model. Not rehearsed: a real speech model (the box may then stay for a few seconds), Finder.",
+   "steps": [
+    "Make a project and change its one rule exactly as in steps 1 and 2 of the first card of this section. Drop a recording of a few minutes and wait for “… — Stored; it needs review: …”. Do not transcribe it yet.",
+    "Open “Governance and records”. In “Retention and destruction” set “Destroy raw data after” to yesterday's date, press “Save changes”, wait for “Saved.”, press “Back to library”.",
+    "Click the recording's title, then “Play the recording and transcribe it”, choose an installed “Speech model”, press “Re-transcribe”.",
+    "While it transcribes, press “Back to library”, then open “Governance and records”. Press “Destroy raw data”, type destroy, press “Destroy permanently”.",
+    "If you want to see it yourself: look into .tmp in Finder.",
+    "Press “Back to library” and click the recording's title. Look again a few minutes later."
+   ],
+   "expect": "Step 3: “Transcribing with the … model …” and “Stop transcribing”. Step 4: under “Due for destruction”: “(title) (1 file)”; the box shows no progress and closed in under half a second in the rehearsal; then “Nothing is due for destruction.” and a new certificate as in the card before. Nothing on the screen says that a transcription was stopped. Step 5: .tmp is empty. Step 6: the source has neither “Play the recording and transcribe it” nor “Open the transcript”: the recording is gone and no transcript was saved, and none appears later. (Its “Files” list still shows the recording: the known fault named in the third card.) Wrong would be: a transcript appears afterwards; a folder “worker-…” holding your recording is still in .tmp a minute later; an error.",
+   "options": [
+    "It worked as described",
+    "It worked, but something looked wrong",
+    "It did not work",
+    "I could not try this"
+   ],
+   "from": "part 25",
+   "minutes": 12
+  }
+ ],
+ "decision": {
+  "id": "dec-41",
+  "title": "41. A new project refuses every file you add yourself. What should the app do?",
+  "why": "Found on 7 December by walking the checks through the running app; it is in every build you have. A project made with the usual choices (it holds identifiable information, no compliance profile ticked) asks for a legal basis for every identifiable source. For something captured from the web you can give one with the capture, or set a default on the Governance screen. For a file you drop, attach or import there is no place on any screen to give one, so every file is refused: “Not added: Record a legal basis for identifiable data before storing it”. Today the only ways round are to switch that rule off (with a reason), to make the project without identifiable information, or to type into governance.yaml. I recommend a: it is the same kind of field that exists for web captures, a person sets it once, and a first-time user is told where. The new words would come to you to read first.",
+  "options": [
+   {
+    "letter": "a",
+    "text": "Add a field for it: “Default legal basis for files you add yourself” on the Governance screen and in the “New project” box when the project holds identifiable information; the refusal then says where to set it.",
+    "recommended": true
+   },
+   {
+    "letter": "b",
+    "text": "As a, and also ask each time files are added to such a project when no default is set (a small box at the drop or the import)."
+   },
+   {
+    "letter": "c",
+    "text": "Leave it as it is; the rule is switched off by hand in each project."
+   }
+  ]
+ }
+}
