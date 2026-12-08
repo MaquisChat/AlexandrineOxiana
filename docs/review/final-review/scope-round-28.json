@@ -1,0 +1,1731 @@
+{
+ "items": [
+  {
+   "id": "FR-850",
+   "title": "Bulk Import: a later item naming an already removed work-folder file reads 'no longer present' instead of 'same file'",
+   "unbuilt": "All of it: owners of removed work-folder files are not remembered by path before the stat. FR-849 is built (dropItemCopies), so the 8 December addition holds too: a skipped or failed item's removed file also leads a later item to 'attached file no longer present'.",
+   "harm": "A later item would get the wrong note in the report ('no longer present' instead of 'same file as another item in this batch'). Nothing is lost or exposed.",
+   "likelihood": "cannot happen today: no adapter makes two items that name one work-folder file (each archive entry is its own item, each Zotero Web attachment has one parent, other adapters' files lie outside the work folder)",
+   "process": "LIGHTER: only the note an item gets changes; no file is removed, stored or exposed differently (the entry says lighter too)",
+   "needsOwner": "none (both notes already exist: ENGINE_FILE_NOTES.vanished and .sameFile)",
+   "size": "S: packages/library/src/import/bulk/run.ts (prepareFiles), a test in the bulk run tests with a made-up adapter that yields two items naming one work-folder file",
+   "buildNow": "no: the entry rules it stays unbuilt until an adapter can produce such an item, and none can",
+   "codeCheck": "still as described: run.ts:1795 stats first and drops with ENGINE_FILE_NOTES.vanished; fileOwners (run.ts:882) is checked only at :1813 by the real path known after the stat; dropItemCopies exists (:1236)",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:1786-1830",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:167-168",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:882"
+   ],
+   "mendSketch": "The entry names it: remember the owners of removed files by their given path as well, and check that before the stat, so a later item that names one gets 'same file as another item in this batch'.",
+   "dependsOn": []
+  },
+  {
+   "id": "FR-854",
+   "title": "A file destroyed during a Bulk Import still counts in the batch's own duplicate map",
+   "unbuilt": "All of it; the entry asks for a ruling between (b) make the map follow the index and (c) ask the owner.",
+   "harm": "A later identical item of the same batch is reported as a duplicate ('The same file is already in the project.') although that file was destroyed; in a new batch it would be imported again. The outcome is inconsistent; option (b) would bring destroyed bytes back into the project.",
+   "likelihood": "rare: the person must destroy a file this batch just stored while the batch still runs, and the batch must hold an identical later item",
+   "process": "FULL: the choice decides whether bytes just destroyed are stored again (destroyed raw data coming back is a data-exposure question)",
+   "needsOwner": "a decision: whether a batch that is still running should import again a file destroyed meanwhile (option b) or keep treating it as already here",
+   "size": "S: packages/library/src/import/bulk/dedupe.ts (add / bySha / storedBySha consult asset status or the index), possibly run.ts; tests in dedupe and bulk run tests with a destruction during a batch",
+   "buildNow": "no: listed for a ruling; needs the owner's decision",
+   "codeCheck": "still as described: index/db.ts:411-417 leaves destroyed assets' hashes out; dedupe.ts:159-161 add maps every original's hash whatever its status; bySha/storedBySha (:55-68) trust it while alive (:44-46); fileKnown/hasAssetEntry now at run.ts:1677-1693 (any status)",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/dedupe.ts:44-68",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/dedupe.ts:158-161",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/index/db.ts:411-417",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:1669-1693"
+   ],
+   "mendSketch": "The entry names option (b): have BatchDedupe skip assets whose status is destroyed (or drop the batch entry when a destruction of it ends), so it follows the index. Option (c) is to ask the owner first.",
+   "dependsOn": [
+    "owner ruling on FR-854 options (b)/(c)"
+   ]
+  },
+  {
+   "id": "FR-855 point 1",
+   "title": "Unpacked archive entry stays plain while its stored twin is destroyed, until its turn",
+   "unbuilt": "All of it; Ruling R896 point 3 chose that a destruction does not reach batch folders, and the options (count of destructions begun, cleanup overwriting) were not taken.",
+   "harm": "A plain copy of an archive entry identical to a file just destroyed stays readable in <library>/.tmp/batch-<id>/ until the item's turn, then is unlinked (not overwritten). The archive itself is the person's own and already plain outside the library.",
+   "likelihood": "rare: needs a destruction of a stored twin while the same batch is still unpacking that archive",
+   "process": "FULL: how plain copies are removed/overwritten relative to a destruction",
+   "needsOwner": "a decision: reopening Ruling R896 point 3 (whether a destruction reaches batch work folders)",
+   "size": "M: packages/library/src/destroy-jobs.ts and packages/library/src/import/bulk/run.ts (dropItemCopies / cleanup); tests with a destruction during a batch",
+   "buildNow": "no: R896 point 3 chose not to do it; reopening needs the owner",
+   "codeCheck": "still as described: dropItemCopies drops an item's files when its outcome is final (run.ts:1236) and nothing in a destruction reaches batch-<id>",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:1233-1240",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/destroy-jobs.ts"
+   ],
+   "mendSketch": "Entry names options: a per-project count of destructions begun, so that dropping an item's copies overwrites when one began since the work folder was made; or cleanup overwriting the folder while a destruction is in progress.",
+   "dependsOn": [
+    "Ruling R896 point 3"
+   ]
+  },
+  {
+   "id": "FR-855 point 2",
+   "title": "The item in hand at a cancel keeps its plain work-folder copy until cleanup",
+   "unbuilt": "All of it: the item yielded but not asked at a cancel's break is left for cleanup.",
+   "harm": "A plain copy (an unpacked entry or a Zotero Web download) lies in the batch work folder until the batch's cleanup, which removes it without overwriting.",
+   "likelihood": "sometimes: every cancel of a running batch leaves one such item, for the short time until cleanup",
+   "process": "FULL: how plain working copies are removed",
+   "needsOwner": "none for an earlier removal; a decision if it should be overwritten (same question as point 1)",
+   "size": "S: packages/library/src/import/bulk/run.ts (call dropItemCopies before the break); a test of a cancel mid-batch",
+   "buildNow": "no: the entry lists it with points 1 and 3 as accepted after R896 point 3; no ruling asks for it to be built",
+   "codeCheck": "still as described, line moved: `if (this.cancelled) break;` is now run.ts:1239",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:1239"
+   ],
+   "mendSketch": "Drop the in-hand item's copies (dropItemCopies) before the cancel's break, as is done for a passed item; whether to overwrite follows the point 1 ruling.",
+   "dependsOn": [
+    "Ruling R896 point 3"
+   ]
+  },
+  {
+   "id": "FR-855 point 3",
+   "title": "Files of a stopped batch or a lost group stay plain until cleanup",
+   "unbuilt": "All of it: at a stop (full disk, recovery pending, folder not answering, closing cut, cancel AbortError) and for a group lost per FR-856, files go only at cleanup; a lock removes them at once (built).",
+   "harm": "Plain copies of archive entries or Zotero Web downloads remain in the work folder until cleanup runs (removed, not overwritten).",
+   "likelihood": "sometimes: any stop of a batch; the window is until cleanup in the same run",
+   "process": "FULL: how plain working copies are removed",
+   "needsOwner": "a decision if they are to be overwritten (same question as point 1)",
+   "size": "S to M: packages/library/src/import/bulk/run.ts (itemError / stop paths around :1497-1520 and the flush catch :2226-2240, cleanup); tests per stop kind",
+   "buildNow": "no: listed as left by FR-849's design under R896 point 3; not asked to be built",
+   "codeCheck": "still as described, lines moved: itemError's stop rethrows at run.ts:1497-1515; the flush catch at :2226-2240; a lock removes the folder at once",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:1497-1515",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:2226-2240"
+   ],
+   "mendSketch": "Drop each queued or in-hand item's copies on the stop path before rethrowing, and fix FR-856 so a group is not lost.",
+   "dependsOn": [
+    "Ruling R896 point 3",
+    "FR-856"
+   ]
+  },
+  {
+   "id": "FR-856",
+   "title": "Bulk Import: a merge refused at the recheck ends the group's store and leaves the rest unreported",
+   "unbuilt": "All of it: the recheck loop in flushInner has no per-item catch.",
+   "harm": "The group's remaining items get no line in the report and are not stored in this run; another item calling flush may read 'failed' with the merge's reason. Nothing is lost (the files go at cleanup; a later run can take them up).",
+   "likelihood": "rare: needs merge mode for duplicates, another store having run meanwhile (othersStored), a certain match, and the merge's change refused",
+   "process": "LIGHTER: an item's outcome in the report; no file is removed, stored or exposed differently, and the policy decision itself is unchanged",
+   "needsOwner": "none: the refused items would read 'failed' with the existing reasons, as the fallback loop already does",
+   "size": "S: packages/library/src/import/bulk/run.ts (flushInner's recheck loop); a test with a merge refused at recheck in a group",
+   "buildNow": "yes: no decision or wording is needed and the entry names the option",
+   "codeCheck": "still as described, lines moved: flushInner empties this.group at run.ts:2159 before the recheck loop at :2163-2172; recheck's merge at :2151; changeSource (:2750) does not catch; the fallback loop's per-item catch is at :2245-2252",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:2155-2173",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:2138-2152",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:2245-2252"
+   ],
+   "mendSketch": "The entry names it: wrap each recheck in a try/catch that turns the error into the item's line through itemError (rethrowing stop conditions), as the fallback loop does.",
+   "dependsOn": []
+  },
+  {
+   "id": "FR-859",
+   "title": "Link capture stores nothing when the downloader saves .ts, .mpg, .mpeg or .weba",
+   "unbuilt": "All of it: the capture's lists do not include ts/mpg/mpeg/weba; what to report when that is the only download is undecided.",
+   "harm": "The person's capture of such a video or sound stores no media, so the recording they meant to keep is missing (the download is thrown away).",
+   "likelihood": "rare: yt-dlp normally merges or remuxes into mp4/mkv/webm/m4a; these endings come from a few sites or formats",
+   "process": "FULL: it changes what a capture stores (the entry: 'not a small fix')",
+   "needsOwner": "a decision (what a capture reports when its only download is of such a kind), and possibly a new sentence for that report",
+   "size": "S to M: packages/library/src/capture/link-capture.ts (VIDEO_EXT / AUDIO_EXT), possibly the store's accepted types; tests in link-capture tests with a .ts/.mpg/.weba download",
+   "buildNow": "no: the entry leaves a point 'to be decided when built' and the report may need new words",
+   "codeCheck": "still as described: link-capture.ts:205-206 VIDEO_EXT/AUDIO_EXT lack ts, mpg, mpeg, weba; services/media-worker/ao_worker/download.py:544-545 _MEDIA_SUFFIXES has them",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/capture/link-capture.ts:205-208",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/services/media-worker/ao_worker/download.py:544-554"
+   ],
+   "mendSketch": "Widen the capture's VIDEO_EXT/AUDIO_EXT to the worker's list (checking the store accepts those types), and decide what the capture reports when such a file is its only download.",
+   "dependsOn": []
+  },
+  {
+   "id": "FR-826 point 1",
+   "title": "Encrypted project: decrypted copy for ExifTool of a viewing copy and of an exported original",
+   "unbuilt": "All of it: both still write a decrypted check file for ExifTool (reading from standard input not tried).",
+   "harm": "For a moment a plain copy of an encrypted project's media lies in the work folder (the export check is shredded right after; the proxy check is in the job's work folder), recoverable from the disk.",
+   "likelihood": "often: every viewing copy and every located-original export of an encrypted project, for seconds",
+   "process": "FULL: plain copies of an encrypted project's data and how they are removed",
+   "needsOwner": "a decision: D38 (where an encrypted project's working copy may lie)",
+   "size": "M: packages/library/src/import/proxies.ts, packages/library/src/export/project-export.ts, the ExifTool wrapper; tests that no plain file is written",
+   "buildNow": "no: depends on D38 (the entry: decided with FR-825)",
+   "codeCheck": "still as described: proxies.ts:341-346 decrypts to check.<ext>; project-export.ts:636-649 copies decrypted to check-<uuid> and shreds it in finally",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/proxies.ts:340-347",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/export/project-export.ts:636-649"
+   ],
+   "mendSketch": "Feed ExifTool the decrypted stream on standard input instead of a plain file, if it can read these formats that way; otherwise keep the file where D38 allows.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-826 point 2",
+   "title": "Encrypted project: a publication PDF found by Find lies plain until stored",
+   "unbuilt": "All of it: .tmp/find-<id>/ and the settings-folder inboxes (browser-inbox, library-inbox) still hold the PDF plain.",
+   "harm": "A publication (not a participant's data) shows in plain what an encrypted project reads, until it is stored.",
+   "likelihood": "sometimes: each Find fetch of a PDF in an encrypted project",
+   "process": "FULL: plain files of an encrypted project and where they lie",
+   "needsOwner": "a decision: D38",
+   "size": "M: packages/library/src/find/fetch-file.ts, the inbox handling in the desktop app; tests",
+   "buildNow": "no: depends on D38",
+   "codeCheck": "still as described: find/fetch-file.ts writes into <library>/.tmp/find-<id>/ (lines 18-27, 198-209)",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/find/fetch-file.ts:18-27",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/find/fetch-file.ts:198-209"
+   ],
+   "mendSketch": "Follows the D38 answer: encrypt while streaming or keep the file only where the decision allows.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-826 point 3",
+   "title": "Encrypted project: Bulk Import unpacks archives and Zotero Web downloads plain in the batch folder",
+   "unbuilt": "All of it: .tmp/batch-<id>/ still holds unpacked entries and Zotero Web attachments plain until the run ends or pauses (FR-849 now drops each item's files when its outcome is final).",
+   "harm": "Plain copies of archive entries (already plain outside) and new plain copies of Zotero Web attachments lie inside the library until each item's outcome or the batch's end.",
+   "likelihood": "sometimes: every Bulk Import with archives or Zotero Web into an encrypted project",
+   "process": "FULL: plain working copies of an encrypted project",
+   "needsOwner": "a decision: D38",
+   "size": "M to L: packages/library/src/import/bulk/run.ts and the adapters; tests",
+   "buildNow": "no: depends on D38",
+   "codeCheck": "still as described, narrowed by FR-849 (dropItemCopies) and FR-837 (stored files go at once)",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts"
+   ],
+   "mendSketch": "Follows D38: the tools that read the files need them plain, so the answer is where such a copy may lie and for how long.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-826 point 4",
+   "title": "A crashed export leaves its plain .partial folder in the chosen destination",
+   "unbuilt": "Nothing to build by the entry's own words (export is plain by design; listed so it is known); the leftover is removed only by a later export of the same project into the same folder.",
+   "harm": "After a crash, decrypted exported files stay in the .partial folder at the destination the person chose until a later export there.",
+   "likelihood": "rare: needs the app to crash or be killed during an export",
+   "process": "FULL if anything changes: how plain leftovers are removed",
+   "needsOwner": "a decision whether anything should be done beyond knowing it",
+   "size": "S: packages/library/src/export/project-export.ts; a test",
+   "buildNow": "no: the entry records it as by design; it waits with FR-825/D38",
+   "codeCheck": "still as described: project-export.ts:27 and :531-532 (removed next time), PARTIAL pattern :400",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/export/project-export.ts:27",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/export/project-export.ts:400-401",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/export/project-export.ts:531-532"
+   ],
+   "mendSketch": "If wanted: remember the destination of an unfinished export and remove its .partial folder at the next start.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-826 point 5",
+   "title": "The temporary folder is swept only at a writable opening; .tmp has default permissions",
+   "unbuilt": "All of it: no sweep at a read-only opening, a lock or while running; .tmp is made with default permissions.",
+   "harm": "Leftover plain working copies from a crash can stay until the library is next opened writable; .tmp itself is readable per default umask (the folders inside are 0700).",
+   "likelihood": "rare: leftovers need a crash; the permission point matters only with another user account on the Mac",
+   "process": "FULL: how plain leftovers are removed, and a lock",
+   "needsOwner": "a decision: D38 and the lock rule",
+   "size": "S to M: packages/library/src/repo/repo.ts (sweep), the mkdir of .tmp in worker-client.ts:707, link-capture.ts:352, repo/kept-warnings.ts:132; tests",
+   "buildNow": "no: depends on D38 and the lock rule (FR-825)",
+   "codeCheck": "still as described: sweep runs from repo.ts:741 at opening; .tmp mkdir without mode at worker-client.ts:707, capture/link-capture.ts:352, repo/kept-warnings.ts:132",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/repo/repo.ts:581-600",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/repo/repo.ts:741",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/worker-client.ts:707"
+   ],
+   "mendSketch": "Make .tmp with mode 0700 everywhere it is created, and sweep stale entries also at a lock; the rest follows D38.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-826 point 6",
+   "title": "Encrypted project: the downloader's plain raw output of a link capture lies in the worker folder",
+   "unbuilt": "All of it: the raw output stays plain in worker-<id>/out/ until the download job ends, then a plain rm (or holdPlace at a lock).",
+   "harm": "For seconds a plain copy of a downloaded post's media lies in the library's .tmp, removed without overwriting, recoverable from the disk.",
+   "likelihood": "often: every link capture in an encrypted project, for seconds",
+   "process": "FULL: plain working copies of an encrypted project and how they are removed",
+   "needsOwner": "a decision: D38",
+   "size": "M: packages/library/src/worker-client.ts and the media worker; tests",
+   "buildNow": "no: the entry puts it in the class of plain working copies decided with D38; not built here",
+   "codeCheck": "still as described, lines moved: the plain fsp.rm of the work folder is at worker-client.ts:867; holdPlace at a lock at :687",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/worker-client.ts:680-692",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/worker-client.ts:860-870"
+   ],
+   "mendSketch": "Follows D38: where the downloader may write plain output, and whether its removal overwrites.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-831",
+   "title": "Bulk Import dry scan: its plain work folder is not removed inside the lock",
+   "unbuilt": "All of it: dryRun removes batch-dry-<id> only in its finally, after the scan returns; no removal or held place at the lock itself.",
+   "harm": "After a lock, a plain copy of an archive entry being unpacked can land late in <library>/.tmp/batch-dry-<id> and stay until the next sweep (the archive itself is the person's own, outside the library).",
+   "likelihood": "rare: the person must lock the project while the wizard's dry scan is unpacking an archive",
+   "process": "FULL: how a lock stops work and how plain copies are removed",
+   "needsOwner": "a decision: D38 (the entry says it also belongs to it); the lock part itself needs no words",
+   "size": "S to M: packages/library/src/import/bulk/run.ts (dryRun, reusing FR-825's lock removal and holdPlace); a test locking during a dry scan with a slow unpack",
+   "buildNow": "no: the entry ties it to D38 (where a working copy may lie), which is open",
+   "codeCheck": "still as described: run.ts:3306-3330 makes batch-dry-<id> (0700); finally at :3440-3444 removes it; no lock hook or holdPlace in dryRun",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:3288-3330",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/import/bulk/run.ts:3436-3446"
+   ],
+   "mendSketch": "The entry names it: as FR-825 did for batch-<id>, remove the dry folder inside the lock and hold its place until the unpacking has answered.",
+   "dependsOn": [
+    "D38",
+    "FR-825"
+   ]
+  },
+  {
+   "id": "FR-836",
+   "title": "A saved page with two lone low surrogates in an attribute keeps only its screenshot",
+   "unbuilt": "All of it: stripHtml does not replace lone surrogates before parsing.",
+   "harm": "The page's HTML is not kept, only the screenshot, with the existing sentence; a hostile page can make its own HTML be dropped.",
+   "likelihood": "rare: real pages seldom hold such characters",
+   "process": "LIGHTER: the entry says so; it changes what text the cleaner feeds the parser, not removal, encryption or the lock",
+   "needsOwner": "none: no new words",
+   "size": "S: packages/library/src/capture/html-strip.mjs (stripHtml) and a test in html-strip.test.ts",
+   "buildNow": "yes",
+   "codeCheck": "still as described: html-strip.mjs:983-995 only drops a BOM before prescan/parse; no surrogate replacement anywhere in the cleaner; parse5 pinned at 8.0.1",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/capture/html-strip.mjs:983-995",
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/library/src/capture/browser-capture.ts:328-332"
+   ],
+   "mendSketch": "The entry names it: replace lone surrogates with U+FFFD (for example with String.prototype.toWellFormed) at the start of stripHtml, as the title already does, with a test for \"\\uDC00\\uDC00\" in an attribute.",
+   "dependsOn": []
+  },
+  {
+   "id": "FR-840",
+   "title": "Instagram comments saved are only the first part, and no screen says so",
+   "unbuilt": "All of it: the sentence CM6 is not in the code.",
+   "harm": "A researcher may take the stored comments for all of a post's comments; replies and later pages are missing without a word.",
+   "likelihood": "often: any Instagram reel or video with more comments than one page, captured with 'Include comments'",
+   "process": "LIGHTER: what a screen shows",
+   "needsOwner": "new words on a screen: sentence CM6 ('{s} of {n} comments were saved: Instagram sends only the first part of a post's comments.')",
+   "size": "S to M: packages/ui/src/screens/Capture.tsx (or the capture result view) and the engine's count of comments; tests in Capture.test.tsx",
+   "buildNow": "no: CM6 is a new sentence awaiting the owner's reading with the Instagram design",
+   "codeCheck": "still as described: no 'comments were saved' text anywhere; Capture.tsx:1346 has the 'Include comments' checkbox only",
+   "files": [
+    "/home/user/AlexandrineOxiana/.claude/worktrees/kg-join/packages/ui/src/screens/Capture.tsx:1346"
+   ],
+   "mendSketch": "Show CM6 with the saved count and the post's total when comments were included for an Instagram post, once the owner has read it.",
+   "dependsOn": [
+    "owner's reading of CM6"
+   ]
+  },
+  {
+   "id": "FR-852 point 1",
+   "title": "Speech model list jumped back to medium when a followed run ended",
+   "unbuilt": "nothing; built on r27-screens and merged into the join",
+   "harm": "None left; the list now stays on the model of the run that just ended.",
+   "likelihood": "cannot happen today; built",
+   "process": "LIGHTER (screen display only), already done",
+   "needsOwner": "none",
+   "size": "S, done (packages/ui/src/screens/TranscriptViewer.tsx)",
+   "buildNow": "no: already built",
+   "codeCheck": "already different: TranscriptViewer.tsx:217-229 keeps endedModel; model = chosenModel ?? runModel ?? endedModel ?? startingModel(...)",
+   "files": [
+    "packages/ui/src/screens/TranscriptViewer.tsx:217",
+    "packages/ui/src/screens/TranscriptViewer.tsx:229"
+   ]
+  },
+  {
+   "id": "FR-852 point 2",
+   "title": "Library header keeps showing 'Transcribing recordings n/100' for seconds after Lock project",
+   "unbuilt": "the whole point (R919: nothing to read again after a lock; needs the service to say per project which work runs)",
+   "harm": "For up to 3 seconds a locked project's transcription progress line stands beside the 'is locked' box; a person may think work goes on in the locked project. No data is lost.",
+   "likelihood": "often: every lock while a transcription runs",
+   "process": "LIGHTER: what a screen shows (the lock itself is not changed); a service read of running work per project is display support",
+   "needsOwner": "none (the existing line is only hidden sooner)",
+   "size": "M: apps/library-service/src/routes/jobs.ts (running work per project), packages/ui/src/screens/Library.tsx (initial/after-lock read); tests in both",
+   "buildNow": "yes, if done with point 5 as one service read of running work per project; R919 only said it needs that",
+   "codeCheck": "still as described: Library.tsx:457-471 builds the jobs list only from job.progress events; GET /jobs (routes/jobs.ts:26) lists failures and imports, not running transcriptions",
+   "files": [
+    "packages/ui/src/screens/Library.tsx:457",
+    "apps/library-service/src/routes/jobs.ts:26",
+    "apps/library-service/src/transcriptions.ts:485"
+   ],
+   "mendSketch": "Have the service list running and waiting work per project (transcriptions included) and let the Library screen read it on open and after a lock, dropping lines of a locked project. The header then no longer depends only on stream events."
+  },
+  {
+   "id": "FR-852 point 3",
+   "title": "A typed, unsaved time zone looks the same as a saved one after 'Save changes'",
+   "unbuilt": "the whole point",
+   "harm": "A person may believe the project's time zone is saved when only the retention card was saved, so protocol and retention dates are read in another zone than they think.",
+   "likelihood": "sometimes: when a zone is typed and the other Save is pressed",
+   "process": "LIGHTER: screen display",
+   "needsOwner": "new words on a screen: a sentence saying the typed zone is not saved (the entry says a new sentence for the owner)",
+   "size": "S: packages/ui/src/screens/GovernanceSettings.tsx about :1370-1410; one UI test",
+   "buildNow": "no: needs the owner's sentence",
+   "codeCheck": "still as described: GovernanceSettings.tsx:1396-1405 shows 'Saved.' / the saved zone or 'No time zone is set: …', nothing marks zone.input differing from zone.saved",
+   "files": [
+    "packages/ui/src/screens/GovernanceSettings.tsx:1370",
+    "packages/ui/src/screens/GovernanceSettings.tsx:1404"
+   ],
+   "mendSketch": "When zone.input differs from zone.saved, show a line that the typed zone is not saved yet. Wording from the owner."
+  },
+  {
+   "id": "FR-852 point 4",
+   "title": "A hand-picked model stays shown above a run using another model",
+   "unbuilt": "the whole point",
+   "harm": "'small (fast)' stands above 'Transcribing with the tiny model.'; it reads oddly and a person may think the wrong model runs. Behaviour is as ruled (R908/R917).",
+   "likelihood": "sometimes: a pick by hand, then a run started elsewhere with another model",
+   "process": "LIGHTER: screen display",
+   "needsOwner": "a decision: whether a running run's model should override a person's own pick (the order ruled in R917 puts the pick first)",
+   "size": "S: packages/ui/src/screens/TranscriptViewer.tsx:229; UI test",
+   "buildNow": "no: it is as ruled; changing the order needs the owner's decision",
+   "codeCheck": "still as described: TranscriptViewer.tsx:229 chosenModel takes precedence over runModel",
+   "files": [
+    "packages/ui/src/screens/TranscriptViewer.tsx:229"
+   ],
+   "mendSketch": "Drop or set aside the hand pick while a run with another model is shown, so the list shows the running model. Only after the owner rules the order."
+  },
+  {
+   "id": "FR-852 point 5",
+   "title": "'Transcribing recordings' shows on the Library screen only if a progress message arrives while it is open",
+   "unbuilt": "the whole point",
+   "harm": "A person returning to the Library while a transcription runs may see no sign of it and think nothing is running; they may start it again or close the app.",
+   "likelihood": "sometimes to often: with a real model messages are frequent, so the line usually appears after the next message; missing until then",
+   "process": "LIGHTER: screen display",
+   "needsOwner": "none (the existing label 'Transcribing recordings' is shown, only at more times)",
+   "size": "M: apps/library-service/src/routes/jobs.ts or transcription-list route (running transcriptions), packages/ui/src/screens/Library.tsx; service and UI tests",
+   "buildNow": "yes, together with point 2",
+   "codeCheck": "still as described: Library.tsx:143-144 starts jobs empty and fills it only in the job.progress branch (:457-471); no read on open",
+   "files": [
+    "packages/ui/src/screens/Library.tsx:144",
+    "packages/ui/src/screens/Library.tsx:457",
+    "apps/library-service/src/routes/jobs.ts:26"
+   ],
+   "mendSketch": "On opening (and on stream reconnect) the Library reads the running transcriptions from the service and seeds the jobs list. Same service read as point 2.",
+   "dependsOn": [
+    "FR-852 point 2"
+   ]
+  },
+  {
+   "id": "FR-852 point 6",
+   "title": "Tall empty band between header and content on Library and Transcript screens",
+   "unbuilt": "the whole point (same as FR-847 point 7)",
+   "harm": "About half the window empty after a restart with the project locked; a person may think the screen failed to load. No data harm.",
+   "likelihood": "sometimes: in certain states (locked after restart, refused drop, a run on the Transcript screen)",
+   "process": "LIGHTER: layout",
+   "needsOwner": "none",
+   "size": "S: packages/ui/src/components/library.css (grid of .ao-library) and the Transcript screen's CSS; a layout check in the rehearsal harness",
+   "buildNow": "yes, once the cause is found; it was seen in the rehearsal harness, not only on a Mac",
+   "codeCheck": "still unexplained: .ao-library is a grid with rows 'auto 1fr' and min-height 100vh (library.css:166-171); an extra child element placed into the 1fr row would give such a band, not proved",
+   "files": [
+    "packages/ui/src/components/library.css:166"
+   ],
+   "mendSketch": "Find which element takes the 1fr row in those states (likely an extra grid child such as the locked box) and place it inside the main area. Check with the harness screenshots."
+  },
+  {
+   "id": "FR-860",
+   "title": "Profile capture with 'Include comments' into an unencrypted project is allowed by the form, then refused",
+   "unbuilt": "the whole entry",
+   "harm": "The person sets up and starts a capture that the project's rules then refuse, reading two refusal lines after the fact; time lost, no data harm.",
+   "likelihood": "sometimes: an unencrypted project whose rules pseudonymize names, with comments ticked",
+   "process": "LIGHTER: the form mirrors the policy engine's existing decision; the decision itself is not changed",
+   "needsOwner": "new words on a screen (the form saying why comments cannot be included), or a decision to silently not offer the choice",
+   "size": "S to M: packages/ui/src/screens/Capture.tsx about :1345 (needs the project's encryption and pseudonymize rule at hand); UI test",
+   "buildNow": "no: needs the owner's wording or decision",
+   "codeCheck": "still as described: Capture.tsx:1345-1350 offers 'Include comments' with no check of encryption or the pseudonym rule; refusal text in packages/shared/src/api/governance.ts:80",
+   "files": [
+    "packages/ui/src/screens/Capture.tsx:1346",
+    "packages/shared/src/api/governance.ts:80"
+   ],
+   "mendSketch": "When the project is not encrypted and its rules pseudonymize names, turn the comments box off with a line saying why. Wording from the owner."
+  },
+  {
+   "id": "FR-861",
+   "title": "A video captured with the browser extension shows 'Conflict' and 'Needs review'",
+   "unbuilt": "the whole entry (not even its cause)",
+   "harm": "A person may distrust a correct capture or spend time in the review queue; may come only from the made-up test data.",
+   "likelihood": "rare to unknown: seen only with a made-up page and a stand-in downloader",
+   "process": "LIGHTER if a mend is needed (verification display)",
+   "needsOwner": "something only the owner's hands-on check can show: card T5 with a real video page",
+   "size": "unknown until the cause is seen; likely S in the capture verification (packages/library/src/capture/browser-capture.ts) or none",
+   "buildNow": "no: the entry waits for card T5 with a real page",
+   "codeCheck": "nothing to compare: the badge comes from verification status 'conflict' (packages/ui/src/components/VerificationBadge.tsx:27); cause not traced",
+   "files": [
+    "packages/ui/src/components/VerificationBadge.tsx:27",
+    "packages/ui/src/components/SourceTable.tsx:104"
+   ],
+   "mendSketch": "Look at it with a real page in T5; if the page and downloader disagree on a detail for real pages, align which detail is compared."
+  },
+  {
+   "id": "FR-844 point 1",
+   "title": "The 'Destroy raw data' dialog shows no sign of work while destruction runs",
+   "unbuilt": "the whole point",
+   "harm": "For some seconds the field and buttons go grey with no word; a person may think the app hung and quit it mid-destruction.",
+   "likelihood": "often: every destruction, longer when jobs must stop first",
+   "process": "LIGHTER: screen display only",
+   "needsOwner": "new words on a screen: a word such as 'Destroying…' (the entry says so)",
+   "size": "S: packages/ui/src/components/ReasonDialog.tsx (ConfirmDialog busy) or GovernanceSettings.tsx:1437; UI test",
+   "buildNow": "no: needs the owner's wording",
+   "codeCheck": "still as described: ConfirmDialog (ReasonDialog.tsx:143-165) only disables input and buttons when busy; aria-busy is set, no visible text",
+   "files": [
+    "packages/ui/src/components/ReasonDialog.tsx:156",
+    "packages/ui/src/screens/GovernanceSettings.tsx:1437"
+   ],
+   "mendSketch": "While busy, show a short status line in the dialog. Wording from the owner."
+  },
+  {
+   "id": "FR-844 point 2",
+   "title": "Library header never shows 'Recognising text' or 'Making viewing copies'",
+   "unbuilt": "the whole point",
+   "harm": "A person has no sign that a scan reading or a viewing copy is running, and may close the app or think it failed.",
+   "likelihood": "often: every OCR or viewing-copy job",
+   "process": "LIGHTER: screen display (events carry more fields)",
+   "needsOwner": "new words on a screen: the two labels exist in code but have never been shown; the entry says each needs wording",
+   "size": "S: apps/library-service/src/state.ts:1362-1363 (add done/total) or packages/ui/src/screens/Library.tsx:459; tests",
+   "buildNow": "no: needs the owner to read the labels first",
+   "codeCheck": "still as described: Library.tsx:459 skips events without numeric done/total; OCR/proxy events (state.ts:1362-1363) spread OcrResult/ProxyResult, which have no done/total",
+   "files": [
+    "packages/ui/src/screens/Library.tsx:134",
+    "packages/ui/src/screens/Library.tsx:459",
+    "apps/library-service/src/state.ts:1362",
+    "packages/library/src/import/ocr.ts:25",
+    "packages/library/src/import/proxies.ts:95"
+   ],
+   "mendSketch": "Publish start and end events with done/total for OCR and viewing-copy jobs so the existing labels draw. After the owner reads the labels."
+  },
+  {
+   "id": "FR-844 point 3",
+   "title": "The transcript button reads 'Re-transcribe' also for a first transcription",
+   "unbuilt": "the whole point",
+   "harm": "Wording only: a person with no transcript yet reads 're-'; may hesitate. No data harm.",
+   "likelihood": "often: every source's first transcription",
+   "process": "LIGHTER: screen text",
+   "needsOwner": "new words on a screen: a label such as 'Transcribe' (the entry says it needs wording)",
+   "size": "S: packages/ui/src/screens/TranscriptViewer.tsx about :1005; UI test",
+   "buildNow": "no: needs the owner's wording",
+   "codeCheck": "still as described: TranscriptViewer.tsx:1005 always 'Re-transcribe'",
+   "files": [
+    "packages/ui/src/screens/TranscriptViewer.tsx:1005"
+   ],
+   "mendSketch": "Use another label when versions is empty. Wording from the owner."
+  },
+  {
+   "id": "FR-846",
+   "title": "After a destruction the source's Files list still shows the destroyed file with its size",
+   "unbuilt": "the whole entry",
+   "harm": "A person can take the recording to be still there after destroying it, and doubt the destruction or report wrongly to an ethics board.",
+   "likelihood": "often: every destruction of a raw file",
+   "process": "LIGHTER: screen display (the entry says so)",
+   "needsOwner": "none if the destroyed file is left out (one of the entry's two options, like picturesOf already does); a new word for the owner if it is shown as destroyed",
+   "size": "S: packages/ui/src/screens/SourceDetail.tsx about :733-740; UI test",
+   "buildNow": "yes for leaving it out; no if the owner prefers it shown as destroyed (then wording first)",
+   "codeCheck": "still as described: SourceDetail.tsx:733-740 maps file.assets without filtering status 'destroyed' (picturesOf at :182 does filter)",
+   "files": [
+    "packages/ui/src/screens/SourceDetail.tsx:737",
+    "packages/ui/src/screens/SourceDetail.tsx:182"
+   ],
+   "mendSketch": "Filter assets with status 'destroyed' out of the Files list (the entry names this option). Showing them as destroyed instead needs a word from the owner."
+  },
+  {
+   "id": "FR-827",
+   "title": "The source's file list shows a file's kind in code words ('page-text', 'ocr-text', 'transcript')",
+   "unbuilt": "the whole entry",
+   "harm": "A person reads code words beside their files; confusing, no data harm.",
+   "likelihood": "often: every source with stored files",
+   "process": "LIGHTER: screen text",
+   "needsOwner": "new words on a screen: a table of readable names for the kinds (the entry says new sentences for the owner)",
+   "size": "S: packages/ui/src/screens/SourceDetail.tsx :737 plus a label table; UI test",
+   "buildNow": "no: needs the owner's wording",
+   "codeCheck": "still as described (now at :737): [a.kind, formatBytes(a.bytes), encrypted].join(' · ')",
+   "files": [
+    "packages/ui/src/screens/SourceDetail.tsx:737"
+   ],
+   "mendSketch": "Map each asset kind to a readable name, falling back to the code word for unknown kinds. Names from the owner."
+  },
+  {
+   "id": "FR-842",
+   "title": "After 'Destroy raw data' a kept transcript cannot be edited; every save is refused",
+   "unbuilt": "the whole entry; also the trap after a refused save ('Back to library' blocked until 'Discard edits')",
+   "harm": "A researcher who destroyed a recording on schedule loses the ability to correct the kept transcript; their typed edits are refused and can only be discarded.",
+   "likelihood": "sometimes: any edit of a machine transcript after its recording is destroyed",
+   "process": "FULL if the edit is allowed (a rule about destroyed data, R92 I4); LIGHTER if only the editing is hidden",
+   "needsOwner": "a decision: D40 (allow the edit, hide editing with a sentence, or leave)",
+   "size": "M: packages/library/src/transcript-segments.ts:388-395, packages/library/src/repo/assets.ts:100-108, packages/ui/src/screens/TranscriptViewer.tsx :815, :868; library and UI tests",
+   "buildNow": "no: depends on open decision D40",
+   "codeCheck": "still as described: transcript-segments.ts:392 inherits base parents (the recording); assets.ts:104-107 throws DestroyedParentError for a destroyed parent; viewer offers Edit text (:868) and Save edits (:815) regardless",
+   "files": [
+    "packages/library/src/transcript-segments.ts:392",
+    "packages/library/src/repo/assets.ts:104",
+    "packages/ui/src/screens/TranscriptViewer.tsx:815",
+    "packages/ui/src/screens/TranscriptViewer.tsx:868"
+   ],
+   "mendSketch": "If D40 allows it: an edited version's parents may name a destroyed recording (or the edited version itself) while new transcriptions, OCR and viewing copies stay refused. If D40 hides editing: turn off the edit buttons when the recording is destroyed, with an owner-read sentence.",
+   "dependsOn": [
+    "D40"
+   ]
+  },
+  {
+   "id": "FR-817",
+   "title": "After a restart the downloads list does not say a run was started by a scheduled check",
+   "unbuilt": "the whole entry (journal records startedBy 'desktop' only)",
+   "harm": "Only a missing line: the list does not say the run came from a scheduled check; the Scheduled checks list still shows it.",
+   "likelihood": "cannot happen today in build 27: scheduled checks are not in build 27 (held on p2s1-join)",
+   "process": "LIGHTER: a journal field for one display line",
+   "needsOwner": "none (the line 'Started by a scheduled check.' was already written for stage 1)",
+   "size": "S: packages/library/src/job-journal.ts:133 and the capture queue display; tests",
+   "buildNow": "no: R827 (9) rules it waits for the next change of the journal's format; also scheduled checks are not in build 27",
+   "codeCheck": "still as described: job-journal.ts:133 startedBy: \"desktop\"; no scheduled-check code in kg-join",
+   "files": [
+    "packages/library/src/job-journal.ts:133"
+   ],
+   "mendSketch": "Add a 'scheduled' value to startedBy when the journal's format next changes and read it back on restart."
+  },
+  {
+   "id": "FR-818",
+   "title": "Scheduled checks' timing core: review findings R2, R4, R5 and m1-m6 not built",
+   "unbuilt": "R2, R4, R5 and the six Minor findings m1-m6 (some answered by Task 3 on the held branch)",
+   "harm": "In the held feature: an early rerun after a clock change, or all later checks stopped until restart if a run never settles. No data loss.",
+   "likelihood": "cannot happen today in build 27: apps/library-service/src/due-core.ts is not in build 27 (held on p2s1-join)",
+   "process": "LIGHTER (the owner's lighter process for this stage, R825)",
+   "needsOwner": "none for the engine mends",
+   "size": "S to M each: apps/library-service/src/due-core.ts (on p2s1-join) and its tests",
+   "buildNow": "no: the code is not in build 27; it lives on the held stage-1 branch",
+   "codeCheck": "cannot be checked in kg-join: no due-core.ts or schedule code there",
+   "files": [],
+   "mendSketch": "On the stage-1 branch: bounded waits for run/read (R5), clock-leap guards (R4), and pin the head comment's rules with tests."
+  },
+  {
+   "id": "FR-819",
+   "title": "One profile written with different capitals gets two schedules and two capture addresses",
+   "unbuilt": "the whole entry",
+   "harm": "The same profile captured by hand twice with different capitals becomes two sources (and, with schedules, is checked twice); duplicates in the library.",
+   "likelihood": "sometimes for captures by hand (capitals as typed by the person); the schedules part cannot happen today in build 27",
+   "process": "FULL: lower-casing changes the stored identity of sources already in libraries (needs its own design, R829)",
+   "needsOwner": "a decision: how existing sources' identities are carried over",
+   "size": "M to L: packages/core/src/capture/platforms.ts:186-229 plus migration of existing canonical addresses; tests",
+   "buildNow": "no: R829 lists it as needing its own design",
+   "codeCheck": "still as described: platforms.ts:188, :208, :221 keep the handle's capitals in canonicalUrl",
+   "files": [
+    "packages/core/src/capture/platforms.ts:188",
+    "packages/core/src/capture/platforms.ts:208",
+    "packages/core/src/capture/platforms.ts:221"
+   ],
+   "mendSketch": "Lower-case handles in canonical addresses for platforms that ignore case, with a designed carry-over for sources already stored. YouTube /channel/ ids versus @handles stay unjoinable."
+  },
+  {
+   "id": "FR-820",
+   "title": "Schedules inside the project: ten review findings not built",
+   "unbuilt": "points 1, 3, 4, 5, 6, 7, 8, 9, 10 (point 2's pausing is built, its result line is not)",
+   "harm": "In the held feature: an edited schedules file accepted with odd fields, a hung or orphaned guard stopping scheduled checks until restart, a wrong 'new' count after a move. None loses or exposes data.",
+   "likelihood": "cannot happen today in build 27: packages/library/src/repo/schedules.ts and the scheduler are not in build 27 (held on p2s1-join)",
+   "process": "LIGHTER (stage 1's process; the entry says none can lose or expose data)",
+   "needsOwner": "point 2 would need a new sentence in the restore result; the rest none",
+   "size": "S each: packages/library/src/repo/schedules.ts, the scheduler in apps/library-service (on p2s1-join); tests",
+   "buildNow": "no: the code is not in build 27; points 7 and 8 are ruled not safe to mend by releasing the guard",
+   "codeCheck": "cannot be checked in kg-join: no schedules code there",
+   "files": [],
+   "mendSketch": "On the stage-1 branch: strict key comparison and canonical-address check in the read (4), missing tests (5), count from the run's own record for a moved run (9)."
+  },
+  {
+   "id": "FR-822",
+   "title": "A scheduled check waiting for the Mac's permission to read a browser sign-in is never given up",
+   "unbuilt": "the design's 7a: give up after a time, sentence S19, and a notice; Stop during listing is built (R837, R844)",
+   "harm": "In the held feature: a check stays 'Checking now' until someone answers the prompt or stops it, and other scheduled checks wait behind it.",
+   "likelihood": "cannot happen today in build 27: scheduled checks are not in build 27; on a Mac, only if it asks after 'Always Allow' (unknown)",
+   "process": "LIGHTER (stage 1's process)",
+   "needsOwner": "new words on a screen (S19 and a notice) and something only the owner's Mac can show (whether the prompt comes at all)",
+   "size": "L: services/media-worker (report 'permission asked'), packages/library/src/capture/download-run.ts, the scheduler; tests in both languages",
+   "buildNow": "no: needs a Mac, the owner's wording, and the scheduled checks are not in build 27",
+   "codeCheck": "download-run.ts is present in build 27 but the scheduled-check waiting is not; nothing in kg-join reports a permission state",
+   "files": [
+    "packages/library/src/capture/download-run.ts"
+   ],
+   "mendSketch": "The worker reports 'permission asked' as its own state; the scheduler gives up after a time and records S19."
+  },
+  {
+   "id": "FR-823",
+   "title": "Two tests (plus FR-834's B1) failed once on a busy machine and pass alone",
+   "unbuilt": "the whole entry: no cause proved for any of the three",
+   "harm": "If the cause is in the product: one refused press of a library move right after a failed move. Otherwise only an unreliable test run.",
+   "likelihood": "rare: seen once each on a shared, busy machine",
+   "process": "LIGHTER for a test-only fix; FULL if the cause is found in the library move code",
+   "needsOwner": "none",
+   "size": "S: apps/library-service/src/move-finish.test.ts:664, packages/ui/src/screens/Library.dismiss.test.tsx:26, packages/library/src/fr834-review-fix.test.ts",
+   "buildNow": "no change yet: the entry (R814) rules each cause be proved first; the investigation can start now",
+   "codeCheck": "still as described: the three tests are present unchanged in name at move-finish.test.ts:664, Library.dismiss.test.tsx:26, fr834-review-fix.test.ts",
+   "files": [
+    "apps/library-service/src/move-finish.test.ts:664",
+    "packages/ui/src/screens/Library.dismiss.test.tsx:26",
+    "packages/library/src/fr834-review-fix.test.ts"
+   ],
+   "mendSketch": "Reproduce under load to tell test timing from a real 404 window; keep a product cause as a test failing on purpose and have it ruled."
+  },
+  {
+   "id": "FR-847 point 1",
+   "title": "Import wizard's refusal says the rules sentence twice",
+   "unbuilt": "the whole point",
+   "harm": "The refusal reads 'The project's rules do not allow this. This project's rules do not allow that. (…)'; clumsy, no data harm.",
+   "likelihood": "sometimes: every policy refusal in the Import wizard",
+   "process": "LIGHTER: screen text composition",
+   "needsOwner": "none if one of the two existing sentences is dropped (no new words); which one to keep is a small choice",
+   "size": "S: packages/ui/src/screens/import/shared.tsx:49-76 (errorText); UI test",
+   "buildNow": "yes",
+   "codeCheck": "still as described: shared.tsx:50 CODE_TEXT POLICY_DENIED plus the service message from errors.ts:120 are both joined at :75",
+   "files": [
+    "packages/ui/src/screens/import/shared.tsx:50",
+    "packages/ui/src/screens/import/shared.tsx:75",
+    "apps/library-service/src/errors.ts:120"
+   ],
+   "mendSketch": "For POLICY_DENIED, show the service's sentence and reason without the lead (or the lead without the message)."
+  },
+  {
+   "id": "FR-847 point 3",
+   "title": "The browser extension's refusal does not name the missing legal basis",
+   "unbuilt": "the whole point",
+   "harm": "The person reads only 'This project's rules do not allow that.' and does not know to record a legal basis for web captures.",
+   "likelihood": "sometimes: captures from the extension into a project without that legal basis",
+   "process": "LIGHTER: screen text",
+   "needsOwner": "none if the service's existing reason sentence is appended as the Import wizard does; new words if the extension phrases it itself",
+   "size": "S: apps/browser-extension/src/background.ts:99-103; extension test",
+   "buildNow": "yes, if only the existing reason is appended",
+   "codeCheck": "still as described: background.ts errorText returns e.message for an ApiError and ignores e.reason (the pending path at :205 does use the reason)",
+   "files": [
+    "apps/browser-extension/src/background.ts:99",
+    "apps/browser-extension/src/background.ts:205"
+   ],
+   "mendSketch": "For POLICY_DENIED append the service's reason in brackets, as the pending path already does."
+  },
+  {
+   "id": "FR-847 point 4",
+   "title": "A transcription started on the Transcript screen did not appear under Background jobs",
+   "unbuilt": "the whole point; its mechanism is now explained by FR-852 point 5",
+   "harm": "No sign on the Library screen that a transcription runs.",
+   "likelihood": "sometimes: when no progress message arrives while the Library screen is open",
+   "process": "LIGHTER",
+   "needsOwner": "none",
+   "size": "M: same as FR-852 point 5",
+   "buildNow": "yes, as part of FR-852 points 2 and 5",
+   "codeCheck": "still as described: Library.tsx jobs list fed only by job.progress events (:457-471)",
+   "files": [
+    "packages/ui/src/screens/Library.tsx:457"
+   ],
+   "mendSketch": "Same mend as FR-852 point 5.",
+   "dependsOn": [
+    "FR-852 point 5"
+   ]
+  },
+  {
+   "id": "FR-847 point 5",
+   "title": "After a destruction that stopped a transcription nothing says so; no link to the Transcript screen",
+   "unbuilt": "the whole point",
+   "harm": "The person does not learn their transcription was stopped and may think it is still coming.",
+   "likelihood": "rare to sometimes: destroying a recording while its transcription runs",
+   "process": "LIGHTER: screen display",
+   "needsOwner": "new words on a screen: a sentence that the transcription was stopped, and a link label",
+   "size": "S to M: packages/ui/src/screens/SourceDetail.tsx; UI test",
+   "buildNow": "no: needs the owner's wording; belongs with FR-838",
+   "codeCheck": "still as described: SourceDetail shows no stopped-job note after destruction (no code for it found)",
+   "files": [
+    "packages/ui/src/screens/SourceDetail.tsx"
+   ],
+   "mendSketch": "After a destruction that ended a transcription, show a line saying so with a link to the Transcript screen. Wording from the owner.",
+   "dependsOn": [
+    "FR-838"
+   ]
+  },
+  {
+   "id": "FR-847 point 6",
+   "title": "Destruction certificate shows its time as an ISO stamp and its heading is the file name",
+   "unbuilt": "the whole point",
+   "harm": "A researcher reads '2026-12-08T02:06:47.646Z' in UTC and a file name as heading; hard to read and the time may be misread by hours.",
+   "likelihood": "often: every certificate shown",
+   "process": "LIGHTER: screen display (the certificate file itself is not changed)",
+   "needsOwner": "new words on a screen: the heading wording and the date format",
+   "size": "S: packages/shared/src/api/destruction.ts:178, packages/ui/src/screens/GovernanceSettings.tsx:1575; tests",
+   "buildNow": "no: needs the owner's wording and date format",
+   "codeCheck": "still as described: destruction.ts:178 puts c.at raw into 'destroyed on …'; GovernanceSettings.tsx:1575 heading is the certificate label plus fileName(certificateFile)",
+   "files": [
+    "packages/shared/src/api/destruction.ts:178",
+    "packages/ui/src/screens/GovernanceSettings.tsx:1575"
+   ],
+   "mendSketch": "Format c.at as a local date and time and give the heading a readable title. Wording and format from the owner."
+  },
+  {
+   "id": "FR-847 point 7",
+   "title": "Tall empty band between the Library header and content in some states",
+   "unbuilt": "the whole point (same as FR-852 point 6)",
+   "harm": "Layout only; a person may think the screen is broken.",
+   "likelihood": "sometimes: after a refused drop, when locked",
+   "process": "LIGHTER",
+   "needsOwner": "none",
+   "size": "S: packages/ui/src/components/library.css:166",
+   "buildNow": "yes, with FR-852 point 6 once the cause is found",
+   "codeCheck": "still unexplained; see FR-852 point 6",
+   "files": [
+    "packages/ui/src/components/library.css:166"
+   ],
+   "mendSketch": "Same as FR-852 point 6.",
+   "dependsOn": [
+    "FR-852 point 6"
+   ]
+  },
+  {
+   "id": "FR-847 point 8",
+   "title": "A dropped recording always lands as 'Stored; it needs review' with a 'Needs review' badge",
+   "unbuilt": "the whole point; cause not traced",
+   "harm": "Every plain recording goes to the review queue with an odd note; the person spends time reviewing nothing.",
+   "likelihood": "often: every dropped recording",
+   "process": "LIGHTER: which items go to review is not a policy engine decision; nothing is stored differently",
+   "needsOwner": "a decision: whether a plain recording (no bibliographic details to confirm) should skip the review queue",
+   "size": "S to M: packages/library/src/import/common.ts:140-146 (reviewFor) and the recording's resolution; tests",
+   "buildNow": "no: needs the owner's decision, and the cause (low confidence or verification 'needs-review') is not yet traced",
+   "codeCheck": "still as described in effect: reviewFor (common.ts:145) sends to review on confidence < threshold or verification needs-review, with ITEM_REASONS.review 'Some details could not be confirmed…' (:57)",
+   "files": [
+    "packages/library/src/import/common.ts:57",
+    "packages/library/src/import/common.ts:145"
+   ],
+   "mendSketch": "Trace why a recording's resolution is low-confidence; if the owner agrees, give plain media files a resolution that is not sent to review."
+  },
+  {
+   "id": "FR-857",
+   "title": "The overwrite's open still follows a link swapped in for a folder in the middle of the path, on the Mac",
+   "unbuilt": "All of it: the open does not use macOS O_NOFOLLOW_ANY (0x20000000), and callers' paths are not made real first.",
+   "harm": "If another program of the same user swaps a middle folder for a link at the exact moment, an overwrite could zero a same-named file of the person outside the work folder.",
+   "likelihood": "only with another program interfering (a same-user program must swap a folder within one call)",
+   "process": "FULL: it is the overwrite code a destruction itself uses (how files are overwritten).",
+   "needsOwner": "something only the owner's Mac can show (the entry waits for a unit-test run on a Mac); no screen words",
+   "size": "M: packages/library/src/fs/shred.ts (OVERWRITE_FLAGS, openChecked) plus making each caller's path real (destroy-jobs.ts, retention/destroy callers, index/rebuild.ts); tests must run on macOS.",
+   "buildNow": "no: the entry rules it is built only once a unit-test run on a Mac exists, and none does.",
+   "codeCheck": "still as described: shred.ts:30 OVERWRITE_FLAGS = O_RDWR | O_NOFOLLOW | O_NONBLOCK; no O_NOFOLLOW_ANY anywhere; the module comment (:15-21) names the middle-folder gap.",
+   "files": [
+    "packages/library/src/fs/shred.ts:30",
+    "packages/library/src/fs/shred.ts:72-89"
+   ],
+   "dependsOn": [
+    "a unit-test run on a Mac"
+   ],
+   "mendSketch": "On darwin add 0x20000000 to the overwrite open's flags, after making every caller pass a realpath'd path; Linux and Windows keep today's flags. The entry names this option itself."
+  },
+  {
+   "id": "FR-858",
+   "title": "Node's recursive removals of work folders follow a folder swapped for a link in the middle of the path",
+   "unbuilt": "All of it, plus R920's L-3 (a folder renamed away and back around a walk's re-check), which is accepted and only named in the shred.ts module comment.",
+   "harm": "A same-user program swapping a sub-folder during a recursive removal could get a person's same-named files removed (removal only, never zeroing).",
+   "likelihood": "only with another program interfering (a same-user program renaming within one step of the walk)",
+   "process": "FULL: it changes how files are removed, including shredPath used by a destruction.",
+   "needsOwner": "none (no screen words); a decision only if the design's own rmdir walk is to be built after all",
+   "size": "L: shred.ts plus about 25 removal sites (run.ts, link-capture.ts, worker-client.ts, tmp-registry.ts, mutate.ts, txn.ts, browser-capture.ts, scan.ts, ocr.ts, proxies.ts, transcript-segments.ts, zotero-web.ts, sqlite-copy.ts, restore.ts, projects.ts, destroy-jobs.ts); a shared walk with tests per site.",
+   "buildNow": "no: Node 22 has no unlinkat, so it cannot be closed there, and the entry says the design's own rmdir walk is not built now.",
+   "codeCheck": "still as described, with line numbers moved: shred.ts:142 (not :58) fsp.rm recursive; import/bulk/run.ts :1016 :1053 :3443 (not :1014 :1050 :3391); removeStaleEntry is in destroy-jobs.ts:314-317, not repo/repo.ts:316 (repo.ts:599 calls it); the other named sites are at the named lines. The L-3 note is in shred.ts:18-21.",
+   "files": [
+    "packages/library/src/fs/shred.ts:142",
+    "packages/library/src/destroy-jobs.ts:316",
+    "packages/library/src/tmp-registry.ts:37",
+    "packages/library/src/tmp-registry.ts:57",
+    "packages/library/src/worker-client.ts:708",
+    "packages/library/src/worker-client.ts:867",
+    "packages/library/src/import/bulk/run.ts:1016",
+    "packages/library/src/import/bulk/run.ts:1053",
+    "packages/library/src/import/bulk/run.ts:3443"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Replace each recursive fsp.rm with one shared walk that removes child by child and checks each folder's identity before every step (the design's rmdir walk). Full closure needs openat/unlinkat, which Node lacks."
+  },
+  {
+   "id": "FR-828 point 1 (what stays listed)",
+   "title": "A job a lock cut whose worker never confirms it stopped runs again only at the next start",
+   "unbuilt": "When the worker never says the job ended, the work folder's name stays held (heldTemp) for the life of the process; the job is not re-offered at unlock, only after a restart. The 2-second-bound case itself is built (R857 point 5, reofferIfFree).",
+   "harm": "After a lock and an unlock the transcription does not run again although the screen says it runs again when the project is unlocked; it waits for the next start of the app.",
+   "likelihood": "rare: the media worker must hang or vanish without answering the cancel",
+   "process": "FULL: it is how a lock stops a job and when its held place is freed.",
+   "needsOwner": "none for an engine mend; a decision on whether a held place may ever be released without the worker's confirmation",
+   "size": "M: worker-client.ts (tail, reofferIfFree), tmp-registry.ts (releasePlace); tests with a stand-in worker that never answers.",
+   "buildNow": "no: no safe engine mend is known without a ruling; releasing the name while the worker may still write would let its late write land in the library.",
+   "codeCheck": "still as described: worker-client.ts:564-566 refuses a run while heldTemp holds the name; the tail (:968-1000) keeps it held when the worker is gone or never answers.",
+   "files": [
+    "packages/library/src/worker-client.ts:564-566",
+    "packages/library/src/worker-client.ts:968-1000",
+    "packages/library/src/tmp-registry.ts:34-63"
+   ],
+   "dependsOn": [],
+   "mendSketch": "When the worker is restarted (a new worker process, so the old job cannot write), release the held names and re-offer the project's pending jobs. The entry names no option."
+  },
+  {
+   "id": "FR-828 point 2",
+   "title": "A link capture's own transcription step cut by a lock says the transcript could not be stored",
+   "unbuilt": "All of it: the lock's refusal (ProjectLockedError) is not told apart in the capture's transcribe step, and the job is not kept.",
+   "harm": "The person reads that the transcript could not be stored, which is not the reason, and the transcription is not run again after unlocking.",
+   "likelihood": "rare: the project must be locked during a capture's transcription",
+   "process": "LIGHTER for the wording alone (what a screen shows); keeping the job for a rerun would be FULL (how a lock stops work).",
+   "needsOwner": "new or changed words on a screen: a note for a capture whose transcription a lock cut",
+   "size": "S: packages/library/src/capture/link-capture.ts transcribe() (:443-454) and a test in link-capture-locked.test.ts.",
+   "buildNow": "no: it needs the owner's sentence.",
+   "codeCheck": "still as described: link-capture.ts:452 returns \"The source was saved, but the transcript could not be stored.\" for any other error, and cancelForLock throws ProjectLockedError (worker-client.ts:956-958).",
+   "files": [
+    "packages/library/src/capture/link-capture.ts:443-454",
+    "packages/library/src/worker-client.ts:956-958"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Catch ProjectLockedError in transcribe() and return a lock note the owner has read. Optionally keep the job (R142) so it runs at the unlock."
+  },
+  {
+   "id": "FR-828 point 3",
+   "title": "A work folder that cannot be removed at the lock is left without a note",
+   "unbuilt": "All of it: holdPlace swallows a failed removal silently.",
+   "harm": "Plain parts of an encrypted project's working copy could stay readable after the lock until the place is released or the next sweep, and nobody is told.",
+   "likelihood": "rare: the entry calls it theoretical on a Mac (it needs a read-only subfolder the worker made)",
+   "process": "FULL: it is the lock's removal of a plain working copy.",
+   "needsOwner": "new or changed words on a screen if a note is shown; none if the mend only retries the removal",
+   "size": "S: packages/library/src/tmp-registry.ts holdPlace (:34-46) plus a test.",
+   "buildNow": "no if the mend is a note (needs the owner's words); an engine-only retry (make writable and remove again) could be built.",
+   "codeCheck": "still as described: tmp-registry.ts:36-40 catches the rmSync failure with only a comment about Windows.",
+   "files": [
+    "packages/library/src/tmp-registry.ts:34-46"
+   ],
+   "dependsOn": [],
+   "mendSketch": "On a failed removal, chmod the folder tree writable and try once more; if it still fails, record it for the next sweep and tell the person in owner-approved words."
+  },
+  {
+   "id": "FR-828 point 4",
+   "title": "Inside the media worker one audio decode or one model load is not interrupted by a cancel",
+   "unbuilt": "All of it: cancels are checked only between steps.",
+   "harm": "For a few seconds after a lock the worker keeps the decoded audio in memory and works on; the lock's removal of the folder is not delayed by it.",
+   "likelihood": "sometimes: any lock during a long decode or a model load",
+   "process": "FULL: it is how a lock stops work.",
+   "needsOwner": "none",
+   "size": "L: services/media-worker/ao_worker/transcribe.py and jobs.py (each transcription in its own killable process), plus worker tests.",
+   "buildNow": "yes, nothing blocks it, but it is large for a seconds-long gap.",
+   "codeCheck": "still as described: transcribe.py calls ctx.check_cancelled() before and after decode_audio (:195-201) and the WhisperModel load (:120-129) runs in-process, not interruptible.",
+   "files": [
+    "services/media-worker/ao_worker/transcribe.py:120-129",
+    "services/media-worker/ao_worker/transcribe.py:185-206",
+    "services/media-worker/ao_worker/jobs.py"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Run each transcription in a child process of its own that a cancel kills (as the worker already does for ffmpeg and OCR children). The entry names this option."
+  },
+  {
+   "id": "FR-828 R866",
+   "title": "A library moved while a work folder's name is held leaves a stray folder; a released name re-offers once per job",
+   "unbuilt": "Both leftovers: the old stray folder with its empty placeholder in the old place's .tmp, and re-offering once per released job instead of once per project.",
+   "harm": "An empty stray folder stays at the library's old place (nothing of the project in it); a harmless repeated offer of pending jobs.",
+   "likelihood": "rare: a move during a lock-cut job whose worker has not confirmed",
+   "process": "FULL: both sit in the lock's held-place and re-offer code (how a lock stops work and how files are removed).",
+   "needsOwner": "none",
+   "size": "S: worker-client.ts reofferIfFree (:390-399), tmp-registry.ts releasePlace; move.ts for the stray folder; tests.",
+   "buildNow": "yes: no owner, no decision; the entry calls both harmless, so low priority.",
+   "codeCheck": "still as described: reofferIfFree is called per job (worker-client.ts:585-587, :575-576) with no per-project coalescing; releasePlace (tmp-registry.ts:53-63) acts on the path as held.",
+   "files": [
+    "packages/library/src/worker-client.ts:390-399",
+    "packages/library/src/worker-client.ts:585-587",
+    "packages/library/src/tmp-registry.ts:53-63"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Coalesce re-offers per project in a microtask; after a move, let the next sweep of the old place remove a placeholder-only folder."
+  },
+  {
+   "id": "FR-828 R872",
+   "title": "A lock-cut job whose send the worker never answers keeps its small key-less tail for the process's life",
+   "unbuilt": "All of it.",
+   "harm": "Nothing of the project is held (no key, no content); only a pending promise and a held name stay until the app ends.",
+   "likelihood": "rare: the worker must accept the send and never answer",
+   "process": "FULL: it is the lock's tail of a cut job.",
+   "needsOwner": "none",
+   "size": "S: worker-client.ts tail (:968-1000) plus a test.",
+   "buildNow": "yes, but the entry notes nothing of the project is held, so it is low value.",
+   "codeCheck": "still as described: the tail awaits `posting` with no bound (worker-client.ts:976-983) and is not cut by a close (R869).",
+   "files": [
+    "packages/library/src/worker-client.ts:968-1000"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Bound the wait for the send's answer with a long time-out, after which the tail gives up and keeps the name held."
+  },
+  {
+   "id": "FR-828 R882",
+   "title": "A lock removes a cut job's working copy by unlinking it, not overwriting it",
+   "unbuilt": "All of it: the lock's synchronous removal unlinks the decrypted copy and plain results without overwriting.",
+   "harm": "The decrypted copy of an encrypted project's recording, image or PDF is unlinked, not overwritten, at a lock; if the file is destroyed afterwards, that copy's bytes were never zeroed.",
+   "likelihood": "sometimes: any lock during a worker job of an encrypted project",
+   "process": "FULL: how a plain copy of an encrypted project is removed at a lock.",
+   "needsOwner": "none",
+   "size": "M: tmp-registry.ts holdPlace (rename aside synchronously, as setAsideAndHold does) and worker-client.ts (overwrite the aside folder in the background, after the job ended); tests in fr825-worker-lock.test.ts.",
+   "buildNow": "yes: no owner words and no open decision; the lock must still answer within its bound, so the overwrite runs after.",
+   "codeCheck": "still as described: holdPlace (tmp-registry.ts:34-46) calls rmSync recursive, with no overwrite.",
+   "files": [
+    "packages/library/src/tmp-registry.ts:34-46",
+    "packages/library/src/worker-client.ts:682-687"
+   ],
+   "dependsOn": [],
+   "mendSketch": "At the lock, rename the folder aside synchronously and hold the place (as setAsideAndHold does for a destruction), then overwrite and remove the aside folder once the job has ended; the sweep already overwrites set-aside names."
+  },
+  {
+   "id": "FR-830 point 1",
+   "title": "On an IPv6-only network with its own NAT64 prefix, a private IPv4 address passes the address rule",
+   "unbuilt": "All of it: neither rule learns the local NAT64 prefix (RFC 7050).",
+   "harm": "A page could make the in-app browser reach a private address on the person's network through the network's NAT64 gateway.",
+   "likelihood": "rare: only on an IPv6-only network whose DNS64 uses its own prefix (enterprise networks)",
+   "process": "LIGHTER: the address rule is not data loss, encryption, the lock, the audit log or the policy engine.",
+   "needsOwner": "none",
+   "size": "M: apps/desktop/src-tauri/src/library_window.rs address_allowed (:561-605) and, when merged, the proxy's page-fetch/address.ts; tests with a stub resolver.",
+   "buildNow": "yes for the shell's rule (in build 27); the proxy's half lives on the held branch p2s3-t3-address-proxy, not in build 27.",
+   "codeCheck": "still as described: library_window.rs:561-605 knows only 64:ff9b::/96 and 64:ff9b:1::/48; no ipv4only.arpa lookup. The page proxy (page-fetch/proxy.ts, address.ts) is NOT in build 27: it is on held branch p2s3-t3-address-proxy (cdb8009), where address.ts:108,124 is the same.",
+   "files": [
+    "apps/desktop/src-tauri/src/library_window.rs:561-605"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Resolve ipv4only.arpa once per network change to learn the local NAT64 prefix and apply the IPv4 rule to the embedded address. The entry names this option."
+  },
+  {
+   "id": "FR-830 point 2",
+   "title": "The page proxy has no cap on the number of client connections",
+   "unbuilt": "All of it.",
+   "harm": "Only local processes can reach the port; 2,000 slow clients cost about 17 MB and end at close. No data at stake.",
+   "likelihood": "cannot happen today: the page proxy is not in build 27 (held branch); even then only with another program interfering",
+   "process": "LIGHTER",
+   "needsOwner": "none",
+   "size": "S: page-fetch/proxy.ts (server.maxConnections) plus a test.",
+   "buildNow": "no: the proxy is on held branch p2s3-t3-address-proxy, not in build 27; the mend goes with that branch.",
+   "codeCheck": "not in build 27; on the held branch proxy.ts sets no maxConnections.",
+   "files": [],
+   "dependsOn": [
+    "the held branch p2s3-t3-address-proxy being taken up"
+   ],
+   "mendSketch": "Set server.maxConnections to a fixed bound."
+  },
+  {
+   "id": "FR-830 point 3",
+   "title": "On plain http the page proxy keeps Node's 16 KB header limit, so large-header sites answer 502",
+   "unbuilt": "All of it.",
+   "harm": "A part of a plain-http page with headers over 16 KB is missing from the capture.",
+   "likelihood": "cannot happen today: the proxy is not in build 27; rare once it ships (plain http with very large headers)",
+   "process": "LIGHTER",
+   "needsOwner": "none",
+   "size": "S: page-fetch/proxy.ts (maxHeaderSize on the server and the outbound request) plus a test.",
+   "buildNow": "no: the proxy is on the held branch, not in build 27.",
+   "codeCheck": "not in build 27; on the held branch no maxHeaderSize is set.",
+   "files": [],
+   "dependsOn": [
+    "the held branch p2s3-t3-address-proxy being taken up"
+   ],
+   "mendSketch": "Raise maxHeaderSize for both the proxy's server and its outbound requests to a bounded larger value."
+  },
+  {
+   "id": "FR-830 R865",
+   "title": "Three proxy edge cases: stray bytes after a complete answer, uncounted bytes of parser-refused requests, percent-encoded CONNECT key",
+   "unbuilt": "All three.",
+   "harm": "A HEAD or 204 answer with a body is lost whole; up to 16 KB per connection from a local process go uncounted; a CONNECT authority with %2e is recorded under another key (Chrome never sends one).",
+   "likelihood": "cannot happen today: the proxy is not in build 27; afterwards rare",
+   "process": "LIGHTER",
+   "needsOwner": "none",
+   "size": "S each, page-fetch/proxy.ts with tests.",
+   "buildNow": "no: the proxy is on the held branch, not in build 27.",
+   "codeCheck": "not in build 27; isMainRefused exists only on held branch p2s3-t3-address-proxy (proxy.ts:39, :709).",
+   "files": [],
+   "dependsOn": [
+    "the held branch p2s3-t3-address-proxy being taken up"
+   ],
+   "mendSketch": "Pass a complete answer on and drop stray bytes; count bytes in clientError; decode the CONNECT authority before recording it."
+  },
+  {
+   "id": "FR-830 R872",
+   "title": "A request with Connection: close followed by more bytes gets the proxy's fixed 403 while its lookup is pending",
+   "unbuilt": "All of it.",
+   "harm": "That request is refused with 403 instead of being answered; no private address is reached; a browser never sends such bytes.",
+   "likelihood": "cannot happen today: the proxy is not in build 27; afterwards only with another program interfering",
+   "process": "LIGHTER",
+   "needsOwner": "none",
+   "size": "S: page-fetch/proxy.ts clientError handler plus a test.",
+   "buildNow": "no: the proxy is on the held branch, not in build 27.",
+   "codeCheck": "not in build 27; on the held branch proxy.ts:467-472 writes REASON_403 whenever the socket is writable, pending response or not.",
+   "files": [],
+   "dependsOn": [
+    "the held branch p2s3-t3-address-proxy being taken up"
+   ],
+   "mendSketch": "In clientError, write the 403 only when no response is pending; otherwise only end the connection. The entry names this."
+  },
+  {
+   "id": "FR-835",
+   "title": "A search that arrives while a rebuilt index is swapped in fails once with an error",
+   "unbuilt": "All of it.",
+   "harm": "The source list or search shows an error once; nothing is lost.",
+   "likelihood": "rare: a person must search within the few milliseconds of a swap",
+   "process": "LIGHTER: what a screen shows; no index content changes.",
+   "needsOwner": "none: the route answers with the existing during-rebuild state, so only when existing words show changes",
+   "size": "S: apps/library-service/src/routes/sources.ts (:183-205) plus a route test.",
+   "buildNow": "yes",
+   "codeCheck": "still as described: rebuild.ts:342 handle.close() then :356 handle.reopen(); sources.ts:183-185 calls search(s.index.db, ...) unguarded. One correction: findIndexState (state.ts:2005-2010) answers \"needs-rebuild\", not \"rebuilding\", when the connection is not open, so the mend must check s.index.isOpen or s.indexRebuild itself.",
+   "files": [
+    "packages/library/src/index/rebuild.ts:342-356",
+    "apps/library-service/src/routes/sources.ts:183-205",
+    "apps/library-service/src/state.ts:2005-2010"
+   ],
+   "dependsOn": [],
+   "mendSketch": "In the route, when s.index is not open (or search throws the not-open error during a swap), answer as during a rebuild (index status rebuilding, or one short retry after reopen)."
+  },
+  {
+   "id": "FR-838 point 1",
+   "title": "An OCR or viewing-copy record a destruction cut runs again at next start and shows as failed",
+   "unbuilt": "For OCR and viewing copies: resumePending does not end silently a record whose input is a destroyed file. The transcription case is mended (FR-834, R894).",
+   "harm": "A failed job is shown for a file the person deliberately destroyed.",
+   "likelihood": "rare: the app must close, or the job journal fail to write, between a destruction's success and the note ending the job",
+   "process": "LIGHTER: the entry says so; it changes only a job record's ending.",
+   "needsOwner": "none",
+   "size": "S: packages/library/src/worker-client.ts resumePending (:495-521) and storedInput/assetOf (:1103-1126); a test with a destroyed input.",
+   "buildNow": "yes",
+   "codeCheck": "still as described: storedInput returns undefined for a destroyed asset (assetOf :1108) and resumePending then records it failed INPUT_NOT_FOUND (:513-520); a path-only record is sent and fails.",
+   "files": [
+    "packages/library/src/worker-client.ts:495-521",
+    "packages/library/src/worker-client.ts:1103-1126"
+   ],
+   "dependsOn": [],
+   "mendSketch": "In resumePending, when the record's input asset is destroyed, end it as cancelled (cancelPendingJob) instead of failed, telling nothing."
+  },
+  {
+   "id": "FR-838 point 2",
+   "title": "A capture whose own step a destruction refuses says the media helper is not running",
+   "unbuilt": "All of it.",
+   "harm": "The person reads a false reason (the media helper not running) for a capture of a file they had just destroyed.",
+   "likelihood": "rare: a just-captured file must be destroyed during its own capture",
+   "process": "LIGHTER: wording on a screen.",
+   "needsOwner": "new or changed words on a screen: a reason for a capture step refused or ended by a destruction",
+   "size": "S: packages/library/src/capture/link-capture.ts (:525, :448), profile-capture.ts (:1013, :520), capture/errors.ts; tests.",
+   "buildNow": "no: it needs the owner's sentence.",
+   "codeCheck": "still as described: DestructionInProgressError extends WorkerUnavailableError (worker-client.ts:182), so link-capture.ts:525 maps it to WORKER_UNAVAILABLE and profile-capture.ts:1013 likewise.",
+   "files": [
+    "packages/library/src/worker-client.ts:182",
+    "packages/library/src/capture/link-capture.ts:448",
+    "packages/library/src/capture/link-capture.ts:525",
+    "packages/library/src/capture/profile-capture.ts:1013"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Test for DestructionInProgressError before WorkerUnavailableError in both captures and answer with a new owner-approved reason."
+  },
+  {
+   "id": "FR-838 point 3",
+   "title": "A transcription ended by a rerun because its recording is destroyed leaves its index jobs row queued",
+   "unbuilt": "All of it.",
+   "harm": "That transcription can be counted once more among a locked project's waiting jobs until the next unlock.",
+   "likelihood": "rare",
+   "process": "LIGHTER: engine bookkeeping of a count; no files.",
+   "needsOwner": "none",
+   "size": "S: packages/library/src/transcription-jobs.ts:107 (pass the index) plus a test.",
+   "buildNow": "yes (the entry says mend if wanted)",
+   "codeCheck": "still as described: transcription-jobs.ts:107 calls cancelPendingJob(repo, rec.projectId, rec.id) without the index; the jobs row is read at worker-client.ts:460.",
+   "files": [
+    "packages/library/src/transcription-jobs.ts:107",
+    "packages/library/src/worker-client.ts:1233"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Pass the index to cancelPendingJob from transcriptionRerun. The entry names this."
+  },
+  {
+   "id": "FR-841",
+   "title": "When the project export gets a door, it must not overlap a destruction",
+   "unbuilt": "All of it: no hold or cancel against a destruction, and the check copy is not registered with FR-834's registry.",
+   "harm": "Today none, as no person can start the export; with a door, a destroyed file could stay in an export package outside the certificate, or be exported partly zeroed.",
+   "likelihood": "cannot happen today: exportProjectOpenFormats has no caller in any app",
+   "process": "FULL: a destruction's reach and a decrypted copy.",
+   "needsOwner": "new or changed words on a screen (the export's door, and the sentence when a destruction ends an export)",
+   "size": "M: packages/library/src/export/project-export.ts (:431, :583) with destroy-jobs.ts registration, plus the door's route and screen.",
+   "buildNow": "no: there is no door, and the door needs the owner's words.",
+   "codeCheck": "still as described: exportProjectOpenFormats (project-export.ts:431) is only re-exported in packages/library/src/index.ts:329, no caller; the check copy is under worker-export-<id> (:583) and not registered.",
+   "files": [
+    "packages/library/src/export/project-export.ts:431",
+    "packages/library/src/export/project-export.ts:583"
+   ],
+   "dependsOn": [
+    "the export's door"
+   ],
+   "mendSketch": "With the door, take the project's maintenance hold for the export (or register it so a destruction ends it with a sentence) and register the check copy with the destruction registry."
+  },
+  {
+   "id": "FR-832 (test gaps)",
+   "title": "Three destruction tests missing: stale attempt rewrote nothing, audit entry values, proxies dropped",
+   "unbuilt": "The several-sources test does not prove a stale attempt rewrote nothing; the destruction's audit entry is not pinned value by value; no test holds that a destruction drops its files' pending viewing proxies.",
+   "harm": "None directly; a later change could break these rules unnoticed.",
+   "likelihood": "cannot happen today as a fault; it is a test gap",
+   "process": "LIGHTER: tests only, no product code.",
+   "needsOwner": "none",
+   "size": "S: tests in packages/library/src/retention-plan-stale.test.ts and retention.test.ts.",
+   "buildNow": "yes",
+   "codeCheck": "not checked test by test; the plan-in-change code (retention.ts destroyRawLocked, repo/destroy.ts) is in build 27.",
+   "files": [
+    "packages/library/src/retention.ts",
+    "packages/library/src/repo/destroy.ts"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Add the three assertions to the existing destruction tests."
+  },
+  {
+   "id": "FR-832 (OCR failure list)",
+   "title": "A failed OCR entry for an original an earlier build destroyed stays in the OCR failures list",
+   "unbuilt": "All of it.",
+   "harm": "The person sees a failed OCR for a file they destroyed, until they press Retry.",
+   "likelihood": "rare: only for a failure recorded before an earlier build's destruction",
+   "process": "LIGHTER: what a screen lists.",
+   "needsOwner": "none: it only stops existing words showing for a destroyed file",
+   "size": "S: packages/library/src/import/ocr.ts failures() (:128-140) plus a test.",
+   "buildNow": "yes",
+   "codeCheck": "still as described: failures() pushes every pendingOcr entry with j.failed, without checking the asset's status.",
+   "files": [
+    "packages/library/src/import/ocr.ts:128-140"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Skip failed entries whose asset is destroyed (and drop them from pendingOcr on the next edit)."
+  },
+  {
+   "id": "FR-833 (busy checkpoint)",
+   "title": "A checkpoint owed while an outside reader holds the index's log is retried only at the next destruction, close or open",
+   "unbuilt": "All of it.",
+   "harm": "In a plain project the destroyed text's words stay in library.sqlite's log until then.",
+   "likelihood": "only with another program interfering (an outside tool reading the index)",
+   "process": "FULL: indexing of a destroyed text.",
+   "needsOwner": "none",
+   "size": "S: packages/library/src/index/db.ts (checkpointTruncateRetrying) with a background retry; a test.",
+   "buildNow": "yes",
+   "codeCheck": "still as described: db.ts:97-104 retries only at open; checkpointTruncate (:108-112) throws when busy.",
+   "files": [
+    "packages/library/src/index/db.ts:97-112"
+   ],
+   "dependsOn": [],
+   "mendSketch": "After a destruction's checkpoint fails busy, keep retrying in the background at a slow interval until it succeeds or the library closes."
+  },
+  {
+   "id": "FR-833 (hard link)",
+   "title": "No guard against a hand-made hard link named like a kept-aside index copy",
+   "unbuilt": "All of it.",
+   "harm": "Shredding such a name would zero the live index it shares its file with (the index would need a rebuild).",
+   "likelihood": "only with another program interfering (or a hand-made link)",
+   "process": "FULL: an overwrite.",
+   "needsOwner": "none",
+   "size": "S: packages/library/src/index/rebuild.ts shredIndexFile (:176-184): check nlink == 1 or compare inode with library.sqlite; a test.",
+   "buildNow": "yes",
+   "codeCheck": "still as described: shredIndexFile checks only isFile or isSymbolicLink, then shredPath.",
+   "files": [
+    "packages/library/src/index/rebuild.ts:176-184"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Refuse to overwrite a file whose link count is above 1; remove only the name instead."
+  },
+  {
+   "id": "FR-833 (Windows)",
+   "title": "On Windows the index a rebuild replaces is not overwritten",
+   "unbuilt": "All of it.",
+   "harm": "On Windows only, old index bytes (possibly with destroyed words) stay in freed blocks.",
+   "likelihood": "cannot happen today on a Mac (the Windows app comes later)",
+   "process": "FULL: overwrite of index data.",
+   "needsOwner": "none",
+   "size": "M: index/rebuild.ts swap; Windows tests.",
+   "buildNow": "no: it waits for the Windows app, as the entry says.",
+   "codeCheck": "not examined on Windows; the entry's reason still holds (no Windows build).",
+   "files": [
+    "packages/library/src/index/rebuild.ts"
+   ],
+   "dependsOn": [
+    "the Windows app"
+   ],
+   "mendSketch": "Before the rename over library.sqlite on Windows, open the old file and overwrite it through the handle."
+  },
+  {
+   "id": "FR-833 (test gaps)",
+   "title": "Index tests missing or slow: open handle after failed rename, close beats stop in one pass, five 10-second tests",
+   "unbuilt": "No test notices a handle on the old index left open after a failed rename; no single-pass test pins that a close wins over a destruction's stop; five older tests each take the 10-second bound.",
+   "harm": "None directly; slower test runs and unpinned rules.",
+   "likelihood": "cannot happen today as a fault; test gaps",
+   "process": "LIGHTER: tests only.",
+   "needsOwner": "none",
+   "size": "S: index rebuild tests.",
+   "buildNow": "yes",
+   "codeCheck": "not checked test by test.",
+   "files": [
+    "packages/library/src/index/rebuild.ts"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Add the two tests; give the five tests a seam that releases the pass without the 10-second wait."
+  },
+  {
+   "id": "FR-833 (WAL truncated)",
+   "title": "The index's write-ahead log is truncated, not overwritten, at a destruction's checkpoint",
+   "unbuilt": "All of it.",
+   "harm": "In a plain project the destroyed text's words can stay in freed disk blocks of the log (never in a file).",
+   "likelihood": "sometimes: at every destruction with derived text in a plain project",
+   "process": "FULL: indexing and overwrite of a destroyed text.",
+   "needsOwner": "none",
+   "size": "M: packages/library/src/index/db.ts and index/rebuild.ts (checkpoint, then overwrite the -wal file before truncation); tests.",
+   "buildNow": "yes, though the certificate already calls the overwrite best effort",
+   "codeCheck": "still as described: checkpointTruncate uses wal_checkpoint(TRUNCATE) (db.ts:108-112).",
+   "files": [
+    "packages/library/src/index/db.ts:108-112"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Checkpoint with FULL or RESTART, overwrite the -wal file's length with zeros while no writer is active, then truncate."
+  },
+  {
+   "id": "FR-834 (link path)",
+   "title": "A job given its file through a symbolic link inside the library is not matched by a destruction",
+   "unbuilt": "All of it.",
+   "harm": "Such a job would not be ended by a destruction of its file.",
+   "likelihood": "cannot happen today: no door builds such a path, as the entry says",
+   "process": "FULL: what a destruction reaches.",
+   "needsOwner": "none",
+   "size": "S: packages/library/src/destroy-jobs.ts enterJob and its matching (realpath the input); a test.",
+   "buildNow": "no: no door can produce such a path, the reason the entry gives.",
+   "codeCheck": "still as described: destroy-jobs.ts matches resolved, not real, paths (enterJob :120; beginDestruction uses resolve(root) :150).",
+   "files": [
+    "packages/library/src/destroy-jobs.ts:120-150"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Match by real path (or by file identity) when registering and matching jobs."
+  },
+  {
+   "id": "FR-834 (S13, S14)",
+   "title": "Two unpinned rules: a set-aside folder's in-memory name never freed; a left job's journal write bound",
+   "unbuilt": "Tests for S13 (activeTemp name never freed, memory only) and S14 (a left job's journal write bounded by within).",
+   "harm": "None today; a hung journal write could hang a destruction if S14's bound were removed unnoticed.",
+   "likelihood": "cannot happen today as a fault; test gaps",
+   "process": "LIGHTER: tests only.",
+   "needsOwner": "none",
+   "size": "S: tests in packages/library/src/fr834-review-fix.test.ts.",
+   "buildNow": "yes",
+   "codeCheck": "the guarded lines are present (endDestruction within(...) destroy-jobs.ts:256-265); the tests are not.",
+   "files": [
+    "packages/library/src/destroy-jobs.ts:250-270"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Add a test that a left job's hung journal write does not hang a destruction past the bound, and one that the aside name is freed."
+  },
+  {
+   "id": "FR-837 (FR-850)",
+   "title": "A later Bulk Import item naming an already-stored work-folder file reads 'no longer present'",
+   "unbuilt": "Of FR-837's listed follow-ups, FR-848, FR-849 and FR-851 are merged into build 27 (merges 1993ed5, 4a42077, 469bb05); FR-850 is not built.",
+   "harm": "A wrong reason for a skipped item ('attached file no longer present' instead of 'same file as another item').",
+   "likelihood": "cannot happen today: no adapter can produce such an item (FR-850's own entry)",
+   "process": "LIGHTER (FR-850's entry says so)",
+   "needsOwner": "none: it only changes which existing reason shows",
+   "size": "S: packages/library/src/import/bulk/run.ts (fileOwners by path before stat) plus a test.",
+   "buildNow": "no: FR-850's entry rules it stays not built until an adapter can produce such an item.",
+   "codeCheck": "run.ts keys fileOwners by real path after stat, per FR-850; not re-checked line by line.",
+   "files": [
+    "packages/library/src/import/bulk/run.ts"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Remember the owners of removed work-folder files by their path before the stat."
+  },
+  {
+   "id": "FR-837 (R892)",
+   "title": "A working folder's overwrite that fails after a destruction's change is ignored; the certificate stands",
+   "unbuilt": "The failure is still swallowed; since FR-837 the sweep overwrites set-aside folders, so the later plain removal is mended, but nothing re-tries before the sweep or tells anyone.",
+   "harm": "A plain working copy of a destroyed file can wait, readable, until the next sweep, while the certificate says it is destroyed.",
+   "likelihood": "rare: the overwrite must fail with an I/O error after the change",
+   "process": "FULL: overwrite and certificate of a destruction.",
+   "needsOwner": "new or changed words on a screen if the person is to be told; none for an engine retry",
+   "size": "S: packages/library/src/destroy-jobs.ts endDestruction (:250-270) plus a test.",
+   "buildNow": "yes for an engine retry; no if a note to the person is wanted.",
+   "codeCheck": "still as described: destroy-jobs.ts:254 destroyAside(j).catch(() => {}).",
+   "files": [
+    "packages/library/src/destroy-jobs.ts:254"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Retry the failed overwrite in the background (the sweep's overwriteEach) and record it for the next sweep."
+  },
+  {
+   "id": "FR-825 point 3 (D38)",
+   "title": "Where an encrypted project's plain working copies lie during a worker job",
+   "unbuilt": "The decision and anything built on it: copies still go to <library>/.tmp/worker-<id>/ for the job's length. The lock mend itself (point 2) is built (merge d1053bb).",
+   "harm": "For a job's length (an hour for a long interview) a decrypted recording and its transcript lie plain in the library's folder, which a sync service may copy away.",
+   "likelihood": "often: every worker job of an encrypted project",
+   "process": "FULL: decrypted copies of an encrypted project.",
+   "needsOwner": "a decision: D38",
+   "size": "M: worker-client.ts (:680-730) and the sweeps; tests.",
+   "buildNow": "no: it waits for the owner's decision D38.",
+   "codeCheck": "still as described: worker-client.ts:681 tmp = <root>/.tmp/worker-<id>; the decrypted input goes to tmp/in (:716-724).",
+   "files": [
+    "packages/library/src/worker-client.ts:680-730"
+   ],
+   "dependsOn": [
+    "D38"
+   ],
+   "mendSketch": "After D38, place the working folder where the owner decides (the library's .tmp or a private folder outside the library) and move the sweeps with it."
+  },
+  {
+   "id": "FR-825 point 4",
+   "title": "Hand the transcript's text over in memory instead of a plain file where possible",
+   "unbuilt": "All of it: the worker still writes results as plain files into out/.",
+   "harm": "A plain transcript of an encrypted project lies in a file for the job's length.",
+   "likelihood": "often: every transcription of an encrypted project",
+   "process": "FULL: plain copies of an encrypted project's content.",
+   "needsOwner": "none",
+   "size": "M: services/media-worker (return text in the job's result) and packages/library/src/worker-client.ts with transcript-store.ts; tests on both sides.",
+   "buildNow": "yes: no screen words; it does not strictly depend on D38, though the input copy stays a file either way.",
+   "codeCheck": "still as described: results are read from the out/ folder (worker-client.ts :726-730 and the finish step).",
+   "files": [
+    "packages/library/src/worker-client.ts:726-800",
+    "services/media-worker/ao_worker/transcribe.py"
+   ],
+   "dependsOn": [],
+   "mendSketch": "Let the worker return the transcript's text in its job result for encrypted inputs and seal it from memory; write no out/ file for it."
+  },
+  {
+   "id": "FR-825 (R919, Windows)",
+   "title": "On Windows an overwrite in flight at a lock may keep the lock's removal of the work folder from succeeding",
+   "unbuilt": "All of it (untested; not provable on Linux).",
+   "harm": "On Windows only, a plain work folder could stay after the lock answers.",
+   "likelihood": "cannot happen today on a Mac (Windows only)",
+   "process": "FULL: the lock.",
+   "needsOwner": "none",
+   "size": "M: tmp-registry.ts holdPlace and the FR-837/FR-849 overwrites; Windows tests.",
+   "buildNow": "no: the entry rules it is tried when the Windows app is built.",
+   "codeCheck": "still as described: holdPlace's rmSync failure is swallowed with a comment about Windows (tmp-registry.ts:36-40).",
+   "files": [
+    "packages/library/src/tmp-registry.ts:34-46"
+   ],
+   "dependsOn": [
+    "the Windows app"
+   ],
+   "mendSketch": "On Windows, have the lock wait for or cancel the in-flight overwrite's handle before its removal, within the lock's bound."
+  }
+ ],
+ "critic": {
+  "refuted": [
+   {
+    "id": "FR-828 R882",
+    "field": "buildNow",
+    "readerSaid": "yes: no owner words and no open decision; rename aside at the lock, overwrite in the background afterwards",
+    "truth": "No as sketched. A rename aside leaves the decrypted copy readable under .tmp after lockProject has returned. That breaks the lock rule FR-825 built: holdPlace removes the folder synchronously, and on purpose, so that nothing of it is left in the clear once the lock answers (R852/R50). The other way round, overwriting inside the lock, breaks the lock's time bound. The entry itself names the conflict ('it must answer within its bound'). Two rulings pull against each other here, so a ruling is needed before any design. It is not buildable now.",
+    "evidence": "kg-join packages/library/src/tmp-registry.ts:27-32 (holdPlace comment: 'Synchronous on purpose: when lockProject has returned, nothing of the folder is left in the clear') and :34-46; worker-client.ts:682-687; FR-828 entry, R882 sentence"
+   },
+   {
+    "id": "FR-831",
+    "field": "buildNow",
+    "readerSaid": "no: the entry ties it to D38, which is open",
+    "truth": "The lock half CAN be built now under the FULL process. The entry says the mend is 'the one FR-825 gave the real run's batch-<id> folder': remove the folder inside the lock and hold its place. FR-825 built exactly that for batch-<id> without waiting for D38. The entry says the item only 'also belongs' to D38; that is about where the folder lies, not about removing it at the lock. No words are needed.",
+    "evidence": "FR-831 entry ('The mend is the one FR-825 gave the real run's batch-<id> folder ... It also belongs to the owner's decision 38'); kg-join run.ts dryRun :3306-3330 and finally :3440-3444 (no holdPlace); FR-825's built lock mend uses holdPlace (tmp-registry.ts:34)"
+   },
+   {
+    "id": "FR-856",
+    "field": "process",
+    "readerSaid": "LIGHTER: only an item's outcome in the report",
+    "truth": "FULL, since the rule says FULL when in doubt and the entry names no class. The mend lets a store turn go on storing the group's remaining items after a governed merge was refused. Its catch must rethrow ProjectLockedError, a full disk, RecoveryPendingError, closing cuts and SourceFolderNotAnswering; if it does not, the batch writes into a locked project or keeps writing after a recovery is pending (R413 c). It also feeds the policy-denial counts (this.denies). That touches the lock and the record of the policy engine's decisions, not only a report line.",
+    "evidence": "kg-join packages/library/src/import/bulk/run.ts:1497-1520 (itemError's rethrow list, ProjectLockedError :1508, denies :1503) and :2155-2172 (recheck loop with no catch; the merge at :2151)"
+   },
+   {
+    "id": "FR-852 point 2",
+    "field": "needsOwner",
+    "readerSaid": "none (the existing line is only hidden sooner)",
+    "truth": "None only if the new service read reports running TRANSCRIPTIONS alone. If it lists OCR or viewing-copy work too, the screen starts drawing 'Recognising text' and 'Making viewing copies'. Those labels are in the code but have never been shown, and FR-844 point 2 holds them for the owner's reading. The same limit applies to FR-852 point 5 and FR-847 point 4.",
+    "evidence": "kg-join packages/ui/src/screens/Library.tsx:134 (JOB_LABELS ocr/proxy) and :457-471; FR-844 entry point (2) 'Each needs wording for the owner to read first'"
+   },
+   {
+    "id": "FR-833 (WAL truncated)",
+    "field": "unbuilt",
+    "readerSaid": "the log is truncated, not overwritten, at a destruction's checkpoint",
+    "truth": "The entry names two places: a destruction's checkpoint AND a rebuild pass's final checkpoint. The mend has to cover both. The map's sketch also needs a design, because zeroing an open -wal file can damage the index if the checkpoint did not complete.",
+    "evidence": "FR-833 entry, last sentence ('at a destruction's checkpoint and at a rebuild pass's final checkpoint'); db.ts:108-112"
+   },
+   {
+    "id": "FR-838 point 1",
+    "field": "unbuilt",
+    "readerSaid": "mend: when the record's input asset is destroyed, end it as cancelled",
+    "truth": "The mend must also cover a record that names its input only by path (no inputAsset). storedInput returns that path even when the file was destroyed, so the job is sent and fails. A test on an asset-linked record alone would leave that case open.",
+    "evidence": "kg-join worker-client.ts:1114-1126 (storedInput: a path-only record returns fromLibraryPath with no status check) and :513-520"
+   }
+  ],
+  "order": [
+   {
+    "id": "FR-825 point 4",
+    "why": "A participant's words (the transcript) of an ENCRYPTED project lie in a plain file for the whole job, on every transcription. This is the most harm of anything buildable. It needs no words on a screen and does not wait for D38 (the input copy question stays with D38).",
+    "process": "FULL",
+    "size": "M (media-worker transcribe.py:253-255 writes segments.json and transcript.vtt to out/; worker-client.ts finish step; transcript-store.ts)"
+   },
+   {
+    "id": "FR-833 (WAL truncated)",
+    "why": "The words of a destroyed text stay in freed blocks of the index log in a plain project, at every destruction with derived files. Also covers the rebuild pass's final checkpoint. Needs a design so that zeroing the log is safe.",
+    "process": "FULL",
+    "size": "M",
+    "together": "FR-833 (busy checkpoint), FR-833 (hard link), FR-833 (test gaps): all in index/db.ts checkpointTruncate and index/rebuild.ts; one index branch"
+   },
+   {
+    "id": "FR-837 (R892)",
+    "why": "A failed overwrite after a destruction's change is swallowed. A plain working copy of the destroyed file then waits for the next sweep while the certificate says it is destroyed. The sweep now overwrites set-aside names, so what is left is a retry before then.",
+    "process": "FULL",
+    "size": "S (destroy-jobs.ts endDestruction :254)",
+    "together": "FR-834 (S13, S14): S14's test pins the within() bound in the same endDestruction"
+   },
+   {
+    "id": "FR-831",
+    "why": "Lock half only. A late unpacked entry can land in batch-dry-<id> after a lock and stay until the next sweep. Build it the way FR-825 did for batch-<id>.",
+    "process": "FULL",
+    "size": "S to M (run.ts dryRun :3288-3446, holdPlace/releasePlace)",
+    "together": "FR-856 is in the same file (run.ts) but in another function; a separate branch is fine"
+   },
+   {
+    "id": "FR-833 (busy checkpoint)",
+    "why": "The destroyed text's words stay in library.sqlite's log until the next destruction, close or open, but only while an outside reader holds the log.",
+    "process": "FULL",
+    "size": "S",
+    "together": "FR-833 (WAL truncated)"
+   },
+   {
+    "id": "FR-846",
+    "why": "Every destruction leaves the destroyed recording listed with its size, so a researcher may report wrongly to an ethics board. Leaving the file out (as picturesOf does) adds no words. Showing it as 'destroyed' instead would need the owner.",
+    "process": "LIGHTER",
+    "size": "S (SourceDetail.tsx :733-740)"
+   },
+   {
+    "id": "FR-852 point 2",
+    "why": "After a lock, a locked project's transcription line stays on screen, and on return to the Library the line is missing until the next event (point 5). One service read of running transcriptions per project fixes both. Report transcriptions only, or the never-shown OCR and viewing-copy labels appear (owner words).",
+    "process": "LIGHTER",
+    "size": "M (routes/jobs.ts, transcriptions.ts, Library.tsx)",
+    "together": "FR-852 point 5, FR-847 point 4: the same service read and the same jobs state in Library.tsx"
+   },
+   {
+    "id": "FR-856",
+    "why": "A merge refused at the recheck drops the rest of the group from this run and the report, and another item may read 'failed' with the wrong reason. Nothing is lost, but the error path touches the lock and the policy counts.",
+    "process": "FULL",
+    "size": "S (run.ts flushInner :2155-2172, reuse itemError)"
+   },
+   {
+    "id": "FR-838 point 1",
+    "why": "A deliberately destroyed file shows as a failed OCR or viewing-copy job after a restart. Cover path-only records too.",
+    "process": "LIGHTER",
+    "size": "S",
+    "together": "FR-838 point 3 (cancelPendingJob with the index from transcriptionRerun; the service caller transcriptions.ts:194 must pass s.index): both are job-record endings in worker-client.ts and transcription-jobs.ts"
+   },
+   {
+    "id": "FR-836",
+    "why": "A hostile or odd page can make its own HTML be dropped, leaving only the screenshot. The fix is one line (toWellFormed) plus a test, with the existing sentence.",
+    "process": "LIGHTER",
+    "size": "S (html-strip.mjs stripHtml :983-995)"
+   },
+   {
+    "id": "FR-832 (OCR failure list)",
+    "why": "A failed OCR still shows for a file destroyed by an earlier build. Hiding it only stops existing words from showing.",
+    "process": "LIGHTER",
+    "size": "S (import/ocr.ts failures :128-140; pendingOcr entries carry assetId)"
+   },
+   {
+    "id": "FR-835",
+    "why": "A search during the swap errors once. The route must test s.index.isOpen or s.indexRebuild itself (findIndexState answers needs-rebuild when the connection is closed) and answer with the existing rebuilding state.",
+    "process": "LIGHTER",
+    "size": "S (routes/sources.ts :183-205)"
+   },
+   {
+    "id": "FR-833 (hard link)",
+    "why": "Only a hand-made link triggers it, but shredding one would zero the live index. Checking nlink is cheap.",
+    "process": "FULL",
+    "size": "S (index/rebuild.ts shredIndexFile :176-184)",
+    "together": "FR-833 (WAL truncated)"
+   },
+   {
+    "id": "FR-847 point 3",
+    "why": "The extension's refusal hides which legal basis is missing. Append the service's existing reason, as the pending path at background.ts:205 already does.",
+    "process": "LIGHTER",
+    "size": "S (apps/browser-extension/src/background.ts errorText :99-103)"
+   },
+   {
+    "id": "FR-847 point 1",
+    "why": "The rules sentence appears twice in the Import wizard's refusal. Drop one of the two existing sentences.",
+    "process": "LIGHTER",
+    "size": "S (import/shared.tsx errorText :49-76)"
+   },
+   {
+    "id": "FR-852 point 6",
+    "why": "A tall empty band appears, so a screen may look broken. The cause must be found first in the harness. No data harm.",
+    "process": "LIGHTER",
+    "size": "S (library.css :166 grid)",
+    "together": "FR-847 point 7 (same band, same grid)"
+   },
+   {
+    "id": "FR-830 point 1",
+    "why": "On an IPv6-only network with its own NAT64 prefix, a page can reach the private network. Rare on a researcher's Mac. Build the shell half only; the proxy half is on a held branch.",
+    "process": "LIGHTER",
+    "size": "M (library_window.rs address_allowed :561-605, Rust)"
+   },
+   {
+    "id": "FR-828 point 4",
+    "why": "For seconds after a lock the worker keeps decoded audio in memory. The fix is large: each transcription in its own killable process.",
+    "process": "FULL",
+    "size": "L (media-worker transcribe.py, jobs.py)"
+   },
+   {
+    "id": "FR-828 R866",
+    "why": "Harmless: an empty stray folder after a move, and one re-offer per job instead of one per project.",
+    "process": "FULL",
+    "size": "S",
+    "together": "FR-828 R872: both in worker-client.ts held-name and tail code (reofferIfFree :390-399, tail :968-1000)"
+   },
+   {
+    "id": "FR-828 R872",
+    "why": "Only a key-less pending promise and a held name remain, so the value is low.",
+    "process": "FULL",
+    "size": "S",
+    "together": "FR-828 R866"
+   },
+   {
+    "id": "FR-832 (test gaps)",
+    "why": "Tests only: pin that a stale attempt rewrote nothing, the destruction's audit entry value by value, and that a destruction drops pending proxies.",
+    "process": "LIGHTER",
+    "size": "S",
+    "together": "FR-834 (S13, S14): all are destruction tests"
+   },
+   {
+    "id": "FR-834 (S13, S14)",
+    "why": "Tests only: kill the two surviving mutations (the aside name freed; a left job's journal write bounded).",
+    "process": "LIGHTER",
+    "size": "S",
+    "together": "FR-837 (R892) (endDestruction) and FR-832 (test gaps)"
+   },
+   {
+    "id": "FR-833 (test gaps)",
+    "why": "Tests only: a handle left open after a failed rename, a close beating a stop in one pass, and five slow 10-second tests.",
+    "process": "LIGHTER",
+    "size": "S",
+    "together": "FR-833 index branch"
+   }
+  ],
+  "notNow": [
+   {
+    "id": "FR-828 R882",
+    "waitsFor": "a ruling: an overwrite at the lock conflicts with the lock's rule that nothing is left in the clear when it answers, within its bound (R852/R50)"
+   },
+   {
+    "id": "FR-850",
+    "waitsFor": "an adapter that can name one work-folder file from two items (the entry: stays not built)"
+   },
+   {
+    "id": "FR-854",
+    "waitsFor": "the owner's ruling between options (b) and (c)"
+   },
+   {
+    "id": "FR-855 points 1-3",
+    "waitsFor": "a reopening of Ruling R896 point 3 (a destruction reaching batch folders)"
+   },
+   {
+    "id": "FR-859",
+    "waitsFor": "the to-be-decided report for a capture whose only download is of such a kind (possible new words)"
+   },
+   {
+    "id": "FR-826 points 1-6",
+    "waitsFor": "D38 (with FR-825)"
+   },
+   {
+    "id": "FR-825 point 3",
+    "waitsFor": "D38"
+   },
+   {
+    "id": "FR-840",
+    "waitsFor": "the owner's reading of CM6"
+   },
+   {
+    "id": "FR-857",
+    "waitsFor": "a unit-test run on a Mac"
+   },
+   {
+    "id": "FR-858",
+    "waitsFor": "the entry: the rmdir walk is not built now; Node 22 has no unlinkat"
+   },
+   {
+    "id": "FR-828 point 1",
+    "waitsFor": "a ruling on releasing a held name without the worker's confirmation"
+   },
+   {
+    "id": "FR-828 point 2",
+    "waitsFor": "the owner's sentence"
+   },
+   {
+    "id": "FR-828 point 3",
+    "waitsFor": "the owner's words for a note (an engine-only retry is not the entry's mend)"
+   },
+   {
+    "id": "FR-830 points 2, 3, R865, R872",
+    "waitsFor": "the held branch p2s3-t3-address-proxy (the proxy is not in build 27)"
+   },
+   {
+    "id": "FR-838 point 2",
+    "waitsFor": "the owner's sentence"
+   },
+   {
+    "id": "FR-841",
+    "waitsFor": "the export's door and its words"
+   },
+   {
+    "id": "FR-833 (Windows)",
+    "waitsFor": "the Windows app"
+   },
+   {
+    "id": "FR-825 (R919)",
+    "waitsFor": "the Windows app"
+   },
+   {
+    "id": "FR-834 (link path)",
+    "waitsFor": "a door that can build such a path"
+   },
+   {
+    "id": "FR-852 point 3",
+    "waitsFor": "the owner's sentence"
+   },
+   {
+    "id": "FR-852 point 4",
+    "waitsFor": "the owner's decision on the order ruled in R917"
+   },
+   {
+    "id": "FR-860",
+    "waitsFor": "the owner's words or decision"
+   },
+   {
+    "id": "FR-861",
+    "waitsFor": "card T5 with a real page"
+   },
+   {
+    "id": "FR-844 points 1-3",
+    "waitsFor": "the owner's wording"
+   },
+   {
+    "id": "FR-827",
+    "waitsFor": "the owner's names for the kinds"
+   },
+   {
+    "id": "FR-842",
+    "waitsFor": "D40"
+   },
+   {
+    "id": "FR-847 points 5, 6",
+    "waitsFor": "the owner's wording and date format"
+   },
+   {
+    "id": "FR-847 point 8",
+    "waitsFor": "the owner's decision, and the cause traced"
+   },
+   {
+    "id": "FR-817",
+    "waitsFor": "the next change of the journal's format (R827 (9)); scheduled checks are not in build 27"
+   },
+   {
+    "id": "FR-818, FR-820",
+    "waitsFor": "the held stage-1 branch p2s1-join (code not in build 27)"
+   },
+   {
+    "id": "FR-819",
+    "waitsFor": "its own design and the owner's decision on carrying over stored identities (R829)"
+   },
+   {
+    "id": "FR-822",
+    "waitsFor": "a Mac, the owner's wording (S19), and scheduled checks in a build"
+   },
+   {
+    "id": "FR-823",
+    "waitsFor": "proof of each cause first (R814); the investigation can start"
+   }
+  ],
+  "missed": [
+   "FR-816: monitoring in the approved scope and the minors check do not exist; not built, waits for the owner's decision on the rules file's schema",
+   "FR-839: the app cannot destroy a text made from a file (no includeDerived from the screen; no per-source destruction); nothing built, waits for D39",
+   "FR-845: a new project with the usual choices refuses every file a person adds; no field for a default legal basis for files; not built, waits for D41"
+  ]
+ }
+}
