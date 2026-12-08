@@ -524,3 +524,45 @@ describe("FR-837 (R896 3): the sweeps overwrite what a destruction had set aside
     });
   }
 });
+
+describe("FR-837 (R906 7): a sweep's overwrite of a set-aside folder carries on past a failure and never follows a link", () => {
+  for (const [label, sweep] of sweeps) {
+    it(`S3 (${label}). a set-aside folder with partA and partB, the overwrite of the first one tried made to fail: the other still reads zeros over its full length (a hard link taken beforehand), and the folder is gone`, async () => {
+      const name = `worker-${randomUUID()}-${randomUUID()}`;
+      const dir = join(tmpDir(), name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "partA"), `decrypted part A ${MARK}`);
+      await writeFile(join(dir, "partB"), `decrypted part B ${MARK} and some more bytes`);
+      const links = await linksTo(dir);
+      expect(links).toHaveLength(2);
+      let failed: string | undefined;
+      shredSeams.failFor = (path) => {
+        if (!path.includes(name)) return false;
+        failed ??= path;
+        return path === failed;
+      };
+      await sweep();
+      expect(failed).toBeDefined();
+      const other = links.filter((l) => !l.link.endsWith(basename(failed!)));
+      expect(other).toHaveLength(1);
+      expect(await overwritten(other)).toEqual([true]);
+      expect(await readdir(tmpDir())).toEqual([]);
+    });
+
+    it(`S4 (${label}). a set-aside folder holding a symbolic link to a person's file, and a symbolic link WITH a set-aside name to a person's folder: only the links go; the person's files are byte-identical`, async () => {
+      const persons = join(kit.tmp, "my-files", randomUUID());
+      await mkdir(persons, { recursive: true });
+      const theirFile = join(persons, "notes.txt");
+      const theirs = `a person's own notes ${MARK}`;
+      await writeFile(theirFile, theirs);
+      const dir = join(tmpDir(), `worker-ocr-${randomUUID()}-${randomUUID()}`);
+      await mkdir(dir, { recursive: true });
+      await symlink(theirFile, join(dir, "linked.txt"));
+      await symlink(persons, join(tmpDir(), `worker-edit-${randomUUID()}-${randomUUID()}`));
+      await sweep();
+      expect(await readdir(tmpDir())).toEqual([]);
+      expect(await readdir(persons)).toEqual(["notes.txt"]);
+      expect(await readFile(theirFile, "utf8")).toBe(theirs);
+    });
+  }
+});

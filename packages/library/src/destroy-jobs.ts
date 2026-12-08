@@ -13,8 +13,8 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { basename, resolve } from "node:path";
-import { shredPath } from "./fs/shred.js";
+import { basename, join, resolve } from "node:path";
+import { openForOverwrite, overwriteThrough, shredPath } from "./fs/shred.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
 /** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
@@ -306,20 +306,34 @@ export function isSetAsideName(name: string): boolean {
 }
 
 /**
- * FR-837 (R896 3): a sweep's removal of a stale `.tmp` entry: one a destruction had set aside is overwritten first
- * (`shredPath`; if that fails it is removed plainly, so nothing is left readable by name); any other is removed plainly, as
- * before (a start does not overwrite an interrupted import's gigabytes). Never throws.
+ * FR-837 (R896 3, R906 7): a sweep's removal of a stale `.tmp` entry: one a destruction had set aside has every regular
+ * file in it overwritten first, where that is possible (a failure on one file does not stop the others), then it is
+ * removed, so nothing is left readable by name; any other is removed plainly, as before (a start does not overwrite an
+ * interrupted import's gigabytes). A symbolic link is never followed: it is removed as a link. Never throws.
  */
 export async function removeStaleEntry(path: string): Promise<void> {
-  if (isSetAsideName(basename(path))) {
-    try {
-      await shredPath(path);
-      return;
-    } catch {
-      // removed plainly below
-    }
-  }
+  if (isSetAsideName(basename(path))) await overwriteEach(path);
   await fsp.rm(path, { recursive: true, force: true }).catch(() => {});
+}
+
+/** Overwrites every regular file at or under `path` (walked by `lstat`, links not followed), carrying on past a failure. Never throws. */
+async function overwriteEach(path: string): Promise<void> {
+  const st = await fsp.lstat(path).catch(() => null);
+  if (st?.isDirectory()) {
+    for (const name of await fsp.readdir(path).catch(() => [] as string[])) await overwriteEach(join(path, name));
+    return;
+  }
+  if (!st?.isFile()) return;
+  try {
+    const fh = await openForOverwrite(path);
+    try {
+      await overwriteThrough(fh);
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    // this file is removed plainly with its entry; the others are still overwritten
+  }
 }
 
 function placeHolder(path: string): void {
