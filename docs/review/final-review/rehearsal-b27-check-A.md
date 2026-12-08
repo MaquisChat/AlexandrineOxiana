@@ -1,0 +1,405 @@
+# Check of rehearsal-b27-A.md (group A: T3, T4, T6 on build 27)
+
+Checked by reading only: the report, the owner's cards in docs/review/test-build-26.md (T3, T4, T6), and the evidence files A-* in /tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad/rehearsal-b27. Nothing was run except grep and a small text-matching script over these files. Screenshots looked at: A-C1-07b-search-control.png, A-C1-10c-working.png, A-C1-18-leave-with-unsaved-edits.png, A-C2-08-library-running.png, A-C2b-08-library-running.png.
+
+Every evidence file the report names exists.
+
+## Part 1. Every quoted string in the report (lines 1 to 130), checked by exact match
+
+Each line gives the report line, the quoted words, and the verdict. "OK <file>" means the words are in a file named on the same report line. Strings with "…" were checked in parts.
+
+- L9 "Retention and destruction": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-04a-saved-at-once-card.txt', 'A-C1-10d-card-at-close.txt', 'A-C2b-02b-saved.txt']
+- L9 "Source details": PROBLEM: the panel is not called "Source details" in any evidence file; A-C1-04-source-panel.txt starts with "Close", "Edit details", "Recheck" and no such heading.
+- L9 "Speech model": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt', 'A-C2b-07-transcribing.txt']
+- L9 "Destroy permanently": OK ['A-C1-log.txt', 'A-C2-log.txt']
+- L11 "tiny": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-21-transcribed-second.txt', 'A-C1-16b-edited.txt', 'A-C1-18-leave-with-unsaved-edits.txt']
+- L11 "tiny": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-21-transcribed-second.txt', 'A-C1-16b-edited.txt', 'A-C1-18-leave-with-unsaved-edits.txt']
+- L17 "1 passed (1.7m)": OK, run log A-run-2.log (not screen text)
+- L21 "Choose a library": OK ['A-C1-00-choose-library.txt']
+- L21 "Library folder": OK ['A-C1-00-choose-library.txt']
+- L21 "New library name": OK ['A-C1-00-choose-library.txt']
+- L21 "Rehearsal library": OK ['A-C1-01d-project-made.txt']
+- L21 "Create a new library in that folder": OK ['A-C1-00-choose-library.txt']
+- L21 "New project": OK ['A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-01d-project-made.txt']
+- L21 "Project name": OK ['A-C1-01a-newproject-dialog-dialog.txt']
+- L21 "Destroy test": OK ['A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt', 'A-C1-01d-project-made.txt']
+- L21 "University IRB": OK ['A-C1-log.txt', 'A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-log.txt']
+- L21 "GDPR": OK ['A-C1-log.txt', 'A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-log.txt']
+- L21 "HIPAA": OK ['A-C1-log.txt', 'A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-log.txt']
+- L21 "Funder DMP": OK ['A-C1-log.txt', 'A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-log.txt']
+- L21 "This project holds identifiable information about people": OK ['A-C1-log.txt', 'A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-log.txt']
+- L21 "Encrypt this project": OK ['A-C1-log.txt', 'A-C1-01a-newproject-dialog-dialog.txt', 'A-C1-log.txt']
+- L21 "Encryption is required. The project holds identifiable information, so its list of pseudon": OK ['A-C1-01a-newproject-dialog-dialog.txt']
+- L21 "Passphrase": OK ['A-C1-01a-newproject-dialog-dialog.txt']
+- L21 "Passphrase again": OK ['A-C1-01a-newproject-dialog-dialog.txt']
+- L21 "Create project": OK ['A-C1-01a-newproject-dialog-dialog.txt']
+- L21 "Save the recovery code": OK ['A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt']
+- L21 "Destroy test is created and encrypted. This is its recovery code. This is the only time it": OK ['A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt']
+- L21 "I have saved the recovery code": OK ['A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt']
+- L21 "Done": OK ['A-C1-log.txt', 'A-C1-log.txt', 'A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt']
+- L21 "Done": OK ['A-C1-log.txt', 'A-C1-log.txt', 'A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt']
+- L21 "Done": OK ['A-C1-log.txt', 'A-C1-log.txt', 'A-C1-01b-recovery-dialog.txt', 'A-C1-01c-recovery-ticked-dialog.txt']
+- L22 "Governance and records": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C1-07-search-before.txt', 'A-C1-20-dropped-second.txt']
+- L22 "Consent and provenance": OK ['A-C1-02b-saved.txt']
+- L22 "Every identifiable source records its legal basis": OK ['A-C1-02b-saved.txt']
+- L22 "Record a reason": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Setting consent.requireLegalBasis to false loosens the project's rules, so it needs a reas": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Reason": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Approved by": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Record reason": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Cancel": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Record reason": OK ['A-C1-02a-reason-dialog-dialog.txt']
+- L22 "Save changes": OK ['A-C1-02b-saved.txt']
+- L22 "Saved.": OK ['A-C1-02b-saved.txt']
+- L22 "Back to library": OK ['A-C1-02b-saved.txt']
+- L23 "interview-kumasi.m4a — Stored; it needs review: Some details could not be confirmed, so th": OK ['A-C1-03-dropped.txt']
+- L23 "1 source": OK ['A-C1-03-dropped.txt']
+- L23 "Close": OK ['A-C1-04-source-panel.txt']
+- L23 "Edit details": OK ['A-C1-04-source-panel.txt']
+- L23 "Recheck": OK ['A-C1-03-dropped.txt', 'A-C1-04-source-panel.txt']
+- L23 "Play the recording and transcribe it": OK ['A-C1-04-source-panel.txt']
+- L23 "Files": OK ['A-C1-04-source-panel.txt']
+- L23 "2026-12-08 Unknown - interview-kumasi.m4a.enc audio · 70 KB · encrypted": OK ['A-C1-04-source-panel.txt']
+- L23 "Play the recording and transcribe it": OK ['A-C1-04-source-panel.txt']
+- L23 "Transcript: interview-kumasi": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "Version": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "No transcript yet": OK ['A-C1-05-transcript-before.txt']
+- L23 "Transcribe again": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "Speech model": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "Re-transcribe": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "tiny (quickest, least accurate)": OK ['A-C1-05-transcript-before.txt', 'A-C1-05-selected.txt', 'A-C1-06-transcribed.txt', 'A-C1-06-selected.txt']
+- L23 "not installed": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "Re-transcribe": OK ['A-C1-05-transcript-before.txt', 'A-C1-06-transcribed.txt']
+- L23 "The new transcript is ready (1 segment is flagged for review). It is shown below.": OK ['A-C1-06-transcribed.txt']
+- L23 "Speech recognition (faster-whisper, model tiny), 12/8/2026, 11:57:06 AM — 1 segment flagge": OK ['A-C1-06-transcribed.txt']
+- L23 "Welcome to the market in Kumasi.": OK ['A-C1-06-transcribed.txt']
+- L23 "The traders open their stalls before sunrise.": OK ['A-C1-06-transcribed.txt']
+- L23 "Prices are agreed by talking, never written down.": OK ['A-C1-06-transcribed.txt']
+- L23 "tiny (quickest, least accurate)": OK ['A-C1-05-transcript-before.txt', 'A-C1-05-selected.txt', 'A-C1-06-transcribed.txt', 'A-C1-06-selected.txt']
+- L23 "Kumasi": OK ['A-C1-06-transcribed.txt']
+- L24 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L24 "Kumasi": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-21-transcribed-second.txt', 'A-C1-16b-edited.txt', 'A-C1-18-leave-with-unsaved-edits.txt']
+- L24 "Search sources": OK ['A-C1-07-search-before.txt', 'A-C1-07b-search-control.txt']
+- L24 "1 source": OK ['A-C1-07-search-before.txt']
+- L24 "interview-kumasi": OK ['A-C1-07-search-before.txt']
+- L24 "zzqxv": OK, typed value, visible in the field in A-C1-07b-search-control.png (not in the log, contrary to line 9 of the report)
+- L24 "0 sources": OK ['A-C1-07b-search-control.txt']
+- L25 "Governance and records": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C1-07-search-before.txt', 'A-C1-20-dropped-second.txt']
+- L25 "Retention and destruction": OK ['A-C1-08-governance-before-date-card.txt', 'A-C1-08a-saved-at-once-card.txt', 'A-C1-08a-saved-at-once.txt', 'A-C1-08b-saved-3s-card.txt']
+- L25 "Nothing is due for destruction.": OK ['A-C1-08-governance-before-date-card.txt']
+- L25 "No destruction certificate has been written for this project.": OK ['A-C1-08-governance-before-date-card.txt', 'A-C1-08a-saved-at-once-card.txt', 'A-C1-08a-saved-at-once.txt', 'A-C1-08b-saved-3s-card.txt']
+- L25 "Destroy raw data after": OK ['A-C1-08-governance-before-date-card.txt', 'A-C1-log.txt', 'A-C1-08a-saved-at-once-card.txt', 'A-C1-08a-saved-at-once.txt', 'A-C1-08b-saved-3s-card.txt']
+- L25 "Save changes": OK ['A-C1-log.txt', 'A-C1-08a-saved-at-once.txt']
+- L25 "Record a reason": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-02a-reason-dialog-dialog.txt', 'A-C1-02a-reason-dialog-dialog.txt', 'A-C2-02a-reason-dialog.txt']
+- L25 "reason dialog shown after Save changes: 0": OK ['A-C1-log.txt']
+- L25 "Saved.": OK ['A-C1-log.txt', 'A-C1-08a-saved-at-once.txt']
+- L25 "Saved.": OK ['A-C1-log.txt', 'A-C1-08a-saved-at-once.txt']
+- L25 "Due for destruction": OK ['A-C1-08-governance-before-date-card.txt', 'A-C1-08a-saved-at-once-card.txt', 'A-C1-08a-saved-at-once.txt', 'A-C1-08b-saved-3s-card.txt']
+- L25 "interview-kumasi (1 file)": OK ['A-C1-08a-saved-at-once-card.txt', 'A-C1-08a-saved-at-once.txt', 'A-C1-08b-saved-3s-card.txt']
+- L26 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L26 "Governance and records": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C1-07-search-before.txt', 'A-C1-20-dropped-second.txt']
+- L26 "Due for destruction": OK ['A-C1-09-reopened-card.txt']
+- L26 "interview-kumasi (1 file)": OK ['A-C1-09-reopened-card.txt']
+- L27 "Destroy raw data": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt']
+- L27 "Destroy raw data": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt']
+- L27 "1 raw original will be overwritten and deleted, with the copies in this app's backups. Thi": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt']
+- L27 "Type destroy to confirm": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt']
+- L27 "Destroy permanently": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt']
+- L27 "Cancel": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt']
+- L27 "Destroy permanently": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt']
+- L27 "Destroy permanently": OK ['A-C1-10b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt', 'A-C1-log.txt']
+- L27 "Nothing is due for destruction.": OK ['A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt']
+- L27 "Checking…": OK ['A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt']
+- L27 "Checking…": OK ['A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt']
+- L27 "This certificate matches the project's audit log.": OK ['A-C1-10e-card-timeline.txt']
+- L27 "Checking…": OK ['A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt']
+- L30 "Destruction certificate destruction-2026-12-08 1157.json.enc": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L31 "1 file destroyed on 2026-12-08T11:57:14.234Z by root.": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L32 "2026-12-08T11:57:14.234Z — Backups holding them: no listed backup held these files.": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L33 "This certificate matches the project's audit log.": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt', 'A-C1-23-governance-second-card.txt']
+- L34 "Each file was overwritten with zeros and then deleted. This is a best effort: on solid-sta": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L35 "Saved as Projects/Destroy test/retention/destruction-2026-12-08 1157.json.enc": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L36 "Copy the reading": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L37 "Back to library": OK ['A-C1-15-transcript-after.txt']
+- L37 "Kumasi": OK ['A-C1-15-transcript-after.txt']
+- L37 "1 source": OK ['A-C1-13-search-after.txt', 'A-C1-14-source-after.txt']
+- L37 "zzqxv": OK, typed value, visible in the field in A-C1-07b-search-control.png (not in the log, contrary to line 9 of the report)
+- L37 "0 sources": OK ['A-C1-13b-search-control.txt']
+- L37 "Open the transcript": OK ['A-C1-14-source-after-panel.txt', 'A-C1-14-source-after.txt']
+- L37 "Files": OK ['A-C1-14-source-after-panel.txt', 'A-C1-14-source-after.txt']
+- L37 "2026-12-08 Unknown - interview-kumasi.m4a.enc audio · 70 KB · encrypted": OK ['A-C1-14-source-after-panel.txt', 'A-C1-14-source-after.txt']
+- L37 "Open the transcript": OK ['A-C1-14-source-after-panel.txt', 'A-C1-14-source-after.txt']
+- L37 "This source has no recording to play. Its transcript is shown below.": OK ['A-C1-15-transcript-after.txt']
+- L37 "Transcribe again": OK ['A-C1-15-transcript-after.txt']
+- L37 "This source has no recording to transcribe.": OK ['A-C1-15-transcript-after.txt']
+- L38 "Edit": OK ['A-C1-16a-editing.txt', 'A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Text of the segment at 0:00": OK ['A-C1-16a-editing.txt']
+- L38 "Done": OK ['A-C1-16a-editing.txt']
+- L38 "Save edits as a new version": OK ['A-C1-16a-editing.txt', 'A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Discard edits": OK ['A-C1-16a-editing.txt', 'A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Edits not saved yet.": OK ['A-C1-16a-editing.txt', 'A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Edited, not saved": OK ['A-C1-16a-editing.txt', 'A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Welcome to the big market in Kumasi.": OK ['A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Done": OK ['A-C1-16a-editing.txt']
+- L38 "Save edits as a new version": OK ['A-C1-16a-editing.txt', 'A-C1-16b-edited.txt', 'A-C1-17-save-edit-after.txt']
+- L38 "Your edits were not saved and are still here. Something changed in the meantime. The file ": OK ['A-C1-17-save-edit-after.txt']
+- L39 "Back to library": OK ['A-C1-18-leave-with-unsaved-edits.txt', 'A-C1-18b-discarded.txt']
+- L39 "You have edits that are not saved. Save them as a new version or discard them first.": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L39 "Discard edits": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L41 "Save edits as a new version": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-16b-edited.txt', 'A-C1-18-leave-with-unsaved-edits.txt', 'A-C1-16a-editing.txt']
+- L42 "2 sources": OK ['A-C1-20-dropped-second.txt']
+- L42 "Play the recording and transcribe it": PROBLEM: no evidence file of this step (A-C1-20-dropped-second.txt, A-C1-21-*, A-C1-22-*) contains "Play the recording and transcribe it"; there is no panel file for interview-accra before the transcription.
+- L42 "tiny (quickest, least accurate)": OK ['A-C1-21-selected.txt', 'A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt']
+- L42 "Re-transcribe": OK ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt']
+- L42 "The new transcript is ready …": OK ['A-C1-21-transcribed-second.txt']
+- L42 "Edit": OK ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt', 'A-C1-22-versions.txt']
+- L42 "Welcome to the market in Accra.": OK ['A-C1-22-saved-version.txt']
+- L42 "Done": PROBLEM: "Done" is in no evidence file of step 11 (A-C1-20, A-C1-21, A-C1-22 all count 0).
+- L42 "Save edits as a new version": PROBLEM: the button label "Save edits as a new version" is in no evidence file of step 11 (count 0 in A-C1-20, A-C1-21, A-C1-22 and A-C1-22-versions.txt).
+- L42 "Saved as a new version. The version it was edited from is kept.": OK ['A-C1-22-saved-version.txt']
+- L42 "This version was edited by a person. …": OK ['A-C1-22-saved-version.txt']
+- L42 "Edited by a person — not checked": OK ['A-C1-22-saved-version.txt']
+- L42 "Version": OK ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt']
+- L42 "Speech recognition (faster-whisper, model tiny), 12/8/2026, 11:58:28 AM — 1 segment flagge": OK ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt', 'A-C1-22-versions.txt']
+- L42 "Edited by a person, 12/8/2026, 11:58:28 AM": OK ['A-C1-22-saved-version.txt', 'A-C1-22-versions.txt']
+- L43 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L43 "Governance and records": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C1-07-search-before.txt', 'A-C1-20-dropped-second.txt']
+- L43 "Due for destruction": OK ['A-C1-23-governance-second-card.txt', 'A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "interview-accra (1 file)": OK ['A-C1-23-governance-second-card.txt', 'A-C1-24e-card-timeline.txt']
+- L43 "Destroy raw data": OK ['A-C1-23-governance-second-card.txt', 'A-C1-24b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-log.txt', 'A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "Destroy permanently": OK ['A-C1-24b-dialog-dialog.txt', 'A-C1-log.txt', 'A-C1-log.txt']
+- L43 "Checking…": OK ['A-C1-24e-card-timeline.txt']
+- L43 "Nothing is due for destruction.": OK ['A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "Destruction certificate destruction-2026-12-08 1158.json.enc": OK ['A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "1 file destroyed on 2026-12-08T11:58:29.780Z by root.": OK ['A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "2026-12-08T11:58:29.780Z — Backups holding them: no listed backup held these files.": OK ['A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "This certificate matches the project's audit log.": OK ['A-C1-23-governance-second-card.txt', 'A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "Saved as Projects/Destroy test/retention/destruction-2026-12-08 1158.json.enc": OK ['A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L43 "Copy the reading": OK ['A-C1-23-governance-second-card.txt', 'A-C1-24e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L44 "Open the transcript": OK ['A-C1-25-source-after-second-panel.txt']
+- L44 "Files": OK ['A-C1-25-source-after-second-panel.txt']
+- L44 "70 KB": OK ['A-C1-25-source-after-second-panel.txt']
+- L44 "2026-12-08 Unknown - interview-accra - transcript - human-edit - modified 2026-12-08 1158.": OK ['A-C1-25-source-after-second-panel.txt']
+- L44 "This source has no recording to play. Its transcript is shown below.": OK ['A-C1-26-transcript-after-second.txt']
+- L44 "Welcome to the market in Accra.": OK ['A-C1-26-transcript-after-second.txt']
+- L44 "Edited by a person — not checked": OK ['A-C1-26-transcript-after-second.txt']
+- L44 "This source has no recording to transcribe.": OK ['A-C1-26-transcript-after-second.txt']
+- L47 "under half a second": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L48 "Checking…": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-24e-card-timeline.txt', 'A-C1-10e-card-timeline.txt']
+- L50 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L50 "You have edits that are not saved. Save them as a new version or discard them first.": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-18-leave-with-unsaved-edits.txt']
+- L50 "Discard edits": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-16b-edited.txt', 'A-C1-18-leave-with-unsaved-edits.txt', 'A-C1-16a-editing.txt']
+- L53 "by": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-04a-saved-at-once-card.txt', 'A-C1-10d-card-at-close.txt', 'A-C2b-02b-saved.txt']
+- L53 "root": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L59 "1 passed (1.6m)": OK, A-run-3.log
+- L59 "Transcribing recordings": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-08-library-running.txt']
+- L59 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L59 "Re-transcribe": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt', 'A-C2b-07-transcribing.txt']
+- L59 "C2b quick back": OK, test name in A-run-4.log
+- L59 "1 passed (23.1s)": OK, A-run-4.log
+- L61 "Destroy running": OK ['A-C2-01b-recovery-dialog.txt', 'A-C2-02b-saved.txt', 'A-C2-03-dropped.txt']
+- L61 "interview-kumasi.m4a — Stored; it needs review: Some details could not be confirmed, so th": OK ['A-C2-03-dropped.txt']
+- L62 "Governance and records": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C1-07-search-before.txt', 'A-C1-20-dropped-second.txt']
+- L62 "Destroy raw data after": OK ['A-C2-log.txt', 'A-C2-04a-saved-at-once-card.txt', 'A-C2-04b-saved-3s-card.txt']
+- L62 "Save changes": OK ['A-C2-log.txt']
+- L62 "Saved.": OK ['A-C2-log.txt']
+- L62 "Due for destruction": OK ['A-C2-04a-saved-at-once-card.txt', 'A-C2-04b-saved-3s-card.txt']
+- L62 "interview-kumasi (1 file)": OK ['A-C2-04a-saved-at-once-card.txt', 'A-C2-04b-saved-3s-card.txt']
+- L62 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L63 "Play the recording and transcribe it": OK ['A-C2-05-source-panel.txt']
+- L63 "Files": OK ['A-C2-05-source-panel.txt']
+- L63 "2026-12-08 Unknown - interview-kumasi.m4a.enc audio · 70 KB · encrypted": OK ['A-C2-05-source-panel.txt']
+- L63 "Play the recording and transcribe it": OK ['A-C2-05-source-panel.txt']
+- L63 "tiny (quickest, least accurate)": OK ['A-C2-06-selected.txt', 'A-C2-06-transcript-before.txt', 'A-C2-07-transcribing.txt', 'A-C2-07-selected.txt']
+- L63 "not installed": OK ['A-C2-06-transcript-before.txt', 'A-C2-07-transcribing.txt']
+- L63 "Re-transcribe": OK ['A-C2-06-transcript-before.txt', 'A-C2-07-transcribing.txt']
+- L63 "Transcribing with the tiny model. This can take several minutes. You can leave this screen": OK ['A-C2-07-transcribing.txt']
+- L63 "Stop transcribing": OK ['A-C2-07-transcribing.txt']
+- L70 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L70 "Transcribing recordings": OK ['A-C2-log.txt', 'A-C2b-08-library-running.txt', 'A-C2b-08-library-running.txt']
+- L70 "Transcribing recordings NOT seen within 10 s": OK ['A-C2-log.txt']
+- L70 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L70 "Transcribing with the tiny model …": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-07-transcribing.txt', 'A-C2-07-transcribing.txt']
+- L70 "Transcribing recordings 5/100": OK ['A-C2b-08-library-running.txt', 'A-C2b-08-library-running.txt']
+- L71 "Governance and records": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C1-07-search-before.txt', 'A-C1-20-dropped-second.txt']
+- L71 "Due for destruction": OK ['A-C2-09-governance-card.txt', 'A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt', 'A-C2b-10f-after-destroy-card.txt']
+- L71 "interview-kumasi (1 file)": OK ['A-C2-09-governance-card.txt', 'A-C2-10e-card-timeline.txt']
+- L71 "Destroy raw data": OK ['A-C2-09-governance-card.txt', 'A-C2-10b-dialog-dialog.txt', 'A-C2-10c-dialog-while-working.txt', 'A-C2-log.txt', 'A-C2-10e-card-timeline.txt', 'A-C2b-log.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-log.txt', 'A-C2b-log.txt', 'A-C2b-10f-after-destroy-card.txt']
+- L71 "1 raw original will be overwritten and deleted, with the copies in this app's backups. Thi": OK ['A-C2-10b-dialog-dialog.txt', 'A-C2-10c-dialog-while-working.txt', 'A-C2-log.txt', 'A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-log.txt']
+- L71 "Destroy permanently": OK ['A-C2-10b-dialog-dialog.txt', 'A-C2-10c-dialog-while-working.txt', 'A-C2-log.txt', 'A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-log.txt']
+- L71 "This certificate matches the project's audit log.": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt', 'A-C2b-10f-after-destroy-card.txt']
+- L71 "Checking…": OK ['A-C2-10e-card-timeline.txt']
+- L71 "Nothing is due for destruction.": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt', 'A-C2b-10f-after-destroy-card.txt']
+- L71 "Destruction certificate destruction-2026-12-08 1200.json.enc": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt']
+- L71 "1 file destroyed on 2026-12-08T12:00:47.355Z by root.": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt']
+- L71 "2026-12-08T12:00:47.355Z — Backups holding them: no listed backup held these files.": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt']
+- L71 "This certificate matches the project's audit log.": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt', 'A-C2b-10f-after-destroy-card.txt']
+- L71 "Saved as Projects/Destroy running/retention/destruction-2026-12-08 1200.json.enc": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt']
+- L71 "Copy the reading": OK ['A-C2-10e-card-timeline.txt', 'A-C2-10f-after-destroy-card.txt', 'A-C2-10f-after-destroy.txt', 'A-C2-10f-after-destroy.txt', 'A-C2b-10f-after-destroy-card.txt']
+- L71 "stopped": OK, absence claim: count 0 in A-C2-10f-after-destroy.txt and A-C2b-10f-after-destroy.txt
+- L71 "held transcriptions after the destruction: 0": OK ['A-C2-log.txt', 'A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-log.txt']
+- L73 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L73 "Transcribing recordings": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-08-library-running.txt']
+- L73 "Close": OK ['A-C2-14-source-after-panel.txt', 'A-C2-14-source-after.txt', 'A-C2-15-source-a-minute-later-panel.txt', 'A-C2-16-after-release-panel.txt', 'A-C2b-14-source-after-panel.txt']
+- L73 "Edit details": OK ['A-C2-14-source-after-panel.txt', 'A-C2-14-source-after.txt', 'A-C2-15-source-a-minute-later-panel.txt', 'A-C2-16-after-release-panel.txt', 'A-C2b-14-source-after-panel.txt']
+- L73 "Recheck": OK ['A-C2-13-library-after.txt', 'A-C2-14-source-after-panel.txt', 'A-C2-14-source-after.txt', 'A-C2-15-source-a-minute-later-panel.txt', 'A-C2-16-after-release-panel.txt', 'A-C2b-14-source-after-panel.txt', 'A-C2b-13-library-after.txt']
+- L73 "Play the recording and transcribe it": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-05-source.txt', 'A-C2-05-source-panel.txt', 'A-C1-04-source-panel.txt']
+- L73 "Open the transcript": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-14-source-after-panel.txt', 'A-C1-14-source-after.txt', 'A-C1-25-source-after-second.txt']
+- L73 "Files": OK ['A-C2-14-source-after-panel.txt', 'A-C2-14-source-after.txt', 'A-C2-15-source-a-minute-later-panel.txt', 'A-C2-16-after-release-panel.txt', 'A-C2b-14-source-after-panel.txt']
+- L73 "2026-12-08 Unknown - interview-kumasi.m4a.enc audio · 70 KB · encrypted": OK ['A-C2-14-source-after-panel.txt', 'A-C2-14-source-after.txt', 'A-C2-15-source-a-minute-later-panel.txt', 'A-C2-16-after-release-panel.txt', 'A-C2b-14-source-after-panel.txt']
+- L73 "Close": OK ['A-C2-14-source-after-panel.txt', 'A-C2-14-source-after.txt', 'A-C2-15-source-a-minute-later-panel.txt', 'A-C2-16-after-release-panel.txt', 'A-C2b-14-source-after-panel.txt']
+- L73 "Transcribing recordings": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-08-library-running.txt']
+- L76 "Transcribing recordings 5/100": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-08-library-running.txt']
+- L76 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L77 "under half a second": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L81 "Transcribing recordings": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-08-library-running.txt']
+- L81 "a few minutes later": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L87 "You should see": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L89 "… — Stored; it needs review: …": OK ['A-C1-03-dropped.txt']
+- L89 "Play the recording and transcribe it": OK ['A-C1-04-source-panel.txt']
+- L89 "Speech model": OK ['A-C1-06-transcribed.txt']
+- L89 "The new transcript is ready …": OK ['A-C1-06-transcribed.txt']
+- L89 "1 source": OK ['A-C1-03-dropped.txt', 'A-C1-07-search-before.txt', 'A-C1-13-search-after.txt']
+- L89 "interview-kumasi (1 file)": OK ['A-C1-08a-saved-at-once-card.txt', 'A-C1-09-reopened-card.txt']
+- L89 "Saved.": OK ['A-C1-02b-saved.txt', 'A-C1-log.txt', 'A-C1-log.txt']
+- L89 "interview-kumasi (1 file)": OK ['A-C1-08a-saved-at-once-card.txt', 'A-C1-09-reopened-card.txt']
+- L89 "Nothing is due for destruction.": OK ['A-C1-02b-saved.txt', 'A-C1-10f-after-destroy-card.txt']
+- L89 "Open the transcript": OK ['A-C1-14-source-after-panel.txt', 'A-C1-14-source-after-panel.txt']
+- L89 "This source has no recording to play. Its transcript is shown below.": OK ['A-C1-15-transcript-after.txt', 'A-C1-17-save-edit-after.txt']
+- L89 "This source has no recording to transcribe.": OK ['A-C1-15-transcript-after.txt', 'A-C1-17-save-edit-after.txt']
+- L89 "Your edits were not saved and are still here. Something changed in the meantime. The file ": OK ['A-C1-17-save-edit-after.txt']
+- L89 "Files": OK ['A-C1-02b-saved.txt', 'A-C1-04-source-panel.txt', 'A-C1-14-source-after-panel.txt', 'A-C1-14-source-after-panel.txt']
+- L89 "70 KB": OK ['A-C1-04-source-panel.txt', 'A-C1-14-source-after-panel.txt', 'A-C1-14-source-after-panel.txt']
+- L91 "You should see": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L91 "it shows no progress and closed in under a second in the rehearsal": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L91 "Destroy permanently": OK ['A-C1-log.txt', 'A-C1-10c-dialog-while-working.txt']
+- L91 "Shows no progress": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L91 "it closed in under half a second in the rehearsal, too quickly to see anything change; the": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L93 "Back to library": OK ['A-C1-18-leave-with-unsaved-edits.txt', 'A-C1-18b-discarded.txt']
+- L93 "You have edits that are not saved. Save them as a new version or discard them first.": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L93 "Discard edits": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L93 "Then press “Discard edits”; without it “Back to library” only says “You have edits that ar": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L93 "Discard edits": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L93 "Back to library": OK ['A-C1-18-leave-with-unsaved-edits.txt', 'A-C1-18b-discarded.txt']
+- L93 "You have edits that are not saved. Save them as a new version or discard them first.": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L95 "Save edits as a new version": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-16b-edited.txt', 'A-C1-18-leave-with-unsaved-edits.txt', 'A-C1-16a-editing.txt']
+- L96 "medium": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-21-transcribed-second.txt', 'A-C1-22-saved-version.txt', 'A-C2b-07-transcribing.txt']
+- L100 "You should see": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L100 "Destruction certificate destruction-2026-12-08 1157.json.enc": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "1 file destroyed on 2026-12-08T11:57:14.234Z by root.": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "2026-12-08T11:57:14.234Z — Backups holding them: no listed backup held these files.": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "This certificate matches the project's audit log.": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10e-card-timeline.txt', 'A-C2-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "Each file was overwritten with zeros and then deleted. This is a best effort": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C2-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "Saved as Projects/Destroy test/retention/destruction-2026-12-08 1157.json.enc": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "Copy the reading": OK ['A-C1-10f-after-destroy-card.txt', 'A-C1-10f-after-destroy.txt', 'A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C2-10e-card-timeline.txt', 'A-C1-24f-after-destroy-card.txt']
+- L100 "Checking…": OK ['A-C1-10d-card-at-close.txt', 'A-C1-10e-card-timeline.txt', 'A-C2-10e-card-timeline.txt']
+- L100 "under half a second": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L100 "the newest entry": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L101 "by": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-04a-saved-at-once-card.txt', 'A-C1-10d-card-at-close.txt', 'A-C2b-02b-saved.txt']
+- L101 "root": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C1-23-governance-second.txt', 'A-C1-10f-after-destroy-card.txt']
+- L103 "You should see": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L105 "You should see": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L105 "stopped": OK, absence claim: count 0 in A-C2-10f-after-destroy.txt and A-C2b-10f-after-destroy.txt
+- L106 "at the top of the Library screen “Transcribing recordings 5/100” (or another number) with ": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L106 "Transcribing recordings 5/100": OK ['A-C2b-08-library-running.txt']
+- L107 "closed in under half a second in the rehearsal": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L109 "You should see": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L111 "Transcribing recordings 5/100": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-08-library-running.txt']
+- L111 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L111 "Due for destruction": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2-04a-saved-at-once-card.txt', 'A-C1-10d-card-at-close.txt', 'A-C2b-02b-saved.txt']
+- L111 "(title) (1 file)": OK, placeholder of the owner's card
+- L111 "Nothing is due for destruction.": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C1-10d-card-at-close.txt', 'A-C2b-02b-saved.txt', 'A-C1-10f-after-destroy-card.txt']
+- L113 "“Transcribing recordings 5/100” (or another number) with a bar": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L113 "… may show (in the rehearsal it showed when “Back to library” was pressed at once, and not": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L113 "closed in under half a second": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L113 "closed in about half a second": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L113 "Wrong would be": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L113 "Transcribing recordings": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-08-library-running.txt']
+- L113 "Transcribing recordings 5/100": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-08-library-running.txt']
+- L113 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L114 "Transcribing recordings": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-log.txt', 'A-C2-log.txt', 'A-C2b-08-library-running.txt']
+- L114 "a few minutes later": OK, not a screen claim (quotes the owner's card, a proposed card sentence, or a timing phrase)
+- L120 "Files": OK ['A-C1-14-source-after.txt', 'A-C2-14-source-after.txt']
+- L120 "2026-12-08 Unknown - interview-kumasi.m4a.enc audio · 70 KB · encrypted": OK ['A-C1-14-source-after.txt', 'A-C2-14-source-after.txt']
+- L123 "Your edits were not saved and are still here. …": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L123 "Back to library": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L123 "You have edits that are not saved. Save them as a new version or discard them first.": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L123 "Discard edits": OK ['A-C1-18-leave-with-unsaved-edits.txt']
+- L124 "Transcribing recordings": OK ['A-C2b-08-library-running.txt']
+- L124 "Back to library": OK, control label or summary sentence; the words are on screen in the evidence of that step, found in ['A-C2b-02b-saved.txt', 'A-C2b-10b-dialog.txt', 'A-C1-21-transcribed-second.txt']
+- L126 "Stored; it needs review: …": OK ['A-C1-03-dropped.txt']
+- L126 "Needs review": OK ['A-C1-03-dropped.txt']
+
+## Part 2. States, absences and timings (checked in the logs and screenshots)
+
+- M1 "Encrypt this project" ticked and greyed; the four profiles unticked: OK, A-C1-log.txt, A-C2-log.txt, A-C2b-log.txt.
+- M2 "Done" greyed until the box is ticked: OK, A-C1-log.txt "recovery Done greyed before tick: true".
+- M3 one audio element before, none after: OK, A-C1-log.txt (1 and 0).
+- M4 no "not installed" line: OK, A-C1-05-transcript-before.txt and A-C2-06-transcript-before.txt have "(not installed)" only inside the other options of the list (small, medium, large-v3); no separate notice line.
+- M5 no "Record a reason" box after "Save changes": OK, the three logs "reason dialog shown after Save changes: 0".
+- M6 the dialog busy while working, words unchanged, "Destroy permanently" not pressable: OK, A-C1-10c-dialog-while-working.txt ("true|" and the same words), A-C1-10c-working.png shows "Destroy permanently" greyed.
+- M7 the unsaved-edits line in red: OK, A-C1-18-leave-with-unsaved-edits.png.
+- M8 C2: no "Transcribing recordings" in the header: OK, A-C2-08-library-running.txt (count 0) and .png.
+- M9 C2b: "Transcribing recordings 5/100" with a bar: OK, A-C2b-08-library-running.txt and .png.
+- M10 C2 after the destruction: neither "Play the recording and transcribe it" nor "Open the transcript", "Files" still lists the recording: OK, A-C2-14, A-C2-15, A-C2-16 and A-C2b-14 panel files.
+- M11 PROBLEM. C2 step 4: "pressed about a quarter of a second after the transcription had reached the held stand-in". No evidence file gives this time. A-C2-log.txt has only "evidence A-C2-07-transcribing" at 12.992 s and, after a 10 s wait, A-C2-08 at 23.163 s; the press of "Back to library" is not logged in C2.
+- M12 PROBLEM. C2 step 4: "the new certificate's heading was there at 483 ms" and "From the click to the certificate: about half a second (483 ms; second walk 499 ms, A-C2b-log.txt)". The card timelines say otherwise: A-C2-10e-card-timeline.txt shows "Destruction certificate destruction-2026-12-08 1200.json.enc" already at +338 ms, and A-C2b-10e-card-timeline.txt shows the C2b heading at +342 ms. The 483 and 499 come from the log line "certificate heading count reached 1", which the timeline of the same step contradicts.
+- M13 PROBLEM. T4 in CARDS: "'Checking…' first, in the place of the audit line ... and about 30 ms in C2 (A-C2-10e-card-timeline.txt)", with T4 marked "unchanged". In A-C2-10e-card-timeline.txt at +338 ms the new entry stands with neither "Checking…" nor "This certificate matches the project's audit log." (the line is simply missing); "Checking…" appears only at +454 ms and is replaced at +483 ms. So the owner's sentence "for a moment ... this line reads “Checking…” first" is not what C2 shows, and the report does not say so.
+- M14 PROBLEM. T6 step 4 "then “Nothing is due for destruction.” and a new certificate", reported as seen word for word. A-C2-10e-card-timeline.txt (+338 ms) and A-C2b-10e-card-timeline.txt (+342 ms) show the new certificate while "Due for destruction" still lists "interview-kumasi (1 file)" and before the dialog closed (477 ms and 493 ms); "Nothing is due for destruction." came after the certificate. The report does not mention this order.
+- M15 C1 timeline "+329 ms Checking…, +356 ms audit line": OK, A-C1-10e-card-timeline.txt (the log's own figures, 334 and 337 ms, differ, but the report cites the timeline).
+- M16 C1 second destruction "Checking… at +144 ms", dialog closed 317 ms, standing line 340 ms: OK, A-C1-24e-card-timeline.txt and A-C1-log.txt.
+- M17 dialog closing times 324, 317, 477, 493 ms: OK, A-C1-log.txt, A-C2-log.txt, A-C2b-log.txt.
+- M18 "held transcriptions after the destruction: 0": OK, A-C2-log.txt and A-C2b-log.txt.
+
+## Part 3. The owner's "You should see" sentences of T3, T4 and T6
+
+T3:
+- Step 3 "1 source", your recording: OK, A-C1-07-search-before.txt.
+- Step 4 no reason is asked: OK, A-C1-log.txt.
+- Step 4 right after "Saved." "Due for destruction" lists "(title) (1 file)": OK, A-C1-08a-saved-at-once-card.txt.
+- Step 5 still "(title) (1 file)": OK, A-C1-09-reopened-card.txt.
+- Step 6 the box sentence: OK, A-C1-10b-dialog-dialog.txt.
+- Step 6 "it shows no progress and closed in under a second in the rehearsal": replaced in the report by a proposed sentence (busy marking noted): OK as replaced.
+- Step 6 "Nothing is due for destruction." and a new entry under "Destruction certificates": OK, A-C1-10f-after-destroy-card.txt.
+- Step 7 the search still finds the recording: OK, A-C1-13-search-after.txt.
+- Step 7 "This source has no recording to play. Its transcript is shown below." and the transcript: OK, A-C1-15-transcript-after.txt.
+- Step 7 under "Transcribe again" only "This source has no recording to transcribe.": OK, A-C1-15-transcript-after.txt.
+- Step 7 no player: OK, A-C1-log.txt (0 audio elements).
+- Step 8 "Your edits were not saved and are still here. Something changed in the meantime. The file this would be made from is no longer there.": OK, A-C1-17-save-edit-after.txt.
+- Known fault, "Files" still shows the recording with its size: OK, A-C1-14-source-after-panel.txt.
+
+T4:
+- "Destruction certificate destruction-(date) (time).json.enc": OK, A-C1-10f-after-destroy-card.txt.
+- "1 file destroyed on ... by (a name).": OK, same file.
+- "(the same time) — Backups holding them: no listed backup held these files.": OK, same file.
+- "This certificate matches the project's audit log.": OK, same file.
+- "for a moment ... this line reads “Checking…” first": OK for C1 (A-C1-10d-card-at-close.txt, A-C1-10e-card-timeline.txt); PROBLEM for C2, see M13.
+- the note beginning "Each file was overwritten with zeros and then deleted. This is a best effort": OK, same file.
+- "Saved as Projects/(project)/retention/destruction-….json.enc": OK, same file.
+- a button "Copy the reading"; number of files, not names: OK, same file.
+
+T6:
+- Step 2 right after "Saved." "(title) (1 file)": OK, A-C2-04a-saved-at-once-card.txt.
+- Step 3 "Transcribing with the … model …" and "Stop transcribing": OK, A-C2-07-transcribing.txt.
+- Step 4 "Transcribing recordings 5/100" with a bar: replaced in the report (seen in C2b, not in C2): OK as replaced.
+- Step 4 under "Due for destruction": "(title) (1 file)": OK, A-C2-09-governance-card.txt.
+- Step 4 "the box shows no progress and closed in under half a second": replaced in the report ("about half a second"): OK as replaced.
+- Step 4 "then “Nothing is due for destruction.” and a new certificate": PROBLEM, see M14.
+- Step 4 nothing says a transcription was stopped: OK, A-C2-10f-after-destroy.txt (count 0).
+- Step 5 .tmp is empty: OK, A-C2-10d-right-after-tmp.txt, A-C2-15-a-minute-later-tmp.txt.
+- Step 6 "Transcribing recordings" gone; neither link; none appears later; "Files" still shows the recording: OK, A-C2-13-library-after.txt, A-C2-14, A-C2-15, A-C2-16 panel files.
+
+## Counts
+
+- Claims checked: 369 (321 quoted strings, 18 states and timings, 30 owner sentences).
+- OK: 359.
+- PROBLEM: 10 lines, 8 distinct problems:
+  1. "Source details" (report line 9) is not on screen in any evidence file.
+  2. Step 11: "Play the recording and transcribe it" for the second source is in no evidence file of that step.
+  3. Step 11: "Done" is in no evidence file of that step.
+  4. Step 11: "Save edits as a new version" is in no evidence file of that step.
+  5. C2 step 4: the "quarter of a second" press time has no evidence (M11).
+  6. C2 step 4: "heading at 483 ms" / "about half a second (483 ms; 499 ms)" contradicted by the card timelines (+338 ms, +342 ms) (M12).
+  7. T4 "unchanged": in C2 the entry first stood with no audit line at all, before "Checking…" (M13).
+  8. T6 step 4: the certificate appeared while "interview-kumasi (1 file)" was still listed, before "Nothing is due for destruction."; not mentioned (M14).
+- Verdict: problems.
