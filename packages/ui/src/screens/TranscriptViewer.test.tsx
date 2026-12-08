@@ -1691,4 +1691,163 @@ describe("FR-847: the Speech model list starts on a model that is installed", ()
     await waitFor(() => expect(picker().value).toBe("tiny"));
     expect(screen.queryByText(NOTICE)).toBeNull();
   });
+
+  describe("FR-852 point 1: the list stays on the model of the run that ended", () => {
+    const endRun = (svc: ReturnType<typeof transcriptService>, running: ReturnType<typeof job>) => act(() => svc.update({ ...running, status: "done", progress: 1, result: { files: [], flaggedSegments: 0 }, updatedAt: new Date(Date.now() + 1000).toISOString() }));
+
+    it("a run the list was following ends: the list stays on that run's model", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      endRun(svc, running);
+      await screen.findByText(/The new transcript is ready/);
+      expect(picker().value).toBe("tiny");
+    });
+
+    it("the person's pick after the run ended is kept over the ended run's model", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium", "large-v3"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      endRun(svc, running);
+      await screen.findByText(/The new transcript is ready/);
+      await userEvent.setup().selectOptions(picker(), "large-v3");
+      expect(picker().value).toBe("large-v3");
+    });
+
+    it("a run that had already ended before the screen opened does not move the list", async () => {
+      // A failed run with an error shows its sentence on the screen once the job has been read and applied; a done run shows nothing.
+      const ended = job({ model: "tiny", status: "failed", error: { code: "INTERNAL", message: "It broke." }, updatedAt: new Date(Date.now() + 1000).toISOString() });
+      await openWith(toolsWith(["tiny", "medium"]), { job: ended });
+      await screen.findByRole("alert");
+      expect(picker().value).toBe("medium");
+    });
+
+    it("a newer run with another job id that has already ended does not give the list the first run's model", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const other = job({ jobId: "00000000-0000-4000-8000-0000000000b2", model: "large-v3", status: "done", progress: 1, result: { files: [], flaggedSegments: 0 }, startedAt: new Date(Date.now() + 500).toISOString(), updatedAt: new Date(Date.now() + 1000).toISOString() });
+      act(() => svc.update(other));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop transcribing" })).toBeNull());
+      expect(picker().value).toBe("medium");
+    });
+
+    it("when the run ends the list is set to the run's model and never to the starting model in between", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const taken: string[] = [];
+      const list = picker();
+      const desc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, "selected")!;
+      Object.defineProperty(HTMLOptionElement.prototype, "selected", {
+        configurable: true,
+        get: desc.get!,
+        set(this: HTMLOptionElement, v: boolean) {
+          if (v && this.parentElement === list) taken.push(this.value);
+          desc.set!.call(this, v);
+        },
+      });
+      try {
+        endRun(svc, running);
+        await screen.findByText(/The new transcript is ready/);
+      } finally {
+        Object.defineProperty(HTMLOptionElement.prototype, "selected", desc);
+      }
+      expect(taken.length).toBeGreaterThan(0);
+      expect(new Set(taken)).toEqual(new Set(["tiny"]));
+    });
+
+    const later = (ms: number) => new Date(Date.now() + ms).toISOString();
+    const DONE = { files: [], flaggedSegments: 0 };
+    /** Records every option of the list that is made selected, from now until stop(). */
+    function spy(list: HTMLSelectElement) {
+      const taken: string[] = [];
+      const desc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, "selected")!;
+      Object.defineProperty(HTMLOptionElement.prototype, "selected", {
+        configurable: true,
+        get: desc.get!,
+        set(this: HTMLOptionElement, v: boolean) {
+          if (v && this.parentElement === list) taken.push(this.value);
+          desc.set!.call(this, v);
+        },
+      });
+      return { taken, stop: () => Object.defineProperty(HTMLOptionElement.prototype, "selected", desc) };
+    }
+    const noStop = () => waitFor(() => expect(screen.queryByRole("button", { name: "Stop transcribing" })).toBeNull());
+
+    it("a second run on another model after the first ended shows the second run's model, during it and after it", async () => {
+      const a = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium", "large-v3"]), { job: a });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      endRun(svc, a);
+      await screen.findByText(/The new transcript is ready/);
+      const s = spy(picker());
+      const b = job({ jobId: "00000000-0000-4000-8000-0000000000b2", model: "large-v3", status: "running", startedAt: later(2000), updatedAt: later(2000) });
+      try {
+        act(() => svc.update(b));
+        await screen.findByRole("button", { name: "Stop transcribing" });
+        expect(picker().value).toBe("large-v3");
+        act(() => svc.update({ ...b, status: "done", progress: 1, result: DONE, updatedAt: later(3000) }));
+        await noStop();
+      } finally {
+        s.stop();
+      }
+      expect(picker().value).toBe("large-v3");
+      expect(new Set(s.taken)).toEqual(new Set(["large-v3"]));
+    });
+
+    it("a person's Stop keeps the list on the run's model", async () => {
+      const a = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium", "large-v3"]), { job: a });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const s = spy(picker());
+      try {
+        act(() => svc.update({ ...a, status: "cancelled", updatedAt: later(1000) }));
+        await noStop();
+      } finally {
+        s.stop();
+      }
+      expect(picker().value).toBe("tiny");
+      expect(s.taken.every((m) => m === "tiny")).toBe(true);
+    });
+
+    it("a failed run keeps the list on the run's model", async () => {
+      const a = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium", "large-v3"]), { job: a });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const s = spy(picker());
+      try {
+        act(() => svc.update({ ...a, status: "failed", error: { code: "INTERNAL", message: "It broke." }, updatedAt: later(1000) }));
+        await noStop();
+      } finally {
+        s.stop();
+      }
+      expect(picker().value).toBe("tiny");
+      expect(s.taken.every((m) => m === "tiny")).toBe(true);
+    });
+
+    it("a pick made before a run that was started elsewhere stays during the run and after its end", async () => {
+      const { svc } = await openWith(toolsWith(["tiny", "small", "medium"]));
+      await userEvent.setup().selectOptions(picker(), "small");
+      const a = job({ model: "tiny", status: "running", startedAt: later(500), updatedAt: later(500) });
+      act(() => svc.update(a));
+      await screen.findByRole("button", { name: "Stop transcribing" });
+      expect(picker().value).toBe("small");
+      endRun(svc, a);
+      await screen.findByText(/The new transcript is ready/);
+      expect(picker().value).toBe("small");
+    });
+
+    it("a pending run replaced directly by another pending run on another model keeps the second run's model after its end", async () => {
+      const a = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium", "large-v3"]), { job: a });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const b = job({ jobId: "00000000-0000-4000-8000-0000000000b2", model: "large-v3", status: "running", startedAt: later(2000), updatedAt: later(2000) });
+      act(() => svc.update(b));
+      await waitFor(() => expect(picker().value).toBe("large-v3"));
+      act(() => svc.update({ ...b, status: "done", progress: 1, result: DONE, updatedAt: later(3000) }));
+      await noStop();
+      expect(picker().value).toBe("large-v3");
+    });
+  });
 });
