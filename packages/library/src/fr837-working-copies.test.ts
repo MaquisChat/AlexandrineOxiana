@@ -186,8 +186,14 @@ describe("FR-837 (R896 2): the transcript edit registers itself like an OCR queu
     const links = await linksTo(join(tmpDir(), dir!));
     expect(links).toHaveLength(1);
     kit.clock.now = DAY;
+    let atChange = false;
+    retentionSeams.betweenPlanAndChange = async () => {
+      atChange = true;
+    };
     const destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
-    await until(() => heldTemp.has(dir!));
+    // The destruction ends the edit (its folder set aside, its name held) before its change.
+    await until(() => heldTemp.has(dir!) || atChange);
+    expect(heldTemp.has(dir!)).toBe(true);
     const names = await entries("worker-edit-");
     expect(names).toHaveLength(2);
     expect(names.map(isSetAsideName)).toEqual(names.map((n) => n !== dir));
@@ -219,8 +225,14 @@ describe("FR-837 (R896 2): the transcript edit registers itself like an OCR queu
     const links = await linksTo(join(tmpDir(), dir!));
     hooks.renameFails = (from) => from.endsWith(dir!);
     kit.clock.now = DAY;
+    let atChange = false;
+    retentionSeams.betweenPlanAndChange = async () => {
+      atChange = true;
+    };
     const destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester");
-    await until(() => heldTemp.has(dir!));
+    // The destruction ends the edit (its folder set aside, its name held) before its change.
+    await until(() => heldTemp.has(dir!) || atChange);
+    expect(heldTemp.has(dir!)).toBe(true);
     go.open();
     await destroying;
     expect(await editing).toBeInstanceOf(DestructionInProgressError);
