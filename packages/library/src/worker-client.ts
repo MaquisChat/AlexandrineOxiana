@@ -571,12 +571,14 @@ export class WorkerClient {
     if (!ending) throw new DestructionInProgressError();
     // FR-834 (ruling 5): after the destruction that ended it, the job is ended for good in its journal (it went through),
     // or offered again (it failed: the job is pending, as after a lock).
+    // FR-837 (R892): how it went is kept (`life.destroyed`) for a folder left in place, whose place is released later.
+    const life: { cutEnded: boolean; destroyed?: boolean } = { cutEnded: false };
     ending.onAfter(async (destroyed) => {
+      life.destroyed = destroyed;
       if (destroyed) await this.cancelPending(projectId, id).catch(() => false);
       else this.reofferIfFree(projectId);
     });
     claimed.add(id);
-    const life = { cutEnded: false };
     try {
       return await this.runClaimed(id, projectId, job, resumed, chosenId, life, ending);
     } finally {
@@ -594,7 +596,7 @@ export class WorkerClient {
     job: WorkerJob,
     resumed: JobRecord | undefined,
     chosenId: boolean,
-    life: { cutEnded: boolean },
+    life: { cutEnded: boolean; destroyed?: boolean },
     ending: JobHandle,
   ): Promise<JobResult> {
     let decision: PolicyDecision | undefined;
@@ -859,8 +861,14 @@ export class WorkerClient {
       if (leftInPlace) {
         // FR-834 (R891 2): a folder a destruction cut that could not be moved aside is left to the destruction, which
         // overwrites it in place and removes it; then its place is released, or waited for by the tail as at a lock.
+        // FR-837 (R892, attack B11): when the overwrite failed the owner keeps the place held until it is done; after a
+        // FAILED destruction the job's re-offer then found the place held, so it is offered again once the place is released.
         if (cut.posted && !cut.ended) void ending.shredded.then(() => this.tail(tmp, cut, workerId, posting, projectId));
-        else void ending.shredded.then(() => releasePlace(tmp));
+        else
+          void ending.shredded.then(() => {
+            releasePlace(tmp);
+            if (life.destroyed === false) this.reofferIfFree(projectId);
+          });
       } else if (cut.at && cut.posted && !cut.ended) {
         this.tail(tmp, cut, workerId, posting, projectId);
       } else {
