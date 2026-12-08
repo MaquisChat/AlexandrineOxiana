@@ -600,4 +600,40 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     expect(await runDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
   });
+
+  it("P4 (design H point 4). a lock during the run's own last removal of its work folder: nothing plain once lockProject has returned", async () => {
+    const p = await encrypted();
+    let written = false;
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr825-p4.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        const work = await ctx!.workDir();
+        // A copy the adapter makes at the root of the work folder and never removes (as D7).
+        await writeFile(join(work, "copy.bin"), `copy ${MARK}`);
+        written = true;
+        yield { key: "synthetic:p4", files: [] };
+      },
+    };
+    const atRm = gate();
+    const letGo = gate();
+    let name: string | undefined;
+    fsHooks.beforeRm = async (path) => {
+      if (!written || name !== undefined || !isRunDir(path)) return;
+      name = basename(path);
+      atRm.open();
+      await letGo.opened;
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    await atRm.opened;
+    expect(await plainFiles()).toEqual([".tmp/batch-<id>/copy.bin"]);
+    const locking = repo.lockProject(p.id);
+    expect(await plainFiles()).toEqual([]);
+    expect(await placeOf(name!)).toBe("held");
+    await locking;
+    letGo.open();
+    await h.done;
+    expect(await runDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
 });

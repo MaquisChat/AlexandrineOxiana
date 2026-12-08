@@ -1339,11 +1339,13 @@ class Run {
       // FR-767: Bulk Import, the Zotero Web import, its resume and the Zotero sync alike: locked while a lookup of the
       // run was in the air, its late answer is not kept in memory.
       forgetSensitiveIfLocked(this.repo, this.deps.http, this.projectId);
-      this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
       await watchdog.close();
     }
+    // R928 Part 4 (design FR831-856 H point 4): the lock listener stays on until the work folder's last removal is done
+    // (here, and after the after-stop store and the clean-up below): a lock during them removes the folder at once.
     if (state === "paused" && this.suspending) {
       await this.cleanup();
+      this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
       this.feed.end();
@@ -1359,6 +1361,7 @@ class Run {
         // FR-701 (iv): the work folder goes only once the group in hand is stored: its items' files (a Zotero Web
         // download) are in it, and a scan that stopped the run (a full disk, a cancel) left them queued.
         await this.cleanup();
+        this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
       }
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
