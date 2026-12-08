@@ -14,7 +14,9 @@
 import { delimiter, join } from "node:path";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { link, mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { IndexHandle } from "../index/db.js";
@@ -22,9 +24,23 @@ import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
 import type { Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
+import { destroyRaw, retentionSeams } from "../retention.js";
 import { WorkerClient, WorkerUnavailableError, type WorkerJob } from "../worker-client.js";
 import { createLinkCapture } from "./link-capture.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
+
+const fsHooks = vi.hoisted(() => ({
+  /** Awaited before a removal (`fs/promises` rm) of the path it matches. */
+  beforeRm: undefined as undefined | ((path: string) => Promise<void> | undefined),
+}));
+vi.mock("node:fs/promises", async (orig) => {
+  const real = await orig<typeof import("node:fs/promises")>();
+  const rm = (async (path: unknown, ...rest: unknown[]) => {
+    await fsHooks.beforeRm?.(String(path));
+    return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
+  }) as typeof real.rm;
+  return { ...real, default: { ...real, rm }, rm };
+});
 
 const FAST = 2 ** 10;
 const GOV = `identifiability:
@@ -74,6 +90,9 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   for (const r of releases.splice(0)) r();
+  fsHooks.beforeRm = undefined;
+  retentionSeams.betweenPlanAndChange = undefined;
+  vi.restoreAllMocks();
   await client.close();
   await worker.close();
   for (const [k, v] of Object.entries(savedEnv)) {
@@ -129,8 +148,19 @@ function heldTranscription(go: Promise<void>, reached: () => void): WorkerClient
   });
 }
 
+/** The files in `work` whose bytes are those of one of the stored assets. */
+async function copiesIn(work: string, assets: Array<{ path: string }>): Promise<string[]> {
+  const stored = await Promise.all(assets.map((a) => readFile(join(lib.root, ...a.path.split("/")))));
+  const copies: string[] = [];
+  for (const rel of await walk(work)) {
+    const b = await readFile(join(work, rel));
+    if (stored.some((s) => s.equals(b))) copies.push(rel);
+  }
+  return copies;
+}
+
 describe("FR-837 (R896 1c): a link capture's stored files leave its work folder as soon as they are stored", () => {
-  it("C1. a capture held in its own transcription: no file in capture-<uuid>/ holds the bytes of a stored original (the media, the thumbnail, the snapshot); the captions are still stored afterwards, as before", async () => {
+  it("C1. a capture held in its own transcription: no file in capture-<uuid>/ holds the bytes of a stored original (the media, the thumbnail, the snapshot) nor of the stored captions (Ruling B); the source has its platform captions afterwards, as before", async () => {
     const { project: p } = await repo.createProject({ name: "Cap", governanceYaml: GOV, encryption: { enabled: false } });
     const inTranscription = gate();
     const go = gate();
@@ -145,16 +175,8 @@ describe("FR-837 (R896 1c): a link capture's stored files leave its work folder 
     const sf = await repo.getSource(p.id, sid!);
     const originals = sf.assets.filter((a) => a.role === "original");
     expect(originals.map((a) => a.kind).sort()).toEqual(["platform-metadata", "thumbnail", "video"]);
-    const stored = await Promise.all(originals.map((a) => readFile(join(lib.root, ...a.path.split("/")))));
-    const left = await walk(work);
-    const copies: string[] = [];
-    for (const rel of left) {
-      const b = await readFile(join(work, rel));
-      if (stored.some((s) => s.equals(b))) copies.push(rel);
-    }
-    expect(copies).toEqual([]);
-    // What is not stored as an original stays (the captions file, stored by now as a derived file, among it).
-    expect(left.some((f) => f.endsWith(".vtt"))).toBe(true);
+    expect(sf.assets.filter((a) => a.kind === "platform-captions")).toHaveLength(1);
+    expect(await copiesIn(work, sf.assets)).toEqual([]);
 
     go.open();
     const r = await out;
@@ -162,5 +184,84 @@ describe("FR-837 (R896 1c): a link capture's stored files leave its work folder 
     const after = await repo.getSource(p.id, sid!);
     expect(after.assets.filter((a) => a.kind === "platform-captions")).toHaveLength(1);
     expect((await readdir(join(lib.root, ".tmp"))).filter((n) => n.startsWith("capture-"))).toEqual([]);
+  });
+
+  it("C2 (Ruling B). a capture whose transcription has been stored, held at the end (before its folder's removal): no file in capture-<uuid>/ holds the bytes of a stored transcript, caption or original", async () => {
+    const { project: p } = await repo.createProject({ name: "Cap", governanceYaml: GOV, encryption: { enabled: false } });
+    const atEnd = gate();
+    const go = gate();
+    fsHooks.beforeRm = (path) => {
+      if (!/[/\\]capture-[^/\\]+$/u.test(path)) return undefined;
+      atEnd.open();
+      return go.opened;
+    };
+    const capture = createLinkCapture({ repo, worker: client, index: handle });
+    const out = capture.captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" });
+    await atEnd.opened;
+    const [dir] = (await readdir(join(lib.root, ".tmp"))).filter((n) => n.startsWith("capture-"));
+    const [sid] = repo.listSourceIds(p.id);
+    const sf = await repo.getSource(p.id, sid!);
+    expect(sf.assets.filter((a) => a.kind === "transcript")).toHaveLength(2);
+    expect(await copiesIn(join(lib.root, ".tmp", dir!), sf.assets)).toEqual([]);
+    go.open();
+    expect(await out).toMatchObject({ status: "created", sourceId: sid });
+  });
+
+  it("C3 (Ruling B, 1e). a destruction in progress in the project when the captions are stored: their copy is overwritten (a hard link taken beforehand reads zeros over its full length)", async () => {
+    const { project: p } = await repo.createProject({ name: "Cap", governanceYaml: GOV, encryption: { enabled: false } });
+    const otherFile = join(tmp, "other.mp3");
+    await writeFile(otherFile, "RAW other recording FR837-capture-other-Hz6Pq1");
+    const other = await repo.createSource(
+      p.id,
+      {
+        projectIds: [p.id],
+        type: "interview",
+        title: { variants: [{ lang: "en", kind: "original", value: "Other" }] },
+        creators: [],
+        identifiers: {},
+        caseAttributes: {},
+        availability: { status: "available" },
+        collectionIds: [],
+        tagIds: [],
+        participantIds: [],
+      },
+      [{ path: otherFile, role: "original", handling: "copy" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public", basis: "test basis" }, identifiable: false } },
+    );
+    const planned = gate();
+    const change = gate();
+    retentionSeams.betweenPlanAndChange = async () => {
+      planned.open();
+      await change.opened;
+    };
+    let destroying: Promise<unknown> | undefined;
+    let captionLink: { link: string; size: number } | undefined;
+    const real = repo.addDerivedAsset.bind(repo);
+    vi.spyOn(repo, "addDerivedAsset").mockImplementation(async (...a: Parameters<typeof repo.addDerivedAsset>) => {
+      const input = a[2] as { fromPath: string; kind: string };
+      if (input.kind === "platform-captions" && !captionLink) {
+        const into = join(tmp, "links", randomUUID());
+        await mkdir(into, { recursive: true });
+        await link(input.fromPath, join(into, "captions"));
+        captionLink = { link: join(into, "captions"), size: (await readFile(input.fromPath)).length };
+        destroying = destroyRaw(repo, p.id, [other.assets[0]!.id], "tester").then(
+          (v) => v,
+          (e: unknown) => e,
+        );
+        await planned.opened;
+      }
+      return real(...a);
+    });
+    const inTranscription = gate();
+    const go = gate();
+    const capture = createLinkCapture({ repo, worker: heldTranscription(go.opened, inTranscription.open), index: handle });
+    const out = capture.captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" });
+    await inTranscription.opened;
+    const b = await readFile(captionLink!.link);
+    expect(b.length === captionLink!.size && b.length > 0 && b.every((x) => x === 0)).toBe(true);
+    change.open();
+    expect(await destroying).toMatchObject({ certificate: expect.anything() });
+    go.open();
+    expect(await out).toMatchObject({ status: "created" });
   });
 });

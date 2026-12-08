@@ -434,7 +434,10 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       params: { model: params.model ?? DEFAULT_SPEECH_MODEL, ...(params.language && params.language !== "auto" ? { language: params.language } : {}) },
       entity: { type: "asset", id: media.id },
     });
-    return storeTranscript(repo, projectId, sf.source.id, media, r, params, triggeredBy);
+    const stored = await storeTranscript(repo, projectId, sf.source.id, media, r, params, triggeredBy);
+    // FR-837 (Ruling B): the transcript's files, once stored, leave the work folder at once.
+    await dropStoredCopies({ root, projectId, work, paths: r.files });
+    return stored;
   }
 
   async function transcribe(projectId: string, sf: SourceFile, media: Asset, opts: CaptureOptions, work: string): Promise<{ note: string; tool?: string } | undefined> {
@@ -651,6 +654,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
               triggeredBy: "capture",
             },
           });
+          // FR-837 (Ruling B): a caption, once stored, leaves the work folder at once.
+          await dropStoredCopies({ root, projectId, work, paths: [f] });
         } catch {
           captionsFailed = true;
         }
