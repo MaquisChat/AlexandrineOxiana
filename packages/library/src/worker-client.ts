@@ -511,6 +511,13 @@ export class WorkerClient {
         report(rec.id, rec.projectId, error); // left pending, as it was
         continue;
       }
+      // FR-838 (1): a record whose stored input is a destroyed file (the note that ends it was never written) is ended
+      // quietly as cancelled, as its destruction would have ended it: nothing is sent, nothing is reported.
+      if (extras.input === undefined && (await this.inputDestroyed(rec.projectId, rec.job))) {
+        await this.write(() => cancelPendingJob(this.repo, rec.projectId, rec.id, this.index)).catch(() => false);
+        tell(extras, { claimed: false });
+        continue;
+      }
       if (!input || output === undefined) {
         // The input is not in this library (an old line naming where the library was before a
         // move, an asset that is gone): it fails as a missing input does, recorded once.
@@ -1123,6 +1130,32 @@ export class WorkerClient {
     }
     const path = fromLibraryPath(root, job.input);
     return path === undefined ? undefined : { path, encrypted: job.inputEncrypted === true };
+  }
+
+  /**
+   * FR-838 (1): whether a stored job's input is a destroyed file: its linked asset's record says so, or (a job naming
+   * only a path, whose file is no longer there) the asset at that path does. False when no asset is found, or on any
+   * failure to read (the record is then settled as before).
+   */
+  private async inputDestroyed(projectId: string, job: StoredJob): Promise<boolean> {
+    try {
+      const ref = job.inputAsset;
+      if (ref) {
+        const sf = await this.repo.getSource(projectId, ref.sourceId);
+        return sf.assets.find((a) => a.id === ref.assetId)?.status === "destroyed";
+      }
+      const root = repoLibrary(this.repo).root;
+      const path = fromLibraryPath(root, job.input);
+      if (path === undefined || existsSync(path)) return false;
+      for (const sourceId of this.repo.listSourceIds(projectId)) {
+        const sf = await this.repo.getSource(projectId, sourceId);
+        const asset = sf.assets.find((a) => !a.linked && resolve(root, ...a.path.split("/")) === resolve(path));
+        if (asset) return asset.status === "destroyed";
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   private dropKey(id: string): void {
