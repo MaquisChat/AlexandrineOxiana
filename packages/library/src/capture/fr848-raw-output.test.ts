@@ -28,6 +28,7 @@ import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
 import type { Repo } from "../repo/index.js";
 import { decryptBytes } from "../repo/io.js";
+import { ProjectLockedError } from "../repo/errors.js";
 import { openTestRepo } from "../repo/testing.js";
 import { destroyRaw, retentionSeams } from "../retention.js";
 import { WorkerClient, WorkerUnavailableError, publishSeams, type JobResult, type WorkerJob } from "../worker-client.js";
@@ -188,6 +189,50 @@ async function hasPost(projectId: string, postId: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Whether a source for the post exists after a pause (review F-2): called inside an `rm` hook that holds a removal, so that
+ * a store which does not wait for that removal has time to happen before the look. It looks again every 25 ms and answers
+ * at once when a source appears; otherwise it answers after `ms`.
+ */
+async function hasPostAfterPause(projectId: string, postId: string, ms = 1000): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await hasPost(projectId, postId)) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return hasPost(projectId, postId);
+}
+
+/** A one-item TikTok profile for the fake downloader (its item's download, asked with comments, writes a raw comment list). */
+async function oneItemProfile(): Promise<void> {
+  await writeFile(
+    join(tmp, "profile.json"),
+    JSON.stringify({
+      platform: "tiktok",
+      handle: "fake.dancer",
+      displayName: "Fake Dancer",
+      bio: "Synthetic test profile. Nothing here is real.",
+      links: [],
+      avatar: "https://p16.example/avatar.jpeg",
+      followers: 1,
+      following: 1,
+      items: [{ id: TT_POST, caption: "Dance number 1", timestamp: 1767312000 }],
+    }),
+  );
+  process.env.FAKE_PROFILE_FILE = join(tmp, "profile.json");
+}
+const profileOpts = (transcribe: boolean) => ({ transcribe, ...(transcribe ? { transcribeModel: "tiny" } : {}), includeComments: true, maxItems: 1 }) as const;
+const isComments = (p: string) => /[/\\]capture-[^/\\]+[/\\][^/\\]+\.comments\.json$/u.test(p);
+/** The meta list of a download result when it is one, without adding it. */
+const listed = (meta: Record<string, unknown>, key: string): string[] => (Array.isArray(meta[key]) ? (meta[key] as string[]) : []);
+/** The stored platform-comments originals of the profile's post. */
+async function storedComments(projectId: string): Promise<string[]> {
+  const post = (await Promise.all(repo.listSourceIds(projectId).map((id) => repo.getSource(projectId, id)))).find((sf) => sf.source.identifiers.platformPostId === TT_POST);
+  const out: string[] = [];
+  for (const a of post?.assets.filter((x) => x.kind === "platform-comments") ?? []) out.push(await readFile(storedPath(a), "utf8"));
+  return out;
+}
+
 interface Wrap {
   /** The capture's transcription never answers until `go` opens (then: not running); `reached` is called as it is asked for. */
   held?: { go: Promise<void>; reached: () => void };
@@ -335,11 +380,11 @@ async function referenceKinds(): Promise<{ kinds: string[]; outcome: CaptureOutc
 }
 
 describe("FR-848: the raw info JSON leaves the capture's folder right after its one read (call A)", () => {
-  it("T1. a plain link held in its transcription: the info file was removed while no source for the post existed; no file in the folder holds the info's secrets; the stored snapshot holds the title, not the secrets", async () => {
+  it("T1. a plain link held in its transcription: the info file was removed while no source for the post existed, and the store waited for that removal (the hook pauses before it looks); no file in the folder holds the info's secrets; the stored snapshot holds the title, not the secrets", async () => {
     const p = await project();
     const seen: boolean[] = [];
     fsHooks.beforeRm = async (path) => {
-      if (/[/\\]capture-[^/\\]+[/\\]aoTest00001\.info\.json$/u.test(path)) seen.push(await hasPost(p.id, POST));
+      if (/[/\\]capture-[^/\\]+[/\\]aoTest00001\.info\.json$/u.test(path)) seen.push(await hasPostAfterPause(p.id, POST));
     };
     const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" }));
     expect(seen).toEqual([false]);
@@ -430,10 +475,28 @@ describe("FR-848: the raw info JSON leaves the capture's folder right after its 
     expect(await holding(work, INFO_MARKERS)).toEqual([]);
     expect(await h.release()).toMatchObject({ status: "created" });
   });
+
+  it("T14 (review F-4, probe PF). an info file that cannot be read as JSON (still holding the cookie) leaves too: gone from the folder while held, no file there holds the cookie; the source is saved for review", async () => {
+    const p = await project();
+    const h = await heldCapture(
+      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" }),
+      async (r) => {
+        const [info] = listed(r.meta, "infoJson");
+        expect(info).toMatch(/aoTest00001\.info\.json$/u);
+        await writeFile(info!, 'not json {"http_headers": {"Cookie": "SID=fake-secret-cookie"');
+      },
+    );
+    const work = await onlyCaptureDir();
+    expect((await walk(work)).filter((n) => n.endsWith(".info.json"))).toEqual([]);
+    expect(await holding(work, ["fake-secret-cookie"])).toEqual([]);
+    const outcome = (await h.release()) as CaptureOutcome;
+    expect(outcome).toMatchObject({ status: "needs-review" });
+    expect(repo.listSourceIds(p.id)).toEqual([outcome.sourceId]);
+  });
 });
 
 describe("FR-848: the raw comment lists and the unclassified downloads leave before the store (call B)", () => {
-  it("T3. a profile item with comments, held in its transcription: the raw comment list was removed after its stripped form was written and before the post's source existed; a destruction of the post's originals then leaves no raw comment under .tmp", async () => {
+  it("T3. a profile item with comments, held in its transcription: the raw comment list was removed after its stripped form was written and before the post's source existed, and the store waited for that removal (the hook pauses before it looks); a destruction of the post's originals then leaves no raw comment under .tmp", async () => {
     await writeFile(
       join(tmp, "profile.json"),
       JSON.stringify({
@@ -458,7 +521,7 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
         () => true,
         () => false,
       );
-      seen.push({ source: await hasPost(p.id, m[2]!), stripped });
+      seen.push({ source: await hasPostAfterPause(p.id, m[2]!), stripped });
     };
     const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, TT_PROFILE, { transcribe: true, transcribeModel: "tiny", includeComments: true, maxItems: 1 }));
     expect(seen).toEqual([{ source: false, stripped: true }]);
@@ -549,10 +612,71 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     expect(meta).toContain(TITLE);
     expect(meta).not.toContain("NOT-STRIPPED");
   });
+
+  it("T15 (review F-1, probe PB; Ruling A on call B). a profile item with comments while a destruction of ANOTHER source is in progress: once the raw comment list's name has gone, a hard link to it reads zeros over its full, unchanged length", async () => {
+    await oneItemProfile();
+    const p = await project(COMMENTS_GOV);
+    const d = await holdOtherDestruction(p.id);
+    const links = linkAtPublish(isComments);
+    const h = await heldCapture((w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(true)));
+    for (const dir of await captureDirs()) expect((await walk(join(tmpDir(), dir))).filter((n) => n.endsWith(".comments.json"))).toEqual([]);
+    expect(links).toHaveLength(1);
+    expect(await zeros(links[0]!)).toBe(true);
+    expect(await d.release()).toMatchObject({ certificate: expect.anything() });
+    expect(await h.release()).toMatchObject({ created: 1 });
+  });
+
+  it("T16 (review F-1, probe PC; Ruling A on call B). an unclassified download (a live replay's chat) while a destruction of ANOTHER source is in progress: once its name has gone, a hard link to it reads zeros over its full, unchanged length", async () => {
+    const p = await project();
+    const d = await holdOtherDestruction(p.id);
+    const links: Array<{ link: string; size: number }> = [];
+    const h = await heldCapture(
+      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" }),
+      async (r, work) => {
+        const chat = join(work, "aoTest00001.live_chat.json");
+        await writeFile(chat, JSON.stringify([{ author: "chat_author_x", message: "hello from the replay" }]));
+        listOf(r.meta, "files").push(chat);
+        const into = join(tmp, "links", randomUUID());
+        await mkdir(into, { recursive: true });
+        await link(chat, join(into, "f"));
+        links.push({ link: join(into, "f"), size: (await stat(chat)).size });
+      },
+    );
+    const work = await onlyCaptureDir();
+    expect((await walk(work)).filter((n) => n.endsWith(".live_chat.json"))).toEqual([]);
+    expect(links).toHaveLength(1);
+    expect(await zeros(links[0]!)).toBe(true);
+    expect(await d.release()).toMatchObject({ certificate: expect.anything() });
+    expect(await h.release()).toMatchObject({ status: "created" });
+  });
+
+  it("T17 (review F-3, probe PD; T9's twin for comments). a download listed under the stripped comments' own name (comments-0.platform-comments.json): the store reads the stripped comments, which call B never removes before it", async () => {
+    await oneItemProfile();
+    const p = await project(COMMENTS_GOV);
+    let collided = 0;
+    const h = await heldCapture(
+      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(true)),
+      async (r, work) => {
+        if (listed(r.meta, "comments").length === 0) return;
+        collided++;
+        const same = join(work, "comments-0.platform-comments.json");
+        await writeFile(same, "RAW-COLLIDE");
+        listOf(r.meta, "files").push(same);
+      },
+    );
+    expect(collided).toBe(1);
+    for (const dir of await captureDirs()) expect((await walk(join(tmpDir(), dir))).filter((n) => n.endsWith(".comments.json"))).toEqual([]);
+    const stored = await storedComments(p.id);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toContain("Lovely!");
+    expect(stored[0]).not.toContain("RAW-COLLIDE");
+    expect(JSON.parse(stored[0]!)).toHaveLength(2);
+    expect(await h.release()).toMatchObject({ created: 1 });
+  });
 });
 
 describe("FR-848 (ruling 1f): a removal that fails, a lock during the removal", () => {
-  it("T12. every removal of an info or comments file in capture-<uuid>/ fails (EACCES): the capture answers and stores exactly as when they work; nothing is left unhandled; the folder is gone afterwards", async () => {
+  it("T12. a single link (whose only raw list is its info file): every removal of an info file in capture-<uuid>/ fails (EACCES): the capture answers and stores exactly as when they work; nothing is left unhandled; the folder is gone afterwards", async () => {
     const unhandled: unknown[] = [];
     const on = (e: unknown) => void unhandled.push(e);
     process.on("unhandledRejection", on);
@@ -591,7 +715,58 @@ describe("FR-848 (ruling 1f): a removal that fails, a lock during the removal", 
     expect(await captureDirs()).toEqual([]);
   });
 
-  it("T13. ENCRYPTED: the project is locked as the info file is being removed: the removal still goes through (no key needed), the capture settles, nothing is left unhandled, no capture folder remains", async () => {
+  it("T12b (review F-5). two info files where only the first one's removal fails (EACCES): the second still leaves (gone while held, the first still there); the capture is created", async () => {
+    const p = await project();
+    let failed = 0;
+    fsHooks.beforeRm = (path) => {
+      if (!/[/\\]capture-[^/\\]+[/\\]aoTest00001\.info\.json$/u.test(path)) return undefined;
+      failed++;
+      return Promise.reject(Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" }));
+    };
+    const h = await heldCapture(
+      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" }),
+      async (r, work) => {
+        const extra = join(work, "aoTest00001.zextra.info.json");
+        await writeFile(extra, JSON.stringify({ id: POST, http_headers: { Cookie: "SID=fake-secret-cookie" } }));
+        listOf(r.meta, "infoJson").push(extra);
+      },
+    );
+    expect(failed).toBe(1);
+    const work = await onlyCaptureDir();
+    expect((await walk(work)).filter((n) => n.endsWith(".info.json"))).toEqual(["aoTest00001.info.json"]);
+    expect(await h.release()).toMatchObject({ status: "created" });
+    expect(await captureDirs()).toEqual([]);
+  });
+
+  it("T12c (review F-6). a profile item with comments: every removal of a raw comment list in capture-<uuid>/ fails (EACCES): the item is still created with its stripped comments stored; nothing is left unhandled; no capture folder remains", async () => {
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", on);
+    process.on("uncaughtException", on);
+    onTestFinished(() => {
+      process.off("unhandledRejection", on);
+      process.off("uncaughtException", on);
+    });
+    await oneItemProfile();
+    const p = await project(COMMENTS_GOV);
+    let failed = 0;
+    fsHooks.beforeRm = (path) => {
+      if (!isComments(path)) return undefined;
+      failed++;
+      return Promise.reject(Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" }));
+    };
+    const r = await createLinkCapture({ repo, worker: client, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(false));
+    expect(failed).toBe(1);
+    expect(r).toMatchObject({ created: 1 });
+    const stored = await storedComments(p.id);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toContain("Lovely!");
+    expect(stored[0]).not.toMatch(/SECRET|x-expires|signature/);
+    expect(unhandled).toEqual([]);
+    expect(await captureDirs()).toEqual([]);
+  });
+
+  it("T13. ENCRYPTED: the project is locked as the info file is being removed: the removal still goes through (no key needed), the capture ends with the project's locked error (as a lock anywhere in this window does), nothing is left unhandled, no capture folder remains", async () => {
     const unhandled: unknown[] = [];
     const on = (e: unknown) => void unhandled.push(e);
     process.on("unhandledRejection", on);
@@ -625,7 +800,7 @@ describe("FR-848 (ruling 1f): a removal that fails, a lock during the removal", 
       (v) => ({ v }),
       (e: unknown) => ({ e }),
     );
-    expect(settled).toBeDefined();
+    expect(settled).toEqual({ e: expect.any(ProjectLockedError) });
     expect(locked).toBe(1);
     expect(infoAtEnd).toEqual([false]);
     expect(unhandled).toEqual([]);
