@@ -39,6 +39,11 @@ import type { ImportSourceAdapter, ScanItem } from "./index.js";
 import { referenceMetadata } from "../refman.js";
 import { FakeZotero, guardNetwork } from "../../../tests/zotero/fake-zotero.js";
 import { shredSeams } from "../../fs/shred.js";
+import { stat } from "node:fs/promises";
+import Database from "better-sqlite3";
+import { rememberApprovedFolders } from "../approved-folders.js";
+import { zoteroLocalAdapter } from "../zotero-local.js";
+import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture.mjs";
 
 const hooks = vi.hoisted(() => ({
   /** Single stores so far (1-based in the hooks). */
@@ -936,3 +941,160 @@ async function holdDestruction(p: Project): Promise<() => Promise<unknown>> {
     return r;
   };
 }
+
+// ---------- Ruling R912 1 (the third look's m-1): a person's own file on the early "unchanged" path is left alone ----------
+
+describe("FR-837 (R912 1): a person's own file that an update finds unchanged is never touched", () => {
+  const U = "user:42";
+  let restoreNet: () => void;
+  beforeAll(() => {
+    restoreNet = guardNetwork();
+  });
+  afterAll(() => {
+    restoreNet();
+  });
+  const zdeps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+  const fingerprint = async (path: string) => {
+    const s = await stat(path);
+    return { bytes: await readFile(path), id: [s.ino, s.size, s.mtimeMs] };
+  };
+
+  for (const destroying of [false, true]) {
+    it(`OWN1 (the third look's TL1, ${destroying ? "a destruction of another source held in the project during the re-import" : "plain"}). a Zotero Web linked attachment to a file in an approved folder outside the library, its attachment and parent edited, the file not: the re-import answers unchanged; the person's file is byte-identical with the same inode, size and modification time`, async () => {
+      const z = new FakeZotero();
+      await setSecret("zotero-api-key", z.key);
+      const p = await project();
+      const zweb = { libraryType: "user" as const, libraryId: "42", dispatcher: z.agent, sleep: async () => {} };
+      const personDir = join(tmp, `person-${randomUUID()}`);
+      await mkdir(personDir);
+      const person = join(personDir, "fieldnotes.pdf");
+      await writeFile(person, await marked("Field notes", "FR837-person-linked-Gt6Wz1"));
+      await rememberApprovedFolders(lib, [personDir]);
+      const before = await fingerprint(person);
+      const item = z.addItem(U, { itemType: "journalArticle", title: "Field notes" });
+      const att = z.addItem(U, { itemType: "attachment", linkMode: "linked_file", path: person, contentType: "application/pdf", title: "PDF" }, { parent: item });
+      const first = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+      expect([first.counts.created + first.counts.needsReview, first.counts.failed]).toEqual([1, 0]);
+      const sid = repo.listSourceIds(p.id)[0]!;
+      expect((await repo.getSource(p.id, sid)).assets).toHaveLength(1); // the person's file was stored
+      expect(existsSync(person)).toBe(true);
+
+      z.editItem(U, att, { title: "PDF renamed" });
+      z.editItem(U, item, { title: "Field notes" });
+      const release = destroying ? await holdDestruction(p) : undefined;
+      const r = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+      if (release) expect(await release()).toMatchObject({ certificate: expect.anything() });
+      expect(r.counts).toMatchObject({ unchanged: 1, updated: 0, failed: 0 });
+      expect(existsSync(person)).toBe(true);
+      const after = await fingerprint(person);
+      expect(after.bytes.equals(before.bytes)).toBe(true);
+      expect(after.id).toEqual(before.id);
+    });
+  }
+
+  it("OWN2 (the Zotero Local twin). items whose version alone changed in the person's Zotero, imported again (unchanged): the file in their Zotero storage folder and their linked file in an approved folder are byte-identical with the same inode, size and modification time", async () => {
+    const ZGOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+consent:
+  requireLegalBasis: true
+  defaultLegalBasis:
+    zotero-import: "legitimate interest; Zotero library"
+encryption:
+  atRest: optional
+captureMethods: [zotero_import]
+processing:
+  metadata_lookup: []
+`;
+    const dataDir = join(tmp, "Zotero");
+    const linkedDir = join(tmp, "Elsewhere");
+    const fx = buildZoteroFixture(dataDir, { pdf: await marked("Okafor", "FR837-person-storage-Lp3Ds8"), linkedPdf: await marked("Adebayo", "FR837-person-linked-Mx2Qe5"), linkedDir });
+    const p = (await repo.createProject({ name: `P${Math.random().toString(36).slice(2, 7)}`, governanceYaml: ZGOV, encryption: { enabled: false } })).project;
+    const approve = { approveOutside: { folders: [linkedDir] } };
+    const first = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve)).done;
+    expect(first.counts.failed).toBe(0);
+    const stored = await fingerprint(fx.storagePdf);
+    const linked = await fingerprint(fx.linkedPdf);
+
+    // Zotero bumps the versions of the item with the stored PDF (1) and of the item with the linked one (2); nothing else changes.
+    const db = new Database(fx.db);
+    try {
+      db.prepare("UPDATE items SET version = 7, clientDateModified = '2024-06-01 08:00:00' WHERE itemID IN (1, 2)").run();
+    } finally {
+      db.close();
+    }
+    const r = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve)).done;
+    expect(r.counts).toMatchObject({ created: 0, needsReview: 0, failed: 0, updated: 0, unchanged: 5 });
+    expect([existsSync(fx.storagePdf), existsSync(fx.linkedPdf)]).toEqual([true, true]);
+    const [storedAfter, linkedAfter] = [await fingerprint(fx.storagePdf), await fingerprint(fx.linkedPdf)];
+    expect([storedAfter.bytes.equals(stored.bytes), linkedAfter.bytes.equals(linked.bytes)]).toEqual([true, true]);
+    expect([storedAfter.id, linkedAfter.id]).toEqual([stored.id, linked.id]);
+  });
+});
+
+// ---------- Ruling R912 2 (the third look's m-2): the removal stays out of a mark-only change ----------
+
+describe("FR-837 (R912 2): an item marked gone from Zotero and seen again unchanged gets its mark back first; its download goes after", () => {
+  const U = "user:42";
+  let restoreNet: () => void;
+  beforeAll(() => {
+    restoreNet = guardNetwork();
+  });
+  afterAll(() => {
+    restoreNet();
+  });
+  const zdeps = () => ({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle });
+
+  it("MO1 (the third look's O5). an item in the Zotero bin (marked here), restored with a new attachment version whose file is the same: it is downloaded again; it answers back in Zotero (not updated); its mark is taken back; its download is gone after the change (held at a later item's store)", async () => {
+    const z = new FakeZotero();
+    await setSecret("zotero-api-key", z.key);
+    const p = await project();
+    const zweb = { libraryType: "user" as const, libraryId: "42", dispatcher: z.agent, sleep: async () => {} };
+    const MARK = "FR837-zotero-back-file-Rv4Jn6";
+    const item = z.addItem(U, { itemType: "journalArticle", title: "Street trading" });
+    const att = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "street.pdf", title: "PDF" }, { parent: item, file: { bytes: await marked("Street trading", MARK) } });
+    const first = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+    expect([first.counts.created + first.counts.needsReview, first.counts.failed]).toEqual([1, 0]);
+    const sid = repo.listSourceIds(p.id)[0]!;
+    const earlier = (await repo.getSource(p.id, sid)).source.availability;
+
+    z.trash(U, item);
+    const binned = await (await startZoteroWebImport(zdeps(), p.id, zweb)).done;
+    expect(binned.counts).toMatchObject({ goneInZotero: 1, failed: 0 });
+    expect((await repo.getSource(p.id, sid)).source.availability).toMatchObject({ zotero: "bin" });
+
+    // A later item stored on its own (a located photo), where the run is held at its store's start. The stand-in lists the
+    // newest first: the article, restored and edited last, comes before the photo.
+    const tiffPath = join(tmp, "camera.tif");
+    await buildCameraTiff(tiffPath);
+    const photo = z.addItem(U, { itemType: "journalArticle", title: "Located photo" });
+    const photoAtt = z.addItem(U, { itemType: "attachment", contentType: "image/tiff", filename: "c.tif" }, { parent: photo, file: { bytes: await readFile(tiffPath) } });
+    z.restore(U, item);
+    z.editItem(U, att, { title: "PDF renamed" }); // a new attachment version: downloaded again, its file the same
+    z.editItem(U, item, { title: "Street trading" });
+    z.requests.length = 0;
+
+    const atSingle = gate();
+    const go = gate();
+    let atHold: { files: string[]; withMark: string[]; availability: unknown; assets: number } | undefined;
+    hooks.before = async () => {
+      const sf = await repo.getSource(p.id, sid);
+      atHold = { files: await walk(tmpDir()), withMark: await inTmp(MARK), availability: sf.source.availability, assets: sf.assets.length };
+      atSingle.open();
+      await go.opened;
+    };
+    const h = await startZoteroWebImport(zdeps(), p.id, zweb);
+    await atSingle.opened;
+    expect(await batchDirs()).toHaveLength(1); // the batch still runs
+    expect(z.requests.filter((q) => q.path.endsWith(`/items/${att}/file`)).length).toBe(1); // downloaded again in this run
+    expect(atHold!.files.some((f) => new RegExp(`^batch-[^/]+/zotero-web/${photoAtt}/`, "u").test(f))).toBe(true); // the item in hand's own download is there
+    expect(atHold!.availability).toEqual(earlier); // the mark-only change has gone through: the mark is taken back
+    expect(atHold!.assets).toBe(1); // and nothing was stored
+    expect(atHold!.files.filter((f) => f.includes(`/zotero-web/${att}/`))).toEqual([]);
+    expect(atHold!.withMark).toEqual([]);
+    go.open();
+    const r = await h.done;
+    expect(r.counts).toMatchObject({ backInZotero: 1, backInZoteroUpdated: 0, updated: 0, unchanged: 0 });
+    expect((await repo.getSource(p.id, sid)).source.availability).toEqual(earlier);
+  });
+});
