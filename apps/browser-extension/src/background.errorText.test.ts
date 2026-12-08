@@ -19,6 +19,14 @@ describe("errorText of the background", () => {
   it("a refusal without a reason reads as before", () => {
     expect(errorText(new ApiError("POLICY_DENIED", "This project's rules do not allow that.", 403))).toBe("This project's rules do not allow that.");
   });
+  it("an answer that is not a refusal reads its message alone, even with a reason", () => {
+    expect(errorText(new ApiError("UNAVAILABLE", "The list of paired browsers could not be read, so it was not changed.", 503, "extension-pairings"))).toBe(
+      "The list of paired browsers could not be read, so it was not changed.",
+    );
+  });
+  it("a refusal whose reason is only spaces reads without brackets", () => {
+    expect(errorText(new ApiError("POLICY_DENIED", "This project's rules do not allow that.", 403, "  "))).toBe("This project's rules do not allow that.");
+  });
   it("an error that is not from the service reads as before", () => {
     expect(errorText(new Error("The page did not answer."))).toBe("The page did not answer.");
   });
