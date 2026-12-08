@@ -1257,6 +1257,36 @@ describe("FR-852: the transcription line is read from the service", () => {
     await waitFor(() => expect(screen.queryByText(/Transcribing recordings/)).toBeNull());
   });
 
+  it("an earlier read that answers after the lock's read brings no line back (R28 finding 2)", async () => {
+    let reads = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let heldAnswered = false;
+    server.use(
+      http.get(url("/jobs"), async () => {
+        reads++;
+        if (reads === 1) {
+          await held;
+          heldAnswered = true;
+          return HttpResponse.json(jobsAnswer([running("j1", "p2", 0.05)]));
+        }
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      ...lockHandlers(),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await unlockAndLock(() => reads);
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+    release();
+    await waitFor(() => expect(heldAnswered).toBe(true));
+    await settle();
+    expect(screen.queryByText(/Transcribing recordings/)).toBeNull();
+  });
+
   it("a read that answers [] leaves a line of another kind made by an event (R28 finding 5)", async () => {
     let reads = 0;
     const ev = sseAttempts((n) =>

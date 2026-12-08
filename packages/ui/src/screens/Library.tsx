@@ -412,6 +412,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   /** FR-852 (5): per transcription line, the number of the last event about it; and how many such events have come. */
   const jobEvents = useRef(new Map<string, number>());
   const jobEventCount = useRef(0);
+  /** R28 (finding 2): each read of the running transcriptions takes a number; only the newest read's answer is used. */
+  const readSeq = useRef(0);
   /**
    * FR-852 (5), FR-847 (4): the transcriptions the service holds as running or waiting seed the line (with the progress
    * the service knows) and prune it (a transcription it no longer lists); a line an event spoke of meanwhile is left to
@@ -421,8 +423,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const readTranscriptions = useCallback(() => {
     const from = jobEventCount.current;
     const touched = (key: string) => (jobEvents.current.get(key) ?? 0) > from;
+    const n = ++readSeq.current;
     api.runningTranscriptions().then(
       (list) => {
+        if (n !== readSeq.current) return; // a newer read was sent meanwhile: this older answer neither seeds nor prunes
         const listed = new Map(list.map((t) => [`transcription:${t.jobId}`, t]));
         setJobs((jobs) => {
           const kept = jobs.filter((j) => !j.key.startsWith("transcription:") || listed.has(j.key) || touched(j.key));
