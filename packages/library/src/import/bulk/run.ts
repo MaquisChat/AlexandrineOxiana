@@ -1415,9 +1415,12 @@ class Run {
    * FR-780 (R715): a read of a file given up at a stop, as the condition that stopped it — the project's lock
    * (ProjectLockedError), the library's closing or a suspend (a closing cut), the cancel (an AbortError); a copy given up
    * because ANOTHER project was locked: its folder did not answer (SourceFolderNotAnsweringError). FR-783 (R735 8): a
-   * copy the person stopped waiting for is the same condition, so the batch stops, resumable. Anything else as is.
+   * copy the person stopped waiting for is the same condition, so the batch stops, resumable. A wiped key is the
+   * project's lock. Anything else as is.
    */
   private stopCondition(err: unknown): unknown {
+    // FR-856 (R928 Q1): a key a lock wiped while a read decrypted (KeyWipedError) is this project's lock (R386 a).
+    if (isLockedRefusal(err) && !(err instanceof ProjectLockedError)) return new ProjectLockedError(this.projectId);
     if (!(err instanceof SourceAbandonedError)) return err;
     if (err.reason instanceof SourceWaitStoppedError) return new SourceFolderNotAnsweringError();
     if (err.reason instanceof ProjectLockedError && err.reason.projectId !== this.projectId) return new SourceFolderNotAnsweringError();

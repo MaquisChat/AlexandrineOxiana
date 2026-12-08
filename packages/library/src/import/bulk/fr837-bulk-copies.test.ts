@@ -47,6 +47,7 @@ import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture
 import { serialStore } from "../project-queue.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, noteAbandonedRead, sourceReadsOutstandingUnder } from "../../fs/source-stop.js";
 import type { AuditEvent } from "@ao/core";
+import { KeyWipedError } from "../../crypto/format.js";
 import { LookupCancelledError } from "../../lookup/index.js";
 import { LibraryClosedError, ProjectLockedError, RecoveryPendingError } from "../../repo/errors.js";
 import { readJournal } from "./batch.js";
@@ -1939,6 +1940,7 @@ type Q856 = "one" | "two" | "three";
 const DOI856: Record<Q856, string> = { one: "10.5555/ao.fr856.one", two: "10.5555/ao.fr856.two", three: "10.5555/ao.fr856.three" };
 const TITLE856: Record<Q856, string> = { one: "Refused one", two: "Refused two", three: "Refused three" };
 const KEY856 = (q: Q856) => `synthetic:${q}`;
+const LOCK_NOTE = "The project was locked during the import; unlock it and resume the batch.";
 
 /** A source of `p` with `doi` and `title` (no files), as another writer stores it. */
 const targetByDoi = (p: Project, doi: string, title: string) =>
@@ -2136,6 +2138,20 @@ describe("FR-856, a merge refused at the recheck", () => {
       expect(viaMerge.debug.filter((n) => n.startsWith("bulk import item failed"))).toEqual([]);
     });
   }
+
+  it("R2K. a key wiped during the recheck's merge is the lock", async () => {
+    const run = await recheckBatch({ matched: ["one"] });
+    hooks.merge = async () => {
+      throw new KeyWipedError("k-wiped");
+    };
+    const r = await run.h.done;
+    expect(r.state).toBe("failed");
+    const report = await bulk.batchReport(run.p.id, run.h.batchId);
+    expect(report.notes).toContain(LOCK_NOTE);
+    const lines = await rawLines(run.p);
+    expect(keysOf(lines).filter((k) => k.startsWith("synthetic:"))).toEqual([]);
+    expect(lines.filter((l) => l.outcome === "failed")).toEqual([]);
+  });
 
   /** R2L's run: an encrypted project, locked while the merge at the recheck reads the matched item's file. */
   async function lockedAtRecheck() {
