@@ -1715,9 +1715,45 @@ describe("FR-847: the Speech model list starts on a model that is installed", ()
     });
 
     it("a run that had already ended before the screen opened does not move the list", async () => {
-      await openWith(toolsWith(["tiny", "medium"]), { job: job({ model: "tiny", status: "done", result: { files: [], flaggedSegments: 0 } }) });
-      await new Promise((r) => setTimeout(r, 20));
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: job({ model: "tiny", status: "done", result: { files: [], flaggedSegments: 0 } }) });
+      await waitFor(() => expect(svc.log.jobReads).toBeGreaterThan(0));
+      await waitFor(() => expect(picker().value).toBe("medium"));
       expect(picker().value).toBe("medium");
+    });
+
+    it("a newer run with another job id that has already ended does not give the list the first run's model", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const other = job({ jobId: "00000000-0000-4000-8000-0000000000b2", model: "large-v3", status: "done", progress: 1, result: { files: [], flaggedSegments: 0 }, startedAt: new Date(Date.now() + 500).toISOString(), updatedAt: new Date(Date.now() + 1000).toISOString() });
+      act(() => svc.update(other));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop transcribing" })).toBeNull());
+      expect(picker().value).toBe("medium");
+    });
+
+    it("when the run ends the list is set to the run's model and never to the starting model in between", async () => {
+      const running = job({ model: "tiny", status: "running" });
+      const { svc } = await openWith(toolsWith(["tiny", "medium"]), { job: running });
+      await waitFor(() => expect(picker().value).toBe("tiny"));
+      const taken: string[] = [];
+      const list = picker();
+      const desc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, "selected")!;
+      Object.defineProperty(HTMLOptionElement.prototype, "selected", {
+        configurable: true,
+        get: desc.get!,
+        set(this: HTMLOptionElement, v: boolean) {
+          if (v && this.parentElement === list) taken.push(this.value);
+          desc.set!.call(this, v);
+        },
+      });
+      try {
+        endRun(svc, running);
+        await screen.findByText(/The new transcript is ready/);
+      } finally {
+        Object.defineProperty(HTMLOptionElement.prototype, "selected", desc);
+      }
+      expect(taken.length).toBeGreaterThan(0);
+      expect(new Set(taken)).toEqual(new Set(["tiny"]));
     });
   });
 });
