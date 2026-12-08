@@ -2288,7 +2288,7 @@ Changes 1, 2 and 3 went through the full process. Changes 4 and 5 went through t
 
 ### The open risk, said plainly
 
-- **Change 3's comparison of the file was run on Linux file systems only.** For a Mac it is argued from how the Mac numbers the files on its disks, but not tried on a Mac. Your two destruction tests (T3 and T6) on build 27 are the first run on a Mac. If the check wrongly refused a file that was not swapped, the destruction would fail with the general sentence and nothing would be lost; T3 and T6 are where this is run on a Mac for the first time.
+- **Change 3's comparison of the file was run on Linux file systems only.** For a Mac it is argued from how the Mac numbers the files on its disks, but not tried on a Mac. Your two destruction tests (T3 and T6) on build 27 are the first run on a Mac. If the check wrongly refused a file that was not swapped, the destruction would fail with the general sentence and nothing would be lost.
 - **A library kept in a cloud-synced folder is not covered.**
 - **One narrow case is accepted and written down** (FR-858, and the code's own comment): if another program renames a folder away and puts it back at the very moment the app checks it, a file in it can be removed without being overwritten first. It needs a program of the same user, and the same outcome is reachable by renaming the folder away before the walk starts.
 
