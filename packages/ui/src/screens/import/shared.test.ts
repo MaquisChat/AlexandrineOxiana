@@ -49,7 +49,14 @@ describe("errorText of the import screens follows the one rule for an unavailabl
       "The list of paired browsers could not be read, so it was not changed.",
     );
     expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "This project's rules do not allow that.", reason: "Record a legal basis for identifiable data before storing it" }))).toBe(
-      "The project's rules do not allow this. This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)",
+      "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)",
+    );
+    expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "This project's rules do not allow that." }))).toBe("This project's rules do not allow that.");
+    expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "", reason: "Record a legal basis for identifiable data before storing it" }))).toBe(
+      "The project's rules do not allow this. (Record a legal basis for identifiable data before storing it)",
+    );
+    expect(errorText(new ApiClientError(403, { code: "POLICY_DENIED", message: "  ", reason: "Record a legal basis for identifiable data before storing it" }))).toBe(
+      "The project's rules do not allow this. (Record a legal basis for identifiable data before storing it)",
     );
   });
 });
