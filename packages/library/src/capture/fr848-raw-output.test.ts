@@ -16,12 +16,13 @@
  * of the worker client (the capture's transcription held; a download's result added to), the `fs/promises` `rm` hook,
  * `retentionSeams.betweenPlanAndChange` and `publishSeams.afterFile` (hard links taken into a folder outside the library).
  */
-import { delimiter, join } from "node:path";
-import { link, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { basename, delimiter, join } from "node:path";
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
+import { shredSeams } from "../fs/shred.js";
 import type { Deps } from "../deps.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
@@ -38,14 +39,33 @@ import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
 const fsHooks = vi.hoisted(() => ({
   /** Awaited before a removal (`fs/promises` rm) of the path it matches. */
   beforeRm: undefined as undefined | ((path: string) => Promise<void> | undefined),
+  /** Called once a removal (`fs/promises` rm) of the path has ended without error (second look L-1, probe PZ2). */
+  afterRm: undefined as undefined | ((path: string) => void),
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   const rm = (async (path: unknown, ...rest: unknown[]) => {
     await fsHooks.beforeRm?.(String(path));
-    return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
+    const done = await (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
+    fsHooks.afterRm?.(String(path));
+    return done;
   }) as typeof real.rm;
   return { ...real, default: { ...real, rm }, rm };
+});
+
+const storeHooks = vi.hoisted(() => ({
+  /** Called as the capture's store (`createSourcePreAuthorized`) is entered, with the draft it is given. */
+  onStore: undefined as undefined | ((draft: { identifiers: { platformPostId?: string } }) => void),
+}));
+vi.mock("../repo/repo.js", async (orig) => {
+  const real = await orig<typeof import("../repo/repo.js")>();
+  return {
+    ...real,
+    createSourcePreAuthorized: (...args: Parameters<typeof real.createSourcePreAuthorized>) => {
+      storeHooks.onStore?.(args[2]);
+      return real.createSourcePreAuthorized(...args);
+    },
+  };
 });
 
 const FAST = 2 ** 10;
@@ -121,6 +141,9 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const r of releases.splice(0)) r();
   fsHooks.beforeRm = undefined;
+  fsHooks.afterRm = undefined;
+  storeHooks.onStore = undefined;
+  shredSeams.failFor = undefined;
   retentionSeams.betweenPlanAndChange = undefined;
   publishSeams.afterFile = undefined;
   vi.restoreAllMocks();
@@ -673,6 +696,32 @@ describe("FR-848: the raw comment lists and the unclassified downloads leave bef
     expect(JSON.parse(stored[0]!)).toHaveLength(2);
     expect(await h.release()).toMatchObject({ created: 1 });
   });
+
+  it("T18 (second look L-1 and L-2, probe PZ2; R920 QA). a profile item with comments and a live replay's chat: as the post's store is entered, the real removal of its info file, of its raw comment list and of the chat has already ended, however long the store itself takes", async () => {
+    await oneItemProfile();
+    const p = await project(COMMENTS_GOV);
+    const ended = new Set<string>();
+    fsHooks.afterRm = (path) => void ended.add(path);
+    let raws: string[] = [];
+    const atStore: Array<Record<string, boolean>> = [];
+    storeHooks.onStore = (draft) => {
+      if (draft.identifiers.platformPostId !== TT_POST) return;
+      atStore.push(Object.fromEntries(raws.map((f) => [basename(f), ended.has(f)])));
+    };
+    const worker = wrapped({
+      afterDownload: async (r, work) => {
+        const comments = listed(r.meta, "comments");
+        if (comments.length === 0) return;
+        const chat = join(work, `${TT_POST}.live_chat.json`);
+        await writeFile(chat, JSON.stringify([{ author: "chat_author_x", message: "hello from the replay" }]));
+        listOf(r.meta, "files").push(chat);
+        raws = await Promise.all([...listed(r.meta, "infoJson"), ...comments, chat].map((f) => realpath(f)));
+      },
+    });
+    expect(await createLinkCapture({ repo, worker, index: handle }).captureProfile(p.id, TT_PROFILE, profileOpts(false))).toMatchObject({ created: 1 });
+    expect(raws.map((f) => basename(f))).toEqual([expect.stringMatching(/\.info\.json$/u), expect.stringMatching(/\.comments\.json$/u), `${TT_POST}.live_chat.json`]);
+    expect(atStore).toEqual([Object.fromEntries(raws.map((f) => [basename(f), true]))]);
+  });
 });
 
 describe("FR-848 (ruling 1f): a removal that fails, a lock during the removal", () => {
@@ -734,6 +783,46 @@ describe("FR-848 (ruling 1f): a removal that fails, a lock during the removal", 
     expect(failed).toBe(1);
     const work = await onlyCaptureDir();
     expect((await walk(work)).filter((n) => n.endsWith(".info.json"))).toEqual(["aoTest00001.info.json"]);
+    expect(await h.release()).toMatchObject({ status: "created" });
+    expect(await captureDirs()).toEqual([]);
+  });
+
+  it("T12d (second look L-3; R920 QB). T12b during a destruction of ANOTHER source: the first info file's overwrite fails and its plain removal fails too; the second info file is still overwritten (its hard link reads zeros over its full length) and gone while held; the capture is created", async () => {
+    const p = await project();
+    const d = await holdOtherDestruction(p.id);
+    const first = /[/\\]capture-[^/\\]+[/\\]aoTest00001\.info\.json$/u;
+    let overwriteFailed = 0;
+    let removalFailed = 0;
+    shredSeams.failFor = (path) => {
+      if (!first.test(path)) return false;
+      overwriteFailed++;
+      return true;
+    };
+    fsHooks.beforeRm = (path) => {
+      if (!first.test(path)) return undefined;
+      removalFailed++;
+      return Promise.reject(Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" }));
+    };
+    const links: Array<{ link: string; size: number }> = [];
+    const h = await heldCapture(
+      (w) => createLinkCapture({ repo, worker: w, index: handle }).captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" }),
+      async (r, work) => {
+        const extra = join(work, "aoTest00001.zextra.info.json");
+        await writeFile(extra, JSON.stringify({ id: POST, http_headers: { Cookie: "SID=fake-secret-cookie" } }));
+        listOf(r.meta, "infoJson").push(extra);
+        const into = join(tmp, "links", randomUUID());
+        await mkdir(into, { recursive: true });
+        await link(extra, join(into, "f"));
+        links.push({ link: join(into, "f"), size: (await stat(extra)).size });
+      },
+    );
+    expect(overwriteFailed).toBeGreaterThan(0);
+    expect(removalFailed).toBe(1);
+    const work = await onlyCaptureDir();
+    expect((await walk(work)).filter((n) => n.endsWith(".info.json"))).toEqual(["aoTest00001.info.json"]);
+    expect(links).toHaveLength(1);
+    expect(await zeros(links[0]!)).toBe(true);
+    expect(await d.release()).toMatchObject({ certificate: expect.anything() });
     expect(await h.release()).toMatchObject({ status: "created" });
     expect(await captureDirs()).toEqual([]);
   });
