@@ -261,6 +261,104 @@ describe("FR-837 (R896 2): the transcript edit registers itself like an OCR queu
   });
 });
 
+describe("FR-837 (R906 5): the transcript edit, further cases", () => {
+  it("E4. an edit OF an edit, while a destruction of the RECORDING (the parent both versions derive from) is held before its change: refused with DestructionInProgressError; nothing more is stored", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const first = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" });
+    expect(first.derivation?.parents).toEqual([sf.assets[0]!.id]);
+    const planned = gate();
+    const change = gate();
+    retentionSeams.betweenPlanAndChange = async () => {
+      planned.open();
+      await change.opened;
+    };
+    kit.clock.now = DAY;
+    const destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester").then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    await planned.opened;
+    const again = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT.replace("edited", "edited again"), format: "vtt", basedOn: first.id }).then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    expect(again).toBeInstanceOf(DestructionInProgressError);
+    expect((await transcriptsOf(p, sf.source.id)).map((a) => a.id)).toEqual([first.id]);
+    expect(await entries("worker-edit-")).toEqual([]);
+    change.open();
+    expect(await destroying).toMatchObject({ certificate: expect.anything() });
+  });
+
+  it("E5. an edit whose folder is set aside by a destruction of its recording DURING its store, so that the store cannot read its file: answers DestructionInProgressError, not the store's own error", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const real = kit.repo.addDerivedAsset.bind(kit.repo);
+    let storeError: unknown;
+    let destroying: Promise<unknown> | undefined;
+    vi.spyOn(kit.repo, "addDerivedAsset").mockImplementation(async (...a: Parameters<typeof kit.repo.addDerivedAsset>) => {
+      const from = (a[2] as { fromPath: string }).fromPath;
+      const dir = basename(join(from, ".."));
+      kit.clock.now = DAY;
+      destroying = destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester").then(
+        (v) => v,
+        (e: unknown) => e,
+      );
+      // The destruction ends the edit: its folder moved aside, its name held by an empty file.
+      await until(() => heldTemp.has(dir));
+      try {
+        return await real(...a);
+      } catch (err) {
+        storeError = err;
+        throw err;
+      }
+    });
+    const edit = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" }).then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    expect(storeError).toBeInstanceOf(Error);
+    expect(storeError).not.toBeInstanceOf(DestructionInProgressError);
+    expect(edit).toBeInstanceOf(DestructionInProgressError);
+    expect(await destroying).toMatchObject({ certificate: expect.anything() });
+    expect(await transcriptsOf(p, sf.source.id)).toEqual([]);
+  });
+
+  it("E3. an edit cut by a destruction that then FAILS answers DestructionInProgressError; the same edit saved again afterwards is stored", async () => {
+    const p = await makeProject(kit, GOV);
+    const sf = await recording(p);
+    const atStore = gate();
+    const go = gate();
+    queueSeams.beforeStore = async (kind) => {
+      if (kind !== "edit") return;
+      atStore.open();
+      await go.opened;
+    };
+    const editing = addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" }).then(
+      (v) => v,
+      (e: unknown) => e,
+    );
+    await atStore.opened;
+    const [dir] = await entries("worker-edit-");
+    retentionSeams.betweenPlanAndChange = async () => {
+      // The edit has been cut (its folder set aside, its name held) before the change; the change then fails.
+      await until(() => heldTemp.has(dir!));
+      throw new Error("refused for the test");
+    };
+    kit.clock.now = DAY;
+    await expect(destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester")).rejects.toThrow("refused for the test");
+    retentionSeams.betweenPlanAndChange = undefined;
+    queueSeams.beforeStore = undefined;
+    go.open();
+    expect(await editing).toBeInstanceOf(DestructionInProgressError);
+    expect(await transcriptsOf(p, sf.source.id)).toEqual([]);
+    const again = await addTranscriptVersion(kit.repo, p.id, sf.source.id, { text: VTT, format: "vtt" });
+    expect(again.kind).toBe("transcript");
+    expect((await transcriptsOf(p, sf.source.id)).map((a) => a.id)).toEqual([again.id]);
+    expect((await kit.repo.getSource(p.id, sf.source.id)).assets.find((a) => a.id === sf.assets[0]!.id)?.status).not.toBe("destroyed");
+  });
+});
+
 // ---------- Ruling 1d, the shared helper: only a file inside the work's own folder ----------
 
 describe("FR-837 (R896 1d): the shared helper removes only a file whose real path lies inside the work's own folder", () => {
