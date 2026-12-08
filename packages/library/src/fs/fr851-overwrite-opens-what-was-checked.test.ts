@@ -15,7 +15,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { link, lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -467,6 +467,23 @@ describe("FR-851: a refusal inside a destruction", () => {
     // Its class extends Error directly: no class the service maps is on its chain, so the answer is the general one.
     expect(Object.getPrototypeOf(Object.getPrototypeOf(r.e))).toBe(Error.prototype);
     expect(r.e).toBeInstanceOf(NotTheCheckedFile);
+  });
+});
+
+// ---------- a walked folder that is gone ----------
+
+describe("FR-851 (Ruling R919 Q-B): a walked folder whose name is gone ends its walk without an error", () => {
+  it("NF13. a folder inside the walk removed by another program after its first child: shredPath resolves (a missing name follows nothing) and the walked folder is gone", async () => {
+    const dir = await aside();
+    const F = join(dir, "F");
+    await mkdir(F);
+    await writeFile(join(F, "x.bin"), Buffer.alloc(16 * 1024, 1));
+    await writeFile(join(F, "y.bin"), Buffer.alloc(16 * 1024, 2));
+    const h = hook("afterRm", (x) => x.startsWith(F + sep), () => rmSync(F, { recursive: true, force: true }));
+    const r = await settle(shredPath(dir));
+    expect(h.fired).toBe(true);
+    expect(r.ok ? "resolved" : (r.e as { code?: unknown }).code ?? r.e).toBe("resolved");
+    expect(existsSync(dir)).toBe(false);
   });
 });
 

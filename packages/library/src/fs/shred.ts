@@ -128,7 +128,13 @@ export async function shredPath(path: string, expect?: FileId): Promise<void> {
   if (expect !== undefined && !sameFile(st, expect)) throw new NotTheCheckedFile("other");
   if (st.isDirectory()) {
     for (const name of await fsp.readdir(path)) {
-      await folderStill(path, st);
+      try {
+        await folderStill(path, st);
+      } catch (err) {
+        // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw err;
+      }
       await shredPath(join(path, name));
     }
     await fsp.rm(path, { recursive: true, force: true });
