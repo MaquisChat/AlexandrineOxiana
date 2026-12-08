@@ -10,7 +10,7 @@
  * The run is held at a single store (`createSourceRefusing`, before or after the real one) through a wrapper of the
  * repository module; the group store (`createSourcesRefusing`) is passed through.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -45,7 +45,13 @@ import { rememberApprovedFolders } from "../approved-folders.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
 import { buildZoteroFixture } from "../../../tests/fixtures/zotero/build-fixture.mjs";
 import { serialStore } from "../project-queue.js";
-import { noteAbandonedRead } from "../../fs/source-stop.js";
+import { SourceAbandonedError, SourceFolderNotAnsweringError, noteAbandonedRead, sourceReadsOutstandingUnder } from "../../fs/source-stop.js";
+import type { AuditEvent } from "@ao/core";
+import { LookupCancelledError } from "../../lookup/index.js";
+import { LibraryClosedError, ProjectLockedError, RecoveryPendingError } from "../../repo/errors.js";
+import { readJournal } from "./batch.js";
+import { failedReason } from "./run.js";
+import type { BatchHandle } from "./index.js";
 
 const hooks = vi.hoisted(() => ({
   /** Single stores so far (1-based in the hooks). */
@@ -58,6 +64,10 @@ const hooks = vi.hoisted(() => ({
   groups: 0,
   /** FR-849: awaited after a group store has gone through (before the run goes on). */
   afterGroup: undefined as undefined | (() => Promise<void> | void),
+  /** FR-856: a group store throws what this gives, instead of storing. */
+  groupThrows: undefined as undefined | (() => unknown),
+  /** FR-856: a merge's governed change (`importChange`, op `import.merge`) runs through this (`go` runs the real one). */
+  merge: undefined as undefined | ((go: () => Promise<unknown>) => Promise<unknown>),
 }));
 vi.mock("../../repo/repo.js", async (orig) => {
   const real = await orig<typeof import("../../repo/repo.js")>();
@@ -70,8 +80,14 @@ vi.mock("../../repo/repo.js", async (orig) => {
       await hooks.after?.(n, sf);
       return sf;
     },
+    importChange: (async (...a: Parameters<typeof real.importChange>) => {
+      const hook = hooks.merge;
+      if (hook && (a[4] as { op?: string } | undefined)?.op === "import.merge") return hook(() => real.importChange(...a));
+      return real.importChange(...a);
+    }) as typeof real.importChange,
     createSourcesRefusing: async (...a: Parameters<typeof real.createSourcesRefusing>) => {
       hooks.groups++;
+      if (hooks.groupThrows) throw hooks.groupThrows();
       const out = await real.createSourcesRefusing(...a);
       await hooks.afterGroup?.();
       return out;
@@ -92,6 +108,8 @@ const fsHooks = vi.hoisted(() => ({
   onCall: undefined as undefined | ((op: string, path: string) => void),
   /** FR-849 (Ruling R920 3): a realpath of a path this matches fails (as EIO would); the matcher decides how often. */
   realpathFails: undefined as undefined | ((path: string) => boolean),
+  /** FR-856: awaited before each realpath, with its path. */
+  beforeRealpath: undefined as undefined | ((path: string) => Promise<void>),
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -112,6 +130,7 @@ vi.mock("node:fs/promises", async (orig) => {
       return (fn as (...a: unknown[]) => unknown)(path, ...rest);
     }) as T;
   const realpath = told("realpath", (async (path: unknown, ...rest: unknown[]) => {
+    await fsHooks.beforeRealpath?.(String(path));
     if (fsHooks.realpathFails?.(String(path))) throw Object.assign(new Error("EIO: i/o error, realpath"), { code: "EIO" });
     return (real.realpath as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
   }) as typeof real.realpath);
@@ -181,6 +200,9 @@ afterEach(async () => {
   hooks.before = undefined;
   hooks.after = undefined;
   hooks.afterGroup = undefined;
+  hooks.groupThrows = undefined;
+  hooks.merge = undefined;
+  fsHooks.beforeRealpath = undefined;
   fsHooks.rmFails = undefined;
   fsHooks.failedRms = 0;
   fsHooks.failedPaths.clear();
@@ -603,6 +625,8 @@ interface Entry {
   same?: string;
   /** FR-849 (Ruling R919 2): a second file of the item, written beside the first. */
   extra?: { name: string; bytes: Buffer };
+  /** FR-856: the record's title (default: "Merged here" with a DOI, else "Entry <name>"). */
+  title?: string;
 }
 interface Seen {
   /** The entries' unpacked paths, by name. */
@@ -615,7 +639,7 @@ interface Seen {
  * the batch's work folder (`zip-1/`), then yielded in order. `written` runs once every entry is unpacked; `before` runs
  * before each entry is yielded. After each yield (the engine done with that item), which unpacked files still exist is noted.
  */
-function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Promise<void>; before?: (name: string) => Promise<void> } = {}): ImportSourceAdapter {
+function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Promise<void>; before?: (name: string) => Promise<void>; end?: () => Promise<void> } = {}): ImportSourceAdapter {
   return {
     kind: "zip",
     location: "synthetic-fr837-archive.zip",
@@ -645,10 +669,11 @@ function archiveOf(entries: Entry[], seen: Seen, hooksIn: { written?: () => Prom
             { path: seen.paths.get(e.name)!, mime: "application/pdf", bytes: e.bytes.length },
             ...(e.extra ? [{ path: seen.paths.get(e.extra.name)!, mime: "application/pdf", bytes: e.extra.bytes.length }] : []),
           ],
-          ...(e.meta === false ? {} : { referenceMetadata: referenceMetadata({ type: "article-journal", title: e.doi ? "Merged here" : `Entry ${e.name}`, ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }) }),
+          ...(e.meta === false ? {} : { referenceMetadata: referenceMetadata({ type: "article-journal", title: e.title ?? (e.doi ? "Merged here" : `Entry ${e.name}`), ...(e.doi ? { doi: e.doi } : {}), issued: "2020" }) }),
         };
         seen.afterEach.push({ name: e.name, exists: Object.fromEntries([...seen.paths].map(([n, p]) => [n, existsSync(p)])) });
       }
+      await hooksIn.end?.();
     },
   };
 }
@@ -1899,5 +1924,335 @@ describe("FR-849 (Ruling R921 3): the real folder and archive adapter in a libra
     const after = await fingerprint849(own);
     expect(after.bytes.equals(before.bytes)).toBe(true);
     expect(after.id).toEqual(before.id);
+  });
+});
+
+// ---------- FR-856 (Ruling R928): a merge refused at the recheck fails that one item ----------
+
+const F856 = {
+  one: "FR856-queued-one-Hb4Nq8",
+  two: "FR856-queued-two-Rk2Wv6",
+  three: "FR856-queued-three-Tz9Jd3",
+  four: "FR856-archive-four-Mx5Pc1",
+} as const;
+type Q856 = "one" | "two" | "three";
+const DOI856: Record<Q856, string> = { one: "10.5555/ao.fr856.one", two: "10.5555/ao.fr856.two", three: "10.5555/ao.fr856.three" };
+const TITLE856: Record<Q856, string> = { one: "Refused one", two: "Refused two", three: "Refused three" };
+const KEY856 = (q: Q856) => `synthetic:${q}`;
+
+/** A source of `p` with `doi` and `title` (no files), as another writer stores it. */
+const targetByDoi = (p: Project, doi: string, title: string) =>
+  repo.createSource(
+    p.id,
+    {
+      projectIds: [p.id],
+      type: "article-journal",
+      title: { variants: [{ lang: "en", kind: "original", value: title }] },
+      creators: [],
+      identifiers: { doi },
+      caseAttributes: {},
+      availability: { status: "available" },
+      collectionIds: [],
+      tagIds: [],
+      participantIds: [],
+    },
+    [],
+    { provenance: provenance849() },
+  );
+
+/** Every journal line of the project's first batch, in order (an encrypted project's too; none when there is no journal). */
+const rawLines = async (p: Project) => readJournal(repo, p.id, "imports/batch-0001");
+
+async function auditOf(p: Project): Promise<AuditEvent[]> {
+  const dir = join(lib.root, p.folder, "audit");
+  const out: AuditEvent[] = [];
+  for (const f of (await readdir(dir)).sort()) {
+    for (const line of (await readFile(join(dir, f), "utf8")).split("\n")) if (line.trim()) out.push(JSON.parse(line) as AuditEvent);
+  }
+  return out;
+}
+const mergeDenies = async (p: Project) => (await auditOf(p)).filter((e) => e.decision?.result === "deny" && e.details?.op === "import.merge");
+
+/**
+ * The common set-up (design FR831-856 E.2): merge mode; queued items one, two, three (files in the work folder as Zotero
+ * Web downloads, with reference metadata); the items in `matched` carry a DOI that another writer stores (in the
+ * project's queue) before the archive entry four is yielded (or, `when: "end"`, after the last item), so the flush sees
+ * that someone else stored and checks the group again: each matched item is merged there.
+ */
+async function recheckBatch(opts: {
+  matched: Q856[];
+  when?: "four" | "end";
+  encrypted?: boolean;
+  debug?: string[];
+  onHandle?: (h: BatchHandle) => void;
+  /** Runs right after the other writer stored. */
+  afterOther?: () => void;
+  noOtherWriter?: boolean;
+}) {
+  const p = opts.encrypted
+    ? (
+        await repo.createProject({
+          name: `E${Math.random().toString(36).slice(2, 7)}`,
+          governanceYaml: GOV.replace("atRest: optional", "atRest: required"),
+          encryption: { enabled: true, passphrase: "pw" },
+        })
+      ).project
+    : await project();
+  const bytes = {
+    one: await marked("Queued one", F856.one),
+    two: await marked("Queued two", F856.two),
+    three: await marked("Queued three", F856.three),
+    four: await marked("Archive four", F856.four),
+  };
+  const dirs: Record<Q856, string> = { one: "zotero-web/ONE00001", two: "zotero-web/TWO00002", three: "zotero-web/THR00003" };
+  const entries: Entry[] = (["one", "two", "three"] as const).map((q) => ({
+    name: `${q}.pdf`,
+    bytes: bytes[q],
+    key: KEY856(q),
+    dir: dirs[q],
+    title: opts.matched.includes(q) ? TITLE856[q] : `Queued ${q}`,
+    ...(opts.matched.includes(q) ? { doi: DOI856[q] } : {}),
+  }));
+  const when = opts.when ?? "four";
+  if (when === "four") entries.push({ name: "four.pdf", bytes: bytes.four, title: "Archive four" });
+  const other = async () => {
+    if (opts.noOtherWriter) return;
+    await serialStore(repo, p.id, async () => {
+      for (const q of opts.matched) await targetByDoi(p, DOI856[q], TITLE856[q]);
+    });
+    opts.afterOther?.();
+  };
+  const seen = newSeen();
+  const adapter = archiveOf(entries, seen, {
+    before: async (name) => {
+      if (when === "four" && name === "four.pdf") await other();
+    },
+    end: async () => {
+      if (when === "end") await other();
+    },
+  });
+  const b = opts.debug ? createBulkImport({ repo, http: new HttpClient({ libraryRoot: lib.root, dispatcher: agent, sleep: async () => {}, maxRetries: 0 }), index: handle, debug: (n) => void opts.debug!.push(n) }) : bulk;
+  const h = await b.startBatch(p.id, adapter, { duplicates: "merge" });
+  opts.onHandle?.(h);
+  return { p, h, seen, bytes, entries };
+}
+
+/** Every merge's change is refused by the rules (the capture is taken out of them for that change only, as T5 does). */
+function refuseMerges(p: Project): void {
+  const govPath = join(lib.root, p.folder, "governance.yaml");
+  hooks.merge = async (go) => {
+    const before = await readFile(govPath, "utf8");
+    await writeFile(govPath, before.replace("captureMethods: [manual_upload, zotero_import]", "captureMethods: [zotero_import]"));
+    try {
+      return await go();
+    } finally {
+      await writeFile(govPath, before);
+    }
+  };
+}
+
+const keysOf = (lines: Array<{ key: string }>) => lines.map((l) => l.key);
+/** How many sources of `p` hold `bytes` as an original, by the assets' recorded SHA-256 (an encrypted project's too). */
+const sourcesWithSha = async (p: Project, bytes: Buffer) => {
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  let n = 0;
+  for (const id of repo.listSourceIds(p.id)) if ((await repo.getSource(p.id, id)).assets.some((a) => a.role === "original" && a.sha256 === sha)) n++;
+  return n;
+};
+const storedOnce = async (p: Project, bytes: Buffer) => expect(await sourcesWithSha(p, bytes)).toBe(1);
+
+describe("FR-856, a merge refused at the recheck", () => {
+  for (const refused of ["one", "two", "three"] as const) {
+    it(`R1 (refused ${refused === "one" ? "first" : refused === "two" ? "middle" : "last"}). a merge refused at the recheck: that item fails with the refusal's reason; the others and a4 are stored; one line each`, async () => {
+      const debug: string[] = [];
+      const run = await recheckBatch({ matched: [refused], debug });
+      refuseMerges(run.p);
+      const r = await run.h.done;
+      const { p } = run;
+      expect(r.state).toBe("finished");
+      expect(r.deniedByRules).toBeUndefined();
+      const lines = await rawLines(p);
+      expect(keysOf(lines).sort()).toEqual([KEY856("one"), KEY856("three"), KEY856("two"), entryKey("four.pdf")].sort());
+      const denies = await mergeDenies(p);
+      expect(denies).toHaveLength(1);
+      const reason = denies[0]!.decision!.reason!;
+      expect(reason).toBeTruthy();
+      const line = lines.find((l) => l.key === KEY856(refused))!;
+      expect(line).toMatchObject({ outcome: "failed", reason });
+      for (const l of lines.filter((x) => x.key !== KEY856(refused))) {
+        expect(["created", "needs-review"]).toContain(l.outcome);
+        expect(l.reason).not.toBe(reason);
+      }
+      for (const q of (["one", "two", "three"] as const).filter((x) => x !== refused)) await storedOnce(p, run.bytes[q]);
+      await storedOnce(p, run.bytes.four);
+      expect(await sourcesWithSha(p, run.bytes[refused])).toBe(0);
+      expect(r.counts).toMatchObject({ failed: 1, merged: 0 });
+      const report = await bulk.batchReport(p.id, run.h.batchId);
+      expect(report.governance.filter((g) => g.items !== undefined)).toEqual([{ action: "store", result: "deny", reason, items: 1 }]);
+    });
+  }
+
+  const STOPS: Array<[string, (p: Project) => unknown]> = [
+    ["a full disk (ENOSPC)", () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" })],
+    ["a project that refuses every write (RecoveryPendingError)", (p) => new RecoveryPendingError(p.id)],
+    ["the project's lock (ProjectLockedError)", (p) => new ProjectLockedError(p.id)],
+    ["a copy given up at this project's lock", (p) => new SourceAbandonedError(new ProjectLockedError(p.id), "copy")],
+    ["a copy given up at another project's lock", () => new SourceAbandonedError(new ProjectLockedError("other"), "copy")],
+    ["the library's closing (LibraryClosedError)", () => new LibraryClosedError()],
+    ["a lookup the closing cut (LookupCancelledError)", () => new LookupCancelledError()],
+    ["a source folder that does not answer", () => new SourceFolderNotAnsweringError()],
+    ["a cancel (AbortError)", () => Object.assign(new Error("The operation was aborted."), { name: "AbortError" })],
+  ];
+  for (const [what, make] of STOPS) {
+    it(`R2 (${what}). a stop thrown by the merge at the recheck ends the batch as that stop does; no item of the group gets a line`, async () => {
+      const cancel = what.startsWith("a cancel");
+      const end = async (via: "merge" | "group") => {
+        const debug: string[] = [];
+        let h: BatchHandle | undefined;
+        const run = await recheckBatch({ matched: via === "merge" ? ["one"] : [], noOtherWriter: via === "group", debug, onHandle: (x) => (h = x) });
+        // (the handle is known long before the archive entry four is yielded)
+        const thrower = () => {
+          if (cancel) h!.cancel();
+          return make(run.p);
+        };
+        if (via === "merge")
+          hooks.merge = async () => {
+            throw thrower();
+          };
+        // The group store throws the same: what that gives today is what the recheck's stop must give.
+        else hooks.groupThrows = thrower;
+        const r = await run.h.done;
+        hooks.merge = undefined;
+        hooks.groupThrows = undefined;
+        const report = await bulk.batchReport(run.p.id, run.h.batchId);
+        return { r, report, run, debug };
+      };
+      const viaMerge = await end("merge");
+      const viaGroup = await end("group");
+      expect({ state: viaMerge.r.state, deniedByRules: viaMerge.r.deniedByRules, notes: viaMerge.report.notes }).toEqual({ state: viaGroup.r.state, deniedByRules: viaGroup.r.deniedByRules, notes: viaGroup.report.notes });
+      const lines = await rawLines(viaMerge.run.p);
+      expect(keysOf(lines).filter((k) => k.startsWith("synthetic:"))).toEqual([]);
+      expect(viaMerge.report.governance.filter((g) => g.items !== undefined)).toEqual([]);
+      expect(viaMerge.debug.filter((n) => n.startsWith("bulk import item failed"))).toEqual([]);
+    });
+  }
+
+  /** R2L's run: an encrypted project, locked while the merge at the recheck reads the matched item's file. */
+  async function lockedAtRecheck() {
+    let armed = false;
+    const reached = gate();
+    const letGo = gate();
+    let onePath: string | undefined;
+    let heldOnce = false;
+    fsHooks.beforeRealpath = async (path) => {
+      if (!armed || heldOnce || path !== onePath) return;
+      heldOnce = true;
+      reached.open();
+      await letGo.opened;
+    };
+    const run = await recheckBatch({
+      matched: ["one"],
+      encrypted: true,
+      afterOther: () => {
+        armed = true;
+      },
+    });
+    onePath = undefined;
+    await until(() => run.seen.paths.has("one.pdf"));
+    onePath = run.seen.paths.get("one.pdf");
+    await reached.opened;
+    await repo.lockProject(run.p.id);
+    const r = await run.h.done;
+    letGo.open();
+    await until(() => sourceReadsOutstandingUnder(tmpDir()) === undefined);
+    await repo.unlockProject(run.p.id, "pw");
+    return { ...run, r };
+  }
+
+  it("R2L. a real lock while the matched item's merge reads its file: the batch ends at the lock; no item of the group gets a line", async () => {
+    const run = await lockedAtRecheck();
+    expect(run.r.state).toBe("failed");
+    expect(run.r.counts.failed).toBe(0);
+    const lines = await rawLines(run.p);
+    expect(keysOf(lines).filter((k) => k.startsWith("synthetic:"))).toEqual([]);
+    // The work folder: gone, or its place held (released by the run's end).
+    for (const n of await batchDirs()) {
+      const st = await stat(join(tmpDir(), n));
+      expect(st.isFile() && st.size === 0).toBe(true);
+    }
+    expect(await inTmp(F856.one)).toEqual([]);
+  });
+
+  it("R3. the item refused at the recheck has its work-folder file removed once the group's store has returned", async () => {
+    const run = await recheckBatch({ matched: ["one"] });
+    refuseMerges(run.p);
+    const r = await run.h.done;
+    expect(r.state).toBe("finished");
+    const past = run.seen.afterEach.find((e) => e.name === "four.pdf")!;
+    expect(past.exists).toMatchObject({ "one.pdf": false, "two.pdf": false, "three.pdf": false });
+  });
+
+  it("R4. two refused in one recheck: two lines, two deny events, items: 2", async () => {
+    const run = await recheckBatch({ matched: ["one", "three"] });
+    refuseMerges(run.p);
+    const r = await run.h.done;
+    expect(r.state).toBe("finished");
+    const lines = await rawLines(run.p);
+    expect(keysOf(lines).sort()).toEqual([KEY856("one"), KEY856("three"), KEY856("two"), entryKey("four.pdf")].sort());
+    const denies = await mergeDenies(run.p);
+    expect(denies).toHaveLength(2);
+    const reason = denies[0]!.decision!.reason!;
+    expect(lines.filter((l) => l.outcome === "failed").map((l) => [l.key, l.reason]).sort()).toEqual([
+      [KEY856("one"), reason],
+      [KEY856("three"), reason],
+    ]);
+    await storedOnce(run.p, run.bytes.two);
+    await storedOnce(run.p, run.bytes.four);
+    const report = await bulk.batchReport(run.p.id, run.h.batchId);
+    expect(report.governance.filter((g) => g.items !== undefined)).toEqual([{ action: "store", result: "deny", reason, items: 2 }]);
+  });
+
+  it("R5. an unexpected error in the merge at the recheck: failed with the unexpected-error sentence and its cause; deny counts untouched", async () => {
+    const debug: string[] = [];
+    const run = await recheckBatch({ matched: ["one"], debug });
+    hooks.merge = async () => {
+      throw new TypeError("not a function");
+    };
+    const r = await run.h.done;
+    expect(r.state).toBe("finished");
+    const lines = await rawLines(run.p);
+    expect(lines.find((l) => l.key === KEY856("one"))).toMatchObject({ outcome: "failed", reason: failedReason("TypeError"), cause: "TypeError" });
+    expect(debug.filter((n) => n.startsWith("bulk import item failed")).map((n) => n.split("\n")[0])).toEqual([expect.stringContaining("TypeError")]);
+    const report = await bulk.batchReport(run.p.id, run.h.batchId);
+    expect(report.governance.filter((g) => g.items !== undefined)).toEqual([]);
+    await storedOnce(run.p, run.bytes.two);
+    await storedOnce(run.p, run.bytes.three);
+    await storedOnce(run.p, run.bytes.four);
+  });
+
+  it("R6. a stop at the recheck, then unlock and resume: each item imported exactly once", async () => {
+    const run = await lockedAtRecheck();
+    expect(run.r.state).toBe("failed");
+    // Resumed with a fresh adapter (its files written again), as FR-825's 5f.
+    const seen2 = newSeen();
+    const again = await (await bulk.resumeBatch(run.p.id, run.h.batchId, archiveOf(run.entries, seen2))).done;
+    expect(again.state).toBe("finished");
+    const lines = await rawLines(run.p);
+    const keys = keysOf(lines);
+    for (const k of [KEY856("one"), KEY856("two"), KEY856("three"), entryKey("four.pdf")]) expect(keys.filter((x) => x === k)).toHaveLength(1);
+    for (const q of ["one", "two", "three", "four"] as const) await storedOnce(run.p, run.bytes[q]);
+    expect(await batchDirs()).toEqual([]);
+  });
+
+  it("R7. the group stored at the scan's end: a refused merge at the recheck no longer ends the batch", async () => {
+    const run = await recheckBatch({ matched: ["two"], when: "end" });
+    refuseMerges(run.p);
+    const r = await run.h.done;
+    expect(r.state).toBe("finished");
+    expect(r.deniedByRules).toBeUndefined();
+    const lines = await rawLines(run.p);
+    expect(lines.find((l) => l.key === KEY856("two"))).toMatchObject({ outcome: "failed" });
+    await storedOnce(run.p, run.bytes.one);
+    await storedOnce(run.p, run.bytes.three);
   });
 });

@@ -2107,8 +2107,9 @@ class Run {
 
   /**
    * Stores go through the project's queue (R81 I4). FR-849 (R918): once the store has returned, every item of the group
-   * has its final line (stored, a duplicate or merge at the recheck, failed at revalidation, or stored or failed one by
-   * one), so the group's own files in the work folder go, outside the store's turn. On a throw nothing is removed.
+   * has its final line (stored, a duplicate or merge at the recheck, failed at the recheck (FR-856), failed at
+   * revalidation, or stored or failed one by one), so the group's own files in the work folder go, outside the store's
+   * turn. On a throw nothing is removed.
    */
   private async flush(): Promise<void> {
     const queued = this.group;
@@ -2162,7 +2163,15 @@ class Run {
       const still: Queued[] = [];
       for (const q of queued) {
         dedupe.dropPending([q.placeholder]); // its own placeholder must not match itself
-        const e = await this.recheck(q, dedupe);
+        // FR-856 (R928): a merge decided here whose change is refused (or fails) fails this item alone, as the fallback
+        // loop below does; a stop of the batch is rethrown by `itemError` as it is (the rest of the group then leaves
+        // this run without a line, and a resume takes it up). A failed item's placeholder is not put back.
+        let e: JournalEntry | null;
+        try {
+          e = await this.recheck(q, dedupe);
+        } catch (caught) {
+          e = this.itemError(q.item, caught);
+        }
         if (e) this.latest.set(q.item.key, e);
         else {
           dedupe.addPending(q.placeholder, candidateKey(q.r, q.prep.shas));
