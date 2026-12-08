@@ -214,7 +214,19 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   /** Said with the run (e.g. a start refused because one is already going). */
   const [jobNote, setJobNote] = useState<string | undefined>();
   const runModel = isPending(job) ? TRANSCRIPTION_MODELS.find((m) => m === job.model) : undefined;
-  const model: TranscriptionModel = chosenModel ?? runModel ?? startingModel(installedModels);
+  /** FR-852: the model of the run that last ended while this screen was open; the list stays on it until the person picks. */
+  const [endedModel, setEndedModel] = useState<TranscriptionModel | undefined>();
+  /** The run the list is following (its job id and model), kept from one render to the next. */
+  const [followed, setFollowed] = useState<{ jobId: string; model: TranscriptionModel } | undefined>();
+  // Worked out while rendering, not in an effect: the render that shows the run as ended already has its model, so the
+  // list never passes through the starting model on the way (React throws this render away and runs it again at once).
+  if (runModel && job) {
+    if (followed?.jobId !== job.jobId || followed.model !== runModel) setFollowed({ jobId: job.jobId, model: runModel });
+  } else if (followed && job && job.jobId === followed.jobId) {
+    setEndedModel(followed.model);
+    setFollowed(undefined);
+  }
+  const model: TranscriptionModel = chosenModel ?? runModel ?? endedModel ?? startingModel(installedModels);
   const jobRef = useRef(job);
   jobRef.current = job;
   /**

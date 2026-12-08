@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { openForOverwrite, overwriteThrough, shredPath } from "./fs/shred.js";
+import { folderStill, openForOverwrite, overwriteThrough, shredPath } from "./fs/shred.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
 /** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
@@ -316,16 +316,23 @@ export async function removeStaleEntry(path: string): Promise<void> {
   await fsp.rm(path, { recursive: true, force: true }).catch(() => {});
 }
 
-/** Overwrites every regular file at or under `path` (walked by `lstat`, links not followed), carrying on past a failure. Never throws. */
+/**
+ * Overwrites every regular file at or under `path` (walked by `lstat`, links not followed), carrying on past a failure. Never throws.
+ * FR-851: each file is opened only if it is the regular file its `lstat` found, and a folder is checked again before each
+ * of its children (a folder that is no longer the one walked is left: the entry's removal meets a link as a link).
+ */
 async function overwriteEach(path: string): Promise<void> {
-  const st = await fsp.lstat(path).catch(() => null);
+  const st = await fsp.lstat(path, { bigint: true }).catch(() => null);
   if (st?.isDirectory()) {
-    for (const name of await fsp.readdir(path).catch(() => [] as string[])) await overwriteEach(join(path, name));
+    for (const name of await fsp.readdir(path).catch(() => [] as string[])) {
+      if (!(await folderStill(path, st).then(() => true, () => false))) return;
+      await overwriteEach(join(path, name));
+    }
     return;
   }
   if (!st?.isFile()) return;
   try {
-    const fh = await openForOverwrite(path);
+    const fh = await openForOverwrite(path, st);
     try {
       await overwriteThrough(fh);
     } finally {
