@@ -3,8 +3,8 @@
  * files to be overwritten, so that when `destroyRaw` returns no `library.sqlite*` file holds a destroyed-only word; the
  * start of a rebuild leaves running passes' files alone; symbolic links with the prefixes are removed, never followed.
  */
-import { readFileSync, readdirSync } from "node:fs";
-import { link, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
@@ -18,6 +18,8 @@ import { createIndexSink } from "./sink.js";
 
 let kit: Kit;
 let handle: IndexHandle;
+/** Read descriptors the tests hold: closed only after the pass and the handle are closed. */
+let heldFds: number[] = [];
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr833o-");
@@ -31,8 +33,21 @@ afterEach(async () => {
   } catch {
     // already closed
   }
+  for (const fd of heldFds.splice(0)) closeSync(fd);
   await kit.close();
 });
+
+/** What a held descriptor reads over the file's whole current length. */
+function readHeld(fd: number): Buffer {
+  const size = fstatSync(fd).size;
+  const b = Buffer.alloc(size);
+  for (let off = 0; off < size; ) {
+    const n = readSync(fd, b, off, size - off, off);
+    if (n === 0) break;
+    off += n;
+  }
+  return b;
+}
 
 const GOV = `identifiability:
   containsIdentifiable: true
@@ -281,7 +296,8 @@ describe("R880 1: a destruction ends the pass it overtakes and waits for its fil
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
     rebuildSeams.beforeDiscard = () => held;
-    let links: string[] = [];
+    // Read descriptors held on the pass's files (FR-833 round 28: a hard link would give each a second name, never written).
+    let links: number[] = [];
     let destruction: Promise<string> | undefined;
     let t0 = 0;
     let passes = 0;
@@ -291,9 +307,9 @@ describe("R880 1: a destruction ends the pass it overtakes and waits for its fil
         beforeComplete: async (signal?: AbortSignal) => {
           if (passes++ > 0) return;
           for (const f of passFiles()) {
-            const to = join(kit.tmp, `bound-${f}`);
-            await link(join(kit.lib.root, f), to);
-            links.push(to);
+            const fd = openSync(join(kit.lib.root, f), "r");
+            heldFds.push(fd);
+            links.push(fd);
           }
           t0 = Date.now();
           destruction = destroy(p, list[0]!).then(() => "returned");
@@ -319,7 +335,7 @@ describe("R880 1: a destruction ends the pass it overtakes and waits for its fil
     expect(passes).toBe(2);
     expect(passFiles()).toEqual([]);
     expect(links.length).toBeGreaterThan(0);
-    for (const l of links) expect(readFileSync(l).every((b) => b === 0), l).toBe(true);
+    for (const [i, l] of links.entries()) expect(readHeld(l).every((b) => b === 0), `held file ${i}`).toBe(true);
     links = [];
   }, 60_000);
 });
