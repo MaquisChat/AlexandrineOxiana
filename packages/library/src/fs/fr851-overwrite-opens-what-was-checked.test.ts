@@ -15,7 +15,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { constants, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { link, lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,7 +26,7 @@ import { destroyRaw, retentionSeams } from "../retention.js";
 import { dropStoredCopies } from "../stored-copies.js";
 import { transcriptionJob } from "../transcription-jobs.js";
 import { WorkerClient } from "../worker-client.js";
-import { NotTheCheckedFile, openForOverwrite, overwriteThrough, shredPath } from "./shred.js";
+import { NotTheCheckedFile, openForOverwrite, overwriteThrough, shredPath, shredSeams } from "./shred.js";
 
 type Kind = "afterLstat" | "beforeOpen" | "afterClose" | "afterRm";
 interface Hook {
@@ -40,6 +40,7 @@ const hooks = vi.hoisted(() => ({
   list: [] as Array<{ kind: string; match: (p: string) => boolean; run: (p: string) => void; fired: boolean }>,
   opens: 0,
   closes: 0,
+  openFlags: [] as Array<{ path: string; flags: unknown }>,
 }));
 
 vi.mock("node:fs/promises", async (orig) => {
@@ -58,6 +59,7 @@ vi.mock("node:fs/promises", async (orig) => {
   }) as typeof real.lstat;
   const open = (async (p: Parameters<typeof real.open>[0], flags?: Parameters<typeof real.open>[1], mode?: Parameters<typeof real.open>[2]) => {
     fire("beforeOpen", p);
+    hooks.openFlags.push({ path: String(p), flags });
     const fh = await real.open(p, flags, mode);
     hooks.opens++;
     const close = fh.close.bind(fh);
@@ -85,11 +87,13 @@ beforeEach(async () => {
   hooks.list.length = 0;
   hooks.opens = 0;
   hooks.closes = 0;
+  hooks.openFlags.length = 0;
   await mkdir(tmpDir(), { recursive: true });
 });
 afterEach(async () => {
   hooks.list.length = 0;
   retentionSeams.betweenPlanAndChange = undefined;
+  shredSeams.failFor = undefined;
   for (const c of closers.splice(0)) await c();
   await kit.close();
 });
@@ -202,6 +206,8 @@ describe("FR-851: the overwrite's open refuses what is not the file it checked",
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.e).toBeInstanceOf(NotTheCheckedFile);
+    // The open went through the swapped folder to another regular file: refused by the identity compare.
+    expect(r.e.kind).toBe("other");
   });
 
   it.skipIf(win)("NF4. the walked folder swapped for a link to a person's folder after its first child is done: the walk stops (folder), both of the person's same-named files identical and present", async () => {
@@ -376,6 +382,11 @@ describe("FR-851 (Q2): a destruction's stray trash copies keep the identity they
     expect(existsSync(p.file(base))).toBe(true);
     expect(snap(p.file(base))).toEqual(before);
     expect(first.ok).toBe(false);
+    // The rejection is the guard's own (the stray is not the file found when it was collected), not some other failure.
+    if (!first.ok) {
+      expect(first.e).toBeInstanceOf(NotTheCheckedFile);
+      expect(first.e.kind).toBe("other");
+    }
     retentionSeams.betweenPlanAndChange = undefined;
     const again = await settle(destroyRaw(kit.repo, proj.id, [original.id], "tester"));
     expect(again.ok).toBe(true);
@@ -467,6 +478,115 @@ describe("FR-851: a refusal inside a destruction", () => {
     // Its class extends Error directly: no class the service maps is on its chain, so the answer is the general one.
     expect(Object.getPrototypeOf(Object.getPrototypeOf(r.e))).toBe(Error.prototype);
     expect(r.e).toBeInstanceOf(NotTheCheckedFile);
+  });
+});
+
+// ---------- the review's additions (Ruling R919 Q-D) ----------
+
+/** A person's folder outside the library holding `F/x.bin` and `F/y.bin` (a real folder of the walked folder's name). */
+async function personsWithF(): Promise<{ dir: string; x: string; y: string }> {
+  const dir = join(kit.tmp, "my-files", randomUUID());
+  await mkdir(join(dir, "F"), { recursive: true });
+  const x = join(dir, "F", "x.bin");
+  const y = join(dir, "F", "y.bin");
+  await writeFile(x, `a person's own x.bin ${randomUUID()}`);
+  await writeFile(y, `a person's own y.bin ${randomUUID()}`);
+  return { dir, x, y };
+}
+
+describe("FR-851 (Ruling R919 Q-D): a folder above the walked folder swapped for a link to a person's folder with a real folder of the same name", () => {
+  it.skipIf(win)("NF14. shredPath: the walk's start swapped after the first child of F is removed, so F's name now reaches the person's real F: refused (folder), both of the person's files present and identical", async () => {
+    const p = await personsWithF();
+    const before = [snap(p.x), snap(p.y)];
+    const dir = await aside();
+    const F = join(dir, "F");
+    await mkdir(F);
+    await writeFile(join(F, "x.bin"), Buffer.alloc(16 * 1024, 1));
+    await writeFile(join(F, "y.bin"), Buffer.alloc(16 * 1024, 2));
+    const h = hook("afterRm", (x) => x.startsWith(F + sep), () => swapForLink(dir, p.dir));
+    const r = await settle(shredPath(dir));
+    expect(h.fired).toBe(true);
+    expect(existsSync(p.x) && existsSync(p.y)).toBe(true);
+    expect([snap(p.x), snap(p.y)]).toEqual(before);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.e).toBeInstanceOf(NotTheCheckedFile);
+    expect(r.e.kind).toBe("folder");
+  });
+
+  it.skipIf(win)("NF15. the sweep's overwrite: the set-aside folder swapped after the first file of F is overwritten, so F's name now reaches the person's real F: the sweep resolves, both of the person's files present and identical, the entry's name is gone", async () => {
+    const p = await personsWithF();
+    const before = [snap(p.x), snap(p.y)];
+    const entry = await aside();
+    const F = join(entry, "F");
+    await mkdir(F);
+    await writeFile(join(F, "x.bin"), Buffer.alloc(16 * 1024, 1));
+    await writeFile(join(F, "y.bin"), Buffer.alloc(16 * 1024, 2));
+    const h = hook("afterClose", (x) => x.startsWith(F + sep), () => swapForLink(entry, p.dir));
+    await expect(removeStaleEntry(entry)).resolves.toBeUndefined();
+    expect(h.fired).toBe(true);
+    expect(existsSync(p.x) && existsSync(p.y)).toBe(true);
+    expect([snap(p.x), snap(p.y)]).toEqual(before);
+    expect(existsSync(entry)).toBe(false);
+  });
+});
+
+describe("FR-851 (Ruling R919 Q-D): the guarded open's seam, device compare and flags", () => {
+  it("NF16. the seam fails openForOverwrite before anything is opened: it rejects with the seam's error and no open is made", async () => {
+    const X = join(await aside(), "x.bin");
+    await writeFile(X, Buffer.alloc(1024, 3));
+    const before = snap(X);
+    const seen = await lstat(X, { bigint: true });
+    shredSeams.failFor = (q) => q === X;
+    const r = await settle(openForOverwrite(X, { dev: seen.dev, ino: seen.ino }));
+    if (r.ok) await r.v.close();
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.e).not.toBeInstanceOf(NotTheCheckedFile);
+    expect((r.e as Error).message).toBe("simulated overwrite failure");
+    expect(hooks.opens).toBe(0);
+    expect(snap(X)).toEqual(before);
+  });
+
+  it.skipIf(win)("NF17. the same inode on another device is not the checked file: openForOverwrite refuses (other), nothing written, the handle closed", async () => {
+    const X = join(await aside(), "x.bin");
+    await writeFile(X, `our own file ${randomUUID()}`);
+    const before = snap(X);
+    const seen = await lstat(X, { bigint: true });
+    const r = await settle(openForOverwrite(X, { dev: seen.dev + 1n, ino: seen.ino }));
+    if (r.ok) await r.v.close();
+    expect(snap(X)).toEqual(before);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.e).toBeInstanceOf(NotTheCheckedFile);
+    expect(r.e.kind).toBe("other");
+    expect(hooks.opens).toBeGreaterThan(0);
+    expect(hooks.closes).toBe(hooks.opens);
+  });
+
+  it.skipIf(win)("NF18. every overwrite's open (shredPath, a direct openForOverwrite, the sweep's overwrite) asks for read and write, no link followed at the last part, and no wait", async () => {
+    const dir = await aside();
+    const a = join(dir, "a.bin");
+    const b = join(dir, "b.bin");
+    await writeFile(a, Buffer.alloc(1024, 1));
+    await writeFile(b, Buffer.alloc(1024, 2));
+    await shredPath(a);
+    const seen = await lstat(b, { bigint: true });
+    const fh = await openForOverwrite(b, { dev: seen.dev, ino: seen.ino });
+    await fh.close();
+    const entry = await aside();
+    const c = join(entry, "c.bin");
+    await writeFile(c, Buffer.alloc(1024, 3));
+    await removeStaleEntry(entry);
+    const opened = hooks.openFlags.filter((o) => o.path === a || o.path === b || o.path === c);
+    expect(opened.map((o) => o.path)).toEqual([a, b, c]);
+    for (const o of opened) {
+      expect(typeof o.flags).toBe("number");
+      const f = o.flags as number;
+      expect(f & (constants.O_RDONLY | constants.O_WRONLY | constants.O_RDWR)).toBe(constants.O_RDWR);
+      expect(f & constants.O_NOFOLLOW).toBe(constants.O_NOFOLLOW);
+      expect(f & constants.O_NONBLOCK).toBe(constants.O_NONBLOCK);
+    }
   });
 });
 
