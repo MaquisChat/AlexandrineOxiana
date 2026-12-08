@@ -115,3 +115,28 @@ when the screen is left). Tests only:
 | C2: the mutation N6 (`clearTimeout` dropped from the clean-up) survives | **Taken, test only.** With fake timers: the screen is left before the bound: no timer of the bound is left pending. Must fail under N6. If fake timers cannot be used with this screen's tests without changing other tests, say so and leave it; it is accepted then. |
 | N7 (the `live` guard in the timer's callback) | Accepted as equivalent in what a person sees. |
 | The fixer piped a grep into `head` once | Noted; the rule stands. |
+
+# Third rulings, after the second closing checks (8 December 2026)
+
+## 7. `r28-jobs-line` (worktree `.claude/worktrees/fr-832`, head 3ce3375): CLOSED
+
+The second closing check (`task-R28-r28-jobs-line-closing2.md`) found the rule of section 5 built as ruled, walked
+nineteen orders of answers and locks, and left four small notes. None exposes anything (the line is a fixed label
+and two numbers) and each heals at the next read or the next progress event. The branch is closed as it is; the
+notes become one point on the FR-852 entry, to be mended together, not one by one:
+
+| Note | Ruling |
+|---|---|
+| P1: no test pins that the lock count rises only when "Lock project" succeeds | Not built now. With P4 the rule itself should change (below), and a test of the old wording would be changed again. |
+| P2: after a lock whose own read fails, an older answer is dropped whole, so a run of another, unlocked project has no line until its next progress event | Accepted as ruled; noted. |
+| P3: two locks in a row, the second lock's read fails: the first locked project's line stays | Accepted (not a regression: the failed-read case); noted. |
+| P4: the screen also learns of a lock in other ways than the button (a refused action, a child screen): then no count is raised and no read is sent, so a held read can bring a locked project's line back, and a line it had stays | Not built now. The mend when built: the count and the read move to the one place where the screen marks a project locked (`markLocked`), so that every way of learning of a lock behaves the same; with it the test of P1 in its new wording (a lock that FAILS marks nothing and raises nothing). |
+
+My own check (Ruling R930's answer B does not apply here; this is the lighter process): with the rejection of a
+malformed answer undone, four tests of `Library.test.tsx` fail; with the `applied` check removed, test T-b fails.
+
+## 8. `r28-transcript-start` (worktree `.claude/worktrees/fr-834`, head e4dd6af): CLOSED
+
+Tests only, as ruled. C1's test fails under N2 and C2's test fails under N6 (both repeated by the closing check).
+C2 uses spies on `setTimeout` and `clearTimeout` and not fake timers; the ruling allowed that, and the test does
+fail when the clean-up's `clearTimeout` is dropped. Accepted.
