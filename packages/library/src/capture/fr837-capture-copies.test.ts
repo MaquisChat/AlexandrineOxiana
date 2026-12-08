@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { link, mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onTestFinished } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { IndexHandle } from "../index/db.js";
@@ -263,5 +264,48 @@ describe("FR-837 (R896 1c): a link capture's stored files leave its work folder 
     expect(await destroying).toMatchObject({ certificate: expect.anything() });
     go.open();
     expect(await out).toMatchObject({ status: "created" });
+  });
+});
+
+describe("FR-837 (R906 2, 1f): a removal that fails does not fail the capture", () => {
+  it("F2. every removal of a file in capture-<uuid>/ fails (EACCES): the capture answers exactly as when they work (created, the same kinds of files and bytes stored); nothing is left unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", on);
+    process.on("uncaughtException", on);
+    onTestFinished(() => {
+      process.off("unhandledRejection", on);
+      process.off("uncaughtException", on);
+    });
+    const capture = createLinkCapture({ repo, worker: client, index: handle });
+    const once = async (name: string) => {
+      const { project: p } = await repo.createProject({ name, governanceYaml: GOV, encryption: { enabled: false } });
+      // A capture that throws is an answer too (compared below, not let through).
+      const r: Record<string, unknown> = await capture.captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" }).then(
+        (v) => ({ ...v }),
+        (e: unknown) => ({ threw: String(e) }),
+      );
+      const ids = repo.listSourceIds(p.id);
+      const assets = ids.length ? (await repo.getSource(p.id, ids[0]!)).assets : [];
+      return {
+        answer: { ...r, ...("sourceId" in r ? { sourceId: r.sourceId === ids[0] } : {}) },
+        sources: ids.length,
+        stored: assets.map((a) => `${a.role}/${a.kind}/${a.sha256}`).sort(),
+      };
+    };
+    const works = await once("Works");
+    let failed = 0;
+    fsHooks.beforeRm = (path) => {
+      // A file inside a capture's folder (not the folder itself, removed at the capture's end).
+      if (!/[/\\]capture-[^/\\]+[/\\].+/u.test(path)) return undefined;
+      failed++;
+      return Promise.reject(Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" }));
+    };
+    const fails = await once("Fails");
+    expect(failed).toBeGreaterThan(0);
+    expect(fails).toEqual(works);
+    expect(works.answer).toMatchObject({ status: "created", sourceId: true });
+    expect(works.stored.filter((s) => s.includes("/transcript/"))).toHaveLength(2);
+    expect(unhandled).toEqual([]);
   });
 });
