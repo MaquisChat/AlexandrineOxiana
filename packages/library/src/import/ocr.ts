@@ -134,7 +134,9 @@ export class OcrQueue {
       } catch {
         continue;
       }
-      for (const j of sf.pendingOcr ?? []) if (j.failed) out.push({ projectId, sourceId: id, jobId: j.id, code: j.failed.code, at: j.failed.at, attempts: j.failed.attempts ?? 1 });
+      // FR-832: an entry of an original an earlier build destroyed (and left listed) is not shown; the stored entry is kept.
+      const destroyed = new Set(sf.assets.filter((a) => a.status === "destroyed").map((a) => a.id));
+      for (const j of sf.pendingOcr ?? []) if (j.failed && !destroyed.has(j.assetId)) out.push({ projectId, sourceId: id, jobId: j.id, code: j.failed.code, at: j.failed.at, attempts: j.failed.attempts ?? 1 });
     }
     return out;
   }

@@ -141,3 +141,22 @@ describe("FR-832 (R864 6): a destruction drops its files' pending OCR entries", 
     expect(Object.keys(await kit.repo.getSource(p.id, two.source.id))).not.toContain("pendingOcr");
   });
 });
+
+describe("FR-832 (last point): a failed entry of an original an earlier build destroyed is not listed among the OCR failures", () => {
+  it("left out of failures() (the count follows), without a change to the stored entries; a failed entry of a live original is still listed", async () => {
+    const p = await makeProject(kit, GOV);
+    const { sf, a, entries } = await withEntries(p);
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    await destroyRaw(kit.repo, p.id, [a.id], "tester");
+    // As an earlier build left it: the destroyed original's failed entry is still in source.json.
+    const stale = job(a.id, true);
+    await editPendingOcr(kit.repo, p.id, sf.source.id, (list) => [...list, stale]);
+    const stored = (await kit.repo.getSource(p.id, sf.source.id)).pendingOcr;
+    expect(stored).toEqual([entries.b, entries.c, stale]);
+    const q = new OcrQueue({ repo: kit.repo });
+    const listed = await q.failures(p.id);
+    expect(listed.map((f) => f.jobId).sort()).toEqual([entries.b.id, entries.c.id].sort());
+    expect(listed).toHaveLength(2);
+    expect((await kit.repo.getSource(p.id, sf.source.id)).pendingOcr).toEqual(stored);
+  });
+});
