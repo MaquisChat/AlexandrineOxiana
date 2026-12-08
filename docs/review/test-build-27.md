@@ -2,6 +2,8 @@
 
 Written 8 December, 7:23 am US Central.
 
+**ON HOLD since 8 December, 3:44 pm US Central: the Mac app of build 27 does not exist yet.** GitHub gave its build no Mac machine and cancelled it after 15 minutes (the red run "Desktop (macOS)" among the two named "Build request 27: …"; the owner saw it in check G1). The tests of build 27 are green and nothing is wrong with the app itself. Do not start the tests that need the app until it exists. To make it: open the red run, press "Re-run jobs", then "Re-run failed jobs"; about 25 minutes later the app is under "Artifacts" on that page. Or wait for build 28, which holds everything of build 27. The newest Mac app that exists is build 26 ("Build request 26: …", "Desktop (macOS)"). The decisions and sentences in Parts 3 and 4 are answered (`docs/review/owner-answers-2026-12-08.md`).
+
 **If you started with the file for build 26:** everything you already answered stays valid, and a test you already did need not be done again, with one exception: please do one destruction test (T3 or T6) on build 27, for the reason given below. One step is easier now: in T2, step 7, you no longer press “Close” first; a plain click on the PDF's title shows its new state. The other changed sentences are in T1 (step 4: wait until the “Speech model” list shows a model you have installed; and step 8), T3 (step 8), T4 (do it during T3, right after its step 6), T5 (step 3: press “Back to library” first; step 6 and the sentence about the video) and T6 (step 4).
 
 **The latest build you can test is build 27** (the Mac app, Apple Silicon). It holds everything from the builds before it, so use it for every test here.
