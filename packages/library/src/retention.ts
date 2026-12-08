@@ -167,6 +167,7 @@ import {
   type Repo,
 } from "./repo/repo.js";
 import { toRel } from "./repo/txn.js";
+import type { FileId } from "./fs/shred.js";
 import { beginDestruction, coverPlan, endDestruction, endJobsOn, type Destruction } from "./destroy-jobs.js";
 import { LOCK_CANCEL_BOUND_MS } from "./worker-client.js";
 import { isDue, projectTimeZone } from "./retention-date.js";
@@ -297,8 +298,11 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const TRASH = /^trash-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-[0-9a-f]+$/u;
 
-/** Files in orphan `.tmp/trash-*` folders named like one of `names` (no live transaction marker). */
-async function strayCopies(root: string, names: ReadonlySet<string>): Promise<string[]> {
+/**
+ * Files in orphan `.tmp/trash-*` folders named like one of `names` (no live transaction marker), each with the identity
+ * its `lstat` found (FR-851): the destruction overwrites only that file, seconds later, inside its change.
+ */
+async function strayCopies(root: string, names: ReadonlySet<string>): Promise<Array<{ path: string; seen: FileId }>> {
   const tmp = join(root, ".tmp");
   let entries: string[];
   try {
@@ -306,12 +310,12 @@ async function strayCopies(root: string, names: ReadonlySet<string>): Promise<st
   } catch {
     return [];
   }
-  const out: string[] = [];
+  const out: Array<{ path: string; seen: FileId }> = [];
   const walk = async (p: string): Promise<void> => {
-    const st = await fsp.lstat(p).catch(() => null);
+    const st = await fsp.lstat(p, { bigint: true }).catch(() => null);
     if (!st) return;
     if (st.isDirectory()) for (const n of await fsp.readdir(p)) await walk(join(p, n));
-    else if (st.isFile() && names.has(p.slice(p.lastIndexOf("/") + 1).slice(p.lastIndexOf("\\") + 1))) out.push(p);
+    else if (st.isFile() && names.has(p.slice(p.lastIndexOf("/") + 1).slice(p.lastIndexOf("\\") + 1))) out.push({ path: p, seen: { dev: st.dev, ino: st.ino } });
   };
   for (const n of entries) {
     const m = TRASH.exec(n);
@@ -448,7 +452,7 @@ async function destroyRawPlanned(
           bytes: a.bytes,
           encrypted: a.encrypted,
         })),
-        trashedCopies: strays.map((p) => toRel(root, p)),
+        trashedCopies: strays.map((s) => toRel(root, s.path)),
         backups: { status: initialStatus, containing, deleted: [] } satisfies CertificateBackups,
         // Always said (R409 b): "none known to this computer" when this computer's list names no old copy of
         // this library, "none known to this computer holds the destroyed data" when it names some and none does (R428 2).

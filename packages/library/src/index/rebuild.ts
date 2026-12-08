@@ -219,8 +219,9 @@ export function indexIsPartial(db: IndexDb): boolean {
 async function openToOverwrite(path: string): Promise<fsp.FileHandle | undefined> {
   if (process.platform === "win32") return undefined;
   try {
-    if (!(await fsp.lstat(path)).isFile()) return undefined;
-    return await openForOverwrite(path);
+    const st = await fsp.lstat(path, { bigint: true });
+    if (!st.isFile()) return undefined;
+    return await openForOverwrite(path, st);
   } catch {
     return undefined;
   }
