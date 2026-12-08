@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkerClient, WorkerUnavailableError, deviceDeps, type Deps, type WorkerToolsClient } from "@ao/library";
 import type { TranscriptListResponse, TranscriptionJob, TranscriptResponse } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
@@ -914,6 +914,27 @@ describe("FR-852 (5), FR-847 (4): GET /jobs lists the transcriptions that are ru
     expect(mine.json.transcriptions).toEqual([]);
     expect(mine.body).not.toContain(jobId);
     expect(mine.body).not.toContain(sid);
+  });
+
+  it("Transcriptions.running lists no run of a project that is not unlocked now, and none of another library (R28 findings 3, 4)", async () => {
+    worker = await stubWorker();
+    await start({ worker: provider(worker), autoStartWorker: false });
+    const { pid } = await library();
+    const sid = await audioSource(pid);
+    const { jobId } = (await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).json.job as TranscriptionJob;
+    await until(async () => (await stateOf(pid, sid))?.status === "running");
+    const s = svc!.state.session!;
+    expect(svc!.state.transcriptions.running(s.lib).map((t) => t.jobId)).toEqual([jobId]);
+    // another library object: nothing of this one's runs
+    expect(svc!.state.transcriptions.running({})).toEqual([]);
+    // the project reads as locked (the registry still holds the run): it is not listed
+    const spy = vi.spyOn(s.repo, "isUnlocked").mockImplementation((id: string) => id !== pid);
+    try {
+      expect(svc!.state.transcriptions.running(s.lib)).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(svc!.state.transcriptions.running(s.lib).map((t) => t.jobId)).toEqual([jobId]);
   });
 });
 

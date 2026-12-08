@@ -1211,4 +1211,101 @@ describe("FR-852: the transcription line is read from the service", () => {
     expect(indicator.textContent).toBe("");
     expect(screen.queryByText(/Recognising text|Making viewing copies|Importing \d/)).toBeNull();
   });
+
+  /** Unlocks "Clinic interviews" (p2) through the screen and locks it again; resolves once the lock's read has been sent. */
+  async function unlockAndLock(reads: () => number) {
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    await user.type(await screen.findByLabelText("Passphrase or recovery code"), "pw");
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    const lock = await screen.findByRole("button", { name: "Lock project" });
+    const atLock = reads();
+    await user.click(lock);
+    expect(await screen.findByLabelText("Passphrase or recovery code")).toBeTruthy();
+    await waitFor(() => expect(reads()).toBe(atLock + 1));
+  }
+  const settle = () =>
+    act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 20));
+    });
+  const lockHandlers = () => [
+    http.post(url("/projects/:id/unlock"), () => HttpResponse.json({ unlocked: true })),
+    http.post(url("/projects/:id/lock"), () => HttpResponse.json({ unlocked: false })),
+  ];
+
+  it("a line made by an event goes after a successful lock when the service no longer lists the run (R28 finding 1)", async () => {
+    let reads = 0;
+    const ev = sseAttempts(() => [
+      { type: "library.state", data: STATE },
+      { type: "job.progress", data: { kind: "transcription", jobId: "j1", projectId: "p2", done: 5, total: 100, finished: false } },
+    ]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      ...lockHandlers(),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    expect(screen.getByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    await unlockAndLock(() => reads);
+    await waitFor(() => expect(screen.queryByText(/Transcribing recordings/)).toBeNull());
+  });
+
+  it("a read that answers [] leaves a line of another kind made by an event (R28 finding 5)", async () => {
+    let reads = 0;
+    const ev = sseAttempts((n) =>
+      n === 1
+        ? [
+            { type: "library.state", data: STATE },
+            { type: "job.progress", data: { kind: "ocr", jobId: "o1", projectId: "p1", done: 3, total: 10, finished: false } },
+            { type: "job.progress", data: { kind: "transcription", jobId: "j9", projectId: "p1", done: 20, total: 100, finished: false } },
+          ]
+        : [{ type: "library.state", data: STATE }],
+    );
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText(/Recognising text 3\/10/)).toBeTruthy();
+    expect(await screen.findByText(/Transcribing recordings 20\/100/)).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    ev.drop();
+    await waitFor(() => expect(reads).toBe(2), { timeout: 5000 });
+    // the read on reconnect was applied: the transcription it no longer lists has gone
+    await waitFor(() => expect(screen.queryByText(/Transcribing recordings/)).toBeNull());
+    expect(screen.getByText(/Recognising text 3\/10/)).toBeTruthy();
+  });
+
+  it.each([
+    ["without transcriptions", { workerReady: true, imports: [], proxyFailures: [], ocrFailures: [] }],
+    ["with transcriptions as a string", { ...jobsAnswer([]), transcriptions: "j2" }],
+    ["with an entry that has no jobId", jobsAnswer([{ projectId: "p1", status: "running", progress: 0.5 }])],
+  ])("an answer %s adds no line and throws nothing (R28 finding 7)", async (_what, malformed) => {
+    let reads = 0;
+    server.use(
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(malformed);
+      }),
+      ...libraryHandlers(),
+    );
+    renderLibrary();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    await waitFor(() => expect(reads).toBe(1));
+    await settle();
+    expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("");
+    await expect(testApi().runningTranscriptions()).resolves.toEqual([]);
+  });
 });
