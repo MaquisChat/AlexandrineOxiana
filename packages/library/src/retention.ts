@@ -152,7 +152,7 @@ import {
 } from "./export/backup.js";
 import { DESTRUCTION_CERTIFICATE, amendmentNumber, goesWithDestroyed } from "./repo/destroy.js";
 import { DestroyPlanStaleError, LibraryClosedError, NotFoundError } from "./repo/errors.js";
-import { closingSignal, isClosed } from "./library.js";
+import { closingSignal, isClosed, onClose, type Library } from "./library.js";
 import { SimulatedCrash } from "./repo/seams.js";
 import {
   amendProjectDestruction,
@@ -168,7 +168,7 @@ import {
 } from "./repo/repo.js";
 import { toRel } from "./repo/txn.js";
 import type { FileId } from "./fs/shred.js";
-import { beginDestruction, coverPlan, endDestruction, endJobsOn, type Destruction } from "./destroy-jobs.js";
+import { beginDestruction, coverPlan, endDestruction, endJobsOn, type Destruction, type Ends } from "./destroy-jobs.js";
 import { LOCK_CANCEL_BOUND_MS } from "./worker-client.js";
 import { isDue, projectTimeZone } from "./retention-date.js";
 import type { DestructionOldCopiesPending } from "@ao/shared";
@@ -354,13 +354,41 @@ export function destroyRawHeld(repo: Repo, hold: MaintenanceHold, projectId: str
  * ended are told how it went: its change went through (they end for good), or not (they stay pending and are offered again).
  */
 async function destroyRawLocked(repo: Repo, hold: MaintenanceHold, projectId: string, assetIds: string[], by: string, opts: DestroyOptions): Promise<DestroyResult> {
-  const ending = beginDestruction(repoLibrary(repo).root, projectId);
+  const ending = beginDestruction(repoLibrary(repo).root, projectId, ownerEnds(repo, projectId));
   const done = { changed: false };
   try {
     return await destroyRawPlanned(repo, hold, projectId, assetIds, by, opts, ending, done);
   } finally {
     await endDestruction(ending, done.changed, LOCK_CANCEL_BOUND_MS);
   }
+}
+
+/** The libraries whose close already runs the drain of the owner of failed set-aside folders (FR-837). */
+const ownerDrained = new WeakSet<Library>();
+
+/**
+ * FR-837 (R892): how the owner of a set-aside folder whose overwrite failed ends (destroy-jobs.ts): at this project's
+ * lock (its lock stop: an encrypted project's; a plain project's never aborts, and one whose lock is pending comes back
+ * already aborted), at the library's close (one drain per library, outside any write turn), and the bound of its removals.
+ */
+function ownerEnds(repo: Repo, projectId: string): Ends {
+  const lib = repoLibrary(repo);
+  let lockStop: AbortSignal | undefined;
+  try {
+    lockStop = repo.lockStopOf(projectId);
+  } catch {
+    lockStop = undefined;
+  }
+  return {
+    ...(lockStop ? { lockStop } : {}),
+    closed: () => isClosed(lib),
+    watchClose: (drain) => {
+      if (ownerDrained.has(lib)) return;
+      ownerDrained.add(lib);
+      onClose(lib, { drain, holdsTurn: () => false });
+    },
+    boundMs: LOCK_CANCEL_BOUND_MS,
+  };
 }
 
 async function destroyRawPlanned(

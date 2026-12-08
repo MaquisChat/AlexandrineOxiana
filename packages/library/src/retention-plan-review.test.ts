@@ -6,7 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { lstat, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
@@ -69,12 +69,20 @@ async function deriveFrom(repo: Repo, p: Project, sourceId: string, parent: stri
   return a!;
 }
 
-/** Every file and folder under the library root (the audit log, `.tmp` and the place of the txn marker included), with each file's sha256. */
+/**
+ * Every file and folder under the library root (the audit log, `.tmp` and the place of the txn marker included), with
+ * each file's sha256, and (FR-832's test gap, design FR837R892 G1) the inode and the modification time in nanoseconds
+ * of every file and folder: a file rewritten with the same bytes has a new inode, and a marker made and removed in
+ * `.tmp` changes `.tmp`'s own time. Nothing is left out for the library lock's heartbeat: the kit's heartbeat never
+ * runs (its `setInterval` does nothing), so no entry's time moves of itself.
+ */
 async function libraryState(): Promise<string[]> {
   const out: string[] = [];
   for (const rel of (await walk(kit.lib.root)).sort()) {
     const b = await readFile(abs(rel)).catch((e: NodeJS.ErrnoException) => (e.code === "EISDIR" ? null : Promise.reject(e)));
-    out.push(b === null ? `${rel}/` : `${rel} ${createHash("sha256").update(b).digest("hex")}`);
+    const st = await lstat(abs(rel), { bigint: true });
+    const id = `ino ${st.ino} mtimeNs ${st.mtimeNs}`;
+    out.push(b === null ? `${rel}/ ${id}` : `${rel} ${createHash("sha256").update(b).digest("hex")} ${id}`);
   }
   return out;
 }
@@ -109,7 +117,8 @@ describe("FR-832 (R864 1): a plan of several sources", () => {
     seams.failUndo = undefined;
     expect(kit.repo.integrityWarnings.map((w) => w.kind)).not.toContain("rolled-back-incomplete-write");
     expect(attempts).toEqual([0, 1]);
-    // Nothing of the stale attempt reached the disk: every file and folder as it was once the late file was stored.
+    // Nothing of the stale attempt reached the disk: every file and folder as it was once the late file was stored, its
+    // bytes, its inode and its time (no file rewritten with the same bytes, no marker made and removed in `.tmp`).
     expect(afterStore!.length).toBeGreaterThan(10);
     expect(atNext).toEqual(afterStore);
     for (const [i, a] of [...originals, late!].entries()) {

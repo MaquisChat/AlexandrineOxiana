@@ -5,9 +5,10 @@
  * DESTROY_PLAN_RETRIES further attempts). The test seam `retentionSeams.betweenPlanAndChange` acts after the whole plan
  * (files, stray copies, backups, old copies) and before the change.
  */
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { backupProject, backupProjectHeld, type BackupResult } from "./export/backup.js";
@@ -29,6 +30,7 @@ afterEach(async () => {
   retentionSeams.betweenPlanAndChange = undefined;
   seams.crashAt = undefined;
   seams.failUndo = undefined;
+  seams.beforeMkdir = undefined;
   handle.close();
   await kit.close();
 });
@@ -47,6 +49,13 @@ captureMethods: [manual_upload]
 `;
 
 const abs = (rel: string) => join(kit.lib.root, ...rel.split("/"));
+/** Every line of the project's change logs, in order (plain project). */
+async function changeLines(p: Project): Promise<Array<Record<string, unknown>>> {
+  const dir = abs(`${kit.repo.getProject(p.id).folder}/changes`);
+  const out: Array<Record<string, unknown>> = [];
+  for (const f of (await readdir(dir).catch(() => [] as string[])).sort()) for (const l of (await readFile(join(dir, f), "utf8")).split("\n")) if (l.trim()) out.push(JSON.parse(l) as Record<string, unknown>);
+  return out;
+}
 const baseName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
 
 async function rawSource(p: Project, extra = 0): Promise<SourceFile> {
@@ -394,7 +403,15 @@ describe("FR-832: a destruction whose plan is not stale is as it was", () => {
     const ocr = await deriveFrom(p, sf.source.id, original.id, "ocr-text", "txt", "kept text");
     const old = await backupProject(kit.repo, p.id);
     kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const markers: string[] = [];
+    seams.beforeMkdir = async () => {
+      for (const n of await readdir(join(kit.lib.root, ".tmp"))) if (/^txn-.+\.json$/u.test(n)) markers.push((JSON.parse(await readFile(join(kit.lib.root, ".tmp", n), "utf8")) as { txn: string }).txn);
+    };
+    const changesBefore = await changeLines(p);
     const r = await destroyRaw(kit.repo, p.id, [original.id], "Dr. Ana Ruiz");
+    seams.beforeMkdir = undefined;
+    const changesAfter = await changeLines(p);
+    const newChanges = () => changesAfter.slice(changesBefore.length);
     const text = await readFile(r.certificatePath, "utf8");
     expect(text).toBe(`${JSON.stringify(r.original, null, 2)}\n`);
     expect(Object.keys(r.original)).toEqual(["formatVersion", "kind", "projectId", "at", "actor", "rule", "method", "includeDerived", "assets", "trashedCopies", "backups", "oldCopies", "notice"]);
@@ -421,6 +438,27 @@ describe("FR-832: a destruction whose plan is not stale is as it was", () => {
     expect(ev).toHaveLength(1);
     expect(Object.keys(ev[0]!.details as object)).toEqual(["op", "certificate", "certificateSha256", "backupsToRemove", "backupsUnreadable", "destroyedAssets", "txn", "changes"]);
     expect((ev[0]!.details as { destroyedAssets: string[] }).destroyedAssets).toEqual([original.id, proxy.id]);
+    // FR-832's test gap (design FR837R892 G2): the entry, value by value (repo/destroy.ts `recorded`, repo/mutate.ts's details).
+    expect(new Set(markers).size).toBe(1);
+    expect(ev[0]).toMatchObject({ action: "delete", entity: { type: "project", id: p.id }, actor: "tester" });
+    expect(ev[0]!.details).toEqual({
+      op: "retention.destroy",
+      certificate: basename(r.certificatePath),
+      certificateSha256: createHash("sha256").update(text).digest("hex"),
+      backupsToRemove: [`Backups/${baseName(old.path)}`],
+      backupsUnreadable: [],
+      destroyedAssets: [original.id, proxy.id],
+      // The id of this change's transaction, as its marker in `.tmp` carried it while the change ran.
+      txn: markers[0],
+      // Four changes: the original's /destroyedAt and /status, then the viewing copy's /destroyedAt and /status.
+      changes: 4,
+    });
+    expect(newChanges().map((c) => [(c.entity as { id: string }).id, c.field])).toEqual([
+      [original.id, "/destroyedAt"],
+      [original.id, "/status"],
+      [proxy.id, "/destroyedAt"],
+      [proxy.id, "/status"],
+    ]);
   });
 });
 

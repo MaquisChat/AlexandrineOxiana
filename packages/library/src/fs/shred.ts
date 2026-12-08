@@ -180,9 +180,12 @@ export async function folderStill(path: string, id: FileId): Promise<void> {
 /**
  * Overwrites and removes the file or folder at `path` (missing: nothing to do). `expect`, when given, is the identity
  * found when the path was collected: what is at the path now must be that (FR-851, a destruction's stray copies).
- * Stops at its first failure.
+ * Stops at its first failure, unless `carryOn` is given (FR-837, Ruling R892: its one caller is the overwrite of a work
+ * folder a destruction set aside, `destroyAside` and its owner's tries in destroy-jobs.ts): then a folder's walk goes on
+ * past a child that failed, every other child is overwritten and removed, and the first failure is thrown at the end
+ * with the folder left in place. A folder that is no longer the one walked still ends the walk at once.
  */
-export async function shredPath(path: string, expect?: FileId): Promise<void> {
+export async function shredPath(path: string, expect?: FileId, opts: { carryOn?: boolean } = {}): Promise<void> {
   let st;
   try {
     st = await fsp.lstat(path, { bigint: true });
@@ -192,16 +195,31 @@ export async function shredPath(path: string, expect?: FileId): Promise<void> {
   }
   if (expect !== undefined && !sameFile(st, expect)) throw new NotTheCheckedFile("other");
   if (st.isDirectory()) {
+    let failed = false;
+    let first: unknown;
     for (const name of await fsp.readdir(path)) {
       try {
         await folderStill(path, st);
       } catch (err) {
         // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          if (failed) throw first;
+          return;
+        }
         throw err;
       }
-      await shredPath(join(path, name));
+      if (!opts.carryOn) {
+        await shredPath(join(path, name));
+        continue;
+      }
+      try {
+        await shredPath(join(path, name), undefined, opts);
+      } catch (err) {
+        if (!failed) first = err;
+        failed = true;
+      }
     }
+    if (failed) throw first;
     await fsp.rm(path, { recursive: true, force: true });
     return;
   }
