@@ -7,7 +7,7 @@
  * them); "reads zeros" is a size above 0 and every byte over that size 0 (a truncation leaves size 0).
  */
 import Database from "better-sqlite3";
-import { closeSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { closeSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
@@ -469,6 +469,20 @@ describe("FR-833 round 28: a busy log is retried in the background", () => {
     expect(integrity()).toBe("ok");
   });
 
+  it("L8c: a waiting scrub keeps the busy wait between its switches; only a scrub with wait false turns it off; 1000 after each", () => {
+    const busyTimeout = () => handle.db.pragma("busy_timeout", { simple: true });
+    const between: unknown[] = [];
+    indexSeams.betweenSwitches = () => void between.push(busyTimeout());
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'waiting')").run();
+    expect(handle.scrubLog()).toBe("scrubbed");
+    expect(between).toEqual([1000]); // the waiting form (a destruction's, the close's, the open's, the swap's) waits
+    expect(busyTimeout()).toBe(1000);
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'tick')").run();
+    expect(handle.scrubLog({ wait: false })).toBe("scrubbed");
+    expect(between).toEqual([1000, 0]); // a tick's form: the busy wait off between the switches
+    expect(busyTimeout()).toBe(1000);
+  });
+
   /** A crash between the destruction and its scrub: the files rewritten as the process left them. */
   async function crashBeforeScrub(word: string) {
     const { p, sf } = await setUp(word);
@@ -696,11 +710,31 @@ describe("FR-833 round 28 (point 3): an index file with a second name is never w
     const backup = join(kit.tmp, "backup.sqlite");
     linkSync(dbPath(), backup);
     let atClose: Buffer | undefined;
+    let atCloseStat: { size: number; mtimeMs: number } | undefined;
+    let atRename: { openedOnDb: number; heldOnDb: number; bytes: Buffer; size: number; mtimeMs: number } | undefined;
+    // Runs right after openToOverwrite(dest): its handle on the index (two names) was checked and closed, not held.
+    rebuildSeams.renameFails = () => {
+      const onDb = spy.opened.filter((o) => o.path === dbPath());
+      const st = statSync(backup);
+      atRename = { openedOnDb: onDb.length, heldOnDb: onDb.filter((o) => o.fh.fd !== -1).length, bytes: readFileSync(backup), size: st.size, mtimeMs: st.mtimeMs };
+      return false;
+    };
     const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
       force: true,
-      rebuild: { afterClose: () => void (atClose = readFileSync(backup)) },
+      rebuild: {
+        afterClose: () => {
+          atClose = readFileSync(backup);
+          const st = statSync(backup);
+          atCloseStat = { size: st.size, mtimeMs: st.mtimeMs };
+        },
+      },
     });
     expect(r?.errors).toEqual([]);
+    expect(atRename!.openedOnDb).toBe(1); // opened and checked once: the check below is not empty
+    expect(atRename!.heldOnDb).toBe(0); // no handle on the index is still open at the rename
+    expect(atRename!.bytes.equals(atClose!)).toBe(true);
+    expect(atRename!.size).toBe(atCloseStat!.size);
+    expect(atRename!.mtimeMs).toBe(atCloseStat!.mtimeMs);
     const after = readFileSync(backup);
     expect(after.equals(atClose!)).toBe(true);
     expect(after.every((b) => b === 0)).toBe(false);
