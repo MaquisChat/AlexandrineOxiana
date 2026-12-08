@@ -636,4 +636,40 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     expect(await runDirs()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
   });
+
+  it("P4b (R928 fix rulings Part 4, F-1). a lock during the run's own last removal: once the run has ended, nothing lies at the path and its name is no longer held", async () => {
+    const p = await encrypted();
+    let written = false;
+    const adapter: ImportSourceAdapter = {
+      kind: "zip",
+      location: "synthetic-fr825-p4b.zip",
+      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+        const work = await ctx!.workDir();
+        await writeFile(join(work, "copy.bin"), `copy ${MARK}`);
+        written = true;
+        yield { key: "synthetic:p4b", files: [] };
+      },
+    };
+    const atRm = gate();
+    const letGo = gate();
+    let name: string | undefined;
+    fsHooks.beforeRm = async (path) => {
+      if (!written || name !== undefined || !isRunDir(path)) return;
+      name = basename(path);
+      atRm.open();
+      await letGo.opened;
+    };
+    const h = await bulk.startBatch(p.id, adapter);
+    await atRm.opened;
+    // The lock lands while the run's own removal of its work folder is under way: the listener holds the place, and
+    // the removal under way then takes the empty file with it.
+    await repo.lockProject(p.id);
+    letGo.open();
+    await h.done;
+    expect(await placeOf(name!)).toBe("none");
+    expect(heldTemp.has(name!)).toBe(false);
+    expect(isStaleWorkDir(name!)).toBe(true);
+    expect(await runDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
 });

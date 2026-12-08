@@ -1069,6 +1069,15 @@ class Run {
     if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
   }
 
+  /**
+   * R928 fix rulings Part 4 (F-1; as the dry scan's end, design FR831-856 C.1.6d): called right after the lock listener
+   * is removed, once `cleanup` has returned. A lock during cleanup's own removal held the place, and that removal then
+   * took the empty file with it: the name is released here when no unpacking into it is in flight.
+   */
+  private releaseAfterCleanup(): void {
+    if (this.cutAtLock && heldTemp.has(this.workName) && !unpackingInFlight(this.workName)) releasePlace(join(repoLibrary(this.repo).root, ".tmp", this.workName));
+  }
+
   private counts(): BatchCounts {
     return countOutcomes(this.latest.values());
   }
@@ -1346,6 +1355,7 @@ class Run {
     if (state === "paused" && this.suspending) {
       await this.cleanup();
       this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
+      this.releaseAfterCleanup();
       runListeners.delete(this.rec.id);
       active.delete(this.rec.id);
       this.feed.end();
@@ -1362,6 +1372,7 @@ class Run {
         // download) are in it, and a scan that stopped the run (a full disk, a cancel) left them queued.
         await this.cleanup();
         this.lockStop?.removeEventListener("abort", this.cleanupAtLock);
+        this.releaseAfterCleanup();
       }
       await this.checkpoint(state, true);
       await writeBatchReport(this.repo, this.projectId, this.rec.id);
