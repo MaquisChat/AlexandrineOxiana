@@ -16,8 +16,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { link, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { basename, join, sep } from "node:path";
+import { link, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { newId, verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, type Kit } from "./export/test-kit.js";
@@ -1085,8 +1085,13 @@ describe("FR-834 (Ruling R882 B): a destruction during the publishing step", () 
 
 // ---------- FR-837 (Ruling R892): a set-aside folder whose overwrite fails is tried again ----------
 
-/** The owner's delays here: the first long enough to look at what a destruction left before the first retry. */
-const RETRY_DELAYS = [250, 50, 50, 50];
+/**
+ * The owner's delays here: the first long enough to look at what a destruction left before the first retry, also on a
+ * busy machine (M3 of the review: 1 s). The waits for the next try count from it (`NEXT_TRY_MS`).
+ */
+const RETRY_DELAYS = [1_000, 50, 50, 50];
+/** How long a test waits for what the first retry does: the first delay and one second more. */
+const NEXT_TRY_MS = RETRY_DELAYS[0]! + 1_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Waits until `fn` holds or `ms` has passed (never throws: the assertions after it say what was wrong). */
@@ -1158,7 +1163,7 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     expect(basename(held[0]!).startsWith(`${j.dir}-`)).toBe(true);
     expect(activeTemp.has(basename(held[0]!))).toBe(true);
     expect(await certAssets(p, r.certificatePath)).toEqual([original.id]);
-    await settleWithin(1_000, async () => (await overwritten(links)).every(Boolean) && retrySeams.held().length === 0);
+    await settleWithin(NEXT_TRY_MS, async () => (await overwritten(links)).every(Boolean) && retrySeams.held().length === 0);
     expect(await overwritten(links)).toEqual([true, true]);
     expect(existsSync(held[0]!)).toBe(false);
     expect(activeTemp.has(basename(held[0]!))).toBe(false);
@@ -1236,8 +1241,11 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     expect(heldTemp.has(j.dir)).toBe(true);
     expect(existsSync(place) && (await stat(place)).isDirectory()).toBe(true);
     expect(await holdsWords(links.find((l) => l.name === "out/transcript.vtt")!)).toBe(true);
-    await settleWithin(1_000, async () => (await overwritten(links)).every(Boolean));
+    await settleWithin(NEXT_TRY_MS, async () => (await overwritten(links)).every(Boolean));
     expect(await overwritten(links)).toEqual([true, true]);
+    // The last overwrite is a few milliseconds before the folder's removal and the empty file: wait for the owner's end
+    // (or for the place to be no longer a folder) before looking (M2 of the review).
+    await settleWithin(1_000, async () => retrySeams.held().length === 0 || !(await stat(place).then((s) => s.isDirectory(), () => false)));
     // The place: the empty file put back, or already gone with its name once the job's end released it.
     const st = await stat(place).catch(() => null);
     expect(st === null || (st.isFile() && st.size === 0)).toBe(true);
@@ -1267,7 +1275,7 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     expect(aside).toHaveLength(1);
     expect((await stat(join(tmpDir(), aside[0]!))).isDirectory()).toBe(true);
     expect(activeTemp.has(aside[0]!)).toBe(true);
-    await settleWithin(1_000, async () => (await overwritten(links)).every(Boolean));
+    await settleWithin(NEXT_TRY_MS, async () => (await overwritten(links)).every(Boolean));
     expect(await overwritten(links)).toEqual([true, true]);
     await j.t.run;
   });
@@ -1289,7 +1297,7 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     expect((err as Error).message).toBe("simulated overwrite failure");
     expect(await statusOf(p, sf.source.id, original.id)).toBeUndefined();
     expect(destroyEvents(await auditEvents(kit, p))).toEqual([]);
-    await settleWithin(1_000, async () => (await overwritten(links)).every(Boolean));
+    await settleWithin(NEXT_TRY_MS, async () => (await overwritten(links)).every(Boolean));
     expect(await overwritten(links)).toEqual([true, true]);
     expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
   });
@@ -1317,12 +1325,134 @@ describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a d
     const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect(await statusOf(p, sf.source.id, original.id)).toBeUndefined();
-    await settleWithin(2_000, () => worker.jobs.length >= 2);
+    await settleWithin(RETRY_DELAYS[0]! + 2_000, () => worker.jobs.length >= 2);
     expect(worker.jobs).toHaveLength(2);
     expect(worker.jobs[1]!.body.output).toContain(t.id);
     expect(worker.jobs[0]!.cancelAsks).toBe(1);
     worker.jobs[1]!.released = true;
     await Promise.all(reruns);
     await t.run;
+  });
+
+  it("R8c. a folder left in place whose rename fails at the hand-over and works at the next try: that try moves it to a set-aside name first and overwrites it there", async () => {
+    retrySeams.delaysMs = RETRY_DELAYS;
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    const j = heldInFinish(c, p, original);
+    const links = await intoFinish(worker, j);
+    // The cut's move aside and the hand-over's move are refused; the next one goes through.
+    let renames = 0;
+    hooks.renameFails = (from) => from.endsWith(j.dir) && ++renames <= 2;
+    // Where each overwrite of the transcript is tried; the first is refused.
+    const tried: string[] = [];
+    shredSeams.failFor = (path) => path.endsWith(`${sep}out${sep}transcript.vtt`) && tried.push(path) === 1;
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    const place = join(tmpDir(), j.dir);
+    expect(renames).toBe(2);
+    expect(retrySeams.held()).toEqual([place]);
+    await settleWithin(NEXT_TRY_MS, async () => (await overwritten(links)).every(Boolean) && retrySeams.held().length === 0);
+    expect(await overwritten(links)).toEqual([true, true]);
+    expect(renames).toBe(3);
+    expect(tried).toHaveLength(2);
+    expect(tried[0]).toBe(join(place, "out", "transcript.vtt"));
+    expect(basename(dirname(dirname(tried[1]!))).startsWith(`${j.dir}-`)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    await j.t.run;
+  });
+
+  it("I3. a folder left in place whose place is taken by another folder before the next try: that folder is never moved to a set-aside name, and its bytes are not overwritten", async () => {
+    retrySeams.delaysMs = RETRY_DELAYS;
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    const j = heldInFinish(c, p, original);
+    await intoFinish(worker, j);
+    hooks.renameFails = (from) => from.endsWith(j.dir);
+    refuseTranscript(Infinity);
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [original.id], "tester");
+    const place = join(tmpDir(), j.dir);
+    expect(retrySeams.held()).toEqual([place]);
+    // Another folder takes the place (the owner's is renamed away), and from now on a rename would go through.
+    await rename(place, join(kit.tmp, `away-${randomUUID()}`));
+    await mkdir(place);
+    await writeFile(join(place, "theirs.txt"), "someone else's words");
+    const [theirs] = await linksTo(place);
+    hooks.renameFails = undefined;
+    await settleWithin(NEXT_TRY_MS, () => retrySeams.held().length === 0);
+    expect(retrySeams.held()).toEqual([]);
+    expect((await readdir(tmpDir())).filter((n) => n.startsWith(`${j.dir}-`))).toEqual([]);
+    expect((await readFile(theirs!.link)).toString("utf8")).toBe("someone else's words");
+    // (Not asserted: that the folder keeps its name. The job's end step, once the owner is done, releases the place and
+    // removes plainly what is there: question Q2 of the review, noted on the FR-837 entry.)
+    await j.t.run;
+  });
+
+  it("I5. a first try that fails after the library's close was called: the folder is removed within the bound, the name is let go, and nothing is tried after", async () => {
+    retrySeams.delaysMs = RETRY_DELAYS;
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "ok");
+    const { c } = client(worker);
+    const j = heldInFinish(c, p, original);
+    await intoFinish(worker, j);
+    // The change fails, and the job stays in its finish step past the destruction: its folder's first try comes when it ends.
+    retentionSeams.betweenPlanAndChange = async () => {
+      throw new Error("the change fails");
+    };
+    const tries = refuseTranscript(Infinity);
+    kit.clock.now = DAY;
+    const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(tries()).toBe(0);
+    const aside = (await readdir(tmpDir())).filter((n) => n.startsWith(`${j.dir}-`));
+    expect(aside).toHaveLength(1);
+    const closing = kit.lib.close();
+    j.leave.open();
+    await settleWithin(LOCK_CANCEL_BOUND_MS + 1_000, () => tries() >= 1 && retrySeams.held().length === 0 && !existsSync(join(tmpDir(), aside[0]!)));
+    expect(tries()).toBe(1);
+    expect(existsSync(join(tmpDir(), aside[0]!))).toBe(false);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(aside[0]!)).toBe(false);
+    await sleep(RETRY_DELAYS.reduce((a, b) => a + b, 0) + 200);
+    expect(tries()).toBe(1);
+    await closing;
+    await j.t.run;
+  });
+
+  it("I6. a folder left in place whose worker has not said the job stopped (the tail path): after the next try the place is the empty file again, its name held, and a late mkdir -p fails", async () => {
+    retrySeams.delaysMs = RETRY_DELAYS;
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    const worker = await heldWorker(writeTranscript, "never");
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    const place = join(tmpDir(), dir);
+    const links = await linksTo(place);
+    expect(links.map((l) => l.name).sort()).toEqual(["out/segments.json", "out/transcript.vtt"]);
+    hooks.renameFails = (from) => from.endsWith(dir);
+    refuseTranscript(1);
+    kit.clock.now = DAY;
+    const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
+    expect((err as Error).message).toBe("simulated overwrite failure");
+    expect(retrySeams.held()).toEqual([place]);
+    await settleWithin(NEXT_TRY_MS, async () => retrySeams.held().length === 0 && (await overwritten(links)).every(Boolean));
+    expect(await overwritten(links)).toEqual([true, true]);
+    expect(retrySeams.held()).toEqual([]);
+    const st = await stat(place).catch(() => null);
+    expect(st !== null && st.isFile() && st.size === 0).toBe(true);
+    expect(heldTemp.has(dir)).toBe(true);
+    expect(await mkdir(join(place, "out"), { recursive: true }).then(() => "made", () => "refused")).toBe("refused");
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
   });
 });
