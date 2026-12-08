@@ -1851,3 +1851,83 @@ describe("FR-847: the Speech model list starts on a model that is installed", ()
     });
   });
 });
+
+describe("FR-862: Re-transcribe waits for the first read of the installed tools; the not-installed line goes when the list moves", () => {
+  const LINE = /The speech model “medium” is not installed on this computer, so nothing was transcribed with it\./;
+  const toolsWith = (installed: string[]): ToolsApi =>
+    ({ catalogue: () => Promise.resolve({ tools: ["tiny", "small", "medium", "large-v3"].map((m) => ({ id: `speech-${m}`, installed: installed.includes(m), usable: installed.includes(m) })) }) }) as unknown as ToolsApi;
+  async function openWith(tools: ToolsApi) {
+    const svc = transcriptService();
+    server.use(...svc.handlers);
+    render(<TranscriptViewer api={api()} projectId="p1" sourceId="s1" tools={tools} />);
+    await screen.findByText("Hello and welcome.");
+    return svc;
+  }
+  const picker = () => screen.getByLabelText("Speech model") as HTMLSelectElement;
+  const button = () => screen.getByRole("button", { name: "Re-transcribe" }) as HTMLButtonElement;
+  /** The service refuses a start: the speech model "medium" is not installed. */
+  const refuseMedium = () =>
+    server.use(http.post(url("/projects/:id/sources/:sid/transcribe"), () => serviceErrorBody(409, "TOOL_NOT_INSTALLED", "A tool this needs is not installed on this computer.", "speech-medium")));
+
+  it("the button is disabled while the tools read is pending and enabled once it answers", async () => {
+    let answer!: (r: unknown) => void;
+    await openWith({ catalogue: () => new Promise((r) => (answer = r)) } as unknown as ToolsApi);
+    expect(button().disabled).toBe(true);
+    await act(async () => answer({ tools: ["tiny", "medium"].map((m) => ({ id: `speech-${m}`, installed: true, usable: true })) }));
+    expect(button().disabled).toBe(false);
+    expect(picker().value).toBe("medium");
+  });
+
+  it("the tools read fails: the button is enabled and the list shows medium", async () => {
+    let fail!: (e: unknown) => void;
+    await openWith({ catalogue: () => new Promise((_, f) => (fail = f)) } as unknown as ToolsApi);
+    expect(button().disabled).toBe(true);
+    await act(async () => fail(new Error("not reachable")));
+    expect(button().disabled).toBe(false);
+    expect(picker().value).toBe("medium");
+  });
+
+  it("with the tools read held, a click sends no request to start a transcription", async () => {
+    const svc = await openWith({ catalogue: () => new Promise(() => {}) } as unknown as ToolsApi);
+    await userEvent.setup().click(button());
+    fireEvent.click(button());
+    await new Promise((r) => setTimeout(r, 30));
+    expect(svc.log.transcribed).toEqual([]);
+  });
+
+  it("a refusal line for medium goes when the list moves to tiny, an installed model", async () => {
+    await openWith(toolsWith(["tiny", "medium"]));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    refuseMedium();
+    const user = userEvent.setup();
+    await user.click(button());
+    expect(await screen.findByText(LINE)).toBeTruthy();
+    await user.selectOptions(picker(), "tiny");
+    expect(screen.queryByText(LINE)).toBeNull();
+  });
+
+  it("the line stays while the list does not move, and when it moves to a model that is not installed", async () => {
+    await openWith(toolsWith(["tiny", "medium"]));
+    await waitFor(() => expect(button().disabled).toBe(false));
+    refuseMedium();
+    const user = userEvent.setup();
+    await user.click(button());
+    expect(await screen.findByText(LINE)).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(picker().value).toBe("medium");
+    expect(screen.queryByText(LINE)).toBeTruthy();
+    await user.selectOptions(picker(), "small");
+    expect(screen.queryByText(LINE)).toBeTruthy();
+  });
+
+  it("when it is not known which models are installed, a move to tiny keeps the line", async () => {
+    await openWith({ catalogue: () => Promise.reject(new Error("not reachable")) } as unknown as ToolsApi);
+    await waitFor(() => expect(button().disabled).toBe(false));
+    refuseMedium();
+    const user = userEvent.setup();
+    await user.click(button());
+    expect(await screen.findByText(LINE)).toBeTruthy();
+    await user.selectOptions(picker(), "tiny");
+    expect(screen.queryByText(LINE)).toBeTruthy();
+  });
+});
