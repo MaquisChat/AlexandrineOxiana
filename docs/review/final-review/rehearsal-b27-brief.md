@@ -6,7 +6,7 @@ You build nothing for the product and commit nothing.
 
 ## ROLES (this rehearsal is done by several agents; your first message says which role is yours)
 
-`r27-join` is at commit @@HEAD@@. Files of this rehearsal (all under `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/` unless a full path is given):
+`r27-join` is at commit 4a42077. Files of this rehearsal (all under `/home/user/AlexandrineOxiana/.superpowers/sdd/PLAN/` unless a full path is given):
 
 - **SETUP** (one agent, first): does the first bullet of "Where and how" (moves the checkout to build 27, installs, rebuilds what the harness needs), proves the harness works with ONE tiny spec `e2e/zz-rehearsal-setup.spec.ts` (open the app, read one heading), finds out by reading the harness (not by trying) whether TWO spec files can be run at the same time by two agents in this one checkout without disturbing each other (ports, library folders, any global set-up or clean-up the e2e command does, any step that ends "stale" processes), and writes `rehearsal-b27-setup.md`: the exact command to run one spec file, how the harness is driven, the stand-ins, and "PARALLEL: safe / not safe" with the reason. Removes its own spec. Runs no scenario.
 - **GROUP A** (destruction): scenarios C1, C2, in that order. Spec `e2e/zz-rehearsal-A.spec.ts`, helpers `e2e/zz-rehearsal-A-*`; evidence files `A-<scenario>-<step>.png` and `.txt`; report `rehearsal-b27-A.md`.
