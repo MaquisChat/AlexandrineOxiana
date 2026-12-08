@@ -3306,6 +3306,15 @@ export async function dryRun(
   const name = `batch-dry-${newId()}`;
   const dir = join(repoLibrary(repo).root, ".tmp", name);
   let made = false;
+  // FR-831 (R928; as FR-825's `Run.cleanupAtLock`): at the lock of an encrypted project, inside `lockProject` (its lock
+  // stop's abort runs this at once), the dry scan's work folder (unpacked archive entries, all plain) is removed and an
+  // empty file holds its place, so that an unpacking still in flight cannot make it again; nothing makes it afterwards.
+  let cutAtLock = false;
+  const atLock = (): void => {
+    cutAtLock = true;
+    activeTemp.delete(name);
+    holdPlace(dir);
+  };
   const seenSha = new Set<string>();
   const seenIds = new Set<string>();
   let linkedBytes = 0;
@@ -3319,12 +3328,27 @@ export async function dryRun(
     return h;
   };
   const ac = new AbortController();
+  lockStop.addEventListener("abort", atLock, { once: true });
   try {
+    // FR-831: locked while the policy was read (before the listener): the scan is never asked.
+    if (lockStop.aborted) throw locked();
     const scan = adapter.scan(AbortSignal.any([ac.signal, lockStop]), {
       workDir: async () => {
+        // FR-831: after the lock the place is held; nothing makes the folder again.
+        if (cutAtLock || lockStop.aborted) throw lockStop.reason;
         if (!made) {
           activeTemp.add(name);
-          await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+          try {
+            await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+          } catch (err) {
+            throw cutAtLock ? lockStop.reason : err;
+          }
+          // FR-831: a lock while the folder was being made may have removed the place before the folder landed in it:
+          // held again (no unpacking into this name can be in flight yet), and refused.
+          if (cutAtLock) {
+            holdPlace(dir);
+            throw lockStop.reason;
+          }
           made = true;
         }
         return dir;
@@ -3440,8 +3464,16 @@ export async function dryRun(
   } finally {
     // R729 N2: the name first, then the folder (as `Run.cleanup`).
     activeTemp.delete(name);
-    if (made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    // FR-831: the lock listener stays on through this removal: a lock during it removes the folder and holds its place
+    // at once.
+    if (!cutAtLock && made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    lockStop.removeEventListener("abort", atLock);
+    // FR-831: a place the lock holds is released here only when no unpacking into it is in flight; else the one that
+    // answers last releases it (`removeLateUnpacking`). A dry name is never used again, so it is not held a second time.
+    if (cutAtLock && heldTemp.has(name) && !unpackingInFlight(name)) releasePlace(dir);
   }
+  // R708 I1: a dry scan locked at any time before this point answers the locked refusal, never a summary.
+  if (lockStop.aborted) throw locked();
   return summary;
 }
 
