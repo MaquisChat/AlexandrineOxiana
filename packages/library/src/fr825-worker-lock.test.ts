@@ -1764,14 +1764,17 @@ describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
     closers.push(() => client.close());
     const job = await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() });
     const moved: Record<string, string> = {};
-    const r = await client.submit(pid, {
-      ...job,
-      finish: async (res) => {
-        for (const f of res.files) moved[basename(f)] = await readFile(f, "utf8");
-        await job.finish!(res);
-      },
-    });
+    const r = (await client
+      .submit(pid, {
+        ...job,
+        finish: async (res) => {
+          for (const f of res.files) moved[basename(f)] = await readFile(f, "utf8");
+          await job.finish!(res);
+        },
+      })
+      .catch((e: unknown) => e)) as JobResult;
     expect(worker.jobs[0]!.body.params).not.toHaveProperty("returnText");
+    expect(r).not.toBeInstanceOf(Error);
     expect(r.encrypted).toBe(false);
     // The worker's files, moved from `out/` as they were.
     expect(Object.keys(moved).sort()).toEqual(["segments.json", "transcript.vtt"]);
