@@ -55,7 +55,7 @@ export class NotTheCheckedFile extends Error {
  * Whether `st` is the file `id` names. Windows (Ruling R918 Q1): the inode (file id) alone, as the device number of a
  * by-name and a by-handle answer may come from different structures; a rename cannot cross volumes there.
  */
-function sameFile(st: { dev: bigint; ino: bigint }, id: FileId): boolean {
+export function sameFile(st: { dev: bigint; ino: bigint }, id: FileId): boolean {
   return st.ino === id.ino && (process.platform === "win32" || st.dev === id.dev);
 }
 

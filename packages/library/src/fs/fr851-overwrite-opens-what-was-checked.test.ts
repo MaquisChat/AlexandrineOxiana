@@ -13,9 +13,10 @@
  * Every test asserts that its hook fired. The person's files lie outside the library; their bytes, size, modification
  * time and inode are compared before and after.
  */
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { constants, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, linkSync, openSync, readSync, unlinkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { link, lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,7 +27,7 @@ import { destroyRaw, retentionSeams } from "../retention.js";
 import { dropStoredCopies } from "../stored-copies.js";
 import { transcriptionJob } from "../transcription-jobs.js";
 import { WorkerClient } from "../worker-client.js";
-import { NotTheCheckedFile, openForOverwrite, overwriteThrough, shredPath, shredSeams } from "./shred.js";
+import { NotTheCheckedFile, openForOverwrite, openForOverwriteSync, overwriteDetachedSync, overwriteThrough, shredPath, shredSeams } from "./shred.js";
 
 type Kind = "afterLstat" | "lstatFailed" | "beforeOpen" | "afterClose" | "afterRm";
 interface Hook {
@@ -41,7 +42,24 @@ const hooks = vi.hoisted(() => ({
   opens: 0,
   closes: 0,
   openFlags: [] as Array<{ path: string; flags: unknown }>,
+  /** FR-833 round 28 (H6): a one-shot hook right after a synchronous `lstatSync` of a matching path answers. */
+  afterLstatSync: undefined as undefined | { match: (p: string) => boolean; run: (p: string) => void },
 }));
+
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const lstatSync = ((p: Parameters<typeof real.lstatSync>[0], o?: Parameters<typeof real.lstatSync>[1]) => {
+    const st = real.lstatSync(p, o as never);
+    const h = hooks.afterLstatSync;
+    if (h && h.match(String(p))) {
+      hooks.afterLstatSync = undefined;
+      h.run(String(p));
+    }
+    return st;
+  }) as typeof real.lstatSync;
+  const mocked = { ...real, lstatSync };
+  return { ...mocked, default: mocked };
+});
 
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -98,6 +116,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   hooks.list.length = 0;
+  hooks.afterLstatSync = undefined;
   retentionSeams.betweenPlanAndChange = undefined;
   shredSeams.failFor = undefined;
   for (const c of closers.splice(0)) await c();
@@ -684,5 +703,90 @@ describe("FR-851 (Q7): a file that was not swapped is overwritten as before", ()
     }
     expect(await zeros(oneLink)).toBe(true);
     expect(hooks.closes).toBe(hooks.opens);
+  });
+});
+
+// ---------- FR-833 round 28 (H6): the synchronous twins for the index's log ----------
+
+describe("FR-833 round 28 (H6): openForOverwriteSync opens only the checked file with one name; overwriteDetachedSync writes only a file no name reaches", () => {
+  /** The descriptors open in this process (Linux), to see that a refusal closed what it opened. */
+  const openFds = (): number | undefined => (existsSync("/proc/self/fd") ? readdirSync("/proc/self/fd").length : undefined);
+
+  it.skipIf(win)("H6a. a symbolic link to a person's file, a folder, a FIFO and a second name are refused: undefined, nothing written, nothing left open", async () => {
+    const p = await persons(["notes.txt", "thesis.docx"]);
+    const before = { notes: snap(p.file("notes.txt")), thesis: snap(p.file("thesis.docx")) };
+    const dir = await aside();
+    const fds = openFds();
+    const link = join(dir, "link.sqlite-wal");
+    symlinkSync(p.file("notes.txt"), link);
+    expect(openForOverwriteSync(link)).toBeUndefined();
+    const folder = join(dir, "folder.sqlite-wal");
+    mkdirSync(folder);
+    expect(openForOverwriteSync(folder)).toBeUndefined();
+    const fifo = join(dir, "fifo.sqlite-wal");
+    let madeFifo = true;
+    try {
+      execFileSync("mkfifo", [fifo]);
+    } catch {
+      madeFifo = false;
+    }
+    if (madeFifo) expect(openForOverwriteSync(fifo)).toBeUndefined();
+    const second = join(dir, "second.sqlite-wal");
+    linkSync(p.file("thesis.docx"), second);
+    expect(openForOverwriteSync(second)).toBeUndefined();
+    expect(openForOverwriteSync(join(dir, "absent.sqlite-wal"))).toBeUndefined();
+    expect(openFds()).toBe(fds);
+    expect(snap(p.file("notes.txt"))).toEqual(before.notes);
+    expect(snap(p.file("thesis.docx"))).toEqual(before.thesis);
+  });
+
+  it.skipIf(win)("H6b. a file swapped (a person's file renamed in) between the check and the open is refused; the seam refuses before anything is opened", async () => {
+    const p = await persons(["diary.txt"]);
+    const before = snap(p.file("diary.txt"));
+    const dir = await aside();
+    const wal = join(dir, "x.sqlite-wal");
+    await writeFile(wal, Buffer.alloc(4096, 9));
+    const theirs = join(dir, "theirs");
+    linkSync(p.file("diary.txt"), theirs);
+    unlinkSync(p.file("diary.txt")); // the person's file now has one name, in the folder: renamed in at the check
+    hooks.afterLstatSync = { match: (x) => x === wal, run: () => renameSync(theirs, wal) };
+    const fds = openFds();
+    expect(openForOverwriteSync(wal)).toBeUndefined();
+    expect(hooks.afterLstatSync).toBeUndefined(); // fired
+    expect(openFds()).toBe(fds);
+    const now = snap(wal);
+    expect({ ...now, ino: before.ino }).toEqual(before); // the person's bytes, size and time, at its own inode
+    expect(now.ino).toBe(before.ino);
+
+    const y = join(dir, "y.sqlite-wal");
+    await writeFile(y, Buffer.alloc(1024, 4));
+    shredSeams.failFor = (q) => q === y;
+    const opens = hooks.opens;
+    expect(openForOverwriteSync(y)).toBeUndefined();
+    expect(hooks.opens).toBe(opens);
+    expect(readFileSync(y).every((b) => b === 4)).toBe(true);
+  });
+
+  it.skipIf(win)("H6c. an unswapped file with one name is opened; overwriteDetachedSync writes nothing while a name reaches it, and zeros its whole length once none does", async () => {
+    const dir = await aside();
+    const wal = join(dir, "z.sqlite-wal");
+    await writeFile(wal, Buffer.alloc(3 * 1024 * 1024 + 17, 0x5a));
+    const fd = openForOverwriteSync(wal);
+    expect(fd).toBeTypeOf("number");
+    const reader = openSync(wal, "r");
+    try {
+      expect(overwriteDetachedSync(fd!)).toBe(false);
+      expect(readFileSync(wal).every((b) => b === 0x5a)).toBe(true);
+      unlinkSync(wal);
+      expect(overwriteDetachedSync(fd!)).toBe(true);
+      const size = fstatSync(reader).size;
+      expect(size).toBe(3 * 1024 * 1024 + 17);
+      const buf = Buffer.alloc(size);
+      expect(readSync(reader, buf, 0, size, 0)).toBe(size);
+      expect(buf.every((b) => b === 0)).toBe(true);
+    } finally {
+      closeSync(fd!);
+      closeSync(reader);
+    }
   });
 });

@@ -3,8 +3,8 @@
  * orders and near names the review probed. Beside `destroyed-text.test.ts` (same helpers, kept short here).
  */
 import Database from "better-sqlite3";
-import { readFileSync, readdirSync } from "node:fs";
-import { link, mkdir, readFile, writeFile } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
@@ -18,6 +18,8 @@ import { createIndexSink } from "./sink.js";
 
 let kit: Kit;
 let handle: IndexHandle;
+/** Read descriptors the tests hold (`holdOpen`): closed only after the pass and the handle are closed. */
+let held: number[] = [];
 
 beforeEach(async () => {
   kit = await makeKit("ao-fr833f-");
@@ -32,6 +34,7 @@ afterEach(async () => {
   } catch {
     // already closed
   }
+  for (const fd of held.splice(0)) closeSync(fd);
   await kit.close();
 });
 
@@ -86,34 +89,49 @@ const names = () => readdirSync(kit.lib.root);
 /** The running pass's own files (the new index and its side files). */
 const passFiles = () => names().filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`));
 
-/** Hard links, outside the library, to each of `files` in the library root: they tell an overwrite from a plain removal. */
-async function linkOut(files: string[], tag: string): Promise<string[]> {
-  const out: string[] = [];
+/**
+ * Read descriptors held on each of `files` in the library root: they tell an overwrite from a plain removal. (FR-833
+ * round 28: a hard link would give the file a second name, and a file with a second name is never written now.)
+ */
+function holdOpen(files: string[]): number[] {
+  const out: number[] = [];
   for (const f of files) {
-    const to = join(kit.tmp, `${tag}-${f}`);
-    await link(join(kit.lib.root, f), to);
-    out.push(to);
+    const fd = openSync(join(kit.lib.root, f), "r");
+    held.push(fd);
+    out.push(fd);
   }
   return out;
 }
-/** Each linked file reads as zeros over its full length (and the first, the database itself, is not empty). */
-function allZeros(paths: string[]): void {
-  expect(paths.length).toBeGreaterThan(0);
-  expect(readFileSync(paths[0]!).length, paths[0]).toBeGreaterThan(0);
-  for (const p of paths) expect(readFileSync(p).every((b) => b === 0), p).toBe(true);
+/** What a held descriptor reads over the file's whole current length. */
+function readHeld(fd: number): Buffer {
+  const size = fstatSync(fd).size;
+  const b = Buffer.alloc(size);
+  for (let off = 0; off < size; ) {
+    const n = readSync(fd, b, off, size - off, off);
+    if (n === 0) break;
+    off += n;
+  }
+  return b;
+}
+/** Each held file reads as zeros over its full length (and the first, the database itself, is not empty). */
+function allZeros(fds: number[]): void {
+  expect(fds.length).toBeGreaterThan(0);
+  expect(readHeld(fds[0]!).length, "the first held file").toBeGreaterThan(0);
+  for (const [i, fd] of fds.entries()) expect(readHeld(fd).every((b) => b === 0), `held file ${i}`).toBe(true);
 }
 
 describe("R874 1: a rebuild pass's file is never removed without being overwritten", () => {
   it("a destruction overtakes the pass, then the pass is aborted (the library closing): its file reads as zeros", async () => {
+    rebuildSeams.discardWaitMs = 100; // the seam holds the pass while it awaits the destruction (FR-833 round 28, G4)
     const { p, sf } = await setUp("abortprobeqz");
     const ac = new AbortController();
-    let links: string[] = [];
+    let links: number[] = [];
     await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
       force: true,
       signal: ac.signal,
       rebuild: {
         beforeComplete: async () => {
-          links = await linkOut(passFiles(), "abort");
+          links = holdOpen(passFiles());
           await destroy(p, sf);
           ac.abort();
         },
@@ -125,13 +143,14 @@ describe("R874 1: a rebuild pass's file is never removed without being overwritt
   });
 
   it("overtaken, then the pass fails with another error: that error is the one thrown, and its file reads as zeros", async () => {
+    rebuildSeams.discardWaitMs = 100; // the seam holds the pass while it awaits the destruction (FR-833 round 28, G4)
     const { p, sf } = await setUp("failprobeqz");
-    let links: string[] = [];
+    let links: number[] = [];
     await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
       force: true,
       rebuild: {
         beforeComplete: async () => {
-          links = await linkOut(passFiles(), "fail");
+          links = holdOpen(passFiles());
           await destroy(p, sf);
           throw new Error("the pass's own failure");
         },
@@ -144,13 +163,13 @@ describe("R874 1: a rebuild pass's file is never removed without being overwritt
   it("an aborted pass that no destruction overtook: its file reads as zeros too", async () => {
     await setUp("plainabortqz");
     const ac = new AbortController();
-    let links: string[] = [];
+    let links: number[] = [];
     await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
       force: true,
       signal: ac.signal,
       rebuild: {
         beforeComplete: async () => {
-          links = await linkOut(passFiles(), "plain");
+          links = holdOpen(passFiles());
           ac.abort();
         },
       },
@@ -165,7 +184,7 @@ describe("R874 1: a rebuild pass's file is never removed without being overwritt
     const left = `${INDEX_FILE}.rebuild-0190deadbeef`;
     await writeFile(join(kit.lib.root, left), "leftoverqz in an old pass's file");
     await writeFile(join(kit.lib.root, `${left}-wal`), "leftoverqz in its log");
-    const links = await linkOut([left, `${left}-wal`], "left");
+    const links = holdOpen([left, `${left}-wal`]);
     await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true });
     expect(passFiles()).toEqual([]);
     allZeros(links);
@@ -176,8 +195,8 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
   it("a hard link to library.sqlite taken before a forced rebuild reads as zeros when it returns; the new index works", async () => {
     const { sf } = await setUp("replacedqz");
     handle.db.pragma("wal_checkpoint(TRUNCATE)");
-    const links = await linkOut([INDEX_FILE], "old");
-    expect(readFileSync(links[0]!).toString("latin1").includes("replacedqz")).toBe(true);
+    const links = holdOpen([INDEX_FILE]);
+    expect(readHeld(links[0]!).toString("latin1").includes("replacedqz")).toBe(true);
     const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true });
     expect(r?.errors).toEqual([]);
     allZeros(links);
@@ -189,7 +208,7 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
   it("a destruction that waited for the swap: the replaced index is overwritten before the swap settles, so before it returns", async () => {
     const { p, sf } = await setUp("swapwaitqz");
     handle.db.pragma("wal_checkpoint(TRUNCATE)");
-    const links = await linkOut([INDEX_FILE], "swapold");
+    const links = holdOpen([INDEX_FILE]);
     let committed!: () => void;
     const commit = new Promise<void>((r) => (committed = r));
     rebuildSeams.onOvertaken = () => committed();
@@ -197,7 +216,7 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
     const reindexing = new Promise<void>((r) => (asked = r));
     rebuildSeams.onSwapWait = () => asked();
     const atSettle: boolean[] = [];
-    rebuildSeams.onSwapSettled = () => atSettle.push(readFileSync(links[0]!).every((b) => b === 0));
+    rebuildSeams.onSwapSettled = () => atSettle.push(readHeld(links[0]!).every((b) => b === 0));
     let pending: Promise<void> | undefined;
     let atReturn: { zeros: boolean; found: string[] } | undefined;
     let passes = 0;
@@ -208,7 +227,7 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
         afterClose: async () => {
           if (passes !== 1) return;
           pending = destroy(p, sf).then(() => {
-            atReturn = { zeros: readFileSync(links[0]!).every((b) => b === 0), found: found("swapwaitqz") };
+            atReturn = { zeros: readHeld(links[0]!).every((b) => b === 0), found: found("swapwaitqz") };
           });
           await commit;
           await reindexing;
@@ -227,7 +246,7 @@ describe("R874 2: the index a rebuild replaces is overwritten", () => {
   it("searches in a loop across a forced rebuild's swap never read the overwritten old file: never an empty answer for a live word, never an error but the closed connection's (as at d2ddc76)", async () => {
     const { sf } = await setUp("searchloopqz");
     handle.db.pragma("wal_checkpoint(TRUNCATE)");
-    const links = await linkOut([INDEX_FILE], "loop");
+    const links = holdOpen([INDEX_FILE]);
     // As in a large index whose pages are not all cached: the old connection reads its pages from the file.
     handle.db.pragma("cache_size = 1");
     const outcomes: string[] = [];
@@ -275,7 +294,7 @@ describe("R874 3: a destruction's removal of kept-aside copies touches regular f
     await mkdir(dir);
     await writeFile(join(dir, "inner"), "INNER");
     await writeFile(join(kit.lib.root, `${INDEX_FILE}.corrupt-y`), "a kept-aside copy");
-    const links = await linkOut([`${INDEX_FILE}.corrupt-y`], "y");
+    const links = holdOpen([`${INDEX_FILE}.corrupt-y`]);
     await destroy(p, sf);
     expect(readFileSync(join(dir, "inner"), "utf8")).toBe("INNER");
     expect(names()).not.toContain(`${INDEX_FILE}.corrupt-y`);
@@ -317,6 +336,7 @@ describe("R874 4: the orders and names the review probed", () => {
   });
 
   it("the G4 window: the pass reaches its check after the destruction's re-index wrote; search never finds the word once the destruction returned", async () => {
+    rebuildSeams.discardWaitMs = 100; // the seam holds the pass while it awaits the destruction (FR-833 round 28, G4)
     const { p, sf } = await setUp("gfourwindowqz");
     const seen: string[] = [];
     let openGate!: () => void;
@@ -380,13 +400,13 @@ describe("R874 4: the orders and names the review probed", () => {
     const reindexing = new Promise<void>((r) => (asked = r));
     rebuildSeams.onSwapWait = () => asked();
     rebuildSeams.renameFails = () => true;
-    let links: string[] = [];
+    let links: number[] = [];
     let pending: Promise<string> | undefined;
     await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
       force: true,
       rebuild: {
         afterClose: async () => {
-          links = await linkOut(passFiles(), "failedswap");
+          links = holdOpen(passFiles());
           pending = destroy(p, sf).then(() => "returned");
           await commit;
           await reindexing;

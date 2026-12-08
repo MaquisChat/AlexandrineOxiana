@@ -8,17 +8,53 @@
  */
 import Database from "better-sqlite3";
 import { closeSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newId, type Project, type SourceFile } from "@ao/core";
 import { addSource, makeKit, makeProject, scratchFile, type Kit } from "../export/test-kit.js";
 import { shredSeams } from "../fs/shred.js";
+import { SimulatedCrash, seams } from "../repo/testing.js";
 import { destroyRaw } from "../retention.js";
-import { INDEX_FILE, IndexHandle, indexSeams } from "./db.js";
-import { rebuildSeams } from "./rebuild.js";
+import { INDEX_FILE, IndexHandle, LOG_RETRY_MS, getMeta, indexSeams } from "./db.js";
+import { markRebuildsOvertaken, openIndexChecked, rebuildDiscardsSettled, rebuildIndex, rebuildIndexIfNeeded, rebuildSeams } from "./rebuild.js";
 import { search } from "./search.js";
 import { createIndexSink } from "./sink.js";
+
+/** What the rebuild's overwrites did (the shred module passed through, recorded). */
+const spy = vi.hoisted(() => ({
+  /** Each handle `openForOverwrite` returned, with its path, in order. */
+  opened: [] as Array<{ path: string; fh: FileHandle }>,
+  /** Each handle written through `overwriteThrough`, with the link count at the write. */
+  writes: [] as Array<{ fh: FileHandle; nlink: bigint }>,
+  /** Runs right after a `lstat` of the rebuild's module returned (the race of H3). */
+  afterLstat: undefined as undefined | ((path: string) => void | Promise<void>),
+}));
+vi.mock("../fs/shred.js", async (orig) => {
+  const m = await orig<typeof import("../fs/shred.js")>();
+  return {
+    ...m,
+    openForOverwrite: async (path: string, seen: import("../fs/shred.js").FileId) => {
+      const fh = await m.openForOverwrite(path, seen);
+      spy.opened.push({ path, fh });
+      return fh;
+    },
+    overwriteThrough: async (fh: FileHandle) => {
+      spy.writes.push({ fh, nlink: (await fh.stat({ bigint: true })).nlink });
+      return m.overwriteThrough(fh);
+    },
+  };
+});
+vi.mock("node:fs/promises", async (orig) => {
+  const m = await orig<typeof import("node:fs/promises")>();
+  const lstat = (async (...a: Parameters<typeof m.lstat>) => {
+    const r = await m.lstat(...a);
+    if (spy.afterLstat) await spy.afterLstat(String(a[0]));
+    return r;
+  }) as typeof m.lstat;
+  return { ...m, lstat, default: { ...((m as { default?: object }).default ?? m), lstat } };
+});
 
 let kit: Kit;
 let handle: IndexHandle;
@@ -33,6 +69,12 @@ beforeEach(async () => {
   await kit.reopen({ index: createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring }) });
 });
 afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  seams.crashAt = undefined;
+  spy.opened = [];
+  spy.writes = [];
+  spy.afterLstat = undefined;
   shredSeams.failFor = undefined;
   for (const k of Object.keys(rebuildSeams)) delete (rebuildSeams as Record<string, unknown>)[k];
   for (const k of Object.keys(indexSeams)) delete (indexSeams as Record<string, unknown>)[k];
@@ -283,5 +325,369 @@ describe("FR-833 round 28: the live log is zeroed before it is let go (the press
     expect((await rawIndexBytes()).includes("lsixteenencqz")).toBe(false);
     expect(handle.scrubLog()).not.toBe("busy");
     expect(found("lsixteenencqz", enc.p.id)).toEqual([enc.sf.source.id]);
+  });
+});
+
+describe("FR-833 round 28: a busy log is retried in the background", () => {
+  it("L5: busy throughout the destruction, then the background retry scrubs with no further destruction, close or open", async () => {
+    const waits: number[] = [];
+    await handleWithRetry(30, async (ms) => void waits.push(ms));
+    const { p, sf } = await setUp("lfiveretryqz");
+    const r = outsideReader();
+    const fd = hold(walPath());
+    await destroy(p, sf);
+    expect(kit.repo.indexErrors).toEqual([]);
+    expect(waits).toEqual([200, 200]);
+    expect(handle.logOwed).toBe(true);
+    expect(readFileSync(walPath()).toString("latin1").includes("lfiveretryqz")).toBe(true);
+    r.prepare("COMMIT").run();
+    r.close();
+    expect(await until(() => !handle.logOwed)).toBe(true);
+    readsZeros(fd, "the retried log");
+    expect((await rawIndexBytes()).includes("lfiveretryqz")).toBe(false);
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+
+  it("L6: no timer survives a close", async () => {
+    await handleWithRetry(1000);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    outsideReader();
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'x')").run();
+    expect(handle.scrubLog()).toBe("busy");
+    expect(handle.logOwed).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    const scrubs = vi.spyOn(handle, "scrubLog");
+    handle.close();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(10 * 1000);
+    expect(scrubs).not.toHaveBeenCalled();
+  });
+
+  it("L7: one timer, slow, until it succeeds", async () => {
+    await handleWithRetry(1000);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const r = outsideReader();
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'x')").run();
+    expect(handle.scrubLog()).toBe("busy");
+    const scrubs = vi.spyOn(handle, "scrubLog");
+    for (let interval = 1; interval <= 2; interval++) {
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(999);
+      expect(scrubs).toHaveBeenCalledTimes(interval - 1);
+      vi.advanceTimersByTime(1);
+      expect(scrubs).toHaveBeenCalledTimes(interval);
+      expect(scrubs).toHaveLastReturnedWith("busy");
+      expect(handle.logOwed).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    r.prepare("COMMIT").run();
+    r.close();
+    vi.advanceTimersByTime(1000);
+    expect(scrubs).toHaveBeenCalledTimes(3);
+    expect(scrubs.mock.results[2]!.value).not.toBe("busy");
+    expect(handle.logOwed).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("L8: a tick never blocks the event loop (the busy wait is off)", async () => {
+    await handleWithRetry(20);
+    const r = outsideReader();
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'x')").run();
+    expect(handle.scrubLog()).toBe("busy"); // this one waits the busy handler's second: before the measure
+    let longest = 0;
+    let last = Date.now();
+    const iv = setInterval(() => {
+      const now = Date.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    }, 5);
+    await new Promise((res) => setTimeout(res, 300));
+    clearInterval(iv);
+    expect(handle.logOwed).toBe(true);
+    r.prepare("COMMIT").run();
+    r.close();
+    expect(longest).toBeLessThan(200);
+    expect(await until(() => !handle.logOwed)).toBe(true);
+  });
+
+  /** A crash between the destruction and its scrub: the files rewritten as the process left them. */
+  async function crashBeforeScrub(word: string) {
+    const { p, sf } = await setUp(word);
+    seams.crashAt = "before-index-checkpoint";
+    await destroy(p, sf);
+    expect(kit.repo.indexErrors.map((e) => e.error)).toEqual([expect.any(SimulatedCrash)]);
+    const left: Record<string, Buffer> = {};
+    for (const s of ["", "-wal"]) left[s] = await readFile(dbPath() + s);
+    handle.close();
+    for (const s of ["", "-wal", "-shm"]) await rm(dbPath() + s, { force: true });
+    for (const [s, b] of Object.entries(left)) await writeFile(dbPath() + s, b);
+    expect(readFileSync(walPath()).toString("latin1").includes(word)).toBe(true);
+    return { p, sf };
+  }
+
+  it("L9: an open that finds the log busy owes it, and the retry zeroes it", async () => {
+    const { sf } = await crashBeforeScrub("lninebusyqz");
+    const r = outsideReader();
+    const fd = hold(walPath());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    expect(handle.logOwed).toBe(true);
+    r.prepare("COMMIT").run();
+    r.close();
+    vi.advanceTimersByTime(LOG_RETRY_MS);
+    vi.useRealTimers();
+    expect(handle.logOwed).toBe(false);
+    readsZeros(fd, "the log owed at the open");
+    expect(found("lninebusyqz")).toEqual([]);
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+
+  it("L10: a crash before the destruction's scrub: the next open zeroes the log", async () => {
+    const { sf } = await crashBeforeScrub("ltencrashqz");
+    const fd = hold(walPath());
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    readsZeros(fd, "the log at the open");
+    expect((await rawIndexBytes()).includes("ltencrashqz")).toBe(false);
+    expect(found("ltencrashqz")).toEqual([]);
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+
+  it("L11: the close zeroes the log", async () => {
+    await setUp("lelevencloseqz");
+    const fd = hold(walPath());
+    expect(heldHolds(fd, "lelevencloseqz")).toBe(true);
+    handle.close();
+    readsZeros(fd, "the log at the close");
+  });
+});
+
+/** The running pass's own files. */
+const passFiles = () => names().filter((f) => f.startsWith(`${INDEX_FILE}.rebuild-`));
+const passBase = () => passFiles().find((f) => !/-(wal|shm|journal)$/.test(f))!;
+
+describe("FR-833 round 28: a rebuild pass's own log, and the swap", () => {
+  it("L12: the pass's own log is zeroed at its final step (put in place, and overtaken at its rename)", async () => {
+    const { p, sf } = await setUp("ltwelvepassqz");
+    let fd = -1;
+    await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: () => {
+          fd = hold(join(kit.lib.root, `${passBase()}-wal`));
+          expect(heldHolds(fd, "ltwelvepassqz")).toBe(true);
+        },
+      },
+    });
+    readsZeros(fd, "the pass's log (put in place)");
+
+    let committed!: () => void;
+    const commit = new Promise<void>((r) => (committed = r));
+    rebuildSeams.onOvertaken = () => committed();
+    let fd2 = -1;
+    let pending: Promise<unknown> | undefined;
+    let n = 0;
+    await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: () => {
+          if (n++ > 0) return;
+          fd2 = hold(join(kit.lib.root, `${passBase()}-wal`));
+          expect(heldHolds(fd2, "ltwelvepassqz")).toBe(true);
+        },
+        beforeRename: async () => {
+          if (pending) return;
+          pending = destroy(p, sf);
+          await commit;
+        },
+      },
+    });
+    await pending;
+    readsZeros(fd2, "the overtaken pass's log");
+    expect(found("ltwelvepassqz")).toEqual([]);
+  });
+
+  it("L13: a pass whose final switch is refused fails cleanly; every handle it opened for an overwrite is closed", async () => {
+    const { sf } = await setUp("lthirteenqz");
+    await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: () => {
+          const o = new Database(join(kit.lib.root, passBase()), { timeout: 50 });
+          outside.push(o);
+          o.prepare("SELECT COUNT(*) FROM meta").get();
+        },
+      },
+    })).rejects.toThrow(/checkpoint/);
+    for (const o of outside) o.close();
+    expect(passFiles()).toEqual([]);
+    expect(found("lthirteenqz")).toEqual([sf.source.id]);
+    expect(spy.opened.length).toBeGreaterThan(0);
+    for (const { path, fh } of spy.opened) expect(fh.fd, path).toBe(-1);
+  });
+
+  it("L14: the swap's busy scrub aborts with the old index intact and marked", async () => {
+    const { sf } = await setUp("lfourteenqz");
+    await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: { beforeRename: () => void outsideReader() },
+    })).rejects.toThrow(/checkpoint/);
+    expect(handle.isOpen).toBe(true);
+    expect(found("lfourteenqz")).toEqual([sf.source.id]);
+    expect(getMeta(handle.db, "needsRebuild")).toBe("forced");
+  });
+});
+
+/** The live index file's pages that are all zeros (a free page can be, with secure_delete). */
+function zeroPages(): { zero: number; free: number } {
+  const size = Number(handle.db.pragma("page_size", { simple: true }));
+  const b = readFileSync(dbPath());
+  let zero = 0;
+  for (let off = 0; off < b.length; off += size) if (b.subarray(off, off + size).every((x) => x === 0)) zero++;
+  return { zero, free: Number(handle.db.pragma("freelist_count", { simple: true })) };
+}
+
+describe("FR-833 round 28 (point 3): an index file with a second name is never written", () => {
+  it("H1: a kept-aside name hard-linked to the live index: the name is removed, the index never written", async () => {
+    const { p, sf } = await setUp("honelinkqz");
+    const corrupt = join(kit.lib.root, `${INDEX_FILE}.corrupt-x`);
+    linkSync(dbPath(), corrupt);
+    await destroy(p, sf);
+    expect(kit.repo.indexErrors).toEqual([]);
+    expect(names()).not.toContain(`${INDEX_FILE}.corrupt-x`);
+    expect(readFileSync(dbPath()).subarray(0, 16).toString("latin1")).toBe("SQLite format 3\0");
+    const z = zeroPages();
+    expect(z.zero).toBeLessThanOrEqual(z.free);
+    expect(integrity()).toBe("ok");
+    const fresh = new Database(dbPath(), { readonly: true });
+    outside.push(fresh);
+    expect(fresh.pragma("integrity_check", { simple: true })).toBe("ok");
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+
+  it("H2: a rebuild-* name hard-linked to a person's own file: the name is removed, the file keeps its bytes", async () => {
+    const { p, sf } = await setUp("htwopersonqz");
+    const own = join(kit.tmp, "thesis.docx");
+    await writeFile(own, "a person's own thesis");
+    const name = join(kit.lib.root, `${INDEX_FILE}.rebuild-0190f0f0-0000-7000-8000-000000000002`);
+    linkSync(own, name);
+    await destroy(p, sf);
+    expect(names()).not.toContain(`${INDEX_FILE}.rebuild-0190f0f0-0000-7000-8000-000000000002`);
+    expect(readFileSync(own, "utf8")).toBe("a person's own thesis");
+    linkSync(own, name);
+    await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true });
+    expect(passFiles()).toEqual([]);
+    expect(readFileSync(own, "utf8")).toBe("a person's own thesis");
+  });
+
+  it("H3: a link made between the lstat and the open is refused on the handle: nothing written, the name removed", async () => {
+    const { p, sf } = await setUp("hthreeraceqz");
+    const corrupt = join(kit.lib.root, `${INDEX_FILE}.corrupt-y`);
+    await writeFile(corrupt, "hthreeraceqz in a kept-aside copy");
+    const second = join(kit.tmp, "second-name");
+    spy.afterLstat = (path) => {
+      if (path !== corrupt) return;
+      spy.afterLstat = undefined;
+      linkSync(corrupt, second);
+    };
+    await destroy(p, sf);
+    expect(names()).not.toContain(`${INDEX_FILE}.corrupt-y`);
+    expect(readFileSync(second, "utf8")).toBe("hthreeraceqz in a kept-aside copy");
+  });
+
+  it("H4: the replaced index with a second name is not zeroed; the rebuild succeeds", async () => {
+    const { sf } = await setUp("hfourbackupqz");
+    const backup = join(kit.tmp, "backup.sqlite");
+    linkSync(dbPath(), backup);
+    let atClose: Buffer | undefined;
+    const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: { afterClose: () => void (atClose = readFileSync(backup)) },
+    });
+    expect(r?.errors).toEqual([]);
+    const after = readFileSync(backup);
+    expect(after.equals(atClose!)).toBe(true);
+    expect(after.every((b) => b === 0)).toBe(false);
+    expect(found("hfourbackupqz")).toEqual([sf.source.id]);
+    expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
+  });
+
+  it("H5: a failing pass's side file that still has its name is not written through the side handle; it is shredded by name", async () => {
+    await setUp("hfivesideqz");
+    let wal = "";
+    let fd = -1;
+    await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, {
+      force: true,
+      rebuild: {
+        beforeComplete: () => {
+          const base = join(kit.lib.root, passBase());
+          wal = `${base}-wal`;
+          fd = hold(wal);
+          const o = new Database(base, { timeout: 50 });
+          outside.push(o);
+          o.prepare("SELECT COUNT(*) FROM meta").get();
+        },
+      },
+    })).rejects.toThrow(/checkpoint/);
+    readsZeros(fd, "the pass's log");
+    expect(passFiles()).toEqual([]);
+    const side = spy.opened.find((o) => o.path === wal);
+    expect(side).toBeDefined();
+    expect(spy.writes.filter((w) => w.fh === side!.fh)).toEqual([]);
+  });
+});
+
+describe("FR-833 round 28 (point 4): the rebuild's test gaps", () => {
+  it("G1: a failed rename leaves no handle on the old index open", async () => {
+    await setUp("gonerenameqz");
+    rebuildSeams.renameFails = () => true;
+    await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true })).rejects.toThrow("simulated rename failure");
+    expect(spy.opened.length).toBeGreaterThan(0);
+    for (const { path, fh } of spy.opened) expect(fh.fd, path).toBe(-1);
+  });
+
+  for (const order of ["destruction first", "close first"] as const) {
+    it(`G2: one pass: a close wins over a destruction's stop (${order})`, async () => {
+      const { sf } = await setUp("gtwocloseqz");
+      const ac = new AbortController();
+      const reason = new Error("the library is closing");
+      await expect(rebuildIndex(handle, kit.ring, kit.lib, undefined, {
+        signal: ac.signal,
+        beforeComplete: () => {
+          if (order === "destruction first") {
+            void markRebuildsOvertaken(kit.lib.root);
+            ac.abort(reason);
+          } else {
+            ac.abort(reason);
+            void markRebuildsOvertaken(kit.lib.root);
+          }
+        },
+      })).rejects.toBe(reason);
+      expect(passFiles()).toEqual([]);
+      expect(found("gtwocloseqz")).toEqual([sf.source.id]);
+    });
+  }
+
+  it("G3: the bound's seam is a test seam only", async () => {
+    const never = new Promise<void>(() => undefined);
+    (rebuildSeams as { discardWaitMs?: number }).discardWaitMs = 50;
+    const t0 = Date.now();
+    await rebuildDiscardsSettled([never]);
+    expect(Date.now() - t0).toBeLessThan(1000);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const env = process.env.NODE_ENV;
+    let done = false;
+    process.env.NODE_ENV = "production";
+    try {
+      void rebuildDiscardsSettled([never]).then(() => (done = true));
+    } finally {
+      process.env.NODE_ENV = env;
+    }
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
   });
 });

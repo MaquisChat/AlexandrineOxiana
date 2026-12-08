@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { newId } from "@ao/core";
 import type { KeyRing } from "../crypto/keys.js";
 import { renameWithRetry } from "../fs/atomic.js";
-import { openForOverwrite, overwriteThrough, shredPath } from "../fs/shred.js";
+import { hasNoName, openForOverwrite, overwriteThrough, sameFile } from "../fs/shred.js";
 import type { Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder, readMaybe } from "../repo/io.js";
@@ -12,7 +12,7 @@ import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../
 import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
 import {
-  INDEX_FILE, IndexHandle, checkpointTruncate, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
+  INDEX_FILE, IndexHandle, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
 } from "./db.js";
 import { readExtractedText, readSource, textToIndex } from "./load.js";
@@ -100,6 +100,8 @@ export const rebuildSeams: {
   onSwapSettled?: () => void;
   /** Holds an overtaken pass's discard (R880: the bound of a destruction's wait). */
   beforeDiscard?: () => Promise<void>;
+  /** Replaces `REBUILD_DISCARD_WAIT_MS` (FR-833 round 28: tests whose seam holds a pass while it awaits a destruction). */
+  discardWaitMs?: number;
 } = {};
 
 /**
@@ -126,11 +128,12 @@ export function markRebuildsOvertaken(root: string): Promise<void>[] {
  * `REBUILD_DISCARD_WAIT_MS`, whichever comes first (R880). Never rejects. A pass needs nothing a destruction holds
  * (the write queue, a project's maintenance hold) to reach its discard; the bound covers a pass stalled elsewhere.
  */
-export async function rebuildDiscardsSettled(passes: Promise<void>[], ms = REBUILD_DISCARD_WAIT_MS): Promise<void> {
+export async function rebuildDiscardsSettled(passes: Promise<void>[], ms?: number): Promise<void> {
   if (passes.length === 0) return;
+  const bound = ms ?? (process.env.NODE_ENV === "test" && rebuildSeams.discardWaitMs !== undefined ? rebuildSeams.discardWaitMs : REBUILD_DISCARD_WAIT_MS);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([Promise.all(passes), new Promise<void>((r) => (timer = setTimeout(r, ms)))]);
+    await Promise.race([Promise.all(passes), new Promise<void>((r) => (timer = setTimeout(r, bound)))]);
   } finally {
     clearTimeout(timer);
   }
@@ -147,7 +150,7 @@ export async function rebuildSwapsSettled(root: string): Promise<void> {
 }
 
 /**
- * Overwrites and removes (`shredPath`) the index's kept-aside copies in the library folder (FR-833, R868 3): every
+ * Overwrites and removes (`shredIndexFile`) the index's kept-aside copies in the library folder (FR-833, R868 3): every
  * `library.sqlite.corrupt-*` file and every `library.sqlite.rebuild-*` leftover (with its -wal/-shm/-journal) that no
  * rebuild running in this process owns. Called after every destruction: they are the app's own and can hold the
  * destroyed text. Best effort: a file that cannot be removed is left (and not reported anywhere yet), and nothing throws.
@@ -168,16 +171,42 @@ export async function shredIndexCopies(root: string): Promise<void> {
 }
 
 /**
- * Overwrites and removes one index file (`shredPath`) when it is a regular file; a symbolic link is removed, never
- * followed (R874 3). A folder (or anything else) of that name is left alone, not walked. Never throws: a file whose
+ * Overwrites and removes one index file when it is a regular file; a symbolic link is removed, never followed (R874 3).
+ * A folder (or anything else) of that name is left alone, not walked. FR-833 round 28 (point 3): a file with a second
+ * name (a hard link: a person's own file, or the live index) is never written: only this name is removed. The open is
+ * FR-851's guarded open, and the link count is checked again on the opened handle. Never throws: a file whose
  * overwrite or removal fails is LEFT in place, never removed without its overwrite; the next destruction
  * (`shredIndexCopies`) or the next rebuild's start tries again.
  */
 async function shredIndexFile(path: string): Promise<void> {
   try {
-    const st = await fsp.lstat(path);
-    if (!st.isFile() && !st.isSymbolicLink()) return;
-    await shredPath(path);
+    const st = await fsp.lstat(path, { bigint: true });
+    if (st.isSymbolicLink()) {
+      await fsp.rm(path, { force: true });
+      return;
+    }
+    if (!st.isFile()) return;
+    if (st.nlink > 1n) {
+      await fsp.unlink(path); // the name only; nothing opened
+      return;
+    }
+    const fh = await openForOverwrite(path, st);
+    let written = false;
+    try {
+      if ((await fh.stat({ bigint: true })).nlink === 1n) {
+        await overwriteThrough(fh);
+        written = true;
+      }
+    } finally {
+      await fh.close();
+    }
+    if (!written) {
+      await fsp.unlink(path); // a second name appeared since the lstat: the name only
+      return;
+    }
+    // After the overwrite, the name must still be that file before it is removed (as shredPath does).
+    const now = await fsp.lstat(path, { bigint: true });
+    if (now.isFile() && sameFile(now, st)) await fsp.rm(path, { force: true });
   } catch {
     // absent, or left in place (see above)
   }
@@ -212,29 +241,68 @@ export function indexIsPartial(db: IndexDb): boolean {
 /**
  * Opens an index file for an overwrite through the handle once something else has unlinked it (R874): the live index
  * before the swap's rename replaces it, or a pass's -wal/-shm before SQLite's close of its connection removes them.
- * Undefined when it is absent or not a regular file, on Windows (a rename over, or a removal of, an open file fails
- * there, so that step is as before), or when the open fails (never an error of the rebuild; not logged: the library has
- * no log, and no sentence is shown).
+ * Undefined when it is absent or not a regular file, when it has a second name (FR-833 round 28: a hard link a person
+ * made is never zeroed), on Windows (a rename over, or a removal of, an open file fails there, so that step is as
+ * before), or when the open fails (never an error of the rebuild; not logged: the library has no log, and no sentence
+ * is shown).
  */
 async function openToOverwrite(path: string): Promise<fsp.FileHandle | undefined> {
   if (process.platform === "win32") return undefined;
+  let fh: fsp.FileHandle | undefined;
   try {
     const st = await fsp.lstat(path, { bigint: true });
     if (!st.isFile()) return undefined;
-    return await openForOverwrite(path, st);
+    fh = await openForOverwrite(path, st);
+    if ((await fh.stat({ bigint: true })).nlink === 1n) return fh;
   } catch {
-    return undefined;
+    // refused below
   }
+  await fh?.close().catch(() => undefined);
+  return undefined;
 }
 
-/** Overwrites (zeros, fsync) an index file through its open handle, then closes it. Never throws. */
+/**
+ * Overwrites (zeros, fsync) an index file through its open handle, then closes it. FR-833 round 28: only a file that no
+ * name reaches any more is written (else it is closed with nothing written). Never throws.
+ */
 async function overwriteAndClose(fh: fsp.FileHandle): Promise<void> {
   try {
-    await overwriteThrough(fh);
+    if (await hasNoName(fh)) await overwriteThrough(fh);
   } catch {
     // left as it is (unlinked already): best effort, like the shredding of kept-aside copies
   } finally {
     await fh.close().catch(() => undefined);
+  }
+}
+
+/**
+ * A rebuild pass's final step (FR-833 round 28): its log is opened through the guarded open, the switch of its journal
+ * mode to DELETE lets SQLite checkpoint completely and unlink the log, and the held file is then zeroed (only when no
+ * name reaches it). A refused switch fails the pass with the internal checkpoint error (the pass is discarded, as a
+ * failed checkpoint was). Every handle it opened is closed.
+ */
+async function emptyPassLog(db: IndexDb, base: string): Promise<void> {
+  let side = await openToOverwrite(`${base}-wal`);
+  try {
+    try {
+      db.pragma("main.journal_mode = DELETE"); // one self-contained file
+    } catch {
+      // refused: read back below
+    }
+    let mode = "";
+    try {
+      mode = String(db.pragma("main.journal_mode", { simple: true }));
+    } catch {
+      mode = "";
+    }
+    if (mode !== "delete") throw new Error("index checkpoint failed: the database is busy");
+    if (side) {
+      const held = side;
+      side = undefined;
+      await overwriteAndClose(held);
+    }
+  } finally {
+    await side?.close().catch(() => undefined);
   }
 }
 
@@ -322,8 +390,7 @@ async function rebuildOnce(
     await opts.beforeComplete?.(signal);
     signal.throwIfAborted();
     deleteMeta(nextDb, NEEDS_REBUILD);
-    checkpointTruncate(nextDb);
-    nextDb.pragma("journal_mode = DELETE"); // one self-contained file
+    await emptyPassLog(nextDb, tmp);
     nextDb.close();
     nextDb = undefined;
     await opts.beforeRename?.(signal);
@@ -338,7 +405,8 @@ async function rebuildOnce(
       return { ...result, overtaken: true };
     }
     running.swapping = new Promise<void>((r) => (swapped = r));
-    if (handle.isOpen) checkpointTruncate(handle.db); // failure here aborts with the old DB intact
+    // FR-833 round 28: the live log emptied and zeroed (`IndexHandle.scrubLog`); busy aborts with the old DB intact.
+    if (handle.isOpen && handle.scrubLog() === "busy") throw new Error("index checkpoint failed: the database is busy");
     handle.close();
     await opts.afterClose?.();
     await fsp.rm(`${dest}-wal`, { force: true });
