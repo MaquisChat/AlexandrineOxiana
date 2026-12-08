@@ -84,7 +84,7 @@ describe("the transcript viewer", () => {
     view.unmount(); // its media ticket is revoked while the handlers are still in place
   });
 
-  it("uses the app's default model (R158); one that is not installed is shown as such with a link, and is not started", async () => {
+  it("R158, FR-847: with only a smaller model installed the list starts on it; picking the default (not installed) shows the notice and link and blocks the start", async () => {
     const svc = transcriptService();
     const tools = catalogue().map((t) => (t.id === "speech-small" ? { ...t, installed: true, usable: true, managed: true, remainingSize: 0 } : t));
     const cat = toolsService({ base: BASE, tools });
@@ -92,15 +92,36 @@ describe("the transcript viewer", () => {
     const view = render(<TranscriptViewer api={transcriptApi(testClient())} tools={toolsApi(testClient())} projectId="p1" sourceId="s1" />);
     await screen.findByText("Hello and welcome.");
     const select = screen.getByLabelText("Speech model") as HTMLSelectElement;
-    expect(select.value).toBe("medium");
-    expect([...select.options].map((o) => o.value)).toEqual([...SPEECH_MODELS]);
     await waitFor(() => expect([...select.options].find((o) => o.value === "medium")!.textContent).toMatch(/not installed/));
+    await waitFor(() => expect(select.value).toBe("small"));
+    expect([...select.options].map((o) => o.value)).toEqual([...SPEECH_MODELS]);
+    expect(screen.queryByText(/speech model “medium” is not installed/i)).toBeNull();
+    expect(screen.queryByRole("link", { name: /optional tools/i })).toBeNull();
+    expect((screen.getByRole("button", { name: "Re-transcribe" }) as HTMLButtonElement).disabled).toBe(false);
+    const user = userEvent.setup();
+    await user.selectOptions(select, "medium");
     const note = screen.getByText(/speech model “medium” is not installed/i);
     expect(within(note).getByRole("link", { name: /optional tools/i }).getAttribute("href")).toBe(`${PATHS.tools}?tool=speech-medium`);
     expect((screen.getByRole("button", { name: "Re-transcribe" }) as HTMLButtonElement).disabled).toBe(true);
-    await userEvent.setup().selectOptions(select, "small");
+    await user.selectOptions(select, "small");
     expect((screen.getByRole("button", { name: "Re-transcribe" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.queryByText(/is not installed/i)).toBeNull();
+    expect(screen.queryByText(/speech model “medium” is not installed/i)).toBeNull();
+    view.unmount();
+  });
+
+  it("R158, FR-847: with no speech model installed the list starts on the default, shown as not installed with a link, and is not started", async () => {
+    const svc = transcriptService();
+    const cat = toolsService({ base: BASE, tools: catalogue() }); // none installed
+    server.use(...cat.handlers, ...svc.handlers);
+    const view = render(<TranscriptViewer api={transcriptApi(testClient())} tools={toolsApi(testClient())} projectId="p1" sourceId="s1" />);
+    await screen.findByText("Hello and welcome.");
+    const select = screen.getByLabelText("Speech model") as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].find((o) => o.value === "medium")!.textContent).toMatch(/not installed/));
+    expect(select.value).toBe("medium");
+    expect([...select.options].map((o) => o.value)).toEqual([...SPEECH_MODELS]);
+    const note = await screen.findByText(/speech model “medium” is not installed/i);
+    expect(within(note).getByRole("link", { name: /optional tools/i }).getAttribute("href")).toBe(`${PATHS.tools}?tool=speech-medium`);
+    expect((screen.getByRole("button", { name: "Re-transcribe" }) as HTMLButtonElement).disabled).toBe(true);
     view.unmount();
   });
 
