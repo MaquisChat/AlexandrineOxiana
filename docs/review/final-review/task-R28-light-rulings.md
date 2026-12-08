@@ -59,3 +59,59 @@ and report: do not mend it.
 | F5 (small): FR-835's "index open during a rebuild" is pinned only by older tests; M18 passes the new file | **Taken.** In the fr835 file: the status is rebuilding with the handle OPEN: the items are listed. Must fail under M18. |
 | F6 (note) | Read. The existing "being rebuilt" sentence shows for the moment of the swap; accepted. |
 | `repo/lock-mid-read.test.ts`: two failures from the missing citation styles in the worktree; the file ran close to and once over ten minutes under load | Not this branch's. The fixer does NOT run that file; the whole verification on the join runs it. |
+
+---
+
+# Second rulings, after the closing checks (8 December 2026)
+
+The closing checks are `task-R28-<branch>-closing.md`. `r28-small-engine` (head f3e560b) and
+`r28-small-screens` (head 81b490c) are CLOSED: nothing more is done on them. The two below were CLOSED WITH
+NOTES; each gets one more small round and a closing check of that round.
+
+## 5. `r28-jobs-line` (worktree `.claude/worktrees/fr-832`, head 65f3673)
+
+**C2 and my own first ruling.** I ruled "the newest read SENT wins". The closing check's probe PR2 shows what
+that costs: a newer read that fails or never answers makes the screen throw away an older read's good answer,
+and a running transcription then has no line until its next event. I had weighed that against the opposite
+fault (a late answer bringing back a locked project's line when the lock's own read fails) and picked one.
+Both can be had. **The rule is replaced by this one:**
+
+- `applied`: the number of the newest read whose ANSWER was used. An answer whose number is lower is dropped
+  (it neither seeds nor prunes). A read that fails or never answers changes nothing and blocks nothing.
+- `lockEpoch`: a count that goes up by one each time "Lock project" has succeeded on this screen, BEFORE the
+  lock's own read is sent. Each read remembers the count at the moment it is sent; an answer whose remembered
+  count is not the current one is dropped (it was asked before a lock, so it may still name the locked
+  project's run).
+- An answer that passes both checks sets `applied` to its number and then seeds and prunes exactly as today.
+- The failure handler stays as it is (nothing added, nothing removed).
+
+**C1 (a malformed answer prunes).** Taken, product change, in `packages/ui/src/api/library.ts`
+`runningTranscriptions`: when the answer's `transcriptions` is not an array, the call REJECTS (so the screen's
+failure handler runs: no line added, none removed); when it is an array, entries without a string `jobId` are
+left out and the rest is the answer, as now. No sentence is shown for the rejection.
+
+**C3.** Taken, test only, with the rule above.
+
+Tests (each seen to fail first: against the code as it stands, or under the named mutation):
+
+| Test | Must fail against |
+|---|---|
+| T-a1: the open read lists a run but is held; the reconnect read (newer) FAILS with 500; the held open read then answers: the line shows | the code as it stands (the answer is dropped) |
+| T-a2: the same with a reconnect read that never answers | the code as it stands |
+| T-b: the newer read answers first and seeds a line; an OLDER read then answers `[]`: the line stays | the closing check's mutation M7 (an older `[]` still prunes), and with the `applied` check removed |
+| T-c: the open read is held; "Lock project" succeeds; the lock's own read FAILS; the held open read then answers with the locked project's run: no line | the rule above with the `lockEpoch` check removed |
+| T-d1: `/jobs` answers without `transcriptions`, and with a string: a line made by an EVENT stays, no line is added, nothing throws (no unhandled rejection) | the code as it stands (the line is pruned) |
+| T-d2: an array with one entry without `jobId` and one good entry: the good entry's line shows, nothing throws | (a pin; show it failing with the entry filter removed) |
+| The existing test of finding 2 (the reviewer's P2) and the finding 7 cases stay green; where a finding 7 case now expects a rejection instead of `[]`, change its expectation and say so. | |
+
+## 6. `r28-transcript-start` (worktree `.claude/worktrees/fr-834`, head 95b67f3)
+
+The product change of F5 is accepted as built (the bound is the screen's own `firstReadMs`; one timer; cleared
+when the screen is left). Tests only:
+
+| Closing check | Ruling |
+|---|---|
+| C1: the mutation N2 (the bound's timer also aborts the tools request) survives, because the test's stand-in ignores the abort signal | **Taken, test only.** F5 (ii) again with a stand-in that REJECTS when its signal is aborted, as the real `catalogue` does: after the bound has passed the answer still comes and the list moves to the installed model. Must fail under N2. |
+| C2: the mutation N6 (`clearTimeout` dropped from the clean-up) survives | **Taken, test only.** With fake timers: the screen is left before the bound: no timer of the bound is left pending. Must fail under N6. If fake timers cannot be used with this screen's tests without changing other tests, say so and leave it; it is accepted then. |
+| N7 (the `live` guard in the timer's callback) | Accepted as equivalent in what a person sees. |
+| The fixer piped a grep into `head` once | Noted; the rule stands. |
