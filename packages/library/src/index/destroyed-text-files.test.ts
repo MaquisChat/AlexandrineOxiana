@@ -192,7 +192,7 @@ describe("R874 1: a rebuild pass's file is never removed without being overwritt
 });
 
 describe("R874 2: the index a rebuild replaces is overwritten", () => {
-  it("a hard link to library.sqlite taken before a forced rebuild reads as zeros when it returns; the new index works", async () => {
+  it("a read descriptor held on library.sqlite before a forced rebuild reads as zeros when it returns; the new index works", async () => {
     const { sf } = await setUp("replacedqz");
     handle.db.pragma("wal_checkpoint(TRUNCATE)");
     const links = holdOpen([INDEX_FILE]);

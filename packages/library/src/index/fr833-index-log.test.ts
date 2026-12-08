@@ -9,7 +9,9 @@
 import Database from "better-sqlite3";
 import { closeSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newId, type Project, type SourceFile } from "@ao/core";
@@ -30,6 +32,8 @@ const spy = vi.hoisted(() => ({
   writes: [] as Array<{ fh: FileHandle; nlink: bigint }>,
   /** Runs right after a `lstat` of the rebuild's module returned (the race of H3). */
   afterLstat: undefined as undefined | ((path: string) => void | Promise<void>),
+  /** Runs right before a `lstat` of the rebuild's module (the race of H3b). */
+  beforeLstat: undefined as undefined | ((path: string) => void | Promise<void>),
 }));
 vi.mock("../fs/shred.js", async (orig) => {
   const m = await orig<typeof import("../fs/shred.js")>();
@@ -49,6 +53,7 @@ vi.mock("../fs/shred.js", async (orig) => {
 vi.mock("node:fs/promises", async (orig) => {
   const m = await orig<typeof import("node:fs/promises")>();
   const lstat = (async (...a: Parameters<typeof m.lstat>) => {
+    if (spy.beforeLstat) await spy.beforeLstat(String(a[0]));
     const r = await m.lstat(...a);
     if (spy.afterLstat) await spy.afterLstat(String(a[0]));
     return r;
@@ -75,6 +80,7 @@ afterEach(async () => {
   spy.opened = [];
   spy.writes = [];
   spy.afterLstat = undefined;
+  spy.beforeLstat = undefined;
   shredSeams.failFor = undefined;
   for (const k of Object.keys(rebuildSeams)) delete (rebuildSeams as Record<string, unknown>)[k];
   for (const k of Object.keys(indexSeams)) delete (indexSeams as Record<string, unknown>)[k];
@@ -363,6 +369,21 @@ describe("FR-833 round 28: a busy log is retried in the background", () => {
     expect(scrubs).not.toHaveBeenCalled();
   });
 
+  it("L6b: owing again while the timer is pending starts no second timer; none survives the close", async () => {
+    await handleWithRetry(1000);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    outsideReader();
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'x')").run();
+    expect(handle.scrubLog({ wait: false })).toBe("busy");
+    expect(vi.getTimerCount()).toBe(1);
+    expect(handle.scrubLog({ wait: false })).toBe("busy");
+    expect(handle.scrubLog({ wait: false })).toBe("busy");
+    expect(handle.logOwed).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    handle.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("L7: one timer, slow, until it succeeds", async () => {
     await handleWithRetry(1000);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -377,6 +398,7 @@ describe("FR-833 round 28: a busy log is retried in the background", () => {
       vi.advanceTimersByTime(1);
       expect(scrubs).toHaveBeenCalledTimes(interval);
       expect(scrubs).toHaveLastReturnedWith("busy");
+      expect(handle.db.pragma("busy_timeout", { simple: true })).toBe(1000); // the tick's busy wait off, then restored
       expect(handle.logOwed).toBe(true);
       expect(vi.getTimerCount()).toBe(1);
     }
@@ -385,6 +407,7 @@ describe("FR-833 round 28: a busy log is retried in the background", () => {
     vi.advanceTimersByTime(1000);
     expect(scrubs).toHaveBeenCalledTimes(3);
     expect(scrubs.mock.results[2]!.value).not.toBe("busy");
+    expect(handle.db.pragma("busy_timeout", { simple: true })).toBe(1000);
     expect(handle.logOwed).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -476,6 +499,22 @@ describe("FR-833 round 28: a busy log is retried in the background", () => {
     expect(handle.logOwed).toBe(false);
     readsZeros(fd, "the log owed at the open");
     expect(found("lninebusyqz")).toEqual([]);
+    expect(found("harbour")).toEqual([sf.source.id]);
+  });
+
+  it("L9b: a reopen whose open scrub finds the log busy owes it, and the retry clears it", async () => {
+    await handleWithRetry(30);
+    const { sf } = await setUp("lninebreopenqz");
+    const r = outsideReader();
+    handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'x')").run();
+    expect(handle.logOwed).toBe(false);
+    handle.reopen();
+    expect(handle.isOpen).toBe(true);
+    expect(handle.logOwed).toBe(true);
+    r.prepare("COMMIT").run();
+    r.close();
+    expect(await until(() => !handle.logOwed)).toBe(true);
+    expect(mode()).toBe("wal");
     expect(found("harbour")).toEqual([sf.source.id]);
   });
 
@@ -634,6 +673,24 @@ describe("FR-833 round 28 (point 3): an index file with a second name is never w
     expect(readFileSync(second, "utf8")).toBe("hthreeraceqz in a kept-aside copy");
   });
 
+  it("H3b: a person's file renamed onto a kept-aside name after its overwrite is not removed: it keeps its bytes", async () => {
+    const { p, sf } = await setUp("hthreebrenameqz");
+    const corrupt = join(kit.lib.root, `${INDEX_FILE}.corrupt-z`);
+    await writeFile(corrupt, "hthreebrenameqz in a kept-aside copy");
+    const own = join(kit.tmp, "fieldnotes.txt");
+    await writeFile(own, "a person's own field notes");
+    let lstats = 0;
+    spy.beforeLstat = async (path) => {
+      if (path !== corrupt || ++lstats !== 2) return;
+      spy.beforeLstat = undefined;
+      await rename(own, corrupt); // after the overwrite, before the re-check of the name
+    };
+    await destroy(p, sf);
+    expect(lstats).toBe(2);
+    expect(spy.writes.length).toBeGreaterThan(0); // the kept-aside copy was overwritten first
+    expect(readFileSync(corrupt, "utf8")).toBe("a person's own field notes");
+  });
+
   it("H4: the replaced index with a second name is not zeroed; the rebuild succeeds", async () => {
     const { sf } = await setUp("hfourbackupqz");
     const backup = join(kit.tmp, "backup.sqlite");
@@ -744,5 +801,58 @@ describe("FR-833 round 28 (Ruling Q4): the plain removals beside this path overw
     handle = checked.handle;
     expect(checked.needsRebuild).toBe("missing");
     readsZeros(fd, "the log without its database");
+  });
+});
+
+/** The outside program of X1: a child process that holds a read on the index until told to end (CommonJS, `node -e`). */
+const CHILD = `
+const Database = require(process.argv[1]);
+const db = new Database(process.argv[2], { timeout: 50 });
+db.prepare("BEGIN").run();
+db.prepare("SELECT COUNT(*) FROM meta").get();
+process.stdout.write("reading\\n");
+process.stdin.once("data", () => {
+  db.prepare("COMMIT").run();
+  db.close();
+  process.exit(0);
+});
+`;
+
+describe("FR-833 round 28: an outside program in another process (the press point across processes)", () => {
+  it("X1: a child process in a read: the background scrub is refused at once as busy and the log owed; after the child ends, the retry zeroes the log", async () => {
+    await handleWithRetry(50);
+    const child = spawn(process.execPath, ["-e", CHILD, createRequire(import.meta.url).resolve("better-sqlite3"), dbPath()], {
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const exited = new Promise<number | null>((res) => child.once("exit", (code) => res(code)));
+    try {
+      await new Promise<void>((res, rej) => {
+        let out = "";
+        child.stdout!.on("data", (d: Buffer) => {
+          out += d.toString();
+          if (out.includes("reading")) res();
+        });
+        child.once("exit", (code) => rej(new Error(`the child ended (${code}) before its read: ${out}`)));
+      });
+      // Frames written after the child's read began; the parent holds only the log (never the database or its -shm).
+      handle.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('fr833probe', 'xonecrossqz')").run();
+      const fd = hold(walPath());
+      expect(heldHolds(fd, "xonecrossqz")).toBe(true);
+      const t0 = performance.now();
+      expect(handle.scrubLog({ wait: false })).toBe("busy");
+      expect(performance.now() - t0).toBeLessThan(200);
+      expect(handle.logOwed).toBe(true);
+      expect(mode()).toBe("wal");
+      expect(heldHolds(fd, "xonecrossqz")).toBe(true);
+      child.stdin!.write("end\n");
+      expect(await exited).toBe(0);
+      expect(await until(() => !handle.logOwed)).toBe(true);
+      readsZeros(fd, "the log after the child ended");
+      expect(mode()).toBe("wal");
+      expect(integrity()).toBe("ok");
+      expect(handle.db.prepare("SELECT value FROM meta WHERE key = 'fr833probe'").get()).toEqual({ value: "xonecrossqz" });
+    } finally {
+      if (child.exitCode === null) child.kill();
+    }
   });
 });
