@@ -173,6 +173,8 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  /** Counts the successful saves: the retention card reads what is due again after each (FR-843). */
+  const [savedCount, setSavedCount] = useState(0);
   /** Counts cancelled reason dialogs: a field holding the cancelled value is reset from the rules. */
   const [cancelled, setCancelled] = useState(0);
   const rawId = useId();
@@ -302,6 +304,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
       setReadability(readabilityOf(r));
       setReasons([]);
       setStatus({ kind: "saved" });
+      setSavedCount((n) => n + 1);
     } catch (err) {
       // R555 3: a 409 is "changed elsewhere" only when it says so; the closed library's refusal says its own sentence.
       if (err instanceof ApiClientError && err.status === 409 && err.code !== "LIBRARY_CLOSED") {
@@ -469,7 +472,7 @@ export function GovernanceSettings({ api, projectId, readOnlyReason, encrypted, 
             />
             <Required cfg={cfg} control="retention.rawDataDestroyAfter" />
           </div>
-          <Retention api={api} projectId={projectId} locked={projectLocked} onZone={setProjectZone} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+          <Retention api={api} projectId={projectId} reloadKey={savedCount} locked={projectLocked} onZone={setProjectZone} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Audit log" controls={["audit"]}>
@@ -1273,7 +1276,7 @@ function ProtocolDocuments({ api, projectId, whyId }: { api: GovernanceApi; proj
  * `whyId`: as for ProtocolDocuments; the time zone and destruction are then shown but off. `locked`: the project is
  * locked; its destruction certificates are then neither read nor shown, and nothing of them is kept (FR-770, R705).
  */
-function Retention({ api, projectId, whyId, locked = false, onZone }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; onZone?: (zone: string | null) => void }) {
+function Retention({ api, projectId, whyId, locked = false, onZone, reloadKey = 0 }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; reloadKey?: number; onZone?: (zone: string | null) => void }) {
   const [due, setDue] = useState<RetentionDue | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -1294,6 +1297,8 @@ function Retention({ api, projectId, whyId, locked = false, onZone }: { api: Gov
   const tzId = useId();
   // The project's time zone (R93): the retention date is read in it; null is UTC.
   const [zone, setZone] = useState<{ saved: string | null; input: string } | null>(null);
+  // Another project: a zone typed for the last one is not carried over (the read below then takes the new answer).
+  useEffect(() => setZone(null), [projectId]);
   const [tzBusy, setTzBusy] = useState(false);
   const [tzSaved, setTzSaved] = useState(false);
   const [tzError, setTzError] = useState<string | null>(null);
@@ -1311,7 +1316,8 @@ function Retention({ api, projectId, whyId, locked = false, onZone }: { api: Gov
       (r) => {
         if (!current.current.live || current.current.projectId !== projectId) return;
         setDue(r);
-        setZone({ saved: r.timeZone ?? null, input: r.timeZone ?? "" });
+        // A zone typed and not saved is kept (FR-843); the first read and the read after "Save time zone" take the answer's.
+        setZone((z) => ({ saved: r.timeZone ?? null, input: z && z.input !== (z.saved ?? "") ? z.input : (r.timeZone ?? "") }));
       },
       (err: unknown) => setError(err instanceof Error ? err.message : "What is due could not be listed."),
     );
@@ -1339,7 +1345,8 @@ function Retention({ api, projectId, whyId, locked = false, onZone }: { api: Gov
       if (current.current.live) setTzBusy(false);
     }
   };
-  useEffect(load, [load]);
+  // A successful "Save changes" in the parent changes `reloadKey`, and the list is read again (FR-843).
+  useEffect(load, [load, reloadKey]);
   const assetIds = due?.due.flatMap((d) => d.assetIds) ?? [];
   const destroy = async () => {
     if (whyId) return;

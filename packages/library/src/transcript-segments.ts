@@ -38,6 +38,8 @@ import type { Repo } from "./repo/repo.js";
 import { projectDataKey, repoLibrary } from "./repo/repo.js";
 import { InvalidInputError, NotFoundError, ProjectLockedError, isLockedRefusal } from "./repo/errors.js";
 import { encryptBytes } from "./repo/io.js";
+import { enterJob, storeSeam } from "./destroy-jobs.js";
+import { DestructionInProgressError } from "./worker-client.js";
 import { ASSET_TEXT_MAX_BYTES, readAssetText, transcriptVersions } from "./source-actions.js";
 import { activeTemp } from "./tmp-registry.js";
 
@@ -412,6 +414,10 @@ export async function addTranscriptVersion(
   const root = repoLibrary(repo).root;
   const name = `worker-edit-${randomUUID()}`;
   const work = join(root, ".tmp", name);
+  // FR-837 (R896 2): the edit and its folder are covered by a destruction of the recording it derives from, as an OCR
+  // queue item is (FR-834): refused while one runs; cut by one, it does not store and leaves its folder to it.
+  const held = enterJob({ root, projectId, ...(parents[0] !== undefined ? { inputAsset: { sourceId, assetId: parents[0] } } : {}), folder: work });
+  if (!held) throw new DestructionInProgressError();
   activeTemp.add(name);
   try {
     await fsp.mkdir(work, { recursive: true, mode: 0o700 });
@@ -426,6 +432,9 @@ export async function addTranscriptVersion(
       }
     }
     await fsp.writeFile(file, bytes, { mode: 0o600 });
+    await storeSeam("edit");
+    // FR-837 (R896 2, as R891 1): an edit a destruction of its recording cut does not store.
+    if (held.signal.aborted) throw new DestructionInProgressError();
     return await repo.addDerivedAsset(projectId, sourceId, {
       fromPath: file,
       ...(key ? { fromEncrypted: true } : {}),
@@ -450,8 +459,14 @@ export async function addTranscriptVersion(
         triggeredBy: "user",
       },
     });
+  } catch (err) {
+    // Cut by a destruction of its recording: answered as refused (the service's words: the file is no longer there).
+    if (held.signal.aborted) throw new DestructionInProgressError();
+    throw err;
   } finally {
-    await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+    // FR-837: a folder a destruction set aside is the destruction's to overwrite and remove; otherwise removed as ever.
+    if (!held.signal.aborted) await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     activeTemp.delete(name);
+    held.leave();
   }
 }

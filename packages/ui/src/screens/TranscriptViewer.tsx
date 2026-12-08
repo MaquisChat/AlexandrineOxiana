@@ -138,6 +138,15 @@ const isActive = (j: TranscriptionJob | null | undefined): j is TranscriptionJob
 /** Cancelled because the project was locked: pending, it runs again at the unlock (R142). */
 const lockWaiting = (j: TranscriptionJob | null | undefined): j is TranscriptionJob & { status: "cancelled" } => j?.status === "cancelled" && j.error?.code === "PROJECT_LOCKED";
 /** Queued, running, or waiting to run again (after a restart or a lock): Re-transcribe stays off, Stop is offered. */
+/**
+ * FR-847: the model the list starts on: "medium" when it is installed or when it is not known which are; else the most
+ * accurate installed one (TRANSCRIPTION_MODELS runs from least to most accurate); "medium" when none is.
+ */
+function startingModel(installed: Partial<Record<string, boolean>> | undefined): TranscriptionModel {
+  if (!installed || installed[DEFAULT_SPEECH_MODEL] !== false) return DEFAULT_SPEECH_MODEL;
+  return [...TRANSCRIPTION_MODELS].reverse().find((m) => installed[m] === true) ?? DEFAULT_SPEECH_MODEL;
+}
+
 const isPending = (j: TranscriptionJob | null | undefined): j is TranscriptionJob & { status: "queued" | "running" | "cancelled" } => isActive(j) || lockWaiting(j);
 const isEnded = (j: TranscriptionJob | null | undefined): j is TranscriptionJob & { status: "done" | "failed" | "cancelled" } =>
   (j?.status === "done" || j?.status === "failed" || j?.status === "cancelled") && !lockWaiting(j);
@@ -194,7 +203,8 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   const [saveError, setSaveError] = useState<string | undefined>();
   const [notice, setNotice] = useState<string | undefined>();
   const [refused, setRefused] = useState(false);
-  const [model, setModel] = useState<TranscriptionModel>(DEFAULT_SPEECH_MODEL);
+  /** The model the person chose in the list; until they do, the list follows the run or the installed models (FR-847). */
+  const [chosenModel, setModel] = useState<TranscriptionModel | undefined>();
   const [transcribeFailure, setTranscribeFailure] = useState<string | undefined>();
   const [failedWith, setFailedWith] = useState<unknown>(); // the error behind transcribeFailure (Task 48b)
   /** The source's newest transcription job (Task 62): undefined until read, null when there is none. */
@@ -203,6 +213,8 @@ function Viewer({ api, projectId, sourceId, onLocked, tools, firstReadMs = FIRST
   const [stopping, setStopping] = useState(false);
   /** Said with the run (e.g. a start refused because one is already going). */
   const [jobNote, setJobNote] = useState<string | undefined>();
+  const runModel = isPending(job) ? TRANSCRIPTION_MODELS.find((m) => m === job.model) : undefined;
+  const model: TranscriptionModel = chosenModel ?? runModel ?? startingModel(installedModels);
   const jobRef = useRef(job);
   jobRef.current = job;
   /**

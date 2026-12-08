@@ -98,6 +98,7 @@ import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
 import { withSourceWaitReport } from "../fs/source-stop.js";
 import { isStaleWorkDir } from "../tmp-registry.js";
+import { removeStaleEntry } from "../destroy-jobs.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, RecoveryPendingError } from "./errors.js";
 import { dismissKeptWarning, keepRecoveryWarnings } from "./kept-warnings.js";
 import { closePendingWrite, completeRecordedResolves, incompleteDetail, pendingWrites, resolvePendingWrite, stateOf, type PendingWrite, type PendingWriteChoice } from "./pending-writes.js";
@@ -579,14 +580,14 @@ export class Repo {
  */
 async function sweep(core: RepoCore): Promise<void> {
   const markersLeft = (await pendingMarkers(core.root)) > 0;
-  const clear = async (dir: string, match: (n: string) => boolean | Promise<boolean>) => {
+  const clear = async (dir: string, match: (n: string) => boolean | Promise<boolean>, remove = (p: string) => fsp.rm(p, { recursive: true, force: true }).catch(() => {})) => {
     let names: string[] = [];
     try {
       names = await fsp.readdir(dir);
     } catch {
       return;
     }
-    for (const n of names) if (await match(n)) await fsp.rm(join(dir, n), { recursive: true, force: true }).catch(() => {});
+    for (const n of names) if (await match(n)) await remove(join(dir, n));
   };
   await clear(join(core.root, "Projects"), (n) => n.startsWith(".creating-"));
   // Work folders of captures and worker jobs interrupted by a crash (decrypted inputs, raw tool
@@ -594,7 +595,8 @@ async function sweep(core: RepoCore): Promise<void> {
   // Bulk Import's unpacked archives (batch-*) too: a resumed batch unpacks its archives again.
   const staleWork = isStaleWorkDir;
   // FR-784: also a temporary file of a marker, or of a copy of a replaced file, whose marker is gone.
-  await clear(join(core.root, ".tmp"), async (n) => staleWork(n) || (n.startsWith("trash-") && !markersLeft) || (await isOrphanBackup(core.root, n)) || isOrphanScratchTemp(core.root, n));
+  // FR-837 (R896 3): a work folder a destruction had set aside is overwritten before it is removed (`removeStaleEntry`).
+  await clear(join(core.root, ".tmp"), async (n) => staleWork(n) || (n.startsWith("trash-") && !markersLeft) || (await isOrphanBackup(core.root, n)) || isOrphanScratchTemp(core.root, n), removeStaleEntry);
   // FR-784 (R736 1): the temporary files a kill left beside the root's fixed files, written outside any change (no walk:
   // these names in this folder). Not `.lock`: its writer may be live now (this process's heartbeat, another process
   // taking the lock). A leftover that cannot be removed stays, as the entries above, and is tried at the next open.

@@ -12,8 +12,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
-import { shredPath } from "./fs/shred.js";
+import * as fsp from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import { openForOverwrite, overwriteThrough, shredPath } from "./fs/shred.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
 /** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
@@ -75,9 +76,9 @@ export interface JobHandle {
   busy(on: boolean): void;
 }
 
-/** Test seam (NODE_ENV "test"): an OCR or viewing-copy item after its worker job, before it stores the result. */
-export const queueSeams: { beforeStore?: (kind: "ocr" | "proxy") => Promise<void> } = {};
-export async function storeSeam(kind: "ocr" | "proxy"): Promise<void> {
+/** Test seam (NODE_ENV "test"): an OCR or viewing-copy item after its worker job, a transcript edit after writing its file; before the store. */
+export const queueSeams: { beforeStore?: (kind: "ocr" | "proxy" | "edit") => Promise<void> } = {};
+export async function storeSeam(kind: "ocr" | "proxy" | "edit"): Promise<void> {
   if (queueSeams.beforeStore && process.env.NODE_ENV === "test") await queueSeams.beforeStore(kind);
 }
 
@@ -92,6 +93,18 @@ function covers(d: Destruction, j: JobInputRef): boolean {
   if (d.root !== resolve(j.root) || d.projectId !== j.projectId) return false;
   if (j.inputAsset) return d.assets.has(assetKey(j.inputAsset.sourceId, j.inputAsset.assetId));
   return j.input !== undefined && d.paths.has(resolve(j.input));
+}
+
+/**
+ * FR-837 (R896 1e, Ruling A): whether any destruction is in progress in this project of this library. Asked by work that
+ * has just stored a file, at the moment it removes its own working copy of it (overwritten when this holds, else
+ * unlinked). The whole project, not the stored asset: a destruction plans again inside its change when a file arrived
+ * meanwhile (FR-832), so a file stored during one can be covered a moment after this was asked.
+ */
+export function destroyingIn(root: string, projectId: string): boolean {
+  const r = resolve(root);
+  for (const d of destructions) if (d.root === r && d.projectId === projectId) return true;
+  return false;
 }
 
 /** Whether a destruction in progress covers this input (a job on it does not start). */
@@ -278,6 +291,49 @@ export function setAsideAndHold(path: string): string | undefined {
   }
   placeHolder(path);
   return aside;
+}
+
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+/** A work folder `setAsideAndHold` moved aside: a worker job's, an OCR or viewing-copy item's or a transcript edit's, then `-<uuid>`. */
+const SET_ASIDE = new RegExp(`^worker-(?:(?:ocr|proxy|edit)-)?${UUID}-${UUID}$`);
+
+/**
+ * FR-837 (R896 3): whether a `.tmp` entry's name is one `setAsideAndHold` made (a folder a destruction set aside, to be
+ * overwritten). A sweep that finds one left (a crash while it was set aside, an overwrite that failed) overwrites it.
+ */
+export function isSetAsideName(name: string): boolean {
+  return SET_ASIDE.test(name);
+}
+
+/**
+ * FR-837 (R896 3, R906 7): a sweep's removal of a stale `.tmp` entry: one a destruction had set aside has every regular
+ * file in it overwritten first, where that is possible (a failure on one file does not stop the others), then it is
+ * removed, so nothing is left readable by name; any other is removed plainly, as before (a start does not overwrite an
+ * interrupted import's gigabytes). A symbolic link is never followed: it is removed as a link. Never throws.
+ */
+export async function removeStaleEntry(path: string): Promise<void> {
+  if (isSetAsideName(basename(path))) await overwriteEach(path);
+  await fsp.rm(path, { recursive: true, force: true }).catch(() => {});
+}
+
+/** Overwrites every regular file at or under `path` (walked by `lstat`, links not followed), carrying on past a failure. Never throws. */
+async function overwriteEach(path: string): Promise<void> {
+  const st = await fsp.lstat(path).catch(() => null);
+  if (st?.isDirectory()) {
+    for (const name of await fsp.readdir(path).catch(() => [] as string[])) await overwriteEach(join(path, name));
+    return;
+  }
+  if (!st?.isFile()) return;
+  try {
+    const fh = await openForOverwrite(path);
+    try {
+      await overwriteThrough(fh);
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    // this file is removed plainly with its entry; the others are still overwritten
+  }
 }
 
 function placeHolder(path: string): void {

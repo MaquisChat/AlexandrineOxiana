@@ -1753,3 +1753,73 @@ describe("FR-710, FR-808: the protocol's dates on the capture card", () => {
     await waitFor(() => expect(card("Capture methods").textContent).toContain(EXPIRED("2026-12-03")));
   });
 });
+
+describe("FR-843: the due-for-destruction list after a save", () => {
+  function serveDue(put: () => Response | undefined) {
+    const state = { reads: 0, due: [] as Array<{ sourceId: string; title: string; assetIds: string[] }> };
+    serve({ put });
+    server.use(
+      http.get(url(`/projects/${PID}/retention`), () => {
+        state.reads += 1;
+        return HttpResponse.json({ destroyAfter: null, timeZone: null, due: state.due });
+      }),
+    );
+    return state;
+  }
+  async function edit(user: ReturnType<typeof userEvent.setup>) {
+    const num = within(card("Protocol record")).getByRole("textbox", { name: "Protocol number" });
+    await user.clear(num);
+    await user.type(num, "IRB-2026-300");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+  }
+
+  it("reads the list again after a successful save and shows the new answer", async () => {
+    const state = serveDue(() => undefined);
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    await screen.findByText("Nothing is due for destruction.");
+    state.due = [{ sourceId: "s1", title: "Interview audio", assetIds: ["a1"] }];
+    await edit(userEvent.setup());
+    await screen.findByText("Interview audio");
+    expect(screen.queryByText("Nothing is due for destruction.")).toBeNull();
+  });
+
+  it("does not read the list again after a refused save", async () => {
+    const state = serveDue(() => HttpResponse.json({ error: { code: "CONFLICT", message: "The rules changed since you opened them." } }, { status: 409 }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    await screen.findByText("Nothing is due for destruction.");
+    const before = state.reads;
+    await edit(userEvent.setup());
+    await screen.findByRole("alert");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(state.reads).toBe(before);
+  });
+});
+
+describe("FR-843 follow-up: a re-read keeps a typed time zone", () => {
+  it("a time zone typed and not saved is kept when a save of the rules re-reads the card", async () => {
+    const reads = { n: 0 };
+    serve();
+    server.use(
+      http.get(url(`/projects/${PID}/retention`), () => {
+        reads.n += 1;
+        return HttpResponse.json({ destroyAfter: null, timeZone: null, due: [] });
+      }),
+    );
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    await screen.findByText("Nothing is due for destruction.");
+    const user = userEvent.setup();
+    const name = "The project's time zone (protocol and retention dates)";
+    await user.type(within(card("Retention and destruction")).getByRole("textbox", { name }), "Asia/Tokyo");
+    const before = reads.n;
+    const num = within(card("Protocol record")).getByRole("textbox", { name: "Protocol number" });
+    await user.clear(num);
+    await user.type(num, "IRB-2026-400");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(reads.n).toBe(before + 1));
+    await screen.findByText("Nothing is due for destruction.");
+    expect((within(card("Retention and destruction")).getByRole("textbox", { name }) as HTMLInputElement).value).toBe("Asia/Tokyo");
+  });
+});

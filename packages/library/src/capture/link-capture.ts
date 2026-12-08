@@ -38,6 +38,7 @@ import { applyVerification, eventStamp, nonBlank, verifyDraft, type Asset, type 
 import type { IndexDb } from "../index/db.js";
 import { findSourceBy, getMeta } from "../index/db.js";
 import { activeTemp } from "../tmp-registry.js";
+import { dropStoredCopies } from "../stored-copies.js";
 import { decryptBytes, encryptBytes } from "../repo/io.js";
 import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
@@ -433,7 +434,10 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       params: { model: params.model ?? DEFAULT_SPEECH_MODEL, ...(params.language && params.language !== "auto" ? { language: params.language } : {}) },
       entity: { type: "asset", id: media.id },
     });
-    return storeTranscript(repo, projectId, sf.source.id, media, r, params, triggeredBy);
+    const stored = await storeTranscript(repo, projectId, sf.source.id, media, r, params, triggeredBy);
+    // FR-837 (Ruling B): the transcript's files, once stored, leave the work folder at once.
+    await dropStoredCopies({ root, projectId, work, paths: r.files });
+    return stored;
   }
 
   async function transcribe(projectId: string, sf: SourceFile, media: Asset, opts: CaptureOptions, work: string): Promise<{ note: string; tool?: string } | undefined> {
@@ -622,6 +626,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
             }
           : {}),
       });
+      // FR-837 (R896 1c): the files just stored leave the work folder at once (what is not stored yet stays until it is).
+      await dropStoredCopies({ root, projectId, work, paths: inputs.map((f) => f.path) });
 
       // 7. Captions and transcript. The source exists now: a failure here is reported, never as "nothing saved".
       const notes: string[] = [];
@@ -648,6 +654,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
               triggeredBy: "capture",
             },
           });
+          // FR-837 (Ruling B): a caption, once stored, leaves the work folder at once.
+          await dropStoredCopies({ root, projectId, work, paths: [f] });
         } catch {
           captionsFailed = true;
         }
