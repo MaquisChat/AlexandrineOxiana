@@ -76,3 +76,46 @@ ones). My own check at 08546a9: the file passes 18 of 18; with the dry scan's ar
 D2b fails alone ("expected true to be false"); the worktree is clean after it.
 **`fr-831-856-bulk` is READY at 08546a9** and pushed as `held/fr-831-856-bulk`.
 
+## Part 3: `fr-837-overwrite-retry` (worktree `kg-22`, head f0df1f7). Second look: NOT READY
+
+`task-R28-FR837R892-second-look.md`. Every ruled point is done (I3 and M4 in part, as allowed). Two product faults
+are shown by probes, both ONLY for a working folder left IN PLACE (its rename to a set-aside name was refused: a
+disk that will not rename a folder with files in use, mostly Windows or a network share):
+
+- **L-1** (opened by my own ruling M1): a lock that lands after the close's removal has started removes the folder
+  and puts the empty file back; the removal already under way then deletes that empty file. The place holds nothing
+  while its name is held (20 of 20 probe rounds). For a folder at a set-aside name M1 holds.
+- **L-2** (in the branch since 2f9b255, needs no close): the same when a lock lands during a retry's own last
+  removal of a folder in place (10 of 10 probe rounds).
+
+What the empty file is for: a worker that has not stopped could then make the folder again and write plain output
+under `.tmp` after the lock has answered. No sequence of the app was shown to reach either case.
+
+**Ruling QA: (b), LISTED as FR-868; not mended in this branch.** Reasons. (1) The mend the second look proposes
+(put the empty file back when the removal that was under way has ended) narrows the hole but does not close it:
+between that removal's unlink and the continuation that puts the file back, the place is open, and a folder made
+in that moment makes the `wx` write fail. By my own rule of Ruling R930 a mend goes into a branch only when a probe
+has shown the fault AND the mend is complete in one place; this one is not complete. (2) A complete mend changes
+shared code: no recursive removal may ever run against a held place's own path (remove what is inside, then
+`rmdir` the path, which cannot remove a file; or the lock's end waits for the removal under way). That is the
+subject of round 29's FR-828 Part 0, whose design already reworks the retry owner's lock end (design-FR828R882,
+C.5.1), and it gets the full process there. (3) Reach: a refused folder rename AND a lock inside a window of
+milliseconds AND a worker that never stopped; not reachable on a Mac's own disk. **FR-868 must be mended before any
+Windows build and with round 29's Part 0.**
+**M1 stays** (QA c is refused): without it a lock during a close leaves EVERY such folder, set aside or in place,
+until the close's bounded removal has ended; with it only the in-place case above is left.
+**QD: (a)** both stay Important.
+
+**Ruling QB: (a), one tests-only commit:**
+- **L-3:** a test that locks a folder IN PLACE while its timer waits (the second look's probe A1; source
+  `FR837R892-look-*` in the shared scratch folder): after the lock the folder is gone and the place holds the empty
+  file. Its mutation: in `endAtLock`, `settle(e)` runs before the `rmSync` (the second look's L7); the test must
+  FAIL under it.
+- **L-4:** I5 waits also until the owner has let the name go (the name is out of `activeTemp`) before it asserts;
+  no assertion is weakened.
+- **L-5:** the E file's wait for the next try becomes the first delay plus 3 seconds (it is the first delay plus 1
+  second now), and R11's wait the first delay plus 4 seconds (plus 2 now). Nothing else changes in those tests.
+  After it the E file is run three times in a row; every run must pass, apart from an older test that fails only its
+  own speed limit under load and passes alone (said so if it happens).
+**QC: (b)**: L-6 is left to FR-851's tests.
+
