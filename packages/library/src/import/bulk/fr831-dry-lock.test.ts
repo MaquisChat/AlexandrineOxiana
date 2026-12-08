@@ -5,7 +5,7 @@
  * flight, nothing makes the folder again afterwards, and the dry scan answers with the locked refusal, never a summary:
  * as FR-825 does for the real run's `batch-<id>`. A project that is not encrypted is not touched.
  */
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -62,6 +62,16 @@ vi.mock("node:fs/promises", async (orig) => {
   }) as typeof real.readFile;
   const over = { rm, mkdir, readFile };
   return { ...real, default: { ...real, ...over }, ...over };
+});
+/** A pass-through `node:fs` whose `rmSync` tells a seam once it has removed (R928 Part 4: a write landing in a gap). */
+const syncHooks = vi.hoisted(() => ({ afterRmSync: undefined as undefined | ((path: string) => void) }));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const rmSync = ((path: unknown, ...rest: unknown[]) => {
+    (real.rmSync as (...a: unknown[]) => void)(path, ...rest);
+    syncHooks.afterRmSync?.(String(path));
+  }) as typeof real.rmSync;
+  return { ...real, default: { ...real, rmSync }, rmSync };
 });
 
 const FAST = 2 ** 10;
@@ -209,6 +219,7 @@ afterEach(async () => {
   fsHooks.beforeRm = undefined;
   fsHooks.afterMkdir = undefined;
   fsHooks.beforeReadFile = undefined;
+  syncHooks.afterRmSync = undefined;
   delete bulkSpaceSeams.freeSpace;
   vi.restoreAllMocks();
   await agent.close();
@@ -540,5 +551,53 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     expect(r.state).toBe("failed");
     expect(await runDirs()).toEqual([]);
     expect(heldTemp.has(name!)).toBe(false);
+  });
+
+  it("P2 (design H point 2). a run cut by a lock while an archive is being unpacked: at the run's end the held place is not removed again, so no late write can land in it", async () => {
+    const p = await encrypted();
+    const src = join(tmp, "src");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "b.zip"), buildZip([{ name: "notes.pdf", data: await markedPdf() }]));
+    // The unpacking of b.zip is held before it writes its first entry (its room check), as FR-825's 5c.
+    const inFlight = gate();
+    const letGo = gate();
+    let held = false;
+    bulkSpaceSeams.freeSpace = async (dir) => {
+      if (!held && /^batch-(?!dry-)/u.test(basename(dir))) {
+        held = true;
+        inFlight.open();
+        await letGo.opened;
+      }
+      return Number.MAX_SAFE_INTEGER;
+    };
+    const h = await bulk.startBatch(p.id, folderAdapter(src));
+    await inFlight.opened;
+    const [name] = await runDirs();
+    expect(await placeOf(name!)).toBe("folder");
+    await repo.lockProject(p.id);
+    expect(await placeOf(name!)).toBe("held");
+    // From here on, the held place removed again (its empty file) lets the extraction's `mkdir -p` and its write land
+    // before the empty file is written again (the thread pool's gap), simulated here.
+    let landed = false;
+    syncHooks.afterRmSync = (path) => {
+      if (landed || basename(path) !== name) return;
+      landed = true;
+      mkdirSync(join(path, "zip-9"), { recursive: true });
+      writeFileSync(join(path, "zip-9", "notes.pdf"), `late ${MARK}`);
+    };
+    const r = await h.done;
+    syncHooks.afterRmSync = undefined; // (the release's own removal below is not such a gap)
+    expect(r.state).toBe("failed");
+    // Long after the lock answered: still the empty file, nothing in the clear.
+    expect(await placeOf(name!)).toBe("held");
+    expect(await plainFiles()).toEqual([]);
+    expect(heldTemp.has(name!)).toBe(true);
+    const released = new Promise<string>((res) => (releaseSeam.on = res));
+    letGo.open();
+    expect(basename(await released)).toBe(name);
+    expect(await placeOf(name!)).toBe("none");
+    expect(heldTemp.has(name!)).toBe(false);
+    expect(await runDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
   });
 });

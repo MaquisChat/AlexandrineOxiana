@@ -53,6 +53,7 @@
  * requires encryption at rest or that are encrypted. Files unpacked from archives are always copied.
  */
 import { randomBytes } from "node:crypto";
+import { lstatSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { libraryVersion } from "../../resources.js";
@@ -1051,9 +1052,18 @@ class Run {
     if (heldTemp.has(this.workName)) {
       // FR-825 (R852 7): a place the lock holds is released here only when no unpacking into it is still in flight;
       // else the one that answers last releases it (`removeLateUnpacking`). A folder made in it meanwhile (a run
-      // under the same name) is removed, and the place held again.
-      if (unpackingInFlight(this.workName)) holdPlace(dir);
-      else releasePlace(dir);
+      // under the same name) is removed, and the place held again. R928 Part 4 (design FR831-856 H point 2): only a
+      // folder; the empty file that holds the place is left as it is (removing and writing it again would open a gap in
+      // which a late `mkdir -p` lands).
+      if (unpackingInFlight(this.workName)) {
+        let folder = false;
+        try {
+          folder = lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
+        } catch {
+          // unreadable: left as it is
+        }
+        if (folder) holdPlace(dir);
+      } else releasePlace(dir);
       return;
     }
     if (this.workDir) await fsp.rm(this.workDir, { recursive: true, force: true }).catch(() => {});
