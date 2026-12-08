@@ -18,20 +18,23 @@ import { Readable } from "node:stream";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { encryptStream } from "./crypto/format.js";
+import { MAGIC, encryptStream } from "./crypto/format.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { openIndex, type IndexDb } from "./index/db.js";
 import { readJobJournal } from "./job-journal.js";
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import { ProjectLockedError, type Repo } from "./repo/index.js";
-import { encryptBytes } from "./repo/io.js";
+import { decryptBytes, encryptBytes } from "./repo/io.js";
 import { projectDataKey } from "./repo/repo.js";
 import { openTestRepo } from "./repo/testing.js";
 import { heldTemp } from "./tmp-registry.js";
-import { LOCK_CANCEL_BOUND_MS, LOCK_TAIL_POLL_MS, WorkerClient, WorkerJobError, WorkerUnavailableError, type JobResult } from "./worker-client.js";
+import { addSource, type Kit } from "./export/test-kit.js";
+import { transcriptVersions } from "./source-actions.js";
+import { transcriptionJob, transcriptionRerun } from "./transcription-jobs.js";
+import { JobInterruptedError, LOCK_CANCEL_BOUND_MS, LOCK_TAIL_POLL_MS, WorkerClient, WorkerJobError, WorkerUnavailableError, publishSeams, type JobResult } from "./worker-client.js";
 
 /** Test seam: awaited before and after each atomic copy (the input's decryption, each output's sealing). */
 const copySeam: { before?: (src: string, dest: string) => Promise<void>; after?: (src: string) => Promise<void> } = {};
@@ -87,6 +90,10 @@ interface HeldJob {
   cancelAsks: number;
   cancelled: boolean;
   released: boolean;
+  /** FR-825 point 4: what the stand-in's done answer carries as `texts` (absent when undefined). */
+  texts?: unknown;
+  /** The done answer's `meta` (default `{}`). */
+  meta?: Record<string, unknown>;
 }
 
 /**
@@ -177,7 +184,7 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     }
     if (job.cancelled) return send(200, { id: job.id, status: "cancelled", progress: 0.5 });
     if (!releasedAll && !job.released) return send(200, { id: job.id, status: "running", progress: 0.5 });
-    return send(200, { id: job.id, status: "done", progress: 1, result: { output: job.body.output, meta: {} } });
+    return send(200, { id: job.id, status: "done", progress: 1, result: { output: job.body.output, meta: job.meta ?? {}, ...(job.texts !== undefined ? { texts: job.texts } : {}) } });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const close = () =>
@@ -211,6 +218,21 @@ async function writeTranscript(job: HeldJob): Promise<void> {
   await mkdir(job.body.output, { recursive: true });
   await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`);
   await writeFile(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]));
+}
+
+/** FR-825 point 4: the two texts the in-memory stand-in hands over (each holds the participant's words). */
+const MEMORY_TEXTS = {
+  "segments.json": JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]),
+  "transcript.vtt": `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`,
+};
+
+/**
+ * FR-825 point 4: the transcriber asked for its text (`params.returnText === true`) writes nothing and hands the two
+ * texts over in its done answer; not asked, it writes its outputs as `writeTranscript` does.
+ */
+async function transcriptInMemory(job: HeldJob): Promise<void> {
+  if (job.body.params.returnText === true) job.texts = { ...MEMORY_TEXTS };
+  else await writeTranscript(job);
 }
 
 /** OCR's outputs (a PDF and its text beside it), written in the clear (as `ocr.py` does). */
@@ -1623,5 +1645,451 @@ describe("FR-825 second fix round (R866): the place stays held when nobody confi
     expect(await run).toBeInstanceOf(WorkerUnavailableError);
     expect(heldTemp.has(dir!)).toBe(false);
     expect(await workDirs()).toEqual([]);
+  });
+});
+
+describe("FR-825 point 4: an encrypted project's transcript in memory", () => {
+  afterEach(() => {
+    publishSeams.afterFile = undefined;
+  });
+
+  const PLAIN_GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\ncaptureMethods: [manual_upload]\n";
+
+  /** A project (encrypted unless asked) with one source whose recording (holding IN_MARK) is stored in it. */
+  async function recording(name = "R", encrypted = true) {
+    const { project } = await repo.createProject({
+      name,
+      governanceYaml: encrypted ? "captureMethods: [manual_upload]\n" : PLAIN_GOV,
+      encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false },
+    });
+    const audio = join(tmp, "scratch", randomUUID(), "talk.mp3");
+    await mkdir(join(audio, ".."), { recursive: true });
+    await writeFile(audio, `audio bytes ${IN_MARK}`);
+    const kitLike = { repo, clock: { now: new Date() } } as unknown as Kit;
+    const sf = await addSource(kitLike, project, { type: "audio" as never, title: "Talk", files: [{ path: audio, role: "original", handling: "copy" }] });
+    return { pid: project.id, folder: project.folder, sid: sf.source.id };
+  }
+
+  /** Every audit entry of the project, parsed, and the raw text of its audit files. */
+  async function audit(folder: string) {
+    const dir = join(lib.root, folder, "audit");
+    let raw = "";
+    for (const f of (await readdir(dir)).sort()) raw += await readFile(join(dir, f), "utf8");
+    const events = raw.split("\n").filter(Boolean).map((l) => JSON.parse(l) as { action: string; details?: Record<string, unknown> });
+    return { raw, events, stores: events.filter((e) => e.action === "store" && e.details?.op === "asset.derive") };
+  }
+
+  /** The newest journal line of job `id`. */
+  async function recordOf(pid: string, folder: string, id: string) {
+    const parsed = await readJobJournal(lib.root, folder, pid, projectDataKey(repo, pid));
+    return parsed.records.get(id);
+  }
+
+  const versionsOf = async (pid: string, sid: string) => transcriptVersions(await repo.getSource(pid, sid));
+  const keyOf = (pid: string) => {
+    const k = projectDataKey(repo, pid)!;
+    return (id: string) => (id === k.keyId ? k.key : undefined);
+  };
+  /** The stored transcript's two files, decrypted (or read) by name. */
+  async function storedTexts(pid: string, sid: string): Promise<Record<string, Buffer>> {
+    const out: Record<string, Buffer> = {};
+    for (const a of await versionsOf(pid, sid)) {
+      const raw = await readFile(join(lib.root, ...a.path.split("/")));
+      out[a.mime === "text/vtt" ? "transcript.vtt" : "segments.json"] = a.encrypted ? await decryptBytes(keyOf(pid), raw) : raw;
+    }
+    return out;
+  }
+
+  it("28. an encrypted transcription: nothing of the transcript is ever plain under the library", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(transcriptInMemory);
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const id = randomUUID();
+    const job = await transcriptionJob(repo, pid, sid, {}, { id });
+    const atSeams: unknown[] = [];
+    publishSeams.afterFile = async () => void atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
+    let finishes = 0;
+    let inFinish: unknown;
+    let recorded: Record<string, unknown> | undefined;
+    const sealed: Record<string, Buffer> = {};
+    const run = client.submit(pid, {
+      ...job,
+      finish: async (r) => {
+        finishes++;
+        inFinish = await plainFiles(lib.root, [OUT_MARK]);
+        recorded = (await recordOf(pid, folder, id))?.job?.params;
+        for (const f of r.files) sealed[basename(f)] = await readFile(f);
+        await job.finish!(r);
+      },
+    });
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    // (a) the worker is asked for the text.
+    expect(worker.jobs[0]!.body.params.returnText).toBe(true);
+    // (b) nothing plain while the job is held ...
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    worker.release();
+    const r = await run;
+    // ... at each sealed file, inside finish, after submit.
+    expect(atSeams).toEqual([[], []]);
+    expect(inFinish).toEqual([]);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    // (c) sealed, the stand-in's exact text.
+    expect(r.encrypted).toBe(true);
+    expect(r.files.map((f) => basename(f)).sort()).toEqual(["segments.json", "transcript.vtt"]);
+    for (const name of ["segments.json", "transcript.vtt"] as const) {
+      expect(sealed[name]!.subarray(0, MAGIC.length).equals(MAGIC)).toBe(true);
+      expect((await decryptBytes(keyOf(pid), sealed[name]!)).toString("utf8")).toBe(MEMORY_TEXTS[name]);
+    }
+    const stored = await storedTexts(pid, sid);
+    expect(Object.keys(stored).sort()).toEqual(["segments.json", "transcript.vtt"]);
+    for (const name of ["segments.json", "transcript.vtt"] as const) expect(stored[name]!.toString("utf8")).toBe(MEMORY_TEXTS[name]);
+    // (d) the journal never records the parameter.
+    expect(recorded).toEqual(job.params);
+    expect(recorded).not.toHaveProperty("returnText");
+    // (e) one finish, one governed store naming both files, done once, the work folder gone.
+    expect(finishes).toBe(1);
+    const { stores } = await audit(folder);
+    expect(stores).toHaveLength(1);
+    expect((stores[0]!.details as { files?: unknown[] }).files).toHaveLength(2);
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "done", error: undefined, kept: false }]);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("29. a plain project's transcription is as before", async () => {
+    const { pid, sid } = await recording("P", false);
+    const worker = await heldWorker(transcriptInMemory);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const job = await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() });
+    const moved: Record<string, string> = {};
+    const r = await client.submit(pid, {
+      ...job,
+      finish: async (res) => {
+        for (const f of res.files) moved[basename(f)] = await readFile(f, "utf8");
+        await job.finish!(res);
+      },
+    });
+    expect(worker.jobs[0]!.body.params).not.toHaveProperty("returnText");
+    expect(r.encrypted).toBe(false);
+    // The worker's files, moved from `out/` as they were.
+    expect(Object.keys(moved).sort()).toEqual(["segments.json", "transcript.vtt"]);
+    expect(moved["transcript.vtt"]).toContain(OUT_MARK);
+    const stored = await storedTexts(pid, sid);
+    expect(stored["transcript.vtt"]!.toString("utf8")).toBe(moved["transcript.vtt"]);
+    expect(stored["segments.json"]!.toString("utf8")).toBe(moved["segments.json"]);
+  });
+
+  it("30. the sealed files are the worker's text byte for byte", async () => {
+    const { pid, sid } = await recording();
+    const texts = {
+      "segments.json": JSON.stringify([{ start: 0, end: 1, text: `Café naïve Größe ${OUT_MARK}` }, { start: 1, end: 2, text: "مرحبا بالعالم שלום 🎙️ line\rreturn" }]),
+      "transcript.vtt": `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCafé naïve Größe ${OUT_MARK}\n\n00:00:01.000 --> 00:00:02.000\nمرحبا بالعالم שלום 🎙️ line\rreturn\n`,
+    };
+    const worker = await heldWorker(async (job) => {
+      if (job.body.params.returnText === true) job.texts = texts;
+    });
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() }));
+    const versions = await versionsOf(pid, sid);
+    expect(versions).toHaveLength(2);
+    for (const a of versions) {
+      const name = a.mime === "text/vtt" ? "transcript.vtt" : "segments.json";
+      const want = Buffer.from(texts[name], "utf8");
+      const got = await decryptBytes(keyOf(pid), await readFile(join(lib.root, ...a.path.split("/"))));
+      expect(got.equals(want)).toBe(true);
+      expect(a.sha256).toBe(createHash("sha256").update(want).digest("hex"));
+      expect(a.bytes).toBe(want.length);
+    }
+  });
+
+  it("31. a lock after the first sealed text (publishSeams.afterFile): nothing plain, nothing published, no finish; cancelled-locked and kept; the unlock runs it again once and stores once", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(transcriptInMemory);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const job = await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() });
+    // Published outside the job's own work folder (as a capture's transcript is), so that what was written is seen.
+    const finalBase = join(files, "e31", "transcript");
+    let locking: Promise<void> | undefined;
+    let atLock: unknown;
+    publishSeams.afterFile = async () => {
+      if (locking) return;
+      expect(await walk(finalBase)).toEqual(["segments.json"]);
+      locking = repo.lockProject(pid);
+      atLock = await plainFiles(lib.root, [OUT_MARK]);
+      // The next write fails (as a full disk or a removed folder would): what was written must still be removed.
+      await mkdir(join(finalBase, "transcript.vtt"));
+    };
+    let finished = 0;
+    const err = await client.submit(pid, { ...job, output: finalBase, finish: async () => void finished++ }).catch((e: unknown) => e);
+    await locking;
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(atLock).toEqual([]);
+    expect(await walk(finalBase)).toEqual([]);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    expect(finished).toBe(0);
+    await repo.unlockProject(pid, "pw");
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+    publishSeams.afterFile = undefined;
+    const out = await client.resumePending(pid, { prepare: (rec) => transcriptionRerun(repo, rec) });
+    expect(out.map((o) => o.error)).toEqual([undefined]);
+    expect(worker.jobs).toHaveLength(2);
+    expect(worker.jobs[1]!.body.params.returnText).toBe(true);
+    expect(await versionsOf(pid, sid)).toHaveLength(2);
+    expect((await audit(folder)).stores).toHaveLength(1);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+  });
+
+  it("32. a lock that lands as the done answer arrives (before the texts are taken): nothing written, nothing plain; cancelled-locked and kept", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(transcriptInMemory);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const job = await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() });
+    const finalBase = join(files, "e32", "transcript");
+    const atSeams: unknown[] = [];
+    publishSeams.afterFile = async () => void atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
+    let atLock: unknown;
+    let locking: Promise<void> | undefined;
+    const err = await client
+      .submit(pid, {
+        ...job,
+        output: finalBase,
+        finish: async () => {},
+        // The worker's done answer (progress 1) is the moment: the job ended, its texts are in the answer.
+        onProgress: (p) => {
+          if (p === 1 && !locking) {
+            locking = repo.lockProject(pid);
+            void plainFiles(lib.root, [OUT_MARK]).then((f) => (atLock = f));
+          }
+        },
+      })
+      .catch((e: unknown) => e);
+    await locking;
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    await until(() => atLock !== undefined);
+    expect(atLock).toEqual([]);
+    expect(atSeams).toEqual([]);
+    expect(await walk(finalBase)).toEqual([]);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    await repo.unlockProject(pid, "pw");
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "cancelled", error: "PROJECT_LOCKED", kept: true }]);
+  });
+
+  it("33. a malformed texts answer is refused before anything is written", async () => {
+    const { pid, folder, sid } = await recording();
+    let next: unknown;
+    const worker = await heldWorker(async (job) => {
+      job.texts = next;
+    });
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const cases: Array<[string, unknown]> = [
+      ["a third key", { ...MEMORY_TEXTS, "../../escape.txt": OUT_MARK }],
+      ["another name for one", { "segments.json": MEMORY_TEXTS["segments.json"], "other.txt": MEMORY_TEXTS["transcript.vtt"] }],
+      ["a number as a value", { "segments.json": 5, "transcript.vtt": MEMORY_TEXTS["transcript.vtt"] }],
+      ["an array", [MEMORY_TEXTS["segments.json"], MEMORY_TEXTS["transcript.vtt"]]],
+      ["a string", MEMORY_TEXTS["transcript.vtt"]],
+      ["null", null],
+    ];
+    for (const [what, texts] of cases) {
+      next = texts;
+      const id = randomUUID();
+      const before = await snapshot();
+      const err = await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id })).catch((e: unknown) => e);
+      expect(err, what).toBeInstanceOf(WorkerJobError);
+      expect((err as WorkerJobError).code, what).toBe("FAILED");
+      // Nothing changed in the library but the job's journal, the run's audit entry (its allow) and the index.
+      const after = await snapshot();
+      expect(changed(before, after).filter((k) => !k.endsWith("/jobs/journal.jsonl") && !k.includes("/audit/") && !k.startsWith("library.sqlite")), what).toEqual([]);
+      expect((await walk(tmp)).filter((f) => f.endsWith("escape.txt")), what).toEqual([]);
+      expect(await versionsOf(pid, sid), what).toEqual([]);
+      expect((await audit(folder)).stores, what).toEqual([]);
+      const rec = await recordOf(pid, folder, id);
+      expect([rec?.status, rec?.error], what).toEqual(["failed", "FAILED"]);
+      expect(await plainFiles(lib.root, [OUT_MARK]), what).toEqual([]);
+    }
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("34. only one of the two texts: nothing stored (both or neither)", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(async (job) => {
+      job.texts = { "transcript.vtt": MEMORY_TEXTS["transcript.vtt"] };
+    });
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const id = randomUUID();
+    const err = await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id })).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(await versionsOf(pid, sid)).toEqual([]);
+    expect((await audit(folder)).stores).toEqual([]);
+    expect((await recordOf(pid, folder, id))?.status).toBe("failed");
+  });
+
+  it("35. asked, answered done with neither text nor files: failed, not done, not pending", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(async () => {}); // a worker that hands nothing over
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const id = randomUUID();
+    const err = await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id })).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    const rec = await recordOf(pid, folder, id);
+    expect([rec?.status, rec?.error]).toEqual(["failed", "FAILED"]);
+    expect(await versionsOf(pid, sid)).toEqual([]);
+    expect(await client.resumePending(pid, { prepare: (r) => transcriptionRerun(repo, r) })).toEqual([]);
+    expect(worker.jobs).toHaveLength(1);
+  });
+
+  it("36. a worker that ignores returnText still gives a stored transcript", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(writeTranscript); // writes its files whatever it is asked
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const r = await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() }));
+    expect(worker.jobs[0]!.body.params.returnText).toBe(true);
+    expect(r.encrypted).toBe(true);
+    const versions = await versionsOf(pid, sid);
+    expect(versions).toHaveLength(2);
+    expect(versions.every((a) => a.encrypted)).toBe(true);
+    const stored = await storedTexts(pid, sid);
+    expect(stored["transcript.vtt"]!.toString("utf8")).toContain(OUT_MARK);
+    expect(stored["segments.json"]!.toString("utf8")).toContain(OUT_MARK);
+    expect(await journal(pid, folder)).toEqual([{ kind: "audio.transcribe", status: "done", error: undefined, kept: false }]);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+  });
+
+  it("37. text answered in a plain project is refused", async () => {
+    const { pid, folder, sid } = await recording("P", false);
+    const worker = await heldWorker(async (job) => {
+      await writeTranscript(job);
+      job.texts = { ...MEMORY_TEXTS }; // not asked for
+    });
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const id = randomUUID();
+    const err = await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id })).catch((e: unknown) => e);
+    expect(worker.jobs[0]!.body.params).not.toHaveProperty("returnText");
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(await versionsOf(pid, sid)).toEqual([]);
+    expect((await audit(folder)).stores).toEqual([]);
+    expect((await recordOf(pid, folder, id))?.status).toBe("failed");
+  });
+
+  it("38. the text reaches neither the result's meta, the journal, the index nor the audit log", async () => {
+    const { pid, folder, sid } = await recording();
+    const meta = { model: "small", detectedLanguages: ["en"], durationSec: 1, flaggedCount: 0 };
+    const worker = await heldWorker(async (job) => {
+      await transcriptInMemory(job);
+      job.meta = meta;
+    });
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const id = randomUUID();
+    const r = await client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id }));
+    expect(JSON.stringify(r.meta)).not.toContain(OUT_MARK);
+    expect(Object.keys(r.meta).sort()).toEqual(Object.keys(meta).sort());
+    const parsed = await readJobJournal(lib.root, folder, pid, projectDataKey(repo, pid));
+    expect(JSON.stringify([...parsed.records.values()])).not.toContain(OUT_MARK);
+    expect(JSON.stringify(db.prepare("SELECT * FROM jobs").all())).not.toContain(OUT_MARK);
+    expect((await audit(folder)).raw).not.toContain(OUT_MARK);
+    expect(await versionsOf(pid, sid)).toHaveLength(2);
+  });
+
+  it("39. two transcriptions of one project, then a lock: both cut, one cancel each, nothing plain; both run again once at the unlock and are stored once each", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(transcriptInMemory);
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => client.close());
+    const a = client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() })).catch((e: unknown) => e);
+    const b = client.submit(pid, await transcriptionJob(repo, pid, sid, {}, { id: randomUUID() })).catch((e: unknown) => e);
+    await until(() => worker.jobs.length === 2 && worker.jobs.every((j) => j.polls > 0));
+    await repo.lockProject(pid);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    expect(await a).toBeInstanceOf(ProjectLockedError);
+    expect(await b).toBeInstanceOf(ProjectLockedError);
+    expect(worker.jobs.map((j) => j.cancelAsks)).toEqual([1, 1]);
+    await repo.unlockProject(pid, "pw");
+    worker.release();
+    const out = await client.resumePending(pid, { prepare: (rec) => transcriptionRerun(repo, rec) });
+    expect(out.map((o) => o.error)).toEqual([undefined, undefined]);
+    expect(worker.jobs).toHaveLength(4);
+    expect(worker.jobs.slice(2).map((j) => j.body.params.returnText)).toEqual([true, true]);
+    expect((await audit(folder)).stores).toHaveLength(2);
+    expect(await versionsOf(pid, sid)).toHaveLength(4);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("40. what a crash would leave: nothing of the transcript plain at any seam, only sealed files to sweep; the rerun asks for the text again and stores once", async () => {
+    const { pid, folder, sid } = await recording();
+    const worker = await heldWorker(transcriptInMemory);
+    worker.release();
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const id = randomUUID();
+    const job = await transcriptionJob(repo, pid, sid, {}, { id });
+    const atSeams: unknown[] = [];
+    let atAnswer: Promise<unknown> | undefined;
+    publishSeams.afterFile = async () => void atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
+    const left = `worker-${randomUUID()}`;
+    const err = await client
+      .submit(pid, {
+        ...job,
+        onProgress: (p) => {
+          if (p === 1) atAnswer = plainFiles(lib.root, [OUT_MARK]);
+        },
+        finish: async () => {
+          atSeams.push(await plainFiles(lib.root, [OUT_MARK]));
+          // The state a crash at this moment (before the store) leaves: the job's work folder, no job holding it.
+          await cp(join(lib.root, ".tmp", `worker-${id}`), join(lib.root, ".tmp", left), { recursive: true });
+          throw new JobInterruptedError();
+        },
+      })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(JobInterruptedError);
+    expect(await atAnswer).toEqual([]);
+    expect(atSeams).toEqual([[], [], []]);
+    await client.close();
+    // Of the transcript, only sealed files are left behind (the decrypted input in `in/` is decision 38's, not asserted).
+    expect((await walk(join(lib.root, ".tmp", left))).filter((f) => !f.startsWith("in/")).sort()).toEqual(["transcript/segments.json", "transcript/transcript.vtt"]);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
+    expect((await recordOf(pid, folder, id))?.status).toBe("running");
+
+    // The next writable opening sweeps the leftover; the rerun asks for the text again and stores once.
+    db.close();
+    await lib.close();
+    ring.clear();
+    lib = await openLibrary(join(tmp, "Lib"), deps());
+    expect(lib.mode).toBe("read-write");
+    ring = new KeyRing();
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester" });
+    db = openIndex(lib.root);
+    expect(await workDirs()).toEqual([]);
+    await repo.unlockProject(pid, "pw");
+    const again = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    closers.push(() => again.close());
+    const out = await again.resumePending(pid, { prepare: (rec) => transcriptionRerun(repo, rec) });
+    expect(out.map((o) => o.error)).toEqual([undefined]);
+    expect(worker.jobs).toHaveLength(2);
+    expect(worker.jobs[1]!.body.params.returnText).toBe(true);
+    expect((await audit(folder)).stores).toHaveLength(1);
+    expect(await versionsOf(pid, sid)).toHaveLength(2);
+    expect(await plainFiles(lib.root, [OUT_MARK])).toEqual([]);
   });
 });

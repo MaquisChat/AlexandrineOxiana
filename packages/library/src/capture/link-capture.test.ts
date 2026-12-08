@@ -16,7 +16,7 @@ import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { setProjectTimeZone } from "../repo/repo.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
-import { WorkerClient, WorkerUnavailableError, devWorkerPython, startWorker } from "../worker-client.js";
+import { WorkerClient, WorkerUnavailableError, devWorkerPython, publishSeams, startWorker } from "../worker-client.js";
 import { AcknowledgementRequiredError, COOKIES_ACKNOWLEDGEMENT, plainReason, toolMissingReason } from "./errors.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { classifyUrl } from "./platforms.js";
@@ -1010,5 +1010,52 @@ describe("the requested quality and the platform's reason (whole channels, Task 
     vi.spyOn(client, "submit").mockRejectedValue(new WorkerJobError("NOT_FOUND_OR_REMOVED", "the post was not found", undefined, "Video unavailable."));
     const out = await capture.captureUrl(p.id, YT, { transcribe: false });
     expect(out).toEqual({ url: YT, status: "failed", errorCode: "NOT_FOUND_OR_REMOVED", reason: plainReason("NOT_FOUND_OR_REMOVED"), platformReason: "Video unavailable." });
+  });
+});
+
+describe("FR-825 point 4: a link capture's transcription in an encrypted project", () => {
+  it("takes its text in memory: nothing of the transcript plain under the library at any sealed file or after; the transcript stored; nothing left of its copies", async () => {
+    const w = await startToolWorker({ textInMemory: true });
+    closers.push(() => w.close());
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    const p = await project(ENC_GOV, true);
+    const words = "Welcome to the market.";
+    const walkAll = async (dir: string): Promise<string[]> => {
+      const out: string[] = [];
+      for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+        const f = join(dir, e.name);
+        if (e.isDirectory()) out.push(...(await walkAll(f)));
+        else out.push(f);
+      }
+      return out;
+    };
+    const plainUnder = async () => {
+      const found: string[] = [];
+      for (const f of await walkAll(lib.root)) if ((await readFile(f).catch(() => Buffer.alloc(0))).includes(words)) found.push(f.slice(lib.root.length + 1));
+      return found;
+    };
+    const atSeams: string[][] = [];
+    publishSeams.afterFile = async (dest) => {
+      if (dest.endsWith("transcript.vtt") || dest.endsWith("segments.json")) atSeams.push(await plainUnder());
+    };
+    onTestFinished(() => {
+      publishSeams.afterFile = undefined;
+    });
+    const out = await c.captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" });
+    const asked = w.submitted.filter((j) => j.type === "audio.transcribe");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.params.returnText).toBe(true);
+    expect(atSeams).toEqual([[], []]);
+    expect(await plainUnder()).toEqual([]);
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    const transcript = sf.assets.filter((a) => a.kind === "transcript");
+    expect(transcript).toHaveLength(2);
+    for (const a of transcript) {
+      expect(a.encrypted).toBe(true);
+      const plain = await decryptBytes((id) => ring.get(id), await readFile(join(lib.root, a.path)));
+      expect(plain.toString("utf8")).toContain(words);
+    }
+    // The work folders are gone with what was sealed into them (dropStoredCopies, then the capture's own end).
+    expect((await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("capture-") || n.startsWith("worker-"))).toEqual([]);
   });
 });
