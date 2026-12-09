@@ -1224,8 +1224,7 @@ function ProjectQueue(props: {
   const busyRef = useRef<Record<string, FindActKind>>({});
   const acting = useRef(new Set<string>());
   const dialogRef = useRef<DialogState | null>(null);
-  /** R272 b: until when the result of an act holds the status region (Date.now() time). */
-  const actHold = useRef(0);
+  /** R272 b: the current act holds the status region until its timer releases it. */
   const holdTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   /** Rows whose change waits to be said (after the act's result, or after the dialog closes). */
   const pendingRows = useRef(new Set<string>());
@@ -1314,7 +1313,7 @@ function ProjectQueue(props: {
    * (R272 b): they are said when it closes, or when the act's result has stood for ACT_SAID_MS.
    */
   const flushRows = useCallback(() => {
-    if (dialogRef.current || Date.now() < actHold.current) return;
+    if (dialogRef.current || holdTimer.current !== undefined) return;
     const ids = [...pendingRows.current];
     pendingRows.current.clear();
     const fresh: Words[] = [];
@@ -1347,11 +1346,13 @@ function ProjectQueue(props: {
         return;
       }
       speak(words);
-      actHold.current = Date.now() + ACT_SAID_MS;
       clearTimeout(holdTimer.current);
-      holdTimer.current = setTimeout(() => {
+      const timer = setTimeout(() => {
+        if (holdTimer.current !== timer) return;
+        holdTimer.current = undefined;
         if (alive.current) flushRows();
       }, ACT_SAID_MS);
+      holdTimer.current = timer;
     },
     [speak, flushRows],
   );
@@ -1375,7 +1376,10 @@ function ProjectQueue(props: {
     }
     flushRows();
   }, [dialog, sayAct, flushRows]);
-  useEffect(() => () => clearTimeout(holdTimer.current), []);
+  useEffect(() => () => {
+    clearTimeout(holdTimer.current);
+    holdTimer.current = undefined;
+  }, []);
 
   const commit = useCallback(() => {
     setEntries([...held.current.values()].map((h) => h.view).sort(byCreated));
