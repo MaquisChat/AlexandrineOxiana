@@ -4230,4 +4230,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (3) Focused FR-893 tests and the two destructive-neighbor files are green; the independent second look is READY (R999). Candidate 26714875 remains held separately. GitHub CI #436 is running and remains required for direct move/resume and backup verification on suitable storage.
 (4) Build 30 still awaits the owner's decision on the worker packaging fix.
 
-Next ruling R1001; next list number FR-899.
+## R1001 — GitHub CI #435 confirms the screen-reader fix and isolates build 30's remaining failure to K12 worker isolation (23:47 UTC, 9 December 2026)
+
+(1) **CI run #435** completed on `work-r30-join` at ca44d6bb. The Linux desktop job passed. K12 was the only unit test that failed. It found descriptors 0/1/142/145/2 where it expected 0/1/2. The unit suite recorded 14,467 passes and five skips. It reported 504 passing test files and two skipped files. [Test job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48427985518/job/148746658034)
+(2) The handed-over `FindAcquire` announcement test is explicitly green in the job report, confirming the screen-reader fix on GitHub. The remaining build 30 gate is worker isolation. Build request 30 remains pending the owner's decision on worker-packaging scope.
+(3) FR-893 verification CI #436 remains underway.
+
+Next ruling R1002; next list number FR-899.
