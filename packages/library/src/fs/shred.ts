@@ -29,7 +29,7 @@
  * (`holdTreeForOverwriteSync`) and zeroes them after it has answered (`overwriteDetached`); only a file no name reaches
  * is written.
  */
-import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, rmSync, rmdirSync, write, writeSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -276,6 +276,79 @@ export async function folderStill(path: string, id: FileId): Promise<void> {
   if (!st.isDirectory() || !sameFile(st, id)) throw new NotTheCheckedFile("folder");
 }
 
+/** An answer that means the path is gone, or is no longer a folder (a lock's empty file took its place): nothing to do. */
+const goneOrFile = (err: unknown) => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+/** An answer of `rmdir` that means something is (again) inside the folder. */
+const notEmpty = (err: unknown) => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ENOTEMPTY" || code === "EEXIST";
+};
+/** Without a bound of time: the passes a removal makes (Node's own recursive removal makes one more at ENOTEMPTY). */
+const HELD_PASSES = 2;
+
+/**
+ * FR-868 (round 29 Part 3): removes a folder that may be a HELD PLACE's own path without ever removing that path
+ * recursively: what is inside is removed, then the folder itself with `rmdir`, which cannot remove a file. At each
+ * answer: the path is gone or has become a file (a lock's empty file put there meanwhile): done, nothing touched. The
+ * folder is not empty (something wrote into it meanwhile): what is inside is removed again, until `untilMs` (a
+ * Date.now() time), or for one pass more when no bound is given; then the removal has failed (thrown).
+ */
+export async function removeHeldFolder(path: string, untilMs?: number): Promise<void> {
+  for (let pass = 1; ; pass++) {
+    let names: string[];
+    try {
+      names = await fsp.readdir(path);
+    } catch (err) {
+      if (goneOrFile(err)) return;
+      throw err;
+    }
+    for (const name of names) {
+      try {
+        await fsp.rm(join(path, name), { recursive: true, force: true });
+      } catch (err) {
+        if (!goneOrFile(err)) throw err;
+      }
+    }
+    try {
+      await fsp.rmdir(path);
+      return;
+    } catch (err) {
+      if (goneOrFile(err)) return;
+      if (!notEmpty(err) || (untilMs === undefined ? pass >= HELD_PASSES : Date.now() >= untilMs)) throw err;
+    }
+  }
+}
+
+/** FR-868: the synchronous twin of `removeHeldFolder` (for a caller inside a lock), without a bound of time: one pass more. */
+export function removeHeldFolderSync(path: string): void {
+  for (let pass = 1; ; pass++) {
+    let names: string[];
+    try {
+      names = readdirSync(path);
+    } catch (err) {
+      if (goneOrFile(err)) return;
+      throw err;
+    }
+    for (const name of names) {
+      try {
+        rmSync(join(path, name), { recursive: true, force: true });
+      } catch (err) {
+        if (!goneOrFile(err)) throw err;
+      }
+    }
+    try {
+      rmdirSync(path);
+      return;
+    } catch (err) {
+      if (goneOrFile(err)) return;
+      if (!notEmpty(err) || pass >= HELD_PASSES) throw err;
+    }
+  }
+}
+
 /**
  * Overwrites and removes the file or folder at `path` (missing: nothing to do). `expect`, when given, is the identity
  * found when the path was collected: what is at the path now must be that (FR-851, a destruction's stray copies).
@@ -319,7 +392,8 @@ export async function shredPath(path: string, expect?: FileId, opts: { carryOn?:
       }
     }
     if (failed) throw first;
-    await fsp.rm(path, { recursive: true, force: true });
+    // FR-868: never a recursive removal of the folder's own path (a lock may have put its empty file there meanwhile).
+    await removeHeldFolder(path);
     return;
   }
   if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");

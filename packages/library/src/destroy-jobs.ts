@@ -21,7 +21,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { NotTheCheckedFile, folderStill, openForOverwrite, overwriteThrough, shredPath, type FileId } from "./fs/shred.js";
+import { NotTheCheckedFile, folderStill, openForOverwrite, overwriteThrough, removeHeldFolder, removeHeldFolderSync, shredPath, type FileId } from "./fs/shred.js";
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
@@ -342,7 +342,8 @@ function asideAtLock(j: RunningJob): void {
     } else j.shredding!.taken = true;
     const root = j.ended?.root ?? resolve(j.root);
     const ends = j.ended?.ends;
-    holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
+    // FR-868: a held place's own path is never removed recursively (the synchronous twin; see endAtLock).
+    holdRemoveAndOwn(path, () => (inPlace ? removeHeldFolderSync(path) : rmSync(path, { recursive: true, force: true })), {
       root,
       projectId: j.ended?.projectId ?? j.projectId,
       at: Date.now(),
@@ -509,12 +510,17 @@ async function giveUp(e: LeftAside): Promise<void> {
   settle(e);
 }
 
-/** Removes the folder if it is still the one set aside, waiting at most the bound (a drive gone does not hold anything up). Never throws. */
+/**
+ * Removes the folder if it is still the one set aside, waiting at most the bound (a drive gone does not hold anything up). Never throws.
+ * FR-868: what is inside, then the folder with `rmdir` (`removeHeldFolder`): a lock that lands during this removal of a
+ * folder left in place puts its empty file there, and this removal leaves that file.
+ */
 async function removeBounded(e: LeftAside): Promise<void> {
   try {
     if (!sameId(idOf(e.path), e.id)) return;
-    const rm = process.env.NODE_ENV === "test" && retrySeams.rm ? retrySeams.rm : (p: string) => fsp.rm(p, { recursive: true, force: true });
-    await within(rm(e.path), e.ends?.boundMs ?? 2_000);
+    const bound = e.ends?.boundMs ?? 2_000;
+    const rm = process.env.NODE_ENV === "test" && retrySeams.rm ? retrySeams.rm : (p: string) => removeHeldFolder(p, Date.now() + bound);
+    await within(rm(e.path), bound);
   } catch {
     // left: its name is let go and the next opening's sweep overwrites it
   }
@@ -538,7 +544,11 @@ function endAtLock(e: LeftAside): void {
   try {
     if (sameId(idOf(e.path), e.id)) {
       const path = e.path;
-      holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
+      // FR-868: a folder left in place is its held place's own path: never removed recursively (the synchronous twin).
+      // Inside the lock nothing can run between this removal and the empty file `settle` puts back; the twin keeps the
+      // one rule for every removal of a held place.
+      const inPlace = e.inPlace;
+      holdRemoveAndOwn(path, () => (inPlace ? removeHeldFolderSync(path) : rmSync(path, { recursive: true, force: true })), {
         root: e.root,
         projectId: e.projectId,
         at: Date.now(),
