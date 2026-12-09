@@ -115,13 +115,13 @@ export const rebuildSeams: {
  * stopped at its next check (R880); it then destroys its new file instead of putting it in place. Returns, for each
  * such pass, a promise that resolves once it has ended (its files discarded): see `rebuildDiscardsSettled`.
  */
-export function markRebuildsOvertaken(root: string, indexHooksFinished?: Promise<void>): Promise<void>[] {
+export function markRebuildsOvertaken(root: string, retryAllowed?: Promise<void>): Promise<void>[] {
   const r = resolve(root);
   const ended: Promise<void>[] = [];
   for (const e of RUNNING_REBUILDS.values()) {
     if (e.root !== r || e.swapping) continue;
     e.overtaken = true;
-    if (indexHooksFinished) e.destructions.push(indexHooksFinished);
+    if (retryAllowed) e.destructions.push(retryAllowed);
     if (!e.stop.signal.aborted) e.stop.abort(new RebuildOvertaken());
     ended.push(e.ended);
   }
@@ -131,15 +131,18 @@ export function markRebuildsOvertaken(root: string, indexHooksFinished?: Promise
 
 /**
  * Resolves once every pass in `passes` (from `markRebuildsOvertaken`) has ended and discarded its files, or after
- * `REBUILD_DISCARD_WAIT_MS`, whichever comes first (R880). Never rejects. A pass needs nothing a destruction holds
- * (the write queue, a project's maintenance hold) to reach its discard; the bound covers a pass stalled elsewhere.
+ * `REBUILD_DISCARD_WAIT_MS`, whichever comes first (R880). Returns false when the bound expires. A pass needs nothing
+ * a destruction holds (the write queue, a project's maintenance hold) to reach its discard.
  */
-export async function rebuildDiscardsSettled(passes: Promise<void>[], ms?: number): Promise<void> {
-  if (passes.length === 0) return;
+export async function rebuildDiscardsSettled(passes: Promise<void>[], ms?: number): Promise<boolean> {
+  if (passes.length === 0) return true;
   const bound = ms ?? (process.env.NODE_ENV === "test" && rebuildSeams.discardWaitMs !== undefined ? rebuildSeams.discardWaitMs : REBUILD_DISCARD_WAIT_MS);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([Promise.all(passes), new Promise<void>((r) => (timer = setTimeout(r, bound)))]);
+    return await Promise.race([
+      Promise.all(passes).then(() => true),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), bound); }),
+    ]);
   } finally {
     clearTimeout(timer);
   }
@@ -419,6 +422,11 @@ async function rebuildOnce(
     nextDb = undefined;
     await opts.beforeRename?.(signal);
     signal.throwIfAborted();
+    // A loader admitted during the wait also keeps the old connection until it finishes.
+    for (let pending = handle.waitForLoaders(); pending; pending = handle.waitForLoaders()) {
+      await waitUntilSettled(pending, signal);
+      signal.throwIfAborted();
+    }
     // R871: the check and the claim of the swap are one synchronous step. A destruction that committed before it has
     // marked this pass (at its commit, before its re-index): the file is destroyed, never put in place, and the old
     // index — which that destruction's re-index and checkpoint clear — stays. One that commits after it finds the pass
@@ -430,8 +438,6 @@ async function rebuildOnce(
     }
     running.swapping = new Promise<void>((r) => (swapped = r));
     handle.claimSwap(running.swapping);
-    await handle.waitForLoaders();
-    signal.throwIfAborted();
     // FR-833 round 28: the live log emptied and zeroed (`IndexHandle.scrubLog`); busy aborts with the old DB intact.
     if (handle.isOpen && handle.scrubLog() === "busy") throw new Error("index checkpoint failed: the database is busy");
     handle.close();
@@ -768,10 +774,7 @@ export interface RebuildIfNeededOptions {
   rebuild?: Omit<RebuildOptions, "signal">;
 }
 
-/** Passes a rebuild may take when the library keeps changing under it. */
-async function waitForDestructions(destructions: Promise<void>[], signal?: AbortSignal): Promise<void> {
-  if (!destructions.length) return;
-  const finished = Promise.all(destructions);
+async function waitUntilSettled(finished: Promise<unknown>, signal?: AbortSignal): Promise<void> {
   if (!signal) { await finished; return; }
   signal.throwIfAborted();
   let abort!: () => void;
@@ -786,6 +789,7 @@ async function waitForDestructions(destructions: Promise<void>[], signal?: Abort
   }
 }
 
+/** Passes a rebuild may take when the library keeps changing under it. */
 const MAX_PASSES = 3;
 
 /**
@@ -824,9 +828,8 @@ export async function rebuildIndexIfNeeded(
     const destructions: Promise<void>[] = [];
     const rebuildOptions = { ...opts.rebuild, ...(opts.signal ? { signal: opts.signal } : {}) };
     result = await runRebuild(handle, keyRing, library, opts.onProgress, rebuildOptions, destructions);
-    // The discarded pass has signalled its end. The destructions it released can now
-    // finish their own re-index before the next pass takes its write count.
-    if (result.overtaken && pass + 1 < MAX_PASSES) await waitForDestructions(destructions, opts.signal);
+    // The pass has signalled its discard. Only the destructions it released can delay its retry.
+    if (result.overtaken && pass + 1 < MAX_PASSES && destructions.length) await waitUntilSettled(Promise.all(destructions), opts.signal);
     if (!(await stale())) break;
     if (pass + 1 === MAX_PASSES) mark("stale");
   }

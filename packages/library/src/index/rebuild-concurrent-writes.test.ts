@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -12,6 +13,8 @@ import * as loads from "./load.js";
 import * as changes from "./changes.js";
 import { search } from "./search.js";
 import { createIndexSink, indexUnlockedProject } from "./sink.js";
+
+vi.mock(import("node:fs/promises"), async (original) => ({ ...await original() }));
 
 let kit: Kit;
 let handle: IndexHandle;
@@ -371,23 +374,147 @@ it("a synchronous database step runs in the turn that admits it", async () => {
   expect(order).toEqual(["step", "returned"]);
 });
 
-it("the swap waits for an admitted unlock loader before closing its connection", async () => {
+function latch() {
   let release!: () => void;
-  const pause = new Promise<void>((r) => { release = r; });
-  let liveWhenReleased = false;
-  const load = handle.loadOnLiveDb(async (db) => {
-    await pause;
-    liveWhenReleased = db.open;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  return { held, release };
+}
+
+it("rechecks loaders admitted during the drain and leaves ordinary writes running", async () => {
+  const firstLease = latch();
+  const secondLease = latch();
+  const atDrain = latch();
+  const initial = handle.loadOnLiveDb(() => firstLease.held);
+  const wait = handle.waitForLoaders.bind(handle);
+  vi.spyOn(handle, "waitForLoaders").mockImplementation(() => {
+    atDrain.release();
+    return wait();
+  });
+  let admitted = false;
+  let live = false;
+  let liveAtClose = false;
+  const rebuilding = pass({ afterClose: () => { liveAtClose = live; } });
+  await Promise.race([atDrain.held, rebuilding]);
+  const later = handle.loadOnLiveDb(async (db) => {
+    admitted = true;
+    await secondLease.held;
+    live = db.open;
+  });
+  let wrote = false;
+  const write = Promise.resolve(sink.indexReviewItem!(row())).then(() => { wrote = true; });
+  firstLease.release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const beforeRelease = { admitted, wrote };
+  secondLease.release();
+  await Promise.all([initial, later, rebuilding, write]);
+  expect(beforeRelease).toEqual({ admitted: true, wrote: true });
+  expect(liveAtClose).toBe(true);
+});
+
+it.each(["close", "destruction"] as const)("a held unlock lease lets %s discard the pass", async (kind) => {
+  const sf = await raw(project, "Interview");
+  const lease = latch();
+  const atDrain = latch();
+  const committed = latch();
+  const wait = handle.waitForLoaders.bind(handle);
+  vi.spyOn(handle, "waitForLoaders").mockImplementation(() => {
+    atDrain.release();
+    return wait();
+  });
+  const admit = handle.loadOnLiveDb.bind(handle);
+  vi.spyOn(handle, "loadOnLiveDb").mockImplementationOnce((load) => admit(async (db) => {
+    await lease.held;
+    return load(db);
+  }));
+  const load = sink.projectUnlocked!(project.id);
+  const controller = new AbortController();
+  const rebuilding = pass({ signal: controller.signal }).catch((err: unknown) => err);
+  await Promise.race([atDrain.held, rebuilding]);
+  const stat = vi.spyOn(fsPromises, "lstat");
+  rebuildSeams.onOvertaken = committed.release;
+  let destruction: Promise<unknown> | undefined;
+  try {
+    if (kind === "close") controller.abort(new Error("library closed"));
+    else {
+      destruction = destroyRaw(kit.repo, project.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+      await Promise.race([committed.held, destruction]);
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stat.mock.calls.some(([path]) => String(path).includes("library.sqlite.rebuild-"))).toBe(true);
+    if (kind === "close") expect(await rebuilding).toBe(controller.signal.reason);
+    else {
+      expect(await rebuilding).toHaveProperty("overtaken", true);
+      await destruction;
+      expect(kit.repo.indexErrors).toEqual([]);
+    }
+    expect(handle.isOpen).toBe(true);
+  } finally {
+    lease.release();
+    await Promise.all([load, rebuilding, destruction]);
+  }
+});
+
+it.each(["expired", "finished"] as const)("releases the retry at the right point when discard %s", async (discard) => {
+  const sf = await raw(project, "Interview");
+  const mark = rebuildModule.markRebuildsOvertaken;
+  const committed = latch();
+  rebuildSeams.onOvertaken = committed.release;
+  let released = false;
+  vi.spyOn(rebuildModule, "markRebuildsOvertaken").mockImplementation((root, retry) => {
+    void retry?.then(() => { released = true; });
+    return mark(root, retry);
+  });
+  let atHook: boolean | undefined;
+  rebuildSeams.onSwapWait = () => { queueMicrotask(() => { atHook = released; }); };
+  if (discard === "expired") rebuildSeams.discardWaitMs = 0;
+  let destruction: Promise<unknown> | undefined;
+  try {
+    const result = await pass({ beforeRename: async () => {
+      destruction = destroyRaw(kit.repo, project.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+      await (discard === "expired" ? destruction : committed.held);
+    } });
+    await destruction;
+    expect(result.overtaken).toBe(true);
+    expect(atHook).toBe(discard === "expired");
+    expect(released).toBe(true);
+  } finally {
+    delete rebuildSeams.onSwapWait;
+    delete rebuildSeams.discardWaitMs;
+  }
+});
+
+it("checks for a close after a loader wait resolves and before claiming the swap", async () => {
+  const controller = new AbortController();
+  const claim = vi.spyOn(handle, "claimSwap");
+  const lease = latch();
+  const load = handle.loadOnLiveDb(() => lease.held);
+  await expect(pass({
+    signal: controller.signal,
+    beforeRename: (signal) => {
+      const remove = signal.removeEventListener.bind(signal);
+      vi.spyOn(signal, "removeEventListener").mockImplementation((...args) => {
+        remove(...args);
+        controller.abort(new Error("closed as the lease ended"));
+      });
+      setImmediate(lease.release);
+    },
+  })).rejects.toThrow("closed as the lease ended");
+  await load;
+  expect(claim).not.toHaveBeenCalled();
+});
+
+it("claims and closes in the turn that finds no pending loader", async () => {
+  const order: string[] = [];
+  const wait = handle.waitForLoaders.bind(handle);
+  vi.spyOn(handle, "waitForLoaders").mockImplementation(() => {
+    const pending = wait();
+    if (!pending) queueMicrotask(() => { order.push("next turn"); });
+    return pending;
   });
   const claim = handle.claimSwap.bind(handle);
-  vi.spyOn(handle, "claimSwap").mockImplementation((gate) => {
-    claim(gate);
-    setImmediate(release);
-  });
-  let loadedAtClose = false;
-  await pass({ afterClose: () => { loadedAtClose = liveWhenReleased; } });
-  await load;
-  expect(loadedAtClose).toBe(true);
+  vi.spyOn(handle, "claimSwap").mockImplementation((gate) => { claim(gate); order.push("claim"); });
+  await pass({ afterClose: () => { order.push("close"); } });
+  expect(order).toEqual(["claim", "close", "next turn"]);
 });
 
 it.each(["beforeRename", "afterClose"] as const)("destruction at %s clears every index file before returning", async (seam) => {

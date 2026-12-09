@@ -134,8 +134,8 @@ export async function destroyAssets(
   core.assertUnlocked(st);
   /** What the commit event says of the certificate and the backups (known once the certificate is written). */
   let recorded: Record<string, unknown> = {};
-  let finishIndexHooks!: () => void;
-  const indexHooksFinished = new Promise<void>((resolve) => { finishIndexHooks = resolve; });
+  let allowRetry!: () => void;
+  const retryAllowed = new Promise<void>((resolve) => { allowRetry = resolve; });
   const out = await runMutation(
     core,
     projectId,
@@ -164,10 +164,11 @@ export async function destroyAssets(
       // REBUILD_DISCARD_WAIT_MS) until they have overwritten their files, so none holds the text when this returns.
       let overtook: Promise<void>[] = [];
       tx.onCommit(() => {
-        overtook = markRebuildsOvertaken(core.root, indexHooksFinished);
+        overtook = markRebuildsOvertaken(core.root, retryAllowed);
       });
       tx.index(async () => {
-        await rebuildDiscardsSettled(overtook);
+        // At the discard bound, the next walk can proceed even if an index hook is still running.
+        if (!(await rebuildDiscardsSettled(overtook))) allowRetry();
         await rebuildSwapsSettled(core.root);
       });
       const destroyed: Array<{ asset: Asset; sourceId: string }> = [];
@@ -234,7 +235,7 @@ export async function destroyAssets(
       return { certificateRel: rel, certificate, certificateSha256, at: tx.at, destroyed: destroyed.map((d) => d.asset) };
     },
     { op: "retention.destroy", entity: { type: "project", id: projectId }, auditDetails: () => recorded },
-  ).finally(finishIndexHooks);
+  ).finally(allowRetry);
   // R868 3: every destruction, once committed, overwrites and removes the index's kept-aside copies (they can hold the
   // destroyed text). Not part of the change: the certificate and the audit entry do not mention them.
   await shredIndexCopies(core.root);

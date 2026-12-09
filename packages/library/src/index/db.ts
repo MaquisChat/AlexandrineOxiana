@@ -87,8 +87,8 @@ export class IndexHandle {
   claimSwap(gate: Promise<void>): void {
     this.gate = gate;
   }
-  async waitForLoaders(): Promise<void> {
-    await Promise.all(this.loaders);
+  waitForLoaders(): Promise<void[]> | undefined {
+    if (this.loaders.size) return Promise.all(this.loaders);
   }
   releaseSwap(gate: Promise<void>): void {
     if (this.gate === gate) this.gate = undefined;
