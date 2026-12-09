@@ -316,6 +316,21 @@ describe("FR-846 B: List again", () => {
     expect((await auditEvents(kit, s.p)).length).toBe(events);
   });
 
+  it("clears the field only on files that are destroyed: a live file's record that holds it (hand-edited) keeps it (R29-H H-4 a)", async () => {
+    const s = await scene();
+    await kit.repo.hideAssetRow(s.p.id, s.sid, s.gone);
+    const sf = await kit.repo.getSource(s.p.id, s.sid);
+    const file = abs(`${sf.source.folder}/source.json`);
+    const raw = JSON.parse(await readFile(file, "utf8")) as SourceFile;
+    raw.assets = raw.assets.map((a) => (a.id === s.live ? { ...a, hiddenFromListAt: HIDDEN_AT } : a));
+    await writeFile(file, JSON.stringify(raw, null, 2));
+    await kit.reopen();
+    const back = await kit.repo.showAssetRows(s.p.id, s.sid);
+    expect(assetOf(back, s.gone)).not.toHaveProperty("hiddenFromListAt");
+    expect(assetOf(back, s.live).hiddenFromListAt).toBe(HIDDEN_AT);
+    expect(assetOf(await kit.repo.getSource(s.p.id, s.sid), s.live).hiddenFromListAt).toBe(HIDDEN_AT);
+  });
+
   it("a crash before its audit entry rolls it back: the lines stay hidden (R26)", async () => {
     const s = await scene();
     await kit.repo.hideAssetRow(s.p.id, s.sid, s.gone);

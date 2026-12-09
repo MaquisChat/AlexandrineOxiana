@@ -1267,4 +1267,45 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByRole("menu")).toBeNull();
   });
+
+  // ---- R29-H H-4: guards and details with no test before ----
+  it("H-4 (c): two fast presses of the menu item send one hide; two fast presses of List again send one request", async () => {
+    const a = gate();
+    const { asked } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a", { hiddenFromListAt: HID })] }, { s1: a.held });
+    render(<SourceDetail {...props()} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    const item = screen.getByRole("menuitem", { name: HIDE });
+    fireEvent.click(item);
+    fireEvent.click(item);
+    a.open();
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeUndefined());
+    expect(asked.hides).toEqual(["s1/g1"]);
+    const b = gate();
+    const again = serveMany({ s1: [gone("g1", "one.m4a", { hiddenFromListAt: HID }), gone("g2", "two.m4a", { hiddenFromListAt: HID })] }, { s1: b.held });
+    fireEvent.click(listAgainOf(region));
+    fireEvent.click(listAgainOf(region));
+    b.open();
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    expect(again.asked.shows).toEqual(["s1"]);
+  });
+
+  it("H-4 (d): hiding a destroyed original leaves its transcript's line and the link to the transcript as they were", async () => {
+    const transcript = { ...TRANSCRIPT_SOURCE.assets[1]!, path: "Dissertation/Sources/s1/interview.vtt" };
+    serveMany({ s1: [gone("a-audio", "interview.m4a"), transcript] });
+    render(<SourceDetail {...props()} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "interview.vtt")).toBeTruthy());
+    const words = lineOf(region, "interview.vtt")!.textContent;
+    const link = await screen.findByRole("link", { name: "Open the transcript" });
+    const href = link.getAttribute("href");
+    expect(href).toBe("/transcript?project=p1&source=s1");
+    fireEvent.contextMenu(lineOf(region, "interview.m4a")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+    await waitFor(() => expect(lineOf(region, "interview.m4a")).toBeUndefined());
+    expect(lineOf(region, "interview.vtt")!.textContent).toBe(words);
+    expect(screen.getByRole("link", { name: "Open the transcript" }).getAttribute("href")).toBe(href);
+    expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe(ONE);
+  });
 });
