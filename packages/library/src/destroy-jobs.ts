@@ -564,7 +564,8 @@ async function removeBounded(e: LeftAside): Promise<void> {
  * when a close has already begun to end it (that close's wait and removal come later). Never throws.
  * FR-828 Part 0 (C.5.1): its files are opened before the names go and are zeroed at the bound (`holdRemoveAndOwn`). The
  * owner has no writer of its own (its first try ran after the job had ended); a try in flight writes its zeros by name
- * into files that then have no name, which is harmless, and meets a folder that is gone.
+ * into files that then have no name, which is harmless, and then meets a missing name (a set-aside name) or the lock's
+ * empty file (a folder in place); either way it ends quietly, as the owner is over.
  */
 function endAtLock(e: LeftAside): void {
   try {
