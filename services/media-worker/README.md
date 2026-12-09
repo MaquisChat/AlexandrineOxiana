@@ -71,23 +71,37 @@ project is locked. Nothing in the app starts it yet. Its line protocol, one JSON
 - **Standard input:** one request line of at most 1 MiB,
   `{"type":"audio.transcribe","input":<abs path>,"output":<abs path>,"params":{...},"parent":<pid of the starter>}`,
   checked as `POST /jobs` checks a job (other job types are refused). Standard input then stays open: it is
-  the **life line**. Its end, or an end before a whole line arrived, ends the process at once with exit
-  code 70. On Linux the process also dies with its parent (`PR_SET_PDEATHSIG`) and exits 70 if `parent`
-  is not its parent any more.
+  the **life line**. Its end ends the process with exit code 70, at once whatever it is doing, unless it
+  has begun to write its last frame (see below); an end before a whole line arrived ends it with 70 too.
+  The process is gone at most about one second after its standard input ended, whatever the reader of its
+  standard output does. On Linux the process also dies with its parent (`PR_SET_PDEATHSIG`) and exits 70
+  if `parent` is not its parent any more.
 - **Standard output:** `{"event":"accepted","pid":<its own process id>}` (the engine and the smoke test
   compare it with the process they started, so a launcher that ran the helper in a child would show),
   `{"event":"progress","value":v}` once per whole percent, then exactly one
   `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`, and
   exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to
-  standard input afterwards; when standard input ends before it is whole, the exit code is 70 and no whole
-  last frame follows (a half one may). A request it will not run gets one
+  standard input afterwards. When standard input ends before the process has begun to write the last
+  frame, the exit code is 70 and no last frame follows. When it ends while the last frame is being
+  written, the process finishes the frame if the reader takes it within one second (the whole frame, exit
+  code 0), and otherwise ends with 70 and the frame may be cut. Exit code 70 also means that the reader of
+  standard output went away. A caller therefore trusts a `done` frame only together with exit code 0.
+  A request it will not run gets one
   `{"event":"refused","error":{"code":"INVALID_REQUEST","message"}}` and exit 2 (also when
   `AO_WORKER_TOKEN` is in its environment: it takes no token). Anything a library prints goes to standard
   error, never between the frames.
 - **Standard error:** logs, with codes and counts only.
 
+The caller's side of the protocol:
+
+- it reads the helper's standard output to its end, or kills the helper;
+- it never hands that pipe to another process;
+- it keeps the helper's standard input open for as long as it wants the result.
+
 It sets no core files (on Linux it is also not dumpable: `PR_SET_DUMPABLE` 0), starts no child process and
-has no scratch folder. With `returnText` the helper itself writes no file of the job. A library the voice
+has no scratch folder. Not dumpable also means, on Linux, that another process of the same (non-root) user
+can no longer list the helper's open files or read its environment (`/proc/<pid>/fd`, `environ`, `maps`,
+`exe`, `cwd`; `lsof` silently leaves the helper out), so "nobody holds this file" cannot be proved that way. With `returnText` the helper itself writes no file of the job. A library the voice
 filter uses (onnxruntime) keeps a device id and a small database file in the user's cache folder and a
 session file in the temp folder, with no word, path or name in them.
 

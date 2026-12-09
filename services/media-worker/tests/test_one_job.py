@@ -94,10 +94,15 @@ class Helper:
     """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
 
     def __init__(self, tmp_path: Path, prelude: str = "", env: dict | None = None, as_module: bool = False,
-                 preexec_fn=None, close_input_when=None):
+                 preexec_fn=None, close_input_when=None, pause_reading_when=None):
         self.tmp = tmp_path
         self._close_when = close_input_when  # a predicate on a frame: standard input is closed the moment one is read
         self._close_lock = threading.Lock()
+        # A predicate on the bytes read so far: the moment it holds, standard output is no longer read (the pipe stays
+        # open) until `resume_reading` (or the process's end, in `wait`).
+        self._pause_when = pause_reading_when
+        self.reading_paused = threading.Event()
+        self._resume = threading.Event()
         self.control = tmp_path / "control"
         self.control.mkdir(exist_ok=True)
         models = tmp_path / "models"
@@ -132,6 +137,10 @@ class Helper:
         seen = 0  # the whole lines already looked at
         for chunk in iter(lambda: self.p.stdout.read1(65536), b""):
             self._out.extend(chunk)
+            if self._pause_when is not None and self._pause_when(bytes(self._out)):
+                self._pause_when = None
+                self.reading_paused.set()
+                self._resume.wait()
             if self._close_when is None:
                 continue
             whole = bytes(self._out).split(b"\n")[:-1]
@@ -155,13 +164,18 @@ class Helper:
             except BrokenPipeError:
                 pass
 
+    def resume_reading(self) -> None:
+        self._resume.set()
+
     def wait(self, timeout: float = 60) -> int:
         try:
             rc = self.p.wait(timeout)
         except subprocess.TimeoutExpired:
             self.p.kill()
             self.p.wait()
+            self.resume_reading()
             raise AssertionError(f"the one-job process did not end within {timeout} s") from None
+        self.resume_reading()  # the process has ended: what is left in the pipe is read, and the reader ends
         for t in self._threads:
             t.join(5)
         self.close_input()
@@ -189,6 +203,7 @@ class Helper:
         if self.p.poll() is None:
             self.p.kill()
             self.p.wait()
+        self.resume_reading()
 
 
 @pytest.fixture
@@ -388,6 +403,144 @@ def test_input_closed_just_before_the_end_never_mixes_the_codes(tmp_path, helper
         rc = h.wait(60)
         seen.append((ms, rc, _check_the_end(rc, h.stdout)))
     assert all(rc in (0, 70) for _, rc, _ in seen), seen
+
+
+# What a Mac would do, emulated: the helper's module sees another system, so no PR_SET_PDEATHSIG and no check of
+# the parent (the helper's own code paths only; it is not a Mac).
+MAC_LIKE = """
+import sys as _sys
+from ao_worker import one_job as _oj
+class _MacSys:
+    platform = "darwin"
+    def __getattr__(self, k):
+        return getattr(_sys, k)
+_oj.sys = _MacSys()
+"""
+
+LAST_FRAME_BYTES = 4 << 20  # many times a pipe's buffer (64 KiB on Linux, 16 to 64 KiB on a Mac)
+
+
+def _inside_the_last_frame(helpers, tmp_path: Path, prelude: str = "") -> Helper:
+    """A helper whose last frame (`done`, 4 MB) is being written while nobody reads it: the reader stops at the first
+    bytes of that frame, so the helper is known to be inside the write (holding `_THE_END`)."""
+    h = _start(helpers, tmp_path, prelude=QUICK_JOB + prelude,
+               env={"JOB_MS": "0", "TEXT_BYTES": str(LAST_FRAME_BYTES)},
+               pause_reading_when=lambda out: b'{"event": "done"' in out)
+    h.send(_line(_request(tmp_path)))
+    _wait_for(h.reading_paused.is_set, 60, "the first bytes of the last frame")
+    return h
+
+
+@pytest.mark.parametrize("prelude", ["", MAC_LIKE], ids=["this system", "mac-like"])
+def test_input_closed_while_an_unread_last_frame_is_written_exits_70(tmp_path, helpers, prelude):
+    """Standard input ends while the last frame is stuck in the write (its reader takes nothing more): the helper is
+    gone within the life line's grace time (1 s; 5 s here for a busy machine) with exit 70, whatever the reader of
+    standard output does."""
+    h = _inside_the_last_frame(helpers, tmp_path, prelude)
+    t0 = time.monotonic()
+    h.close_input()
+    rc = h.wait(5)  # kills the helper and fails if it has not ended by then
+    elapsed = time.monotonic() - t0
+    assert rc == 70, (rc, h.stderr[-500:])
+    assert _check_the_end(rc, h.stdout) == "none"
+    assert elapsed < 5.0, f"exit took {elapsed:.3f} s"
+    assert "Traceback" not in h.stderr
+
+
+def test_input_closed_while_the_last_frame_is_written_and_then_read_exits_0(tmp_path, helpers):
+    """The same, but the reader takes the rest of the frame at once after standard input ended: the frame is finished
+    within the grace time, whole, with exit 0."""
+    h = _inside_the_last_frame(helpers, tmp_path)
+    h.close_input()
+    h.resume_reading()
+    rc = h.wait(60)
+    assert _check_the_end(rc, h.stdout) == "done", (rc, h.stderr[-500:])
+    last = json.loads(h.stdout.splitlines()[-1])
+    assert len(last["result"]["texts"]["segments.json"]) == LAST_FRAME_BYTES
+
+
+def test_the_life_line_s_end_while_the_last_frame_is_written(monkeypatch):
+    """The life line's end with the lock held by another thread (the main thread writing the last frame): after the
+    grace time it ends the process with 0 when that frame is marked whole and flushed, else with 70; with the lock
+    free, with 70 at once."""
+    from ao_worker import one_job
+
+    codes: list[int] = []
+    monkeypatch.setattr(one_job, "_exit", codes.append)  # records the code; the test process lives on
+    monkeypatch.setattr(one_job, "_THE_END", threading.Lock())  # a lock of this test's own
+    stuck: list[threading.Thread] = []
+
+    def life_line_ends() -> float:
+        """Runs the life line on a pipe that has ended; the seconds it took. Fails if it does not return."""
+        r, w = os.pipe()
+        os.close(w)
+        t = threading.Thread(target=one_job.watch_life_line, args=(r,), daemon=True)
+        t0 = time.monotonic()
+        t.start()
+        t.join(10)
+        took = time.monotonic() - t0
+        if t.is_alive():
+            stuck.append(t)
+        assert not t.is_alive(), "the life line still waits for the lock 10 s after its end"
+        os.close(r)
+        return took
+
+    held, release = threading.Event(), threading.Event()
+    the_lock = one_job._THE_END
+
+    def holder() -> None:
+        with the_lock:
+            held.set()
+            release.wait()
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    assert held.wait(10)
+    try:
+        one_job._LAST_FRAME_WHOLE.set()
+        took_whole = life_line_ends()
+        one_job._LAST_FRAME_WHOLE.clear()
+        took_cut = life_line_ends()
+    finally:
+        one_job._LAST_FRAME_WHOLE.clear()
+        if not stuck:  # a life line still waiting would take the lock and exit once this test's patches are gone
+            release.set()
+            t.join(10)
+    assert codes == [0, 70]
+    assert one_job.LIFE_LINE_GRACE_S == 1.0
+    assert took_whole >= 0.9 * one_job.LIFE_LINE_GRACE_S and took_cut >= 0.9 * one_job.LIFE_LINE_GRACE_S
+    # The lock free (the last frame not begun): 70 without waiting; the life line keeps the lock.
+    took_free = life_line_ends()
+    assert codes == [0, 70, 70]
+    assert took_free < 0.9 * one_job.LIFE_LINE_GRACE_S
+    assert one_job._THE_END.locked()
+    one_job._THE_END.release()
+
+
+def test_the_last_frame_is_marked_whole_only_after_its_flush(monkeypatch):
+    """The mark the life line reads (`_LAST_FRAME_WHOLE`) is set after the last frame's write and flush, before the
+    exit with 0."""
+    from ao_worker import one_job
+
+    seen: list[tuple[str, bool]] = []
+
+    class Frames:
+        def write(self, text):
+            seen.append(("write", one_job._LAST_FRAME_WHOLE.is_set()))
+
+        def flush(self):
+            seen.append(("flush", one_job._LAST_FRAME_WHOLE.is_set()))
+
+    monkeypatch.setattr(one_job, "_exit",
+                        lambda code: seen.append((f"exit {code}", one_job._LAST_FRAME_WHOLE.is_set())))
+    monkeypatch.setattr(one_job, "_THE_END", threading.Lock())  # a lock of this test's own
+    try:
+        one_job.send_last_frame(Frames(), {"event": "done", "result": {}})
+    finally:
+        one_job._LAST_FRAME_WHOLE.clear()
+        if one_job._THE_END.locked():
+            one_job._THE_END.release()
+    assert seen == [("write", False), ("flush", False), ("exit 0", True)]
 
 
 def test_one_job_refuses_children(tmp_path, monkeypatch):
