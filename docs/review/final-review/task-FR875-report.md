@@ -259,3 +259,85 @@ the runs).
 - `apps/library-service/src/routes/transcription.ts` `requireModel`: it checks only `installed`, and the worker's
   refusal covers the rest. Changing it would touch the service, which the brief keeps out of B2.
 - `docs/`: not touched.
+
+## Rulings after the build
+
+These follow the coordinator's rulings (task-FR875-rulings.md). One new commit on fr-875-offline: **1d6ec61**, not
+pushed, with the same two trailer lines. `git status --short` is empty.
+
+### What changed
+
+- **Ruling 1.** `apps/desktop/scripts/build-sidecars.mjs`: the behaviour is unchanged. The comment above `childEnv`
+  now says why the three new switches are not set there:
+  - the smoke test's own Python fetches the tiny model from the hub (`ensure_model`);
+  - nothing the build starts runs deno or sends the hub's usage requests;
+  - the packaged program forces all four itself.
+
+  `scripts/build-sidecars.test.mjs` has a new test, "the build does not switch the hub offline: the smoke test's own
+  download of the tiny speech model needs the hub (FR-875 ruling 1)". It pins what exists, so it passed at once. For
+  one run I added `HF_HUB_OFFLINE: "1"` to `childEnv`. The new test then failed by assertion (`ERR_ASSERTION`,
+  `+ 'HF_HUB_OFFLINE'`), 14 passed and 1 failed (FR875-33.log). I then restored the file.
+- **Ruling 2.** `services/media-worker/tests/test_transcribe.py`:
+  - `tiny_on_disk` first calls `download_model("tiny", cache_dir, local_files_only=True)` in the test process, which
+    stays offline.
+  - On a miss, a child Python (`sys.executable -c FETCH_CHILD <models>`, 600 s limit) fetches the model. It does not
+    import ao_worker. Its environment comes from `_fetch_env(os.environ)`: HF_HUB_OFFLINE is removed in every
+    spelling, and ORT_DISABLE_TELEMETRY and HF_HUB_DISABLE_TELEMETRY are set to "1", any other spelling removed.
+  - The test process then looks on disk again. If the model is still missing, the fixture raises RuntimeError: "the
+    tiny speech model could not be fetched for the tests; the last lines the child wrote:", followed by up to ten
+    lines (exit code or time-out first). That is an error, not a skip.
+  - Nothing touches `huggingface_hub.constants` or the test process's own HF_HUB_OFFLINE.
+
+### Tests and mutations
+
+| What | Result | Log |
+|---|---|---|
+| New `test_fetch_child_is_online_with_both_reporting_switches_on` (empty start; start holding HF_HUB_OFFLINE=1 in two spellings and both switches at "0"), run against a stub helper that returned the environment unchanged | 2 failed by assertion (`assert [] == [('HF_HUB_DIS...EMETRY', '1')]`, `assert ['HF_HUB_OFFL..._hub_offline'] == []`) | FR875-34.log |
+| The same, with the helper written | 2 passed | FR875-35.log |
+| Mutation: the helper keeps HF_HUB_OFFLINE | caught by assertion (1 case) | FR875-mut-fetch-keeps-offline.log |
+| Mutation: the helper does not set ORT_DISABLE_TELEMETRY | caught by assertion (2 cases) | FR875-mut-fetch-drops-ort.log |
+
+### The two real runs
+
+1. **No network, the real tiny model** (log FR875-36.log). I ran the whole of `tests/test_transcribe.py` inside the
+   empty network namespace, with a temporary HOME, ORT_DISABLE_TELEMETRY=1 and AO_MODELS_DIR set to my copy
+   `r29/FR875-tiny-models` of the coordinator's `COORD-tiny-models`. Result: 46 passed, 2 skipped (the two
+   permission tests skip because the run is as root), 0 errors. The four tests `test_transcribes_speech_clip`,
+   `test_model_on_disk_loads_without_any_network_contact`,
+   `test_damaged_model_on_disk_is_reported_and_not_downloaded` and `test_silence_yields_no_unflagged_segments` all
+   PASSED.
+   - Part B's file check accepts the model the hub wrote. In that layout the four snapshot files are symbolic links
+     into blobs, one of them through a second link, and `is_file()` follows them.
+   - The copy was unchanged afterwards (`diff -rq` empty).
+2. **The child's fetch path, once, outside the namespace** (log FR875-37.log). I ran only
+   `test_transcribes_speech_clip`, with ORT_DISABLE_TELEMETRY=1, a temporary HOME and AO_MODELS_DIR set to a new empty
+   folder, `r29/FR875-empty-models`. Result: 1 passed in 8.7 s. The folder now holds `refs/main` = d90ca5fe… (the
+   pinned revision) and a snapshot with exactly config.json, model.bin, tokenizer.json and vocabulary.txt. So the
+   fetch went through the child, and the offline test process then found the model and transcribed the clip.
+
+### Final runs
+
+All final runs are at head 1d6ec61. The Python runs used the namespace, a temporary HOME and ORT_DISABLE_TELEMETRY=1.
+
+| Run | Result | Log |
+|---|---|---|
+| tests/test_no_telemetry.py | 65 passed | FR875-38.log |
+| tests/test_one_job.py | 59 passed | FR875-39.log |
+| tests/test_tools.py | 62 passed | FR875-40.log |
+| tests/test_packaging_entry.py | 7 passed | FR875-41.log |
+| root `node --test scripts/build-sidecars.test.mjs` | 15 of 15 | FR875-42.log |
+| apps/desktop `node --test scripts/launch-check.test.mjs` | 66 of 66 | FR875-43.log |
+
+No failure was only a time-out. No process of mine is left. The coordinator's two items are untouched: the speech
+clip and `COORD-tiny-models`. My `FR875-tiny-models`, `FR875-empty-models` and `FR875-home` folders are kept in the
+scratch folder.
+
+### What I am unsure of
+
+- The hub also counts `TRANSFORMERS_OFFLINE` as an offline switch (constants.py:194). `_fetch_env` does not remove
+  it, because the worker never sets it. A machine that sets it would make the child's fetch fail, and the fixture
+  would then error with the child's message rather than skip.
+- The fetch child inherits the test process's whole environment except the three names: proxy settings,
+  certificate settings, the fake tools' PATH. That is what the real run used.
+- The fixture's failure path (child fails or runs out of time) was not run. The ruling asked only for the real fetch
+  run and the namespace run.
