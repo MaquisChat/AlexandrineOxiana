@@ -94,8 +94,10 @@ class Helper:
     """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
 
     def __init__(self, tmp_path: Path, prelude: str = "", env: dict | None = None, as_module: bool = False,
-                 preexec_fn=None):
+                 preexec_fn=None, close_input_when=None):
         self.tmp = tmp_path
+        self._close_when = close_input_when  # a predicate on a frame: standard input is closed the moment one is read
+        self._close_lock = threading.Lock()
         self.control = tmp_path / "control"
         self.control.mkdir(exist_ok=True)
         models = tmp_path / "models"
@@ -117,7 +119,7 @@ class Helper:
         self._err = bytearray()
         self._out = bytearray()
         self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True),
-                         threading.Thread(target=self._drain, args=(self.p.stdout, self._out), daemon=True)]
+                         threading.Thread(target=self._read_frames, daemon=True)]
         for t in self._threads:
             t.start()
 
@@ -125,6 +127,19 @@ class Helper:
     def _drain(stream, buf: bytearray) -> None:
         for chunk in iter(lambda: stream.read1(65536), b""):
             buf.extend(chunk)
+
+    def _read_frames(self) -> None:
+        seen = 0  # the whole lines already looked at
+        for chunk in iter(lambda: self.p.stdout.read1(65536), b""):
+            self._out.extend(chunk)
+            if self._close_when is None:
+                continue
+            whole = bytes(self._out).split(b"\n")[:-1]
+            if any(_is_frame(line.decode("ascii", "replace")) and self._close_when(json.loads(line))
+                   for line in whole[seen:]):
+                self._close_when = None
+                self.close_input()
+            seen = len(whole)
 
     def send(self, data: bytes) -> None:
         try:
@@ -134,10 +149,11 @@ class Helper:
             pass
 
     def close_input(self) -> None:
-        try:
-            self.p.stdin.close()
-        except BrokenPipeError:
-            pass
+        with self._close_lock:
+            try:
+                self.p.stdin.close()
+            except BrokenPipeError:
+                pass
 
     def wait(self, timeout: float = 60) -> int:
         try:
@@ -300,6 +316,75 @@ def test_one_job_ends_at_end_of_input_while_busy(tmp_path, helpers):
     assert elapsed < 5.0, f"exit took {elapsed:.3f} s"
     events = [f["event"] for f in h.frames()]
     assert "done" not in events and "failed" not in events
+
+
+def _check_the_end(rc: int, raw: bytes) -> str:
+    """The exit code and the last frame agree: 0 with a whole last frame (`done` or `failed`, nothing after it), or
+    70 with no whole last frame. Returns the last frame's event (or "none")."""
+    *whole, tail = raw.split(b"\n")
+    ends = [i for i, line in enumerate(whole)
+            if _is_frame(line.decode("ascii", "replace")) and json.loads(line).get("event") in ("done", "failed")]
+    if rc == 0:
+        assert ends == [len(whole) - 1] and tail == b"", f"exit 0 without one whole last frame: {raw[-200:]!r}"
+        return json.loads(whole[-1])["event"]
+    assert rc == 70, f"exit {rc}"
+    assert not ends, f"exit 70 after a whole last frame: {raw[-200:]!r}"
+    return "none"
+
+
+SLOW_SHUTDOWN = """
+import atexit, time
+atexit.register(time.sleep, 1.0)  # a library's slow clean-up at the interpreter's end
+"""
+
+
+def test_input_closed_the_moment_done_arrives_after_a_slow_shutdown_exits_0(tmp_path, helpers):
+    """Once the last frame is whole, the exit code is 0 whatever happens to standard input afterwards."""
+    h = _start(helpers, tmp_path, prelude=SLOW_SHUTDOWN, close_input_when=lambda f: f.get("event") == "done")
+    h.send(_line(_request(tmp_path)))
+    rc = h.wait(60)
+    assert _check_the_end(rc, h.stdout) == "done", h.stderr
+
+
+def test_input_closed_the_moment_done_arrives_exits_0_every_time(tmp_path, helpers):
+    """The reviewer's probe: the engine closes standard input as soon as it has read `done`; 20 runs."""
+    codes = []
+    for i in range(20):
+        d = tmp_path / str(i)
+        d.mkdir()
+        h = _start(helpers, d, close_input_when=lambda f: f.get("event") == "done")
+        h.send(_line(_request(d)))
+        rc = h.wait(60)
+        codes.append(rc)
+        assert _check_the_end(rc, h.stdout) == "done", (codes, h.stderr)
+
+
+QUICK_JOB = """
+import os, time
+from ao_worker import transcribe
+def _quick(job, ctx):
+    end = time.monotonic() + float(os.environ["JOB_MS"]) / 1000
+    while time.monotonic() < end:
+        pass
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": "x" * int(os.environ["TEXT_BYTES"]), "transcript.vtt": ""}}
+transcribe.run = _quick
+"""
+
+
+@pytest.mark.parametrize("text_bytes", [10, 4 << 20], ids=["small frame", "4 MB frame"])
+def test_input_closed_just_before_the_end_never_mixes_the_codes(tmp_path, helpers, text_bytes):
+    """Standard input closed at `accepted` while a short job ends: either a whole last frame and exit 0, or exit 70
+    and no whole last frame; never a half frame with 0 nor a whole one with 70."""
+    seen = []
+    for ms in (0, 0, 1, 1, 2, 3, 5, 8, 13, 21):
+        d = tmp_path / f"{len(seen)}"
+        d.mkdir()
+        h = _start(helpers, d, prelude=QUICK_JOB, env={"JOB_MS": str(ms), "TEXT_BYTES": str(text_bytes)},
+                   close_input_when=lambda f: f.get("event") == "accepted")
+        h.send(_line(_request(d)))
+        rc = h.wait(60)
+        seen.append((ms, rc, _check_the_end(rc, h.stdout)))
+    assert all(rc in (0, 70) for _, rc, _ in seen), seen
 
 
 def test_one_job_refuses_children(tmp_path, monkeypatch):

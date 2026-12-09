@@ -14,7 +14,9 @@ The line protocol (each line one JSON object, ASCII only):
   whatever it is doing; so does an end before a whole request line arrived.
 - Standard output: frames. `{"event":"accepted"}`, then `{"event":"progress","value":v}` once per whole percent, then
   exactly one of `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
-  then exit 0. A request that cannot be run gets ONE `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}`
+  then exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to standard
+  input afterwards; when standard input ends before it is whole, the exit code is 70 and no whole last frame
+  follows (a half one may). A request that cannot be run gets ONE `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}`
   and exit 2. Anything a library prints goes to standard error, never between the frames.
 - Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
 
@@ -134,14 +136,38 @@ def parse_request(line: bytes) -> tuple[str, str, dict, int]:
     return input_, output, params, parent
 
 
+# Taken by whichever ends the process once the job runs, and never given back: the life line (exit 70) or the last
+# frame (written whole and flushed, then exit 0). So a whole last frame always comes with 0, and 70 with none.
+_THE_END = threading.Lock()
+
+
 def watch_life_line(fd: int) -> None:
-    """Blocks on the life line; its end ends the process at once (no clean shutdown: nothing is worth keeping)."""
+    """Blocks on the life line; its end ends the process at once (no clean shutdown: nothing is worth keeping),
+    unless the last frame is being written: that one is finished and the process ends with 0."""
     try:
         while os.read(fd, 4096):
             pass
     except OSError:
         pass
+    _THE_END.acquire()
     os._exit(EXIT_PARENT_GONE)
+
+
+def send_last_frame(frames, body: dict) -> None:
+    """Writes the last frame (`done` or `failed`) whole, flushes it and ends the process with exit 0; never returns."""
+    text = json.dumps(body, ensure_ascii=True) + "\n"
+    for stream in (sys.stdout, sys.stderr):  # stray library output still buffered goes to the logs first
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    _THE_END.acquire()
+    try:
+        frames.write(text)
+        frames.flush()
+    except OSError:  # the reader is gone: the frame did not arrive whole
+        os._exit(EXIT_PARENT_GONE)
+    os._exit(0)
 
 
 def main() -> int:
@@ -186,13 +212,14 @@ def main() -> int:
     job.status = "running"
     ctx = OneJobContext(job, frames)
     log.info("one-job process: job %s accepted", job.id)
-    # 8. Run it as the worker runs a job, and send its end.
+    # 8. Run it as the worker runs a job, and send its end (the process ends there, with exit 0).
     status, result, error = execute(job, transcribe.run, ctx, True)
     if status == "done":
-        frame(frames, {"event": "done", "result": result})
+        end = {"event": "done", "result": result}
     else:
-        frame(frames, {"event": "failed", "error": error or {"code": "INTERNAL", "message": f"cancelled in {JOB_TYPE}"}})
-    return 0
+        end = {"event": "failed", "error": error or {"code": "INTERNAL", "message": f"cancelled in {JOB_TYPE}"}}
+    send_last_frame(frames, end)
+    return 0  # not reached: send_last_frame ends the process
 
 
 if __name__ == "__main__":

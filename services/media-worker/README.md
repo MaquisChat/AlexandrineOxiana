@@ -76,7 +76,9 @@ project is locked. Nothing in the app starts it yet. Its line protocol, one JSON
   is not its parent any more.
 - **Standard output:** `{"event":"accepted"}`, `{"event":"progress","value":v}` once per whole percent, then
   exactly one `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
-  and exit 0. A request it will not run gets one `{"event":"refused","error":{"code":"INVALID_REQUEST",
+  and exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to
+  standard input afterwards; when standard input ends before it is whole, the exit code is 70 and no whole
+  last frame follows (a half one may). A request it will not run gets one `{"event":"refused","error":{"code":"INVALID_REQUEST",
   "message"}}` and exit 2 (also when `AO_WORKER_TOKEN` is in its environment: it takes no token).
   Anything a library prints goes to standard error, never between the frames.
 - **Standard error:** logs, with codes and counts only.
