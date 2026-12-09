@@ -10,15 +10,21 @@ build `sys.executable` is this program, so it also accepts:
 - `ao-worker --self-check`, which imports every native library in the bundle and prints their
   versions as JSON (used by the smoke test; touches no file and no network). Its `tls` item fails
   unless the downloads' own certificate authorities are inside the bundle and hold with the
-  machine's default paths absent (R476 c).
+  machine's default paths absent (R476 c), and
+- `ao-worker --one-job`, exactly that one argument: ONE transcription in a process of its own,
+  `python -m ao_worker.one_job` (FR-828 point 4; the line protocol is in ao_worker/one_job.py).
 
 Anything else is refused with exit code 2, so the program cannot be used as a general interpreter.
 """
 from __future__ import annotations
 
-import multiprocessing
 import os
-import sys
+
+# FR-872: keep first; onnxruntime reports usage to an outside host unless this is set before its first import.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
+import multiprocessing  # noqa: E402
+import sys  # noqa: E402
 
 # Modules the worker runs as `sys.executable -m <module>` (ocr.py, download.py).
 CHILD_MODULES = ("ocrmypdf", "gallery_dl")
@@ -101,6 +107,10 @@ def main() -> int:
         return worker_main()
     if args == ["--self-check"]:
         return self_check()
+    if args == ["--one-job"]:
+        from ao_worker.one_job import main as one_job_main
+
+        return one_job_main()
     if len(args) >= 2 and args[0] == "-m" and args[1] in CHILD_MODULES:
         import os
         import runpy
@@ -115,7 +125,7 @@ def main() -> int:
             code = e.code
             return code if isinstance(code, int) else (0 if code is None else 1)
         return 0
-    print("usage: ao-worker  (or -m ocrmypdf|gallery_dl ..., --self-check)", file=sys.stderr)
+    print("usage: ao-worker  (or -m ocrmypdf|gallery_dl ..., --self-check, --one-job)", file=sys.stderr)
     return 2
 
 

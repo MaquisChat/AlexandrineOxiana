@@ -7,15 +7,43 @@ import { startWorker, workerEnv } from "./worker-client.js";
 describe("workerEnv", () => {
   it("never passes the passphrase or the worker token, but keeps other AO_ settings", () => {
     const env = workerEnv({ PATH: "/bin", AO_PASSPHRASE: "secret", ao_passphrase: "secret2", AO_WORKER_TOKEN: "t", AO_TOOLS_DIR: "/t" });
-    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", "PATH"]);
+    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", "ORT_DISABLE_TELEMETRY", "PATH"]);
     expect(JSON.stringify(env)).not.toContain("secret");
   });
 
   it("never passes the library service's own token variable, whatever its case (R98, defence in depth)", () => {
     const env = workerEnv({ PATH: "/bin", AO_SERVICE_TOKEN: "service-secret", ao_service_token: "service-secret2", AO_TOOLS_DIR: "/t" });
-    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", "PATH"]);
+    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", "ORT_DISABLE_TELEMETRY", "PATH"]);
     expect(JSON.stringify(env)).not.toContain("service-secret");
   });
+
+  it("always switches off the voice filter library's usage reporting, whatever the app's environment says (FR-872)", () => {
+    expect(workerEnv({ PATH: "/bin" }).ORT_DISABLE_TELEMETRY).toBe("1");
+    const env = workerEnv({ PATH: "/bin", ORT_DISABLE_TELEMETRY: "0", ort_disable_telemetry: "0", Ort_Disable_Telemetry: "false" });
+    expect(Object.entries(env).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY")).toEqual([["ORT_DISABLE_TELEMETRY", "1"]]);
+  });
+
+  it("a started worker gets ORT_DISABLE_TELEMETRY=1 even when the app's environment and opts.env say otherwise (FR-872)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ao-worker-env-"));
+    const dump = join(dir, "env.json");
+    const script = `require("node:fs").writeFileSync(${JSON.stringify(dump)}, JSON.stringify(process.env)); console.log("AO_WORKER_READY port=1"); setInterval(() => {}, 1000);`;
+    const before = process.env.ORT_DISABLE_TELEMETRY;
+    process.env.ORT_DISABLE_TELEMETRY = "0";
+    try {
+      const handle = await startWorker({
+        command: [process.execPath, "-e", script],
+        env: { ORT_DISABLE_TELEMETRY: "0", ort_disable_telemetry: "0" },
+        readyTimeoutMs: 30_000,
+      });
+      await handle.stop();
+      const seen = JSON.parse(await readFile(dump, "utf8")) as Record<string, string>;
+      expect(Object.entries(seen).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY")).toEqual([["ORT_DISABLE_TELEMETRY", "1"]]);
+    } finally {
+      if (before === undefined) delete process.env.ORT_DISABLE_TELEMETRY;
+      else process.env.ORT_DISABLE_TELEMETRY = before;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("a worker started while the service's token variable is set does not see it", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ao-worker-env-"));

@@ -412,7 +412,7 @@ export { BROWSER_CAPTURE_LIMITS, HtmlSnapshotRefusedError, captureBrowserPage, h
 export type { BrowserCaptureInput, BrowserCaptureResult, ExtractedPage } from "./capture/browser-capture.js";
 export { startMediaWorker } from "./media-worker.js";
 export type { MediaWorker, ToolsUpdate } from "./media-worker.js";
-export { LinkedContentChangedError } from "./repo/sources.js";
+export { AssetNotDestroyedError, LinkedContentChangedError } from "./repo/sources.js";
 export {
   ANNOTATION_CREATE_OP,
   ANNOTATION_DELETE_OP,

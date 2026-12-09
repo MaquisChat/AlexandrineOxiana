@@ -10,6 +10,7 @@ import { FOLDER_NOT_ANSWERING_TEXT, LIBRARY_CLOSED_TEXT, RECOVERY_PENDING_REOPEN
 import {
   AnnotationLimitError,
   AppSettingReadableError,
+  AssetNotDestroyedError,
   AppSettingUnreadableError,
   AcknowledgementRequiredError,
   PendingWriteChoiceError,
@@ -192,6 +193,9 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof AnchorsUnreadableError || err instanceof TornFileError) return new ApiError(409, "CONFLICT", "A library record is damaged; see the library's integrity warnings.");
   if (err instanceof UnsafeFileError) return new ApiError(400, "VALIDATION", "This file could not be opened safely.");
   if (err instanceof LinkedContentChangedError) return new ApiError(409, "CONFLICT", "A linked file changed on disk.");
+  // FR-846 B: only a destroyed file's line can be hidden; the screen offers it on no other line, so a request for a file
+  // that is not destroyed was made on a view that no longer holds: the lead the screen already says for a conflict.
+  if (err instanceof AssetNotDestroyedError) return new ApiError(409, "CONFLICT", "Something changed in the meantime.");
   if (err instanceof ProxyRecordRefusedError) return new ApiError(409, "CONFLICT", "That viewing copy was not recorded.", err.code);
   if (err instanceof SecretStoreUnavailableError) return new ApiError(503, "UNAVAILABLE", "This computer's keyring is not available.");
   // This computer's list of old library copies could not be read: nothing written (Task 68, ruling 1).

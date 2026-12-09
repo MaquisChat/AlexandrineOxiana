@@ -46,6 +46,10 @@ def child_env(tmpdir: str | None = None) -> dict[str, str]:
     """The allowlisted environment for a child tool, with TMPDIR/TEMP/TMP set to `tmpdir`."""
     env = {k: v for k, v in os.environ.items() if k in CHILD_ENV_NAMES or k.startswith(CHILD_ENV_PREFIXES)}
     env.pop("AO_WORKER_TOKEN", None)
+    # FR-872: a tool that loads onnxruntime must not report usage to an outside host, whatever came from outside.
+    for k in [k for k in env if k.upper() == "ORT_DISABLE_TELEMETRY"]:
+        del env[k]
+    env["ORT_DISABLE_TELEMETRY"] = "1"
     if tmpdir:
         env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)
     return env
@@ -288,26 +292,8 @@ class JobManager:
         log.info("job %s running type=%s", job.id, job.type)
         status, result, error = "failed", None, None
         try:
-            result = self.handlers[job.type](job, ctx)
-            if job.cancel_event.is_set() and self.cancel_after_return:
-                raise JobCancelled()
-            status = "done"
-            log.info("job %s done", job.id)
-        except JobCancelled:
-            status = "cancelled"
-            log.info("job %s cancelled", job.id)
-        except JobError as e:
-            if job.cancel_event.is_set():
-                status = "cancelled"
-            else:
-                error = e.to_json()
-                log.warning("job %s failed code=%s", job.id, e.code)
-        except Exception as e:  # noqa: BLE001 - any handler bug is a failed job, never a crashed worker
-            if job.cancel_event.is_set():
-                status = "cancelled"
-            else:
-                error = {"code": "INTERNAL", "message": f"{type(e).__name__} in {job.type}"}
-                log.error("job %s failed with %s", job.id, type(e).__name__)
+            # The handler is looked up inside `execute`, as before: a missing one is a failed job, not a dead thread.
+            status, result, error = execute(job, lambda j, c: self.handlers[j.type](j, c), ctx, self.cancel_after_return)
         finally:
             with job.lock:
                 procs = list(job.procs)
@@ -327,6 +313,34 @@ class JobManager:
                 self.running -= 1
                 self._dispatch()
                 self.cond.notify_all()
+
+
+def execute(job: Job, handler: Handler, ctx: JobContext, cancel_after_return: bool) -> tuple[str, dict | None, dict | None]:
+    """Runs one job's handler and maps its end to `(status, result, error)`: the worker's `_run` and the one-job
+    process (one_job.py) end a job the same way. An error's text never carries the exception's own words."""
+    status, result, error = "failed", None, None
+    try:
+        result = handler(job, ctx)
+        if job.cancel_event.is_set() and cancel_after_return:
+            raise JobCancelled()
+        status = "done"
+        log.info("job %s done", job.id)
+    except JobCancelled:
+        status = "cancelled"
+        log.info("job %s cancelled", job.id)
+    except JobError as e:
+        if job.cancel_event.is_set():
+            status = "cancelled"
+        else:
+            error = e.to_json()
+            log.warning("job %s failed code=%s", job.id, e.code)
+    except Exception as e:  # noqa: BLE001 - any handler bug is a failed job, never a crashed worker
+        if job.cancel_event.is_set():
+            status = "cancelled"
+        else:
+            error = {"code": "INTERNAL", "message": f"{type(e).__name__} in {job.type}"}
+            log.error("job %s failed with %s", job.id, type(e).__name__)
+    return status, result, error
 
 
 def _remove_workdir(job: Job, delayed: bool) -> None:

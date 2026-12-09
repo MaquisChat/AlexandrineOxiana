@@ -29,6 +29,8 @@
 // Needs Python 3.12+ ($PYTHON, else python3.13 / python3.12 / python3) and network access to PyPI.
 // `--smoke` runs services/media-worker/packaging/smoke_test.py, which needs ffmpeg, ffprobe and
 // tesseract on this machine and may download the `tiny` speech model once (outside the bundle).
+// `--telemetry-control` (with `--smoke`; the CI workflows pass it) also runs the smoke test's FR-872 control:
+// onnxruntime alone without the switch, killed 3 s after its import, to report where its files appear.
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -74,7 +76,7 @@ export function isCompletePinSet(file) {
 }
 
 export function parseArgs(argv) {
-  const out = { smoke: false, skipBuild: false, clean: false, constraints: undefined, resolveFor: undefined, noModelDownload: false, allowMissing: [], listSymlinks: false };
+  const out = { smoke: false, skipBuild: false, clean: false, constraints: undefined, resolveFor: undefined, noModelDownload: false, allowMissing: [], listSymlinks: false, telemetryControl: false };
   for (let i = 0; i < argv.length; i++) {
     const [flag, inline] = argv[i].split(/=(.*)/s, 2);
     const value = () => {
@@ -87,6 +89,7 @@ export function parseArgs(argv) {
     else if (flag === "--clean") out.clean = true;
     else if (flag === "--no-model-download") out.noModelDownload = true;
     else if (flag === "--list-symlinks") out.listSymlinks = true;
+    else if (flag === "--telemetry-control") out.telemetryControl = true;
     else if (flag === "--allow-missing") {
       out.allowMissing = value().split(",").map((x) => x.trim()).filter(Boolean);
       const bad = out.allowMissing.filter((x) => !SMOKE_ABSENCES.includes(x));
@@ -100,6 +103,34 @@ export function parseArgs(argv) {
     else throw new Error(`unknown option ${argv[i]}`);
   }
   return out;
+}
+
+/** The environment of every program this script starts (pip, PyInstaller, the manifest, the smoke test): ours, with
+ *  ORT_DISABLE_TELEMETRY forced to 1 in any letter case (FR-872: onnxruntime would report usage to an outside host if
+ *  anything there loaded it). The smoke test still builds the program's environment from nothing, and its control its
+ *  own without the switch. */
+export function childEnv(env = process.env) {
+  const out = Object.fromEntries(Object.entries(env).filter(([k]) => k.toUpperCase() !== "ORT_DISABLE_TELEMETRY"));
+  return { ...out, ORT_DISABLE_TELEMETRY: "1" };
+}
+
+/** The smoke test's options that follow from ours (`--telemetry-control`: the FR-872 control, passed by CI). */
+export function smokeExtraArgs(opts) {
+  return [
+    ...(opts.noModelDownload ? ["--no-model-download"] : []),
+    ...(opts.allowMissing.length ? ["--allow-missing", opts.allowMissing.join(",")] : []),
+    ...(opts.telemetryControl ? ["--telemetry-control"] : []),
+  ];
+}
+
+/** What `--smoke` runs, in order: the manifest's check against the bundle, then the smoke test with our options. */
+export function smokeSteps({ py, bundle, exe, triple, opts }) {
+  return [
+    // The manifest must list exactly what the bundle holds (every package and native library).
+    [py, ["-I", join(PACKAGING, "manifest.py"), "--bundle", bundle, "--out", join(bundle, "sidecar-manifest.json"), "--check"]],
+    [py, ["-I", join(PACKAGING, "smoke_test.py"), "--worker", exe, "--report", join(OUT, `ao-worker-${triple}.smoke.json`),
+      ...smokeExtraArgs(opts)]],
+  ];
 }
 
 const canonical = (name) => name.toLowerCase().replace(/[-_.]+/g, "-");
@@ -142,14 +173,14 @@ export function manifestArgs({ bundle, triple, out, c }) {
 
 function run(exe, args, opts = {}) {
   console.log(`> ${[relative(REPO, exe) || exe, ...args.map((a) => (a.startsWith(REPO) ? relative(REPO, a) : a))].join(" ")}`);
-  const r = spawnSync(exe, args, { stdio: "inherit", cwd: REPO, ...opts });
+  const r = spawnSync(exe, args, { stdio: "inherit", cwd: REPO, env: childEnv(), ...opts });
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`${exe} exited with ${r.status ?? r.signal}`);
   return r;
 }
 
 function capture(exe, args) {
-  const r = spawnSync(exe, args, { encoding: "utf8", cwd: REPO });
+  const r = spawnSync(exe, args, { encoding: "utf8", cwd: REPO, env: childEnv() });
   if (r.status !== 0) throw new Error(`${exe} ${args.join(" ")} failed: ${r.stderr}`);
   return r.stdout;
 }
@@ -159,7 +190,7 @@ function findPython() {
   const candidates = process.env.PYTHON ? [process.env.PYTHON] : win ? ["py -3.13", "py -3.12", "python"] : ["python3.13", "python3.12", "python3"];
   for (const cmd of candidates) {
     const [exe, ...args] = cmd.split(" ");
-    const r = spawnSync(exe, [...args, "-c", "import platform; print(platform.python_version())"], { encoding: "utf8" });
+    const r = spawnSync(exe, [...args, "-c", "import platform; print(platform.python_version())"], { encoding: "utf8", env: childEnv() });
     if (r.status !== 0) continue;
     const full = r.stdout.trim();
     const [maj, min] = full.split(".").map(Number);
@@ -293,10 +324,10 @@ function main() {
   if (opts.resolveFor) return resolveFor(python, opts.resolveFor);
   const triple = targetTriple();
   const bundle = join(OUT, `ao-worker-${triple}`);
-  const exe = join(bundle, process.platform === "win32" ? "ao-worker.exe" : "ao-worker");
+  const worker = join(bundle, process.platform === "win32" ? "ao-worker.exe" : "ao-worker");
   let py;
   if (opts.skipBuild) {
-    if (!existsSync(exe)) throw new Error(`no build at ${relative(REPO, bundle)}; run without --skip-build first`);
+    if (!existsSync(worker)) throw new Error(`no build at ${relative(REPO, bundle)}; run without --skip-build first`);
     const name = loadConstraints(opts.constraints === "none" ? undefined : opts.constraints ?? defaultConstraints()).name;
     py = venvPython(join(BUILD, `venv-${name}`));
     if (!existsSync(py)) throw new Error(`build venv ${relative(REPO, dirname(dirname(py)))} is missing; run without --skip-build`);
@@ -309,13 +340,9 @@ function main() {
     for (const l of links) console.log(`  ${l.path} -> ${l.target}`);
   }
   if (opts.smoke) {
-    // The manifest must list exactly what the bundle holds (every package and native library).
-    run(py, ["-I", join(PACKAGING, "manifest.py"), "--bundle", bundle, "--out", join(bundle, "sidecar-manifest.json"), "--check"]);
-    run(py, ["-I", join(PACKAGING, "smoke_test.py"), "--worker", exe, "--report", join(OUT, `ao-worker-${triple}.smoke.json`),
-      ...(opts.noModelDownload ? ["--no-model-download"] : []),
-      ...(opts.allowMissing.length ? ["--allow-missing", opts.allowMissing.join(",")] : [])]);
+    for (const [exe, args] of smokeSteps({ py, bundle, exe: worker, triple, opts })) run(exe, args);
   }
-  console.log(`\nworker: ${relative(REPO, exe)}  (AO_WORKER_BIN=${exe})`);
+  console.log(`\nworker: ${relative(REPO, worker)}  (AO_WORKER_BIN=${worker})`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

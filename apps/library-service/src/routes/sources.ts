@@ -287,6 +287,24 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     return record(await s.repo.recheckSource(projectId, sid));
   });
 
+  // FR-846 B: "Hide from this list" on a destroyed file's line, and "List again" for every hidden one of the source.
+  // Each is one governed change of the source's record (the record is never deleted); the answer is the record.
+  app.post("/projects/:id/sources/:sid/assets/:aid/hide-row", async (req): Promise<SourceFile & SourceRecordExtras> => {
+    const s = state.requireWritable();
+    const projectId = projectParam(ctx, req);
+    const { sid = "", aid = "" } = paramsOf(req);
+    await sourceOf(ctx, projectId, sid);
+    return record(await s.repo.hideAssetRow(projectId, sid, aid));
+  });
+
+  app.post("/projects/:id/sources/:sid/show-rows", async (req): Promise<SourceFile & SourceRecordExtras> => {
+    const s = state.requireWritable();
+    const projectId = projectParam(ctx, req);
+    const sid = paramsOf(req).sid ?? "";
+    await sourceOf(ctx, projectId, sid);
+    return record(await s.repo.showAssetRows(projectId, sid));
+  });
+
   /**
    * FR-717: the project rechecks running now (by job id), with their progress as of their last event. An entry lives
    * from the start until the job's last event, or until the job ends without one (the library closed). A job stopped
