@@ -328,6 +328,16 @@ describe("FR-828 point 4: the job process launcher", () => {
     expect(lines.filter((l) => l.startsWith("y"))).toEqual(["y".repeat(100)]);
   });
 
+  it("F7 (the launcher alone): a frame past the bound is given as malformed and the launcher itself kills the process (nobody else does here)", async () => {
+    const launcher = standinLauncher("long-frame", undefined, { frameMaxBytes: 1_024 });
+    const p = launcher.start(request(), { tmpDir: join(scratch, "job", "tmp") });
+    // The stand-in holds after its unfinished frame, and no engine reads a verdict here: only the launcher's own kill ends it.
+    const exit = await within(p.exited, 5_000);
+    expect(exit).not.toBe("late");
+    expect(exit).toMatchObject({ signal: "SIGKILL" });
+    expect(await within(frames(p), 5_000)).toEqual([{ event: "accepted", pid: p.pid }, { event: "malformed" }]);
+  });
+
   it("F11: the stand-in, as the helper: a request line it cannot read gets ONE refused frame and exit code 2", async () => {
     const child = spawn(process.execPath, [STANDIN, "ok"], { stdio: ["pipe", "pipe", "ignore"] });
     started.push(child);
