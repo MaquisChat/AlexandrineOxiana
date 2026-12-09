@@ -4216,4 +4216,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) **Independent findings:** three stalls were reproduced by assertion: close and permanent deletion during the claimed swap's unlock drain, and the unchanged G4 schedule after the bounded discard timeout. Five independent mutants were caught. The 41-test suite was green after restoring each mutant. The known locked-backup fixture fails identically on original 6f7b3a6 because cloud storage is unclassified.
 (3) **Ruling for the fresh fixer:** make the unlock drain abortable before claiming the swap; recheck that the loader set is empty and claim in the same turn. Ordinary writes are not gated during the drain. For a specific destruction, release its retry signal at the bounded discard timeout or in the normal transaction `finally`; count all actual writes and preserve old behavior. No acceptance or stage push is recorded; fresh fix is in progress and review remains ahead.
 
-Next ruling R999; next list number FR-899.
+## R999 — FR-893's scoped fix passes focused tests; second look is READY; broader matrix remains under triage (23:32 UTC, 9 December 2026)
+
+(1) **Fix candidate:** 26714875 resolves the three stalls from R998. The fixer report is saved as `docs/review/final-review/task-FR893-fix-report.md`; the documented bytes were committed as 26714875 for review. The second-look report is `docs/review/final-review/task-FR893-second-look.md` and says READY.
+(2) **Evidence:** fixer runs passed 47 focused tests, 14 in `destroyed-text-files`, and 10 in `destroyed-text-overtaken`; eight mutants were caught and library typecheck passed. The second look reports 74 tests total and catches three independent mutants. The coordinator reran 47 + 14 + 10 and two mutations (timeout handoff and lease recheck); each had its expected result.
+(3) Same-handle direct concurrent API calls remain unverified outside the app's serialized path. The neighbor matrix is still running and encountered overlay storage restrictions in backup and moves; the backup failure is confirmed on baseline, and service baseline comparison is underway.
+(4) The candidate is saved as `held/fr-893-index-swap` at 26714875. GitHub CI #436 is running the standard suite to cover the checks blocked by storage on this machine. FR-893 remains separate from build 30 and awaits the verification results. [CI #436](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48431481691)
+
+Next ruling R1000; next list number FR-899.

@@ -1,0 +1,11 @@
+# FR-893 second independent review
+
+READY for integration on the FR-893 scope at 26714875feb3102ac18266ba7d41f491abe1ab3d. No blocking or minor finding on this revision. No new UI strings or platform claims.
+
+All three previously blocked schedules completed. The independent close and real permanent destruction probes hold an admitted loader on the old connection until after the respective operation finishes. The unchanged G4 case passed with its original bounded wait and wrapper held until the next walk. The independent two-source destruction probe also held its wrapper after its first underlying write until the second pass. It registered a separate pending destruction notification on the same pass: that notification independently settled before the retry. Source two wrote during the retry, a deliberate counted write during the third pass left dirty true and needsRebuild stale, and a subsequent clean rebuild cleared the mark. That probe uses one real mutation and one separately registered notification. It does not claim two mutations executed simultaneously on the repository's write queue.
+
+Rebuild now checks the signal and rechecks the loader set in index/rebuild.ts:426–429. Gate claim and close then share a synchronous turn. Ordinary writes remain admitted during loader drain. In repo/destroy.ts:171, only that destruction's timeout releases its own retry notification early; the normal finalizer at line 238 also releases it after failure or completion.
+
+Independent planted faults, each restored exactly before the next run: skipping the loader-set recheck failed the old-connection witness; removing the post-resolution abort check claimed the swap once when zero claims were expected; unconditional early retry release failed the normal completed-discard assertion (true versus false). All three failed by assertion.
+
+Unmodified final runs: 3/3 independent probes, 47/47 focused tests, 14/14 destroyed-text-files including G4, and 10/10 destroyed-text-overtaken. Logs and probe source have prefix FR893b-independent-final- in scratch. The earlier same-handle direct-API concurrent rebuild limitation remains outside the service's supported workflow, and this review omits the baseline-matched locked-backup storage case. No whole suite or wider matrix claimed. The review worktree is clean. All commands ended.
