@@ -1302,3 +1302,126 @@ describe("FR-828 Part 0 (M-2): the lock's listener is armed on the project's CUR
     expect(unhandled).toEqual([]);
   });
 });
+
+describe("FR-828 Part 0 (M-3): a try whose folder in place the lock took ends quietly, but only when the folder is really gone from its place", () => {
+  /** The overwrite of the first file it is asked about is refused every time (by the try and by the lock's guarded open). */
+  function refuseFirstAlways(): () => string | undefined {
+    let first: string | undefined;
+    shredSeams.failFor = (path) => {
+      first ??= path;
+      return path === first;
+    };
+    return () => first;
+  }
+  async function inPlace(files: string[]) {
+    const w = await workFolder(files);
+    hooks.renameFails = (from) => from === w.place;
+    return w;
+  }
+
+  it("(i) the lock lands while the first try has a file OPEN: the try resolves, nothing plain is named when lockProject returns, the place is the empty file, and the held descriptors read zeros after the settle", async () => {
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await inPlace(["a.txt", "b.txt"]);
+    const fds = ["a.txt", "b.txt"].map((f) => readFd(join(place, f)));
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const held = gate();
+    const reached = gate();
+    hooks.open = async (q) => {
+      if (q !== join(place, "b.txt")) return;
+      hooks.open = undefined;
+      reached.open();
+      await held.wait();
+    };
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await reached.wait();
+    const locking = kit.repo.lockProject(p.id);
+    const plainAtLock = plainUnderTmpSync();
+    await locking;
+    held.open();
+    expect(plainAtLock).toEqual([]);
+    expect(await ending).toBe("resolved");
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(fds.map(zeros)).toEqual([true, true]);
+    expect(isEmptyFile(place)).toBe(true);
+    expect(heldTemp.has(basename(place))).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("(ii) an earlier file of the try failed and the lock cannot hold that file either: the try resolves, and the lock's log line counts 1 file deleted without overwriting", async () => {
+    const lines: string[] = [];
+    lockOverwriteSeams.log = (l) => void lines.push(l);
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const refused = refuseFirstAlways();
+    const { id, place, input } = await inPlace(["a.txt", "b.txt"]);
+    const fds = new Map(["a.txt", "b.txt"].map((f) => [join(place, f), readFd(join(place, f))]));
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    // Held at its check of the folder before the second child: the first child's overwrite has failed by then.
+    const hold = holdFolderCheck(id, 3, place);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    await kit.repo.lockProject(p.id);
+    hold.release();
+    expect(await ending).toBe("resolved");
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(lines).toEqual(["A lock deleted 1 working files of a job without overwriting them, and 0 overwrites of working files failed (FR-828)."]);
+    // The refused file was only deleted; the other was held and zeroed.
+    expect([...fds].map(([path, fd]) => [path === refused(), zeros(fd)])).toEqual(expect.arrayContaining([[true, false], [false, true]]));
+    expect(isEmptyFile(place)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("(iii) the lock's own removal FAILS (the folder stays at its place) and the try then fails: the failure reaches the owner (which ends at the lock and holds the folder again) and the try rejects", async () => {
+    lockOverwriteSeams.log = () => {};
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstAlways();
+    const { id, place, input } = await inPlace(["a.txt", "b.txt"]);
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const holds: string[] = [];
+    lockOverwriteSeams.onHold = (q) => void holds.push(q);
+    let failed = false;
+    hooks.rmSyncFails = (q) => {
+      if (q !== place || failed) return false;
+      failed = true;
+      return true;
+    };
+    const hold = holdFolderCheck(id, 3, place);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    await kit.repo.lockProject(p.id);
+    expect(failed).toBe(true);
+    expect(isFolder(place)).toBe(true);
+    hold.release();
+    const out = await ending;
+    expect(out).toBeInstanceOf(Error);
+    expect((out as Error).message).toBe("simulated overwrite failure");
+    await endDestruction(d, false, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(holds).toEqual([place, place]);
+    expect(isEmptyFile(place)).toBe(true);
+    expect(heldTemp.has(basename(place))).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(unhandled).toEqual([]);
+  });
+});

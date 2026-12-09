@@ -21,7 +21,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { NotTheCheckedFile, folderStill, openForOverwrite, overwriteThrough, removeHeldFolder, shredPath, type FileId } from "./fs/shred.js";
+import { folderStill, openForOverwrite, overwriteThrough, removeHeldFolder, shredPath, type FileId } from "./fs/shred.js";
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
@@ -272,9 +272,13 @@ async function shredAside(j: RunningJob): Promise<void> {
     } catch (err) {
       const taken = j.shredding?.taken === true;
       j.shredding = undefined;
-      // A lock took the folder during this try (C.5.2): left in place, the walk meets the lock's empty file where the
-      // folder was. The lock holds and removes what was there; this try ends as at a folder that is gone.
-      if (taken && inPlace && err instanceof NotTheCheckedFile && err.kind === "folder") return done();
+      // A lock took the folder during this try (C.5.2, M-3). In place the try meets the lock's EMPTY FILE, not a missing
+      // name (at a folder check, or at a file's own check after its overwrite: ENOTDIR), and there the walk cannot tell
+      // the take from an earlier failure. So when the folder is really gone from its place (the lock's removal worked),
+      // the try ends quietly whatever the error was: the lock holds, or has counted in its log line, what was left. When
+      // the folder is still at its place (the lock's removal failed), the error goes to the owner and is thrown, as any
+      // failure is. For a set-aside name nothing changes: an earlier failure is thrown, otherwise the try resolves.
+      if (taken && inPlace && !stillAt(aside, id)) return done();
       leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), projectId: j.ended?.projectId ?? j.projectId, ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
       if (!inPlace) finishJob();
       throw err;
@@ -325,8 +329,10 @@ function unwatchAside(j: RunningJob): void {
  * The lock (inside `lockProject`, synchronously): what is set aside, or what the destruction's try is overwriting now,
  * is taken if it is still the folder that was set aside: its files are opened, the names removed, and the files zeroed
  * at the destruction's bound (the job may still write until then: P0-1, one timer). A folder left in place gets its
- * empty file back and its name stays held; a set-aside name is let go (F7). A try in flight then meets a folder that is
- * gone. Never throws.
+ * empty file back and its name stays held; a set-aside name is let go (F7). A try in flight on a set-aside name then
+ * meets a missing name. A try in flight on a folder in place meets the lock's EMPTY FILE, not a missing name, and there
+ * the walk cannot tell the take from an earlier failure: it ends quietly when the folder is really gone from its place,
+ * and goes to the owner when the folder is still there (the removal here failed), as `shredAside` says (M-3). Never throws.
  */
 function asideAtLock(j: RunningJob): void {
   try {
@@ -420,6 +426,19 @@ function idOf(path: string): FileId | undefined {
     return st ? { dev: st.dev, ino: st.ino } : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Whether `lstat` (links not followed) still shows at `path` the folder `id` names. Nothing there, not a directory or
+ * another identity: false. An error of `lstat` other than a missing name: true (the folder is not known to be gone).
+ */
+function stillAt(path: string, id: FileId): boolean {
+  try {
+    const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return st !== undefined && st.isDirectory() && sameId({ dev: st.dev, ino: st.ino }, id);
+  } catch {
+    return true;
   }
 }
 
