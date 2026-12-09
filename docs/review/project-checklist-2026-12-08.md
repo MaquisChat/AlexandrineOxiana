@@ -31,8 +31,8 @@ Signs: ✅ done · 🔄 in work now · ⬜ not started · ⏸ waits for the owne
   - ✅ The transcription helper (stage 1) and "Hide from this list"
   - 🔄 The fix that stops the voice filter's library reporting to Microsoft: the second look found a fault in the build's check tool (not in the app); a second fix round is running. Closed about **2:30 am Wednesday 9 December**.
   - ⬜ **Build request 29** (helper, "Hide from this list", the Microsoft fix): about **8 am Wednesday 9 December**. Then GitHub needs about 25 minutes, and I need the colours from you.
-  - 🔄 Stage 2 (each transcription in its own process): second look done (ready with fixes, nothing critical); a small fix round is running. Closed about **1:30 am Wednesday**.
-  - ⬜ Stages 3 to 5 (the lock waits until a transcription has really stopped; leftover copies erased safely): closed about **midday Thursday 10 December**.
+  - ✅ Stage 2 (each transcription in its own process): closed at 11:02 pm Central on Tuesday 8 December, after my own check of its last small fix round.
+  - 🔄 Stages 3 to 5 (the lock waits until a transcription has really stopped; leftover copies erased safely): stage 3 is being built. All three closed about **midday Thursday 10 December**.
   - ⬜ **Build request 30** (stages 2 to 5, two smaller privacy switches): **Thursday 10 December, evening**. It is held back until a Mac run of build 29 is known green.
   - ⬜ About a dozen small entries left on the review list: **Friday 11 to Saturday 12 December**.
 
