@@ -3,7 +3,7 @@
 // output) without any speech recognition. Its behaviour is the mode named by its first argument. Its control folder is
 // AO_FAKE_SPEECH_CONTROL (passed to a job process like the test fake's): there it writes `standin-<pid>.json` (what it
 // was given: request, argv, cwd, environment), and while it holds it waits for a file `release` there.
-import { appendFileSync, existsSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 const mode = process.argv[2] ?? "ok";
@@ -59,6 +59,7 @@ async function hold() {
   writeFileSync(join(request.output, "partial.txt"), OUT_MARK);
   if (control) writeFileSync(join(control, `held-${process.pid}`), "");
   while (!existsSync(join(control, "release"))) await sleep(10);
+  rmSync(join(request.output, "partial.txt"), { force: true }); // its outputs are its two files only
 }
 
 async function run() {

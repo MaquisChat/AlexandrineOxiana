@@ -14,18 +14,44 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createServer } from "node:http";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Project, SourceFile } from "@ao/core";
+import { PASS, OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
+import { shredSeams } from "./fs/shred.js";
+import { parseJobJournal } from "./job-journal.js";
 import {
   TRANSCRIPTION_SLOTS,
   acquireSlot,
   defaultJobProcessLauncher,
   jobProcessEnv,
+  jobProcessSeams,
   workerArgv,
   type JobProcess,
+  type JobProcessExit,
   type JobProcessLauncher,
   type JobProcessRequest,
+  type OneJobEvent,
 } from "./job-process.js";
+import { ProjectLockedError } from "./repo/errors.js";
+import { decryptBytes, encryptBytes } from "./repo/io.js";
+import { projectDataKey } from "./repo/repo.js";
 import { mediaWorkerSourceDir } from "./resources.js";
+import { destroyRaw } from "./retention.js";
+import { heldTemp } from "./tmp-registry.js";
+import { transcriptionJob } from "./transcription-jobs.js";
+import {
+  JobEndedByDestructionError,
+  JobInterruptedError,
+  LOCK_CANCEL_BOUND_MS,
+  WorkerClient,
+  WorkerJobError,
+  WorkerUnavailableError,
+  publishSeams,
+  runSeams,
+  type JobResult,
+  type WorkerJob,
+} from "./worker-client.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STANDIN = resolve(HERE, "../tests/fixtures/job-process-standin.mjs");
@@ -338,3 +364,697 @@ describe("FR-828 point 4: the job process launcher", () => {
     90_000,
   );
 });
+
+// ---------- the engine: WorkerClient with a job process launcher ----------
+
+/** The recording's bytes (sealed in an encrypted project) and the stand-in's text (a participant's words). */
+const IN_MARK = "FR828-input-audio-Wn3Yc8";
+const OUT_MARK = "FR828-output-words-Rt5Kz1";
+const TEXTS = {
+  "segments.json": JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]),
+  "transcript.vtt": `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`,
+};
+
+let kit: Kit;
+let files: string;
+/** Every request the long-lived worker's stand-in got (a client with a launcher must send it no transcription). */
+let httpRequests: string[];
+let endpoint: { baseUrl: string; token: string };
+
+const release = () => writeFile(join(control, "release"), "");
+const heldBy = (p: JobProcess) => existsSync(join(control, `held-${p.pid}`));
+const workDirs = async () => (await import("node:fs/promises")).readdir(join(kit.lib.root, ".tmp")).then((n) => n.filter((x) => x.startsWith("worker-")).sort(), () => [] as string[]);
+
+async function walk(dir: string, base = ""): Promise<string[]> {
+  const { readdir } = await import("node:fs/promises");
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const rel = base ? `${base}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...(await walk(join(dir, e.name), rel)));
+    else out.push(rel);
+  }
+  return out;
+}
+
+/** Every file under the library's folder holding the recording's bytes or the transcript's words in the clear. */
+async function plainFiles(marks: string[] = [IN_MARK, OUT_MARK]): Promise<string[]> {
+  const found: string[] = [];
+  for (const rel of await walk(kit.lib.root)) {
+    const raw = await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0));
+    if (marks.some((m) => raw.includes(m))) found.push(rel);
+  }
+  return found.sort();
+}
+
+/** Every line of a project's job journal, in order (read with the project unlocked). */
+async function journalLines(pid: string): Promise<Array<{ id: string; status: string; error?: string; kept: boolean; params?: unknown }>> {
+  const folder = kit.repo.getProject(pid).folder;
+  const raw = await readFile(join(kit.lib.root, folder, "jobs", "journal.jsonl"), "utf8").catch(() => "");
+  const key = projectDataKey(kit.repo, pid);
+  return raw
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => {
+      const r = [...parseJobJournal(`${l}\n`, pid, key ? key.key : null).records.values()][0]!;
+      return { id: r.id, status: r.status, ...(r.error ? { error: r.error } : {}), kept: r.job !== undefined, ...(r.job ? { params: r.job.params } : {}) };
+    });
+}
+
+/** An encrypted, unlocked project with one sealed recording in the library's work folder. */
+async function encrypted(name = "E", mark = IN_MARK): Promise<{ p: Project; input: string }> {
+  const p = await makeProject(kit, OPEN_GOV, true, name);
+  const { key, keyId } = projectDataKey(kit.repo, p.id)!;
+  const input = join(files, `${name}-interview.m4a.enc`);
+  await writeFile(input, await encryptBytes(key, keyId, `audio bytes ${mark}`));
+  return { p, input };
+}
+
+/** A plain project with one recording in the library's work folder. */
+async function plain(name = "P"): Promise<{ p: Project; input: string }> {
+  const p = await makeProject(kit, OPEN_GOV, false, name);
+  const input = join(files, `${name}-interview.m4a`);
+  await writeFile(input, `audio bytes ${IN_MARK}`);
+  return { p, input };
+}
+
+let outs = 0;
+/** A transcription job (with a finish step, as the app's) on `input`; `finished` counts its finish steps. */
+function tjob(input: string, isEncrypted: boolean, over: Partial<WorkerJob> = {}): WorkerJob & { finished: JobResult[] } {
+  const finished: JobResult[] = [];
+  return { type: "audio.transcribe", input, inputEncrypted: isEncrypted, output: join(files, `out-${++outs}`, "transcript"), params: {}, finish: async (r) => void finished.push(r), finished, ...over };
+}
+
+function newClient(launcher: JobProcessLauncher | undefined) {
+  const c = new WorkerClient({ repo: kit.repo, worker: endpoint, pollMs: 10, ...(launcher ? { jobProcess: launcher } : {}) });
+  const offers: string[] = [];
+  c.setReoffer((pid) => void offers.push(pid));
+  cleanups.push(() => c.close());
+  return { c, offers };
+}
+
+/** A run's outcome, never rejecting; `settled` tells whether it has. */
+function track<T>(p: Promise<T>) {
+  const t = { settled: false, value: undefined as T | unknown, run: undefined as unknown as Promise<T | unknown> };
+  t.run = p.then(
+    (v) => v,
+    (e: unknown) => e,
+  ).finally(() => {
+    t.settled = true;
+  });
+  t.run.then((v) => (t.value = v));
+  return t;
+}
+
+interface FakeProc extends JobProcess {
+  kills: number;
+  request: JobProcessRequest;
+  /** Whether the project was locked when `start` was called. */
+  startedLocked: boolean;
+  push(e: OneJobEvent): void;
+  /** `eof` false: its standard output stays open (something else holds the pipe). */
+  exit(e?: Partial<JobProcessExit>, opts?: { eof?: boolean }): void;
+}
+
+/**
+ * A launcher whose processes the test drives: frames pushed by hand; `exited` resolves when the test says (`exit`), or
+ * `exitAfterKillMs` after a kill (never, when undefined: a process the kernel does not let go).
+ */
+function fakeLauncher(opts: { exitAfterKillMs?: number; lockedNow?: () => boolean } = {}) {
+  const procs: FakeProc[] = [];
+  let pid = 4_000_000;
+  const launcher: JobProcessLauncher & { procs: FakeProc[] } = {
+    procs,
+    start(request) {
+      const queue: Array<OneJobEvent | "eof"> = [];
+      const waiting: Array<(e: OneJobEvent | "eof") => void> = [];
+      const push = (e: OneJobEvent | "eof") => {
+        const w = waiting.shift();
+        if (w) w(e);
+        else queue.push(e);
+      };
+      let resolveExit!: (e: JobProcessExit) => void;
+      let gone = false;
+      const exited = new Promise<JobProcessExit>((r) => (resolveExit = r));
+      const proc: FakeProc = {
+        pid: ++pid,
+        kills: 0,
+        request,
+        startedLocked: opts.lockedNow?.() ?? false,
+        exited,
+        next: () => (queue.length ? Promise.resolve(queue.shift()!) : new Promise((r) => waiting.push(r))),
+        push: (e) => push(e),
+        exit: (e = {}, o = {}) => {
+          if (gone) return;
+          gone = true;
+          if (o.eof !== false) push("eof");
+          resolveExit({ code: null, signal: "SIGKILL", startFailed: false, ...e });
+        },
+        kill: () => {
+          proc.kills++;
+          if (opts.exitAfterKillMs !== undefined) setTimeout(() => proc.exit(), opts.exitAfterKillMs);
+        },
+      };
+      procs.push(proc);
+      return proc;
+    },
+  };
+  return launcher;
+}
+
+/** The stand-in program's launcher, counting the processes alive at once. */
+function liveLauncher(mode: string) {
+  const l = standinLauncher(mode);
+  let live = 0;
+  let most = 0;
+  const wrapped = {
+    procs: l.procs,
+    most: () => most,
+    start(request: JobProcessRequest, o: { tmpDir: string }) {
+      const p = l.start(request, o);
+      live++;
+      most = Math.max(most, live);
+      void p.exited.then(() => live--);
+      return p;
+    },
+  };
+  return wrapped;
+}
+
+describe("FR-828 point 4: the engine runs each transcription in its own process and ends it", () => {
+  beforeEach(async () => {
+    kit = await makeKit("ao-fr828-engine-");
+    files = join(kit.lib.root, ".tmp", "test-files");
+    await mkdir(files, { recursive: true });
+    httpRequests = [];
+    const server = createServer((req, res) => {
+      httpRequests.push(`${req.method} ${req.url}`);
+      req.resume();
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "INTERNAL", message: "no" } }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    endpoint = { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "t" };
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          server.closeAllConnections();
+          server.close(() => r());
+        }),
+    );
+  });
+  afterEach(async () => {
+    jobProcessSeams.beforeSpawn = undefined;
+    jobProcessSeams.afterSpawn = undefined;
+    runSeams.beforeEnd = undefined;
+    shredSeams.failFor = undefined;
+    publishSeams.afterFile = undefined;
+    await release().catch(() => {});
+    for (const c of cleanups.splice(0)) await c();
+    for (const p of started.splice(0)) if (alive(p.pid)) process.kill(p.pid!, "SIGKILL");
+    await kit.close();
+  });
+
+  it("K1: a lock kills the job's process and its end is awaited: the process is gone, nothing plain, cancelled-locked with its job kept, the name free", async () => {
+    const { p, input } = await encrypted();
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const job = tjob(input, true);
+    const t = track(c.submit(p.id, job));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    const proc = launcher.procs[0]!;
+    expect(alive(proc.pid)).toBe(true);
+    expect(await plainFiles()).toEqual(expect.arrayContaining([expect.stringMatching(/^\.tmp\/worker-[^/]+\/in\//), expect.stringMatching(/^\.tmp\/worker-[^/]+\/out\/partial\.txt$/)]));
+
+    const t0 = Date.now();
+    void kit.repo.lockProject(p.id);
+    await c.processesEnded(p.id, t0 + LOCK_CANCEL_BOUND_MS);
+    expect(alive(proc.pid)).toBe(false);
+    expect(await plainFiles()).toEqual([]);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(job.finished).toEqual([]);
+    expect(heldTemp.has((await workDirs())[0] ?? "none")).toBe(false);
+    expect(await workDirs()).toEqual([]);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect((await journalLines(p.id)).map((l) => [l.status, l.error, l.kept])).toEqual([
+      ["queued", undefined, true],
+      ["running", undefined, true],
+      ["cancelled", "PROJECT_LOCKED", true],
+    ]);
+    expect(httpRequests).toEqual([]);
+  });
+
+  it("K1b: the kill is sent inside lockProject (before it returns)", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher({ exitAfterKillMs: 0 });
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    launcher.procs[0]!.push({ event: "accepted" });
+    void kit.repo.lockProject(p.id);
+    expect(launcher.procs[0]!.kills).toBe(1);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+  });
+
+  it("K2: processesEnded waits for the exit, not the kill (the exit comes 300 ms after the kill)", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    const t0 = Date.now();
+    void kit.repo.lockProject(p.id);
+    let exitedAt = 0;
+    void launcher.procs[0]!.exited.then(() => (exitedAt = Date.now()));
+    await c.processesEnded(p.id, t0 + LOCK_CANCEL_BOUND_MS);
+    expect(exitedAt).toBeGreaterThan(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(290);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+  });
+
+  it("K4: a process that does not exit within the bound: processesEnded and the job end at the bound; the name stays held; at the late exit the name is freed and the jobs are offered again, once", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c, offers } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    const t0 = Date.now();
+    void kit.repo.lockProject(p.id);
+    await c.processesEnded(p.id, t0 + LOCK_CANCEL_BOUND_MS);
+    const took = Date.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    const [dir] = await workDirs();
+    expect(dir).toBeDefined();
+    expect(heldTemp.has(dir!)).toBe(true);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect(offers).toEqual([]);
+    launcher.procs[0]!.exit();
+    await until(() => !heldTemp.has(dir!));
+    expect(await workDirs()).toEqual([]);
+    await until(() => offers.length > 0);
+    await c.close(); // nothing more is offered
+    expect(offers).toEqual([p.id]);
+  });
+
+  it("K5: lock and unlock at once: the job runs again at that unlock, once (one claim, one finish, one done, one stored transcript; started twice)", async () => {
+    const { p, input } = await encrypted();
+    const launcher = standinLauncher("hold");
+    const c = new WorkerClient({ repo: kit.repo, worker: endpoint, pollMs: 10, jobProcess: launcher });
+    cleanups.push(() => c.close());
+    const finishes: JobResult[] = [];
+    const prepare = () => ({ finish: async (r: JobResult) => void finishes.push(r) });
+    const offers: Array<Promise<unknown>> = [];
+    c.setReoffer((pid) => void offers.push(c.resumePending(pid, { prepare })));
+    const job = tjob(input, true, { id: (await import("node:crypto")).randomUUID() });
+    const t = track(c.submit(p.id, job));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    void kit.repo.lockProject(p.id);
+    await kit.repo.unlockProject(p.id, PASS);
+    offers.push(c.resumePending(p.id, { prepare })); // the unlock's own offer (the app's afterUnlock)
+    await release();
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await until(() => finishes.length > 0 && launcher.procs.length === 2);
+    for (let n = 0; n !== offers.length; ) {
+      n = offers.length;
+      await Promise.all(offers);
+    }
+    await c.settledFor(p.id, Date.now() + 5_000);
+    expect(launcher.procs).toHaveLength(2);
+    expect(finishes).toHaveLength(1);
+    expect(job.finished).toEqual([]);
+    expect((await journalLines(p.id)).map((l) => l.status)).toEqual(["queued", "running", "cancelled", "queued", "running", "done"]);
+    const stored = finishes[0]!.files.map((f) => f.slice(f.lastIndexOf("/") + 1)).sort();
+    expect(stored).toEqual(["segments.json", "transcript.vtt"]);
+    const { key } = projectDataKey(kit.repo, p.id)!;
+    expect(Buffer.from(await decryptBytes(() => key, await readFile(finishes[0]!.files.find((f) => f.endsWith(".vtt"))!))).toString("utf8")).toBe(TEXTS["transcript.vtt"]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("K6: a lock during the spawn (just after it): killed; never running; cancelled-locked, kept", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher({ exitAfterKillMs: 0 });
+    const { c } = newClient(launcher);
+    jobProcessSeams.afterSpawn = async () => {
+      launcher.procs[0]!.push({ event: "accepted" });
+      void kit.repo.lockProject(p.id);
+    };
+    expect(await c.submit(p.id, tjob(input, true)).catch((e: unknown) => e)).toBeInstanceOf(ProjectLockedError);
+    expect(launcher.procs).toHaveLength(1);
+    expect(launcher.procs[0]!.kills).toBe(1);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect((await journalLines(p.id)).map((l) => [l.status, l.error, l.kept])).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "PROJECT_LOCKED", true],
+    ]);
+  });
+
+  it("K7: a lock just before the spawn starts nothing; cancelled-locked, kept", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher({ exitAfterKillMs: 0 });
+    const { c } = newClient(launcher);
+    jobProcessSeams.beforeSpawn = async () => void kit.repo.lockProject(p.id);
+    expect(await c.submit(p.id, tjob(input, true)).catch((e: unknown) => e)).toBeInstanceOf(ProjectLockedError);
+    expect(launcher.procs).toHaveLength(0);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect((await journalLines(p.id)).map((l) => [l.status, l.error, l.kept])).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "PROJECT_LOCKED", true],
+    ]);
+  });
+
+  it("K7b: a lock at any microtask around the spawn: a process is never started on a locked project, and every one started is killed", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher({ exitAfterKillMs: 0, lockedNow: () => !kit.repo.isUnlocked(p.id) });
+    const { c } = newClient(launcher);
+    for (let n = 0; n < 12; n++) {
+      jobProcessSeams.beforeSpawn = async () => {
+        let q: Promise<unknown> = Promise.resolve();
+        for (let i = 0; i < n; i++) q = q.then(() => undefined);
+        void q.then(() => kit.repo.lockProject(p.id));
+      };
+      expect(await c.submit(p.id, tjob(input, true)).catch((e: unknown) => e), `lock after ${n} microtasks`).toBeInstanceOf(ProjectLockedError);
+      await kit.repo.unlockProject(p.id, PASS);
+    }
+    expect(launcher.procs.filter((x) => x.startedLocked)).toEqual([]);
+    expect(launcher.procs.every((x) => x.kills === 1)).toBe(true);
+    // The sweep reached both sides of the spawn.
+    expect(launcher.procs.length).toBeGreaterThan(0);
+    expect(launcher.procs.length).toBeLessThan(12);
+  });
+
+  it("K8: a lock while waiting for the slot: the wait ends at the lock, nothing is ever started for it; cancelled-locked, kept", async () => {
+    const a = await plain("A");
+    const e = await encrypted("E");
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const first = track(c.submit(a.p.id, tjob(a.input, false)));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    const waiting = track(c.submit(e.p.id, tjob(e.input, true)));
+    // Waiting for the slot: its input decrypted, its process's temporary folder made (the last step before the wait).
+    await until(async () => (await workDirs()).filter((d) => existsSync(join(kit.lib.root, ".tmp", d, "tmp"))).length === 2);
+    void kit.repo.lockProject(e.p.id);
+    // Its wait ends at the lock, while the first still holds the slot.
+    await until(() => waiting.settled, 5_000).catch(() => {});
+    expect(waiting.settled).toBe(true);
+    expect(waiting.value).toBeInstanceOf(ProjectLockedError);
+    expect(first.settled).toBe(false);
+    await release();
+    expect(((await first.run) as JobResult).files).toHaveLength(2);
+    expect(launcher.procs).toHaveLength(1);
+    await kit.repo.unlockProject(e.p.id, PASS);
+    expect((await journalLines(e.p.id)).map((l) => [l.status, l.error, l.kept])).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "PROJECT_LOCKED", true],
+    ]);
+  });
+
+  it("K9: the person's cancel kills the process and records cancelled; its folder gone; the process dead when submit rejects", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const t = track(c.submit(p.id, tjob(input, false, { signal: ac.signal })));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    ac.abort();
+    const err = await Promise.race([t.run, new Promise((r) => setTimeout(() => r("late"), 5_000))]);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(await workDirs()).toEqual([]);
+    expect((await journalLines(p.id)).map((l) => [l.status, l.error])).toEqual([
+      ["queued", undefined],
+      ["running", undefined],
+      ["cancelled", "CANCELLED"],
+    ]);
+  });
+
+  it("K10: a destruction of the recording overwrites the job's folder only after its process has exited; certificate written; the job ended for good", async () => {
+    const p = await makeProject(kit, DESTROY_GOV);
+    const sf = await recording(p);
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const id = (await import("node:crypto")).randomUUID();
+    const t = track(c.submit(p.id, await transcriptionJob(kit.repo, p.id, sf.source.id, {}, { id })));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    const proc = launcher.procs[0]!;
+    const aliveAtShred: boolean[] = [];
+    shredSeams.failFor = (path) => {
+      if (path.includes(`worker-${id}-`)) aliveAtShred.push(alive(proc.pid));
+      return false;
+    };
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+    expect(aliveAtShred.length).toBeGreaterThan(0);
+    expect(aliveAtShred.every((a) => !a)).toBe(true);
+    expect(await within(t.run, 5_000)).toBeInstanceOf(JobEndedByDestructionError);
+    expect(existsSync(r.certificatePath)).toBe(true);
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "cancelled", kept: false });
+    expect(await plainFiles([OUT_MARK])).toEqual([]);
+  });
+
+  it("K11: close ends every job process before it resolves; the jobs stay pending; a job waiting for the slot never starts", async () => {
+    const a = await plain("A");
+    const b = await plain("B");
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const first = track(c.submit(a.p.id, tjob(a.input, false)));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    const second = track(c.submit(b.p.id, tjob(b.input, false)));
+    await until(async () => (await journalLines(b.p.id)).length === 1);
+    await c.close();
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(await first.run).toBeInstanceOf(WorkerUnavailableError);
+    expect(await second.run).toBeInstanceOf(WorkerUnavailableError);
+    expect(launcher.procs).toHaveLength(1);
+    expect((await journalLines(a.p.id)).map((l) => l.status)).toEqual(["queued", "running"]);
+    expect((await journalLines(b.p.id)).map((l) => l.status)).toEqual(["queued"]);
+  });
+
+  it("K13: an encrypted project's texts travel on the pipe: nothing plain under the library at any step; stored sealed; returnText sent, never recorded", async () => {
+    const { p, input } = await encrypted();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    const seen: string[][] = [];
+    publishSeams.afterFile = async () => void seen.push(await plainFiles());
+    const r = (await c.submit(p.id, tjob(input, true))) as JobResult;
+    expect(r.encrypted).toBe(true);
+    expect(seen.length).toBe(2);
+    expect(seen.flat().filter((f) => !/^\.tmp\/worker-[^/]+\/in\//.test(f))).toEqual([]);
+    const { key } = projectDataKey(kit.repo, p.id)!;
+    for (const f of r.files) expect(Buffer.from(await decryptBytes(() => key, await readFile(f))).toString("utf8")).toBe(TEXTS[f.slice(f.lastIndexOf("/") + 1) as keyof typeof TEXTS]);
+    expect(report(launcher.procs[0]!.pid!).request.params).toEqual({ returnText: true });
+    expect((await journalLines(p.id)).map((l) => l.params)).toEqual([{}, {}, undefined]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  for (const mode of ["done-exit-1", "done-twice", "not-json", "no-result", "bad-texts"]) {
+    it(`K14: a result is used only after a clean exit with exactly one done frame (${mode}): FAILED, nothing stored`, async () => {
+      const { p, input } = await encrypted();
+      const launcher = standinLauncher(mode);
+      const { c } = newClient(launcher);
+      const job = tjob(input, true);
+      const err = await c.submit(p.id, job).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorkerJobError);
+      expect((err as WorkerJobError).code).toBe("FAILED");
+      expect(job.finished).toEqual([]);
+      expect(await walk(dirname(job.output))).toEqual([]);
+      expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "FAILED" });
+      expect(await plainFiles()).toEqual([]);
+    });
+  }
+
+  it("K14c: a result is used only once the process's output has ended (a pipe still held open after the exit: FAILED)", async () => {
+    const { p, input } = await plain();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    const t = track(c.submit(p.id, job));
+    await until(() => launcher.procs.length === 1);
+    const proc = launcher.procs[0]!;
+    proc.push({ event: "accepted" });
+    proc.push({ event: "done", result: { output: proc.request.output, meta: {} } });
+    proc.exit({ code: 0, signal: null }, { eof: false });
+    const err = await t.run;
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(job.finished).toEqual([]);
+  });
+
+  it("K14b: a failed frame is the job's error (its code recorded)", async () => {
+    const { p, input } = await plain();
+    const { c } = newClient(standinLauncher("failed"));
+    const err = await c.submit(p.id, tjob(input, false)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("TOOL_NOT_INSTALLED");
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "TOOL_NOT_INSTALLED" });
+  });
+
+  it("K15: a process ended by someone else fails, it is not left pending; a later resumePending runs nothing", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("self-kill");
+    const { c } = newClient(launcher);
+    const err = await c.submit(p.id, tjob(input, false)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "FAILED" });
+    expect(await c.resumePending(p.id)).toEqual([]);
+    expect(launcher.procs).toHaveLength(1);
+  });
+
+  it("K16: progress reaches onProgress once per change", async () => {
+    const { p, input } = await plain();
+    const { c } = newClient(standinLauncher("progress"));
+    const seen: number[] = [];
+    await c.submit(p.id, tjob(input, false, { onProgress: (v) => seen.push(v) }));
+    expect(seen).toEqual([0.1, 0.25, 0.6]);
+  });
+
+  it("K17: a lock kills only its own project's processes; processesEnded and settledFor wait only for their own project", async () => {
+    const a = await encrypted("A", IN_MARK);
+    const b = await encrypted("B", "FR828-other-audio-Mm4Tq2");
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const ta = track(c.submit(a.p.id, tjob(a.input, true)));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    const tb = track(c.submit(b.p.id, tjob(b.input, true)));
+    await until(async () => (await journalLines(b.p.id)).length === 1);
+    const t0 = Date.now();
+    void kit.repo.lockProject(b.p.id);
+    await c.processesEnded(b.p.id, t0 + LOCK_CANCEL_BOUND_MS);
+    await c.settledFor(b.p.id, t0 + LOCK_CANCEL_BOUND_MS);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS - 500);
+    expect(tb.settled).toBe(true);
+    expect(alive(launcher.procs[0]!.pid)).toBe(true);
+    expect(ta.settled).toBe(false);
+    // And the other way round: A's own wait waits for A's process (it is held: the bound ends it).
+    const t1 = Date.now();
+    await c.processesEnded(a.p.id, t1 + 300);
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(290);
+    await release();
+    expect(((await ta.run) as JobResult).files).toHaveLength(2);
+  });
+
+  it("K18: at most TRANSCRIPTION_SLOTS (one) processes at once; the second runs once the first has ended", async () => {
+    const a = await plain("A");
+    const b = await plain("B");
+    const launcher = liveLauncher("hold");
+    const { c } = newClient(launcher);
+    const ta = track(c.submit(a.p.id, tjob(a.input, false)));
+    const tb = track(c.submit(b.p.id, tjob(b.input, false)));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    await until(async () => (await journalLines(a.p.id)).length + (await journalLines(b.p.id)).length === 3); // queued twice, running once
+    expect(launcher.procs).toHaveLength(1);
+    await release();
+    expect(((await ta.run) as JobResult).files).toHaveLength(2);
+    expect(((await tb.run) as JobResult).files).toHaveLength(2);
+    expect(launcher.procs).toHaveLength(2);
+    expect(launcher.most()).toBe(TRANSCRIPTION_SLOTS);
+  });
+
+  it("K19: a plain project's transcription also runs in its own process and publishes from out/", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    const r = (await c.submit(p.id, job)) as JobResult;
+    expect(r.encrypted).toBe(false);
+    expect(launcher.procs).toHaveLength(1);
+    expect(report(launcher.procs[0]!.pid!).request.params).toEqual({});
+    expect(r.files.map((f) => f.slice(f.lastIndexOf("/") + 1)).sort()).toEqual(["segments.json", "transcript.vtt"]);
+    expect(await readFile(r.files.find((f) => f.endsWith(".vtt"))!, "utf8")).toBe(TEXTS["transcript.vtt"]);
+    expect(job.finished).toHaveLength(1);
+    expect(await workDirs()).toEqual([]);
+    expect(httpRequests).toEqual([]);
+  });
+
+  it("K23: a process that cannot be started ends the job within 1 s (WorkerUnavailableError); the job stays pending; the name free; processesEnded resolves at once", async () => {
+    const { p, input } = await plain();
+    const launcher = defaultJobProcessLauncher({ command: [join(scratch, "no-such-program")] });
+    const { c } = newClient(launcher);
+    const t0 = Date.now();
+    const t = track(c.submit(p.id, tjob(input, false)));
+    const err = await Promise.race([t.run, new Promise((r) => setTimeout(() => r("late"), 1_000))]);
+    expect(err).toBeInstanceOf(WorkerUnavailableError);
+    expect(Date.now() - t0).toBeLessThan(1_100);
+    expect((await journalLines(p.id)).map((l) => l.status)).toEqual(["queued"]);
+    expect(await workDirs()).toEqual([]);
+    const t1 = Date.now();
+    await c.processesEnded(p.id, t1 + LOCK_CANCEL_BOUND_MS);
+    expect(Date.now() - t1).toBeLessThan(100);
+  });
+
+  it("K24: a chatty standard error does not block: the transcript is stored", async () => {
+    const { p, input } = await plain();
+    const { c } = newClient(standinLauncher("chatty"));
+    const t = track(c.submit(p.id, tjob(input, false)));
+    const r = await Promise.race([t.run, new Promise((res) => setTimeout(() => res("late"), 10_000))]);
+    expect((r as JobResult).files).toHaveLength(2);
+  });
+
+  it("K25: settledFor waits for the run's finally: when it resolves the journal's last line is written and no key copy is held", async () => {
+    const { p, input } = await encrypted();
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    let finallyDone = 0;
+    runSeams.beforeEnd = async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      finallyDone = Date.now();
+    };
+    const t0 = Date.now();
+    void kit.repo.lockProject(p.id);
+    await c.settledFor(p.id, t0 + LOCK_CANCEL_BOUND_MS);
+    expect(finallyDone).toBeGreaterThan(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(290);
+    expect(c.heldKeys).toBe(0);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "cancelled", error: "PROJECT_LOCKED" });
+  });
+
+  it("an interrupt (the library's close) kills the process and leaves the job pending", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const t = track(c.submit(p.id, tjob(input, false, { signal: ac.signal })));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    ac.abort(new JobInterruptedError());
+    expect(await t.run).toBeInstanceOf(JobInterruptedError);
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect((await journalLines(p.id)).map((l) => l.status)).toEqual(["queued", "running"]);
+  });
+
+  it("a client without a launcher keeps the worker's HTTP path (the old path stays for its tests)", async () => {
+    const { p, input } = await plain();
+    const { c } = newClient(undefined);
+    await c.submit(p.id, tjob(input, false)).catch(() => undefined);
+    expect(httpRequests[0]).toBe("POST /jobs");
+  });
+});
+
+const DESTROY_GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-12-01
+captureMethods: [manual_upload]
+`;
+
+async function recording(p: Project): Promise<SourceFile> {
+  const files = [{ path: await scratchFile(kit, "interview.mp3", `RAW interview audio bytes ${IN_MARK}`), role: "original" as const, handling: "copy" as const }];
+  return addSource(kit, p, { type: "interview", title: "Interview one", identifiable: true, files });
+}

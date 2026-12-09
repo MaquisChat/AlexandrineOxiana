@@ -25,6 +25,11 @@
  *      is encrypted or the decision requires it); the temp folder is removed in `finally`.
  *      FR-825 point 4: an encrypted project's transcription asks the worker for its two texts in the
  *      job's result instead of files, and they are written sealed from memory (never plain on disk).
+ *
+ * FR-828 point 4: given a job process launcher (`jobProcess`, as the app's service and command line give), a client runs
+ * each transcription in a process of its own (job-process.ts) instead of the worker's HTTP path: the process is killed
+ * (SIGKILL) inside `lockProject` at its project's lock, at the caller's cancel, at a destruction of its recording and at
+ * the client's close, and its exit is awaited (a lock's only up to LOCK_CANCEL_BOUND_MS). One at a time.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -49,7 +54,7 @@ import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHa
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes } from "./repo/io.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
-import { devWorkerPython, workerArgv } from "./job-process.js";
+import { acquireSlot, devWorkerPython, jobProcessSeams, workerArgv, type JobProcess, type JobProcessLauncher, type JobProcessRequest } from "./job-process.js";
 
 export type { JobAbout, JobInputAsset, JobRecord, WorkerJobType } from "./job-journal.js";
 
@@ -251,6 +256,37 @@ export interface WorkerClientOptions {
   index?: { readonly db: IndexDb };
   /** Poll interval (default 500 ms). */
   pollMs?: number;
+  /**
+   * FR-828 point 4: runs each transcription in a process of its own (the app's service and command line give
+   * `defaultJobProcessLauncher()`); without it a transcription goes to the worker's HTTP path, as before.
+   */
+  jobProcess?: JobProcessLauncher;
+}
+
+/** FR-828 point 4: the job types run in a process of their own when the client has a launcher. */
+const OWN_PROCESS: ReadonlySet<WorkerJobType> = new Set(["audio.transcribe"]);
+/** FR-828 point 4: after a job process's exit, how long its last frames may take to be read before they are given up. */
+const FRAMES_AFTER_EXIT_MS = 1_000;
+
+/** Resolves once every one of `ps` has settled, or at `untilMs` (Date.now() time), whichever comes first. Never rejects. */
+function allUntil(ps: Array<Promise<unknown>>, untilMs: number): Promise<void> {
+  if (!ps.length) return Promise.resolve();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    Promise.allSettled(ps).then(() => undefined),
+    new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, untilMs - Date.now())))),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** A job process's `failed` or `refused` error, used only when it has the worker's shape (else a plain failure). */
+function frameError(e: unknown): NonNullable<WorkerJobState["error"]> {
+  const o = e as Record<string, unknown> | null;
+  if (!o || typeof o !== "object" || typeof o.code !== "string" || !o.code || typeof o.message !== "string") return { code: "FAILED", message: "the job failed" };
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const detail = str(o.detail);
+  const tool = str(o.tool);
+  const platformReason = str(o.platformReason);
+  return { code: o.code, message: o.message, ...(detail ? { detail } : {}), ...(tool ? { tool } : {}), ...(platformReason ? { platformReason } : {}) };
 }
 
 interface WorkerJobState {
@@ -338,6 +374,32 @@ export class WorkerClient {
     this.worker = opts.worker;
     this.index = opts.index;
     this.pollMs = opts.pollMs ?? 500;
+    this.jobProcess = opts.jobProcess;
+  }
+
+  /** FR-828 point 4: the launcher of the job processes (none: the worker's HTTP path). */
+  private readonly jobProcess?: JobProcessLauncher;
+  /** FR-828 point 4: the live job processes (each removed at its exit). */
+  private readonly own = new Set<{ projectId: string; proc: JobProcess }>();
+  /** FR-828 point 4: every run of a job (any kind) this client has in hand; `settled` resolves at the end of its `finally`. */
+  private readonly runs = new Set<{ projectId: string; settled: Promise<void> }>();
+  /** FR-828 point 4: places a lock holds for a job process that had not exited by the bound (freed at its exit). */
+  private readonly exitTails = new Set<Promise<void>>();
+
+  /**
+   * FR-828 point 4: resolves once every job process of the project has exited and been reaped, or at `untilMs` (a
+   * Date.now() time), whichever comes first. Only that project's processes. Never rejects.
+   */
+  processesEnded(projectId: string, untilMs: number): Promise<void> {
+    return allUntil([...this.own].filter((e) => e.projectId === projectId).map((e) => e.proc.exited), untilMs);
+  }
+
+  /**
+   * FR-828 point 4: resolves once every run of the project's jobs (any kind) this client has in hand has settled (its
+   * `finally` done: journal line written, key copy dropped, place freed or held), or at `untilMs`. Never rejects.
+   */
+  settledFor(projectId: string, untilMs: number): Promise<void> {
+    return allUntil([...this.runs].filter((e) => e.projectId === projectId).map((e) => e.settled), untilMs);
   }
 
   /** Test seam: how many captured project keys running jobs hold (0 once every job has ended). */
@@ -370,6 +432,10 @@ export class WorkerClient {
    */
   async close(): Promise<void> {
     this.closed = true;
+    // FR-828 point 4: every job process is killed, and its exit awaited (within the bound); its job stays pending.
+    const procs = [...this.own].map((e) => e.proc);
+    for (const p of procs) p.kill();
+    await allUntil(procs.map((p) => p.exited), Date.now() + LOCK_CANCEL_BOUND_MS);
     this.ending.abort(); // FR-825: the tails end (a held place stays held until the process ends)
     while (this.writing.size) await Promise.allSettled([...this.writing]);
     while (this.tails.size) await Promise.allSettled([...this.tails]);
@@ -596,14 +662,21 @@ export class WorkerClient {
       else this.reofferIfFree(projectId);
     });
     claimed.add(id);
+    // FR-828 point 4: the run in hand, until the very end of its `finally` (`settledFor`).
+    let settle!: () => void;
+    const run = { projectId, settled: new Promise<void>((r) => (settle = r)) };
+    this.runs.add(run);
     try {
       return await this.runClaimed(id, projectId, job, resumed, chosenId, life, ending);
     } finally {
+      if (runSeams.beforeEnd && process.env.NODE_ENV === "test") await runSeams.beforeEnd().catch(() => {});
       claimed.delete(id);
       ending.leave();
       // FR-825 (R857 3): a job a lock cut, ended with its place freed: its project's pending jobs are offered again (an
       // unlock meanwhile found it still running here and passed it over).
       if (life.cutEnded) this.reofferIfFree(projectId);
+      this.runs.delete(run);
+      settle();
     }
   }
 
@@ -702,10 +775,13 @@ export class WorkerClient {
 
     const root = repoLibrary(this.repo).root;
     const tmp = join(root, ".tmp", `worker-${id}`);
+    // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below).
+    const ownRef: { proc?: JobProcess } = {};
     const onLock = () => {
       if (cut.at) return;
       cut.at = Date.now();
       cut.by = "lock";
+      ownRef.proc?.kill(); // FR-828 point 4: SIGKILL is sent before lockProject returns, before the folder's name goes
       holdPlace(tmp);
     };
     // FR-834 (ruling 4): a destruction of the input moves the work folder aside at once (the destruction overwrites and
@@ -716,6 +792,7 @@ export class WorkerClient {
       if (cut.at) return;
       cut.at = Date.now();
       cut.by = "destroy";
+      ownRef.proc?.kill(); // FR-828 point 4: the process ends first (the folder is overwritten only after its exit)
       const aside = setAsideAndHold(tmp);
       if (aside !== undefined) ending.setAside(aside);
       leftInPlace = aside === tmp;
@@ -753,52 +830,66 @@ export class WorkerClient {
 
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       await endIfCut();
-      cut.posted = true;
-      // FR-825: a lock while the job is being sent waits for the worker's answer (its id, to cancel it) at most until
-      // the bound; then the job ends (cancelled-locked, below), the worker's answer or not.
-      // R852 2 (M-3): the send itself is not given up at the bound: it goes on, and the tail cancels the worker's job by
-      // the id that arrives. (Only the tail, once the client is closed, aborts it.)
+      // FR-825 point 4: what is sent (never recorded): an encrypted project's transcription asks for its texts.
       const params = inMemory ? { ...(job.params ?? {}), returnText: true } : (job.params ?? {});
-      posting = this.request<{ id: string }>("POST", "/jobs", { type: job.type, input, output: workerOutput, params });
-      posting.catch(() => {}); // followed below, or by the tail
-      let sendTimer: ReturnType<typeof setTimeout> | undefined;
-      let onLockWhileSending: (() => void) | undefined;
-      const bound = new Promise<undefined>((resolve) => {
-        onLockWhileSending = () => {
-          sendTimer = setTimeout(() => resolve(undefined), Math.max(0, (cut.at || Date.now()) + LOCK_CANCEL_BOUND_MS - Date.now()));
-        };
-      });
-      if (stop.aborted) onLockWhileSending!();
-      else stop.addEventListener("abort", onLockWhileSending!, { once: true });
-      try {
-        const sent = await Promise.race([posting, bound]);
-        if (!sent) throw new WorkerUnavailableError("the media worker did not answer in time");
-        workerId = sent.id;
-      } finally {
-        stop.removeEventListener("abort", onLockWhileSending!);
-        clearTimeout(sendTimer);
+      let state: WorkerJobState;
+      if (this.jobProcess && OWN_PROCESS.has(job.type)) {
+        // FR-828 point 4: the job runs in a process of its own; undefined: a lock or a destruction cut it.
+        const own = await this.runOwnProcess(id, projectId, job, { type: "audio.transcribe", input, output: workerOutput, params }, tmp, stop, lockStop, cut, ownRef, endedBy);
+        if (!own) {
+          if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
+          if (endedBy() === "destroy") throw new JobEndedByDestructionError();
+          return await this.cancelForLock(id, projectId, job);
+        }
+        state = own;
+      } else {
+        cut.posted = true;
+        // FR-825: a lock while the job is being sent waits for the worker's answer (its id, to cancel it) at most until
+        // the bound; then the job ends (cancelled-locked, below), the worker's answer or not.
+        // R852 2 (M-3): the send itself is not given up at the bound: it goes on, and the tail cancels the worker's job by
+        // the id that arrives. (Only the tail, once the client is closed, aborts it.)
+        posting = this.request<{ id: string }>("POST", "/jobs", { type: job.type, input, output: workerOutput, params });
+        posting.catch(() => {}); // followed below, or by the tail
+        let sendTimer: ReturnType<typeof setTimeout> | undefined;
+        let onLockWhileSending: (() => void) | undefined;
+        const bound = new Promise<undefined>((resolve) => {
+          onLockWhileSending = () => {
+            sendTimer = setTimeout(() => resolve(undefined), Math.max(0, (cut.at || Date.now()) + LOCK_CANCEL_BOUND_MS - Date.now()));
+          };
+        });
+        if (stop.aborted) onLockWhileSending!();
+        else stop.addEventListener("abort", onLockWhileSending!, { once: true });
+        try {
+          const sent = await Promise.race([posting, bound]);
+          if (!sent) throw new WorkerUnavailableError("the media worker did not answer in time");
+          workerId = sent.id;
+        } finally {
+          stop.removeEventListener("abort", onLockWhileSending!);
+          clearTimeout(sendTimer);
+        }
+        await endIfCut(workerId);
+        try {
+          await this.transition(id, "running");
+        } catch (err) {
+          // Not recorded as running: the worker must not go on with a job the library is not tracking.
+          // FR-825 (R857 4): for a job of an encrypted project the cancel waits neither past a lock nor for ever.
+          cut.cancelSent = true;
+          await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, cancelStop).catch(() => {});
+          throw err;
+        }
+        const polled = await this.poll(workerId, job, cut, stop, cancelStop);
+        if (!polled) {
+          // FR-825: the lock ended the wait. The worker is asked (once) to cancel, within a bound; then the job ends as
+          // the caller's own abort, if it came too, asks; else cancelled-locked (R142: run again at the unlock).
+          // FR-834: a destruction of its input ends the wait the same way; the job then ends unrecorded (pending).
+          await this.endForLock(workerId, cut);
+          if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
+          if (endedBy() === "destroy") throw new JobEndedByDestructionError();
+          return await this.cancelForLock(id, projectId, job);
+        }
+        cut.ended = true; // the worker reported the job ended: it writes nothing more
+        state = polled;
       }
-      await endIfCut(workerId);
-      try {
-        await this.transition(id, "running");
-      } catch (err) {
-        // Not recorded as running: the worker must not go on with a job the library is not tracking.
-        // FR-825 (R857 4): for a job of an encrypted project the cancel waits neither past a lock nor for ever.
-        cut.cancelSent = true;
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, cancelStop).catch(() => {});
-        throw err;
-      }
-      const state = await this.poll(workerId, job, cut, stop, cancelStop);
-      if (!state) {
-        // FR-825: the lock ended the wait. The worker is asked (once) to cancel, within a bound; then the job ends as
-        // the caller's own abort, if it came too, asks; else cancelled-locked (R142: run again at the unlock).
-        // FR-834: a destruction of its input ends the wait the same way; the job then ends unrecorded (pending).
-        await this.endForLock(workerId, cut);
-        if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
-        if (endedBy() === "destroy") throw new JobEndedByDestructionError();
-        return await this.cancelForLock(id, projectId, job);
-      }
-      cut.ended = true; // the worker reported the job ended: it writes nothing more
 
       if (state.status === "cancelled") throw isInterrupt(job.signal) ? (job.signal!.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
       if (state.status === "failed") {
@@ -897,6 +988,9 @@ export class WorkerClient {
             releasePlace(tmp);
             if (life.destroyed === false) this.reofferIfFree(projectId);
           });
+      } else if (cut.at && cut.posted && !cut.ended && ownRef.proc) {
+        // FR-828 point 4: a lock's bound passed before the job's process exited: its place stays held until the exit.
+        this.exitTail(tmp, ownRef.proc, projectId);
       } else if (cut.at && cut.posted && !cut.ended) {
         this.tail(tmp, cut, workerId, posting, projectId);
       } else {
@@ -953,6 +1047,148 @@ export class WorkerClient {
         }
       }
       if (TERMINAL.has(state.status)) return state;
+    }
+  }
+
+  /**
+   * FR-828 point 4: runs a job in a process of its own (design FR-828 P4, D.1 steps 2 to 10). Waits for the slot (one
+   * transcription at a time; the wait ends at a lock, a destruction, the caller's abort or the client's close), then in
+   * ONE synchronous step checks every stop and starts the process, registered at once where the lock and a destruction
+   * kill it (`ownRef`). Reads its frames (`accepted` records the job running; progress goes to `onProgress`), and awaits
+   * its exit, at a lock only up to LOCK_CANCEL_BOUND_MS from the lock (`cut.ended` stays false: the place stays held).
+   * Undefined when a lock or a destruction cut it; else the outcome as the worker's job state: done only after exactly one
+   * `done` frame, the end of its output and exit code 0 with nothing malformed; a `failed` or `refused` frame is the
+   * job's error; anything else FAILED. Its standard error, the request and the frames' content are never logged here.
+   */
+  private async runOwnProcess(
+    id: string,
+    projectId: string,
+    job: WorkerJob,
+    request: JobProcessRequest,
+    tmp: string,
+    stop: AbortSignal,
+    lockStop: AbortSignal | undefined,
+    cut: LockCut,
+    ownRef: { proc?: JobProcess },
+    endedBy: () => "lock" | "destroy" | undefined,
+  ): Promise<WorkerJobState | undefined> {
+    const callerStop = () => {
+      if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
+    };
+    const tmpDir = join(tmp, "tmp"); // the process's own temporary folder (removed with the work folder)
+    await privateDir(tmpDir);
+    let release: () => void;
+    try {
+      release = await acquireSlot(AbortSignal.any([stop, this.ending.signal, ...(job.signal ? [job.signal] : [])]));
+    } catch {
+      if (stop.aborted) return undefined;
+      callerStop();
+      throw new WorkerUnavailableError(CLOSED);
+    }
+    let onCancel: (() => void) | undefined;
+    let armBound: (() => void) | undefined;
+    let boundTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (jobProcessSeams.beforeSpawn && process.env.NODE_ENV === "test") await jobProcessSeams.beforeSpawn();
+      // ONE synchronous step from here to the registration: no lock can come between the check and `ownRef.proc` (B14).
+      if (stop.aborted || endedBy()) return undefined;
+      callerStop();
+      if (this.closed) throw new WorkerUnavailableError(CLOSED);
+      let proc: JobProcess;
+      try {
+        proc = this.jobProcess!.start(request, { tmpDir });
+      } catch {
+        throw new WorkerUnavailableError("the media helper could not be started");
+      }
+      ownRef.proc = proc;
+      const entry = { projectId, proc };
+      this.own.add(entry);
+      void proc.exited.then(() => this.own.delete(entry));
+      cut.posted = true;
+      // The person's cancel (and an interrupt) kills it; a lock waits for its exit only up to the bound from the lock.
+      const cancelKill = () => proc.kill();
+      onCancel = cancelKill;
+      job.signal?.addEventListener("abort", cancelKill, { once: true });
+      const bound = new Promise<"bound">((resolve) => {
+        armBound = () => {
+          if (cut.by !== "lock" || boundTimer !== undefined) return;
+          boundTimer = setTimeout(() => resolve("bound"), Math.max(0, cut.at + LOCK_CANCEL_BOUND_MS - Date.now()));
+        };
+      });
+      lockStop?.addEventListener("abort", armBound!, { once: true });
+      if (jobProcessSeams.afterSpawn && process.env.NODE_ENV === "test") await jobProcessSeams.afterSpawn();
+      armBound!(); // a lock that came already
+      let accepted = false;
+      let finals = 0;
+      let result: unknown;
+      let error: unknown;
+      let malformed = false;
+      let eof = false;
+      let decided = false;
+      let failure: unknown;
+      let last = -1;
+      let recording: Promise<void> = Promise.resolve();
+      const reading = (async () => {
+        for (;;) {
+          const e = await proc.next();
+          if (e === "eof") return void (eof = true);
+          if (decided) continue;
+          if (finals > 0) {
+            malformed = true; // nothing may follow the last frame
+            continue;
+          }
+          if (e.event === "accepted" && !accepted) {
+            accepted = true;
+            if (!stop.aborted && !job.signal?.aborted) {
+              recording = this.transition(id, "running").catch((err: unknown) => {
+                // Not recorded as running: the process must not go on with a job the library is not tracking.
+                failure = err;
+                proc.kill();
+              });
+              await recording;
+            }
+          } else if (e.event === "progress" && typeof e.value === "number" && Number.isFinite(e.value) && accepted) {
+            if (e.value !== last && !stop.aborted) {
+              last = e.value;
+              try {
+                job.onProgress?.(e.value);
+              } catch {
+                // a progress callback must not break the job
+              }
+            }
+          } else if (e.event === "done" && accepted) {
+            finals++;
+            result = e.result;
+          } else if (e.event === "failed" || e.event === "refused") {
+            finals++;
+            error = e.error;
+          } else {
+            malformed = true;
+          }
+        }
+      })();
+      const ended = await Promise.race([proc.exited, bound]);
+      if (ended !== "bound") {
+        cut.ended = true; // exited and reaped: it holds nothing and writes nothing more
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([reading, new Promise((r) => (timer = setTimeout(r, FRAMES_AFTER_EXIT_MS)))]).finally(() => clearTimeout(timer));
+      }
+      decided = true;
+      await recording; // a `running` line in progress is written before any later line
+      if (ended === "bound" || endedBy()) return undefined;
+      callerStop();
+      if (failure !== undefined) throw failure;
+      const clean = ended.code === 0 && eof && !malformed && finals === 1 && result !== null && typeof result === "object" && !Array.isArray(result);
+      if (clean) return { id, status: "done", result: result as NonNullable<WorkerJobState["result"]> };
+      if (this.closed) throw new WorkerUnavailableError(CLOSED);
+      if (ended.startFailed) throw new WorkerUnavailableError("the media helper could not be started");
+      if (finals === 1 && error !== undefined && !malformed) return { id, status: "failed", error: frameError(error) };
+      throw new WorkerJobError("FAILED", "the job failed");
+    } finally {
+      clearTimeout(boundTimer);
+      if (armBound) lockStop?.removeEventListener("abort", armBound);
+      if (onCancel) job.signal?.removeEventListener("abort", onCancel);
+      release();
     }
   }
 
@@ -1054,6 +1290,20 @@ export class WorkerClient {
       this.lateTails.delete(self);
       this.tails.delete(self);
     });
+  }
+
+  /**
+   * FR-828 point 4: the place of a job whose process had not exited by the lock's bound stays held (the empty file and
+   * its name) until the process exits (SIGKILL was sent at the lock; the exit comes when the kernel lets it go); then it
+   * is freed and, if the project is unlocked, its pending jobs are offered again (once). No key, no content, no polling.
+   */
+  private exitTail(tmp: string, proc: JobProcess, projectId: string): void {
+    const t = proc.exited.then(() => {
+      releasePlace(tmp);
+      this.reofferIfFree(projectId);
+    });
+    this.exitTails.add(t);
+    void t.finally(() => this.exitTails.delete(t));
   }
 
   /**
@@ -1424,6 +1674,9 @@ async function sealTexts(items: ReadonlyArray<readonly [string, string]>, to: st
 
 /** Test seam (NODE_ENV "test"): a job a destruction cut, its worker not having confirmed, after its own deadline, before it ends. */
 export const cutSeams: { afterDeadline?: () => Promise<void> } = {};
+
+/** Test seam (NODE_ENV "test"): awaited first in the `finally` of a job's run (before it lets go of the job). */
+export const runSeams: { beforeEnd?: () => Promise<void> } = {};
 
 /** Test seam (NODE_ENV "test"): after each file a job publishes. */
 export const publishSeams: { afterFile?: (dest: string) => Promise<void> } = {};
