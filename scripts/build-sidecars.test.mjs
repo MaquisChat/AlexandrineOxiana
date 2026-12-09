@@ -64,6 +64,12 @@ test("main() runs the smoke test with the options that follow from ours, --telem
   assert.doesNotMatch(body, /smoke_test\.py/);
 });
 
+test("the build does not switch the hub offline: the smoke test's own download of the tiny speech model needs the hub (FR-875 ruling 1)", () => {
+  const env = childEnv({ PATH: "/bin", HOME: "/h" });
+  assert.deepEqual(Object.keys(env).filter((k) => k.toUpperCase() === "HF_HUB_OFFLINE"), []);
+  assert.equal(env.ORT_DISABLE_TELEMETRY, "1");
+});
+
 test("every program the build starts runs with ORT_DISABLE_TELEMETRY=1, whatever came from outside (FR-872)", () => {
   const env = childEnv({ PATH: "/bin", HOME: "/h", ORT_DISABLE_TELEMETRY: "0", ort_disable_telemetry: "0", Ort_Disable_Telemetry: "false" });
   assert.deepEqual(Object.entries(env).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY"), [["ORT_DISABLE_TELEMETRY", "1"]]);

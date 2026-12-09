@@ -108,7 +108,10 @@ export function parseArgs(argv) {
 /** The environment of every program this script starts (pip, PyInstaller, the manifest, the smoke test): ours, with
  *  ORT_DISABLE_TELEMETRY forced to 1 in any letter case (FR-872: onnxruntime would report usage to an outside host if
  *  anything there loaded it). The smoke test still builds the program's environment from nothing, and its control its
- *  own without the switch. */
+ *  own without the switch. FR-875/FR-876: HF_HUB_OFFLINE, HF_HUB_DISABLE_TELEMETRY and DENO_NO_UPDATE_CHECK are NOT set
+ *  here: the smoke test's own Python must fetch the tiny speech model from the hub before the worker starts
+ *  (ensure_model); nothing the build starts runs deno or sends the hub's usage requests; and the packaged program
+ *  forces all four itself (packaging/entry.py). */
 export function childEnv(env = process.env) {
   const out = Object.fromEntries(Object.entries(env).filter(([k]) => k.toUpperCase() !== "ORT_DISABLE_TELEMETRY"));
   return { ...out, ORT_DISABLE_TELEMETRY: "1" };

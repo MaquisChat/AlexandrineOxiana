@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -33,12 +34,69 @@ def test_transcribes_speech_clip(worker, tmp_path, tiny_on_disk):
     assert job["result"]["output"] == str(out)
 
 
+def _fetch_env(env: dict) -> dict:
+    """The environment of the child that fetches the tiny model (FR-875 ruling 2): `env` without HF_HUB_OFFLINE (in
+    any spelling), with ORT_DISABLE_TELEMETRY=1 and HF_HUB_DISABLE_TELEMETRY=1."""
+    on = ("ORT_DISABLE_TELEMETRY", "HF_HUB_DISABLE_TELEMETRY")
+    out = {k: v for k, v in env.items() if k.upper() not in ("HF_HUB_OFFLINE", *on)}
+    out.update(dict.fromkeys(on, "1"))
+    return out
+
+
+# The child that fetches the tiny model: it does not import ao_worker (which would switch the hub offline).
+FETCH_CHILD = """
+import sys
+from faster_whisper.utils import download_model
+download_model("tiny", cache_dir=sys.argv[1])
+"""
+FETCH_LIMIT_S = 600
+
+
 @pytest.fixture
 def tiny_on_disk(worker_env):
-    """The tiny model in AO_MODELS_DIR (downloaded once if needed, before any network block)."""
+    """The tiny model in AO_MODELS_DIR. This process stays offline (it imported ao_worker): it looks on disk only. On a
+    miss, a child Python fetches the model once (FR-875 ruling 2), then this process looks on disk again."""
     from faster_whisper.utils import download_model
 
-    return download_model("tiny", cache_dir=str(worker_env["models"]))
+    models = str(worker_env["models"])
+
+    def on_disk():
+        try:
+            return download_model("tiny", cache_dir=models, local_files_only=True)
+        except Exception:  # noqa: BLE001 - not (wholly) on disk
+            return None
+
+    path = on_disk()
+    if path:
+        return path
+    try:
+        r = subprocess.run([sys.executable, "-c", FETCH_CHILD, models], env=_fetch_env(dict(os.environ)),
+                           capture_output=True, text=True, timeout=FETCH_LIMIT_S)
+        said = (r.stdout + r.stderr).strip().splitlines()[-10:]
+        if r.returncode != 0:
+            said.insert(0, f"(the child ended with exit code {r.returncode})")
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"") + (e.stderr or b"")
+        said = [f"(the child ran out of time after {FETCH_LIMIT_S} s)",
+                *(out.decode("utf-8", "replace") if isinstance(out, bytes) else out).strip().splitlines()[-10:]]
+    path = on_disk()
+    if not path:
+        raise RuntimeError("the tiny speech model could not be fetched for the tests; the last lines the child wrote:\n"
+                           + "\n".join(said))
+    return path
+
+
+@pytest.mark.parametrize("given", [
+    {},
+    {"HF_HUB_OFFLINE": "1", "hf_hub_offline": "1", "ORT_DISABLE_TELEMETRY": "0", "Ort_Disable_Telemetry": "0",
+     "HF_HUB_DISABLE_TELEMETRY": "0", "hf_hub_disable_telemetry": "0"},
+], ids=["empty", "offline-and-switches-off"])
+def test_fetch_child_is_online_with_both_reporting_switches_on(given):
+    env = _fetch_env({"PATH": "/bin", **given})
+    assert [k for k in env if k.upper() == "HF_HUB_OFFLINE"] == [], env
+    assert sorted((k, v) for k, v in env.items() if k.upper() in ("ORT_DISABLE_TELEMETRY", "HF_HUB_DISABLE_TELEMETRY")) \
+        == [("HF_HUB_DISABLE_TELEMETRY", "1"), ("ORT_DISABLE_TELEMETRY", "1")], env
+    assert env["PATH"] == "/bin"
 
 
 def test_model_on_disk_loads_without_any_network_contact(worker, tmp_path, tiny_on_disk, no_network):
