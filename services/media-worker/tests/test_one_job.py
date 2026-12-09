@@ -83,12 +83,21 @@ def test_execute_maps_errors_as_run_did(name, handler, car, expected):
 # ---------- the one-job process, run as the engine runs it ----------
 
 
+def _is_frame(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except ValueError:
+        return False
+
+
 class Helper:
     """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
 
     def __init__(self, tmp_path: Path, prelude: str = "", env: dict | None = None, as_module: bool = False,
-                 preexec_fn=None):
+                 preexec_fn=None, close_input_when=None):
         self.tmp = tmp_path
+        self._close_when = close_input_when  # a predicate on a frame: standard input is closed the moment one is read
+        self._close_lock = threading.Lock()
         self.control = tmp_path / "control"
         self.control.mkdir(exist_ok=True)
         models = tmp_path / "models"
@@ -110,7 +119,7 @@ class Helper:
         self._err = bytearray()
         self._out = bytearray()
         self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True),
-                         threading.Thread(target=self._drain, args=(self.p.stdout, self._out), daemon=True)]
+                         threading.Thread(target=self._read_frames, daemon=True)]
         for t in self._threads:
             t.start()
 
@@ -118,6 +127,19 @@ class Helper:
     def _drain(stream, buf: bytearray) -> None:
         for chunk in iter(lambda: stream.read1(65536), b""):
             buf.extend(chunk)
+
+    def _read_frames(self) -> None:
+        seen = 0  # the whole lines already looked at
+        for chunk in iter(lambda: self.p.stdout.read1(65536), b""):
+            self._out.extend(chunk)
+            if self._close_when is None:
+                continue
+            whole = bytes(self._out).split(b"\n")[:-1]
+            if any(_is_frame(line.decode("ascii", "replace")) and self._close_when(json.loads(line))
+                   for line in whole[seen:]):
+                self._close_when = None
+                self.close_input()
+            seen = len(whole)
 
     def send(self, data: bytes) -> None:
         try:
@@ -127,10 +149,11 @@ class Helper:
             pass
 
     def close_input(self) -> None:
-        try:
-            self.p.stdin.close()
-        except BrokenPipeError:
-            pass
+        with self._close_lock:
+            try:
+                self.p.stdin.close()
+            except BrokenPipeError:
+                pass
 
     def wait(self, timeout: float = 60) -> int:
         try:
@@ -157,7 +180,10 @@ class Helper:
         return self._err.decode("utf-8", "replace")
 
     def frames(self) -> list[dict]:
-        return [json.loads(line) for line in self.stdout.decode("ascii").splitlines()]
+        lines = self.stdout.decode("ascii", "replace").splitlines()
+        bad = [line[:80] for line in lines if not _is_frame(line)]
+        assert not bad, f"lines on standard output that are not frames (one JSON object each): {bad}"
+        return [json.loads(line) for line in lines]
 
     def kill(self) -> None:
         if self.p.poll() is None:
@@ -205,7 +231,9 @@ def test_one_job_answers_accepted_progress_and_done_with_texts(tmp_path, helpers
     assert h.finish() == 0, h.stderr
     frames = h.frames()
     events = [f["event"] for f in frames]
-    assert events[0] == "accepted"
+    # The helper names its own process id: the engine (and the smoke test) compare it with the one they started,
+    # so a launcher that ran the helper in a child process would show.
+    assert frames[0] == {"event": "accepted", "pid": h.p.pid}
     assert events[-1] == "done" and events.count("done") == 1
     assert set(events) == {"accepted", "progress", "done"}
     values = [f["value"] for f in frames if f["event"] == "progress"]
@@ -285,9 +313,81 @@ def test_one_job_ends_at_end_of_input_while_busy(tmp_path, helpers):
     rc = h.wait(10)
     elapsed = time.monotonic() - t0
     assert rc == 70
-    assert elapsed < 1.0, f"exit took {elapsed:.3f} s"
+    # A bound for a busy machine: the test is about ending at the input's end while busy (the smoke test measures
+    # the time itself on the packaged program).
+    assert elapsed < 5.0, f"exit took {elapsed:.3f} s"
     events = [f["event"] for f in h.frames()]
     assert "done" not in events and "failed" not in events
+
+
+def _check_the_end(rc: int, raw: bytes) -> str:
+    """The exit code and the last frame agree: 0 with a whole last frame (`done` or `failed`, nothing after it), or
+    70 with no whole last frame. Returns the last frame's event (or "none")."""
+    *whole, tail = raw.split(b"\n")
+    ends = [i for i, line in enumerate(whole)
+            if _is_frame(line.decode("ascii", "replace")) and json.loads(line).get("event") in ("done", "failed")]
+    if rc == 0:
+        assert ends == [len(whole) - 1] and tail == b"", f"exit 0 without one whole last frame: {raw[-200:]!r}"
+        return json.loads(whole[-1])["event"]
+    assert rc == 70, f"exit {rc}"
+    assert not ends, f"exit 70 after a whole last frame: {raw[-200:]!r}"
+    return "none"
+
+
+SLOW_SHUTDOWN = """
+import atexit, time
+atexit.register(time.sleep, 1.0)  # a library's slow clean-up at the interpreter's end
+"""
+
+
+def test_input_closed_the_moment_done_arrives_after_a_slow_shutdown_exits_0(tmp_path, helpers):
+    """Once the last frame is whole, the exit code is 0 whatever happens to standard input afterwards."""
+    h = _start(helpers, tmp_path, prelude=SLOW_SHUTDOWN, close_input_when=lambda f: f.get("event") == "done")
+    h.send(_line(_request(tmp_path)))
+    rc = h.wait(60)
+    assert _check_the_end(rc, h.stdout) == "done", h.stderr
+
+
+def test_input_closed_the_moment_done_arrives_exits_0_every_time(tmp_path, helpers):
+    """The reviewer's probe: the engine closes standard input as soon as it has read `done`; 20 runs."""
+    codes = []
+    for i in range(20):
+        d = tmp_path / str(i)
+        d.mkdir()
+        h = _start(helpers, d, close_input_when=lambda f: f.get("event") == "done")
+        h.send(_line(_request(d)))
+        rc = h.wait(60)
+        codes.append(rc)
+        assert _check_the_end(rc, h.stdout) == "done", (codes, h.stderr)
+
+
+QUICK_JOB = """
+import os, time
+from ao_worker import transcribe
+def _quick(job, ctx):
+    end = time.monotonic() + float(os.environ["JOB_MS"]) / 1000
+    while time.monotonic() < end:
+        pass
+    text = "x" * int(os.environ["TEXT_BYTES"])
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": text, "transcript.vtt": ""}}
+transcribe.run = _quick
+"""
+
+
+@pytest.mark.parametrize("text_bytes", [10, 4 << 20], ids=["small frame", "4 MB frame"])
+def test_input_closed_just_before_the_end_never_mixes_the_codes(tmp_path, helpers, text_bytes):
+    """Standard input closed at `accepted` while a short job ends: either a whole last frame and exit 0, or exit 70
+    and no whole last frame; never a half frame with 0 nor a whole one with 70."""
+    seen = []
+    for ms in (0, 0, 1, 1, 2, 3, 5, 8, 13, 21):
+        d = tmp_path / f"{len(seen)}"
+        d.mkdir()
+        h = _start(helpers, d, prelude=QUICK_JOB, env={"JOB_MS": str(ms), "TEXT_BYTES": str(text_bytes)},
+                   close_input_when=lambda f: f.get("event") == "accepted")
+        h.send(_line(_request(d)))
+        rc = h.wait(60)
+        seen.append((ms, rc, _check_the_end(rc, h.stdout)))
+    assert all(rc in (0, 70) for _, rc, _ in seen), seen
 
 
 def test_one_job_refuses_children(tmp_path, monkeypatch):
@@ -341,15 +441,17 @@ transcribe.run = _report
 """
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
-def test_one_job_sets_no_core_files(tmp_path, helpers):
+def _allow_core_files() -> None:
+    """preexec_fn: whatever this machine's default, the helper starts with core files allowed."""
     import resource
 
-    def allow_core_files():  # whatever this machine's default, the helper starts with core files allowed
-        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
-        resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+    hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
 
-    h = _start(helpers, tmp_path, prelude=REPORT_HARDENING, preexec_fn=allow_core_files)
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_one_job_sets_no_core_files(tmp_path, helpers):
+    h = _start(helpers, tmp_path, prelude=REPORT_HARDENING, preexec_fn=_allow_core_files)
     h.send(_line(_request(tmp_path)))
     assert h.finish() == 0, h.stderr
     meta = h.frames()[-1]["result"]["meta"]
@@ -357,6 +459,78 @@ def test_one_job_sets_no_core_files(tmp_path, helpers):
     assert meta["stdin_is_devnull"]  # the engine's pipe is not on descriptor 0 any more
     if sys.platform.startswith("linux"):
         assert meta["pdeathsig"] == 9  # SIGKILL when the parent dies
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux's")
+def test_harden_makes_the_process_not_dumpable():
+    """After harden() no core file is written even by a crash handler that pipes cores, and no other process of the
+    same user can read the helper's memory: prctl(PR_GET_DUMPABLE) reads 0. (J1 runs a whole job through main
+    afterwards.)"""
+    code = ("import ctypes\nfrom ao_worker import one_job\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "before = libc.prctl(3, 0, 0, 0, 0)\n"  # PR_GET_DUMPABLE
+            "one_job.harden()\n"
+            "print(before, libc.prctl(3, 0, 0, 0, 0))\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=WORKER, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    before, after = r.stdout.split()
+    assert before == "1", "the child should start dumpable, or this test proves nothing"
+    assert after == "0", f"PR_GET_DUMPABLE after harden(): {after}"
+
+
+RECORD_AT_READ = """
+import ctypes, json, os, resource, sys
+from ao_worker import one_job
+_real_read = one_job.read_request
+def _record(fd, limit):
+    rec = {"core": list(resource.getrlimit(resource.RLIMIT_CORE))}
+    if sys.platform.startswith("linux"):
+        sig = ctypes.c_int(-1)
+        ctypes.CDLL(None, use_errno=True).prctl(2, ctypes.byref(sig), 0, 0, 0)  # PR_GET_PDEATHSIG
+        rec["pdeathsig"] = sig.value
+    tmp = os.environ["RECORD"] + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, os.environ["RECORD"])
+    return _real_read(fd, limit)
+one_job.read_request = _record
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_one_job_hardening_runs_before_the_request_is_read(tmp_path, helpers):
+    """No request is sent: the helper is hardened while it still waits for one (not only inside the job)."""
+    record = tmp_path / "at-read.json"
+    h = _start(helpers, tmp_path, prelude=RECORD_AT_READ, env={"RECORD": str(record)}, preexec_fn=_allow_core_files)
+    _wait_for(record.exists, 30, "the helper to start reading its request")
+    rec = json.loads(record.read_text())
+    assert rec["core"] == [0, 0], f"core files still allowed while the request is read: {rec}"
+    if sys.platform.startswith("linux"):
+        assert rec["pdeathsig"] == 9, f"no PR_SET_PDEATHSIG while the request is read: {rec}"
+    h.close_input()
+    assert h.wait(30) == 70
+    assert h.stdout == b""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_a_read_error_on_the_life_line_before_the_request_is_its_end(tmp_path, helpers):
+    """Standard input that cannot be read (here a folder, put on descriptor 0 once Python has started, since Python
+    itself refuses to start on one) ends the helper as a closed one does: exit 70."""
+    prelude = f"import os\nos.dup2(os.open({str(tmp_path)!r}, os.O_RDONLY), 0)\n"
+    h = _start(helpers, tmp_path, prelude=prelude)
+    assert h.wait(30) == 70, h.stderr
+    assert h.stdout == b""
+    assert "Traceback" not in h.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_a_read_error_on_the_life_line_while_running_is_its_end(tmp_path):
+    """The life-line watcher reads a descriptor that fails (a folder): the process ends with exit 70."""
+    code = ("import os\nfrom ao_worker import one_job\n"
+            f"one_job.watch_life_line(os.open({str(tmp_path)!r}, os.O_RDONLY))\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=WORKER, capture_output=True, timeout=60)
+    assert r.returncode == 70, r.stderr.decode("utf-8", "replace")
+    assert b"Traceback" not in r.stderr
 
 
 def _line_of(tmp_path: Path, size: int) -> bytes:
@@ -452,6 +626,33 @@ def test_a_request_that_is_not_one_json_object_is_refused(tmp_path, helpers, lin
     assert _refused(h)["code"] == "INVALID_REQUEST"
 
 
+NOT_ONE_OBJECT = "the request must be one JSON object on one line"
+
+
+def _deep(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize("case", ["deep nesting", "deep nesting in params"])
+def test_a_request_that_cannot_be_parsed_for_any_reason_is_refused(tmp_path, helpers, case):
+    """json raises RecursionError, not ValueError, for a line nested too deeply (well under 1 MiB): still ONE
+    `refused` frame with exit 2, no traceback, and nothing of the request in the message."""
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)})
+    if case == "deep nesting":
+        line = (_deep(200_000) + "\n").encode()
+    else:
+        body = json.dumps(_request(tmp_path, params={"model": "tiny", "x": "@@"}))
+        line = (body.replace('"@@"', _deep(200_000)) + "\n").encode()
+    assert len(line) < 1 << 20
+    h.send(line)
+    assert h.finish() == 2, h.stderr
+    assert _refused(h) == {"code": "INVALID_REQUEST", "message": NOT_ONE_OBJECT}
+    assert "Traceback" not in h.stderr
+    assert WORDS not in h.stdout.decode("ascii") + h.stderr
+    assert not mark.exists()
+
+
 @pytest.mark.parametrize("parent", [None, "1", True, 0, -5], ids=["missing", "text", "bool", "zero", "negative"])
 def test_the_parent_must_be_a_process_id(tmp_path, helpers, parent):
     body = _request(tmp_path)
@@ -534,5 +735,25 @@ def test_the_fake_speech_script_runs_one_job(tmp_path, helpers):
             p.kill()
             p.wait()
     frames = [json.loads(line) for line in out.decode("ascii").splitlines()]
-    assert frames[0] == {"event": "accepted"} and frames[-1]["event"] == "done"
+    assert frames[0] == {"event": "accepted", "pid": p.pid} and frames[-1]["event"] == "done"
     assert sorted(frames[-1]["result"]["texts"]) == ["segments.json", "transcript.vtt"]
+
+
+def test_the_fake_speech_script_runs_the_helper_only_for_exactly_one_job(tmp_path, helpers):
+    """`--one-job` with another argument is not the helper's mode: the script starts the long-lived worker, which
+    takes the request line as its token, refuses it, and no `accepted` frame comes."""
+    h = _start(helpers, tmp_path)  # only for the planted model and the control folder
+    h.close_input()
+    h.wait(30)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AO_", "PYTHON"))}
+    env.update(AO_MODELS_DIR=str(tmp_path / "models"), AO_FAKE_SPEECH_CONTROL=str(h.control))
+    p = subprocess.Popen([str(FAKE_SPEECH / "ao-worker"), "--one-job", "extra"], env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        out, _ = p.communicate(_line(_request(tmp_path)), timeout=60)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    assert b'"accepted"' not in out, out[:200]
+    assert p.returncode == 2

@@ -2,8 +2,10 @@
 
 The app's engine starts this process for each transcription and ends it with SIGKILL when it must stop at once (a
 project locked, a cancel, a destruction, the library's close); the long-lived worker (`python -m ao_worker`) keeps the
-other jobs. Nothing needs to be cleaned up at a kill: the process writes nothing when the request asks for
-`returnText`, and its memory goes back to the system with it.
+other jobs. Nothing needs to be cleaned up at a kill: the process itself writes no file of the job when the request
+asks for `returnText`, and its memory goes back to the system with it. (A library the voice filter uses, onnxruntime,
+keeps a device id and a small database file in the user's cache folder and a session file in the temp folder; they
+hold no word, path or name.)
 
 The line protocol (each line one JSON object, ASCII only):
 
@@ -12,14 +14,21 @@ The line protocol (each line one JSON object, ASCII only):
   checked exactly as the worker's `POST /jobs` checks a job. Standard input then stays open: it is the process's
   LIFE LINE. Its end (the engine closed it, crashed or was killed) ends the process at once with exit code 70,
   whatever it is doing; so does an end before a whole request line arrived.
-- Standard output: frames. `{"event":"accepted"}`, then `{"event":"progress","value":v}` once per whole percent, then
-  exactly one of `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
-  then exit 0. A request that cannot be run gets ONE `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}`
-  and exit 2. Anything a library prints goes to standard error, never between the frames.
+- Standard output: frames. `{"event":"accepted","pid":<this process's own id>}` (the engine compares it with the
+  process it started: a launcher that ran the helper in a child process would show), then
+  `{"event":"progress","value":v}` once per whole percent, then exactly one of
+  `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`, then exit 0.
+  Once that last frame is written whole and flushed, the exit code is 0 whatever happens to standard input
+  afterwards; when standard input ends before it is whole, the exit code is 70 and no whole last frame follows (a
+  half one may). A request that cannot be run gets ONE
+  `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}` and exit 2. Anything a library prints goes to standard
+  error, never between the frames.
 - Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
 
 It refuses to run with an access token in its environment (it needs none), it sets no core files (a core file would
-hold the recording), on Linux it dies with its parent (PR_SET_PDEATHSIG), and it starts no child process.
+hold the recording), on Linux it dies with its parent (PR_SET_PDEATHSIG) and is not dumpable (PR_SET_DUMPABLE 0:
+no core file even through a crash handler, no reading of its memory by other processes), and it starts no child
+process.
 """
 from __future__ import annotations
 
@@ -40,6 +49,7 @@ EXIT_REFUSED = 2
 TOKEN_ENV = "AO_WORKER_TOKEN"
 JOB_TYPE = "audio.transcribe"
 PR_SET_PDEATHSIG = 1
+PR_SET_DUMPABLE = 4
 NO_CHILD = "no child process in a one-job process"
 
 
@@ -48,7 +58,8 @@ class Refused(Exception):
 
 
 def harden() -> None:
-    """No core files (they would hold the recording); on Linux, SIGKILL when the parent dies."""
+    """No core files (they would hold the recording); on Linux, SIGKILL when the parent dies, and not dumpable (no
+    core even through a crash handler that pipes cores, no reading of its memory by other processes of the user)."""
     if os.name == "posix":
         import resource
 
@@ -60,6 +71,12 @@ def harden() -> None:
 
             ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
         except Exception:  # noqa: BLE001 - the life line still ends the process
+            pass
+        try:
+            import ctypes
+
+            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        except Exception:  # noqa: BLE001 - RLIMIT_CORE still holds
             pass
 
 
@@ -118,7 +135,7 @@ def parse_request(line: bytes) -> tuple[str, str, dict, int]:
 
     try:
         body = json.loads(line)
-    except ValueError:
+    except Exception:  # noqa: BLE001 - any reason (ValueError, RecursionError for a line nested too deeply, ...)
         raise Refused("the request must be one JSON object on one line") from None
     if not isinstance(body, dict):
         raise Refused("the request must be one JSON object on one line")
@@ -134,14 +151,38 @@ def parse_request(line: bytes) -> tuple[str, str, dict, int]:
     return input_, output, params, parent
 
 
+# Taken by whichever ends the process once the job runs, and never given back: the life line (exit 70) or the last
+# frame (written whole and flushed, then exit 0). So a whole last frame always comes with 0, and 70 with none.
+_THE_END = threading.Lock()
+
+
 def watch_life_line(fd: int) -> None:
-    """Blocks on the life line; its end ends the process at once (no clean shutdown: nothing is worth keeping)."""
+    """Blocks on the life line; its end ends the process at once (no clean shutdown: nothing is worth keeping),
+    unless the last frame is being written: that one is finished and the process ends with 0."""
     try:
         while os.read(fd, 4096):
             pass
     except OSError:
         pass
+    _THE_END.acquire()
     os._exit(EXIT_PARENT_GONE)
+
+
+def send_last_frame(frames, body: dict) -> None:
+    """Writes the last frame (`done` or `failed`) whole, flushes it and ends the process with exit 0; never returns."""
+    text = json.dumps(body, ensure_ascii=True) + "\n"
+    for stream in (sys.stdout, sys.stderr):  # stray library output still buffered goes to the logs first
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    _THE_END.acquire()
+    try:
+        frames.write(text)
+        frames.flush()
+    except OSError:  # the reader is gone: the frame did not arrive whole
+        os._exit(EXIT_PARENT_GONE)
+    os._exit(0)
 
 
 def main() -> int:
@@ -178,7 +219,7 @@ def main() -> int:
     level = os.environ.get("AO_WORKER_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(level=level if isinstance(logging.getLevelName(level), int) else "INFO", stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    frame(frames, {"event": "accepted"})
+    frame(frames, {"event": "accepted", "pid": os.getpid()})
     # 7. The job.
     from . import transcribe
 
@@ -186,13 +227,14 @@ def main() -> int:
     job.status = "running"
     ctx = OneJobContext(job, frames)
     log.info("one-job process: job %s accepted", job.id)
-    # 8. Run it as the worker runs a job, and send its end.
+    # 8. Run it as the worker runs a job, and send its end (the process ends there, with exit 0).
     status, result, error = execute(job, transcribe.run, ctx, True)
     if status == "done":
-        frame(frames, {"event": "done", "result": result})
+        end = {"event": "done", "result": result}
     else:
-        frame(frames, {"event": "failed", "error": error or {"code": "INTERNAL", "message": f"cancelled in {JOB_TYPE}"}})
-    return 0
+        end = {"event": "failed", "error": error or {"code": "INTERNAL", "message": f"cancelled in {JOB_TYPE}"}}
+    send_last_frame(frames, end)
+    return 0  # not reached: send_last_frame ends the process
 
 
 if __name__ == "__main__":
