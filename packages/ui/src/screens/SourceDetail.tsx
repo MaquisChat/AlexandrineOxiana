@@ -346,6 +346,8 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       setRechecking(false);
       setRecheckNote(undefined);
       setRetry({ state: "idle" });
+      // R29-H H-1: a hide or List again still out belongs to the source before; its end (dropped by `gen`) clears nothing.
+      setRowsBusy(false);
     }
     const g = gen.current;
     let live = true;

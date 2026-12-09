@@ -1077,4 +1077,146 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect((await within(region).findByRole("alert")).textContent).toBe("This library is read-only, so nothing was changed.");
     await waitFor(() => expect(asked.reads).toBe(reads + 1));
   });
+
+  // ---- R29-H fixes: the busy mark belongs to one request (H-1) ----
+  /** A gate a request waits at until the test opens it. */
+  const gate = () => {
+    let open!: () => void;
+    const held = new Promise<void>((r) => (open = r));
+    return { held, open };
+  };
+  /**
+   * Several sources' records, kept by the handlers as `serve` keeps one. A hide or List again of a source waits at that
+   * source's gate (when it has one) before it changes the record; `answered` counts the changes that got past it.
+   */
+  function serveMany(bySid: Record<string, Array<Record<string, unknown>>>, gates: Record<string, Promise<void>> = {}) {
+    const recs: Record<string, { assets: Array<Record<string, unknown>> } & Record<string, unknown>> = {};
+    for (const [sid, assets] of Object.entries(bySid)) recs[sid] = { ...SOURCE_FILE, source: { ...SOURCE_FILE.source, id: sid }, assets };
+    const asked = { reads: 0, hides: [] as string[], shows: [] as string[], answered: 0 };
+    server.use(
+      http.get(url("/projects/:id/sources/:sid"), ({ params }) => {
+        asked.reads++;
+        return HttpResponse.json(recs[String(params.sid)]);
+      }),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+      http.post(url("/projects/:id/sources/:sid/assets/:aid/hide-row"), async ({ params }) => {
+        const sid = String(params.sid);
+        asked.hides.push(`${sid}/${String(params.aid)}`);
+        await gates[sid];
+        const r = recs[sid]!;
+        r.assets = r.assets.map((a) => (a.id === params.aid ? { ...a, hiddenFromListAt: HID } : a));
+        asked.answered++;
+        return HttpResponse.json(r);
+      }),
+      http.post(url("/projects/:id/sources/:sid/show-rows"), async ({ params }) => {
+        const sid = String(params.sid);
+        asked.shows.push(sid);
+        await gates[sid];
+        const r = recs[sid]!;
+        r.assets = r.assets.map((a) => (a.status === "destroyed" ? Object.fromEntries(Object.entries(a).filter(([k]) => k !== "hiddenFromListAt")) : a));
+        asked.answered++;
+        return HttpResponse.json(r);
+      }),
+    );
+    return { asked, recs };
+  }
+  const props = () => ({ api: testApi(), projectId: "p1", readOnly: false, onClose: () => undefined });
+  const listAgainOf = (region: HTMLElement) => within(region).getByRole("button", { name: "List again" }) as HTMLButtonElement;
+
+  for (const what of ["a hide", "List again"] as const) {
+    it(`H-1 (1): another source shown while ${what} is still out: its menu item and its List again are not disabled, and a hide there is sent`, async () => {
+      const a = gate();
+      const { asked } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g0", "zero.m4a", { hiddenFromListAt: HID })], s2: [gone("g2", "two.m4a"), gone("g3", "three.m4a", { hiddenFromListAt: HID })] }, { s1: a.held });
+      const view = render(<SourceDetail {...props()} sourceId="s1" />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      if (what === "a hide") {
+        fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+        fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+        await waitFor(() => expect(asked.hides).toEqual(["s1/g1"]));
+      } else {
+        fireEvent.click(listAgainOf(region));
+        await waitFor(() => expect(asked.shows).toEqual(["s1"]));
+      }
+      view.rerender(<SourceDetail {...props()} sourceId="s2" />);
+      await waitFor(() => expect(lineOf(region, "two.m4a")).toBeTruthy());
+      // Source 1's change is still out.
+      expect(asked.answered).toBe(0);
+      expect(listAgainOf(region).disabled).toBe(false);
+      fireEvent.contextMenu(lineOf(region, "two.m4a")!);
+      const item = screen.getByRole("menuitem", { name: HIDE }) as HTMLButtonElement;
+      expect(item.disabled).toBe(false);
+      fireEvent.click(item);
+      await waitFor(() => expect(lineOf(region, "two.m4a")).toBeUndefined());
+      expect(asked.hides.filter((h) => h.startsWith("s2/"))).toEqual(["s2/g2"]);
+      a.open();
+      await waitFor(() => expect(asked.answered).toBe(2));
+    });
+  }
+
+  it("H-1 (2): the same source read again while a hide is out (refreshKey): the mark is cleared when that hide's answer arrives, and when its refusal arrives", async () => {
+    for (const refuse of [false, true]) {
+      const a = gate();
+      const { asked } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g0", "zero.m4a", { hiddenFromListAt: HID })] }, { s1: a.held });
+      if (refuse) {
+        server.use(
+          http.post(url("/projects/:id/sources/:sid/assets/:aid/hide-row"), async ({ params }) => {
+            asked.hides.push(`${String(params.sid)}/${String(params.aid)}`);
+            await a.held;
+            asked.answered++;
+            return HttpResponse.json({ error: { code: "CONFLICT", message: "Something changed in the meantime." } }, { status: 409 });
+          }),
+        );
+      }
+      const view = render(<SourceDetail {...props()} sourceId="s1" refreshKey={0} />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+      fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+      await waitFor(() => expect(listAgainOf(region).disabled).toBe(true));
+      const reads = asked.reads;
+      view.rerender(<SourceDetail {...props()} sourceId="s1" refreshKey={1} />);
+      await waitFor(() => expect(asked.reads).toBe(reads + 1));
+      a.open();
+      await waitFor(() => expect(asked.answered).toBe(1));
+      await waitFor(() => expect(listAgainOf(region).disabled).toBe(false));
+      if (refuse) {
+        expect(await within(region).findByRole("alert")).toBeTruthy();
+        fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+        expect((screen.getByRole("menuitem", { name: HIDE }) as HTMLButtonElement).disabled).toBe(false);
+      } else expect(lineOf(region, "one.m4a")).toBeUndefined();
+      cleanup();
+    }
+  });
+
+  it("H-1 (3): the end of an older request never clears the mark of a newer one, and changes nothing shown for the newer source", async () => {
+    const a = gate();
+    const b = gate();
+    const { asked } = serveMany({ s1: [gone("g1", "one.m4a")], s2: [gone("g2", "two.m4a"), gone("g3", "three.m4a", { hiddenFromListAt: HID })] }, { s1: a.held, s2: b.held });
+    const view = render(<SourceDetail {...props()} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+    await waitFor(() => expect(asked.hides).toEqual(["s1/g1"]));
+    view.rerender(<SourceDetail {...props()} sourceId="s2" />);
+    await waitFor(() => expect(lineOf(region, "two.m4a")).toBeTruthy());
+    fireEvent.contextMenu(lineOf(region, "two.m4a")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+    await waitFor(() => expect(asked.hides).toEqual(["s1/g1", "s2/g2"]));
+    expect(listAgainOf(region).disabled).toBe(true);
+    // Source 1's answer arrives: source 2 is still marked busy, and its record and lines are still its own.
+    a.open();
+    await waitFor(() => expect(asked.answered).toBe(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listAgainOf(region).disabled).toBe(true);
+    expect(lineOf(region, "two.m4a")).toBeTruthy();
+    expect(lineOf(region, "one.m4a")).toBeUndefined();
+    expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe(ONE);
+    // Source 2's own answer clears it.
+    b.open();
+    await waitFor(() => expect(lineOf(region, "two.m4a")).toBeUndefined());
+    expect(listAgainOf(region).disabled).toBe(false);
+    expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe("2 destroyed files are not listed.");
+  });
 });
