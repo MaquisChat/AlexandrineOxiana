@@ -155,6 +155,8 @@ export type {
   WorkerJob,
   WorkerJobType,
 } from "./worker-client.js";
+export { TRANSCRIPTION_SLOTS, defaultJobProcessLauncher } from "./job-process.js";
+export type { JobProcess, JobProcessExit, JobProcessLauncher, JobProcessRequest, OneJobEvent } from "./job-process.js";
 export { ResourceMissingError } from "./resources.js";
 
 // Whole-channel capture and transcription (R668, R669): the lists' records in the job journal.

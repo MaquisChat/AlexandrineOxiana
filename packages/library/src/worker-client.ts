@@ -49,7 +49,7 @@ import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHa
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes } from "./repo/io.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
-import { mediaWorkerSourceDir } from "./resources.js";
+import { devWorkerPython, workerArgv } from "./job-process.js";
 
 export type { JobAbout, JobInputAsset, JobRecord, WorkerJobType } from "./job-journal.js";
 
@@ -1567,12 +1567,6 @@ export interface WorkerHandle extends WorkerEndpoint {
   stop(): Promise<void>;
 }
 
-/** The media worker's source folder (its dev venv); none in a built folder, where AO_WORKER_BIN is required. */
-const workerDir = (): string => {
-  const dir = mediaWorkerSourceDir();
-  if (!dir) throw new Error("The media worker is not configured: set AO_WORKER_BIN to the packaged worker.");
-  return dir;
-};
 const READY_RE = /^AO_WORKER_READY port=(\d+)\s*$/;
 
 // The worker (and the tools it runs) get only what they need from the app's environment.
@@ -1601,23 +1595,10 @@ export function workerEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   return out;
 }
 
-export function devWorkerPython(): string {
-  return join(workerDir(), ".venv", process.platform === "win32" ? "Scripts\\python.exe" : "bin/python");
-}
+export { devWorkerPython };
 
 export async function startWorker(opts: StartWorkerOptions = {}): Promise<WorkerHandle> {
-  let argv = opts.command;
-  let cwd: string | undefined;
-  if (!argv) {
-    if (process.env.AO_WORKER_BIN) {
-      argv = [process.env.AO_WORKER_BIN];
-    } else {
-      const py = opts.python ?? devWorkerPython();
-      if (!existsSync(py)) throw new Error(`media worker venv not found (${py}); run \`pnpm setup:py\``);
-      argv = [py, "-m", "ao_worker"];
-      cwd = workerDir();
-    }
-  }
+  const { argv, cwd } = opts.command ? { argv: opts.command, cwd: undefined } : workerArgv("worker", opts.python);
   const token = randomBytes(32).toString("hex");
   const child = spawn(argv[0]!, argv.slice(1), {
     cwd,
