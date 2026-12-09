@@ -1061,8 +1061,8 @@ export class WorkerClient {
    * FR-828 point 4: runs a job in a process of its own (design FR-828 P4, D.1 steps 2 to 10). Waits for the slot (one
    * transcription at a time; the wait ends at a lock, a destruction, the caller's abort or the client's close), then in
    * ONE synchronous step checks every stop and starts the process, registered at once where the lock and a destruction
-   * kill it (`ownRef`). Reads its frames (`accepted` records the job running, and kills a process whose `accepted` does not
-   * name its own pid; progress goes to `onProgress`), and awaits
+   * kill it (`ownRef`). Reads its frames (`accepted` records the job running; a process whose `accepted` does not name its
+   * own pid, or that sends any other frame the protocol does not allow, is killed at once; progress goes to `onProgress`), and awaits
    * its exit, at a lock only up to LOCK_CANCEL_BOUND_MS from the lock (`cut.ended` stays false: the place stays held).
    * Undefined when a lock or a destruction cut it; else the outcome as the worker's job state: done only after exactly one
    * `done` frame, the end of its output and exit code 0 with nothing malformed; a `failed` or `refused` frame is the
@@ -1145,22 +1145,26 @@ export class WorkerClient {
         const seam = process.env.NODE_ENV === "test" ? jobProcessSeams.exitAfterLastFrameMs : undefined;
         exitTimer = setTimeout(() => proc.kill(), seam ?? EXIT_AFTER_LAST_FRAME_MS);
       };
+      // A frame the protocol does not allow: the run is malformed (FAILED at its exit), nothing more the process sends is
+      // taken (no `running` line can follow), and it is killed at once.
+      const notAllowed = () => {
+        malformed = true;
+        decided = true;
+        proc.kill();
+      };
       const reading = (async () => {
         for (;;) {
           const e = await proc.next();
           if (e === "eof") return void (eof = true);
           if (decided) continue;
           if (finals > 0) {
-            malformed = true; // nothing may follow the last frame
+            notAllowed(); // nothing may follow the last frame
             continue;
           }
           if (e.event === "accepted" && !accepted) {
             if (typeof e.pid !== "number" || e.pid !== proc.pid) {
-              // Not the process the engine started (another pid, or none): it is killed, never recorded running, and
-              // nothing more it sends is taken (FAILED at its exit).
-              malformed = true;
-              decided = true;
-              proc.kill();
+              // Not the process the engine started (another pid, or none).
+              notAllowed();
               continue;
             }
             accepted = true;
@@ -1190,7 +1194,9 @@ export class WorkerClient {
             error = e.error;
             lastFrame();
           } else {
-            malformed = true;
+            // Not a frame, an unknown event, `progress` or `done` before `accepted`, a second `accepted`, a progress
+            // value that is no finite number.
+            notAllowed();
           }
         }
       })();

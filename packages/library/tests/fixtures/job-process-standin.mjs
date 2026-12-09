@@ -152,6 +152,23 @@ async function run() {
     case "self-kill":
       frame({ event: "accepted", pid: process.pid });
       return process.kill(process.pid, "SIGKILL");
+    case "done-first-hold":
+      // A done frame before any accepted frame (not allowed); then it holds: only a kill ends it early.
+      frame({ event: "done", result: result() });
+      await hold();
+      return;
+    case "not-json-hold":
+      // After its accepted frame, a line that is no frame; then it holds: only a kill ends it early.
+      frame({ event: "accepted", pid: process.pid });
+      process.stdout.write("this is not a frame\n");
+      await hold();
+      return frame({ event: "done", result: result() });
+    case "done-extra-hold":
+      // A frame after its last frame (not allowed); then it holds: only a kill ends it early.
+      frame({ event: "accepted", pid: process.pid });
+      frame({ event: "done", result: result() });
+      frame({ event: "progress", value: 1 });
+      return await new Promise(() => {});
     case "chatty": {
       frame({ event: "accepted", pid: process.pid });
       // Blocking writes, as a Python library's: a pipe nobody reads blocks here once it is full (64 KiB).

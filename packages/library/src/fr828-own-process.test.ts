@@ -1102,6 +1102,59 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     expect(await slotFree()).toBe(true);
   });
 
+  for (const [mode, why] of [
+    ["done-first-hold", "a done frame before any accepted frame"],
+    ["not-json-hold", "a line that is no frame after the accepted frame"],
+    ["done-extra-hold", "a frame after the last frame"],
+  ] as const) {
+    it(`M: a frame the protocol does not allow kills the process at once (${why}): FAILED, never running after it, nothing stored, the slot free`, async () => {
+      // B's bound set long here: the kill seen is the malformed frame's, not the bound's.
+      jobProcessSeams.exitAfterLastFrameMs = 60_000;
+      const { p, input } = await plain();
+      const launcher = standinLauncher(mode);
+      const { c } = newClient(launcher);
+      const job = tjob(input, false);
+      // The stand-in holds after the frame: only the engine's kill ends it before the test's release.
+      const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+      expect(err).toBeInstanceOf(WorkerJobError);
+      expect((err as WorkerJobError).code).toBe("FAILED");
+      expect(alive(launcher.procs[0]!.pid)).toBe(false);
+      expect(launcher.procs).toHaveLength(1);
+      expect(job.finished).toEqual([]);
+      expect(await walk(dirname(job.output))).toEqual([]);
+      const statuses = (await journalLines(p.id)).map((l) => [l.status, l.error]);
+      if (mode === "done-first-hold")
+        expect(statuses).toEqual([
+          ["queued", undefined],
+          ["failed", "FAILED"],
+        ]);
+      else expect(statuses.at(-1)).toEqual(["failed", "FAILED"]);
+      expect(await plainFiles([OUT_MARK])).toEqual([]);
+      expect(await slotFree()).toBe(true);
+    });
+  }
+
+  it("I4: a wrong-pid accepted and the right one in one chunk: the second is never taken (decided), the journal is queued then failed FAILED", async () => {
+    const { p, input } = await plain();
+    const launcher = fakeLauncher({ exitAfterKillMs: 10 });
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    const t = track(c.submit(p.id, job));
+    await until(() => launcher.procs.length === 1);
+    const proc = launcher.procs[0]!;
+    proc.push({ event: "accepted", pid: proc.pid! + 1 });
+    proc.push({ event: "accepted", pid: proc.pid });
+    const err = await within(t.run, 5_000);
+    expect(proc.kills).toBeGreaterThan(0);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect((await journalLines(p.id)).map((l) => [l.status, l.error])).toEqual([
+      ["queued", undefined],
+      ["failed", "FAILED"],
+    ]);
+    expect(await slotFree()).toBe(true);
+  });
+
   it("K15: a process ended by someone else fails, it is not left pending; a later resumePending runs nothing", async () => {
     const { p, input } = await plain();
     const launcher = standinLauncher("self-kill");
