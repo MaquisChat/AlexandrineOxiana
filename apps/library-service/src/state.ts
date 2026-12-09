@@ -54,6 +54,7 @@ import {
   type SourceWait,
   type ToolsUpdate,
   type WorkerClient,
+  type JobProcessLauncher,
   type WorkerEndpoint,
   type WorkerToolsClient,
   type CaptureOptions,
@@ -130,17 +131,19 @@ export interface WorkerProvider {
  * The worker client of an open library. It is given the index handle itself, not its current
  * connection, so that job rows reach the live database after a rebuild swaps it.
  */
-export function workerClientFor(Client: typeof WorkerClient, worker: WorkerEndpoint, repo: Repo, index?: IndexHandle): WorkerClient {
-  return new Client({ repo, worker, pollMs: 200, ...(index ? { index } : {}) });
+export function workerClientFor(Client: typeof WorkerClient, worker: WorkerEndpoint, repo: Repo, index?: IndexHandle, jobProcess?: JobProcessLauncher): WorkerClient {
+  return new Client({ repo, worker, pollMs: 200, ...(index ? { index } : {}), ...(jobProcess ? { jobProcess } : {}) });
 }
 
 /** The default worker: `AO_WORKER_BIN`, or the venv made by `pnpm setup:py`. */
 export const defaultWorkerProvider = (onLog?: (line: string) => void): WorkerProvider => ({
   async start() {
     const mw = await startMediaWorker(onLog ? { onLog } : {});
-    const { WorkerClient } = await import("@ao/library");
+    const { WorkerClient, defaultJobProcessLauncher } = await import("@ao/library");
+    // FR-828 point 4: each transcription runs in a process of its own, which the engine kills (never the HTTP path).
+    const jobProcess = defaultJobProcessLauncher(onLog ? { onLog } : {});
     return {
-      clientFor: (repo, index) => workerClientFor(WorkerClient, mw.handle, repo, index),
+      clientFor: (repo, index) => workerClientFor(WorkerClient, mw.handle, repo, index, jobProcess),
       versions: () => mw.versions(),
       updateTools: () => mw.updateTools(),
       tools: mw.tools,

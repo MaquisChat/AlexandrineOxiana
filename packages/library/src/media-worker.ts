@@ -4,6 +4,7 @@
  * the yt-dlp update. Moved here from the CLI (Task 30) so both apps share it.
  */
 import type { IndexHandle } from "./index/db.js";
+import { defaultJobProcessLauncher } from "./job-process.js";
 import type { Repo } from "./repo/repo.js";
 import { WorkerClient, WorkerToolsClient, WorkerUnavailableError, startWorker, type WorkerHandle } from "./worker-client.js";
 
@@ -53,7 +54,8 @@ export async function startMediaWorker(opts: { repo?: Repo | undefined; index?: 
     handle,
     get client() {
       if (!repo) throw new Error("this worker was started without a library");
-      client ??= new WorkerClient({ repo, worker: handle, pollMs: opts.pollMs ?? 200, ...(index ? { index } : {}) });
+      // FR-828 point 4: each transcription runs in a process of its own (never through the worker's HTTP path).
+      client ??= new WorkerClient({ repo, worker: handle, pollMs: opts.pollMs ?? 200, ...(index ? { index } : {}), jobProcess: defaultJobProcessLauncher(opts.onLog ? { onLog: opts.onLog } : {}) });
       return client;
     },
     versions: async () => (await call<{ versions: Record<string, string | null> }>(handle, "GET", "/health")).versions,
