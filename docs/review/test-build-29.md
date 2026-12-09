@@ -2,11 +2,11 @@
 
 Written 9 December, 3:19 am US Central.
 
-**Build 29 was requested on 9 December at 2:48 am US Central and is NOT YET CONFIRMED.** I cannot see GitHub's build pages from where I work. So G1 comes first: go on only when “Desktop (macOS)”, one of the two runs named "Build request 29: …", has a green tick. Build 29 holds everything build 28 held, so it is the build for every test here.
+**Build 29 is CONFIRMED GREEN (9 December, 11:20 am US Central).** Your photo of GitHub's page shows both runs named "Build request 29: …" with a green tick (CI #423 and Desktop (macOS) #41). From G1 only step 5 is still open: the two lines beginning "telemetry:" and "one-job:" (a photo of that box is enough). Build 29 holds everything build 28 held, so it is the build for every test here.
 
 **If you started with the file for build 28:** everything you answered stays valid, and every card of that file can be done with build 29, word for word. What is new here: G1 asks for two lines from the build's page (step 5) and says what to do if one particular step is red (step 4); and there is one new card, T7 (“Hide from this list”).
 
-**If build 29's Mac run is not green,** build 28 is still the build to test, with the file for build 28 (`docs/review/test-build-28.md`); for that I still need the colour of the two runs named "Build request 28: …".
+**Build 28** no longer needs looking at: build 29 holds everything it held.
 
 **Where to get it:** open https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights , click the run named "Build request 29: …", scroll down to "Artifacts". Part 1 walks you through it.
 
