@@ -263,6 +263,7 @@ describe("FR-828 point 4: the job process launcher", () => {
       AO_WORKER_LOG_LEVEL: "DEBUG",
       LC_ALL: "C.UTF-8",
       TMPDIR: "/the-app-tmp",
+      ORT_DISABLE_TELEMETRY: "0",
     });
     const launcher = standinLauncher("ok");
     const tmpDir = join(scratch, "job", "tmp");
@@ -278,6 +279,8 @@ describe("FR-828 point 4: the job process launcher", () => {
     expect(r.env.LC_ALL).toBe("C.UTF-8");
     expect(r.env.AO_FAKE_SPEECH_CONTROL).toBe(control);
     expect(r.env.PYTHONUNBUFFERED).toBe("1");
+    // The voice filter library's usage reporting is off whatever the parent says (T).
+    expect(Object.entries(r.env).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY")).toEqual([["ORT_DISABLE_TELEMETRY", "1"]]);
     expect([r.env.TMPDIR, r.env.TEMP, r.env.TMP]).toEqual([tmpDir, tmpDir, tmpDir]);
     // Its command line is exactly the one given (nothing of the job's paths is added to it).
     expect(r.argv.slice(1)).toEqual([STANDIN, "ok"]);
@@ -314,9 +317,14 @@ describe("FR-828 point 4: the job process launcher", () => {
     }
   });
 
-  it("jobProcessEnv: the allow-list, its own temporary folder, unbuffered Python", () => {
+  it("jobProcessEnv: the allow-list, its own temporary folder, unbuffered Python, usage reporting always off", () => {
     const env = jobProcessEnv({ PATH: "/bin", HOME: "/h", Lang: "x", LC_CTYPE: "C", AO_WORKER_TOKEN: "t", AO_PASSPHRASE: "p", NODE_OPTIONS: "--x", PYTHONPATH: "/p", TMP: "/old" }, "/job/tmp");
-    expect(env).toEqual({ PATH: "/bin", HOME: "/h", Lang: "x", LC_CTYPE: "C", TMPDIR: "/job/tmp", TEMP: "/job/tmp", TMP: "/job/tmp", PYTHONUNBUFFERED: "1" });
+    expect(env).toEqual({ PATH: "/bin", HOME: "/h", Lang: "x", LC_CTYPE: "C", TMPDIR: "/job/tmp", TEMP: "/job/tmp", TMP: "/job/tmp", PYTHONUNBUFFERED: "1", ORT_DISABLE_TELEMETRY: "1" });
+  });
+
+  it("T: jobProcessEnv: a parent's ORT_DISABLE_TELEMETRY (any letter case) is never copied; the helper always gets exactly one, \"1\"", () => {
+    const env = jobProcessEnv({ PATH: "/bin", ORT_DISABLE_TELEMETRY: "0", ort_disable_telemetry: "0" }, "/job/tmp");
+    expect(Object.entries(env).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY")).toEqual([["ORT_DISABLE_TELEMETRY", "1"]]);
   });
 
   it("K18 (slots): one transcription at a time; a second waits until the first's slot is released; a wait aborted holds nothing", async () => {

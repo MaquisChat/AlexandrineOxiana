@@ -49,14 +49,30 @@ const JOB_ENV_NAMES = new Set([
   "XDG_CACHE_HOME", "AO_MODELS_DIR", "AO_WORKER_LOG_LEVEL", "AO_FAKE_SPEECH_CONTROL",
 ]);
 
-/** The allow-listed subset of `env` a job process gets, with its own temporary folder (`tmpDir`) and unbuffered Python. */
+// FR-872: onnxruntime (the worker's voice filter) reports usage to an outside host unless this is set before its
+// first import. The worker forces it itself; every environment the app gives the worker's program (the long-lived
+// worker's and each job process's) holds it too, set by this one function.
+const TELEMETRY_OFF = "ORT_DISABLE_TELEMETRY";
+
+/** `env` with ORT_DISABLE_TELEMETRY=1 and no other spelling of that name (FR-872). */
+export function withTelemetryOff(env: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() !== TELEMETRY_OFF) out[k] = v;
+  out[TELEMETRY_OFF] = "1";
+  return out;
+}
+
+/**
+ * The allow-listed subset of `env` a job process gets, with its own temporary folder (`tmpDir`), unbuffered Python and
+ * ORT_DISABLE_TELEMETRY=1 (forced after the allow-list, which never copies the parent's value of that name).
+ */
 export function jobProcessEnv(env: NodeJS.ProcessEnv, tmpDir: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     const u = k.toUpperCase();
     if (v !== undefined && (JOB_ENV_NAMES.has(u) || u.startsWith("LC_"))) out[k] = v;
   }
-  return { ...out, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir, PYTHONUNBUFFERED: "1" };
+  return withTelemetryOff({ ...out, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir, PYTHONUNBUFFERED: "1" });
 }
 
 /** One frame of a job process (anything that is not one of these is `malformed`). */

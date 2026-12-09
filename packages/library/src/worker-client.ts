@@ -54,7 +54,7 @@ import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHa
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes } from "./repo/io.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
-import { acquireSlot, devWorkerPython, jobProcessSeams, workerArgv, type JobProcess, type JobProcessLauncher, type JobProcessRequest } from "./job-process.js";
+import { acquireSlot, devWorkerPython, jobProcessSeams, withTelemetryOff, workerArgv, type JobProcess, type JobProcessLauncher, type JobProcessRequest } from "./job-process.js";
 
 export type { JobAbout, JobInputAsset, JobRecord, WorkerJobType } from "./job-journal.js";
 
@@ -1845,18 +1845,6 @@ const WORKER_ENV_PREFIXES = ["LC_", "XDG_", "AO_"];
 // AO_SERVICE_TOKEN: the library service refuses to start with it set (it takes its token on standard
 // input, R98), so it cannot be here; denied anyway, in case another host process ever sets it.
 const WORKER_ENV_DENY = new Set(["AO_WORKER_TOKEN", "AO_PASSPHRASE", "AO_SERVICE_TOKEN"]);
-
-// FR-872: onnxruntime (the worker's voice filter) reports usage to an outside host unless this is set before its
-// first import. The worker forces it itself; every worker environment the app gives holds it too.
-const TELEMETRY_OFF = "ORT_DISABLE_TELEMETRY";
-
-/** `env` with ORT_DISABLE_TELEMETRY=1 and no other spelling of that name (FR-872). */
-function withTelemetryOff(env: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() !== TELEMETRY_OFF) out[k] = v;
-  out[TELEMETRY_OFF] = "1";
-  return out;
-}
 
 /** The allowlisted subset of `env` passed to the worker (names compared case-insensitively), plus
  * ORT_DISABLE_TELEMETRY=1 (FR-872). */
