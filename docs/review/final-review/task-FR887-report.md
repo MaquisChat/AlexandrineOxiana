@@ -51,3 +51,9 @@ On Linux the child reports 256 because Node there does not raise the soft limit;
 - On a Mac the zeroing of 2 GB through async fs.write and the timeout of 10 minutes were not tried; Mac disk speed is unknown. The 64-descriptor, large-copy timings need the Mac to mean anything.
 - (b) opens the files and removes the folder while they are open, which fails on Windows; that would show as `failed (<code>)`, not a crash.
 - No brief-listed command was refused.
+
+## Corrections (second commit, after the coordinator's reading of 18baf33)
+1. The step's name held a colon and a space, which made the workflow invalid YAML (the brief's own fault). New name: `Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)`, changed in the workflow and the tests. New test first, in the Mac workflow describe: no unquoted `name:` value holds ": " or " #" or ends with a colon. It failed by assertion on the old name (it printed the probe's step line; log FR887-c-red.log) and passes for every other name in the file. With the old name put back, it fails again (FR887-c-mut.log, "not ok 8"). The YAML check printed: `['build', 'extension', 'plan']`.
+2. The zeros are now synced with the asynchronous `fsync`, awaited. The real run now shows "largest pause 6 ms" (was 277 ms), zeroing 512 MB in 359 ms.
+3. Measurement (d) uses `ulimit -S -n 256` and the inner Node program prints `process.report.getReport().userLimits.open_files.soft`. The real run shows 20000 on this machine.
+Counts: held-copy-probe.test.mjs 4 pass; build-macos.test.mjs 42 pass (was 41, plus the name test); launch-check and mac-targets 76 pass; all 0 fail. Real run line (512 MB, 5.7 GB free): `held-copy: link count 0 after the name went: yes; zeros read back: yes; zeroing 512 MB took 359 ms, largest pause 6 ms; a lock's own part: 2 ms (512 MB and 20 files), 17 ms (500 files); open files for a Node process started at 256: 20000`
