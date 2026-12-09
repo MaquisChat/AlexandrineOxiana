@@ -18,6 +18,14 @@ the supplied ffprobe/ffmpeg, the transcript must contain words of the clip with 
 Each run ends with SIGTERM (in run 2 while a job is running); the worker and every process it
 started must be gone afterwards. A worker is also stopped if the test itself fails.
 
+In run 2, while that worker runs, `ao-worker --one-job` (one transcription in a process of its own, FR-828 point 4)
+is checked as the engine will use it, a second copy of the program beside the worker: (a) the clip with the `tiny`
+model gives `accepted`, progress and one `done` with the texts, exit 0; (b) a clip of more than ten minutes made here
+from the clip repeated, killed with SIGKILL 1, 3 and 6 s after the start, ends within 2 s each time; (c) started from
+a small parent process that is then SIGKILLed, it is gone within 3 s (its life line; on Linux also
+PR_SET_PDEATHSIG); (d) the worker still answers /health after every kill. One line starting `one-job:` gives the
+numbers (the CI run summaries show it).
+
 Network: every proxy variable points at a local "sentinel" that refuses (HTTP 403) and records
 each request. Nothing may be requested while starting and answering /health, nor while
 transcribing with the model on disk. The only download is that of the `tiny` model, done before
@@ -33,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -214,6 +223,271 @@ def alive(pid: int) -> bool:
         return True
     r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
+
+
+# ---------- one transcription in a process of its own (`ao-worker --one-job`) ----------
+
+ONE_JOB_KILL_AT_S = (1, 3, 6)
+ONE_JOB_KILL_BOUND_S = 2.0  # SIGKILL to the end of the process, each time
+ONE_JOB_ORPHAN_BOUND_S = 3.0  # the parent SIGKILLed to the child gone
+LONG_CLIP_MIN_S = 600
+
+# The small parent of check (c): starts the helper, names its pid, sends the job, then waits to be killed.
+# The helper's standard output is this parent's, so the smoke test reads the helper's frames too.
+ONE_JOB_PARENT = r"""
+import json, os, subprocess, sys, time
+request = json.loads(sys.argv[2])
+request["parent"] = os.getpid()
+child = subprocess.Popen([sys.argv[1], "--one-job"], stdin=subprocess.PIPE)
+print(json.dumps({"event": "child", "pid": child.pid}), flush=True)
+child.stdin.write((json.dumps(request) + "\n").encode())
+child.stdin.flush()
+while True:
+    time.sleep(60)
+"""
+
+
+class OneJob:
+    """A process that speaks the one-job line protocol: frames (one JSON object per line) read on a thread, each with
+    the seconds since the start; standard input kept open (the life line) until `stop`."""
+
+    def __init__(self, argv: list[str], env: dict, cwd: Path, request: dict | None):
+        self.t0 = time.monotonic()
+        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE)
+        self.frames: list[tuple[float, dict]] = []
+        self.malformed: list[str] = []
+        self.stderr: list[str] = []
+        self.cond = threading.Condition()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        threading.Thread(target=self._drain, daemon=True).start()
+        if request is not None:
+            self.proc.stdin.write((json.dumps(request) + "\n").encode())
+            self.proc.stdin.flush()
+
+    def _read(self) -> None:
+        for raw in self.proc.stdout:
+            t = time.monotonic() - self.t0
+            try:
+                f = json.loads(raw)
+            except ValueError:
+                f = None
+            with self.cond:
+                if isinstance(f, dict):
+                    self.frames.append((t, f))
+                else:
+                    self.malformed.append(raw[:120].decode("ascii", "replace"))
+                self.cond.notify_all()
+
+    def _drain(self) -> None:
+        for line in self.proc.stderr:
+            self.stderr.append(line.decode("utf-8", "replace").rstrip())
+            del self.stderr[:-20]
+
+    def events(self) -> list[str]:
+        with self.cond:
+            return [f.get("event") for _, f in self.frames]
+
+    def wait_for(self, pred, timeout: float) -> bool:
+        with self.cond:
+            return self.cond.wait_for(lambda: pred([f for _, f in self.frames]), timeout)
+
+    def ended(self) -> bool:
+        return any(e in ("done", "failed", "refused") for e in self.events())
+
+    def kill_timed(self) -> float | None:
+        """SIGKILL; the seconds until waitpid returned, or None when it had not after 10 s."""
+        t = time.monotonic()
+        self.proc.kill()
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            return None
+        return time.monotonic() - t
+
+    def stop(self, timeout: float = 10) -> int | None:
+        """The exit code once the process ended by itself (standard input still open until then)."""
+        try:
+            rc = self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            rc = None
+        self.reader.join(5)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        return rc
+
+
+def make_long_clip(src: Path, dst: Path, min_sec: float) -> float:
+    """`src` repeated until at least `min_sec` long (speech throughout, so the recognition is still running at the
+    kills); written in the temporary folder, never in the repository. Returns its length in seconds."""
+    import wave
+
+    with wave.open(str(src)) as r:
+        params = r.getparams()
+        frames = r.readframes(r.getnframes())
+    times = math.ceil(min_sec / (params.nframes / params.framerate))
+    with wave.open(str(dst), "wb") as w:
+        w.setparams(params)
+        for _ in range(times):
+            w.writeframes(frames)
+    return times * params.nframes / params.framerate
+
+
+def one_job_env(env: dict) -> dict:
+    """What the engine passes a one-job process: the worker's environment without its port and tools folder."""
+    return {k: v for k, v in env.items() if k not in ("AO_WORKER_PORT", "AO_TOOLS_DIR")}
+
+
+def one_job_line(nums: dict) -> str:
+    def ms(v) -> str:
+        return "n/a" if v is None else str(round(v * 1000))
+
+    answering = {True: "worker still answering", False: "worker NOT answering", None: "worker n/a"}[nums.get("answering")]
+    return (f"one-job: kill to exit max {ms(nums.get('killMax'))} ms; parent killed, child gone in {ms(nums.get('orphan'))} ms; "
+            f"{answering}; load tiny {ms(nums.get('load'))} ms")
+
+
+def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_model: bool, sentinel: Sentinel) -> None:
+    """Checks (a) to (d) of `ao-worker --one-job` beside the running worker `w` (see the module's docstring)."""
+    print("run 2, --one-job: one transcription in a process of its own, beside the worker", flush=True)
+    nums: dict = {}
+    names = {
+        "a": "one-job (a): the clip with the tiny model: accepted, progress, one done with the texts, exit 0, nothing written",
+        "b": f"one-job (b): a clip of {LONG_CLIP_MIN_S // 60}+ minutes SIGKILLed at {', '.join(map(str, ONE_JOB_KILL_AT_S))} s "
+             f"while recognising ends within {ONE_JOB_KILL_BOUND_S:g} s each time",
+        "c": f"one-job (c): its parent SIGKILLed, the helper is gone within {ONE_JOB_ORPHAN_BOUND_S:g} s",
+    }
+    if not SPEECH_CLIP.exists() or not have_model:
+        for n in names.values():
+            if not SPEECH_CLIP.exists():
+                res.missing(n, "clip", "speech clip missing: run `pnpm fetch-fixtures`")
+            else:
+                res.missing(n, "model", res.info.get("model", "tiny model not available"))
+        line = one_job_line(nums)
+        res.info["oneJob"] = line
+        print(line, flush=True)
+        return
+    d = root / "one-job"
+    d.mkdir()
+    jenv = one_job_env(env)
+    argv = [str(exe), "--one-job"]
+
+    def request(clip: Path, out: str) -> dict:
+        return {"type": "audio.transcribe", "input": str(clip), "output": str(d / out),
+                "params": {"model": "tiny", "language": "en", "returnText": True}, "parent": os.getpid()}
+
+    def health() -> bool:
+        try:
+            status, body = w.request("GET", "/health")
+        except OSError:
+            return False
+        return status == 200 and isinstance(body, dict) and body.get("ok") is True
+
+    answering: list[bool] = []
+
+    # (a) and (d): a whole transcription in a second copy of the program while the worker runs.
+    sentinel.take()
+    oj = OneJob(argv, jenv, root, request(SPEECH_CLIP, "a"))
+    try:
+        accepted = oj.wait_for(lambda fs: any(f.get("event") in ("accepted", "refused") for f in fs), 120)
+        both = accepted and oj.proc.poll() is None and w.proc.poll() is None and health()
+        res.check("one-job (d): the helper and the worker run at once (the worker answers /health meanwhile)", both,
+                  None if both else {"events": oj.events(), "helperExit": oj.proc.poll(), "stderr": oj.stderr[-5:]})
+        oj.wait_for(lambda fs: any(f.get("event") in ("done", "failed", "refused") for f in fs), 600)
+        rc = oj.stop(30)
+    finally:
+        if oj.proc.poll() is None:
+            oj.proc.kill()
+    events = oj.events()
+    done = [f for _, f in oj.frames if f.get("event") == "done"]
+    result = done[0].get("result", {}) if done else {}
+    texts = result.get("texts") or {}
+    try:
+        heard = " ".join(s.get("text", "") for s in json.loads(texts.get("segments.json", "[]"))).lower()
+    except (ValueError, AttributeError):
+        heard = ""
+    found = [x for x in CLIP_WORDS if x in heard]
+    ok = (rc == 0 and events[:1] == ["accepted"] and "progress" in events and events.count("done") == 1
+          and events[-1] == "done" and not oj.malformed and (result.get("meta") or {}).get("model") == "tiny"
+          and sorted(texts) == ["segments.json", "transcript.vtt"] and len(found) >= 2 and not (d / "a").exists())
+    res.check(names["a"], ok, {"exit": rc, "events": sorted(set(events)), "frames": len(events), "wordsFound": found,
+                               "malformed": oj.malformed[:3], **({} if ok else {"stderr": oj.stderr[-5:]})})
+    net = sentinel.take()
+    res.check("one-job (a): no network request while transcribing with the model on disk", not net, net or None)
+    # The model's load in a fresh process: from the progress frame sent before it (0.02) to the one after (0.05).
+    pts = [(t, f.get("value", 0)) for t, f in oj.frames if f.get("event") == "progress"]
+    before = [t for t, v in pts if v < 0.05]
+    after = [t for t, v in pts if v >= 0.05]
+    if before and after:
+        nums["load"] = after[0] - before[-1]
+    res.info["oneJobSec"] = {"accepted": next((round(t, 2) for t, f in oj.frames if f.get("event") == "accepted"), None),
+                             "end": round(oj.frames[-1][0], 2) if oj.frames else None}
+
+    # (b) and (d): SIGKILL while recognising a long clip.
+    long_clip = d / "long.wav"
+    seconds = make_long_clip(SPEECH_CLIP, long_clip, LONG_CLIP_MIN_S)
+    res.info["oneJobLongClipSec"] = round(seconds, 1)
+    kills: list[float | None] = []
+    running_at_kill: list[bool] = []
+    phase_at_kill: list[str] = []  # where the helper was: starting, accepted, or its last progress value
+    for at in ONE_JOB_KILL_AT_S:
+        oj = OneJob(argv, jenv, root, request(long_clip, f"b{at}"))
+        try:
+            time.sleep(max(0.0, oj.t0 + at - time.monotonic()))
+            running_at_kill.append(oj.proc.poll() is None and not oj.ended())
+            with oj.cond:
+                last = oj.frames[-1][1] if oj.frames else {}
+            phase_at_kill.append(str(last.get("value", last.get("event", "starting"))))
+            kills.append(oj.kill_timed())
+        finally:
+            oj.stop(5)
+        answering.append(health())
+    ok = all(running_at_kill) and all(k is not None and k <= ONE_JOB_KILL_BOUND_S for k in kills)
+    if all(k is not None for k in kills):
+        nums["killMax"] = max(kills)
+    res.check(names["b"], ok, {"killToExitMs": [None if k is None else round(k * 1000) for k in kills],
+                               "stillRunningAtKill": running_at_kill, "phaseAtKill": phase_at_kill,
+                               "clipSec": round(seconds, 1)})
+
+    # (c): the parent SIGKILLed while the helper recognises.
+    parent = OneJob([sys.executable, "-I", "-c", ONE_JOB_PARENT, str(exe), json.dumps(request(long_clip, "c"))], jenv, root, None)
+    child_pid = None
+    try:
+        started = parent.wait_for(lambda fs: any(f.get("event") == "child" for f in fs)
+                                  and any(f.get("event") == "progress" and f.get("value", 0) >= 0.05 for f in fs), 120)
+        child_pid = next((f.get("pid") for _, f in parent.frames if f.get("event") == "child"), None)
+        gone = None
+        if started and child_pid:
+            parent.proc.kill()
+            parent.proc.wait(10)
+            t = time.monotonic()
+            while time.monotonic() - t < 10:
+                if not alive(child_pid):
+                    gone = time.monotonic() - t
+                    break
+                time.sleep(0.01)
+        nums["orphan"] = gone
+        res.check(names["c"], gone is not None and gone <= ONE_JOB_ORPHAN_BOUND_S,
+                  {"recognising": started, "goneMs": None if gone is None else round(gone * 1000),
+                   **({} if started else {"events": parent.events(), "stderr": parent.stderr[-5:]})})
+    finally:
+        if parent.proc.poll() is None:
+            parent.proc.kill()
+        parent.stop(5)
+        if child_pid and alive(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+    answering.append(health())
+
+    nums["answering"] = all(answering)
+    res.check("one-job (d): the worker still answers /health after every kill", all(answering), answering)
+    line = one_job_line(nums)
+    res.info["oneJob"] = line
+    print(line, flush=True)
 
 
 # ---------- fixtures and independent checks of outputs ----------
@@ -523,6 +797,8 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             res.check(name, ok, facts)
             net = sentinel.take()
             res.check("no network request while transcribing with the model on disk (the proxy refuses everything)", not net, net or None)
+
+        run_one_job(res, exe, root, w, clean_env(root, str(bin_), models, tools, sentinel.url), have_model, sentinel)
 
         job = w.submit("video.proxy", fx["long"], out / "long.mp4") if "long" in fx and "ffmpeg" in linked else None
         sigterm_check(res, w, "run 2", job)

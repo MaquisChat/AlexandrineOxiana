@@ -326,6 +326,8 @@ jobs:
           b=apps/desktop/sidecars/ao-worker-x86_64-unknown-linux-gnu
           [ -d "$b" ] || exit 0
           echo "Packaged worker: $(du -sh "$b" | cut -f1) on disk" >> "$GITHUB_STEP_SUMMARY"
+          # FR-828 point 4: the smoke test's `one-job:` line (its own exit code is the gate, not this line).
+          grep -ho 'one-job: kill to exit[^"]*' apps/desktop/sidecars/*.smoke.json >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

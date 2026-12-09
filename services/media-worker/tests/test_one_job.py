@@ -512,3 +512,27 @@ def test_a_job_error_is_a_failed_frame_with_its_code(tmp_path, helpers):
     assert h.finish() == 0
     err = h.frames()[-1]["error"]
     assert err["code"] == "MODEL_UNAVAILABLE" and err["tool"] == "speech-tiny"
+
+
+def test_the_fake_speech_script_runs_one_job(tmp_path, helpers):
+    """The engine's tests start `<fake-speech>/ao-worker --one-job` as they would start the packaged program."""
+    h = _start(helpers, tmp_path)  # only for the planted model and the control folder
+    h.close_input()
+    h.wait(30)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AO_", "PYTHON"))}
+    env.update(AO_MODELS_DIR=str(tmp_path / "models"), AO_FAKE_SPEECH_CONTROL=str(h.control))
+    p = subprocess.Popen([str(FAKE_SPEECH / "ao-worker"), "--one-job"], env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        p.stdin.write(_line(_request(tmp_path)))
+        p.stdin.flush()
+        out = p.stdout.read()  # to the end: the process wrote its frames and exited
+        assert p.wait(30) == 0
+    finally:
+        p.stdin.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    frames = [json.loads(line) for line in out.decode("ascii").splitlines()]
+    assert frames[0] == {"event": "accepted"} and frames[-1]["event"] == "done"
+    assert sorted(frames[-1]["result"]["texts"]) == ["segments.json", "transcript.vtt"]

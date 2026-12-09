@@ -62,6 +62,27 @@ private scratch folder `<dirname(output)>/.work-<job id>` (0700) that its child 
 `TMPDIR`/`TEMP`/`TMP`, so temporary copies of (possibly decrypted) inputs never reach the system
 temp folder; it is removed when the job ends, including after a cancel.
 
+### One transcription in a process of its own (`--one-job`)
+
+`python -m ao_worker.one_job` (packaged: `ao-worker --one-job`, exactly that one argument) runs ONE
+transcription and exits (FR-828 point 4): the engine can end it at once with SIGKILL, for example when a
+project is locked. Nothing in the app starts it yet. Its line protocol, one JSON object per line, ASCII:
+
+- **Standard input:** one request line of at most 1 MiB,
+  `{"type":"audio.transcribe","input":<abs path>,"output":<abs path>,"params":{...},"parent":<pid of the starter>}`,
+  checked as `POST /jobs` checks a job (other job types are refused). Standard input then stays open: it is
+  the **life line**. Its end, or an end before a whole line arrived, ends the process at once with exit
+  code 70. On Linux the process also dies with its parent (`PR_SET_PDEATHSIG`) and exits 70 if `parent`
+  is not its parent any more.
+- **Standard output:** `{"event":"accepted"}`, `{"event":"progress","value":v}` once per whole percent, then
+  exactly one `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
+  and exit 0. A request it will not run gets one `{"event":"refused","error":{"code":"INVALID_REQUEST",
+  "message"}}` and exit 2 (also when `AO_WORKER_TOKEN` is in its environment: it takes no token).
+  Anything a library prints goes to standard error, never between the frames.
+- **Standard error:** logs, with codes and counts only.
+
+It sets no core files, starts no child process and has no scratch folder; with `returnText` it writes nothing.
+
 ## API
 
 All bodies are JSON. Errors are `{ error: { code, message, detail? } }`; a missing or wrong token
@@ -160,7 +181,8 @@ command: `AO_WORKER_BIN=<folder>/ao-worker` for `startWorker`, which writes the 
 standard input (kept open for the worker's life), passes `AO_WORKER_PORT=0` in the environment and
 reads `AO_WORKER_READY port=<n>` from stdout. SIGTERM ends it (exit 0) and its job processes. The
 executable also runs `ao-worker -m ocrmypdf …` and `ao-worker -m gallery_dl …`, because the worker
-starts those as `sys.executable -m`, and `ao-worker --self-check`; it refuses anything else.
+starts those as `sys.executable -m`, `ao-worker --self-check`, and `ao-worker --one-job` (one
+transcription in a process of its own, above); it refuses anything else.
 
 **Pin sets (R133, FR-730):** the default pins in `pyproject.toml` (direct dependencies only; what
 they bring with them takes the newest version of the day), the Apple-silicon set in
@@ -200,7 +222,10 @@ the worker reports: HEIC and DNG proxies decoded with Pillow (JPEG, 1024 px, EXI
 applied, not blank), the video proxy probed and fully decoded with the supplied ffprobe/ffmpeg
 (MP4, H.264/AAC, 240 lines, the input's duration), a three-page OCR, and a transcript containing
 at least two of "curiosity", "beside", "moment" with a timed segment. SIGTERM must leave no
-process behind. Every proxy variable points at a local sentinel that refuses and records
+process behind. Beside that worker, `ao-worker --one-job` must transcribe the clip (`accepted`, progress,
+one `done`), end within 2 s of a SIGKILL (at 1, 3 and 6 s into a clip of ten minutes made from the clip
+repeated), be gone within 3 s of its parent's SIGKILL, and leave the worker answering `/health`; one
+line starting `one-job:` gives the numbers, and the CI run summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
 requests: none may be made while starting, answering `/health`, or transcribing with the model on
 disk. The only download is the `tiny` model, once, before any worker starts (kept in
 `~/.cache/ao-worker-smoke-models` or `$AO_SMOKE_MODELS_DIR`; `--no-model-download` skips it). A

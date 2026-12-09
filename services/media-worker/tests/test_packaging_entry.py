@@ -83,3 +83,20 @@ def test_the_self_check_reports_tls_and_fails_on_it(monkeypatch, capsys):
     assert entry.self_check() == 1
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False and "list of certificate authorities is missing" in out["failed"]["tls"]
+
+
+def test_entry_accepts_one_job_exactly(monkeypatch, capsys):
+    """`ao-worker --one-job` runs one transcription in its own process (FR-828 point 4); nothing else like it does."""
+    from ao_worker import one_job
+
+    calls = []
+    monkeypatch.setattr(one_job, "main", lambda: calls.append("one-job") or 42)
+    monkeypatch.setattr(sys, "argv", ["ao-worker", "--one-job"])
+    assert entry.main() == 42
+    assert calls == ["one-job"]
+    for args in (["--one-job", "x"], ["--one_job"], ["--one-jo"], ["--one"], ["-one-job"], ["--ONE-JOB"],
+                 ["x", "--one-job"], ["--one-job="]):
+        monkeypatch.setattr(sys, "argv", ["ao-worker", *args])
+        assert entry.main() == 2, args
+    assert calls == ["one-job"]
+    assert "--one-job" in capsys.readouterr().err  # the usage line names the mode

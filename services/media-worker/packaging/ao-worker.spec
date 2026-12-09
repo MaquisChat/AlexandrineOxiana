@@ -51,6 +51,8 @@ GALLERY_DL_STDLIB = [
 ]
 
 hiddenimports = [
+    # `ao-worker --one-job` (entry.py) imports it inside main(); named so that the build cannot miss it.
+    "ao_worker.one_job",
     # ocrmypdf runs as `sys.executable -m ocrmypdf` (ocr.py), so nothing imports it. Without it:
     # "ModuleNotFoundError: No module named 'ocrmypdf'".
     "ocrmypdf",
