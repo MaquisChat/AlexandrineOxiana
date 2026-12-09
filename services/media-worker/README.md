@@ -183,10 +183,11 @@ starts (`jobs.child_env()`).
 
 `tests/test_no_telemetry.py` proves it with fresh, empty HOME, XDG_CACHE_HOME and TMPDIR and every proxy
 variable at a local listener: no file after `import ao_worker` and the voice filter (with the variable
-absent, `0` or `false`), after `--self-check` and after a one-job request; no connection in the 20 s
-after the voice filter is built; a control (onnxruntime alone, killed 1 s after its import, long before
-its first sending attempt) that DOES write its files; the switch's place and form in both files; and the
-version.
+absent, `0` or `false`), after `--self-check`, after a one-job request and after a transcription in the
+long-lived worker (`python -m ao_worker`); no connection in the 20 s after the voice filter is built; a
+control (onnxruntime alone, ending itself within 3 s of its start through a watchdog started before its
+import, long before its first sending attempt) that DOES write its files; the switch's place and form in
+both files; and the version.
 
 The packaged smoke test checks the same on every build, the Mac ones included (see "Smoke test"
 below and its `telemetry:` line); only a Mac build run shows what the Mac program does.

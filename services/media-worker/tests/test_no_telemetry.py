@@ -5,8 +5,8 @@ packaging/entry.py; these tests prove that nothing of the library's reporting ha
 Every child process here gets FRESH, EMPTY folders for HOME, XDG_CACHE_HOME and TMPDIR, every proxy variable pointed
 at a listener this test opens on 127.0.0.1, and NO_PROXY empty. "The files" are any file named `deviceid`,
 `onnxruntime.db` or `.ses`, or any folder named `Microsoft` or `.onnxruntime`, anywhere under those three folders.
-A child without the switch (the control, U3) is killed long before the library's first sending attempt (about 9 s
-after the import).
+A child without the switch (the control, U3) ends itself, through a watchdog started before its import, at most 3 s
+after its start, long before the library's first sending attempt (about 9 s after the import).
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from importlib import metadata
 from pathlib import Path
 
@@ -231,39 +232,134 @@ def test_u2_one_job_with_the_real_voice_filter_writes_no_file(tmp_path, listener
     assert listener.accepted == []
 
 
+def test_u2_long_lived_worker_with_the_real_voice_filter_writes_no_file(tmp_path, listener):
+    # `python -m ao_worker`, as the app starts it (token on stdin, port 0), with fresh folders: one transcription with
+    # the fake speech model and the real voice filter, then no file of the library and the worker still alive.
+    fresh = Fresh(tmp_path / "f")
+    fake = _fake_speech_with_real_vad(tmp_path / "fake")
+    models = tmp_path / "models"
+    snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "model.bin").write_bytes(b"fake")
+    (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir()
+    (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
+    src = tmp_path / "job" / "in.wav"
+    src.parent.mkdir()
+    src.write_bytes(b"RIFF fake")
+    mark = tmp_path / "vad-mark"
+    token = "0123456789abcdef" * 4
+    env = fresh.env(listener.url, None, PYTHONPATH=str(fake), AO_MODELS_DIR=str(models), FR872_VAD_MARK=str(mark),
+                    AO_WORKER_PORT="0", PYTHONUNBUFFERED="1")
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(method: str, url: str, body: dict | None = None) -> dict:
+        req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), method=method)
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", f"Bearer {token}")
+        with direct.open(req, timeout=30) as r:
+            return json.loads(r.read() or b"null")
+
+    p = subprocess.Popen([sys.executable, "-m", "ao_worker"], cwd=WORKER, env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        p.stdin.write(token + "\n")
+        p.stdin.flush()
+        ready = p.stdout.readline()
+        assert ready.startswith("AO_WORKER_READY port="), (ready, p.stderr.read()[-2000:] if p.poll() is not None else "")
+        base = f"http://127.0.0.1:{int(ready.strip().split('=', 1)[1])}"
+        job = call("POST", f"{base}/jobs", {"type": "audio.transcribe", "input": str(src),
+                                            "output": str(tmp_path / "job" / "out"), "params": {"model": "tiny"}})
+        deadline = time.monotonic() + 120
+        while (state := call("GET", f"{base}/jobs/{job['id']}"))["status"] not in ("done", "failed", "cancelled"):
+            assert time.monotonic() < deadline, state
+            time.sleep(0.1)
+        assert state["status"] == "done", state
+        assert mark.read_text().startswith("onnxruntime"), "the real voice filter was not built: this test would be empty"
+        assert fresh.files() == [], "onnxruntime wrote its telemetry files in the long-lived worker"
+        assert p.poll() is None, "the worker ended"
+        assert listener.accepted == []
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait(10)
+
+
 # ---------- U3: the control: without the switch the library DOES write its files ----------
 
-U3_CHILD = """
-import sys, time
+# The control's child bounds its OWN life: a watchdog started before the import (a real-time alarm, delivered by the
+# kernel even while the interpreter is busy, and a timer as a second line) ends it at most U3_BOUND_S after its start,
+# whatever happens to the test. The test waits at most U3_LINE_WAIT_S for its line and measures from its start.
+U3_BOUND_S = 3
+U3_LINE_WAIT_S = 5
+U3_WATCHDOG = f"""
+import os, signal, threading
+if hasattr(signal, "setitimer"):
+    signal.setitimer(signal.ITIMER_REAL, {U3_BOUND_S - 0.5})
+_watchdog = threading.Timer({U3_BOUND_S - 0.4}, os._exit, (3,))
+_watchdog.daemon = True
+_watchdog.start()
+"""
+U3_BODY = """
+import time
 import onnxruntime
 print("imported", flush=True)
 time.sleep(60)
 """
 
 
-def test_u3_control_onnxruntime_alone_writes_its_files(tmp_path, listener):
-    fresh = Fresh(tmp_path)
-    env = fresh.env(listener.url, None)
-    assert VAR not in env
-    p = subprocess.Popen([sys.executable, "-c", U3_CHILD], cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+def _bounded_child(body: str, env: dict, cwd: Path) -> tuple[str, float]:
+    """Starts U3_WATCHDOG + `body`; returns its first line (or "" when none came within U3_LINE_WAIT_S) and how long
+    it lived from its start. It is killed 1 s after its line, or at once when the line does not come in time."""
+    t0 = time.monotonic()
+    p = subprocess.Popen([sys.executable, "-c", U3_WATCHDOG + body], cwd=cwd, env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True)
+    lines: list[str] = []
     try:
-        line = p.stdout.readline()
-        imported = time.monotonic()
-        assert line.strip() == "imported", f"the control could not import onnxruntime: {line!r}"
-        time.sleep(1)  # at most 3 s after the import (the first sending attempt comes about 9 s after it)
+        reader = threading.Thread(target=lambda: lines.append(p.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(U3_LINE_WAIT_S)
+        if lines and lines[0].strip():
+            time.sleep(max(0.0, min(1.0, t0 + U3_BOUND_S - 0.6 - time.monotonic())))  # within the bound
         p.kill()
         p.wait(5)
-        ended = time.monotonic() - imported
     finally:
         if p.poll() is None:
             p.kill()
             p.wait()
-    assert ended <= 5, f"the control lived {ended:.1f} s after its import"
+    return (lines[0].strip() if lines else ""), time.monotonic() - t0
+
+
+def test_u3_control_onnxruntime_alone_writes_its_files(tmp_path, listener):
+    fresh = Fresh(tmp_path)
+    env = fresh.env(listener.url, None)
+    assert VAR not in env
+    line, lived = _bounded_child(U3_BODY, env, tmp_path)
+    assert line == "imported", f"the control did not load onnxruntime within {U3_LINE_WAIT_S} s (line {line!r})"
+    assert lived <= U3_BOUND_S, f"the control lived {lived:.1f} s from its start (bound {U3_BOUND_S} s)"
     assert listener.accepted == []
     files = fresh.files()
     assert any(f.endswith("deviceid") for f in files) and any(f.endswith(".ses") for f in files), \
         f"{CONTROL_MESSAGE} (found: {files})"
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["never-killed", "line-too-late"])
+def test_u3_control_child_ends_itself_within_the_bound(tmp_path, late):
+    # Stand-ins that load nothing: one that its parent never kills, one whose line would come after the bound.
+    body = "import time\n" + ("time.sleep(4)\nprint('imported', flush=True)\n" if late else "") + "time.sleep(60)\n"
+    t0 = time.monotonic()
+    if late:
+        line, lived = _bounded_child(body, {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, tmp_path)
+        assert line == "" and lived <= U3_BOUND_S, (line, lived)
+        return
+    p = subprocess.Popen([sys.executable, "-c", U3_WATCHDOG + body], cwd=tmp_path, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    try:
+        p.wait(10)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    assert time.monotonic() - t0 <= U3_BOUND_S, f"the control's child lived {time.monotonic() - t0:.1f} s"
 
 
 # ---------- U4: the network itself: nothing for 20 s after the voice filter was built ----------
@@ -319,6 +415,9 @@ def _first_other_import(body: list[ast.stmt]) -> int:
 
 @pytest.mark.parametrize("path", [INIT, ENTRY], ids=["ao_worker/__init__.py", "packaging/entry.py"])
 def test_u5_the_switch_comes_before_every_other_import(path):
+    """Reads the top-level statements only: an import nested in a top-level `if` or `try`, or an `importlib` call,
+    before the switch is not seen here. The behaviour tests (U1, U2) catch that: such an import of onnxruntime writes
+    the library's files."""
     body = ast.parse(path.read_text(encoding="utf-8")).body
     at = [i for i, node in enumerate(body) if _is_switch(node)]
     assert at, f"{path.name}: no top-level `os.environ[{VAR!r}] = ...`"
