@@ -2,7 +2,9 @@
  * FR-828 Part 0 (Ruling R882), through the service: a lock of an encrypted project while the media worker holds a job
  * of it opens the job's working copy, removes its names and zeroes it 2 seconds later. The lock route's answer never
  * waits for that zeroing (W5b; design B11): with the zeroing held for ever it still answers within the lock's bound
- * and a small margin (at once on this branch; up to the bound once the route waits for the job's end). The real worker
+ * and a small margin (at once on this branch; up to the bound once the route waits for the job's end). A destruction in
+ * that project waits at most the bound for the zeroing, then fails once with the general sentence, nothing changed (W7,
+ * the service's half). The real worker
  * client runs against an in-process stand-in that HOLDS each job ("running" until asked to cancel).
  */
 import { createServer, type Server } from "node:http";
@@ -48,7 +50,7 @@ interface HeldJob {
   cancelled: boolean;
 }
 
-/** A worker that holds each job "running" and ends it "cancelled" once asked to cancel. */
+/** A worker that holds its first job "running" and ends it "cancelled" once asked to cancel. */
 async function heldWorker() {
   const jobs: HeldJob[] = [];
   let lastId = 0;
@@ -60,6 +62,9 @@ async function heldWorker() {
       res.end(JSON.stringify(body));
     };
     if (req.method === "POST" && req.url === "/jobs") {
+      // Only the first job is held: a rerun (the unlock offers the cut job again) is refused at once, so that it fails
+      // and the service's close does not wait for a job held for ever.
+      if (jobs.length > 0) return send(500, { error: { code: "INTERNAL", message: "no" } });
       const job: HeldJob = { id: `h${++lastId}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false };
       jobs.push(job);
       return send(202, { id: job.id });
@@ -206,5 +211,22 @@ describe("FR-828 Part 0, service: the lock route and the zeroing of a job's work
     await until(() => h.calls.length === 1, LOCK_CANCEL_BOUND_MS + 3_000).catch(() => {});
     expect(h.calls).toHaveLength(1); // the zeroing started at the bound, after the answer
     h.release();
+  });
+  it("W7 (service): a destruction right after a lock and an unlock, while the zeroing is held, answers the general sentence and changes nothing; once it is done the destruction goes through", async () => {
+    const { pid, b } = await heldTranscription();
+    const h = holdFills();
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    await until(() => h.calls.length === 1, LOCK_CANCEL_BOUND_MS + 3_000).catch(() => {});
+    expect(h.calls).toHaveLength(1);
+    const failed = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [b.assetId], confirm: true } });
+    expect(failed.status).toBe(500);
+    expect(failed.json).toEqual({ error: { code: "INTERNAL", message: "Something went wrong. Nothing was changed by this request unless it says otherwise." } });
+    expect((await call({ url: `/projects/${pid}/retention/certificates` })).json.certificates).toEqual([]);
+    h.release();
+    await until(() => entryCount() === 0, 5_000);
+    const r = await call({ method: "POST", url: `/projects/${pid}/retention/destroy`, body: { assetIds: [b.assetId], confirm: true } });
+    expect(r.status, r.body).toBe(200);
+    expect((await call({ url: `/projects/${pid}/retention/certificates` })).json.certificates).toHaveLength(1);
   });
 });

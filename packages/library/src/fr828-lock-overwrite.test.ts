@@ -18,13 +18,15 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Project } from "@ao/core";
-import { OPEN_GOV, makeKit, makeProject, type Kit } from "./export/test-kit.js";
+import type { AuditEvent, Project, SourceFile } from "@ao/core";
+import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
 import { acquireSlot, resetSlotsForTest, type JobProcess, type JobProcessExit, type JobProcessLauncher, type OneJobEvent } from "./job-process.js";
 import { LOCK_HOLD_CAP_PER_FOLDER, LOCK_HOLD_CAP_TOTAL, entryCount, heldCount, holdRemoveAndOwn, lockOverwriteSeams, overwritesSettled, type LockOverwriteMeta } from "./lock-overwrites.js";
 import { ProjectLockedError } from "./repo/errors.js";
 import { encryptBytes } from "./repo/io.js";
+import { DestroyPlanStaleError } from "./repo/errors.js";
 import { projectDataKey } from "./repo/repo.js";
+import { destroyRaw, listDestructions, retentionSeams } from "./retention.js";
 import { LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, type WorkerJob } from "./worker-client.js";
 
 let scratch: string;
@@ -385,9 +387,24 @@ function fakeLauncher(opts: { exitAfterKillMs?: number } = {}) {
 }
 
 let projects = 0;
+/** Governance under which a raw original is due for destruction (as fr828-own-process.test.ts's). */
+const DESTROY_GOV = `identifiability:
+  containsIdentifiable: true
+  pseudonymizeFileNames: false
+  deidentifiedExportsOnly: true
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+retention:
+  rawDataDestroyAfter: 2026-12-01
+captureMethods: [manual_upload]
+`;
+const DAY = new Date("2026-12-02T10:15:00.000Z");
+
 /** An encrypted, unlocked project with one sealed recording (its plain text: IN_MARK, then `pad` bytes). */
-async function encrypted(pad = 0): Promise<{ p: Project; input: string }> {
-  const p = await makeProject(kit, OPEN_GOV, true, `E${++projects}`);
+async function encrypted(pad = 0, gov = OPEN_GOV): Promise<{ p: Project; input: string }> {
+  const p = await makeProject(kit, gov, true, `E${++projects}`);
   const { key, keyId } = projectDataKey(kit.repo, p.id)!;
   const input = join(files, `${p.id}-interview.m4a.enc`);
   await writeFile(input, await encryptBytes(key, keyId, `audio bytes ${IN_MARK}${"a".repeat(pad)}`));
@@ -443,8 +460,8 @@ async function plainFiles(): Promise<string[]> {
 }
 
 /** An encrypted project's transcription running in a fake process: its work folder and the decrypted copy in it. */
-async function runningJob(opts: { exitAfterKillMs?: number; pad?: number } = { exitAfterKillMs: 0 }) {
-  const { p, input } = await encrypted(opts.pad ?? 0);
+async function runningJob(opts: { exitAfterKillMs?: number; pad?: number; gov?: string } = { exitAfterKillMs: 0 }) {
+  const { p, input } = await encrypted(opts.pad ?? 0, opts.gov);
   const launcher = fakeLauncher(opts);
   cleanups.push(() => launcher.procs.forEach((x) => x.exit()));
   const c = newClient(launcher);
@@ -455,6 +472,14 @@ async function runningJob(opts: { exitAfterKillMs?: number; pad?: number } = { e
   const copy = join(dir, "in", readdirSync(join(dir, "in"))[0]!);
   return { p, c, t, launcher, dir, copy };
 }
+
+/** A raw original (another file of the project than the job's recording), to be destroyed. */
+async function rawSource(p: Project): Promise<SourceFile> {
+  const files = [{ path: await scratchFile(kit, "other.mp3", "RAW other recording"), role: "original" as const, handling: "copy" as const }];
+  return addSource(kit, p, { type: "interview", title: "Interview two", identifiable: true, files });
+}
+const destroyEvents = (events: AuditEvent[]) => events.filter((e) => e.action === "delete" && (e.details as { op?: string }).op === "retention.destroy");
+const statusOf = async (p: Project, sf: SourceFile) => (await kit.repo.getSource(p.id, sf.source.id)).assets[0]?.status;
 
 /** Closes the test's own read descriptors now (so that a check of this process's descriptors sees only the engine's). */
 function closeReaders(fds: number[]): void {
@@ -508,6 +533,7 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
   });
   afterEach(async () => {
     for (const r of holds.splice(0)) r();
+    retentionSeams.betweenPlanAndChange = undefined;
     for (const c of cleanups.splice(0)) await c();
     await kit.close();
     // The one transcription slot is shared by every test: a test that leaves it taken fails here, loudly.
@@ -790,5 +816,97 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
     await new Promise((r) => setTimeout(r, LOCK_CANCEL_BOUND_MS + 300));
     expect(readAll(held).toString()).toContain(IN_MARK); // only deleted, as before
+  });
+  it("W6: a destruction in the project waits for its zeroing: its change comes after the zeroing has ended, and it succeeds", async () => {
+    const { p, t, copy } = await runningJob({ exitAfterKillMs: 0, gov: DESTROY_GOV });
+    const sf = await rawSource(p);
+    const held = readFd(copy);
+    const h = holdFills();
+    void kit.repo.lockProject(p.id);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await kit.repo.unlockProject(p.id, PASS);
+    await until(() => h.calls.length === 1, LOCK_CANCEL_BOUND_MS + 3_000).catch(() => {});
+    expect(h.calls).toHaveLength(1);
+    const order: string[] = [];
+    retentionSeams.betweenPlanAndChange = async () => void order.push("change");
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    const release = setTimeout(() => {
+      order.push("zeroing released");
+      h.release();
+    }, 500);
+    try {
+      const r = await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", {});
+      expect(order).toEqual(["zeroing released", "change"]);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(490);
+      expect(existsSync(r.certificatePath)).toBe(true);
+      expect(await statusOf(p, sf)).toBe("destroyed");
+      expect(zeros(held)).toBe(true);
+    } finally {
+      clearTimeout(release);
+    }
+  });
+
+  it("W7: a destruction whose project's zeroing has not ended at the bound fails BEFORE its change (no certificate, nothing destroyed, no audit entry), once, not as a stale plan; then it succeeds", async () => {
+    const { p, t } = await runningJob({ exitAfterKillMs: 0, gov: DESTROY_GOV });
+    const sf = await rawSource(p);
+    const h = holdFills();
+    void kit.repo.lockProject(p.id);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await kit.repo.unlockProject(p.id, PASS);
+    await until(() => h.calls.length === 1, LOCK_CANCEL_BOUND_MS + 3_000).catch(() => {});
+    expect(h.calls).toHaveLength(1);
+    let changes = 0;
+    retentionSeams.betweenPlanAndChange = async () => void changes++;
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    const got = await within(
+      destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", {}).then(
+        () => "resolved",
+        (e: unknown) => e,
+      ),
+      LOCK_CANCEL_BOUND_MS + 1_000,
+    );
+    const took = Date.now() - t0;
+    expect(got).toBeInstanceOf(Error);
+    expect(got).not.toBeInstanceOf(DestroyPlanStaleError);
+    expect((got as Error).constructor).toBe(Error); // an internal error: the service gives its general sentence
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 50); // it waited the bound
+    expect(changes).toBe(0);
+    expect(await listDestructions(kit.repo, p.id)).toEqual([]);
+    expect(await statusOf(p, sf)).not.toBe("destroyed");
+    expect(destroyEvents(await auditEvents(kit, p))).toEqual([]);
+    h.release();
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    const r = await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", {});
+    expect(existsSync(r.certificatePath)).toBe(true);
+    expect(await statusOf(p, sf)).toBe("destroyed");
+    expect(destroyEvents(await auditEvents(kit, p))).toHaveLength(1);
+  });
+
+  it("W8: another project's zeroing does not hold a destruction (same library)", async () => {
+    const b = await runningJob();
+    const h = holdFills();
+    void kit.repo.lockProject(b.p.id);
+    expect(await b.t.run).toBeInstanceOf(ProjectLockedError);
+    await until(() => h.calls.length === 1, LOCK_CANCEL_BOUND_MS + 3_000).catch(() => {});
+    expect(h.calls).toHaveLength(1);
+    expect(entryCount()).toBe(1);
+    const a = await makeProject(kit, DESTROY_GOV, true, "A");
+    const sf = await rawSource(a);
+    kit.clock.now = DAY;
+    const t0 = Date.now();
+    const got = await within(
+      destroyRaw(kit.repo, a.id, [sf.assets[0]!.id], "tester", {}).then(
+        (r) => r,
+        (e: unknown) => e,
+      ),
+      LOCK_CANCEL_BOUND_MS + 1_000,
+    );
+    expect(got).not.toBeInstanceOf(Error);
+    expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS - 500);
+    expect(await statusOf(a, sf)).toBe("destroyed");
+    expect(entryCount()).toBe(1); // B's zeroing is still held
+    h.release();
   });
 });
