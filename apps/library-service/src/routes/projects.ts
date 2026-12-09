@@ -183,15 +183,17 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     if (state.lockWhileGone(paramsOf(req).id ?? "")) return { unlocked: false };
     const s = state.requireSession();
     const id = projectParam(ctx, req);
-    // FR-828 point 4 (stage 3): the one deadline of the wait below is counted from here, before the lock's own steps.
-    const at = Date.now();
+    // FR-828 point 4 (stage 3): the one deadline of the wait below is counted from here, before the lock's own steps, on
+    // the monotonic clock (a change of the machine's clock does not move it).
+    const at = performance.now();
     // The lock's own steps (R386 b, R379, R135 2, R30, R50; FR-786's lockWaiting), factored so that the library's folder
     // going locks through them too (FR-795).
     void state.lockEncryptedNow(s, id, "lock");
     // Every screen reads "locked" at once; only this answer waits (below).
     state.publishState();
     // FR-828 point 4 (stage 3; the owner's decision of 8 December 2026): the answer comes once the project's job processes
-    // have exited and its jobs (any kind) have settled, at most LOCK_SETTLE_BOUND_MS after `at`. Never fails.
+    // have exited and its jobs (any kind) have settled, at most LOCK_SETTLE_BOUND_MS after `at`; at once for a project
+    // that is not encrypted. Never fails.
     await state.lockSettled(s, id, at);
     return { unlocked: false };
   });

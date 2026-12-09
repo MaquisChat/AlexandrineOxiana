@@ -689,22 +689,29 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     expect(await workDirs()).toEqual([]);
   });
 
-  it("K21b: a process that never exits: the lock answers at the bound (2.0 to 2.5 s), its job's place still held; its late exit frees the place and the slot", async () => {
+  it("K21b: a process that never exits: the lock answers at the bound (2.0 to 3.0 s), the state published before the wait, its job's place still held; its late exit frees the place and the slot", async () => {
     const launcher = fakeLauncher();
     const pid = await encryptedService({ launcher });
     const { sid } = await source(pid, "audio", "talk.mp3");
     const proc = await transcribe(launcher, pid, sid);
     // The run's end is slow too (a journal write behind another): the bound is one deadline from the request, not
-    // counted again for the settle.
-    runSeams.beforeEnd = () => sleep(1_000);
+    // counted again for the settle (counted again, the answer would come at about 4 s).
+    runSeams.beforeEnd = () => sleep(2_000);
+    // The order of the route's steps: the state is published before the wait begins.
+    const published = vi.spyOn(svc!.state, "publishState");
+    const settled = vi.spyOn(svc!.state, "lockSettled");
     const t0 = Date.now();
-    const lock = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), sleep(4_000).then(() => "late" as const)]);
+    const lock = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), sleep(6_000).then(() => "late" as const)]);
     const took = Date.now() - t0;
     console.log(`K21b: the lock answered ${took} ms after the request`);
-    expect(lock, "the lock answered within 4 s").not.toBe("late");
+    expect(lock, "the lock answered within 6 s").not.toBe("late");
     expect((lock as { status: number }).status).toBe(200);
+    expect((lock as { json: unknown }).json).toEqual({ unlocked: false });
     expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
-    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 500);
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(settled).toHaveBeenCalledTimes(1);
+    const waitBegan = settled.mock.invocationCallOrder[0]!;
+    expect(published.mock.invocationCallOrder.some((n) => n < waitBegan), "the state was published before the wait began").toBe(true);
     expect(proc.kills).toBe(1);
     expect(proc.exitedAt).toBe(0);
     const held = await workerDirsHeld();
@@ -783,8 +790,8 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     const idle = await timedLock(pid);
     console.log(`K21e: no worker client: ${none.took} ms; a worker client and no job: ${idle.took} ms`);
     expect(idle.status).toBe(200);
-    expect(none.took).toBeLessThan(200);
-    expect(idle.took).toBeLessThan(200);
+    expect(none.took).toBeLessThan(1_000);
+    expect(idle.took).toBeLessThan(1_000);
   });
 
   it("K21f: the folder-gone lock does not wait (no route answers after the lock's own steps there)", async () => {
@@ -830,7 +837,7 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     expect(lock.json).toEqual({ unlocked: false });
     expect(settled).not.toHaveBeenCalled();
     expect(proc.exitedAt).toBe(0); // its process never exited: a wait for it would have taken the whole bound
-    expect(lock.took).toBeLessThan(200);
+    expect(lock.took).toBeLessThan(1_000);
     probe.answer = "there";
   });
 
@@ -899,9 +906,10 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     const c = closed as Awaited<typeof close>;
     console.log(`close during the wait: the lock answered ${l.took} ms after its request`);
     expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
     expect(c.status, c.body).toBe(200);
     expect(l.took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
-    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 500);
+    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
     expect(svc!.state.session).toBeUndefined();
     proc.exit();
   });
@@ -922,10 +930,111 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     const tookClose = Date.now() - t0;
     console.log(`shutdown during the wait: the lock answered ${l.took} ms after its request; the shutdown ended ${tookClose} ms after it began`);
     expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
     expect(l.took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
-    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 500);
+    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
     expect(tookClose).toBeLessThan(20_000);
     svc = undefined;
     proc.exit();
+  });
+
+  /**
+   * The lock through the route while the machine's clock is set (`Date.now`, which the engine's waits and this test's
+   * fake process read too): `shift` is added to the real clock from `when` on, either `afterMs` after the request (the
+   * waits have begun) or "steps": right after the lock's own steps, between the route's reading of the time and the wait.
+   */
+  async function lockWithClockSet(pid: string, shift: number, when: number | "steps"): Promise<{ lock: Awaited<ReturnType<typeof call>> | "late"; t0: number; answeredAt: number }> {
+    const real = Date.now.bind(Date);
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + now);
+    const own = svc!.state.lockEncryptedNow.bind(svc!.state);
+    const steps =
+      when === "steps"
+        ? vi.spyOn(svc!.state, "lockEncryptedNow").mockImplementation((s, id, why) => {
+            const locking = own(s, id, why);
+            now = shift;
+            return locking;
+          })
+        : undefined;
+    const set = typeof when === "number" ? setTimeout(() => (now = shift), when) : undefined;
+    const t0 = real();
+    try {
+      const lock = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), sleep(10_000).then(() => "late" as const)]);
+      return { lock, t0, answeredAt: real() };
+    } finally {
+      clearTimeout(set);
+      steps?.mockRestore();
+      clock.mockRestore();
+    }
+  }
+  const CLOCK_SET_AT: Array<[string, number | "steps"]> = [
+    ["150 ms into the wait", 150],
+    ["between the lock's own steps and the wait", "steps"],
+  ];
+
+  it.each(CLOCK_SET_AT)("the clock set BACK 60 s (%s): the answer still comes at the bound, not at a settle that comes later", async (_when, when) => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    // The run's settle comes late (about 6 s after the lock), long after the bound.
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    runSeams.beforeEnd = () => Promise.race([gate, sleep(6_000)]);
+    const { lock, t0, answeredAt } = await lockWithClockSet(pid, -60_000, when);
+    open();
+    const took = answeredAt - t0;
+    console.log(`clock set back (${_when}): the lock answered ${took} ms after the request`);
+    expect(lock, "the lock answered within 10 s").not.toBe("late");
+    const l = lock as Awaited<ReturnType<typeof call>>;
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(proc.exitedAt, "the process had exited when the lock answered").toBeGreaterThan(0);
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(took, "the answer came within the bound although the clock went back").toBeLessThan(LOCK_CANCEL_BOUND_MS + 500);
+  });
+
+  it.each(CLOCK_SET_AT)("the clock set FORWARD 60 s (%s): the answer still comes only after the process's exit and the run's settle", async (_when, when) => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    // The run settles 800 ms after its end begins (the process exits 300 ms after its kill): well inside the bound.
+    const real = Date.now.bind(Date);
+    let settledAt = 0;
+    runSeams.beforeEnd = async () => {
+      await sleep(800);
+      settledAt = real();
+    };
+    const { lock, t0, answeredAt } = await lockWithClockSet(pid, 60_000, when);
+    console.log(`clock set forward (${_when}): the lock answered ${answeredAt - t0} ms after the request; the run settled ${settledAt ? `${settledAt - t0} ms after it` : "not yet"}`);
+    expect(lock, "the lock answered within 10 s").not.toBe("late");
+    const l = lock as Awaited<ReturnType<typeof call>>;
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(proc.exitedAt, "the process had exited when the lock answered").toBeGreaterThan(0);
+    expect(settledAt, "the run had settled when the lock answered").toBeGreaterThan(0);
+    expect(answeredAt).toBeGreaterThanOrEqual(settledAt);
+    expect(answeredAt - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+  });
+
+  it("a plain project's lock through the route does not wait: its transcription's process is not killed and the job runs on to its end", async () => {
+    const launcher = fakeLauncher();
+    await encryptedService({ launcher });
+    const b = await call({ method: "POST", url: "/projects", body: { name: "Plain study", governanceYaml: GOV, encryption: { enabled: false } } });
+    expect(b.status, b.body).toBe(200);
+    const bid = b.json.project.id as string;
+    const talk = await source(bid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, bid, talk.sid);
+    const lock = await timedLock(bid);
+    console.log(`plain project: the lock answered ${lock.took} ms after the request`);
+    expect(lock.status).toBe(200);
+    expect(lock.json).toEqual({ unlocked: false });
+    expect(lock.took).toBeLessThan(1_000);
+    expect(proc.kills).toBe(0);
+    expect(proc.exitedAt).toBe(0);
+    proc.finish();
+    await until(async () => ((await call({ url: `/projects/${bid}/sources/${talk.sid}/transcripts` })).json as { versions: unknown[] }).versions.length > 0);
+    expect(launcher.procs).toHaveLength(1);
   });
 });

@@ -363,6 +363,7 @@ test.describe("whole channels, downloaded and transcribed in the background (who
       await expect.poll(() => fakes.heldSpeech(), { message: "video 1's transcription waits at the speech hold", timeout: DONE_WAIT }).toBe(1);
     });
 
+    // This scenario passes also when the route does not wait (a killed helper is gone before the answer reaches the test); the guard for the wait is K21 in apps/library-service/src/fr825-service-lock.test.ts.
     await test.step("the project is locked: when the lock's answer has arrived, the held transcription's process is gone (read at once, not polled)", async () => {
       const lock = await app.api("POST", `/projects/${projectId}/lock`);
       expect(lock.status).toBe(200);
