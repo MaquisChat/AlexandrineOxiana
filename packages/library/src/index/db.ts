@@ -53,6 +53,12 @@ export class IndexHandle {
   /** A scrub of the log is owed (it was busy, or WAL could not be restored): retried by `timer`. */
   private owed = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** FR-893: sink writes begun on this handle (only ever grows), and those of them still running. */
+  private writesBegun = 0;
+  private writesRunning = 0;
+  /** FR-893: set while a rebuild pass puts its file in place (from its claim of the swap until the swap settles). */
+  private gate: Promise<void> | undefined;
+  private gateWaiting = 0;
   constructor(readonly root: string, opts: { logRetryMs?: number } = {}) {
     this.logRetryMs = opts.logRetryMs ?? LOG_RETRY_MS;
     const o = openIndexScrubbed(join(root, INDEX_FILE));
@@ -68,6 +74,61 @@ export class IndexHandle {
   /** True while a scrub of the log is owed (read by tests). */
   get logOwed(): boolean {
     return this.owed;
+  }
+  /**
+   * FR-893, the write ledger. Every index sink method that writes the persistent file calls `beginWrite()` first
+   * and `endWrite()` in a `finally`. A rebuild pass reads `writes` at its start; it removes the "rebuild needed" mark
+   * from its new file only when `writes` has not moved since and `active` is 0 (rebuild.ts, `rebuildOnce`).
+   */
+  get writes(): number {
+    return this.writesBegun;
+  }
+  /** Sink writes begun and not yet ended. */
+  get active(): number {
+    return this.writesRunning;
+  }
+  beginWrite(): void {
+    this.writesBegun++;
+    this.writesRunning++;
+  }
+  endWrite(): void {
+    if (this.writesRunning > 0) this.writesRunning--;
+  }
+  /** The swap's gate while a rebuild pass puts its file in place; undefined otherwise. */
+  get swapping(): Promise<void> | undefined {
+    return this.gate;
+  }
+  /** Writes waiting at the swap's gate now (read by tests). */
+  get gateWaiters(): number {
+    return this.gateWaiting;
+  }
+  /**
+   * Closes the gate (FR-893): `gated` steps wait until the returned release is called. The release opens the gate
+   * and may be called any number of times; a release of an older gate leaves a newer one closed.
+   */
+  closeGate(): () => void {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    this.gate = gate;
+    return () => {
+      if (this.gate === gate) this.gate = undefined;
+      open();
+    };
+  }
+  /**
+   * Runs `step` (one synchronous database step) once no swap is under way. The check of the gate and the step are
+   * one synchronous step, so the step never meets the connection closed by a swap (FR-893).
+   */
+  async gated<T>(step: () => T): Promise<T> {
+    while (this.gate) {
+      this.gateWaiting++;
+      try {
+        await this.gate;
+      } finally {
+        this.gateWaiting--;
+      }
+    }
+    return step();
   }
   /**
    * Empties the write-ahead log and zeroes the file that held it (`scrubLog`). Busy, or WAL not restored: owed, and

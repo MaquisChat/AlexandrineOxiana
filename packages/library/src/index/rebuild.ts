@@ -29,6 +29,12 @@ export interface RebuildResult {
    * index stays (and `rebuildIndexIfNeeded` builds again while its mark is set). Absent otherwise.
    */
   overtaken?: true;
+  /**
+   * FR-893: true on a pass that put its file in place while an index sink write had begun on the handle since the
+   * pass started, or was still running when the new file was opened: the file keeps its "stale" mark (a write may
+   * have gone into the replaced file). Absent otherwise (a clean pass removed the mark).
+   */
+  dirty?: true;
 }
 
 export interface RebuildOptions {
@@ -39,6 +45,11 @@ export interface RebuildOptions {
   beforeRename?: (signal: AbortSignal) => void | Promise<void>;
   /** Test seam: runs after the live connection is closed, before the rename (throw to simulate a rename failure). */
   afterClose?: () => void | Promise<void>;
+  /**
+   * Test seam (FR-893): runs once the swap has settled (the new file is in place and writes held at the swap's gate
+   * may go on), before unlocked encrypted projects are loaded into memory.
+   */
+  afterSwap?: () => Promise<void>;
   /** Test seam: replaces the per-project in-memory reload. */
   reloadProject?: typeof indexUnlockedProject;
   /** Stops the rebuild between sources (e.g. the library is closing); the old database stays in place. */
@@ -223,7 +234,9 @@ async function shredIndexFiles(base: string): Promise<void> {
  * - "destroyed-text": migration 0004 found an index written by older code, which can hold a destroyed text (FR-833);
  * - "missing" / "unreadable": library.sqlite was missing or could not be opened, and a new, empty
  *   one was started; until a rebuild completes it holds only what was written since (half-built);
- * - "stale" / "forced": a rebuild was started on an index that did not match the files, or was asked for;
+ * - "stale" / "forced": a rebuild was started on an index that did not match the files, or was asked for; "stale"
+ *   is also what a pass's new file carries when it is put in place (FR-893), until the pass finds that no index sink
+ *   write began during it;
  * - "rebuilding": only in a new index while it is being built.
  * Only a completed rebuild clears it; while it is set the index counts as stale.
  */
@@ -340,6 +353,9 @@ async function rebuildOnce(
   opts: RebuildOptions,
   opened: ProjectsAsOpened | undefined,
 ): Promise<RebuildResult> {
+  // FR-893: the sink writes begun on the handle before this pass. Read before anything of the library is read, so
+  // that any write begun since (its change already on disk or not) is seen when the new file is put in place.
+  const writesAtStart = handle.writes;
   const root = handle.root;
   // Leftovers of an earlier crashed rebuild (the library lock makes us the only writer): overwritten, then removed
   // (R874 1), since one can hold a text destroyed since.
@@ -353,8 +369,12 @@ async function rebuildOnce(
   let nextDb: IndexDb | undefined;
   /** Ends the swap (R871): a destruction's re-index waiting on it then writes into the index in place. */
   let swapped: (() => void) | undefined;
+  /** Opens the handle's swap gate (FR-893): index sink writes held at it go on, into whichever file is then in place. */
+  let openGate: (() => void) | undefined;
   const settle = () => {
     if (!swapped) return; // no swap was claimed
+    // The gate opens first, so that a seam that throws cannot leave a sink write waiting (FR-893, ruling D-2).
+    openGate?.();
     if (process.env.NODE_ENV === "test") rebuildSeams.onSwapSettled?.();
     swapped?.();
   };
@@ -371,8 +391,9 @@ async function rebuildOnce(
     const legacy = old ? await upgradeLegacyJobs(old, root, keyRing) : undefined;
     const carried = readCarried(old);
     nextDb = openIndexAt(tmp);
-    // The new index is marked from its first write (R161 a, Task 46a C1); clearing the mark is the
-    // last change made to it, so only a completed build can ever be taken for the library's content.
+    // The new index is marked from its first write (R161 a, Task 46a C1), and it is put in place still marked
+    // ("stale", FR-893): the mark is removed only once it is in place and the pass is found clean (below), so only a
+    // completed build that no sink write overtook can ever be taken for the library's content.
     setMeta(nextDb, NEEDS_REBUILD, "rebuilding");
     const result = await populate(nextDb, root, keyRing, carried, onProgress, signal, opened);
     if (legacy) {
@@ -389,7 +410,8 @@ async function rebuildOnce(
     signal.throwIfAborted();
     await opts.beforeComplete?.(signal);
     signal.throwIfAborted();
-    deleteMeta(nextDb, NEEDS_REBUILD);
+    // FR-893: complete, but a sink write may meanwhile have gone into the live file, which this one replaces.
+    setMeta(nextDb, NEEDS_REBUILD, "stale");
     await emptyPassLog(nextDb, tmp);
     nextDb.close();
     nextDb = undefined;
@@ -405,6 +427,9 @@ async function rebuildOnce(
       return { ...result, overtaken: true };
     }
     running.swapping = new Promise<void>((r) => (swapped = r));
+    // FR-893: index sink writes wait at the handle's gate from here until the swap settles (`settle`, called on every
+    // way out: below, and in `finally`), so none meets the closed connection; each goes into the file then in place.
+    openGate = handle.closeGate();
     // FR-833 round 28: the live log emptied and zeroed (`IndexHandle.scrubLog`); busy aborts with the old DB intact.
     if (handle.isOpen && handle.scrubLog() === "busy") throw new Error("index checkpoint failed: the database is busy");
     handle.close();
@@ -420,12 +445,21 @@ async function rebuildOnce(
     await renameWithRetry(tmp, dest);
     const replaced = oldFh;
     oldFh = undefined;
+    let dirty = true;
     try {
       handle.reopen();
+      // FR-893 (ruling D-1): in the same synchronous step as the reopen. Clean only when no sink write began since the
+      // pass started and none is still running: then nothing can have gone into the replaced file, and the mark the
+      // new file carries is removed. Otherwise it stays, and the index counts as stale (rebuildIndexIfNeeded builds
+      // again; a lone pass, as the command line's, leaves it for the next open).
+      dirty = handle.writes !== writesAtStart || handle.active > 0;
+      if (!dirty) deleteMeta(handle.db, NEEDS_REBUILD);
     } finally {
       if (replaced) await overwriteAndClose(replaced);
     }
+    if (dirty) result.dirty = true;
     settle();
+    await opts.afterSwap?.();
     result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
     // A project locked during the reload holds manifest-level rows only, as a locked project does: reported as one.
     for (const e of await listProjectEntries(root).catch(() => [])) {
@@ -745,7 +779,8 @@ const MAX_PASSES = 3;
  * unless it already carries a mark, which is kept): a rebuild that does not complete (a close, a move,
  * a failure, a crash) leaves the mark, so the next open rebuilds again, and writes made meanwhile
  * cannot make the index look current (C1). A change written while a pass walked the files makes it
- * stale again, so it is checked after each pass and rebuilt again (at most three passes). Returns
+ * stale again, so it is checked after each pass and rebuilt again (at most three passes; when the
+ * last is still stale the index is left marked, FR-893). Returns
  * the last pass's result, or undefined when the index was current. A read-only library cannot
  * rebuild (ReadOnlyLibraryError). Locked encrypted projects are indexed from their manifests only;
  * unlocking one completes it (R30).
@@ -769,11 +804,19 @@ export async function rebuildIndexIfNeeded(
   opts.onChecked?.(true);
   opts.onStart?.();
   let result: RebuildResult | undefined;
+  let current = false;
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     opts.signal?.throwIfAborted();
     if (pass > 0) mark("stale"); // changed during the last pass: marked again until this one completes
     result = await rebuildIndex(handle, keyRing, library, opts.onProgress, { ...opts.rebuild, ...(opts.signal ? { signal: opts.signal } : {}) });
-    if (!(await stale())) break;
+    if (!(await stale())) {
+      current = true;
+      break;
+    }
   }
+  // FR-893 (ruling D-6): the last pass allowed is still stale (a sink write overtook it, or the files changed in
+  // another way): the index stays marked, so no later stamp refresh can make it look current; the next open (or a
+  // rebuild asked for) builds it again. No further pass is started here.
+  if (!current) mark("stale");
   return result;
 }
