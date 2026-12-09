@@ -135,6 +135,12 @@ export function workerClientFor(Client: typeof WorkerClient, worker: WorkerEndpo
   return new Client({ repo, worker, pollMs: 200, ...(index ? { index } : {}), ...(jobProcess ? { jobProcess } : {}) });
 }
 
+/**
+ * FR-828 point 4 (stage 3): how long the lock route waits, at most, for the project's work to stop: the engine's
+ * LOCK_CANCEL_BOUND_MS (not exported by `@ao/library`; a test pins that the two are equal).
+ */
+export const LOCK_SETTLE_BOUND_MS = 2_000;
+
 /** The default worker: `AO_WORKER_BIN`, or the venv made by `pnpm setup:py`. */
 export const defaultWorkerProvider = (onLog?: (line: string) => void): WorkerProvider => ({
   async start() {
@@ -2915,6 +2921,32 @@ export class ServiceState {
       this.updateKeepAwake();
     }
     return locking;
+  }
+
+  /**
+   * FR-828 point 4 (stage 3; the owner's decision of 8 December 2026, amending R386 b for the lock route's answer only):
+   * resolves once every job process of the ENCRYPTED project has exited and every run of its jobs (any kind) has
+   * settled, at most LOCK_SETTLE_BOUND_MS after `at` (a `performance.now()` reading the route takes before the lock's own
+   * steps). The time left is read once, from the monotonic clock, and is never more than the bound; both waits and one
+   * timer of its own start at that instant, so a change of the machine's clock during the wait moves nothing. Only that
+   * project's work. At once without a worker client, and for a project that is not encrypted (its lock cuts nothing).
+   * Never rejects.
+   */
+  async lockSettled(s: Session, id: string, at: number): Promise<void> {
+    const c = s.workerClient;
+    if (!c) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (!s.repo.getProject(id).encryption.enabled) return;
+      const left = Math.min(LOCK_SETTLE_BOUND_MS, Math.max(0, LOCK_SETTLE_BOUND_MS - (performance.now() - at)));
+      const until = Date.now() + left;
+      await Promise.race([Promise.all([c.processesEnded(id, until), c.settledFor(id, until)]), new Promise<void>((r) => (timer = setTimeout(r, left)))]);
+    } catch {
+      // never in the product: both waits resolve at the deadline at the latest and never reject (a stand-in client may
+      // lack them; an unknown project lands here too): the lock's answer never fails
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** FR-783: the wait of the open library's change in progress, as the screens are told it (null when none). */
