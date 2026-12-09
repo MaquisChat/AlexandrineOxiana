@@ -36,9 +36,9 @@ Network: every proxy variable points at a local "sentinel" that refuses (HTTP 40
 each request. Nothing may be requested while starting and answering /health, nor while
 transcribing with the model on disk. The only download is that of the `tiny` model, done before
 any worker starts (needs `huggingface_hub`, so run this script with the build venv's Python).
-No record is thrown away: the only request a check expects is the model's download that run 1's
-transcription without a model tries; any other request during the whole life of each worker (and
-of the one-job helpers beside run 2's worker) fails the run.
+No record is thrown away: any request during the whole life of each worker (and of the one-job
+helpers beside run 2's worker) fails the run. The worker never downloads a speech model by itself
+(a missing model is TOOL_NOT_INSTALLED), so run 1's transcription without a model may make none.
 
 The voice filter's library, onnxruntime, would write a device id and files and send a usage report
 about 9 s after its import unless the program switches it off (FR-872; the smoke test does not set
@@ -134,13 +134,12 @@ class Results:
 
 class Sentinel:
     """A local HTTP proxy that refuses everything (403) and records what was asked for. No record is ever thrown
-    away (FR-872): `take()` returns the records since the last take, `expect()` marks the ones a check expects, and
-    `unexpected()` gives every other record of the sentinel's whole life."""
+    away (FR-872): `take()` returns the records since the last take, and `unexpected()` gives every record of the
+    sentinel's whole life (no request is expected)."""
 
     def __init__(self) -> None:
         self.log: list[tuple[float, str]] = []  # (time.monotonic(), "METHOD target"), every request ever made
         self.cursor = 0  # the records before this index were returned by take()
-        self.expected: set[int] = set()  # indexes of records a check expects
         self.lock = threading.Lock()
         outer = self
 
@@ -163,15 +162,11 @@ class Sentinel:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def take(self, expect=None) -> list[str]:
-        """The records since the last take. Those for which `expect(record)` is true are marked as expected; every
-        other record stays unexpected for `unexpected()`."""
+    def take(self) -> list[str]:
+        """The records since the last take (they stay for `unexpected()`)."""
         with self.lock:
             start, self.cursor = self.cursor, len(self.log)
-            out = [r for _, r in self.log[start:self.cursor]]
-            if expect is not None:
-                self.expected.update(i for i in range(start, self.cursor) if expect(self.log[i][1]))
-        return out
+            return [r for _, r in self.log[start:self.cursor]]
 
     def since(self, t: float) -> list[str]:
         """Every record made at or after the moment `t` (time.monotonic())."""
@@ -179,18 +174,13 @@ class Sentinel:
             return [r for when, r in self.log if when >= t]
 
     def unexpected(self) -> list[str]:
-        """Every record of the sentinel's whole life that no check expected."""
+        """Every record of the sentinel's whole life."""
         with self.lock:
-            return [r for i, (_, r) in enumerate(self.log) if i not in self.expected]
+            return [r for _, r in self.log]
 
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
-
-
-def is_model_download(record: str) -> bool:
-    """The one request a check expects: run 1's transcription without a model tries the model's download."""
-    return "huggingface.co" in record or "hf.co" in record
 
 
 # ---------- what the voice filter's library would do by itself (FR-872) ----------
@@ -381,7 +371,7 @@ def check_whole_life(res: Results, label: str, sentinel: Sentinel) -> None:
     left = sentinel.unexpected()
     res.info.setdefault("telemetry", {}).setdefault("unexpected", []).extend(left)
     res.check(f"{label}: no network request by the worker, its helpers or their libraries during the worker's whole "
-              f"life (beyond what a check expects)", not left, left or None)
+              f"life", not left, left or None)
 
 
 def telemetry_control(first: dict) -> dict:
@@ -1242,8 +1232,10 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
             res.check("transcription with no model on disk: TOOL_NOT_INSTALLED naming speech-tiny, nothing downloaded",
                       j["status"] == "failed" and err.get("code") == "TOOL_NOT_INSTALLED" and err.get("tool") == "speech-tiny", err)
             res.info["transcribeWithoutModel"] = err
-            # The model's download that this transcription tries is expected; any other record is not.
-            res.info["networkTranscriptionWithoutModel"] = sentinel.take(expect=is_model_download)
+            # The worker never downloads a model by itself: no request at all (FR-872 review M-1).
+            net = sentinel.take()
+            res.check("no network request while transcribing with no model on disk (nothing downloaded)", not net,
+                      net or None)
         sigterm_check(res, w, "run 1", None)
     finally:
         w.kill()

@@ -286,8 +286,8 @@ and leave the worker answering `/health`; a helper that ends without its last fr
 line starting `one-job:` gives the measured numbers (`n/a` for anything not measured), and the CI run
 summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
 requests: none may be made while starting, answering `/health`, or transcribing with the model on
-disk, and no record is thrown away: apart from the model download that run 1's transcription without
-a model tries, any request during a worker's whole life fails the run. For the voice filter's library
+disk, and no record is thrown away: any request during a worker's whole life fails the run (the
+worker never downloads a speech model by itself: a missing model is `TOOL_NOT_INSTALLED`). For the voice filter's library
 (FR-872, "What the worker's libraries would do by themselves"): run 2's worker lives at least 25 s
 after its first transcription was submitted with no request in that time (the seconds really watched
 are reported; fewer than 25 fail); the self-check runs with the proxy variables at a sentinel, and any
