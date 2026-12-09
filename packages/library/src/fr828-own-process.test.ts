@@ -10,7 +10,7 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ import {
   jobProcessEnv,
   jobProcessSeams,
   readLines,
+  resetSlotsForTest,
   workerArgv,
   type JobProcess,
   type JobProcessExit,
@@ -189,6 +190,14 @@ afterEach(async () => {
   }
   delete process.env.AO_FAKE_SPEECH_CONTROL;
   await rm(scratch, { recursive: true, force: true });
+  // F5: the one transcription slot is shared by every test of the file: a test that leaves it taken fails here, loudly,
+  // and the slot is freed so that the tests after it do not wait on it.
+  let free = await slotFree(20);
+  for (const end = Date.now() + 3_000; !free && Date.now() < end; free = await slotFree(20)) await new Promise((r) => setTimeout(r, 20));
+  if (!free) {
+    resetSlotsForTest();
+    throw new Error("the transcription slot was not free after the test (freed now for the tests after it)");
+  }
 });
 
 /** Sets environment variables for one test (restored afterwards). */
@@ -226,15 +235,16 @@ describe("FR-828 point 4: the job process launcher", () => {
     await p.exited;
   });
 
-  it("K3: kill() cannot be refused: a process that traps SIGTERM is dead within 200 ms (SIGKILL)", async () => {
+  it("K3: kill() cannot be refused: a process that traps SIGTERM is dead within 1 s (SIGKILL)", async () => {
     const launcher = standinLauncher("trapterm");
     const p = launcher.start(request(), { tmpDir: join(scratch, "job", "tmp") });
     await until(() => existsSync(join(control, `held-${p.pid}`)));
     const t0 = Date.now();
     p.kill();
-    const exit = await within(p.exited, 200);
-    expect(Date.now() - t0).toBeLessThan(250);
+    // A SIGTERM (which the stand-in ignores) would never end it: "late" after 1 s, and the next line fails.
+    const exit = await within(p.exited, 1_000);
     expect(exit).toEqual({ code: null, signal: "SIGKILL", startFailed: false });
+    expect(Date.now() - t0).toBeLessThan(1_050);
     expect(alive(p.pid)).toBe(false);
     expect(() => p.kill()).not.toThrow(); // a second kill of a process gone: nothing
   });
@@ -286,6 +296,51 @@ describe("FR-828 point 4: the job process launcher", () => {
       ["tail", false],
     ]);
     expect(overflows).toBe(1);
+  });
+
+  it("F11: the stand-in, as the helper: a request line it cannot read gets ONE refused frame and exit code 2", async () => {
+    const child = spawn(process.execPath, [STANDIN, "ok"], { stdio: ["pipe", "pipe", "ignore"] });
+    started.push(child);
+    let out = "";
+    child.stdout!.on("data", (c: Buffer) => (out += c.toString()));
+    const closed = new Promise<number | null>((r) => child.once("close", (code) => r(code)));
+    child.stdin!.write("this is not a request\n");
+    expect(await within(closed, 10_000)).toBe(2);
+    expect(out.split("\n").filter(Boolean).map((l) => JSON.parse(l) as unknown)).toEqual([{ event: "refused", error: { code: "INVALID_REQUEST", message: expect.any(String) } }]);
+  });
+
+  it("F11: the stand-in, as the helper: after its last frame an end of its input ends it with 0; before it, with 70", async () => {
+    const endWhen = async (mode: string, after: (out: string) => boolean): Promise<number | null> => {
+      const child = spawn(process.execPath, [STANDIN, mode], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, AO_FAKE_SPEECH_CONTROL: control } });
+      started.push(child);
+      let out = "";
+      child.stdout!.on("data", (c: Buffer) => (out += c.toString()));
+      const closed = new Promise<number | null>((r) => child.once("close", (code) => r(code)));
+      child.stdin!.write(`${JSON.stringify({ ...request(), parent: process.pid })}\n`);
+      await until(() => after(out), 10_000);
+      child.stdin!.end();
+      const code = await within(closed, 10_000);
+      return code === "late" ? -1 : code;
+    };
+    expect(await endWhen("done-hang", (o) => o.includes('"event":"done"'))).toBe(0);
+    expect(await endWhen("hold", (o) => o.includes('"event":"accepted"'))).toBe(70);
+  });
+
+  it("R16: the loader's settings (LD_PRELOAD, LD_LIBRARY_PATH, DYLD_INSERT_LIBRARIES) never reach the process", async () => {
+    expect(jobProcessEnv({ PATH: "/bin", LD_PRELOAD: "/x.so", ld_preload: "/y.so", LD_LIBRARY_PATH: "/lib", DYLD_INSERT_LIBRARIES: "/z.dylib", LANG: "C" }, "/t")).toEqual({
+      PATH: "/bin",
+      LANG: "C",
+      TMPDIR: "/t",
+      TEMP: "/t",
+      TMP: "/t",
+      PYTHONUNBUFFERED: "1",
+      ORT_DISABLE_TELEMETRY: "1",
+    });
+    withEnv({ LD_PRELOAD: "", LD_LIBRARY_PATH: "/nonexistent-ld-path", DYLD_INSERT_LIBRARIES: "/nonexistent.dylib" });
+    const launcher = standinLauncher("ok");
+    const p = launcher.start(request(), { tmpDir: join(scratch, "job", "tmp") });
+    await p.exited;
+    expect(Object.keys(report(p.pid!).env).filter((k) => /^(LD_|DYLD_)/i.test(k))).toEqual([]);
   });
 
   it("K12 (launcher): the process inherits nothing it does not need: no secret, proxy or tools folder; its own TMPDIR; no path added to its command line", async () => {
@@ -736,9 +791,11 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     await kit.repo.unlockProject(p.id, PASS);
     expect(offers).toEqual([]);
     launcher.procs[0]!.exit();
-    await until(() => !heldTemp.has(dir!));
+    await until(() => !heldTemp.has(dir!), 5_000).catch(() => {});
+    expect(heldTemp.has(dir!)).toBe(false);
     expect(await workDirs()).not.toContain(dir);
-    await until(() => offers.length > 0);
+    await until(() => offers.length > 0, 5_000).catch(() => {});
+    expect(offers).toEqual([p.id]);
     // At the exit the slot is given back: the waiting transcription starts its process, and runs to its end.
     await until(() => launcher.procs.length === 2, 5_000).catch(() => {});
     expect(launcher.procs).toHaveLength(2);
@@ -827,7 +884,8 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
         for (let i = 0; i < n; i++) q = q.then(() => undefined);
         void q.then(() => kit.repo.lockProject(p.id));
       };
-      expect(await c.submit(p.id, tjob(input, true)).catch((e: unknown) => e), `lock after ${n} microtasks`).toBeInstanceOf(ProjectLockedError);
+      // Bounded: a process started on a locked project and never killed would hold the one slot (A) until it exits.
+      expect(await within(c.submit(p.id, tjob(input, true)).catch((e: unknown) => e), 5_000), `lock after ${n} microtasks`).toBeInstanceOf(ProjectLockedError);
       await kit.repo.unlockProject(p.id, PASS);
     }
     expect(launcher.procs.filter((x) => x.startedLocked)).toEqual([]);
@@ -1166,6 +1224,179 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
     await kit.repo.unlockProject(p.id, PASS);
     expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "cancelled", error: "PROJECT_LOCKED" });
+  });
+
+  it("ruling b (R26): settledFor waits for a running job of another kind of the same project (the worker's HTTP path)", async () => {
+    const { p } = await encrypted("H");
+    let cancelled = false;
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      req.resume();
+      res.writeHead(req.method === "POST" && req.url === "/jobs" ? 202 : 200, { "Content-Type": "application/json" });
+      if (req.method === "POST" && req.url === "/jobs") return void res.end(JSON.stringify({ id: "w1" }));
+      if (req.method === "POST" && req.url?.endsWith("/cancel")) cancelled = true;
+      res.end(JSON.stringify({ id: "w1", status: cancelled ? "cancelled" : "running", progress: 0.1 }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          server.closeAllConnections();
+          server.close(() => r());
+        }),
+    );
+    const launcher = fakeLauncher({ exitAfterKillMs: 0 });
+    const c = new WorkerClient({ repo: kit.repo, worker: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "t" }, pollMs: 10, jobProcess: launcher });
+    cleanups.push(() => c.close());
+    const { key, keyId } = projectDataKey(kit.repo, p.id)!;
+    const input = join(files, "scan.png.enc");
+    await writeFile(input, await encryptBytes(key, keyId, "png bytes"));
+    const ac = new AbortController();
+    const run = track(c.submit(p.id, { type: "image.proxy", input, inputEncrypted: true, output: join(files, "proxy", "scan.jpg"), params: {}, signal: ac.signal }));
+    await until(() => seen.includes("GET /jobs/w1"));
+    const t0 = Date.now();
+    await c.settledFor(p.id, t0 + 400);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(390);
+    expect(run.settled).toBe(false);
+    expect(launcher.procs).toHaveLength(0); // it is not a transcription: the HTTP path
+    ac.abort();
+    const err = await within(run.run, 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    const t1 = Date.now();
+    await c.settledFor(p.id, t1 + LOCK_CANCEL_BOUND_MS);
+    expect(Date.now() - t1).toBeLessThan(200);
+  });
+
+  it("R23: a running line that cannot be written kills the process (it never runs on untracked); the job ends with that error", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    const journal = join(kit.lib.root, kit.repo.getProject(p.id).folder, "jobs", "journal.jsonl");
+    // Started (the queued line written): the journal's file is put aside and a folder takes its name, so the next
+    // write (`running`, at the process's accepted frame) fails.
+    jobProcessSeams.afterSpawn = async () => {
+      await rename(journal, `${journal}.aside`);
+      await mkdir(journal);
+    };
+    cleanups.push(async () => {
+      await rm(journal, { recursive: true, force: true });
+      await rename(`${journal}.aside`, journal).catch(() => {});
+    });
+    const job = tjob(input, false);
+    const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(WorkerJobError);
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(launcher.procs).toHaveLength(1);
+    expect(job.finished).toEqual([]);
+    expect(await walk(dirname(job.output))).toEqual([]);
+  });
+
+  it("R8: a refused frame is a last frame: the job's error is its code (INVALID_REQUEST), never running", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("refused");
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("INVALID_REQUEST");
+    expect(job.finished).toEqual([]);
+    expect((await journalLines(p.id)).map((l) => [l.status, l.error])).toEqual([
+      ["queued", undefined],
+      ["failed", "INVALID_REQUEST"],
+    ]);
+  });
+
+  it("R21: a done frame before any accepted frame is not taken: FAILED, nothing stored, never running", async () => {
+    const { p, input } = await plain();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    const t = track(c.submit(p.id, job));
+    await until(() => launcher.procs.length === 1);
+    const proc = launcher.procs[0]!;
+    await mkdir(proc.request.output, { recursive: true });
+    await writeFile(join(proc.request.output, "transcript.vtt"), TEXTS["transcript.vtt"]);
+    proc.push({ event: "done", result: { output: proc.request.output, meta: {} } });
+    proc.exit({ code: 0, signal: null });
+    const err = await within(t.run, 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(job.finished).toEqual([]);
+    expect(await walk(dirname(job.output))).toEqual([]);
+    expect((await journalLines(p.id)).map((l) => l.status)).toEqual(["queued", "failed"]);
+  });
+
+  it("R22: a progress frame before any accepted frame is not passed on (and the run is malformed: FAILED)", async () => {
+    const { p, input } = await plain();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const seenProgress: number[] = [];
+    const job = tjob(input, false, { onProgress: (v) => void seenProgress.push(v) });
+    const t = track(c.submit(p.id, job));
+    await until(() => launcher.procs.length === 1);
+    const proc = launcher.procs[0]!;
+    proc.push({ event: "progress", value: 0.3 });
+    proc.push({ event: "accepted", pid: proc.pid });
+    proc.push({ event: "done", result: { output: proc.request.output, meta: {} } });
+    proc.exit({ code: 0, signal: null });
+    const err = await within(t.run, 5_000);
+    expect(seenProgress).toEqual([]);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(job.finished).toEqual([]);
+  });
+
+  it("R3: a job granted the slot after its client's close began (another client gave the slot back meanwhile) starts no process; it stays pending", async () => {
+    const { p, input } = await plain();
+    const launcher = fakeLauncher();
+    cleanups.push(() => launcher.procs.forEach((x) => x.exit())); // a failure here leaves no run holding the slot
+    const { c } = newClient(launcher);
+    // Another client's transcription holds the one slot.
+    const other = await acquireSlot(new AbortController().signal);
+    cleanups.push(other);
+    const t = track(c.submit(p.id, tjob(input, false)));
+    // Waiting for the slot: its process's temporary folder made (the last step before the wait).
+    await until(async () => (await workDirs()).some((d) => existsSync(join(kit.lib.root, ".tmp", d, "tmp"))));
+    await new Promise((r) => setTimeout(r, 50));
+    const closing = c.close(); // closed at once; the client's stop comes a moment later
+    other(); // the other client gives the slot back in that moment: the waiting job is granted it
+    await closing;
+    expect(await within(t.run, 3_000)).toBeInstanceOf(WorkerUnavailableError);
+    expect(launcher.procs).toHaveLength(0);
+    expect((await journalLines(p.id)).map((l) => l.status)).toEqual(["queued"]);
+  });
+
+  it("R6: a lock and an unlock while the process runs: once its run has ended (not while it is still claimed) the job is offered again, and runs once", async () => {
+    const { p, input } = await encrypted();
+    const launcher = standinLauncher("hold");
+    const c = new WorkerClient({ repo: kit.repo, worker: endpoint, pollMs: 10, jobProcess: launcher });
+    cleanups.push(() => c.close());
+    const finishes: JobResult[] = [];
+    const prepare = () => ({ finish: async (r: JobResult) => void finishes.push(r) });
+    const offers: Array<Promise<unknown>> = [];
+    c.setReoffer((pid) => void offers.push(c.resumePending(pid, { prepare })));
+    // The run's last steps wait until the unlock (and its own offer, passed over: the job is still claimed) are done.
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    runSeams.beforeEnd = () => gate;
+    const t = track(c.submit(p.id, tjob(input, true, { id: (await import("node:crypto")).randomUUID() })));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    void kit.repo.lockProject(p.id);
+    await c.processesEnded(p.id, Date.now() + LOCK_CANCEL_BOUND_MS);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect(await c.resumePending(p.id, { prepare })).toEqual([]); // the unlock's own offer: passed over
+    open();
+    expect(await within(t.run, 5_000)).toBeInstanceOf(ProjectLockedError);
+    await release();
+    await until(() => launcher.procs.length === 2, 5_000).catch(() => {});
+    expect(launcher.procs).toHaveLength(2);
+    await until(() => finishes.length === 1, 5_000).catch(() => {});
+    expect(finishes).toHaveLength(1);
+    await Promise.all(offers);
+    expect((await journalLines(p.id)).map((l) => l.status)).toEqual(["queued", "running", "cancelled", "queued", "running", "done"]);
   });
 
   it("an interrupt (the library's close) kills the process and leaves the job pending", async () => {

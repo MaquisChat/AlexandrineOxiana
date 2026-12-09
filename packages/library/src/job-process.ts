@@ -294,6 +294,8 @@ export const TRANSCRIPTION_SLOTS = 1;
 
 let slotsInUse = 0;
 const slotWaiters: Array<{ grant: () => void }> = [];
+/** Raised by `resetSlotsForTest`: a release handed out before it gives nothing back. */
+let slotGeneration = 0;
 
 /**
  * A transcription slot (process-wide, first come first served): resolves with its release (idempotent) once one is free;
@@ -303,9 +305,11 @@ export function acquireSlot(stop: AbortSignal): Promise<() => void> {
   return new Promise((resolve, reject) => {
     if (stop.aborted) return reject(stop.reason);
     let released = false;
+    let generation = slotGeneration;
     const release = () => {
       if (released) return;
       released = true;
+      if (generation !== slotGeneration) return;
       slotsInUse--;
       const next = slotWaiters.shift();
       if (next) next.grant();
@@ -313,6 +317,7 @@ export function acquireSlot(stop: AbortSignal): Promise<() => void> {
     const waiter = {
       grant: () => {
         stop.removeEventListener("abort", onAbort);
+        generation = slotGeneration;
         slotsInUse++;
         resolve(release);
       },
@@ -326,6 +331,17 @@ export function acquireSlot(stop: AbortSignal): Promise<() => void> {
     slotWaiters.push(waiter);
     stop.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/**
+ * Test seam (NODE_ENV "test" only): every slot free and no waiter, so that one faulty test does not hold the slot for the
+ * tests after it. Releases handed out before give nothing back; waiters forgotten here are never granted.
+ */
+export function resetSlotsForTest(): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("resetSlotsForTest is a test seam");
+  slotGeneration++;
+  slotsInUse = 0;
+  slotWaiters.length = 0;
 }
 
 /**

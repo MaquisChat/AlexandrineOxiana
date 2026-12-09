@@ -14,29 +14,47 @@ const TEXTS = {
   "transcript.vtt": `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`,
 };
 
-const frame = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
+// The exit code once a last frame is written (0; 2 after `refused`), as one_job.py's; until then an end of input is 70.
+let afterLast;
+const frame = (o) => {
+  process.stdout.write(`${JSON.stringify(o)}\n`);
+  if (o.event === "done" || o.event === "failed") afterLast ??= 0;
+  if (o.event === "refused") afterLast ??= 2;
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// The life line: its end ends the process at once, whatever it is doing (as one_job.py's).
+// The life line: its end ends the process at once, whatever it is doing (as one_job.py's): with 70, or, once its last
+// frame is written, with that frame's code (0, or 2 after `refused`).
 let buf = "";
+let got = false;
 let request;
 process.stdin.on("data", (c) => {
-  if (request) return;
+  if (got) return;
   buf += c;
   const nl = buf.indexOf("\n");
-  if (nl !== -1) {
+  if (nl === -1) return;
+  got = true;
+  try {
     request = JSON.parse(buf.slice(0, nl));
-    void run().then(
-      // As one_job.py: exit 0 after the last frame (once it is written).
-      () => process.stdout.write("", () => process.exit(0)),
-      (e) => {
-        process.stderr.write(`stand-in failed: ${e?.message}\n`);
-        process.exit(3);
-      },
-    );
+  } catch {
+    request = undefined;
   }
+  if (request === null || typeof request !== "object" || Array.isArray(request)) {
+    // As one_job.py: a request it cannot read gets ONE `refused` frame and exit code 2.
+    frame({ event: "refused", error: { code: "INVALID_REQUEST", message: "the request could not be read" } });
+    process.stdout.write("", () => process.exit(2));
+    return;
+  }
+  void run().then(
+    // As one_job.py: exit 0 after the last frame (once it is written).
+    () => process.stdout.write("", () => process.exit(0)),
+    (e) => {
+      process.stderr.write(`stand-in failed: ${e?.message}\n`);
+      process.exit(3);
+    },
+  );
 });
-process.stdin.on("end", () => process.exit(70));
+process.stdin.on("end", () => process.exit(afterLast ?? 70));
 
 if (mode === "trapterm") process.on("SIGTERM", () => {});
 
@@ -113,6 +131,10 @@ async function run() {
       process.stdout.write(`{"event":"progress","value":0.5,"pad":"${"x".repeat(64 * 1024)}`);
       await hold();
       return frame({ event: "done", result: result() });
+    case "refused":
+      // As one_job.py for a request it will not run: ONE `refused` frame (no `accepted`), exit code 2.
+      frame({ event: "refused", error: { code: "INVALID_REQUEST", message: "the request is not valid" } });
+      return await new Promise(() => process.stdout.write("", () => process.exit(2)));
     case "done-twice":
       frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });
