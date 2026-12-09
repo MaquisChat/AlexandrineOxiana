@@ -20,6 +20,8 @@ import { JOBS_FILE, markLegacyJobs, readJobJournal, upgradeLegacyJobs, upsertJob
 import { indexUnlockedProject } from "./sink.js";
 
 export interface RebuildResult {
+  /** A counted write overlapped this pass, or a destruction overtook it. */
+  dirty: boolean;
   indexed: number;
   /** Ids of encrypted projects whose key was not available (indexed from manifest.json only). */
   lockedProjects: string[];
@@ -39,11 +41,13 @@ export interface RebuildOptions {
   beforeRename?: (signal: AbortSignal) => void | Promise<void>;
   /** Test seam: runs after the live connection is closed, before the rename (throw to simulate a rename failure). */
   afterClose?: () => void | Promise<void>;
+  /** After the swap gate settles, before unlocked projects are loaded. */
+  afterSwap?: () => void | Promise<void>;
   /** Test seam: replaces the per-project in-memory reload. */
   reloadProject?: typeof indexUnlockedProject;
   /** Stops the rebuild between sources (e.g. the library is closing); the old database stays in place. */
   signal?: AbortSignal;
-  /** Test seam (a crash point): runs once the new index is built, just before its mark is cleared; given the pass's signal. */
+  /** Test seam (a crash point): runs once the new index is built, just before its mark is set to stale; given the pass's signal. */
   beforeComplete?: (signal: AbortSignal) => void | Promise<void>;
 }
 
@@ -68,6 +72,7 @@ const CORRUPT_PREFIX = `${INDEX_FILE}.corrupt-`;
 interface RunningPass {
   root: string;
   overtaken: boolean;
+  destructions: Promise<void>[];
   swapping?: Promise<void>;
   stop: AbortController;
   ended: Promise<void>;
@@ -110,12 +115,13 @@ export const rebuildSeams: {
  * stopped at its next check (R880); it then destroys its new file instead of putting it in place. Returns, for each
  * such pass, a promise that resolves once it has ended (its files discarded): see `rebuildDiscardsSettled`.
  */
-export function markRebuildsOvertaken(root: string): Promise<void>[] {
+export function markRebuildsOvertaken(root: string, indexHooksFinished?: Promise<void>): Promise<void>[] {
   const r = resolve(root);
   const ended: Promise<void>[] = [];
   for (const e of RUNNING_REBUILDS.values()) {
     if (e.root !== r || e.swapping) continue;
     e.overtaken = true;
+    if (indexHooksFinished) e.destructions.push(indexHooksFinished);
     if (!e.stop.signal.aborted) e.stop.abort(new RebuildOvertaken());
     ended.push(e.ended);
   }
@@ -320,13 +326,27 @@ export async function rebuildIndex(
   onProgress?: (done: number, total: number) => void,
   opts: RebuildOptions = {},
 ): Promise<RebuildResult> {
+  return runRebuild(handle, keyRing, library, onProgress, opts, []);
+}
+
+async function runRebuild(
+  handle: IndexHandle,
+  keyRing: KeyRing,
+  library: Pick<Library, "mode" | "readOnlyReason">,
+  onProgress: ((done: number, total: number) => void) | undefined,
+  opts: RebuildOptions,
+  destructions: Promise<void>[],
+): Promise<RebuildResult> {
   if (library.mode !== "read-write") throw new ReadOnlyLibraryError(library.readOnlyReason);
   // An encrypted project locked while the new index is built (its key wiped mid-read) is never left with part of
   // its rows (R404): the half-built index is dropped (the old one is untouched) and the build starts again, that
   // project now indexed as a locked project is (manifest-level rows). Retries are bounded; then the refusal stands.
   for (let attempt = 0; ; attempt++) {
     try {
-      return await rebuildOnce(handle, keyRing, onProgress, opts, projectsAsOpened(library));
+      const result = await rebuildOnce(handle, keyRing, onProgress, opts, projectsAsOpened(library), destructions);
+      // The pass outcome is available to the caller without changing the serialized rebuild report.
+      Object.defineProperty(result, "dirty", { enumerable: false });
+      return result;
     } catch (err) {
       if (!isLockedRefusal(err) || attempt >= 3) throw err;
     }
@@ -339,8 +359,11 @@ async function rebuildOnce(
   onProgress: ((done: number, total: number) => void) | undefined,
   opts: RebuildOptions,
   opened: ProjectsAsOpened | undefined,
+  destructions: Promise<void>[],
 ): Promise<RebuildResult> {
   const root = handle.root;
+  const start = handle.writesBegun;
+  const alreadyWriting = handle.writesActive;
   // Leftovers of an earlier crashed rebuild (the library lock makes us the only writer): overwritten, then removed
   // (R874 1), since one can hold a text destroyed since.
   const leftovers = new Set<string>();
@@ -355,13 +378,15 @@ async function rebuildOnce(
   let swapped: (() => void) | undefined;
   const settle = () => {
     if (!swapped) return; // no swap was claimed
+    handle.releaseSwap(running.swapping!);
+    swapped();
+    swapped = undefined;
     if (process.env.NODE_ENV === "test") rebuildSeams.onSwapSettled?.();
-    swapped?.();
   };
   /** The index being replaced, open for its overwrite once the rename has put the new file in its place (R874 2). */
   let oldFh: fsp.FileHandle | undefined;
   let ended!: () => void;
-  const running: RunningPass = { root: resolve(root), overtaken: false, stop: new AbortController(), ended: new Promise<void>((r) => (ended = r)) };
+  const running: RunningPass = { root: resolve(root), overtaken: false, destructions, stop: new AbortController(), ended: new Promise<void>((r) => (ended = r)) };
   // R880: the pass stops at its next check when the library closes (`opts.signal`) or a destruction overtakes it.
   const signal = opts.signal ? AbortSignal.any([opts.signal, running.stop.signal]) : running.stop.signal;
   RUNNING_REBUILDS.set(tmp, running); // its own file: a destruction meanwhile leaves it alone (R868 3), or overtakes it (R871)
@@ -371,8 +396,7 @@ async function rebuildOnce(
     const legacy = old ? await upgradeLegacyJobs(old, root, keyRing) : undefined;
     const carried = readCarried(old);
     nextDb = openIndexAt(tmp);
-    // The new index is marked from its first write (R161 a, Task 46a C1); clearing the mark is the
-    // last change made to it, so only a completed build can ever be taken for the library's content.
+    // Keep the replacement marked through the rename. Only a clean pass clears the live mark.
     setMeta(nextDb, NEEDS_REBUILD, "rebuilding");
     const result = await populate(nextDb, root, keyRing, carried, onProgress, signal, opened);
     if (legacy) {
@@ -389,7 +413,7 @@ async function rebuildOnce(
     signal.throwIfAborted();
     await opts.beforeComplete?.(signal);
     signal.throwIfAborted();
-    deleteMeta(nextDb, NEEDS_REBUILD);
+    setMeta(nextDb, NEEDS_REBUILD, "stale");
     await emptyPassLog(nextDb, tmp);
     nextDb.close();
     nextDb = undefined;
@@ -402,13 +426,17 @@ async function rebuildOnce(
     if (running.overtaken) {
       if (process.env.NODE_ENV === "test") await rebuildSeams.beforeDiscard?.();
       await shredIndexFiles(tmp);
-      return { ...result, overtaken: true };
+      return { ...result, dirty: true, overtaken: true };
     }
     running.swapping = new Promise<void>((r) => (swapped = r));
+    handle.claimSwap(running.swapping);
+    await handle.waitForLoaders();
+    signal.throwIfAborted();
     // FR-833 round 28: the live log emptied and zeroed (`IndexHandle.scrubLog`); busy aborts with the old DB intact.
     if (handle.isOpen && handle.scrubLog() === "busy") throw new Error("index checkpoint failed: the database is busy");
     handle.close();
     await opts.afterClose?.();
+    signal.throwIfAborted();
     await fsp.rm(`${dest}-wal`, { force: true });
     await fsp.rm(`${dest}-shm`, { force: true });
     // R874 2: the index being replaced can hold a destroyed text (a staleness rebuild after a crash, the one-time
@@ -417,15 +445,19 @@ async function rebuildOnce(
     // the handle is not held (see openToOverwrite).
     oldFh = await openToOverwrite(dest);
     if (process.env.NODE_ENV === "test" && rebuildSeams.renameFails?.()) throw new Error("simulated rename failure");
+    signal.throwIfAborted();
     await renameWithRetry(tmp, dest);
     const replaced = oldFh;
     oldFh = undefined;
     try {
       handle.reopen();
+      result.dirty = alreadyWriting || start !== handle.writesBegun || handle.writesActive;
+      if (!result.dirty) deleteMeta(handle.db, NEEDS_REBUILD);
     } finally {
       if (replaced) await overwriteAndClose(replaced);
     }
     settle();
+    await opts.afterSwap?.();
     result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
     // A project locked during the reload holds manifest-level rows only, as a locked project does: reported as one.
     for (const e of await listProjectEntries(root).catch(() => [])) {
@@ -465,7 +497,7 @@ async function rebuildOnce(
         if (err !== null && typeof err === "object") (err as { reloadErrors?: unknown }).reloadErrors = reloadErrors;
       }
     }
-    if (stoppedByDestruction) return { indexed: 0, lockedProjects: [], errors: [], overtaken: true };
+    if (stoppedByDestruction) return { dirty: true, indexed: 0, lockedProjects: [], errors: [], overtaken: true };
     // A close while (or after) a destruction stopped the pass: the close's own reason, as before.
     if (err instanceof RebuildOvertaken && opts.signal?.aborted) throw opts.signal.reason;
     throw err;
@@ -524,7 +556,7 @@ async function populate(
   /** FR-803 (R798 1): what the library's opening said of its project folders. */
   opened?: ProjectsAsOpened,
 ): Promise<RebuildResult> {
-  const result: RebuildResult = { indexed: 0, lockedProjects: [], errors: [] };
+  const result: RebuildResult = { dirty: false, indexed: 0, lockedProjects: [], errors: [] };
   // Stamps first: a change made while we walk then shows up as stale rather than being missed.
   const stamps: Stamps = await computeStamps(root, keyRing);
 
@@ -737,6 +769,23 @@ export interface RebuildIfNeededOptions {
 }
 
 /** Passes a rebuild may take when the library keeps changing under it. */
+async function waitForDestructions(destructions: Promise<void>[], signal?: AbortSignal): Promise<void> {
+  if (!destructions.length) return;
+  const finished = Promise.all(destructions);
+  if (!signal) { await finished; return; }
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    await Promise.race([finished, stopped]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 const MAX_PASSES = 3;
 
 /**
@@ -772,8 +821,14 @@ export async function rebuildIndexIfNeeded(
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     opts.signal?.throwIfAborted();
     if (pass > 0) mark("stale"); // changed during the last pass: marked again until this one completes
-    result = await rebuildIndex(handle, keyRing, library, opts.onProgress, { ...opts.rebuild, ...(opts.signal ? { signal: opts.signal } : {}) });
+    const destructions: Promise<void>[] = [];
+    const rebuildOptions = { ...opts.rebuild, ...(opts.signal ? { signal: opts.signal } : {}) };
+    result = await runRebuild(handle, keyRing, library, opts.onProgress, rebuildOptions, destructions);
+    // The discarded pass has signalled its end. The destructions it released can now
+    // finish their own re-index before the next pass takes its write count.
+    if (result.overtaken && pass + 1 < MAX_PASSES) await waitForDestructions(destructions, opts.signal);
     if (!(await stale())) break;
+    if (pass + 1 === MAX_PASSES) mark("stale");
   }
   return result;
 }

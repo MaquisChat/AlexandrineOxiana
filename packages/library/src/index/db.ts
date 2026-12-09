@@ -49,6 +49,50 @@ export const LOG_RETRY_MS = 30_000;
 /** Owns the live connection so a rebuild can swap it; everything that writes must go through it. */
 export class IndexHandle {
   private conn: IndexDb;
+  private begun = 0;
+  private active = 0;
+  private gate: Promise<void> | undefined;
+  private readonly loaders = new Set<Promise<void>>();
+
+  beginWrite(): void {
+    this.begun++;
+    this.active++;
+  }
+  endWrite(): void {
+    this.active--;
+  }
+  get writesBegun(): number {
+    return this.begun;
+  }
+  get writesActive(): boolean {
+    return this.active !== 0;
+  }
+  async withLiveDb<T>(step: (db: IndexDb) => T): Promise<T> {
+    while (this.gate) await this.gate;
+    return step(this.conn);
+  }
+  /** The unlock loader keeps its connection across journal and source reads. */
+  async loadOnLiveDb(load: (db: IndexDb) => Promise<unknown>): Promise<void> {
+    await this.withLiveDb(async (db) => {
+      const loading = load(db);
+      const done = loading.then(() => {}, () => {});
+      this.loaders.add(done);
+      try {
+        await loading;
+      } finally {
+        this.loaders.delete(done);
+      }
+    });
+  }
+  claimSwap(gate: Promise<void>): void {
+    this.gate = gate;
+  }
+  async waitForLoaders(): Promise<void> {
+    await Promise.all(this.loaders);
+  }
+  releaseSwap(gate: Promise<void>): void {
+    if (this.gate === gate) this.gate = undefined;
+  }
   private readonly logRetryMs: number;
   /** A scrub of the log is owed (it was busy, or WAL could not be restored): retried by `timer`. */
   private owed = false;

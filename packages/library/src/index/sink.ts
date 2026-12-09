@@ -95,16 +95,23 @@ function writeStamps(db: IndexDb, stamps: Stamps): void {
 }
 
 /** Updates the stamp of one project (reads only that project's change log). */
-async function recordProjectStamp(db: IndexDb, root: string, keyRing: KeyRing, rel: string, data: ProjectJson): Promise<void> {
-  const prev = getMeta(db, "projectStamps");
-  const stamps: Stamps = prev ? (JSON.parse(prev) as Stamps) : {};
-  if (!prev) {
-    // nothing recorded yet: do the full computation once
-    writeStamps(db, await computeStamps(root, keyRing));
-    return;
+async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson): Promise<void> {
+  const stamp = await stampFor(root, rel, data, keyRing);
+  const merged = await handle.withLiveDb((db) => {
+    const prev = getMeta(db, "projectStamps");
+    if (!prev) return false;
+    const stamps = JSON.parse(prev) as Stamps;
+    stamps[data.project.id] = stamp;
+    writeStamps(db, stamps);
+    return true;
+  });
+  if (!merged) {
+    const all = await computeStamps(root, keyRing);
+    await handle.withLiveDb((db) => {
+      const prev = getMeta(db, "projectStamps");
+      writeStamps(db, { ...all, ...(prev ? JSON.parse(prev) as Stamps : {}), [data.project.id]: stamp });
+    });
   }
-  stamps[data.project.id] = await stampFor(root, rel, data, keyRing);
-  writeStamps(db, stamps);
 }
 
 async function readProjectJson(root: string, rel: string): Promise<ProjectJson | undefined> {
@@ -134,7 +141,7 @@ export function createIndexSink(
 ): IndexSink {
   /** Looks up where a project lives and whether it is encrypted (project.json read once per call). */
   async function info(projectId: string) {
-    const row = handle.db.prepare("SELECT folder, encrypted FROM projects WHERE id = ?").get(projectId) as
+    const row = await handle.withLiveDb((db) => db.prepare("SELECT folder, encrypted FROM projects WHERE id = ?").get(projectId)) as
       | { folder: string; encrypted: number }
       | undefined;
     if (!ctx) return { prot: row ? row.encrypted === 1 : true, rel: row?.folder, data: undefined, k: undefined };
@@ -151,35 +158,63 @@ export function createIndexSink(
   }
   async function stamp(i: { rel?: string | undefined; data?: ProjectJson | undefined }) {
     if (!ctx || opts.holdStamps?.()) return;
-    if (i.rel && i.data) await recordProjectStamp(handle.db, ctx.root, ctx.keyRing, i.rel, i.data);
-    else await recordStamps(handle.db, ctx.root, ctx.keyRing);
+    if (i.rel && i.data) await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data);
+    else {
+      const stamps = await computeStamps(ctx.root, ctx.keyRing);
+      await handle.withLiveDb((db) => writeStamps(db, stamps));
+    }
+  }
+  async function counted(work: () => Promise<void>) {
+    handle.beginWrite();
+    try {
+      await work();
+    } finally {
+      handle.endWrite();
+    }
   }
   return {
-    async indexSource(sf, extractedText) {
-      const i = await info(sf.source.projectIds[0] ?? "");
-      // R863 2: no live text file clears the indexed text; only a live one that cannot be read now keeps it.
-      const text = extractedText ?? (ctx ? textToIndex(await readExtractedText(ctx.root, sf, i.k)) : undefined);
-      // A source passed without its annotations loaded (source.json lists only their count): they
-      // are read from the folder, as written by the change that just committed.
-      const full = ctx ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
-      indexSource(handle.db, full, text, { protected: i.prot });
-      await stamp(i);
+    indexSource(sf, extractedText) {
+      return counted(async () => {
+        const i = await info(sf.source.projectIds[0] ?? "");
+        // R863 2: no live text file clears the indexed text; only a live one that cannot be read now keeps it.
+        const text = extractedText ?? (ctx ? textToIndex(await readExtractedText(ctx.root, sf, i.k)) : undefined);
+        // A source passed without its annotations loaded (source.json lists only their count): they
+        // are read from the folder, as written by the change that just committed.
+        const full = ctx ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
+        await handle.withLiveDb((db) => {
+          // A lock may have removed the key during the file reads or the wait for the swap.
+          const locked = ctx && i.data?.project.encryption.enabled && (!i.k || !ctx.keyRing.has(i.k.keyId));
+          indexSource(db, full, text, { protected: i.prot, withTemp: !locked });
+        });
+        await stamp(i);
+      });
     },
-    async removeSource(id) {
-      const row = handle.db.prepare("SELECT project_id FROM sources WHERE id = ?").get(id) as { project_id: string } | undefined;
-      removeSource(handle.db, id);
-      if (ctx) await stamp(await info(row?.project_id ?? ""));
+    removeSource(id) {
+      return counted(async () => {
+        const row = await handle.withLiveDb((db) => {
+          const source = db.prepare("SELECT project_id FROM sources WHERE id = ?").get(id) as { project_id: string } | undefined;
+          removeSource(db, id);
+          return source;
+        });
+        if (ctx) await stamp(await info(row?.project_id ?? ""));
+      });
     },
-    async indexProject(p) {
-      indexProject(handle.db, p);
-      if (ctx) await stamp(await info(p.id));
+    indexProject(p) {
+      return counted(async () => {
+        await handle.withLiveDb((db) => indexProject(db, p));
+        if (ctx) await stamp(await info(p.id));
+      });
     },
-    async indexLockedProject(p, sources) {
-      indexProject(handle.db, p, true);
-      for (const m of sources) {
-        indexLockedSource(handle.db, { id: m.id, projectId: p.id, type: m.type, folder: m.folder, ...(m.issuedYear ? { issuedYear: m.issuedYear } : {}) });
-      }
-      if (ctx) await stamp(await info(p.id));
+    indexLockedProject(p, sources) {
+      return counted(async () => {
+        await handle.withLiveDb((db) => {
+          indexProject(db, p, true);
+          for (const m of sources) {
+            indexLockedSource(db, { id: m.id, projectId: p.id, type: m.type, folder: m.folder, ...(m.issuedYear ? { issuedYear: m.issuedYear } : {}) });
+          }
+        });
+        if (ctx) await stamp(await info(p.id));
+      });
     },
     purgeProject(projectId) {
       purgeProject(handle.db, projectId);
@@ -195,12 +230,16 @@ export function createIndexSink(
       }
     },
     indexReviewItem(row) {
-      upsertReviewItem(handle.db, row);
+      return counted(async () => {
+        await handle.withLiveDb((db) => upsertReviewItem(db, row));
+      });
     },
-    async projectUnlocked(projectId) {
-      if (!ctx) return;
-      await indexUnlockedProject(handle.db, ctx.root, ctx.keyRing, projectId);
-      await stamp(await info(projectId));
+    projectUnlocked(projectId) {
+      return counted(async () => {
+        if (!ctx) return;
+        await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId));
+        await stamp(await info(projectId));
+      });
     },
   };
 }
