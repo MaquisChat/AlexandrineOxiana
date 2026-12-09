@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -294,6 +295,8 @@ U3_LINE_WAIT_S = 5
 U3_WATCHDOG = f"""
 import os, signal, threading
 if hasattr(signal, "setitimer"):
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)  # a parent's ignored or blocked SIGALRM is inherited through exec
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {{signal.SIGALRM}})
     signal.setitimer(signal.ITIMER_REAL, {U3_BOUND_S - 0.5})
 _watchdog = threading.Timer({U3_BOUND_S - 0.4}, os._exit, (3,))
 _watchdog.daemon = True
@@ -527,6 +530,41 @@ def test_smoke_control_child_is_gone_by_itself_within_the_bound(body):
             p.kill()
             p.wait()
     assert time.monotonic() - t0 <= st.CONTROL_KILL_S, f"the control's child lived {time.monotonic() - t0:.1f} s"
+
+
+HOLDS_THE_LOCK = "import re\nre.match(r'(a*)*b', 'a' * 64)\n"  # never ends, and never lets the interpreter lock go
+
+
+def _alarm_ignored() -> None:
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+
+
+def _alarm_blocked() -> None:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="no real-time alarm on this system")
+@pytest.mark.parametrize("parent", [_alarm_ignored, _alarm_blocked], ids=["alarm-ignored", "alarm-blocked"])
+@pytest.mark.parametrize("watchdog", ["control", "warm-up", "u3"])
+def test_watchdog_alarm_cannot_be_switched_off_by_the_parent(watchdog, parent):
+    # Ruling G: an ignored or blocked SIGALRM is inherited through exec; each watchdog sets it back before its alarm.
+    st = _smoke_module()
+    source, bound = {"control": (st.CONTROL_WATCHDOG, st.CONTROL_KILL_S),
+                     "warm-up": (st.CONTROL_WARM_UP_WATCHDOG, st.CONTROL_WARM_UP_S),
+                     "u3": (U3_WATCHDOG, U3_BOUND_S)}[watchdog]
+    t0 = time.monotonic()
+    p = subprocess.Popen([sys.executable, "-I", "-c", source + HOLDS_THE_LOCK], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, preexec_fn=parent)
+    try:
+        p.wait(bound + 10)  # nobody kills it before
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    lived = time.monotonic() - t0
+    assert lived <= bound + 0.5, f"the {watchdog} child lived {lived:.1f} s (bound {bound} s, exit {p.returncode})"
 
 
 def test_smoke_control_with_a_late_line_is_not_in_time_and_fails(smoke):

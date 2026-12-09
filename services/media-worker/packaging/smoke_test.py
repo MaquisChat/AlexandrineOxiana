@@ -199,9 +199,13 @@ TELEMETRY_QUIET_S = 25  # run 2's worker lives at least this long after its firs
 # CONTROL_LINE_WAIT_S for the child's `imported` line, kills it then, and measures its life from its start.
 CONTROL_KILL_S = 3
 CONTROL_LINE_WAIT_S = 5
+# Before each alarm: SIGALRM back to its default disposition and unblocked, so that a parent that ignores or blocks it
+# (both are inherited through exec) cannot switch the alarm off.
+ALARM_RESET = ("    signal.signal(signal.SIGALRM, signal.SIG_DFL)\n"
+               "    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})\n")
 CONTROL_WATCHDOG = (
     "import os, signal, threading\n"
-    f"if hasattr(signal, 'setitimer'):\n    signal.setitimer(signal.ITIMER_REAL, {CONTROL_KILL_S - 0.5})\n"
+    f"if hasattr(signal, 'setitimer'):\n{ALARM_RESET}    signal.setitimer(signal.ITIMER_REAL, {CONTROL_KILL_S - 0.5})\n"
     f"_watchdog = threading.Timer({CONTROL_KILL_S - 0.4}, os._exit, (3,))\n"
     "_watchdog.daemon = True\n"
     "_watchdog.start()\n"
@@ -209,8 +213,10 @@ CONTROL_WATCHDOG = (
 CONTROL_BODY = "import onnxruntime\nprint('imported', flush=True)\nimport time\ntime.sleep(60)\n"
 # Before the control, the library is loaded once WITH the switch (a cold disk or a first scan of its libraries would
 # otherwise count against the control's bound); that load too ends itself 8 s after its start.
-CONTROL_WARM_UP = ("import signal\nif hasattr(signal, 'setitimer'):\n    signal.setitimer(signal.ITIMER_REAL, 8)\n"
-                   "import onnxruntime\n")
+CONTROL_WARM_UP_S = 8
+CONTROL_WARM_UP_WATCHDOG = (f"import signal\nif hasattr(signal, 'setitimer'):\n{ALARM_RESET}"
+                            f"    signal.setitimer(signal.ITIMER_REAL, {CONTROL_WARM_UP_S})\n")
+CONTROL_WARM_UP = CONTROL_WARM_UP_WATCHDOG + "import onnxruntime\n"
 # The control's widened look (`control_roots()`): files with the library's names, at most this deep under each place,
 # within this many seconds per walk.
 CONTROL_WALK_DEPTH = 6
