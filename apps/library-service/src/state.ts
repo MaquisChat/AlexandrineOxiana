@@ -135,6 +135,12 @@ export function workerClientFor(Client: typeof WorkerClient, worker: WorkerEndpo
   return new Client({ repo, worker, pollMs: 200, ...(index ? { index } : {}), ...(jobProcess ? { jobProcess } : {}) });
 }
 
+/**
+ * FR-828 point 4 (stage 3): how long the lock route waits, at most, for the project's work to stop: the engine's
+ * LOCK_CANCEL_BOUND_MS (not exported by `@ao/library`; a test pins that the two are equal).
+ */
+export const LOCK_SETTLE_BOUND_MS = 2_000;
+
 /** The default worker: `AO_WORKER_BIN`, or the venv made by `pnpm setup:py`. */
 export const defaultWorkerProvider = (onLog?: (line: string) => void): WorkerProvider => ({
   async start() {
@@ -2915,6 +2921,24 @@ export class ServiceState {
       this.updateKeepAwake();
     }
     return locking;
+  }
+
+  /**
+   * FR-828 point 4 (stage 3; the owner's decision of 8 December 2026, amending R386 b for the lock route's answer only):
+   * resolves once every job process of the project has EXITED and then every run of its jobs (any kind) has SETTLED, both
+   * within ONE deadline, `at + LOCK_SETTLE_BOUND_MS` (`at`: taken by the route before the lock's own steps). Only that
+   * project's work. At once when the session has no worker client. Never rejects, never takes longer than the deadline.
+   */
+  async lockSettled(s: Session, id: string, at: number): Promise<void> {
+    const c = s.workerClient;
+    if (!c) return;
+    const until = at + LOCK_SETTLE_BOUND_MS;
+    try {
+      await c.processesEnded(id, until);
+      await c.settledFor(id, until);
+    } catch {
+      // never: both resolve at the deadline at the latest and never reject (a stand-in client may lack them)
+    }
   }
 
   /** FR-783: the wait of the open library's change in progress, as the screens are told it (null when none). */
