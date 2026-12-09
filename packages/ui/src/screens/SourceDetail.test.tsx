@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -869,4 +869,212 @@ describe("FR-807: the day a field's evidence was recorded", () => {
       expect(list.textContent).toContain(`, recorded ${c.day}:`);
     });
   }
+});
+
+// FR-846 C: a right click on a destroyed file's line opens a small menu, "Hide from this list" (no question asked, no
+// visible button, no key on the row); hidden lines are not drawn, and one muted line under the list counts them with
+// "List again". The owner's words, character for character.
+describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
+  const AT = "2026-12-07T12:00:00.000Z";
+  const HID = "2026-12-08T09:00:00.000Z";
+  const live = { ...SOURCE_FILE.assets[0]!, id: "live", path: "Dissertation/Sources/s1/live.pdf" };
+  const gone = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    ...SOURCE_FILE.assets[0]!, id, kind: "audio", path: `Dissertation/Sources/s1/${name}`, encrypted: true, bytes: 2048, status: "destroyed", destroyedAt: AT, ...extra,
+  });
+  const ONE = "1 destroyed file is not listed.";
+  const HIDE = "Hide from this list";
+
+  /**
+   * The panel over a record the handlers keep: a hide sets the field on that file, List again clears it on every
+   * destroyed file. `refuse`: the hide answers with this error instead. Counts every request.
+   */
+  function serve(assets: Array<Record<string, unknown>>, opts: { refuse?: { status: number; error: Record<string, unknown> } } = {}) {
+    let rec = { ...SOURCE_FILE, assets };
+    const asked = { reads: 0, hides: [] as string[], shows: 0 };
+    server.use(
+      http.get(url("/projects/:id/sources/:sid"), () => {
+        asked.reads++;
+        return HttpResponse.json(rec);
+      }),
+      http.get(url("/styles"), () => HttpResponse.json(STYLES)),
+      http.post(url("/projects/:id/sources/:sid/assets/:aid/hide-row"), ({ params }) => {
+        asked.hides.push(String(params.aid));
+        if (opts.refuse) return HttpResponse.json({ error: opts.refuse.error }, { status: opts.refuse.status });
+        rec = { ...rec, assets: rec.assets.map((a) => (a.id === params.aid ? { ...a, hiddenFromListAt: HID } : a)) };
+        return HttpResponse.json(rec);
+      }),
+      http.post(url("/projects/:id/sources/:sid/show-rows"), () => {
+        asked.shows++;
+        rec = { ...rec, assets: rec.assets.map((a) => (a.status === "destroyed" ? Object.fromEntries(Object.entries(a).filter(([k]) => k !== "hiddenFromListAt")) : a)) };
+        return HttpResponse.json(rec);
+      }),
+    );
+    return asked;
+  }
+  async function panel(readOnly = false) {
+    render(<SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={readOnly} onClose={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    const heading = await within(region).findByRole("heading", { name: "Files" });
+    return { region, heading };
+  }
+  const lineOf = (region: HTMLElement, name: string) => [...region.querySelectorAll("li")].find((li) => li.textContent?.startsWith(name)) as HTMLElement | undefined;
+  const notListed = (region: HTMLElement) => region.querySelector(".ao-files-hidden") as HTMLElement | null;
+
+  it("a right click on a destroyed line opens a menu named by the file's name, with one item that takes the focus; elsewhere a right click does nothing new", async () => {
+    serve([live, gone("gone", "talk.m4a")]);
+    const { region, heading } = await panel();
+    // Nothing on the destroyed line itself: no button, not focusable, no key.
+    const line = lineOf(region, "talk.m4a")!;
+    expect(within(line).queryAllByRole("button")).toEqual([]);
+    expect(line.hasAttribute("tabindex")).toBe(false);
+    expect(screen.queryByRole("menu")).toBeNull();
+    // A live line, the heading and the title: the web view's own menu as before (not prevented), no menu of the app's.
+    for (const el of [lineOf(region, "live.pdf")!, heading, within(region).getByRole("heading", { name: "Ethnography at Work" })]) {
+      expect(fireEvent.contextMenu(el)).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+    expect(fireEvent.contextMenu(line)).toBe(false);
+    const menu = screen.getByRole("menu", { name: "talk.m4a" });
+    const items = within(menu).getAllByRole("menuitem");
+    expect(items.map((i) => i.textContent)).toEqual([HIDE]);
+    expect(document.activeElement).toBe(items[0]);
+    // The menu's name comes from the file's name on the line (shown through UserText), not from new words.
+    const labelId = menu.getAttribute("aria-labelledby")!;
+    expect(document.getElementById(labelId)?.textContent).toBe("talk.m4a");
+    expect(document.getElementById(labelId)?.querySelector("[dir=auto]")?.textContent).toBe("talk.m4a");
+  });
+
+  it("Escape closes the menu and gives the focus back to where it was; so does a click outside; nothing is sent", async () => {
+    const asked = serve([gone("gone", "talk.m4a")]);
+    const { region } = await panel();
+    const user = userEvent.setup();
+    const recheck = within(region).getByRole("button", { name: "Recheck" });
+    recheck.focus();
+    fireEvent.contextMenu(lineOf(region, "talk.m4a")!);
+    expect(document.activeElement?.textContent).toBe(HIDE);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(recheck);
+    fireEvent.contextMenu(lineOf(region, "talk.m4a")!);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    await user.click(within(region).getByRole("heading", { name: "Ethnography at Work" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(recheck);
+    expect(asked.hides).toEqual([]);
+    expect(lineOf(region, "talk.m4a")).toBeTruthy();
+  });
+
+  for (const key of ["{Enter}", " "]) {
+    it(`choosing it (${key === " " ? "Space" : "Enter"}) sends one request and asks nothing; the line leaves, the focus goes to the Files heading, and the line under the list counts it`, async () => {
+      const asked = serve([live, gone("gone", "talk.m4a")]);
+      const { region, heading } = await panel();
+      const user = userEvent.setup();
+      expect(notListed(region)).toBeNull();
+      fireEvent.contextMenu(lineOf(region, "talk.m4a")!);
+      await user.keyboard(key);
+      await waitFor(() => expect(lineOf(region, "talk.m4a")).toBeUndefined());
+      expect(asked.hides).toEqual(["gone"]);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(heading);
+      expect(lineOf(region, "live.pdf")!.textContent).toBe("live.pdf pdf · 1 KB");
+      expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe(ONE);
+      expect(within(notListed(region)!).getByRole("button", { name: "List again" })).toBeTruthy();
+      expect(notListed(region)!.classList.contains("ao-muted")).toBe(true);
+    });
+  }
+
+  it("a click on the item hides the line too; List again sends one request, the lines come back with the same words, the count goes and the focus is on the Files heading", async () => {
+    const asked = serve([live, gone("gone", "talk.m4a"), gone("gone2", "second.m4a")]);
+    const { region, heading } = await panel();
+    const user = userEvent.setup();
+    const words = lineOf(region, "talk.m4a")!.textContent;
+    expect(words).toBe(`talk.m4a audio · destroyed on Dec ${new Date(AT).getDate()}, 2026`);
+    fireEvent.contextMenu(lineOf(region, "talk.m4a")!);
+    await user.click(screen.getByRole("menuitem", { name: HIDE }));
+    await waitFor(() => expect(lineOf(region, "talk.m4a")).toBeUndefined());
+    fireEvent.contextMenu(lineOf(region, "second.m4a")!);
+    await user.click(screen.getByRole("menuitem", { name: HIDE }));
+    await waitFor(() => expect(lineOf(region, "second.m4a")).toBeUndefined());
+    expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe("2 destroyed files are not listed.");
+    await user.click(within(region).getByRole("button", { name: "List again" }));
+    await waitFor(() => expect(lineOf(region, "talk.m4a")).toBeTruthy());
+    expect(asked.shows).toBe(1);
+    expect(asked.hides).toEqual(["gone", "gone2"]);
+    expect(lineOf(region, "talk.m4a")!.textContent).toBe(words);
+    expect(lineOf(region, "second.m4a")).toBeTruthy();
+    expect(notListed(region)).toBeNull();
+    expect(document.activeElement).toBe(heading);
+  });
+
+  it("a record that holds the field: the line is not drawn and counted, in the plural for several; a live file is always drawn and never counted; all hidden: no 'No files attached.'", async () => {
+    serve([live, gone("g1", "a.m4a", { hiddenFromListAt: HID }), gone("g2", "b.m4a", { hiddenFromListAt: HID }), gone("g3", "c.m4a", { hiddenFromListAt: HID }), { ...live, id: "odd", path: "Dissertation/Sources/s1/odd.pdf", hiddenFromListAt: HID }]);
+    const { region } = await panel();
+    expect(lineOf(region, "a.m4a")).toBeUndefined();
+    expect(lineOf(region, "c.m4a")).toBeUndefined();
+    expect(lineOf(region, "live.pdf")).toBeTruthy();
+    expect(lineOf(region, "odd.pdf")).toBeTruthy();
+    expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe("3 destroyed files are not listed.");
+    cleanup();
+    serve([gone("g1", "a.m4a", { hiddenFromListAt: HID })]);
+    const only = await panel();
+    expect(within(only.region).queryByText("No files attached.")).toBeNull();
+    expect(notListed(only.region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe(ONE);
+  });
+
+  it("a file that still exists is drawn as a normal line even when its record holds the field, and is never counted", async () => {
+    serve([{ ...live, hiddenFromListAt: HID }]);
+    const { region } = await panel();
+    expect(lineOf(region, "live.pdf")!.textContent).toBe("live.pdf pdf · 1 KB");
+    expect(notListed(region)).toBeNull();
+    expect(within(region).queryByRole("button", { name: "List again" })).toBeNull();
+  });
+
+  it("read-only: the menu's item and List again are disabled, and nothing is sent", async () => {
+    const asked = serve([gone("gone", "talk.m4a"), gone("g2", "b.m4a", { hiddenFromListAt: HID })]);
+    const { region } = await panel(true);
+    const user = userEvent.setup();
+    expect(fireEvent.contextMenu(lineOf(region, "talk.m4a")!)).toBe(false);
+    const item = screen.getByRole("menuitem", { name: HIDE }) as HTMLButtonElement;
+    expect(item.disabled).toBe(true);
+    // The menu still takes the focus, and Escape closes it.
+    expect(screen.getByRole("menu").contains(document.activeElement)).toBe(true);
+    await user.click(item);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    const again = within(region).getByRole("button", { name: "List again" }) as HTMLButtonElement;
+    expect(again.disabled).toBe(true);
+    await user.click(again);
+    expect(asked.hides).toEqual([]);
+    expect(asked.shows).toBe(0);
+    expect(lineOf(region, "talk.m4a")).toBeTruthy();
+  });
+
+  it("a refusal: the panel reads the record again and shows the service's own sentence (no new one); the line stays", async () => {
+    const reason = "Record a legal basis for identifiable data before storing it";
+    const asked = serve([gone("gone", "talk.m4a")], { refuse: { status: 403, error: { code: "POLICY_DENIED", message: "This project's rules do not allow that.", reason } } });
+    const { region } = await panel();
+    const user = userEvent.setup();
+    const reads = asked.reads;
+    fireEvent.contextMenu(lineOf(region, "talk.m4a")!);
+    await user.keyboard("{Enter}");
+    const alert = await within(region).findByRole("alert");
+    expect(alert.textContent).toBe(`The project's rules don't allow this. This project's rules do not allow that. ${reason}`);
+    await waitFor(() => expect(asked.reads).toBe(reads + 1));
+    expect(asked.hides).toEqual(["gone"]);
+    expect(lineOf(region, "talk.m4a")).toBeTruthy();
+    expect(notListed(region)).toBeNull();
+  });
+
+  it("a refusal of List again also reads the record again and shows the service's sentence", async () => {
+    const asked = serve([gone("g2", "b.m4a", { hiddenFromListAt: HID })]);
+    server.use(http.post(url("/projects/:id/sources/:sid/show-rows"), () => HttpResponse.json({ error: { code: "READ_ONLY", message: "This library is open read-only, so nothing can be changed." } }, { status: 409 })));
+    const { region } = await panel();
+    const user = userEvent.setup();
+    const reads = asked.reads;
+    await user.click(within(region).getByRole("button", { name: "List again" }));
+    expect((await within(region).findByRole("alert")).textContent).toBe("This library is read-only, so nothing was changed.");
+    await waitFor(() => expect(asked.reads).toBe(reads + 1));
+  });
 });

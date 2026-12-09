@@ -21,7 +21,7 @@
  * without such a record shows nothing new.
  */
 import { HELD_FILE_WHY_TEXT } from "@ao/shared";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText, isProjectLocked, type Asset, type Creator, type LibraryApi, type SourcePatch } from "../api/library";
 import { isShowablePicture, type FieldReview, type PendingJob, type VerifiedSource } from "../api/verification";
@@ -162,6 +162,61 @@ function destroyedWords(asset: Asset): string | undefined {
   const when = typeof destroyedAt === "string" ? new Date(destroyedAt) : undefined;
   const valid = when && !Number.isNaN(when.getTime());
   return `${asset.kind} · destroyed${valid ? ` on ${ACQUIRED_DATE.format(when)}` : ""}`;
+}
+
+/**
+ * FR-846 C: a line is left out of the "Files" list only when its record says the file was destroyed AND holds
+ * `hiddenFromListAt` (the researcher hid it). A file that still exists is always listed, whatever its record holds.
+ */
+function isHiddenLine(asset: Asset): boolean {
+  const { status, hiddenFromListAt } = asset as { status?: unknown; hiddenFromListAt?: unknown };
+  return status === "destroyed" && hiddenFromListAt !== undefined;
+}
+
+/** The one muted line under the list while destroyed files' lines are hidden (the owner's words). */
+const notListedWords = (n: number) => (n === 1 ? "1 destroyed file is not listed." : `${n} destroyed files are not listed.`);
+
+/**
+ * FR-846 C: the small menu a right click opens on a destroyed file's line, built like the annotation colour menu. Its
+ * name is the file's name on the line (`labelledBy`); its one item hides the line. It takes the focus when it opens (its
+ * item, or itself when the item is disabled in a read-only library); Escape or Tab, or a press outside, closes it and
+ * gives the focus back to where it was (`onClose`).
+ */
+function FileLineMenu({ labelledBy, disabled, onHide, onClose }: { labelledBy: string; disabled: boolean; onHide(): void; onClose(): void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const item = ref.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    if (item && !item.disabled) item.focus();
+    else ref.current?.focus();
+    // Only when it opens.
+  }, []);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const onDown = (ev: MouseEvent) => {
+      if (!(ev.target instanceof Node) || ref.current?.contains(ev.target)) return;
+      // A press on something that takes the focus keeps it there; anywhere else the focus goes back where it was.
+      const takesFocus = ev.target instanceof Element && ev.target.closest("button, a[href], input, select, textarea, [tabindex]");
+      if (!takesFocus) ev.preventDefault();
+      close.current();
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, []);
+  const onKey = (ev: KeyboardEvent<HTMLDivElement>) => {
+    if (ev.key === "Escape" || ev.key === "Tab") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClose();
+    } else if (ev.key === "Enter" || ev.key === " ") ev.stopPropagation();
+  };
+  return (
+    <div ref={ref} role="menu" aria-labelledby={labelledBy} tabIndex={-1} className="ao-file-menu" onKeyDown={onKey}>
+      <button type="button" role="menuitem" tabIndex={-1} disabled={disabled} onClick={onHide}>
+        Hide from this list
+      </button>
+    </div>
+  );
 }
 
 function formatBytes(n: number | undefined): string {
@@ -532,6 +587,47 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     }
   };
 
+  // ---- FR-846 C: hiding a destroyed file's line (right click only), and "List again" ----
+  /** The destroyed file whose menu is open, and where the focus was before the right click. */
+  const [lineMenu, setLineMenu] = useState<{ assetId: string; back: HTMLElement | null } | undefined>();
+  const [rowsBusy, setRowsBusy] = useState(false);
+  const filesHeading = useRef<HTMLHeadingElement>(null);
+  const openLineMenu = (ev: { preventDefault(): void }, assetId: string) => {
+    ev.preventDefault();
+    const back = lineMenu ? lineMenu.back : document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setLineMenu({ assetId, back });
+  };
+  const closeLineMenu = () => {
+    const back = lineMenu?.back;
+    setLineMenu(undefined);
+    back?.focus();
+  };
+  /** A change of the lines (a hide, List again): the answer is the record; a refusal reads it again and says why. */
+  const changeLines = async (call: () => Promise<unknown>) => {
+    if (readOnly || rowsBusy) return;
+    const g = gen.current;
+    setRowsBusy(true);
+    setError(undefined);
+    try {
+      const f = await call();
+      if (g !== gen.current) return;
+      showFile(f as VerifiedSource);
+      filesHeading.current?.focus();
+      onChanged?.();
+    } catch (err) {
+      if (g !== gen.current) return;
+      setError(failed(err, "The change could not be saved."));
+      setReloads((n) => n + 1);
+    } finally {
+      if (g === gen.current) setRowsBusy(false);
+    }
+  };
+  const hideLine = (assetId: string) => {
+    setLineMenu(undefined);
+    void changeLines(() => api.sources.hideRow(projectId, sourceId, assetId));
+  };
+  const listAgain = () => void changeLines(() => api.sources.showRows(projectId, sourceId));
+
   // ---- badges ----
   const reviews = new Map<string, FieldReview>((Array.isArray(file?.fields) ? file.fields : []).map((r) => [r.field, r]));
   const placed = new Set<string>();
@@ -736,18 +832,41 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
               </p>
             </section>
           )}
-          <h3 className="ao-pane-subtitle">Files</h3>
+          <h3 className="ao-pane-subtitle" ref={filesHeading} tabIndex={-1}>
+            Files
+          </h3>
           {file.assets.length === 0 ? (
             <p className="ao-muted">No files attached.</p>
           ) : (
-            <ul className="ao-plain-list">
-              {file.assets.map((a) => (
-                <li key={a.id}>
-                  <UserText>{baseName(a.path)}</UserText> <span className="ao-muted">{destroyedWords(a) ?? [a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
-                  <AcquiredLine asset={a} />
-                </li>
-              ))}
-            </ul>
+            file.assets.some((a) => !isHiddenLine(a)) && (
+              <ul className="ao-plain-list">
+                {file.assets
+                  .filter((a) => !isHiddenLine(a))
+                  .map((a) => {
+                    const destroyed = (a as { status?: unknown }).status === "destroyed";
+                    const nameId = `${id}-file-${a.id}`;
+                    return (
+                      // FR-846 C: only a destroyed file's line answers a right click (no button, no focus, no key: the owner's choice).
+                      <li key={a.id} className={destroyed ? "ao-file-line--destroyed" : undefined} onContextMenu={destroyed ? (ev) => openLineMenu(ev, a.id) : undefined}>
+                        <span id={nameId}>
+                          <UserText>{baseName(a.path)}</UserText>
+                        </span>{" "}
+                        <span className="ao-muted">{destroyedWords(a) ?? [a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
+                        <AcquiredLine asset={a} />
+                        {destroyed && lineMenu?.assetId === a.id && <FileLineMenu labelledBy={nameId} disabled={readOnly || rowsBusy} onHide={() => hideLine(a.id)} onClose={closeLineMenu} />}
+                      </li>
+                    );
+                  })}
+              </ul>
+            )
+          )}
+          {file.assets.some(isHiddenLine) && (
+            <p className="ao-muted ao-files-hidden">
+              <span className="ao-files-hidden__count">{notListedWords(file.assets.filter(isHiddenLine).length)}</span>{" "}
+              <button type="button" disabled={readOnly || rowsBusy} onClick={listAgain}>
+                List again
+              </button>
+            </p>
           )}
           <SourceToolNotice file={file} />
           <CitePanel api={api} projectId={projectId} sourceIds={[sourceId]} />

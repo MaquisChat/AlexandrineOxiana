@@ -495,3 +495,27 @@ button:disabled,
   font-weight: 600;
   margin: 0 0 var(--space-1);
 }
+
+/* FR-846 C: the small menu a right click opens on a destroyed file's line (the annotation colour menu's look). */
+.ao-file-line--destroyed {
+  position: relative;
+}
+
+.ao-file-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 9rem;
+  padding: var(--space-1);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+}
+
+.ao-file-menu [role="menuitem"] {
+  text-align: start;
+}
