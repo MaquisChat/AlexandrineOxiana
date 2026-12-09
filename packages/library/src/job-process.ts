@@ -14,7 +14,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { mediaWorkerSourceDir } from "./resources.js";
 
 /** The media worker's source folder (its dev venv); none in a built folder, where AO_WORKER_BIN is required. */
@@ -115,10 +114,70 @@ export interface JobProcessLauncher {
   start(request: JobProcessRequest, opts: { tmpDir: string }): JobProcess;
 }
 
-/** How many standard error lines a job process keeps (they are drained so that a full pipe never blocks it). */
-const LOG_TAIL = 20;
 /** A log line is cut to this many characters (a library may write megabytes on one line). */
 const LOG_LINE_MAX = 2_000;
+/** What is kept of one standard error line while it is read: enough bytes for LOG_LINE_MAX characters of any kind. */
+const LOG_LINE_BYTES = 4 * LOG_LINE_MAX;
+/**
+ * A frame longer than this (bytes) marks the run malformed and its process is killed; the reader keeps no more of it.
+ * Generous: a `done` frame with the texts of a long recording is several megabytes.
+ */
+export const FRAME_MAX_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Reads `input` line by line ("\n", a "\r" before it dropped) and never holds more than `maxBytes` of one line: the
+ * rest of a longer line is dropped while it is read (`overflow` is called once, as soon as the line passes the bound),
+ * and the line is then given cut (`cut` true). A last line without "\n" is given at the end. `end` once, after it.
+ */
+export function readLines(
+  input: NodeJS.ReadableStream,
+  maxBytes: number,
+  on: { line: (text: string, cut: boolean) => void; overflow?: () => void; end: () => void },
+): void {
+  let parts: Buffer[] = [];
+  let size = 0;
+  let cut = false;
+  const take = (b: Buffer) => {
+    if (cut) return;
+    const room = maxBytes - size;
+    if (b.length > room) {
+      if (room > 0) parts.push(Buffer.from(b.subarray(0, room)));
+      size += Math.max(0, room);
+      cut = true;
+      on.overflow?.();
+      return;
+    }
+    if (b.length) parts.push(Buffer.from(b));
+    size += b.length;
+  };
+  const give = (atNewline: boolean) => {
+    let buf = Buffer.concat(parts, size);
+    if (atNewline && !cut && buf.length && buf[buf.length - 1] === 13) buf = buf.subarray(0, buf.length - 1);
+    const wasCut = cut;
+    parts = [];
+    size = 0;
+    cut = false;
+    on.line(buf.toString("utf8"), wasCut);
+  };
+  input.on("data", (chunk: Buffer | string) => {
+    const b = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    let start = 0;
+    for (;;) {
+      const nl = b.indexOf(10, start);
+      if (nl === -1) {
+        take(b.subarray(start));
+        return;
+      }
+      take(b.subarray(start, nl));
+      give(true);
+      start = nl + 1;
+    }
+  });
+  input.on("end", () => {
+    if (size > 0 || cut) give(false);
+    on.end();
+  });
+}
 
 function parseFrame(line: string): OneJobEvent {
   let v: unknown;
@@ -149,7 +208,9 @@ function parseFrame(line: string): OneJobEvent {
  * The launcher the app uses: the media worker's program in its `--one-job` mode (`workerArgv`), or `command` (tests).
  * `onLog` gets each line of the process's standard error (logs: counts and codes only).
  */
-export function defaultJobProcessLauncher(opts: { onLog?: (line: string) => void; command?: string[]; cwd?: string } = {}): JobProcessLauncher {
+export function defaultJobProcessLauncher(
+  opts: { onLog?: (line: string) => void; command?: string[]; cwd?: string; /** tests: FRAME_MAX_BYTES */ frameMaxBytes?: number } = {},
+): JobProcessLauncher {
   return {
     start(request, { tmpDir }) {
       const { argv, cwd } = opts.command ? { argv: opts.command, cwd: opts.cwd } : workerArgv("one-job");
@@ -169,6 +230,14 @@ export function defaultJobProcessLauncher(opts: { onLog?: (line: string) => void
       // The request, then the life line stays open (never ended here: its end tells the process to stop).
       child.stdin!.on("error", () => {});
       child.stdin!.write(`${JSON.stringify({ ...request, parent: process.pid })}\n`);
+      const kill = () => {
+        try {
+          if (process.platform === "win32") child.kill();
+          else child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+      };
       const queue: Array<OneJobEvent | "eof"> = [];
       const waiting: Array<(e: OneJobEvent | "eof") => void> = [];
       const push = (e: OneJobEvent | "eof") => {
@@ -177,22 +246,31 @@ export function defaultJobProcessLauncher(opts: { onLog?: (line: string) => void
         else queue.push(e);
       };
       let eof = false;
-      const out = createInterface({ input: child.stdout! });
-      out.on("line", (line) => push(parseFrame(line)));
-      out.on("close", () => {
-        eof = true;
-        push("eof");
+      // F7: no line of the process is held whole: a frame past the bound is malformed and the process is killed at once.
+      readLines(child.stdout!, opts.frameMaxBytes ?? FRAME_MAX_BYTES, {
+        line: (line, cut) => {
+          if (!cut) push(parseFrame(line));
+        },
+        overflow: () => {
+          push({ event: "malformed" });
+          kill();
+        },
+        end: () => {
+          eof = true;
+          push("eof");
+        },
       });
-      // B3: standard error is always read, so that a chatty library never blocks the process in a write.
-      const tail: string[] = [];
-      createInterface({ input: child.stderr! }).on("line", (line) => {
-        tail.push(line.slice(0, LOG_LINE_MAX));
-        if (tail.length > LOG_TAIL) tail.shift();
-        try {
-          opts.onLog?.(line.slice(0, LOG_LINE_MAX));
-        } catch {
-          // a log callback must not break the job
-        }
+      // B3: standard error is always read, so that a chatty library never blocks the process in a write; of one line no
+      // more is kept than the log keeps.
+      readLines(child.stderr!, LOG_LINE_BYTES, {
+        line: (line) => {
+          try {
+            opts.onLog?.(line.slice(0, LOG_LINE_MAX));
+          } catch {
+            // a log callback must not break the job
+          }
+        },
+        end: () => {},
       });
       return {
         pid: child.pid,
@@ -203,14 +281,7 @@ export function defaultJobProcessLauncher(opts: { onLog?: (line: string) => void
           if (eof) return Promise.resolve("eof");
           return new Promise((r) => waiting.push(r));
         },
-        kill: () => {
-          try {
-            if (process.platform === "win32") child.kill();
-            else child.kill("SIGKILL");
-          } catch {
-            // already gone
-          }
-        },
+        kill,
       };
     },
   };

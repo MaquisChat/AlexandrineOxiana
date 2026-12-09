@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
 import { PASS, OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
@@ -26,6 +27,7 @@ import {
   defaultJobProcessLauncher,
   jobProcessEnv,
   jobProcessSeams,
+  readLines,
   workerArgv,
   type JobProcess,
   type JobProcessExit,
@@ -92,8 +94,8 @@ async function until(fn: () => boolean | Promise<boolean>, ms = 20_000): Promise
 }
 
 /** The real launcher, running the stand-in program in `mode`; each process it starts is recorded. */
-function standinLauncher(mode: string, onLog?: (line: string) => void): JobProcessLauncher & { procs: JobProcess[] } {
-  const real = defaultJobProcessLauncher({ command: [process.execPath, STANDIN, mode], ...(onLog ? { onLog } : {}) });
+function standinLauncher(mode: string, onLog?: (line: string) => void, more: { frameMaxBytes?: number } = {}): JobProcessLauncher & { procs: JobProcess[] } {
+  const real = defaultJobProcessLauncher({ command: [process.execPath, STANDIN, mode], ...(onLog ? { onLog } : {}), ...more });
   const procs: JobProcess[] = [];
   return {
     procs,
@@ -260,6 +262,30 @@ describe("FR-828 point 4: the job process launcher", () => {
     await until(() => lines.filter((l) => l === "x".repeat(1023)).length === 1024, 5_000).catch(() => {
       throw new Error(`onLog got ${lines.length} lines: ${JSON.stringify(lines.filter((l) => !l.startsWith("xxxx")).slice(0, 3))}`);
     });
+  });
+
+  it("F7: the line reader keeps at most its bound of one line: the rest of that line is dropped while it is read (reported at once), the next line is whole", async () => {
+    const input = new PassThrough();
+    const got: Array<[string, boolean]> = [];
+    let overflows = 0;
+    let ended = false;
+    readLines(input, 10, { line: (t, cut) => void got.push([t, cut]), overflow: () => void overflows++, end: () => void (ended = true) });
+    input.write("abc\r\n0123");
+    input.write("456789ABCDEF");
+    await new Promise((r) => setImmediate(r));
+    expect(got).toEqual([["abc", false]]);
+    expect(overflows).toBe(1); // at the bound, before the line's end has come
+    input.write("x".repeat(100_000));
+    input.write("GHI\nexactly10!\ntail");
+    input.end();
+    await until(() => ended, 2_000);
+    expect(got).toEqual([
+      ["abc", false],
+      ["0123456789", true],
+      ["exactly10!", false],
+      ["tail", false],
+    ]);
+    expect(overflows).toBe(1);
   });
 
   it("K12 (launcher): the process inherits nothing it does not need: no secret, proxy or tools folder; its own TMPDIR; no path added to its command line", async () => {
@@ -1000,6 +1026,22 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const next = await within(c.submit(p.id, tjob(input, false)), 5_000);
     expect((next as JobResult).files).toHaveLength(2);
     expect(launcher.procs).toHaveLength(2);
+  });
+
+  it("F7: too long a frame: the process is killed at the bound, FAILED, nothing stored, the slot free", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("long-frame", undefined, { frameMaxBytes: 1_024 });
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    // The stand-in holds after its unfinished frame: only a kill ends it before the test's release.
+    const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(job.finished).toEqual([]);
+    expect(await walk(dirname(job.output))).toEqual([]);
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "FAILED" });
+    expect(await slotFree()).toBe(true);
   });
 
   it("K15: a process ended by someone else fails, it is not left pending; a later resumePending runs nothing", async () => {

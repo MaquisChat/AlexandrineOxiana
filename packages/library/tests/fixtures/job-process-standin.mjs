@@ -107,6 +107,12 @@ async function run() {
       frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });
       return await new Promise(() => {});
+    case "long-frame":
+      // A frame far longer than the test's bound, its end never written; then it holds (only a kill ends it early).
+      frame({ event: "accepted", pid: process.pid });
+      process.stdout.write(`{"event":"progress","value":0.5,"pad":"${"x".repeat(64 * 1024)}`);
+      await hold();
+      return frame({ event: "done", result: result() });
     case "done-twice":
       frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });
