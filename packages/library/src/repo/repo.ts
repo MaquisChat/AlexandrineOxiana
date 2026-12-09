@@ -75,8 +75,10 @@ import {
   getSource,
   getSourceRecord,
   getSourceRecordWithAssets,
+  hideAssetRow,
   listSourceIds,
   relinkLinkedAsset as relinkLinkedAssetIn,
+  showAssetRows,
   sourceRecordStamp,
   updateSource,
   type CreateInTx,
@@ -320,6 +322,14 @@ export class Repo {
   }
   updateSource(projectId: string, id: string, patch: SourcePatch): Promise<SourceFile> {
     return updateSource(this.core, projectId, id, patch);
+  }
+  /** FR-846 B: hides a destroyed file's line from its source's list (one governed, audited change; the record stays). */
+  hideAssetRow(projectId: string, sourceId: string, assetId: string): Promise<SourceFile> {
+    return hideAssetRow(this.core, projectId, sourceId, assetId);
+  }
+  /** FR-846 B ("List again"): lists again every hidden destroyed file of the source (one governed, audited change). */
+  showAssetRows(projectId: string, sourceId: string): Promise<SourceFile> {
+    return showAssetRows(this.core, projectId, sourceId);
   }
   /**
    * The "Recheck" action: recomputes the source's field verification from its stored evidence and,

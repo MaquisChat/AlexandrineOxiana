@@ -229,6 +229,26 @@ describe("Asset.acquired: how a file was got (Find and acquire F11, plan ruling 
   });
 });
 
+// FR-846 B: a destroyed file's line may be hidden from its source's list; the record keeps when (absent: listed).
+describe("Asset.hiddenFromListAt (FR-846 B)", () => {
+  const destroyed = () => ({ ...fixture().assets[0]!, status: "destroyed", destroyedAt: "2026-12-07T12:00:00.000Z" });
+  it("is kept on an asset when it is a time, and absent is fine", () => {
+    expect(Asset.parse({ ...destroyed(), hiddenFromListAt: "2026-12-08T09:00:00.000Z" }).hiddenFromListAt).toBe("2026-12-08T09:00:00.000Z");
+    const plain = Asset.parse(destroyed());
+    expect(plain).not.toHaveProperty("hiddenFromListAt");
+  });
+  it("refuses a value that is not a time", () => {
+    for (const bad of ["yesterday", "", 5, true, { at: "2026-12-08T09:00:00.000Z" }]) {
+      expect(Asset.safeParse({ ...destroyed(), hiddenFromListAt: bad }).success, JSON.stringify(bad)).toBe(false);
+    }
+  });
+  it("a source file keeps it through a parse (written by the library, read back)", () => {
+    const f = fixture();
+    const sf = SourceFile.parse({ ...f, assets: [{ ...destroyed(), hiddenFromListAt: "2026-12-08T09:00:00.000Z" }] });
+    expect(sf.assets[0]!.hiddenFromListAt).toBe("2026-12-08T09:00:00.000Z");
+  });
+});
+
 describe("LibraryRelativePath", () => {
   it("rejects unsafe paths", () => {
     for (const p of ["/etc/x", "a\\b", "a/../b", "..", "C:/x", "c:x", ""]) {

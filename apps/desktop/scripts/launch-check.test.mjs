@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { appleEventScripts, appRunningSkip, quitCrashSuspected, quitSkipLine, quitSummaryLine, printedAfterEvent, sigtermStopProblems, skippedQuitVerdict, SIGTERM_STOP_LIMIT_MS, bundleIdOf, orderlyQuitProblems, QUIT_EVENT_LIMIT_MS, quitEventVerdict, appProcesses, capLines, CLOSING_WINDOW_TITLE, closingWindowProblems, formatCrashReport, isCrashReportOf, macCrashDiagnostics, newCrashReport, parseIps, CAPABILITIES_DIR, capabilityFileProblems, capabilityProblems, platformConfFiles, envEvidenceProblems, envNamesFromEnviron, envNamesFromPsE, EXPECTED_IPC, EXPECTED_LIBRARY_WINDOW_IPC, helperProblems, LIBRARY_PROBE_JS, describeReportServer, libraryProbeProblems, libraryTrace, libraryReportFrom, MAIN_WINDOW_PERMISSIONS, startReportServer, NOT_PROBED_IPC, parseArgs, parseLsofListen, parsePs, parseShellLine, probeProblems, shellOf, TAURI_CONF } from "./launch-check.mjs";
+import { appleEventScripts, appRunningSkip, quitCrashSuspected, quitSkipLine, quitSummaryLine, printedAfterEvent, sigtermStopProblems, skippedQuitVerdict, SIGTERM_STOP_LIMIT_MS, bundleIdOf, orderlyQuitProblems, QUIT_EVENT_LIMIT_MS, quitEventVerdict, appProcesses, capLines, CLOSING_WINDOW_TITLE, closingWindowProblems, formatCrashReport, isCrashReportOf, macCrashDiagnostics, newCrashReport, parseIps, CAPABILITIES_DIR, capabilityFileProblems, capabilityProblems, platformConfFiles, envEvidenceProblems, envNamesFromEnviron, envNamesFromPsE, EXPECTED_IPC, EXPECTED_LIBRARY_WINDOW_IPC, helperProblems, LIBRARY_PROBE_JS, describeReportServer, libraryProbeProblems, libraryTrace, libraryReportFrom, MAIN_WINDOW_PERMISSIONS, startReportServer, NOT_PROBED_IPC, parseArgs, parseLsofListen, parsePs, parseShellLine, probeProblems, shellOf, TAURI_CONF, WORKER_MUST_HAVE } from "./launch-check.mjs";
 
 const GOOD = {
   origin: "tauri://localhost",
@@ -338,6 +338,15 @@ describe("reading a helper's environment, failing closed", () => {
     const p = envEvidenceProblems("the worker", ["PATH"], ["AO_WORKER_PORT"]);
     assert.equal(p.length, 1);
     assert.match(p[0], /could not check: the worker's environment as read lacks AO_WORKER_PORT/);
+  });
+  it("FR-872: the worker may carry the switch that stops onnxruntime's usage reports, and it MUST carry it", () => {
+    // the service forces ORT_DISABLE_TELEMETRY=1 into the worker's environment (withTelemetryOff, job-process.ts)
+    assert.deepEqual(helperProblems("the worker", ["PATH", "AO_WORKER_PORT", "PYTHONUNBUFFERED", "ORT_DISABLE_TELEMETRY"], "ao-worker"), []);
+    assert.ok(WORKER_MUST_HAVE.includes("AO_WORKER_PORT") && WORKER_MUST_HAVE.includes("ORT_DISABLE_TELEMETRY"), "the worker's must-have names");
+    const lacking = envEvidenceProblems("the worker", ["PATH", "AO_WORKER_PORT"], WORKER_MUST_HAVE);
+    assert.equal(lacking.length, 1);
+    assert.match(lacking[0], /the worker's environment as read lacks ORT_DISABLE_TELEMETRY, which it must have/);
+    assert.deepEqual(envEvidenceProblems("the worker", ["PATH", "AO_WORKER_PORT", "ORT_DISABLE_TELEMETRY"], WORKER_MUST_HAVE), []);
   });
 });
 
