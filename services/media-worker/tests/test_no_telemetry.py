@@ -34,6 +34,12 @@ ENTRY = PACKAGING / "entry.py"
 INIT = WORKER / "ao_worker" / "__init__.py"
 FAKE_SPEECH = WORKER.parents[1] / "packages" / "library" / "tests" / "fixtures" / "fake-speech"
 VAR = "ORT_DISABLE_TELEMETRY"
+# FR-875/FR-876: the worker forces these three the same way as VAR (the speech library's hub stays offline and sends no
+# usage requests; the video downloader's helper program checks for no update).
+SWITCHES = (VAR, "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK")
+# Each switch in another spelling, holding the opposite value.
+OTHER_SPELLINGS = {"ort_disable_telemetry": "0", "hf_hub_offline": "0", "Hf_Hub_Disable_Telemetry": "0",
+                   "Deno_No_Update_Check": "0"}
 FILE_NAMES = {"deviceid", "onnxruntime.db", ".ses"}
 DIR_NAMES = {"Microsoft", ".onnxruntime"}
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -42,6 +48,10 @@ CONTROL_MESSAGE = ("onnxruntime no longer writes its telemetry files without the
 VERSION_MESSAGE = ("onnxruntime's version changed: read its Privacy.md, run tests/test_no_telemetry.py and the smoke "
                    "test's telemetry checks on a Mac build, then update this number.")
 PINNED = "1.32.0"
+# The files of the tiny speech model's install (ao_worker/toolpins.py, MODEL_PINS["tiny"]), written by hand so that this
+# process does not import ao_worker (which would set the switches here). Should that list grow, the U2 jobs fail with
+# MODEL_UNAVAILABLE.
+TINY_FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
 
 # The voice filter built the way ao_worker/transcribe.py builds it (speech_regions -> get_speech_timestamps ->
 # get_vad_model -> onnxruntime.InferenceSession), on one second of silence.
@@ -150,6 +160,87 @@ def test_u1_importing_ao_worker_switches_the_reporting_off(tmp_path, listener, s
     assert listener.accepted == []
 
 
+# ---------- U7 (FR-875/FR-876): all four switches, through the package, the program's entry and the one-job helper ----
+# These children load none of the libraries: they only report what the worker's first lines left in the environment.
+
+U7_REPORT = f"""
+import json, os
+print("SWITCHES=" + json.dumps(sorted((k, v) for k, v in os.environ.items() if k.upper() in {SWITCHES!r})), flush=True)
+"""
+U7_CHILDREN = {
+    "import ao_worker": "import ao_worker\n",
+    "import ao_worker.one_job": "import ao_worker.one_job\n",
+    # The program's own first lines (its main() is not run: run_name is not "__main__").
+    "packaging/entry.py": f"import runpy\nrunpy.run_path({str(ENTRY)!r}, run_name='fr875')\n",
+}
+
+
+def _u7_start(start: str) -> dict:
+    if start == "absent":
+        return {}
+    if start == "zero":
+        return {k: "0" for k in SWITCHES}
+    return {**{k: "0" for k in SWITCHES}, **OTHER_SPELLINGS}  # "other spellings": every spelling says "0"
+
+
+@pytest.mark.parametrize("child", list(U7_CHILDREN))
+@pytest.mark.parametrize("start", ["absent", "zero", "other spellings"])
+def test_u7_every_switch_is_one_and_in_one_spelling_only(tmp_path, listener, child, start):
+    fresh = Fresh(tmp_path)
+    env = fresh.env(listener.url, None)
+    for k in SWITCHES:
+        env.pop(k, None)
+    env.update(_u7_start(start))
+    r = _run([sys.executable, "-c", U7_CHILDREN[child] + U7_REPORT], env)
+    assert r.returncode == 0, r.stderr[-2000:]
+    line = next((l for l in r.stdout.splitlines() if l.startswith("SWITCHES=")), None)
+    assert line is not None, r.stdout
+    assert json.loads(line[len("SWITCHES="):]) == sorted([k, "1"] for k in SWITCHES), \
+        f"after {child} (starting environment: {start}) the switches are {line}"
+    assert listener.accepted == []
+
+
+# ---------- U8 (FR-875): the hub's offline switch does what its name says with the installed library ----------
+# The child ALWAYS gets HF_HUB_OFFLINE=1 in its starting environment and sets it again after `import ao_worker`, before
+# it imports the hub library: the call below is never made without it. HF_HUB_DISABLE_TELEMETRY comes from
+# `import ao_worker`, and the test checks that the worker left HF_HUB_OFFLINE at "1". Without the switch (thought,
+# never run) the call would ask huggingface.co, through the proxy variables, for the file: the listener would record a
+# request.
+
+U8_CHILD = """
+import json, os, sys
+import ao_worker
+print("WORKER_SET=" + repr(os.environ.get("HF_HUB_OFFLINE")), flush=True)
+# Whatever the worker did (a fault in it is U7's to find): the call below never runs without the switch.
+os.environ["HF_HUB_OFFLINE"] = "1"
+import huggingface_hub
+from huggingface_hub import constants
+print("CONSTANTS=" + json.dumps({"offline": constants.HF_HUB_OFFLINE, "telemetry_off": constants.HF_HUB_DISABLE_TELEMETRY}),
+      flush=True)
+try:
+    huggingface_hub.hf_hub_download("openai/whisper-tiny", "tokenizer.json", cache_dir=sys.argv[1])
+    print("RESULT=downloaded", flush=True)
+except Exception as e:
+    # The library's offline refusal: a LocalEntryNotFoundError raised from OfflineModeIsEnabled.
+    print("RESULT=" + type(e).__name__ + "<-" + type(e.__cause__).__name__, flush=True)
+"""
+
+
+def test_u8_the_hub_refuses_a_download_and_asks_nothing(tmp_path, listener):
+    fresh = Fresh(tmp_path / "f")
+    empty = tmp_path / "empty-cache"
+    empty.mkdir()
+    env = fresh.env(listener.url, None, HF_HUB_OFFLINE="1", HF_HOME=str(fresh.cache / "hf"))
+    r = _run([sys.executable, "-c", U8_CHILD, str(empty)], env)
+    assert r.returncode == 0, r.stderr[-2000:]
+    out = dict(l.split("=", 1) for l in r.stdout.splitlines() if l.startswith(("WORKER_SET=", "CONSTANTS=", "RESULT=")))
+    assert out.get("WORKER_SET") == "'1'", out
+    assert json.loads(out["CONSTANTS"]) == {"offline": True, "telemetry_off": True}, out
+    assert out["RESULT"] == "LocalEntryNotFoundError<-OfflineModeIsEnabled", out["RESULT"]
+    assert listener.accepted == [], f"the hub library connected to the proxy: {listener.accepted}"
+    assert not any(p.is_file() for p in empty.rglob("*")), "a file was written into the cache folder"
+
+
 # ---------- U2: through the program's entry (--self-check) and through `python -m ao_worker.one_job` ----------
 
 
@@ -198,7 +289,8 @@ def test_u2_one_job_with_the_real_voice_filter_writes_no_file(tmp_path, listener
     models = tmp_path / "models"
     snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
     snap.mkdir(parents=True)
-    (snap / "model.bin").write_bytes(b"fake")
+    for f in TINY_FILES:  # every file the install writes (FR-875: the job checks them all)
+        (snap / f).write_bytes(b"fake")
     (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir()
     (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
     src = tmp_path / "job" / "in.wav"
@@ -241,7 +333,8 @@ def test_u2_long_lived_worker_with_the_real_voice_filter_writes_no_file(tmp_path
     models = tmp_path / "models"
     snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
     snap.mkdir(parents=True)
-    (snap / "model.bin").write_bytes(b"fake")
+    for f in TINY_FILES:  # every file the install writes (FR-875: the job checks them all)
+        (snap / f).write_bytes(b"fake")
     (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir()
     (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
     src = tmp_path / "job" / "in.wav"
@@ -413,12 +506,12 @@ def test_u4_no_connection_in_the_20_seconds_after_the_voice_filter_is_built(tmp_
 # ---------- U5: the order and form of the switch in both files ----------
 
 
-def _is_switch(node: ast.stmt) -> bool:
+def _is_switch(node: ast.stmt, var: str = VAR) -> bool:
     if not isinstance(node, ast.Assign) or len(node.targets) != 1:
         return False
     t = node.targets[0]
     return (isinstance(t, ast.Subscript) and ast.unparse(t.value) == "os.environ"
-            and isinstance(t.slice, ast.Constant) and t.slice.value == VAR)
+            and isinstance(t.slice, ast.Constant) and t.slice.value == var)
 
 
 def _first_other_import(body: list[ast.stmt]) -> int:
@@ -430,32 +523,34 @@ def _first_other_import(body: list[ast.stmt]) -> int:
     return len(body)
 
 
+@pytest.mark.parametrize("var", SWITCHES)
 @pytest.mark.parametrize("path", [INIT, ENTRY], ids=["ao_worker/__init__.py", "packaging/entry.py"])
-def test_u5_the_switch_comes_before_every_other_import(path):
+def test_u5_the_switch_comes_before_every_other_import(path, var):
     """Reads the top-level statements only: an import nested in a top-level `if` or `try`, or an `importlib` call,
-    before the switch is not seen here. The behaviour tests (U1, U2) catch that: such an import of onnxruntime writes
-    the library's files."""
+    before the switch is not seen here. The behaviour tests (U1, U2, U7) catch that: such an import of onnxruntime
+    writes the library's files."""
     body = ast.parse(path.read_text(encoding="utf-8")).body
-    at = [i for i, node in enumerate(body) if _is_switch(node)]
-    assert at, f"{path.name}: no top-level `os.environ[{VAR!r}] = ...`"
+    at = [i for i, node in enumerate(body) if _is_switch(node, var)]
+    assert at, f"{path.name}: no top-level `os.environ[{var!r}] = ...`"
     first = _first_other_import(body)
     assert at[0] < first, (f"{path.name}: the switch (statement {at[0]}) must come before the first import other "
                            f"than os, sys and __future__ (statement {first}: {ast.unparse(body[first])[:80]})")
 
 
+@pytest.mark.parametrize("var", SWITCHES)
 @pytest.mark.parametrize("path", [INIT, ENTRY], ids=["ao_worker/__init__.py", "packaging/entry.py"])
-def test_u5_the_switch_is_an_assignment_of_one(path):
+def test_u5_the_switch_is_an_assignment_of_one(path, var):
     text = path.read_text(encoding="utf-8")
     tree = ast.parse(text)
-    switches = [node for node in tree.body if _is_switch(node)]
-    assert len(switches) == 1, f"{path.name}: one top-level switch expected, found {len(switches)}"
+    switches = [node for node in tree.body if _is_switch(node, var)]
+    assert len(switches) == 1, f"{path.name}: one top-level switch {var} expected, found {len(switches)}"
     value = switches[0].value
     assert isinstance(value, ast.Constant) and value.value == "1", \
-        f"{path.name}: the switch must assign the string '1', not {ast.unparse(value)}"
+        f"{path.name}: the switch {var} must assign the string '1', not {ast.unparse(value)}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault":
-            assert VAR not in ast.unparse(node), f"{path.name}: setdefault would keep a value from outside"
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)) and node not in switches and VAR in ast.unparse(node):
+            assert var not in ast.unparse(node), f"{path.name}: setdefault would keep a value from outside"
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)) and node not in switches and var in ast.unparse(node):
             raise AssertionError(f"{path.name}: the variable is changed again: {ast.unparse(node)[:80]}")
 
 

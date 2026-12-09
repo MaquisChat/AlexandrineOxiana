@@ -48,22 +48,25 @@ const JOB_ENV_NAMES = new Set([
   "XDG_CACHE_HOME", "AO_MODELS_DIR", "AO_WORKER_LOG_LEVEL", "AO_FAKE_SPEECH_CONTROL",
 ]);
 
-// FR-872: onnxruntime (the worker's voice filter) reports usage to an outside host unless this is set before its
-// first import. The worker forces it itself; every environment the app gives the worker's program (the long-lived
-// worker's and each job process's) holds it too, set by this one function.
-const TELEMETRY_OFF = "ORT_DISABLE_TELEMETRY";
+// FR-872: onnxruntime (the worker's voice filter) reports usage to an outside host unless ORT_DISABLE_TELEMETRY is set
+// before its first import. FR-875/FR-876: HF_HUB_OFFLINE stops the speech library's hub downloads,
+// HF_HUB_DISABLE_TELEMETRY its usage requests, DENO_NO_UPDATE_CHECK the video downloader's helper program's update
+// check. The worker forces all four itself; every environment the app gives the worker's program (the long-lived
+// worker's and each job process's) holds them too, set by this one function.
+const OFF_SWITCHES = ["ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK"];
 
-/** `env` with ORT_DISABLE_TELEMETRY=1 and no other spelling of that name (FR-872). */
+/** `env` with each of the four switches set to "1" and no other spelling of those names (FR-872, FR-875, FR-876). */
 export function withTelemetryOff(env: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() !== TELEMETRY_OFF) out[k] = v;
-  out[TELEMETRY_OFF] = "1";
+  for (const [k, v] of Object.entries(env)) if (!OFF_SWITCHES.includes(k.toUpperCase())) out[k] = v;
+  for (const k of OFF_SWITCHES) out[k] = "1";
   return out;
 }
 
 /**
  * The allow-listed subset of `env` a job process gets, with its own temporary folder (`tmpDir`), unbuffered Python and
- * ORT_DISABLE_TELEMETRY=1 (forced after the allow-list, which never copies the parent's value of that name).
+ * the four switches of `withTelemetryOff` set to 1 (forced after the allow-list, which never copies the parent's value
+ * of those names).
  */
 export function jobProcessEnv(env: NodeJS.ProcessEnv, tmpDir: string): Record<string, string> {
   const out: Record<string, string> = {};
