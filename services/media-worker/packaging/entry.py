@@ -18,9 +18,13 @@ Anything else is refused with exit code 2, so the program cannot be used as a ge
 """
 from __future__ import annotations
 
-import multiprocessing
 import os
-import sys
+
+# FR-872: keep first; onnxruntime reports usage to an outside host unless this is set before its first import.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
+import multiprocessing  # noqa: E402
+import sys  # noqa: E402
 
 # Modules the worker runs as `sys.executable -m <module>` (ocr.py, download.py).
 CHILD_MODULES = ("ocrmypdf", "gallery_dl")

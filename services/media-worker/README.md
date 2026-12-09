@@ -71,25 +71,40 @@ project is locked. Nothing in the app starts it yet. Its line protocol, one JSON
 - **Standard input:** one request line of at most 1 MiB,
   `{"type":"audio.transcribe","input":<abs path>,"output":<abs path>,"params":{...},"parent":<pid of the starter>}`,
   checked as `POST /jobs` checks a job (other job types are refused). Standard input then stays open: it is
-  the **life line**. Its end, or an end before a whole line arrived, ends the process at once with exit
-  code 70. On Linux the process also dies with its parent (`PR_SET_PDEATHSIG`) and exits 70 if `parent`
-  is not its parent any more.
+  the **life line**. Its end ends the process with exit code 70, at once whatever it is doing, unless it
+  has begun to write its last frame (see below); an end before a whole line arrived ends it with 70 too.
+  The process is gone at most about one second after its standard input ended, whatever the reader of its
+  standard output does. On Linux the process also dies with its parent (`PR_SET_PDEATHSIG`) and exits 70
+  if `parent` is not its parent any more.
 - **Standard output:** `{"event":"accepted","pid":<its own process id>}` (the engine and the smoke test
   compare it with the process they started, so a launcher that ran the helper in a child would show),
   `{"event":"progress","value":v}` once per whole percent, then exactly one
   `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`, and
   exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to
-  standard input afterwards; when standard input ends before it is whole, the exit code is 70 and no whole
-  last frame follows (a half one may). A request it will not run gets one
+  standard input afterwards. When standard input ends before the process has begun to write the last
+  frame, the exit code is 70 and no last frame follows. When it ends while the last frame is being
+  written, the process finishes the frame if the reader takes it within one second (the whole frame, exit
+  code 0), and otherwise ends with 70 and the frame may be cut. Exit code 70 also means that the reader of
+  standard output went away. A caller therefore trusts a `done` frame only together with exit code 0.
+  A request it will not run gets one
   `{"event":"refused","error":{"code":"INVALID_REQUEST","message"}}` and exit 2 (also when
   `AO_WORKER_TOKEN` is in its environment: it takes no token). Anything a library prints goes to standard
   error, never between the frames.
 - **Standard error:** logs, with codes and counts only.
 
+The caller's side of the protocol:
+
+- it reads the helper's standard output to its end, or kills the helper;
+- it never hands that pipe to another process;
+- it keeps the helper's standard input open for as long as it wants the result.
+
 It sets no core files (on Linux it is also not dumpable: `PR_SET_DUMPABLE` 0), starts no child process and
-has no scratch folder. With `returnText` the helper itself writes no file of the job. A library the voice
-filter uses (onnxruntime) keeps a device id and a small database file in the user's cache folder and a
-session file in the temp folder, with no word, path or name in them.
+has no scratch folder. Not dumpable also means, on Linux, that another process of the same (non-root) user
+can no longer list the helper's open files or read its environment (`/proc/<pid>/fd`, `environ`, `maps`,
+`exe`, `cwd`; `lsof` silently leaves the helper out), so "nobody holds this file" cannot be proved that way.
+With `returnText` the helper itself writes no file of the job, and the library the voice filter uses
+(onnxruntime) writes none either and sends nothing: its usage reporting is switched off (see "What the
+worker's libraries would do by themselves").
 
 ## API
 
@@ -146,6 +161,36 @@ MP4 muxer writes it with four decimals, e.g. `+40.7000-074.0000/`).
   fragments (`download.strip_url`); error details are redacted the same way and show the home
   folder as `~`.
 - Responses contain no absolute paths except under the caller's own `output`.
+
+## What the worker's libraries would do by themselves
+
+The voice filter of faster-whisper runs on onnxruntime, whose usage reporting ("telemetry") is on by
+default (FR-872). At its first import it writes a device id and a small database under
+`<cache>/Microsoft/DeveloperTools/.onnxruntime/` and a session file `.ses` in the temp folder, and about
+9 seconds later it tries to send a report to `mobile.events.data.microsoft.com` (through `HTTPS_PROXY`
+when set). The report holds no word of the user's material, but the full path of the program, the
+system, the processor and that device id.
+
+`ORT_DISABLE_TELEMETRY=1` in the process's environment BEFORE the first `import onnxruntime` stops all
+of it (no file, no connection); set later it does nothing, the library's own
+`disable_telemetry_events()` does nothing, and `0` leaves it on. So the worker forces it to `1` (an
+assignment, never `setdefault`) as the first statement of two files: `ao_worker/__init__.py` (for
+`python -m ao_worker`, `python -m ao_worker.one_job` and the tests) and `packaging/entry.py` (the
+packaged program in every mode: the worker, `--one-job`, `--self-check`, the `-m` children). The app
+also puts `ORT_DISABLE_TELEMETRY=1` into every worker's environment (`workerEnv()` in
+`packages/library/src/worker-client.ts`).
+
+`tests/test_no_telemetry.py` proves it with fresh, empty HOME, XDG_CACHE_HOME and TMPDIR and every proxy
+variable at a local listener: no file after `import ao_worker` and the voice filter (with the variable
+absent, `0` or `false`), after `--self-check` and after a one-job request; no connection in the 20 s
+after the voice filter is built; a control (onnxruntime alone, killed 1 s after its import, long before
+its first sending attempt) that DOES write its files; the switch's place and form in both files; and the
+version.
+
+The packaged smoke test checks the same on every build, the Mac ones included (see "Smoke test"
+below and its `telemetry:` line); only a Mac build run shows what the Mac program does.
+
+**At every change of onnxruntime's version, read its `Privacy.md` and run these again.**
 
 ## Packaging
 
@@ -240,7 +285,16 @@ and leave the worker answering `/health`; a helper that ends without its last fr
 line starting `one-job:` gives the measured numbers (`n/a` for anything not measured), and the CI run
 summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
 requests: none may be made while starting, answering `/health`, or transcribing with the model on
-disk. The only download is the `tiny` model, once, before any worker starts (kept in
+disk, and no record is thrown away: apart from the model download that run 1's transcription without
+a model tries, any request during a worker's whole life fails the run. For the voice filter's library
+(FR-872, "What the worker's libraries would do by themselves"): run 2's worker lives at least 25 s
+after its first transcription began with no request in that time; none of the library's files may be
+under the program's HOME and TMPDIR after the self-check, each worker and the one-job checks, nor new
+or changed in the real user's `~/Library/Caches`, `~/.cache` or `~/Library/Application Support`
+(`Microsoft/DeveloperTools/.onnxruntime`) or as `.ses` in the temp folder and `/tmp`;
+`--telemetry-control` (CI passes it, through `build-sidecars.mjs --telemetry-control`) also runs
+onnxruntime alone without the switch, killed at once after its import, and reports where its files
+appeared. One line starting `telemetry:` sums it up, and the CI run summaries repeat it. The only download is the `tiny` model, once, before any worker starts (kept in
 `~/.cache/ao-worker-smoke-models` or `$AO_SMOKE_MODELS_DIR`; `--no-model-download` skips it). A
 missing fixture, model or tool **fails** the run; `--allow-missing model,clip,dng,ffmpeg,tesseract`
 turns the named absences into reported skips, for local experiments only (CI and the commands

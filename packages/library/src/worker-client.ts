@@ -1837,7 +1837,20 @@ const WORKER_ENV_PREFIXES = ["LC_", "XDG_", "AO_"];
 // input, R98), so it cannot be here; denied anyway, in case another host process ever sets it.
 const WORKER_ENV_DENY = new Set(["AO_WORKER_TOKEN", "AO_PASSPHRASE", "AO_SERVICE_TOKEN"]);
 
-/** The allowlisted subset of `env` passed to the worker (names compared case-insensitively). */
+// FR-872: onnxruntime (the worker's voice filter) reports usage to an outside host unless this is set before its
+// first import. The worker forces it itself; every worker environment the app gives holds it too.
+const TELEMETRY_OFF = "ORT_DISABLE_TELEMETRY";
+
+/** `env` with ORT_DISABLE_TELEMETRY=1 and no other spelling of that name (FR-872). */
+function withTelemetryOff(env: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() !== TELEMETRY_OFF) out[k] = v;
+  out[TELEMETRY_OFF] = "1";
+  return out;
+}
+
+/** The allowlisted subset of `env` passed to the worker (names compared case-insensitively), plus
+ * ORT_DISABLE_TELEMETRY=1 (FR-872). */
 export function workerEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
@@ -1845,7 +1858,7 @@ export function workerEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     const u = k.toUpperCase();
     if (WORKER_ENV_NAMES.has(u) || WORKER_ENV_PREFIXES.some((p) => u.startsWith(p))) out[k] = v;
   }
-  return out;
+  return withTelemetryOff(out);
 }
 
 export { devWorkerPython };
@@ -1858,12 +1871,13 @@ export async function startWorker(opts: StartWorkerOptions = {}): Promise<Worker
     // The token travels on standard input only, as one line (R98, R155); the worker refuses one in
     // its environment or arguments. Standard input then stays open for the worker's whole life: the
     // worker stops when it closes, so this process exiting, crashing or being killed leaves no worker.
-    env: {
+    // FR-872: opts.env cannot turn the voice filter's usage reporting back on.
+    env: withTelemetryOff({
       ...workerEnv(process.env),
       ...opts.env,
       AO_WORKER_PORT: "0",
       PYTHONUNBUFFERED: "1",
-    },
+    }),
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
