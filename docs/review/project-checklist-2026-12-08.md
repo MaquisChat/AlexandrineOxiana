@@ -1,0 +1,73 @@
+# Where the whole project stands, and when the rest may come
+
+*Written 8 December 2026, 10:30 pm US Central, at the owner's request. All times are US Central.*
+
+**How to read the dates.** They assume work can go on without a pause for usage, that reviews find nothing large, and that the Mac builds turn green. Dates for this week rest on measured times. Dates for Phase 2 rest on the scope paper of 25 November, stretched by what the last week showed (safety rounds took about five of the last six days). Everything after Phase 2 has no plan yet: those are guesses, given as ranges.
+
+Signs: ✅ done · 🔄 in work now · ⬜ not started · ⏸ waits for the owner
+
+## 1. Phase 1: the core app on the Mac
+
+- ✅ Library, projects, encryption and lock, rules (governance), audit log, backups and restore
+- ✅ Adding files, the Zotero import, citations in five styles, search
+- ✅ Capture screen (links, profiles, whole channels), transcription on the Mac, transcript viewer, verification badges
+- ✅ Browser extension and its pairing
+- ✅ The Mac app, built by GitHub, with an automatic smoke test
+- ✅ PDF reader with highlights and notes
+- ✅ Zotero sync, watched folders, "Find and acquire" (all slices)
+- ✅ The final review, the rough-edges round and the known-gaps round; `main` moved twice (18 and 23 November)
+- ⏸ A signed download that other people's Macs open without a warning: needs your Apple Developer account. About 1 day of work after that.
+- ⏸ Corrections to the five citation styles: waits for your reading of the citation pages. Size unknown until then; probably 1 to 2 days.
+- ⏸ Moving `main` to the newest checked build: waits for your six hands-on tests. Under an hour of work after you say they are fine.
+- ⬜ Area highlights in the PDF reader (optional): 1 to 2 days, not scheduled.
+
+## 2. Safety rounds (builds 23 to 29): in work now
+
+- ✅ Builds 23 to 27: dates and time zones, the lock against a second computer, unsealed content in the temporary folder, and more
+- ⏸ Build 28: requested. I cannot see GitHub's result from here: I need the colour of its two runs from you.
+- Round 29:
+  - ✅ The transcription helper (stage 1) and "Hide from this list"
+  - 🔄 The fix that stops the voice filter's library reporting to Microsoft: second look running. Closed about **12:30 am Wednesday 9 December**.
+  - ⬜ **Build request 29** (helper, "Hide from this list", the Microsoft fix): about **6 am Wednesday 9 December**. Then GitHub needs about 25 minutes, and I need the colours from you.
+  - 🔄 Stage 2 (each transcription in its own process): second look running. Closed about **2 am Wednesday**.
+  - ⬜ Stages 3 to 5 (the lock waits until a transcription has really stopped; leftover copies erased safely): closed about **midday Thursday 10 December**.
+  - ⬜ **Build request 30** (stages 2 to 5, two smaller privacy switches): **Thursday 10 December, evening**. It is held back until a Mac run of build 29 is known green.
+  - ⬜ About a dozen small entries left on the review list: **Friday 11 to Saturday 12 December**.
+
+## 3. Phase 2, first part: "capture more, and on a schedule"
+
+You approved every sentence and decision for these on 8 December, so nothing here waits for you except the hands-on checks of each build.
+
+- ✅ Scheduled profile checks: the engine (timing, schedules in the project, the run)
+- ⬜ Scheduled profile checks: the screens. About **Saturday 12 December**.
+- 🔄 Saved pages and comments searchable: 2 of 8 tasks done. Rest about **Tuesday 15 December**.
+- 🔄 Paste a web address in the app: 1 of 8 tasks done (the safety core). Rest about **Saturday 19 December**.
+- ⬜ Instagram stories, and comments on picture posts: about **Tuesday 22 December**.
+- ⬜ Your decisions 39 to 41 (a tick box to destroy texts too, editing a kept transcript, a default legal basis for your own files): inside the dates above.
+- ⬜ Scheduled checks while the app is closed: needs a short design for you first. **Early January.**
+
+**This first part complete: about 22 to 24 December.** The scope paper hoped for 13 to 17 December; the safety rounds took the difference.
+
+## 4. Phase 2, the rest (sizes from the scope paper; order is yours to change)
+
+- ⬜ Many languages (translation, speakers, the editor side by side, search across languages): 2 to 3 weeks. **Mid to late January.**
+- ⬜ Finding new material (research watches and the Research Inbox): 2 to 3 weeks. **First half of February.**
+- ⬜ Research agents: 1 to 2 weeks, after a decision about outside services. **Late February.**
+- ⬜ Whole-site archive: 1 to 2 weeks, after one open question about replay. **March.**
+- ⬜ Official platform interfaces (YouTube, Meta, TikTok): 3 to 5 days each, only where you hold the approval.
+
+## 5. Later phases (no plan yet: guesses)
+
+- ⬜ Phase 3, annotation and coding (highlights beyond PDF, codebook, coding, memos, REFI-QDA exchange): 4 to 6 weeks.
+- ⬜ Phase 4, writing (Word add-in, Obsidian plugin, Scrivener, quote cards): 3 to 5 weeks.
+- ⬜ Phase 5, sync server, web app and mobile app: 2 to 3 months.
+- ⬜ Phase 6 (themes, collaborators, analysis, AI features): not estimated.
+- ⬜ The Windows app: 2 to 3 weeks, after everything else, as you decided.
+
+## 6. What waits for you now
+
+1. The colour of the two runs "Build request 28: …" on GitHub ("CI" and "Desktop (macOS)").
+2. Your six hands-on tests; then `main` can move.
+3. Three small answers still open from 8 December: which of your two answers on destroying texts holds (tick box only, or also one source at a time); where the warning about an unsealed working copy shows; whether the comments tool is off by default.
+4. Later, when you want other people to install the app: the Apple Developer account.
+5. Later: your reading of the citation pages.
