@@ -5,10 +5,23 @@ input open as the process's life line, and reads frames (one JSON object per lin
 """
 from __future__ import annotations
 
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
 import pytest
 
 from ao_worker import jobs
 from ao_worker.jobs import Job, JobCancelled, JobContext, JobError, JobManager
+
+WORKER = Path(__file__).resolve().parents[1]
+FAKE_SPEECH = WORKER.parents[1] / "packages" / "library" / "tests" / "fixtures" / "fake-speech"
+WORDS = "Kumasi"  # in the fake's segments, in J4's error and in the recording's file name
 
 # ---------- J9: jobs.execute, the body of JobManager._run, moved unchanged ----------
 
@@ -65,3 +78,437 @@ def test_execute_maps_errors_as_run_did(name, handler, car, expected):
     assert run_job.status == status
     assert run_job.result == (result if status == "done" else None)
     assert run_job.error == (error if status == "failed" else None)
+
+
+# ---------- the one-job process, run as the engine runs it ----------
+
+
+class Helper:
+    """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
+
+    def __init__(self, tmp_path: Path, prelude: str = "", env: dict | None = None, as_module: bool = False,
+                 preexec_fn=None):
+        self.tmp = tmp_path
+        self.control = tmp_path / "control"
+        self.control.mkdir(exist_ok=True)
+        models = tmp_path / "models"
+        snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "model.bin").write_bytes(b"fake")
+        (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir(exist_ok=True)
+        (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
+        base = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AO_", "PYTHON"))}
+        base.update(PYTHONPATH=str(FAKE_SPEECH), PYTHONUNBUFFERED="1", AO_MODELS_DIR=str(models),
+                    AO_FAKE_SPEECH_CONTROL=str(self.control), AO_WORKER_LOG_LEVEL="DEBUG")
+        base.update(env or {})
+        if as_module:
+            argv = [sys.executable, "-m", "ao_worker.one_job"]
+        else:
+            argv = [sys.executable, "-c", prelude + "\nimport sys\nfrom ao_worker import one_job\nsys.exit(one_job.main())\n"]
+        self.p = subprocess.Popen(argv, cwd=WORKER, env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, preexec_fn=preexec_fn)
+        self._err = bytearray()
+        self._out = bytearray()
+        self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True),
+                         threading.Thread(target=self._drain, args=(self.p.stdout, self._out), daemon=True)]
+        for t in self._threads:
+            t.start()
+
+    @staticmethod
+    def _drain(stream, buf: bytearray) -> None:
+        for chunk in iter(lambda: stream.read1(65536), b""):
+            buf.extend(chunk)
+
+    def send(self, data: bytes) -> None:
+        try:
+            self.p.stdin.write(data)
+            self.p.stdin.flush()
+        except BrokenPipeError:
+            pass
+
+    def close_input(self) -> None:
+        try:
+            self.p.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    def wait(self, timeout: float = 60) -> int:
+        try:
+            rc = self.p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+            raise AssertionError(f"the one-job process did not end within {timeout} s") from None
+        for t in self._threads:
+            t.join(5)
+        self.close_input()
+        return rc
+
+    def finish(self, timeout: float = 60) -> int:
+        """Waits for the end with standard input still open (the life line), then closes it."""
+        return self.wait(timeout)
+
+    @property
+    def stdout(self) -> bytes:
+        return bytes(self._out)
+
+    @property
+    def stderr(self) -> str:
+        return self._err.decode("utf-8", "replace")
+
+    def frames(self) -> list[dict]:
+        return [json.loads(line) for line in self.stdout.decode("ascii").splitlines()]
+
+    def kill(self) -> None:
+        if self.p.poll() is None:
+            self.p.kill()
+            self.p.wait()
+
+
+@pytest.fixture
+def helpers():
+    made: list[Helper] = []
+    yield made
+    for h in made:
+        h.kill()
+
+
+def _start(helpers, tmp_path, **kw) -> Helper:
+    h = Helper(tmp_path, **kw)
+    helpers.append(h)
+    return h
+
+
+def _request(tmp_path: Path, **over) -> dict:
+    src = tmp_path / "job" / "in" / f"{WORDS} market interview.wav"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"RIFF fake")
+    body = {"type": "audio.transcribe", "input": str(src), "output": str(tmp_path / "job" / "out"),
+            "params": {"model": "tiny", "returnText": True}, "parent": os.getpid()}
+    body.update(over)
+    return body
+
+
+def _line(body: dict) -> bytes:
+    return (json.dumps(body) + "\n").encode()
+
+
+def _refused(h: Helper) -> dict:
+    frames = h.frames()
+    assert [f["event"] for f in frames] == ["refused"], frames
+    return frames[0]["error"]
+
+
+def test_one_job_answers_accepted_progress_and_done_with_texts(tmp_path, helpers):
+    h = _start(helpers, tmp_path, as_module=True)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0, h.stderr
+    frames = h.frames()
+    events = [f["event"] for f in frames]
+    assert events[0] == "accepted"
+    assert events[-1] == "done" and events.count("done") == 1
+    assert set(events) == {"accepted", "progress", "done"}
+    values = [f["value"] for f in frames if f["event"] == "progress"]
+    assert values and values == sorted(values) and len(set(values)) == len(values)
+    result = frames[-1]["result"]
+    assert sorted(result["texts"]) == ["segments.json", "transcript.vtt"]
+    assert result["meta"]["model"] == "tiny"
+    assert WORDS in result["texts"]["transcript.vtt"]  # the text travels on the pipe ...
+    assert WORDS not in h.stderr  # ... and never in the logs
+    # Nothing written under the job's folder: only the input copy is there.
+    assert sorted(p.name for p in (tmp_path / "job").rglob("*")) == sorted(["in", f"{WORDS} market interview.wav"])
+
+
+HANDLER_CALLED = """
+import os
+from ao_worker import image_proxy, transcribe
+def _called(job, ctx):
+    open(os.environ["CALLED_MARK"], "w").close()
+    return {"output": job.output, "meta": {}}
+image_proxy.run = _called
+transcribe.run = _called
+"""
+
+
+def test_one_job_refuses_other_job_types(tmp_path, helpers):
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)})
+    h.send(_line(_request(tmp_path, type="image.proxy", params={})))
+    assert h.finish() == 2
+    assert _refused(h)["code"] == "INVALID_REQUEST"
+    assert not mark.exists()
+
+
+def test_one_job_validates_like_the_worker(tmp_path, helpers):
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)})
+    h.send(_line(_request(tmp_path, params={"model": "huge"})))
+    assert h.finish() == 2
+    err = _refused(h)
+    assert err == {"code": "INVALID_REQUEST", "message": "params.model must be one of large-v3, medium, small, tiny"}
+    assert not mark.exists()
+
+
+def test_one_job_failure_carries_no_text(tmp_path, helpers):
+    prelude = f"""
+from ao_worker import transcribe
+def _boom(job, ctx):
+    raise ValueError("{WORDS} market words")
+transcribe.run = _boom
+"""
+    h = _start(helpers, tmp_path, prelude=prelude)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0
+    frames = h.frames()
+    assert [f["event"] for f in frames] == ["accepted", "failed"]
+    assert frames[-1]["error"] == {"code": "INTERNAL", "message": "ValueError in audio.transcribe"}
+    assert WORDS not in h.stdout.decode("ascii")
+    assert WORDS not in h.stderr
+    assert "ValueError" in h.stderr  # the log was written (DEBUG), with the kind of error only
+
+
+def _wait_for(pred, timeout: float, what: str) -> None:
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.02)
+
+
+def test_one_job_ends_at_end_of_input_while_busy(tmp_path, helpers):
+    h = _start(helpers, tmp_path)
+    (h.control / "hold-speech").write_text("hold")
+    h.send(_line(_request(tmp_path)))
+    _wait_for(lambda: any(h.control.glob(f"held-speech-{h.p.pid}-*")), 30, "the fake to hold the transcription")
+    t0 = time.monotonic()
+    h.close_input()
+    rc = h.wait(10)
+    elapsed = time.monotonic() - t0
+    assert rc == 70
+    assert elapsed < 1.0, f"exit took {elapsed:.3f} s"
+    events = [f["event"] for f in h.frames()]
+    assert "done" not in events and "failed" not in events
+
+
+def test_one_job_refuses_children(tmp_path, monkeypatch):
+    from ao_worker.one_job import OneJobContext
+
+    job = Job(id="j", type="audio.transcribe", input=str(tmp_path / "in.wav"), output=str(tmp_path / "out"), params={})
+    ctx = OneJobContext(job, io.StringIO())
+    with pytest.raises(JobError) as e:
+        ctx.popen([sys.executable, "-c", f"open({str(tmp_path / 'ran')!r}, 'w')"])
+    assert e.value.code == "INTERNAL"
+    with pytest.raises(JobError) as e:
+        ctx.workdir  # noqa: B018 - the property is the call
+    assert e.value.code == "INTERNAL"
+    # popen refuses by itself, not only because the workdir does.
+    monkeypatch.setattr(OneJobContext, "workdir", property(lambda self: tmp_path))
+    with pytest.raises(JobError) as e:
+        ctx.popen([sys.executable, "-c", f"open({str(tmp_path / 'ran')!r}, 'w')"])
+    assert e.value.code == "INTERNAL"
+    time.sleep(0.3)
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+def test_progress_frames_once_per_whole_percent(tmp_path):
+    from ao_worker.one_job import OneJobContext
+
+    job = Job(id="j", type="audio.transcribe", input="/in", output="/out", params={})
+    out = io.StringIO()
+    ctx = OneJobContext(job, out)
+    for v in (0.02, 0.021, 0.029, 0.03, 0.025, 0.5, 2.0):
+        ctx.progress(v)
+    frames = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert frames == [{"event": "progress", "value": v} for v in (0.02, 0.03, 0.5, 1.0)]
+    assert job.progress == 1.0
+    assert not ctx.cancelled
+
+
+REPORT_HARDENING = """
+import ctypes, resource, sys
+from ao_worker import transcribe
+def _report(job, ctx):
+    import os
+    st, null = os.fstat(0), os.stat(os.devnull)
+    meta = {"core": list(resource.getrlimit(resource.RLIMIT_CORE)),
+            "stdin_is_devnull": (st.st_rdev, st.st_ino) == (null.st_rdev, null.st_ino)}
+    if sys.platform.startswith("linux"):
+        sig = ctypes.c_int(-1)
+        ctypes.CDLL(None, use_errno=True).prctl(2, ctypes.byref(sig), 0, 0, 0)  # PR_GET_PDEATHSIG
+        meta["pdeathsig"] = sig.value
+    return {"output": job.output, "meta": meta}
+transcribe.run = _report
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_one_job_sets_no_core_files(tmp_path, helpers):
+    import resource
+
+    def allow_core_files():  # whatever this machine's default, the helper starts with core files allowed
+        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+        resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+
+    h = _start(helpers, tmp_path, prelude=REPORT_HARDENING, preexec_fn=allow_core_files)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0, h.stderr
+    meta = h.frames()[-1]["result"]["meta"]
+    assert meta["core"] == [0, 0]
+    assert meta["stdin_is_devnull"]  # the engine's pipe is not on descriptor 0 any more
+    if sys.platform.startswith("linux"):
+        assert meta["pdeathsig"] == 9  # SIGKILL when the parent dies
+
+
+def _line_of(tmp_path: Path, size: int) -> bytes:
+    """A valid job's request line of exactly `size` bytes before its end of line."""
+    body = _request(tmp_path)
+    body["params"]["pad"] = ""
+    body["params"]["pad"] = "x" * (size - len(json.dumps(body)))
+    data = json.dumps(body).encode()
+    assert len(data) == size
+    return data
+
+
+@pytest.mark.parametrize("case", ["2 MiB line", "2 MiB and no end of line", "1 MiB and one byte"])
+def test_one_job_line_size_is_bounded(tmp_path, helpers, case):
+    from ao_worker.app import MAX_BODY
+
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)})
+    data = {"2 MiB line": _line_of(tmp_path, 2 << 20) + b"\n",
+            "2 MiB and no end of line": _line_of(tmp_path, 2 << 20),  # standard input stays open: no end comes
+            "1 MiB and one byte": _line_of(tmp_path, MAX_BODY + 1) + b"\n"}[case]
+    writer = threading.Thread(target=h.send, args=(data,), daemon=True)
+    writer.start()
+    assert h.finish(30) == 2
+    err = _refused(h)
+    assert err["code"] == "INVALID_REQUEST" and "too long" in err["message"]
+    assert not mark.exists()
+
+
+def test_one_job_line_of_exactly_the_bound_is_run(tmp_path, helpers):
+    from ao_worker.app import MAX_BODY
+
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)})
+    writer = threading.Thread(target=h.send, args=(_line_of(tmp_path, MAX_BODY) + b"\n",), daemon=True)
+    writer.start()
+    assert h.finish(30) == 0, h.stderr
+    assert h.frames()[-1]["event"] == "done"
+    assert mark.exists()
+
+
+def test_stray_print_does_not_break_the_frames(tmp_path, helpers):
+    prelude = """
+import os
+from ao_worker import transcribe
+_real = transcribe._load_model
+def _noisy(*a, **k):
+    print("a library's own line", flush=True)
+    os.write(1, b"another stray line\\n")
+    return _real(*a, **k)
+transcribe._load_model = _noisy
+"""
+    h = _start(helpers, tmp_path, prelude=prelude)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0, h.stderr
+    frames = h.frames()  # every line parses
+    assert frames[-1]["event"] == "done"
+    assert "a library's own line" in h.stderr and "another stray line" in h.stderr
+
+
+def test_empty_request_exits_70(tmp_path, helpers):
+    h = _start(helpers, tmp_path)
+    h.close_input()
+    assert h.wait(30) == 70
+    assert h.stdout == b""
+
+
+def test_input_closed_inside_the_line_exits_70(tmp_path, helpers):
+    h = _start(helpers, tmp_path)
+    h.send(_line(_request(tmp_path))[:40])
+    h.close_input()
+    assert h.wait(30) == 70
+    assert h.stdout == b""
+
+
+def test_token_in_environment_is_refused(tmp_path, helpers):
+    for i, name in enumerate(("AO_WORKER_TOKEN", "ao_worker_token")):
+        d = tmp_path / str(i)
+        d.mkdir()
+        h = _start(helpers, d, env={name: "t" * 40})
+        h.send(_line(_request(d)))
+        assert h.finish() == 2
+        err = _refused(h)
+        assert err["code"] == "INVALID_REQUEST"
+        assert "t" * 40 not in h.stdout.decode("ascii") + h.stderr
+
+
+@pytest.mark.parametrize("line", [b"not json\n", b"[1, 2]\n", b"\xff\xfe\n"], ids=["text", "array", "bytes"])
+def test_a_request_that_is_not_one_json_object_is_refused(tmp_path, helpers, line):
+    h = _start(helpers, tmp_path)
+    h.send(line)
+    assert h.finish() == 2
+    assert _refused(h)["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.parametrize("parent", [None, "1", True, 0, -5], ids=["missing", "text", "bool", "zero", "negative"])
+def test_the_parent_must_be_a_process_id(tmp_path, helpers, parent):
+    body = _request(tmp_path)
+    if parent is None:
+        del body["parent"]
+    else:
+        body["parent"] = parent
+    h = _start(helpers, tmp_path)
+    h.send(_line(body))
+    assert h.finish() == 2
+    assert _refused(h)["code"] == "INVALID_REQUEST"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the parent is checked on Linux, after PR_SET_PDEATHSIG")
+def test_a_parent_already_gone_exits_70(tmp_path, helpers):
+    h = _start(helpers, tmp_path)
+    h.send(_line(_request(tmp_path, parent=1)))  # not this helper's parent
+    assert h.finish() == 70
+    assert h.stdout == b""
+
+
+def test_frames_are_one_ascii_line_whatever_the_text(tmp_path, helpers):
+    prelude = """
+from ao_worker import transcribe
+def _texts(job, ctx):
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": "Akwaaba\\u2028 line\\none \\u00e9 \\u4e2d", "transcript.vtt": ""}}
+transcribe.run = _texts
+"""
+    h = _start(helpers, tmp_path, prelude=prelude)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0, h.stderr
+    raw = h.stdout
+    assert raw.isascii()
+    lines = raw.splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[1])["result"]["texts"]["segments.json"] == "Akwaaba  line\none é 中"
+
+
+def test_a_cancelled_end_is_a_failed_frame(tmp_path, helpers):
+    prelude = """
+from ao_worker import transcribe
+from ao_worker.jobs import JobCancelled
+def _cancelled(job, ctx):
+    raise JobCancelled()
+transcribe.run = _cancelled
+"""
+    h = _start(helpers, tmp_path, prelude=prelude)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0
+    frames = h.frames()
+    assert frames[-1] == {"event": "failed", "error": {"code": "INTERNAL", "message": "cancelled in audio.transcribe"}}
+
+
+def test_a_job_error_is_a_failed_frame_with_its_code(tmp_path, helpers):
+    h = _start(helpers, tmp_path)
+    (tmp_path / "models" / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1" / "model.bin").unlink()
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0
+    err = h.frames()[-1]["error"]
+    assert err["code"] == "MODEL_UNAVAILABLE" and err["tool"] == "speech-tiny"

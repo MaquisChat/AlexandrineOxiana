@@ -1,0 +1,199 @@
+"""`python -m ao_worker.one_job` (packaged: `ao-worker --one-job`): ONE transcription in a process of its own.
+
+The app's engine starts this process for each transcription and ends it with SIGKILL when it must stop at once (a
+project locked, a cancel, a destruction, the library's close); the long-lived worker (`python -m ao_worker`) keeps the
+other jobs. Nothing needs to be cleaned up at a kill: the process writes nothing when the request asks for
+`returnText`, and its memory goes back to the system with it.
+
+The line protocol (each line one JSON object, ASCII only):
+
+- Standard input: ONE request line, at most 1 MiB,
+  `{"type":"audio.transcribe","input":<abs path>,"output":<abs path>,"params":{...},"parent":<engine pid>}`,
+  checked exactly as the worker's `POST /jobs` checks a job. Standard input then stays open: it is the process's
+  LIFE LINE. Its end (the engine closed it, crashed or was killed) ends the process at once with exit code 70,
+  whatever it is doing; so does an end before a whole request line arrived.
+- Standard output: frames. `{"event":"accepted"}`, then `{"event":"progress","value":v}` once per whole percent, then
+  exactly one of `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
+  then exit 0. A request that cannot be run gets ONE `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}`
+  and exit 2. Anything a library prints goes to standard error, never between the frames.
+- Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
+
+It refuses to run with an access token in its environment (it needs none), it sets no core files (a core file would
+hold the recording), on Linux it dies with its parent (PR_SET_PDEATHSIG), and it starts no child process.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sys
+import threading
+import uuid
+
+from .jobs import Job, JobContext, JobError, execute
+
+log = logging.getLogger("ao_worker.one_job")
+
+EXIT_PARENT_GONE = 70
+EXIT_REFUSED = 2
+TOKEN_ENV = "AO_WORKER_TOKEN"
+JOB_TYPE = "audio.transcribe"
+PR_SET_PDEATHSIG = 1
+NO_CHILD = "no child process in a one-job process"
+
+
+class Refused(Exception):
+    """Why the request is not run; the message names no path and repeats nothing of the request's values."""
+
+
+def harden() -> None:
+    """No core files (they would hold the recording); on Linux, SIGKILL when the parent dies."""
+    if os.name == "posix":
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            import signal
+
+            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        except Exception:  # noqa: BLE001 - the life line still ends the process
+            pass
+
+
+def frame(out, body: dict) -> None:
+    out.write(json.dumps(body, ensure_ascii=True) + "\n")
+    out.flush()
+
+
+class OneJobContext(JobContext):
+    """The job context of a one-job process: progress becomes frames; there is no child process and no workdir.
+
+    `check_cancelled` is inherited: nothing sets the cancel here, the process is killed instead."""
+
+    def __init__(self, job: Job, frames):
+        super().__init__(job)
+        self._frames = frames
+        self._percent: int | None = None
+
+    def progress(self, value: float) -> None:
+        super().progress(value)
+        percent = math.floor(self.job.progress * 100)
+        if percent != self._percent:
+            self._percent = percent
+            frame(self._frames, {"event": "progress", "value": round(self.job.progress, 4)})
+
+    @property
+    def workdir(self):
+        raise JobError("INTERNAL", NO_CHILD)
+
+    def popen(self, argv: list[str], **kw):
+        raise JobError("INTERNAL", NO_CHILD)
+
+
+def read_request(fd: int, limit: int) -> bytes | None:
+    """The first line on `fd`, without its end; None when the input ends (or fails) before a whole line arrived."""
+    buf = bytearray()
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            if nl > limit:
+                raise Refused("the request line is too long")
+            return bytes(buf[:nl]).rstrip(b"\r")
+        if len(buf) > limit:
+            raise Refused("the request line is too long")
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+
+
+def parse_request(line: bytes) -> tuple[str, str, dict, int]:
+    from .app import BadRequest, validate_job
+
+    try:
+        body = json.loads(line)
+    except ValueError:
+        raise Refused("the request must be one JSON object on one line") from None
+    if not isinstance(body, dict):
+        raise Refused("the request must be one JSON object on one line")
+    if body.get("type") != JOB_TYPE:
+        raise Refused(f"type must be {JOB_TYPE}")
+    try:
+        _type, input_, output, params = validate_job(body)
+    except BadRequest as e:
+        raise Refused(str(e)) from None
+    parent = body.get("parent")
+    if isinstance(parent, bool) or not isinstance(parent, int) or parent <= 0:
+        raise Refused("parent must be the process id of the process that started this one")
+    return input_, output, params, parent
+
+
+def watch_life_line(fd: int) -> None:
+    """Blocks on the life line; its end ends the process at once (no clean shutdown: nothing is worth keeping)."""
+    try:
+        while os.read(fd, 4096):
+            pass
+    except OSError:
+        pass
+    os._exit(EXIT_PARENT_GONE)
+
+
+def main() -> int:
+    # 1. Hardening first.
+    harden()
+    # 2. Descriptors: the frames go on a private copy of 1; 1 becomes 2, so a library's stray print lands in the
+    #    logs; the life line is a private copy of 0, and 0 becomes /dev/null.
+    sys.stdout.flush()
+    frames = os.fdopen(os.dup(1), "w", encoding="ascii", buffering=1)
+    os.dup2(2, 1)
+    life = os.dup(0)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    try:
+        # 3. No token: this process serves nothing.
+        if any(k.upper() == TOKEN_ENV for k in os.environ):
+            raise Refused(f"an access token was found in the environment ({TOKEN_ENV}); a one-job process takes none")
+        # 4. The request.
+        from .app import MAX_BODY
+
+        line = read_request(life, MAX_BODY)
+        if line is None:
+            os._exit(EXIT_PARENT_GONE)  # the parent died before the request
+        input_, output, params, parent = parse_request(line)
+    except Refused as e:
+        frame(frames, {"event": "refused", "error": {"code": "INVALID_REQUEST", "message": str(e)}})
+        return EXIT_REFUSED
+    if sys.platform.startswith("linux") and os.getppid() != parent:
+        os._exit(EXIT_PARENT_GONE)  # the parent died before PR_SET_PDEATHSIG was set
+    # 5. The life line.
+    threading.Thread(target=watch_life_line, args=(life,), name="life-line", daemon=True).start()
+    # 6. Logs, then the acceptance.
+    level = os.environ.get("AO_WORKER_LOG_LEVEL", "INFO").upper()
+    logging.basicConfig(level=level if isinstance(logging.getLevelName(level), int) else "INFO", stream=sys.stderr,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    frame(frames, {"event": "accepted"})
+    # 7. The job.
+    from . import transcribe
+
+    job = Job(id=str(uuid.uuid4()), type=JOB_TYPE, input=input_, output=output, params=params)
+    job.status = "running"
+    ctx = OneJobContext(job, frames)
+    log.info("one-job process: job %s accepted", job.id)
+    # 8. Run it as the worker runs a job, and send its end.
+    status, result, error = execute(job, transcribe.run, ctx, True)
+    if status == "done":
+        frame(frames, {"event": "done", "result": result})
+    else:
+        frame(frames, {"event": "failed", "error": error or {"code": "INTERNAL", "message": f"cancelled in {JOB_TYPE}"}})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
