@@ -4210,4 +4210,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (3) **Ruling:** authorize exactly one additional file in D15, `repo/destroy.ts`, to associate a promise with that exact destruction's mutation and index-hook completion at the existing commit notification. The preceding pass must signal discard completion before a retry waits. Settle the promise on success or error; preserve close/abort, R871/R880, the three-pass cap, and old tests. No repo-wide queue barrier or write-count exemptions.
 (4) The new builder scope is in progress; independent review is pending. Existing clean-rebuild exact-object tests require the new dirty boolean to remain nonenumerable: direct access for callers, legacy serialized shape preserved. No final result or stage push is recorded.
 
-Next ruling R998; next list number FR-899.
+## R998 — Independent review holds FR-893 candidate e7ab79bb after three stalls; a fresh fix round is started under a tighter ruling (23:25 UTC, 9 December 2026)
+
+(1) **Reports:** the builder report and the fresh independent review are saved as `docs/review/final-review/task-FR893-build-report.md` and `task-FR893-review.md`. The candidate e7ab79bb is held; the builder's untested prototype is preserved separately and excluded.
+(2) **Independent findings:** three stalls were reproduced by assertion: close and permanent deletion during the claimed swap's unlock drain, and the unchanged G4 schedule after the bounded discard timeout. Five independent mutants were caught. The 41-test suite was green after restoring each mutant. The known locked-backup fixture fails identically on original 6f7b3a6 because cloud storage is unclassified.
+(3) **Ruling for the fresh fixer:** make the unlock drain abortable before claiming the swap; recheck that the loader set is empty and claim in the same turn. Ordinary writes are not gated during the drain. For a specific destruction, release its retry signal at the bounded discard timeout or in the normal transaction `finally`; count all actual writes and preserve old behavior. No acceptance or stage push is recorded; fresh fix is in progress and review remains ahead.
+
+Next ruling R999; next list number FR-899.
