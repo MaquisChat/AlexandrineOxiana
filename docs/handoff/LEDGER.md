@@ -4191,4 +4191,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) **Join #434:** `FindAcquire.test.tsx:3579` also failed the screen-reader test. Its row and link assertions pass, but the recorded live-region history has no “Needs your check.” Checkout was restored. Fixes and a build request remain pending. No relation to FR-893 has been established.
 (3) **Build 29:** remains confirmed; both Mac check lines were read in job logs. The one-job maximum kill took 51 ms to exit; its child was gone 40 ms after the parent was killed. Telemetry showed no file or request in 59 seconds; the control created files.
 
-Next ruling R995; next list number FR-899.
+## R995 — The FR-895 verifier change is recorded; Node 22.23.5 K12 is reproduced with an inherited pipe; the root path and full suite remain unrun (23:08 UTC, 9 December 2026)
+
+(1) **Verifier change:** joins' full `pnpm test` now runs as an ordinary user in the historical `root-test` step; the stricter `test:nonroot` subset remains. On Linux, root attempts mapped uid/gid 1000 with a private `HOME`, verifies a mode-000 read returns `EACCES` and that the checkout is writable, then runs the suite. It fails rather than falling back to root. Bash syntax/diff checks and uid-1000 isolated fake-worktree/stub tests passed; the real root path and full actual suite have not run.
+(2) **K12:** with Node 22.23.5, the real assertion passes without an injected handle and fails the same existing assertion when a benign inheritable pipe is pre-opened at fd 142. CI FD targets and provenance remain unknown.
+(3) **Scope and concurrent work:** the worker packaging change awaits the owner's approval. The FR-893 builder restarted from the clean join on a separate branch. The interface fix is being verified.
+
+Next ruling R996; next list number FR-899.

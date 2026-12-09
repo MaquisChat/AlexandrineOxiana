@@ -44,9 +44,50 @@ step() { # name, command...
   rm -f "$out"
   return $rc
 }
+ordinary_unit_tests() (
+  if (( UID != 0 && EUID != 0 )); then
+    exec nice -n 10 pnpm test
+  fi
+
+  if [[ $(uname -s) != Linux ]] || ! command -v unshare >/dev/null; then
+    echo "The unit suite needs an ordinary user. Run verification from a checkout prepared by that user." >&2
+    exit 1
+  fi
+  local test_home
+  test_home=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$test_home"' EXIT
+  # Use the UID/GID mapping from the build 30 handover (FR-895); verify its permissions inside the namespace.
+  echo "Starting the unit suite in a Linux user namespace. If setup fails, use a checkout prepared by an ordinary user."
+  HOME="$test_home" unshare --user --map-user=1000 --map-group=1000 -- bash -c '
+    node <<\NODE || exit 1
+const fs = require("node:fs");
+const path = require("node:path");
+try {
+  if ([process.getuid(), process.geteuid(), process.getgid(), process.getegid()].some(id => id !== 1000)) {
+    throw new Error("expected real and effective UID and GID 1000");
+  }
+  const probe = path.join(process.env.HOME, "permission-probe");
+  fs.writeFileSync(probe, "", { flag: "wx", mode: 0o000 });
+  try {
+    fs.readFileSync(probe);
+    throw new Error("the mapped user could read a mode-000 file");
+  } catch (error) {
+    if (error.code !== "EACCES") throw error;
+  } finally {
+    fs.unlinkSync(probe);
+  }
+  fs.rmdirSync(fs.mkdtempSync(path.join(process.cwd(), ".verify-write-")));
+} catch (error) {
+  console.error("Could not establish ordinary-user mode:", error.message);
+  process.exitCode = 1;
+}
+NODE
+    exec nice -n 10 pnpm test
+  '
+)
 step install pnpm install --frozen-lockfile
 step typecheck pnpm -r typecheck
-step root-test nice -n -15 pnpm test
+step root-test ordinary_unit_tests # Retain the historical name for ONLY=root-test and log readers.
 step scripts pnpm test:scripts
 # The tests that skip themselves as root, run as an unprivileged user (FR-421; the script exists once Task FR-C1 is merged).
 if grep -q '"test:nonroot"' package.json; then step nonroot pnpm test:nonroot; fi
