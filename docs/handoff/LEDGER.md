@@ -4184,4 +4184,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (4) **Saved into the repository because it lived only on this machine:** the checks page as published (Version 26) as `docs/review/mac-checks-page.published.html`. The verification script and the network-namespace helper were already kept as `docs/handoff/verify-reader.sh` and `docs/handoff/verify-netns.py`; the script's steps are the ones used for `r30-join`.
 (5) **For the next agent, the one new chance:** this session could never read GitHub's results (R704); a session opened on the repository under its current name may be able to (`gh api repos/MaquisChat/AlexandrineOxiana/…`), which would name the failing test of `test (3.13)` at once.
 (6) **Still running at this moment:** the coordinator's own background run of the whole unit suite as an ordinary user on two processors (R992 (3)). Its result is recorded in the next entry if it ends while this session lives.
-Next ruling R994; next list number FR-899.
+
+## R994 — GitHub jobs #417, #425 and #434 fail K12 with unexpected descriptors; the join adds a screen-reader failure; checkout is restored; build 29 remains confirmed (23:03 UTC, 9 December 2026)
+
+(1) **CI jobs:** #417 (148060698118), #425 (148219998457) and #434 (148654684955) all fail K12. The expected standard descriptors are 0/1/2; descriptors 142/145 also appeared, of unknown kind. A standalone Node 24 Linux check in the workspace reproduced an inherited synthetic fd. A standalone Linux sentinel test with Node 22.23.5 `process.execve` also kept a high inheritable FD. CI FD provenance remains unverified.
+(2) **Join #434:** `FindAcquire.test.tsx:3579` also failed the screen-reader test. Its row and link assertions pass, but the recorded live-region history has no “Needs your check.” Checkout was restored. Fixes and a build request remain pending. No relation to FR-893 has been established.
+(3) **Build 29:** remains confirmed; both Mac check lines were read in job logs. The one-job maximum kill took 51 ms to exit; its child was gone 40 ms after the parent was killed. Telemetry showed no file or request in 59 seconds; the control created files.
+
+Next ruling R995; next list number FR-899.
