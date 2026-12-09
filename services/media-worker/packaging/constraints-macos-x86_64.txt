@@ -9,6 +9,7 @@
 # with these pins every dependency has a CPython 3.13 wheel for macOS 15 x86_64; with the default
 # pins `rawpy==0.28.0` has none. Review this list whenever a dependency is updated.
 
+# FR-872: this set is not shipped and its onnxruntime is not checked; see README.md "What the worker's libraries would do by themselves".
 # 1.24 dropped Intel Macs. Only for the Silero voice-activity model. Pulls in sympy and coloredlogs.
 onnxruntime==1.23.2
 # 10.14 dropped Intel wheels; this one already needs macOS 15.0.

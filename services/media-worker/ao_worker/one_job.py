@@ -3,9 +3,8 @@
 The app's engine starts this process for each transcription and ends it with SIGKILL when it must stop at once (a
 project locked, a cancel, a destruction, the library's close); the long-lived worker (`python -m ao_worker`) keeps the
 other jobs. Nothing needs to be cleaned up at a kill: the process itself writes no file of the job when the request
-asks for `returnText`, and its memory goes back to the system with it. (A library the voice filter uses, onnxruntime,
-keeps a device id and a small database file in the user's cache folder and a session file in the temp folder; they
-hold no word, path or name.)
+asks for `returnText`, and its memory goes back to the system with it. (The library the voice filter uses, onnxruntime,
+writes no file and sends nothing either: `import ao_worker` switches its usage reporting off first, FR-872.)
 
 The line protocol (each line one JSON object, ASCII only):
 

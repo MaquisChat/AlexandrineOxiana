@@ -42,6 +42,7 @@ markdown-it-py==4.3.0
 mdurl==0.1.2
 numpy==2.5.5
 ocrmypdf==17.14.1
+# FR-872: usage reporting switched off by the worker; at a new version see README.md "What the worker's libraries would do by themselves".
 onnxruntime==1.32.0
 packaging==26.4
 pdfminer.six==20260107

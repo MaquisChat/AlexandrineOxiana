@@ -87,9 +87,9 @@ project is locked. Nothing in the app starts it yet. Its line protocol, one JSON
 - **Standard error:** logs, with codes and counts only.
 
 It sets no core files (on Linux it is also not dumpable: `PR_SET_DUMPABLE` 0), starts no child process and
-has no scratch folder. With `returnText` the helper itself writes no file of the job. A library the voice
-filter uses (onnxruntime) keeps a device id and a small database file in the user's cache folder and a
-session file in the temp folder, with no word, path or name in them.
+has no scratch folder. With `returnText` the helper itself writes no file of the job, and the library the
+voice filter uses (onnxruntime) writes none either and sends nothing: its usage reporting is switched off
+(see "What the worker's libraries would do by themselves").
 
 ## API
 
@@ -146,6 +146,33 @@ MP4 muxer writes it with four decimals, e.g. `+40.7000-074.0000/`).
   fragments (`download.strip_url`); error details are redacted the same way and show the home
   folder as `~`.
 - Responses contain no absolute paths except under the caller's own `output`.
+
+## What the worker's libraries would do by themselves
+
+The voice filter of faster-whisper runs on onnxruntime, whose usage reporting ("telemetry") is on by
+default (FR-872). At its first import it writes a device id and a small database under
+`<cache>/Microsoft/DeveloperTools/.onnxruntime/` and a session file `.ses` in the temp folder, and about
+9 seconds later it tries to send a report to `mobile.events.data.microsoft.com` (through `HTTPS_PROXY`
+when set). The report holds no word of the user's material, but the full path of the program, the
+system, the processor and that device id.
+
+`ORT_DISABLE_TELEMETRY=1` in the process's environment BEFORE the first `import onnxruntime` stops all
+of it (no file, no connection); set later it does nothing, the library's own
+`disable_telemetry_events()` does nothing, and `0` leaves it on. So the worker forces it to `1` (an
+assignment, never `setdefault`) as the first statement of two files: `ao_worker/__init__.py` (for
+`python -m ao_worker`, `python -m ao_worker.one_job` and the tests) and `packaging/entry.py` (the
+packaged program in every mode: the worker, `--one-job`, `--self-check`, the `-m` children). The app
+also puts `ORT_DISABLE_TELEMETRY=1` into every worker's environment (`workerEnv()` in
+`packages/library/src/worker-client.ts`).
+
+`tests/test_no_telemetry.py` proves it with fresh, empty HOME, XDG_CACHE_HOME and TMPDIR and every proxy
+variable at a local listener: no file after `import ao_worker` and the voice filter (with the variable
+absent, `0` or `false`), after `--self-check` and after a one-job request; no connection in the 20 s
+after the voice filter is built; a control (onnxruntime alone, killed 1 s after its import, long before
+its first sending attempt) that DOES write its files; the switch's place and form in both files; and the
+version.
+
+**At every change of onnxruntime's version, read its `Privacy.md` and run these again.**
 
 ## Packaging
 
