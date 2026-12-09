@@ -24,10 +24,15 @@
  * write-ahead log, which is opened before a synchronous SQLite step and written after it. An overwrite through a held
  * handle writes only into a file that no name reaches any more (its link count is 0), and the guarded open refuses a
  * file that has a second name (link count above 1): a file a person reaches through a hard link is never zeroed.
+ *
+ * FR-828 Part 0 (Ruling R882): a lock opens a work folder's files before it removes their names
+ * (`holdTreeForOverwriteSync`) and zeroes them after it has answered (`overwriteDetached`); only a file no name reaches
+ * is written.
  */
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, writeSync } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 const CHUNK = 1024 * 1024;
 
@@ -153,6 +158,93 @@ export function overwriteDetachedSync(fd: number): boolean {
     off += writeSync(fd, zeros, 0, n, off);
   }
   fsyncSync(fd);
+  return true;
+}
+
+/** How many folders below its start a lock's walk goes down (a deeper folder is not walked: counted as plain). */
+const HOLD_DEPTH = 16;
+
+/**
+ * FR-828 Part 0 (Ruling R882): inside a lock, BEFORE the names are removed, the regular files under `path` are opened
+ * through the guarded open (`openForOverwriteSync`: no link followed, the file checked is the file opened, one name only),
+ * the LARGEST first, at most `cap` of them (so that a large decrypted copy is never among the files only deleted). The
+ * walk never follows a symbolic link (`lstat`); a link, a FIFO or a socket is skipped (the removal takes it). `plain`
+ * counts the regular files not held (refused by the open, or over the cap) and the folders too deep to walk. Synchronous;
+ * never throws (a descriptor already opened is closed when something fails). On Windows nothing is opened (B19).
+ */
+export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number } {
+  if (process.platform === "win32") return { fds: [], plain: 0 };
+  const files: Array<{ path: string; size: bigint }> = [];
+  let plain = 0;
+  const walk = (p: string, depth: number): void => {
+    let st;
+    try {
+      st = lstatSync(p, { bigint: true, throwIfNoEntry: false });
+    } catch {
+      return;
+    }
+    if (st === undefined) return;
+    if (st.isFile()) {
+      files.push({ path: p, size: st.size });
+      return;
+    }
+    if (!st.isDirectory()) return;
+    if (depth > HOLD_DEPTH) {
+      plain++;
+      return;
+    }
+    let names: string[];
+    try {
+      names = readdirSync(p);
+    } catch {
+      return;
+    }
+    for (const name of names) walk(join(p, name), depth + 1);
+  };
+  const fds: number[] = [];
+  try {
+    walk(path, 0);
+    files.sort((a, b) => (a.size === b.size ? 0 : a.size > b.size ? -1 : 1));
+    for (const f of files) {
+      const fd = fds.length < cap ? openForOverwriteSync(f.path) : undefined;
+      if (fd === undefined) plain++;
+      else fds.push(fd);
+    }
+    return { fds, plain };
+  } catch {
+    for (const fd of fds.splice(0)) {
+      try {
+        closeSync(fd);
+      } catch {
+        // nothing was written through it
+      }
+    }
+    return { fds: [], plain: plain + files.length };
+  }
+}
+
+const fstatAsync = promisify(fstat);
+const writeAsync = promisify(write);
+const fsyncAsync = promisify(fsync);
+
+/**
+ * FR-828 Part 0: the asynchronous twin of `overwriteDetachedSync` (a decrypted recording can be gigabytes: the zeros go
+ * through the thread pool in 1 MB writes, never blocking the service). Zeros over the size found NOW, then fsync, only
+ * when no name reaches the file (link count 0): true when written, false when a name still reaches it (nothing written).
+ * Does not close `fd`. An I/O error is thrown (the caller counts it).
+ */
+export async function overwriteDetached(fd: number): Promise<boolean> {
+  const st = await fstatAsync(fd, { bigint: true });
+  if (st.nlink !== 0n) return false;
+  const size = Number(st.size);
+  const zeros = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
+  for (let off = 0; off < size; ) {
+    const n = Math.min(zeros.length, size - off);
+    const { bytesWritten } = await writeAsync(fd, zeros, 0, n, off);
+    if (bytesWritten <= 0) throw new Error("nothing was written");
+    off += bytesWritten;
+  }
+  await fsyncAsync(fd);
   return true;
 }
 
