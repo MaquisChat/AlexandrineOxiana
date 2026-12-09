@@ -58,11 +58,13 @@ this Python WITHOUT the switch, a fresh HOME and TMPDIR, its life bounded by its
 within 3 s of its start; the parent waits at most 5 s for its line). It looks where the library
 wrote: its fresh HOME and TMPDIR, the listed real places, and every file named like the library's
 that is new or changed under the real `~/Library/Caches`, `~/Library/Application Support`, `~/.cache`,
-the temp folders and /tmp (a bounded walk). The program's file checks then also look at exactly those
+the temp folders and /tmp (a bounded walk; a file it finds counts only when the walk before the child
+was complete or had listed that file's folder). The program's file checks then also look at exactly those
 places. The run FAILS when the control was not in time, when the listed places changed between the
-start and the control (something else writes there; nothing of it is removed), or when the control
-saw no file or could not load onnxruntime (the file checks would prove nothing on this system). What
-the control's own child wrote under the real home is removed, and nothing else. One line starting
+start and the control (something else writes there), or when the control saw no file or could not load
+onnxruntime (the file checks would prove nothing on this system). The smoke test removes nothing outside
+its own temporary folders: what the control's child left elsewhere is reported (a line starting
+`telemetry control left outside its own folders:`) and stays. One line starting
 `telemetry:` sums it up (the CI run summaries show it).
 
 Every acceptance check is required: a missing fixture, model or tool FAILS the run, unless it is
@@ -377,12 +379,13 @@ def check_whole_life(res: Results, label: str, sentinel: Sentinel) -> None:
 def telemetry_control(first: dict) -> dict:
     """The control (`--telemetry-control`), run FIRST, before the program: onnxruntime alone, in this Python, WITHOUT
     the switch (`control_env`), its life bounded by its own watchdog (`control_child`). Says WHERE the files appeared:
-    in its fresh HOME and TMPDIR, at the listed real places, and anywhere the widened look (`control_roots`,
-    `named_files`) finds a file with the library's names that is new or changed during the child's life. Removes, by
-    exact path, only what appeared under the real home during its child's life and is absent from its own listing taken
-    right before the child (and the folders it made, once empty); when that listing differs from `first` (something
-    else writes there), nothing of the difference is removed and `control_checks` fails the run."""
-    info: dict = {"places": [], "realPlaces": [], "homeRel": [], "tmpRel": [], "removedUnderRealHome": []}
+    in its fresh HOME and TMPDIR, at the listed real places (listed in full), and where the widened look
+    (`control_roots`, `named_files`) finds a file with the library's names that is new or changed during the child's
+    life, but only with proof: the walk before the child was complete or had listed that file's folder. A walk-found
+    file without that proof counts for nothing. It removes nothing outside its own temporary folder: what its child
+    left elsewhere is reported (`leftOutside`) and stays (`deviceid` is shared with other programs). When the listing
+    right before the child differs from `first` (something else writes there), `control_checks` fails the run."""
+    info: dict = {"places": [], "realPlaces": [], "homeRel": [], "tmpRel": [], "leftOutside": []}
     sentinel = Sentinel()
     base = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-control-"))
     home, tmp = base / "home", base / "tmp"
@@ -408,12 +411,9 @@ def telemetry_control(first: dict) -> dict:
         info["warmUp"] = {"ended": ended, "ms": round((time.monotonic() - w0) * 1000),
                           "files": [str(Path(f).relative_to(warm)) for f in telemetry_files(warm)],
                           "requests": sentinel.take()}
-        # Right before the child: the listed places (compared with `first`), the folders above them, a walk by name.
+        # Right before the child: the listed places (compared with `first`) and a walk by name.
         fresh = real_listing()
         info["changedBeforeControl"] = listing_differences(first, fresh)
-        ancestors = {p for place in real_places() if place.is_relative_to(rhome)
-                     for p in place.parents if p != rhome and p.is_relative_to(rhome)}
-        existed = {str(a) for a in ancestors if a.exists()}
         before = named_files(roots, base)
         t0 = time.monotonic()
         p = subprocess.Popen([sys.executable, "-I", "-c", control_child()], cwd=base, env=control_env(home, tmp, sentinel.url),
@@ -442,38 +442,21 @@ def telemetry_control(first: dict) -> dict:
                 if Path(f).name in TELEMETRY_FILE_NAMES:
                     info[key].append(rel)
         after = named_files(roots, base)
-        info["walk"] = {"complete": before["complete"] and after["complete"],
+        # A walk-found file counts only with proof that it is new or changed: the first walk was complete, or had
+        # listed its folder (then it saw the file, or its absence). Older files beyond a cut-short first walk would
+        # otherwise look new.
+        proven, unproven = [], []
+        for f, v in after["files"].items():
+            if before["files"].get(f) != v:
+                (proven if before["complete"] or os.path.dirname(f) in before["dirs"] else unproven).append(f)
+        info["walk"] = {"complete": before["complete"] and after["complete"], "firstComplete": before["complete"],
+                        "notCountedWithoutProof": len(unproven),
                         "unreadable": sorted(set(before["unreadable"]) | set(after["unreadable"]))}
-        walked = sorted(f for f, v in after["files"].items() if before["files"].get(f) != v)
         listed = listing_changes(fresh, real_listing())
-        new = sorted(set(walked) | set(listed))
+        new = sorted(set(proven) | set(listed))
         info["realPlaces"] = [f for f in new if Path(f).name in TELEMETRY_FILE_NAMES]
         info["places"] += [f"real {f.replace(str(rhome), '~', 1)}" for f in new]
-        kept: list[str] = []
-        made: set[Path] = set()  # folders the child made (not in the walk before it), to remove once empty
-        for f in sorted(new, key=len, reverse=True):
-            q = Path(f)
-            if f in fresh or f in before["files"] or f in info["changedBeforeControl"] or not q.is_relative_to(rhome):
-                continue
-            try:
-                q.rmdir() if q.is_dir() and not q.is_symlink() else q.unlink()
-                info["removedUnderRealHome"].append(f)
-            except OSError as e:
-                kept.append(f"{f}: {type(e).__name__}")
-                continue
-            if before["complete"]:  # then every folder under a walked place that existed before is in its list
-                made.update(a for a in q.parents if a != rhome and a.is_relative_to(rhome)
-                            and any(a.is_relative_to(r) for r in roots) and str(a) not in before["dirs"])
-        made.update(a for a in ancestors if str(a) not in existed)
-        for a in sorted(made, key=lambda x: len(str(x)), reverse=True):  # the folders it made, deepest first
-            if a.is_dir() and not a.is_symlink() and not any(a.iterdir()):
-                try:
-                    a.rmdir()
-                    info["removedUnderRealHome"].append(str(a))
-                except OSError as e:
-                    kept.append(f"{a}: {type(e).__name__}")
-        if kept:
-            info["notRemovedUnderRealHome"] = kept
+        info["leftOutside"] = new  # reported, never removed
         info["requests"] = sentinel.take()
     finally:
         sentinel.close()
@@ -492,9 +475,15 @@ def control_checks(res: Results, info: dict) -> None:
               "else writes there; nothing of it is removed)", not info["changedBeforeControl"],
               info["changedBeforeControl"] or None)
     saw = info["lineInTime"] and bool(info["homeRel"] or info["tmpRel"] or info["realPlaces"])
+    # What its child left outside its own folders stays there (never removed: `deviceid` is shared with other
+    # programs); it is reported here and in a line of its own, as information, not as a failure.
+    left = {"leftOutsideOwnFolders": info["leftOutside"]} if info["leftOutside"] else {}
+    cut = {} if info["walk"]["firstComplete"] else {"walk": info["walk"]}
     res.check("telemetry control: onnxruntime without the switch wrote files on this system (else the file checks "
               "prove nothing here)", saw,
-              None if saw else {"lookedAt": info["lookedAt"], "walk": info["walk"], "places": info["places"]})
+              ({**left, **cut} or None) if saw else {"lookedAt": info["lookedAt"], "walk": info["walk"],
+                                                     "places": info["places"], **left})
+    print(f"telemetry control left outside its own folders: {', '.join(info['leftOutside']) or 'nothing'}", flush=True)
     res.check("telemetry control: no network request by its child", not info["requests"], info["requests"] or None)
     warm = info["warmUp"]
     warm_ok = not warm["files"] and not warm["requests"]
@@ -524,6 +513,8 @@ def telemetry_line(t: dict) -> str:
         notes.append(f"OTHER WRITES BEFORE THE CONTROL ({len(control['changedBeforeControl'])})")
     if control.get("requests"):
         notes.append(f"{len(control['requests'])} REQUEST(S) by the control")
+    if (control.get("walk") or {}).get("firstComplete") is False:
+        notes.append("control's first walk cut short (files it found count only in folders it had listed)")
     places = sorted({str(Path(p).parent) if Path(p).name in ("deviceid", "onnxruntime.db") else p
                      for p in control.get("places", []) if Path(p).name in TELEMETRY_FILE_NAMES})
     if control.get("lineInTime") and places:

@@ -491,11 +491,16 @@ def _writes(*paths: Path) -> str:
     return "\n".join(lines) + "\n" + STAND_IN_TAIL
 
 
-def _control(st, body: str, first=None) -> tuple[dict, list[str]]:
+def _control_res(st, body: str, first=None):
     st.CONTROL_BODY = body
     info = st.telemetry_control(st.real_listing() if first is None else first)
     res = st.Results(set())
     st.control_checks(res, info)
+    return info, res
+
+
+def _control(st, body: str, first=None) -> tuple[dict, list[str]]:
+    info, res = _control_res(st, body, first)
     return info, res.failed
 
 
@@ -546,10 +551,22 @@ def test_smoke_control_fails_and_removes_nothing_when_something_else_wrote_befor
     info, failed = _control(st, STAND_IN_TAIL, first)
     assert any("unchanged" in n for n in failed), failed
     assert str(other) in info["changedBeforeControl"]
-    assert other.read_text() == "another process's" and info["removedUnderRealHome"] == []
+    assert other.read_text() == "another process's"
 
 
-def test_smoke_control_removes_only_what_its_own_child_wrote(smoke):
+def _tree(*dirs: Path) -> dict[str, tuple[int, int, bytes]]:
+    """Every file and folder under `dirs`: path -> (kind, modification time, content of a file)."""
+    out = {}
+    for d in dirs:
+        for p in [d, *d.rglob("*")]:
+            st_ = p.lstat()
+            out[str(p)] = (int(p.is_dir()), st_.st_mtime_ns, b"" if p.is_dir() else p.read_bytes())
+    return out
+
+
+def test_smoke_control_removes_nothing_its_child_left_outside_its_own_folders_and_reports_it(smoke, capsys):
+    # Ruling N: a child that ignores HOME and TMPDIR (planted) writes into the stand-in real home and temp folder.
+    # Everything it wrote stays; the run reports it (the check's detail and a printed line of its own).
     st, rh, realtmp = smoke
     (rh / "Library").mkdir()
     keep = rh / "Library" / "Application Support" / "Kept" / "deviceid"
@@ -557,15 +574,67 @@ def test_smoke_control_removes_only_what_its_own_child_wrote(smoke):
     keep.write_text("there before")
     dev = rh / ".cache" / "Microsoft" / "DeveloperTools" / ".onnxruntime"
     other_place = rh / "Library" / "Application Support" / "Other" / "Deeper" / "onnxruntime.db"
-    info, failed = _control(st, _writes(dev / "deviceid", other_place, realtmp / "sub" / ".ses", keep))
-    assert failed == [], failed
-    # Where it wrote: the listed place and a place only the widened look sees, and the temp folder.
-    assert str(dev / "deviceid") in info["realPlaces"] and str(other_place) in info["realPlaces"], info
-    assert str(realtmp / "sub" / ".ses") in info["realPlaces"] and str(keep) in info["realPlaces"]
-    # Removed: what it created under the real home, and the folders it made (~/.cache included); kept: what was
-    # there before (even if changed) and anything outside the real home.
-    assert not (rh / ".cache").exists() and not (rh / "Library" / "Application Support" / "Other").exists()
-    assert keep.exists() and (realtmp / "sub" / ".ses").exists()
+    wrote = [dev / "deviceid", other_place, realtmp / "sub" / ".ses", keep]
+    info, res = _control_res(st, _writes(*wrote))
+    assert res.failed == [], res.failed
+    # Where it wrote: the listed place, places only the widened look sees, and the temp folder.
+    assert {str(p) for p in wrote} <= set(info["realPlaces"]), info
+    # Nothing removed: every file and folder it wrote is still there.
+    for p in [*wrote, dev, dev.parent, rh / ".cache", other_place.parent, other_place.parent.parent, realtmp / "sub"]:
+        assert p.exists(), f"{p} was removed"
+    assert keep.read_text() == "x"
+    # Reported: in the control's check detail and in one line of its own.
+    detail = next(c["detail"] for c in res.checks if "wrote files" in c["name"])
+    assert {str(p) for p in wrote} <= set(detail["leftOutsideOwnFolders"]), detail
+    lines = [x for x in capsys.readouterr().out.splitlines()
+             if x.startswith("telemetry control left outside its own folders:")]
+    assert len(lines) == 1 and all(str(p) in lines[0] for p in wrote), lines
+
+
+def _cut_first_walk(st, monkeypatch) -> None:
+    """The control's first walk (before its child) gets a budget of 0 s, as on a cold disk; the second its own."""
+    orig, calls = st.named_files, []
+
+    def named_files(roots, skip):
+        calls.append(1)
+        monkeypatch.setattr(st, "CONTROL_WALK_BUDGET_S", 0 if len(calls) == 1 else 5.0)
+        return orig(roots, skip)
+
+    monkeypatch.setattr(st, "named_files", named_files)
+
+
+@pytest.mark.parametrize("child", ["writes-nothing", "writes-its-fresh-home"])
+def test_smoke_control_does_not_count_an_older_file_beyond_a_cut_short_first_walk(smoke, monkeypatch, child):
+    # Ruling V: another program's older `deviceid` beyond the first walk's cut (not at a listed place).
+    st, rh, realtmp = smoke
+    older = rh / "Library" / "Application Support" / "Microsoft" / "DeveloperTools" / "deviceid"
+    older.parent.mkdir(parents=True)
+    older.write_text("another program's id")
+    os.utime(older, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+    stale = realtmp / "old" / ".ses"
+    stale.parent.mkdir()
+    stale.write_text("older")
+    before = _tree(rh, realtmp)
+    _cut_first_walk(st, monkeypatch)
+    rel = Path(".cache") / "Microsoft" / "DeveloperTools" / ".onnxruntime" / "deviceid"
+    body = (STAND_IN_TAIL if child == "writes-nothing" else
+            f"import os\np = os.path.join(os.environ['HOME'], {str(rel)!r})\nos.makedirs(os.path.dirname(p))\n"
+            f"open(p, 'w').write('x')\n" + STAND_IN_TAIL)
+    info, failed = _control(st, body)
+    # Still there, unchanged, and not counted anywhere.
+    assert _tree(rh, realtmp) == before, "a file or folder that was there before the control was changed or removed"
+    assert not info["walk"]["firstComplete"], info["walk"]
+    for f in (str(older), str(stale)):
+        assert f not in info["realPlaces"] and f not in info["leftOutside"], info
+        assert not any(f.replace(str(rh), "~", 1) in p or f in p for p in info["places"]), info["places"]
+    line = st.telemetry_line({"files": [], "quiet": [], "watchedS": 30, "control": info})
+    assert "Application Support" not in line and str(realtmp) not in line and "cut short" in line, line
+    if child == "writes-nothing":
+        assert [n for n in failed if "wrote files" in n], failed  # blind = red
+        assert "prove nothing" in line, line
+    else:
+        assert failed == [] and info["homeRel"] == [str(rel)], (failed, info)
+        assert "control wrote fresh home/" in line, line
 
 
 def test_smoke_control_that_sees_no_file_fails(smoke):
@@ -577,14 +646,14 @@ def test_smoke_control_that_sees_no_file_fails(smoke):
     assert line.startswith("telemetry: ") and "prove nothing" in line and '"' not in line, line
 
 
-def test_smoke_control_removes_the_folders_it_made_above_a_listed_place_even_after_a_cut_short_walk(smoke, monkeypatch):
+def test_smoke_control_after_cut_short_walks_counts_the_listed_places_and_removes_nothing(smoke, monkeypatch):
     st, rh, _ = smoke
     monkeypatch.setattr(st, "CONTROL_WALK_BUDGET_S", 0)  # the widened look gives up at once
     dev = rh / ".cache" / "Microsoft" / "DeveloperTools" / ".onnxruntime"
     info, failed = _control(st, _writes(dev / "deviceid"))
     assert failed == [] and not info["walk"]["complete"], (failed, info["walk"])
-    assert str(dev / "deviceid") in info["realPlaces"]
-    assert not (rh / ".cache").exists(), sorted(str(p) for p in rh.rglob("*"))
+    assert str(dev / "deviceid") in info["realPlaces"]  # a listed place is listed in full, not walked
+    assert (dev / "deviceid").exists(), sorted(str(p) for p in rh.rglob("*"))
 
 
 def test_smoke_program_and_control_environments_do_not_inherit_the_build_s_switch(tmp_path, monkeypatch):

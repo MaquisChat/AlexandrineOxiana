@@ -306,7 +306,10 @@ the switch in a folder of its own (so that a cold disk does not count against th
 load must leave no file in its folder and make no request, else the run fails, so it also shows the
 switch at work in the build's own Python. The run fails when the control is not in
 time, when the listed places changed before it (something else writes there; nothing of it is
-removed), or when it saw no file or could not load onnxruntime. The smoke test does not poll the
+removed), or when it saw no file or could not load onnxruntime. On a system where the library does not
+obey HOME or TMPDIR, the control leaves the library's small files there: the run reports them (a line
+starting `telemetry control left outside its own folders:`) and never deletes them, because `deviceid`
+is shared with other programs. The smoke test does not poll the
 program's sockets: the files are the fingerprint of the library's reporting having started, so once the
 control has shown that the library writes them on a system when its reporting is on, "no such file with
 the switch" proves that the reporting never started there. The network checks are the second line and,
