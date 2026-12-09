@@ -98,6 +98,15 @@ def frame(out, body: dict) -> None:
     out.flush()
 
 
+def send_frame_or_end(out, body: dict) -> None:
+    """`frame`, for the `accepted` and `refused` frames: when the reader of standard output is gone, the process ends
+    with exit code 70 (no traceback)."""
+    try:
+        frame(out, body)
+    except OSError:
+        os._exit(EXIT_PARENT_GONE)
+
+
 class OneJobContext(JobContext):
     """The job context of a one-job process: progress becomes frames; there is no child process and no workdir.
 
@@ -236,7 +245,7 @@ def main() -> int:
             os._exit(EXIT_PARENT_GONE)  # the parent died before the request
         input_, output, params, parent = parse_request(line)
     except Refused as e:
-        frame(frames, {"event": "refused", "error": {"code": "INVALID_REQUEST", "message": str(e)}})
+        send_frame_or_end(frames, {"event": "refused", "error": {"code": "INVALID_REQUEST", "message": str(e)}})
         return EXIT_REFUSED
     if sys.platform.startswith("linux") and os.getppid() != parent:
         os._exit(EXIT_PARENT_GONE)  # the parent died before PR_SET_PDEATHSIG was set
@@ -246,7 +255,7 @@ def main() -> int:
     level = os.environ.get("AO_WORKER_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(level=level if isinstance(logging.getLevelName(level), int) else "INFO", stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    frame(frames, {"event": "accepted", "pid": os.getpid()})
+    send_frame_or_end(frames, {"event": "accepted", "pid": os.getpid()})
     # 7. The job.
     from . import transcribe
 

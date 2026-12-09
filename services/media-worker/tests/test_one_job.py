@@ -94,7 +94,7 @@ class Helper:
     """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
 
     def __init__(self, tmp_path: Path, prelude: str = "", env: dict | None = None, as_module: bool = False,
-                 preexec_fn=None, close_input_when=None, pause_reading_when=None):
+                 preexec_fn=None, close_input_when=None, pause_reading_when=None, read_output: bool = True):
         self.tmp = tmp_path
         self._close_when = close_input_when  # a predicate on a frame: standard input is closed the moment one is read
         self._close_lock = threading.Lock()
@@ -123,8 +123,9 @@ class Helper:
                                   stderr=subprocess.PIPE, preexec_fn=preexec_fn)
         self._err = bytearray()
         self._out = bytearray()
-        self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True),
-                         threading.Thread(target=self._read_frames, daemon=True)]
+        self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True)]
+        if read_output:  # else the test reads (or closes) `p.stdout` itself
+            self._threads.append(threading.Thread(target=self._read_frames, daemon=True))
         for t in self._threads:
             t.start()
 
@@ -541,6 +542,21 @@ def test_the_last_frame_is_marked_whole_only_after_its_flush(monkeypatch):
         if one_job._THE_END.locked():
             one_job._THE_END.release()
     assert seen == [("write", False), ("flush", False), ("exit 0", True)]
+
+
+@pytest.mark.parametrize("case", ["accepted", "refused"])
+def test_standard_output_closed_before_the_first_frame_exits_70(tmp_path, helpers, case):
+    """The reader of standard output is gone before the `accepted` frame (or a `refused` one) can be written: exit 70
+    (the reader went away), no traceback, and the job is not run."""
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)}, read_output=False)
+    h.p.stdout.close()  # no thread of this test reads it: the pipe's read end is closed for real
+    h.send(_line(_request(tmp_path)) if case == "accepted" else b"not json\n")
+    rc = h.wait(30)
+    assert rc == 70, h.stderr[-800:]
+    assert "Traceback" not in h.stderr
+    assert WORDS not in h.stderr
+    assert not mark.exists()
 
 
 def test_one_job_refuses_children(tmp_path, monkeypatch):
