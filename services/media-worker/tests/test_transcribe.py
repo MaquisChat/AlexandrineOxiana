@@ -223,3 +223,113 @@ def test_silence_yields_no_unflagged_segments(worker, tmp_path, tiny_on_disk):
 def test_rejects_unknown_model(worker, tmp_path):
     status, body = worker.request("POST", "/jobs", {"type": "audio.transcribe", "input": str(tmp_path / "a.wav"), "output": str(tmp_path), "params": {"model": "huge"}})
     assert status == 400
+
+
+# ---------- FR-875: an incomplete model folder is refused before the speech library sees it ----------
+# With `tokenizer.json` missing, the speech library would ask its hub for one; any file of the model's install that
+# is missing fails the job with the existing "incomplete or damaged" failure, and the loader is never called.
+
+
+def _incomplete(name: str) -> str:
+    return f"the {name} model on disk is incomplete or damaged; install it again from the Optional tools screen"
+
+
+def _plant_model(models, name: str):
+    """A model folder as the install writes it (every file of the model's pinned list, refs/main)."""
+    from ao_worker import toolpins
+
+    rev, files = toolpins.MODEL_PINS[name]
+    repo = models / toolpins.model_folder(name)
+    snap = repo / "snapshots" / rev
+    snap.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(rev)
+    for f, _, _ in files:
+        (snap / f).write_bytes(b"planted model file")
+    return snap
+
+
+class _LoaderSpy:
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append(args)
+        return ("loaded", args[0])
+
+
+@pytest.fixture
+def loader(tmp_path, monkeypatch):
+    """AO_MODELS_DIR in tmp_path, no model kept in memory, and the speech library's loader replaced by a spy."""
+    import faster_whisper
+
+    from ao_worker import transcribe
+
+    monkeypatch.setenv("AO_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    spy = _LoaderSpy()
+    monkeypatch.setattr(faster_whisper, "WhisperModel", spy)
+    return spy
+
+
+@pytest.mark.parametrize("name", ["tiny", "small", "medium", "large-v3"])
+def test_complete_model_folder_is_loaded_as_today(tmp_path, loader, name):
+    from pathlib import Path
+
+    from ao_worker import transcribe
+
+    snap = _plant_model(tmp_path / "models", name)
+    assert transcribe._load_model(name, "int8") == ("loaded", str(snap))
+    assert [Path(c[0]) for c in loader.calls] == [snap]
+
+
+MISSING = [
+    ("tiny", "tokenizer.json"), ("tiny", "vocabulary.txt"), ("tiny", "config.json"), ("tiny", "model.bin"),
+    ("small", "tokenizer.json"), ("medium", "vocabulary.txt"),
+    # large-v3's list is longer: these two files are its own
+    ("large-v3", "preprocessor_config.json"), ("large-v3", "vocabulary.json"), ("large-v3", "tokenizer.json"),
+]
+
+
+@pytest.mark.parametrize("how", ["removed", "a folder", "a dangling link"])
+@pytest.mark.parametrize(("name", "missing"), MISSING)
+def test_incomplete_model_folder_is_refused_and_never_loaded(tmp_path, loader, caplog, name, missing, how):
+    import logging
+
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    caplog.set_level(logging.INFO, logger="ao_worker.transcribe")
+    snap = _plant_model(tmp_path / "models", name)
+    (snap / missing).unlink()
+    if how == "a folder":
+        (snap / missing).mkdir()
+    elif how == "a dangling link":
+        (snap / missing).symlink_to(tmp_path / "nowhere")
+    err = None
+    try:
+        transcribe._load_model(name, "int8")
+    except JobError as e:
+        err = e
+    assert loader.calls == [], f"the speech library's loader was called on a folder without {missing} ({how})"
+    assert err is not None, f"a folder without {missing} ({how}) was not refused"
+    assert (err.code, err.message, err.tool) == ("MODEL_UNAVAILABLE", _incomplete(name), f"speech-{name}")
+    logged = [r.getMessage() for r in caplog.records if r.name == "ao_worker.transcribe"]
+    assert any(missing in m for m in logged), f"no log line names {missing}: {logged}"
+    assert not any(str(tmp_path) in m for m in logged), f"a log line holds a path: {logged}"
+
+
+def test_model_path_refuses_a_folder_without_tokenizer_json(tmp_path, loader):
+    """The check is model_path's own (every caller gets it, not only the loader)."""
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    snap = _plant_model(tmp_path / "models", "tiny")
+    (snap / "tokenizer.json").unlink()
+    err = None
+    try:
+        transcribe.model_path("tiny")
+    except JobError as e:
+        err = e
+    assert err is not None, "model_path returned a folder without tokenizer.json"
+    assert (err.code, err.message) == ("MODEL_UNAVAILABLE", _incomplete("tiny"))

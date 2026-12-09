@@ -48,6 +48,10 @@ CONTROL_MESSAGE = ("onnxruntime no longer writes its telemetry files without the
 VERSION_MESSAGE = ("onnxruntime's version changed: read its Privacy.md, run tests/test_no_telemetry.py and the smoke "
                    "test's telemetry checks on a Mac build, then update this number.")
 PINNED = "1.32.0"
+# The files of the tiny speech model's install (ao_worker/toolpins.py, MODEL_PINS["tiny"]), written by hand so that this
+# process does not import ao_worker (which would set the switches here). Should that list grow, the U2 jobs fail with
+# MODEL_UNAVAILABLE.
+TINY_FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
 
 # The voice filter built the way ao_worker/transcribe.py builds it (speech_regions -> get_speech_timestamps ->
 # get_vad_model -> onnxruntime.InferenceSession), on one second of silence.
@@ -285,7 +289,8 @@ def test_u2_one_job_with_the_real_voice_filter_writes_no_file(tmp_path, listener
     models = tmp_path / "models"
     snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
     snap.mkdir(parents=True)
-    (snap / "model.bin").write_bytes(b"fake")
+    for f in TINY_FILES:  # every file the install writes (FR-875: the job checks them all)
+        (snap / f).write_bytes(b"fake")
     (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir()
     (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
     src = tmp_path / "job" / "in.wav"
@@ -328,7 +333,8 @@ def test_u2_long_lived_worker_with_the_real_voice_filter_writes_no_file(tmp_path
     models = tmp_path / "models"
     snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
     snap.mkdir(parents=True)
-    (snap / "model.bin").write_bytes(b"fake")
+    for f in TINY_FILES:  # every file the install writes (FR-875: the job checks them all)
+        (snap / f).write_bytes(b"fake")
     (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir()
     (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
     src = tmp_path / "job" / "in.wav"

@@ -508,7 +508,8 @@ describe("FR-828 point 4: the job process launcher", () => {
       const models = join(scratch, "models", "models--Systran--faster-whisper-tiny");
       await mkdir(join(models, "snapshots", "rev1"), { recursive: true });
       await mkdir(join(models, "refs"), { recursive: true });
-      await writeFile(join(models, "snapshots", "rev1", "model.bin"), "fake");
+      // every file of the tiny model's install (FR-875: the job checks them all; ao_worker/toolpins.py)
+      for (const f of ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]) await writeFile(join(models, "snapshots", "rev1", f), "fake");
       await writeFile(join(models, "refs", "main"), "rev1");
       await writeFile(join(control, "hold-speech"), "");
       const script = join(scratch, "parent.ts");

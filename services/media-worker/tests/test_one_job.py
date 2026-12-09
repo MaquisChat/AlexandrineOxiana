@@ -18,6 +18,7 @@ import pytest
 
 from ao_worker import jobs
 from ao_worker.jobs import Job, JobCancelled, JobContext, JobError, JobManager
+from ao_worker.toolpins import MODEL_PINS
 
 WORKER = Path(__file__).resolve().parents[1]
 FAKE_SPEECH = WORKER.parents[1] / "packages" / "library" / "tests" / "fixtures" / "fake-speech"
@@ -109,7 +110,8 @@ class Helper:
         models = tmp_path / "models"
         snap = models / "models--Systran--faster-whisper-tiny" / "snapshots" / "rev1"
         snap.mkdir(parents=True, exist_ok=True)
-        (snap / "model.bin").write_bytes(b"fake")
+        for f, _, _ in MODEL_PINS["tiny"][1]:  # every file the install writes (FR-875: the job checks them all)
+            (snap / f).write_bytes(b"fake")
         (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir(exist_ok=True)
         (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
         base = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AO_", "PYTHON"))}
