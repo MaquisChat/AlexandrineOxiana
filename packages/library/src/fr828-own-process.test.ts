@@ -42,6 +42,7 @@ import { destroyRaw } from "./retention.js";
 import { heldTemp } from "./tmp-registry.js";
 import { transcriptionJob } from "./transcription-jobs.js";
 import {
+  EXIT_AFTER_LAST_FRAME_MS,
   JobEndedByDestructionError,
   JobInterruptedError,
   LOCK_CANCEL_BOUND_MS,
@@ -100,6 +101,19 @@ function standinLauncher(mode: string, onLog?: (line: string) => void): JobProce
       const p = real.start(request, opts);
       procs.push(p);
       started.push(p);
+      return p;
+    },
+  };
+}
+
+/** The stand-in program's launcher, in `modes[n]` for its n-th process (the last mode for any later one). */
+function sequenceLauncher(modes: string[]): JobProcessLauncher & { procs: JobProcess[] } {
+  const procs: JobProcess[] = [];
+  return {
+    procs,
+    start(request, opts) {
+      const p = standinLauncher(modes[Math.min(procs.length, modes.length - 1)]!).start(request, opts);
+      procs.push(p);
       return p;
     },
   };
@@ -602,6 +616,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
   afterEach(async () => {
     jobProcessSeams.beforeSpawn = undefined;
     jobProcessSeams.afterSpawn = undefined;
+    jobProcessSeams.exitAfterLastFrameMs = undefined;
     runSeams.beforeEnd = undefined;
     shredSeams.failFor = undefined;
     publishSeams.afterFile = undefined;
@@ -901,7 +916,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     expect(await plainFiles()).toEqual([]);
   });
 
-  for (const mode of ["done-exit-1", "done-twice", "not-json", "no-result", "bad-texts"]) {
+  for (const mode of ["done-exit-1", "done-exit-70", "done-signal", "done-twice", "not-json", "no-result", "bad-texts"]) {
     it(`K14: a result is used only after a clean exit with exactly one done frame (${mode}): FAILED, nothing stored`, async () => {
       const { p, input } = await encrypted();
       const launcher = standinLauncher(mode);
@@ -965,6 +980,27 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
       expect(await slotFree()).toBe(true);
     });
   }
+
+  it("B: a process that sends its last frame and does not exit is killed after EXIT_AFTER_LAST_FRAME_MS: FAILED, nothing stored, the slot free; the next transcription runs", async () => {
+    expect(EXIT_AFTER_LAST_FRAME_MS).toBe(10_000);
+    jobProcessSeams.exitAfterLastFrameMs = 300; // the test's own bound (the product's is ten seconds)
+    const { p, input } = await plain();
+    const launcher = sequenceLauncher(["done-hang", "ok"]);
+    const { c } = newClient(launcher);
+    const job = tjob(input, false);
+    const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(job.finished).toEqual([]);
+    expect(await walk(dirname(job.output))).toEqual([]);
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "FAILED" });
+    expect(await plainFiles([OUT_MARK])).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    const next = await within(c.submit(p.id, tjob(input, false)), 5_000);
+    expect((next as JobResult).files).toHaveLength(2);
+    expect(launcher.procs).toHaveLength(2);
+  });
 
   it("K15: a process ended by someone else fails, it is not left pending; a later resumePending runs nothing", async () => {
     const { p, input } = await plain();

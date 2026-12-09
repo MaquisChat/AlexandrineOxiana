@@ -267,6 +267,11 @@ export interface WorkerClientOptions {
 const OWN_PROCESS: ReadonlySet<WorkerJobType> = new Set(["audio.transcribe"]);
 /** FR-828 point 4: after a job process's exit, how long its last frames may take to be read before they are given up. */
 const FRAMES_AFTER_EXIT_MS = 1_000;
+/**
+ * FR-828 point 4: after a job process's last frame (`done`, `failed` or `refused`), how long it may take to exit before
+ * the engine kills it (generous: a slow but healthy end is never cut; a helper that hangs there would hold the one slot).
+ */
+export const EXIT_AFTER_LAST_FRAME_MS = 10_000;
 
 /** Resolves once every one of `ps` has settled, or at `untilMs` (Date.now() time), whichever comes first. Never rejects. */
 function allUntil(ps: Array<Promise<unknown>>, untilMs: number): Promise<void> {
@@ -1092,6 +1097,7 @@ export class WorkerClient {
     let armBound: (() => void) | undefined;
     let boundTimer: ReturnType<typeof setTimeout> | undefined;
     let boundWon = false;
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       if (jobProcessSeams.beforeSpawn && process.env.NODE_ENV === "test") await jobProcessSeams.beforeSpawn();
       // ONE synchronous step from here to the registration: no lock can come between the check and `ownRef.proc` (B14).
@@ -1132,6 +1138,13 @@ export class WorkerClient {
       let failure: unknown;
       let last = -1;
       let recording: Promise<void> = Promise.resolve();
+      // After its last frame the process must exit within EXIT_AFTER_LAST_FRAME_MS, else it is killed (its outcome then
+      // follows the rules below: a `done` counts only with exit code 0).
+      const lastFrame = () => {
+        if (exitTimer !== undefined) return;
+        const seam = process.env.NODE_ENV === "test" ? jobProcessSeams.exitAfterLastFrameMs : undefined;
+        exitTimer = setTimeout(() => proc.kill(), seam ?? EXIT_AFTER_LAST_FRAME_MS);
+      };
       const reading = (async () => {
         for (;;) {
           const e = await proc.next();
@@ -1171,9 +1184,11 @@ export class WorkerClient {
           } else if (e.event === "done" && accepted) {
             finals++;
             result = e.result;
+            lastFrame();
           } else if (e.event === "failed" || e.event === "refused") {
             finals++;
             error = e.error;
+            lastFrame();
           } else {
             malformed = true;
           }
@@ -1199,6 +1214,7 @@ export class WorkerClient {
       throw new WorkerJobError("FAILED", "the job failed");
     } finally {
       clearTimeout(boundTimer);
+      clearTimeout(exitTimer);
       if (armBound) lockStop?.removeEventListener("abort", armBound);
       if (onCancel) job.signal?.removeEventListener("abort", onCancel);
       // One transcription at a time, always: a process the bound left alive keeps the slot until its exit (exit tail).

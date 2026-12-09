@@ -93,6 +93,20 @@ async function run() {
       frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });
       return process.exit(1);
+    case "done-exit-70":
+      frame({ event: "accepted", pid: process.pid });
+      frame({ event: "done", result: result() });
+      return await new Promise(() => process.stdout.write("", () => process.exit(70)));
+    case "done-signal":
+      // Its done frame written, it dies by a signal (not an exit code).
+      frame({ event: "accepted", pid: process.pid });
+      frame({ event: "done", result: result() });
+      return await new Promise(() => process.stdout.write("", () => process.kill(process.pid, "SIGKILL")));
+    case "done-hang":
+      // Its done frame written, it never exits by itself (only a kill ends it).
+      frame({ event: "accepted", pid: process.pid });
+      frame({ event: "done", result: result() });
+      return await new Promise(() => {});
     case "done-twice":
       frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });

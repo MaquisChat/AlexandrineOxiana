@@ -257,5 +257,8 @@ export function acquireSlot(stop: AbortSignal): Promise<() => void> {
   });
 }
 
-/** Test seams (NODE_ENV "test"): awaited just before the last check and the start, and just after the start. */
-export const jobProcessSeams: { beforeSpawn?: () => Promise<void>; afterSpawn?: () => Promise<void> } = {};
+/**
+ * Test seams (NODE_ENV "test"): awaited just before the last check and the start, and just after the start;
+ * `exitAfterLastFrameMs` replaces EXIT_AFTER_LAST_FRAME_MS (worker-client.ts).
+ */
+export const jobProcessSeams: { beforeSpawn?: () => Promise<void>; afterSpawn?: () => Promise<void>; exitAfterLastFrameMs?: number } = {};
