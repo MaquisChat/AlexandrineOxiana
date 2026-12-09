@@ -81,6 +81,7 @@ import math
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -135,7 +136,8 @@ class Results:
 
 
 class Sentinel:
-    """A local HTTP proxy that refuses everything (403) and records what was asked for. No record is ever thrown
+    """A local HTTP proxy that records every request it receives (any method, a garbled line, a TLS hello) and then
+    refuses it (403, or the server's own 400 or 501). No record is ever thrown
     away (FR-872): `take()` returns the records since the last take, and `unexpected()` gives every record of the
     sentinel's whole life (no request is expected)."""
 
@@ -146,9 +148,26 @@ class Sentinel:
         outer = self
 
         class H(BaseHTTPRequestHandler):
-            def _refuse(self) -> None:
+            timeout = 2  # a request without a line end (a TLS hello) is recorded, then dropped after this
+
+            def handle(self) -> None:
+                # Every request is recorded before it is refused, whatever its method or form: its first line, looked
+                # at without taking it ("METHOD target" when it reads as one, else the raw bytes).
+                try:
+                    head = self.connection.recv(512, socket.MSG_PEEK)
+                except OSError:
+                    head = b""
+                first = head.split(b"\n", 1)[0].rstrip(b"\r")
+                words = first.split()
+                if len(words) >= 2 and all(33 <= b < 127 for b in words[0] + words[1]):
+                    record = f"{words[0].decode()} {words[1].decode()}"
+                else:
+                    record = f"unparsed {first[:120]!r}" if first else "(connection, no bytes)"
                 with outer.lock:
-                    outer.log.append((time.monotonic(), f"{self.command} {self.path}"))
+                    outer.log.append((time.monotonic(), record))
+                super().handle()
+
+            def _refuse(self) -> None:
                 self.send_response(403, "blocked by smoke test")
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
@@ -497,8 +516,12 @@ def control_checks(res: Results, info: dict) -> None:
     res.revealed = {"home": list(info["homeRel"]), "tmp": list(info["tmpRel"]), "real": list(info["realPlaces"])}
 
 
+TELEMETRY_LINE_PLACES = 6  # the `telemetry:` line names at most this many places, then says how many more
+
+
 def telemetry_line(t: dict) -> str:
-    """The `telemetry:` summary line (the CI run summaries repeat it; it holds no double quote)."""
+    """The `telemetry:` summary line (the CI run summaries repeat it; it holds no double quote): one line, at most
+    TELEMETRY_LINE_PLACES places of the control (each proven, `telemetry_control`), then how many more."""
     files, quiet, control, watched = t.get("files"), t.get("quiet"), t.get("control"), t.get("watchedS")
     part1 = "files n/a" if files is None else ("no file" if not files else f"FILES FOUND ({len(set(files))})")
     span = f"{TELEMETRY_QUIET_S} s" if watched is None else f"{watched} s watched (at least {TELEMETRY_QUIET_S})"
@@ -524,7 +547,9 @@ def telemetry_line(t: dict) -> str:
     places = sorted({str(Path(p).parent) if Path(p).name in ("deviceid", "onnxruntime.db") else p
                      for p in control.get("places", []) if Path(p).name in TELEMETRY_FILE_NAMES})
     if control.get("lineInTime") and places:
-        notes.append(f"control wrote {', '.join(places)} (lived {control.get('livedMs')} ms)")
+        named = ", ".join(places[:TELEMETRY_LINE_PLACES])
+        more = len(places) - TELEMETRY_LINE_PLACES
+        notes.append(f"control wrote {named}{f' and {more} more' if more > 0 else ''} (lived {control.get('livedMs')} ms)")
     else:
         notes.append("the control saw NO FILE: the file checks prove nothing on this system")
     return f"telemetry: {part1}, {part2}; " + "; ".join(notes)
@@ -1252,6 +1277,11 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
             sentinel.close()
 
 
+def quiet_ok(quiet: list[str], alive: bool, watched: int) -> bool:
+    """Run 2's quiet span: no request, the worker alive, and at least TELEMETRY_QUIET_S seconds really watched."""
+    return not quiet and alive and watched >= TELEMETRY_QUIET_S
+
+
 def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, have_model: bool) -> None:
     print("run 2: ffmpeg, ffprobe and tesseract in the tools folder; tiny model on disk", flush=True)
     sentinel = Sentinel()
@@ -1328,7 +1358,7 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             watched = int(time.monotonic() - first_transcription)
             alive_now = w.proc.poll() is None
             res.info.setdefault("telemetry", {}).update(quiet=quiet, watchedS=watched)
-            ok = not quiet and alive_now and watched >= TELEMETRY_QUIET_S
+            ok = quiet_ok(quiet, alive_now, watched)
             res.check(name, ok, f"watched {watched} s since its first transcription was submitted, worker alive"
                       if ok else {"requests": quiet, "workerAlive": alive_now, "watchedS": watched})
 
@@ -1341,6 +1371,29 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             check_telemetry_files(res, "run 2", root / "home", root / "tmp")
         finally:
             sentinel.close()
+
+
+def run_self_check(res: Results, exe: Path, telemetry: dict) -> subprocess.CompletedProcess:
+    """`exe --self-check`: it imports onnxruntime and builds the voice-filter model, so it gets a fresh HOME and TMPDIR,
+    looked at after, and every proxy variable at a sentinel watched for its whole life."""
+    sc_root = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-selfcheck-"))
+    sc_sentinel = Sentinel()
+    try:
+        for d in ("home", "tmp"):
+            (sc_root / d).mkdir()
+        sc_env = {"PATH": os.devnull, "HOME": str(sc_root / "home"), "TMPDIR": str(sc_root / "tmp"),
+                  "NO_PROXY": "", "no_proxy": ""}
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            sc_env[k] = sc_sentinel.url
+        r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True, env=sc_env, timeout=120)
+        check_telemetry_files(res, "self-check", sc_root / "home", sc_root / "tmp")
+        net = sc_sentinel.unexpected()
+        telemetry.setdefault("unexpected", []).extend(net)
+        res.check("self-check: no network request during its whole life", not net, net or None)
+    finally:
+        sc_sentinel.close()
+        shutil.rmtree(sc_root, ignore_errors=True)
+    return r
 
 
 def main() -> int:
@@ -1373,26 +1426,8 @@ def main() -> int:
         telemetry["control"] = control
         control_checks(res, control)
     real_extra = [Path(f) for f in res.revealed["real"]]
-    program_listing = real_listing(real_extra)  # after the control's own clean-up, before the program first runs
-    # The self-check imports onnxruntime and builds the voice-filter model: a fresh HOME and TMPDIR, looked at after,
-    # and every proxy variable at a sentinel watched for its whole life.
-    sc_root = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-selfcheck-"))
-    sc_sentinel = Sentinel()
-    try:
-        for d in ("home", "tmp"):
-            (sc_root / d).mkdir()
-        sc_env = {"PATH": os.devnull, "HOME": str(sc_root / "home"), "TMPDIR": str(sc_root / "tmp"),
-                  "NO_PROXY": "", "no_proxy": ""}
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            sc_env[k] = sc_sentinel.url
-        r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True, env=sc_env, timeout=120)
-        check_telemetry_files(res, "self-check", sc_root / "home", sc_root / "tmp")
-        net = sc_sentinel.unexpected()
-        telemetry.setdefault("unexpected", []).extend(net)
-        res.check("self-check: no network request during its whole life", not net, net or None)
-    finally:
-        sc_sentinel.close()
-        shutil.rmtree(sc_root, ignore_errors=True)
+    program_listing = real_listing(real_extra)  # after the control, before the program first runs
+    r = run_self_check(res, exe, telemetry)
     try:
         sc = json.loads(r.stdout)
     except ValueError:

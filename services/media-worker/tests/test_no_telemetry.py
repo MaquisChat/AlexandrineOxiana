@@ -332,7 +332,21 @@ def _bounded_child(body: str, env: dict, cwd: Path) -> tuple[str, float]:
     return (lines[0].strip() if lines else ""), time.monotonic() - t0
 
 
+U3_WARM_UP = """
+import signal
+if hasattr(signal, "setitimer"):
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    signal.setitimer(signal.ITIMER_REAL, 8)
+import onnxruntime
+"""
+
+
 def test_u3_control_onnxruntime_alone_writes_its_files(tmp_path, listener):
+    # First a load WITH the switch, in folders of its own and bounded (as the smoke test's control does), so that a
+    # cold disk does not count against the control's bound.
+    warm = Fresh(tmp_path / "warm")
+    _run([sys.executable, "-c", U3_WARM_UP], warm.env(listener.url, "1"), timeout=30)
     fresh = Fresh(tmp_path)
     env = fresh.env(listener.url, None)
     assert VAR not in env
@@ -623,7 +637,7 @@ def test_smoke_control_removes_nothing_its_child_left_outside_its_own_folders_an
     assert keep.read_text() == "x"
     # Reported: in the control's check detail and in one line of its own.
     detail = next(c["detail"] for c in res.checks if "wrote files" in c["name"])
-    assert {str(p) for p in wrote} <= set(detail["leftOutsideOwnFolders"]), detail
+    assert {str(p) for p in wrote} <= set((detail or {}).get("leftOutsideOwnFolders", [])), detail
     lines = [x for x in capsys.readouterr().out.splitlines()
              if x.startswith("telemetry control left outside its own folders:")]
     assert len(lines) == 1 and all(str(p) in lines[0] for p in wrote), lines
@@ -692,6 +706,123 @@ def test_smoke_control_after_cut_short_walks_counts_the_listed_places_and_remove
     assert failed == [] and not info["walk"]["complete"], (failed, info["walk"])
     assert str(dev / "deviceid") in info["realPlaces"]  # a listed place is listed in full, not walked
     assert (dev / "deviceid").exists(), sorted(str(p) for p in rh.rglob("*"))
+
+
+def _control_info(**over) -> dict:
+    """A control's result as `telemetry_control` gives it: in time, wrote into its fresh HOME, nothing else."""
+    info = {"inTime": True, "livedMs": 200, "lineInTime": True, "changedBeforeControl": [], "lookedAt": [],
+            "homeRel": [".cache/Microsoft/DeveloperTools/.onnxruntime/deviceid"], "tmpRel": [], "realPlaces": [],
+            "places": ["fresh home/.cache/Microsoft/DeveloperTools/.onnxruntime/deviceid"], "leftOutside": [],
+            "requests": [], "walk": {"complete": True, "firstComplete": True, "unreadable": []},
+            "warmUp": {"ended": "exit 0", "ms": 150, "files": [], "requests": []}}
+    info.update(over)
+    return info
+
+
+@pytest.mark.parametrize("warm", [{"files": ["home/.cache/Microsoft/DeveloperTools/.onnxruntime/deviceid"]},
+                                  {"requests": ["CONNECT fr872.invalid:443"]}], ids=["a-file", "a-request"])
+def test_smoke_control_fails_when_its_first_load_with_the_switch_wrote_or_asked(warm):
+    # Ruling T, s8: the warm-up's check.
+    st = _smoke_module()
+    good = st.Results(set())
+    st.control_checks(good, _control_info())
+    assert good.failed == [], good.failed
+    res = st.Results(set())
+    st.control_checks(res, _control_info(warmUp={"ended": "exit 0", "ms": 150, "files": [], "requests": [], **warm}))
+    assert res.failed == ["telemetry control: the first load WITH the switch wrote no file and made no request"], \
+        res.failed
+
+
+def test_smoke_program_check_looks_where_the_control_wrote(tmp_path):
+    # Ruling T, s6: a file at a place the control revealed, which the look by name does not reach (behind a link).
+    st = _smoke_module()
+    home, tmp, elsewhere = tmp_path / "home", tmp_path / "tmp", tmp_path / "elsewhere"
+    for d in (home, tmp, elsewhere):
+        d.mkdir()
+    rel = Path(".cache") / "Microsoft" / "DeveloperTools" / ".onnxruntime" / "deviceid"
+    (elsewhere / rel.relative_to(".cache")).parent.mkdir(parents=True)
+    (elsewhere / rel.relative_to(".cache")).write_text("x")
+    (home / ".cache").symlink_to(elsewhere, target_is_directory=True)
+    assert st.telemetry_files(home, tmp) == []  # the look by name alone does not see it
+    res = st.Results(set())
+    res.revealed = {"home": [str(rel)], "tmp": [], "real": []}
+    st.check_telemetry_files(res, "program", home, tmp)
+    assert [n for n in res.failed if n.startswith("program: none of")], res.checks
+    assert str(home / rel) in res.info["telemetry"]["files"]
+
+
+SELF_CHECK_STAND_IN = """
+import json, sys, urllib.request
+try:  # through the proxy variables, as the library would send
+    urllib.request.urlopen("http://fr872.invalid/self-check", timeout=5)
+except Exception:  # the sentinel refuses it
+    pass
+print(json.dumps({"ok": True, "argv": sys.argv[1:]}))
+"""
+
+
+def test_smoke_self_check_is_watched_through_its_proxy_variables(tmp_path):
+    # Ruling T, s7 and s15: the self-check's proxy variables point at a sentinel, and a request fails the run.
+    st = _smoke_module()
+    script = tmp_path / "stand-in.py"
+    script.write_text(SELF_CHECK_STAND_IN)
+    exe = tmp_path / "ao-worker"
+    exe.write_text(f"#!/bin/sh\nexec {sys.executable} -I {script} \"$@\"\n")
+    exe.chmod(0o755)
+    res = st.Results(set())
+    telemetry: dict = {}
+    r = st.run_self_check(res, exe, telemetry)
+    assert json.loads(r.stdout)["argv"] == ["--self-check"], r.stdout
+    assert "self-check: no network request during its whole life" in res.failed, res.checks
+    assert telemetry["unexpected"] == ["GET http://fr872.invalid/self-check"], telemetry
+
+
+@pytest.mark.parametrize(("quiet", "alive", "watched", "ok"),
+                         [([], True, 25, True), ([], True, 24, False), ([], False, 30, False),
+                          (["CONNECT fr872.invalid:443"], True, 30, False)])
+def test_smoke_quiet_check_needs_the_whole_watched_span(quiet, alive, watched, ok):
+    # Ruling T, s10: fewer seconds watched than TELEMETRY_QUIET_S fail.
+    st = _smoke_module()
+    assert st.TELEMETRY_QUIET_S == 25
+    assert st.quiet_ok(quiet, alive, watched) is ok
+
+
+def test_smoke_sentinel_records_every_request_before_it_refuses_it():
+    # Ruling S: whatever the method or form of the request.
+    st = _smoke_module()
+    s = st.Sentinel()
+    port = int(s.url.rsplit(":", 1)[1])
+
+    def send(raw: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as c:
+            c.sendall(raw)
+            try:
+                return c.recv(200)
+            except OSError:
+                return b""
+
+    try:
+        answers = [send(b"PUT http://fr872.invalid/put HTTP/1.1\r\nHost: fr872.invalid\r\nContent-Length: 0\r\n\r\n"),
+                   send(b"OPTIONS http://fr872.invalid/ HTTP/1.1\r\n\r\n"),
+                   send(b"\x16\x03\x01 garbled line\r\n\r\n"),
+                   send(b"\x16\x03\x01\x00\x2a\x01\x00\x00\x26\x03\x03" + bytes(32))]  # a TLS hello, no line end
+        records = s.unexpected()
+    finally:
+        s.close()
+    assert all(not a or a.startswith(b"HTTP/1.") and not a.startswith(b"HTTP/1.0 2") for a in answers), answers
+    assert "PUT http://fr872.invalid/put" in records and "OPTIONS http://fr872.invalid/" in records, records
+    assert len(records) == 4 and all(r for r in records), records
+    assert any("garbled line" in r for r in records), records
+
+
+def test_smoke_telemetry_line_names_at_most_six_places():
+    # Ruling L: one line, at most six places, then how many more.
+    st = _smoke_module()
+    places = [f"real /t{i}/.ses" for i in range(9)]
+    line = st.telemetry_line({"files": [], "quiet": [], "watchedS": 30,
+                              "control": _control_info(places=places, realPlaces=[p[5:] for p in places])})
+    assert line.startswith("telemetry: ") and "\n" not in line and '"' not in line, line
+    assert sum(f"/t{i}/" in line for i in range(9)) == 6 and "and 3 more" in line, line
 
 
 def test_smoke_program_and_control_environments_do_not_inherit_the_build_s_switch(tmp_path, monkeypatch):
