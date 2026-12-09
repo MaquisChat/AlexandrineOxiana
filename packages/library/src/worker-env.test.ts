@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { withTelemetryOff } from "./job-process.js";
 import { startWorker, workerEnv } from "./worker-client.js";
 
 // FR-872's switch and FR-875/FR-876's three: onnxruntime sends no usage reports, the speech library's hub stays offline
@@ -11,6 +12,21 @@ const switchesIn = (env: Record<string, string>) => Object.entries(env).filter((
 const allOn = SWITCHES.map((k) => [k, "1"]).sort();
 const allOff = (): Record<string, string> =>
   Object.fromEntries(SWITCHES.flatMap((k) => [[k, "0"], [k.toLowerCase(), "0"], [k[0] + k.slice(1).toLowerCase(), "false"]]));
+
+describe("withTelemetryOff", () => {
+  it("FR-875/FR-876: returns the four switches at 1 in one spelling each, keeps every other name, and leaves its input as it was", () => {
+    const given = { ORT_DISABLE_TELEMETRY: "0", hf_hub_offline: "0", Hf_Hub_Disable_Telemetry: "false", DENO_NO_UPDATE_CHECK: "0", OTHER: "x" };
+    const copy = { ...given };
+    expect(withTelemetryOff(given)).toEqual({
+      OTHER: "x",
+      ORT_DISABLE_TELEMETRY: "1",
+      HF_HUB_OFFLINE: "1",
+      HF_HUB_DISABLE_TELEMETRY: "1",
+      DENO_NO_UPDATE_CHECK: "1",
+    });
+    expect(given).toEqual(copy);
+  });
+});
 
 describe("workerEnv", () => {
   it("never passes the passphrase or the worker token, but keeps other AO_ settings", () => {

@@ -391,3 +391,76 @@ def test_model_path_refuses_a_folder_without_tokenizer_json(tmp_path, loader):
         err = e
     assert err is not None, "model_path returned a folder without tokenizer.json"
     assert (err.code, err.message) == ("MODEL_UNAVAILABLE", _incomplete("tiny"))
+
+
+# ---------- FR-875 F1: any other failure of the speech library's loader is "could not be loaded" ----------
+# A tokenizer.json that is there but empty or not JSON passes the check above; the speech library then raises a plain
+# Exception, which must give the same readable failure as a damaged model.bin, not an INTERNAL one.
+
+COULD_NOT_LOAD_TINY = "the tiny model on disk could not be loaded; remove it and install it again from the Optional tools screen"
+
+
+@pytest.mark.parametrize(("raised", "code", "message"), [
+    (Exception("the tokenizer could not be read"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY),
+    (ValueError("float16 is not supported"), "INVALID_PARAMS", "compute type int8 is not supported on this device"),
+], ids=["plain-exception", "value-error-still-first"])
+def test_any_other_loader_failure_is_could_not_be_loaded(tmp_path, monkeypatch, raised, code, message):
+    import faster_whisper
+
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    def failing(*_a, **_k):
+        raise raised
+
+    monkeypatch.setattr(transcribe, "model_path", lambda name: str(tmp_path))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    monkeypatch.setattr(faster_whisper, "WhisperModel", failing)
+    err = None
+    try:
+        transcribe._load_model("tiny", "int8")
+    except Exception as e:  # noqa: BLE001 - whatever escapes is the answer under test
+        err = e
+    assert isinstance(err, JobError), f"{type(raised).__name__} from the loader was answered with {err!r}, not a JobError"
+    assert (err.code, err.message) == (code, message)
+    assert transcribe._model_cache == {}
+
+
+def _tiny_copy_with_tokenizer(tiny_path: str, dest, content: bytes) -> None:
+    """A copy of the models folder holding tiny, with the copy's tokenizer.json replaced by a plain file holding
+    `content`. The fixture's own folder is never written: the copy's link is removed, not written through."""
+    import shutil
+    from pathlib import Path
+
+    snapshot = Path(tiny_path)
+    cache = snapshot.parents[2]  # <cache>/models--Systran--faster-whisper-tiny/snapshots/<rev>
+    shutil.copytree(cache, dest, symlinks=True)
+    tok = dest / snapshot.relative_to(cache) / "tokenizer.json"
+    tok.unlink()
+    tok.write_bytes(content)
+
+
+@pytest.mark.parametrize("content", [b"", b"this is not json"], ids=["empty", "not-json"])
+def test_real_model_with_a_broken_tokenizer_is_could_not_be_loaded(worker_env, tmp_path, monkeypatch, tiny_on_disk,
+                                                                   content):
+    from conftest import NoNetwork
+
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    before = (os.path.realpath(os.path.join(tiny_on_disk, "tokenizer.json")),
+              os.path.getsize(os.path.join(tiny_on_disk, "tokenizer.json")))
+    _tiny_copy_with_tokenizer(tiny_on_disk, tmp_path / "models", content)
+    monkeypatch.setenv("AO_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    nn = NoNetwork(monkeypatch)
+    err = None
+    try:
+        transcribe._load_model("tiny", "int8")
+    except Exception as e:  # noqa: BLE001 - whatever escapes is the answer under test
+        err = e
+    assert isinstance(err, JobError), f"a tiny model with a broken tokenizer.json was answered with {err!r}, not a JobError"
+    assert (err.code, err.message) == ("MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY)
+    assert nn.attempts == []
+    assert (os.path.realpath(os.path.join(tiny_on_disk, "tokenizer.json")),
+            os.path.getsize(os.path.join(tiny_on_disk, "tokenizer.json"))) == before

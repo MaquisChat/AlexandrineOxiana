@@ -139,6 +139,8 @@ def _load_model(name: str, compute_type: str):
                 raise JobError("INVALID_PARAMS", f"compute type {compute_type} is not supported on this device") from e
             except (OSError, RuntimeError) as e:  # damaged or incomplete model files
                 raise JobError("MODEL_UNAVAILABLE", f"the {name} model on disk could not be loaded; {_REINSTALL}", type(e).__name__) from e
+            except Exception as e:  # e.g. an empty or broken tokenizer.json (FR-875): the same failure, not INTERNAL
+                raise JobError("MODEL_UNAVAILABLE", f"the {name} model on disk could not be loaded; {_REINSTALL}", type(e).__name__) from e
         return _model_cache[key]
 
 

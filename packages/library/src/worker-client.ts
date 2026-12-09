@@ -1877,7 +1877,7 @@ const WORKER_ENV_PREFIXES = ["LC_", "XDG_", "AO_"];
 const WORKER_ENV_DENY = new Set(["AO_WORKER_TOKEN", "AO_PASSPHRASE", "AO_SERVICE_TOKEN"]);
 
 /** The allowlisted subset of `env` passed to the worker (names compared case-insensitively), plus
- * ORT_DISABLE_TELEMETRY=1 (FR-872). */
+ * the four switches of `withTelemetryOff`, each set to 1 (FR-872, FR-875, FR-876). */
 export function workerEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
