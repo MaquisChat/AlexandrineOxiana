@@ -11,12 +11,21 @@
  * byte over that size is 0 (B21). Every descriptor and process a test makes is ended by the test; after each test the
  * registry of held copies is empty (checked loudly).
  */
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project } from "@ao/core";
+import { OPEN_GOV, makeKit, makeProject, type Kit } from "./export/test-kit.js";
+import { acquireSlot, resetSlotsForTest, type JobProcess, type JobProcessExit, type JobProcessLauncher, type OneJobEvent } from "./job-process.js";
 import { LOCK_HOLD_CAP_PER_FOLDER, LOCK_HOLD_CAP_TOTAL, entryCount, heldCount, holdRemoveAndOwn, lockOverwriteSeams, overwritesSettled, type LockOverwriteMeta } from "./lock-overwrites.js";
+import { ProjectLockedError } from "./repo/errors.js";
+import { encryptBytes } from "./repo/io.js";
+import { projectDataKey } from "./repo/repo.js";
+import { LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, type WorkerJob } from "./worker-client.js";
 
 let scratch: string;
 const opened: number[] = [];
@@ -34,10 +43,18 @@ function readAll(fd: number): Buffer {
   }
   return buf;
 }
-/** B21: zeros only, over a length above 0. */
+const ZERO_CHUNK = Buffer.alloc(1024 * 1024);
+/** B21: zeros only, over a length above 0 (read through the held descriptor in 1 MB pieces). */
 const zeros = (fd: number) => {
-  const b = readAll(fd);
-  return b.length > 0 && b.every((x) => x === 0);
+  const size = fstatSync(fd).size;
+  if (size === 0) return false;
+  const buf = Buffer.alloc(Math.min(size, ZERO_CHUNK.length));
+  for (let off = 0; off < size; ) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, size - off), off);
+    if (n === 0 || !buf.subarray(0, n).equals(ZERO_CHUNK.subarray(0, n))) return false;
+    off += n;
+  }
+  return true;
 };
 const readFd = (p: string) => {
   const fd = openSync(p, "r");
@@ -299,5 +316,479 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     if (linux) expect(inos.map((i) => fdsOn(i).length)).toEqual([1, 1, 1]); // only the test's own readers are left
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/\b1\b/);
+  });
+});
+
+// ---------- the engine: a lock of an encrypted project while its transcription runs in a (stand-in) process ----------
+
+const IN_MARK = "FR828P0-input-audio-Kq7Vb2";
+let kit: Kit;
+let files: string;
+let endpoint: { baseUrl: string; token: string };
+const cleanups: Array<() => Promise<void> | void> = [];
+/** What happened, in order, across the seams: "kill" (the stand-in launcher's record of a kill), then the test's own marks. */
+const events: string[] = [];
+
+/** The numbers of a log line: [deleted without an overwrite, overwrites that failed]. */
+const counted = (line: string) => {
+  const m = /deleted (\d+) .* and (\d+) overwrites/.exec(line);
+  return m ? [Number(m[1]), Number(m[2])] : line;
+};
+
+interface FakeProc extends JobProcess {
+  kills: number;
+  exit(e?: Partial<JobProcessExit>): void;
+}
+
+/**
+ * A launcher whose processes the test drives (as fr828-own-process.test.ts's): `exited` resolves `exitAfterKillMs` after a
+ * kill (never, when undefined: a process the kernel does not let go). Each kill is recorded in `events` ("kill").
+ */
+function fakeLauncher(opts: { exitAfterKillMs?: number } = {}) {
+  const procs: FakeProc[] = [];
+  let pid = 4_100_000;
+  const launcher: JobProcessLauncher & { procs: FakeProc[] } = {
+    procs,
+    start() {
+      const queue: Array<OneJobEvent | "eof"> = [];
+      const waiting: Array<(e: OneJobEvent | "eof") => void> = [];
+      const push = (e: OneJobEvent | "eof") => {
+        const w = waiting.shift();
+        if (w) w(e);
+        else queue.push(e);
+      };
+      let resolveExit!: (e: JobProcessExit) => void;
+      let gone = false;
+      const exited = new Promise<JobProcessExit>((r) => (resolveExit = r));
+      const proc: FakeProc = {
+        pid: ++pid,
+        kills: 0,
+        exited,
+        next: () => (queue.length ? Promise.resolve(queue.shift()!) : new Promise((r) => waiting.push(r))),
+        exit: (e = {}) => {
+          if (gone) return;
+          gone = true;
+          push("eof");
+          resolveExit({ code: null, signal: "SIGKILL", startFailed: false, ...e });
+        },
+        kill: () => {
+          proc.kills++;
+          events.push("kill");
+          if (opts.exitAfterKillMs !== undefined) setTimeout(() => proc.exit(), opts.exitAfterKillMs);
+        },
+      };
+      procs.push(proc);
+      return proc;
+    },
+  };
+  return launcher;
+}
+
+let projects = 0;
+/** An encrypted, unlocked project with one sealed recording (its plain text: IN_MARK, then `pad` bytes). */
+async function encrypted(pad = 0): Promise<{ p: Project; input: string }> {
+  const p = await makeProject(kit, OPEN_GOV, true, `E${++projects}`);
+  const { key, keyId } = projectDataKey(kit.repo, p.id)!;
+  const input = join(files, `${p.id}-interview.m4a.enc`);
+  await writeFile(input, await encryptBytes(key, keyId, `audio bytes ${IN_MARK}${"a".repeat(pad)}`));
+  return { p, input };
+}
+
+let outs = 0;
+const tjob = (input: string, isEncrypted = true, over: Partial<WorkerJob> = {}): WorkerJob => ({
+  type: "audio.transcribe",
+  input,
+  inputEncrypted: isEncrypted,
+  output: join(files, `out-${++outs}`, "transcript"),
+  params: {},
+  finish: async () => {},
+  ...over,
+});
+
+function newClient(launcher: JobProcessLauncher) {
+  const c = new WorkerClient({ repo: kit.repo, worker: endpoint, pollMs: 10, jobProcess: launcher });
+  c.setReoffer(() => {});
+  cleanups.push(() => c.close());
+  return c;
+}
+
+/** A run's outcome, never rejecting. */
+const track = <T>(p: Promise<T>) => ({ run: p.then((v) => v as T | unknown, (e: unknown) => e) });
+
+const workDirs = async () => (await readdir(join(kit.lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("worker-")).sort();
+
+async function walk(dir: string, base = ""): Promise<string[]> {
+  const out: string[] = [];
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const rel = base ? `${base}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...(await walk(join(dir, e.name), rel)));
+    else out.push(rel);
+  }
+  return out;
+}
+/** Every file a name under the library's folder reaches that holds the recording's bytes in the clear. */
+async function plainFiles(): Promise<string[]> {
+  const found: string[] = [];
+  for (const rel of await walk(kit.lib.root)) {
+    const raw = await readFile(join(kit.lib.root, rel)).catch(() => Buffer.alloc(0));
+    if (raw.includes(IN_MARK)) found.push(rel);
+  }
+  return found.sort();
+}
+
+/** An encrypted project's transcription running in a fake process: its work folder and the decrypted copy in it. */
+async function runningJob(opts: { exitAfterKillMs?: number; pad?: number } = { exitAfterKillMs: 0 }) {
+  const { p, input } = await encrypted(opts.pad ?? 0);
+  const launcher = fakeLauncher(opts);
+  cleanups.push(() => launcher.procs.forEach((x) => x.exit()));
+  const c = newClient(launcher);
+  const t = track(c.submit(p.id, tjob(input)));
+  await until(() => launcher.procs.length === 1);
+  const [name] = await workDirs();
+  const dir = join(kit.lib.root, ".tmp", name!);
+  const copy = join(dir, "in", readdirSync(join(dir, "in"))[0]!);
+  return { p, c, t, launcher, dir, copy };
+}
+
+/** Closes the test's own read descriptors now (so that a check of this process's descriptors sees only the engine's). */
+function closeReaders(fds: number[]): void {
+  for (const fd of fds) {
+    closeSync(fd);
+    opened.splice(opened.indexOf(fd), 1);
+  }
+}
+
+/** Whether the one transcription slot is free now (taken and given back at once when it is; never left taken). */
+async function slotFree(ms = 20): Promise<boolean> {
+  const ac = new AbortController();
+  let late = false;
+  const got = acquireSlot(ac.signal).then(
+    (r) => {
+      if (late) r();
+      return r;
+    },
+    () => undefined,
+  );
+  const r = await within(got, ms);
+  if (r === "late") {
+    late = true;
+    ac.abort(new Error("probe"));
+    return false;
+  }
+  r?.();
+  return r !== undefined;
+}
+
+describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's working copy after it answers", () => {
+  beforeEach(async () => {
+    events.length = 0;
+    kit = await makeKit("ao-fr828-p0-");
+    files = join(kit.lib.root, ".tmp", "test-files");
+    await mkdir(files, { recursive: true });
+    const server = createServer((req, res) => {
+      req.resume();
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "INTERNAL", message: "no" } }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    endpoint = { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "t" };
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          server.closeAllConnections();
+          server.close(() => r());
+        }),
+    );
+  });
+  afterEach(async () => {
+    for (const r of holds.splice(0)) r();
+    for (const c of cleanups.splice(0)) await c();
+    await kit.close();
+    // The one transcription slot is shared by every test: a test that leaves it taken fails here, loudly.
+    let free = await slotFree();
+    for (const end = Date.now() + 3_000; !free && Date.now() < end; free = await slotFree()) await new Promise((r) => setTimeout(r, 20));
+    if (!free) {
+      resetSlotsForTest();
+      throw new Error("the transcription slot was not free after the test (freed now for the tests after it)");
+    }
+  });
+
+  it("W1: a lock leaves no name and zeroes the decrypted copy after it answers", async () => {
+    const { p, t, dir, copy } = await runningJob();
+    expect(readAll(readFd(copy)).toString()).toContain(IN_MARK);
+    const held = readFd(copy);
+    const lock = kit.repo.lockProject(p.id);
+    // When lockProject has returned (synchronously): no name reaches the copy, an empty file holds the folder's place.
+    expect(existsSync(copy)).toBe(false);
+    expect(statSync(dir).isFile()).toBe(true);
+    expect(statSync(dir).size).toBe(0);
+    expect(heldCount()).toBe(1);
+    await lock;
+    expect(await plainFiles()).toEqual([]);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(zeros(held)).toBe(true);
+    expect(lines).toEqual([]);
+  });
+
+  it("W1b: inside lockProject the order is: the process killed, the files held (their names still there), the names removed", async () => {
+    const { p, t, copy } = await runningJob();
+    lockOverwriteSeams.onHold = () => void events.push(`hold, names there: ${existsSync(copy)}`);
+    void kit.repo.lockProject(p.id);
+    events.push(`returned, names there: ${existsSync(copy)}`);
+    expect(events).toEqual(["kill", "hold, names there: true", "returned, names there: false"]);
+    expect(heldCount()).toBe(1);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+  });
+
+  it("W1b (the hold fails): the names still go inside lockProject; nothing held; the copy counted as only deleted", async () => {
+    const { p, t, dir, copy } = await runningJob();
+    lockOverwriteSeams.onHold = () => {
+      throw new Error("a hold that fails");
+    };
+    void kit.repo.lockProject(p.id);
+    expect(existsSync(copy)).toBe(false);
+    expect(statSync(dir).isFile()).toBe(true);
+    expect(heldCount()).toBe(0);
+    expect(entryCount()).toBe(0);
+    expect(lines.map(counted)).toEqual([[1, 0]]);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+  });
+
+  it("W2: a file with a second name is never written (nor opened); an ordinary file beside it is zeroed", async () => {
+    const { p, t, dir, copy } = await runningJob();
+    const outside = join(kit.tmp, "person-own-name.m4a");
+    linkSync(copy, outside);
+    mkdirSync(join(dir, "out"), { recursive: true });
+    const other = join(dir, "out", "partial.txt");
+    writeFileSync(other, `words ${IN_MARK}`);
+    const heldOther = readFd(other);
+    void kit.repo.lockProject(p.id);
+    expect(existsSync(copy)).toBe(false);
+    expect(heldCount()).toBe(1); // the ordinary file only
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(readAll(readFd(outside)).toString()).toBe(`audio bytes ${IN_MARK}`);
+    expect(zeros(heldOther)).toBe(true);
+    expect(lines.map(counted)).toEqual([[1, 0]]);
+  });
+
+  it("W3: a link under the folder (to a folder, to a file) is not followed: the outside files are untouched; an ordinary file beside them is zeroed", async () => {
+    const { p, t, dir, copy } = await runningJob();
+    const thesis = join(kit.tmp, "thesis");
+    mkdirSync(thesis);
+    writeFileSync(join(thesis, "chapter.docx"), "THESIS-BYTES");
+    writeFileSync(join(kit.tmp, "notes.txt"), "NOTES-BYTES");
+    mkdirSync(join(dir, "out"), { recursive: true });
+    symlinkSync(thesis, join(dir, "out", "x"));
+    symlinkSync(join(kit.tmp, "notes.txt"), join(dir, "out", "y"));
+    const other = join(dir, "out", "partial.txt");
+    writeFileSync(other, `words ${IN_MARK}`);
+    const heldOther = readFd(other);
+    const heldCopy = readFd(copy);
+    void kit.repo.lockProject(p.id);
+    expect(heldCount()).toBe(2); // the copy and the ordinary file: nothing through a link
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(readAll(readFd(join(thesis, "chapter.docx"))).toString()).toBe("THESIS-BYTES");
+    expect(readAll(readFd(join(kit.tmp, "notes.txt"))).toString()).toBe("NOTES-BYTES");
+    expect(zeros(heldOther)).toBe(true);
+    expect(zeros(heldCopy)).toBe(true);
+  });
+
+  it("W4b: the zeroing starts at the bound, not inside the lock (a process that never exits)", async () => {
+    const { p, t, copy, launcher } = await runningJob({});
+    const held = readFd(copy);
+    const starts: number[] = [];
+    lockOverwriteSeams.beforeFill = async () => void starts.push(Date.now());
+    const t0 = Date.now();
+    void kit.repo.lockProject(p.id);
+    expect(await overwritesSettled(p.id, t0 + LOCK_CANCEL_BOUND_MS + 3_000)).toEqual({ pending: 0 });
+    expect(starts).toHaveLength(1);
+    expect(starts[0]! - t0).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 50);
+    expect(starts[0]! - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_500);
+    expect(zeros(held)).toBe(true);
+    launcher.procs[0]!.exit();
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+  });
+
+  it("W5: a large copy (256 MB) does not hold the lock, and its zeroing never blocks the service for 100 ms", async () => {
+    const { p, t, dir } = await runningJob();
+    const big = join(dir, "in", "decoded.wav");
+    await writeFile(big, Buffer.alloc(256 * 1024 * 1024, 7));
+    const held = readFd(big);
+    let maxGap = 0;
+    let last = 0;
+    let fillStart = 0;
+    let tick: NodeJS.Timeout | undefined;
+    lockOverwriteSeams.beforeFill = async () => {
+      if (tick) return;
+      last = fillStart = Date.now();
+      tick = setInterval(() => {
+        const now = Date.now();
+        maxGap = Math.max(maxGap, now - last);
+        last = now;
+      }, 1);
+    };
+    try {
+      const t0 = Date.now();
+      void kit.repo.lockProject(p.id);
+      const lockMs = Date.now() - t0;
+      expect(heldCount()).toBe(2);
+      expect(await t.run).toBeInstanceOf(ProjectLockedError);
+      expect(await overwritesSettled(p.id, Date.now() + 30_000)).toEqual({ pending: 0 });
+      const fillMs = Date.now() - fillStart;
+      expect(tick).toBeDefined();
+      expect(lockMs).toBeLessThan(100);
+      // Spread over many turns of the event loop: a zeroing written in one synchronous run is one pause nearly as long
+      // as the whole zeroing, whatever the machine's speed.
+      expect(maxGap * 3).toBeLessThan(fillMs);
+      expect(maxGap).toBeLessThan(100);
+      expect(zeros(held)).toBe(true);
+    } finally {
+      clearInterval(tick);
+    }
+  }, 60_000);
+
+  it("W9: the library's close starts the zeroing early, waits at most the bound, and the zeroing goes on after it", async () => {
+    const { p, t, c, copy } = await runningJob();
+    const held = readFd(copy);
+    const h = holdFills();
+    const lockAt = Date.now();
+    void kit.repo.lockProject(p.id);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await c.close();
+    const t0 = Date.now();
+    await kit.lib.close();
+    const took = Date.now() - t0;
+    expect(h.calls).toHaveLength(1); // started by the close
+    expect(h.calls[0]!.at - lockAt).toBeLessThan(LOCK_CANCEL_BOUND_MS - 500); // long before its own time
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 100); // the close waited for it ...
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 500); // ... at most the bound
+    expect(heldCount()).toBe(1); // not closed by the close
+    h.release();
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(zeros(held)).toBe(true);
+  });
+
+  it("W12: the cap (8 here): 20 small files in out/ and the larger decrypted copy: every name goes; exactly 8 zeroed, the copy among them; 13 only deleted, counted", async () => {
+    lockOverwriteSeams.capPerFolder = 8;
+    const { p, t, dir, copy } = await runningJob({ exitAfterKillMs: 0, pad: 4_000 });
+    mkdirSync(join(dir, "out"), { recursive: true });
+    const smalls = Array.from({ length: 20 }, (_, i) => {
+      const f = join(dir, "out", `page-${i}.txt`);
+      writeFileSync(f, `p${i} ${IN_MARK}`);
+      return f;
+    });
+    const heldCopy = readFd(copy);
+    const heldSmall = smalls.map(readFd);
+    void kit.repo.lockProject(p.id);
+    expect(statSync(dir).isFile()).toBe(true); // all 21 names gone
+    expect(heldCount()).toBe(8);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(zeros(heldCopy)).toBe(true);
+    expect(heldSmall.filter(zeros)).toHaveLength(7);
+    expect(heldSmall.filter((fd) => readAll(fd).toString().includes(IN_MARK))).toHaveLength(13); // the known bound
+    expect(lines.map(counted)).toEqual([[13, 0]]);
+  });
+
+  it.runIf(linux)("W13: no descriptor leaks: a zeroing that fails on the second file goes on; then no descriptor of this process points at the files; one failure counted", async () => {
+    const { p, t, dir, copy } = await runningJob();
+    mkdirSync(join(dir, "out"), { recursive: true });
+    const sized = [3_000, 2_000, 1_000].map((n, i) => {
+      const f = join(dir, "out", `f${i}`);
+      writeFileSync(f, Buffer.alloc(n, 0x41 + i));
+      return f;
+    });
+    const all = [...sized, copy]; // largest first: the copy (about 40 bytes) is last
+    const inos = all.map(inoOf);
+    const readers = all.map(readFd);
+    let n = 0;
+    let failedIno: bigint | undefined;
+    lockOverwriteSeams.beforeFill = async (fd) => {
+      if (++n === 2) {
+        failedIno = statSync(`/proc/self/fd/${fd}`, { bigint: true }).ino;
+        throw new Error("an I/O error");
+      }
+    };
+    void kit.repo.lockProject(p.id);
+    expect(heldCount()).toBe(4);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(heldCount()).toBe(0);
+    expect(inos.indexOf(failedIno!)).toBe(1);
+    expect(readers.map(zeros)).toEqual([true, false, true, true]); // the third and fourth still zeroed
+    expect(lines.map(counted)).toEqual([[0, 1]]);
+    closeReaders(readers);
+    expect(inos.flatMap(fdsOn)).toEqual([]);
+  });
+
+  it.runIf(linux)("W14: a held descriptor is not inherited: a child started during a held zeroing has none on the held file", async () => {
+    const { p, t, copy } = await runningJob();
+    const ino = inoOf(copy);
+    const h = holdFills();
+    void kit.repo.lockProject(p.id);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await until(() => h.calls.length === 1, LOCK_CANCEL_BOUND_MS + 3_000).catch(() => {});
+    expect(h.calls).toHaveLength(1);
+    expect(fdsOn(ino)).toHaveLength(1); // the engine's own: this probe sees a nameless held file
+    const r = spawnSync(
+      process.execPath,
+      ["-e", `const fs=require("fs");const o=[];for(const n of fs.readdirSync("/proc/self/fd")){try{o.push(String(fs.statSync("/proc/self/fd/"+n,{bigint:true}).ino))}catch{}}console.log(JSON.stringify(o))`],
+      { encoding: "utf8" },
+    );
+    const childInos = JSON.parse(r.stdout) as string[];
+    expect(childInos.length).toBeGreaterThanOrEqual(3);
+    expect(childInos).not.toContain(String(ino));
+    h.release();
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+  });
+
+  it("W15: a plain project's job is never held: its whole life, ended by the person's cancel, opens nothing and registers nothing", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Plain");
+    const input = join(files, "plain.m4a");
+    await writeFile(input, `audio bytes ${IN_MARK}`);
+    const holdsSeen: string[] = [];
+    lockOverwriteSeams.onHold = (path) => void holdsSeen.push(path);
+    const launcher = fakeLauncher({ exitAfterKillMs: 0 });
+    cleanups.push(() => launcher.procs.forEach((x) => x.exit()));
+    const c = newClient(launcher);
+    const ac = new AbortController();
+    const t = track(c.submit(p.id, tjob(input, false, { signal: ac.signal })));
+    await until(() => launcher.procs.length === 1);
+    ac.abort();
+    expect(await within(t.run, 5_000)).toBeInstanceOf(WorkerJobError);
+    expect(holdsSeen).toEqual([]);
+    expect(entryCount()).toBe(0);
+    expect(heldCount()).toBe(0);
+    expect(await overwritesSettled(p.id, Date.now() + 100)).toEqual({ pending: 0 });
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("W16: on Windows the lock removes the folder as before and holds nothing", async () => {
+    const { p, t, dir, copy } = await runningJob();
+    const held = readFd(copy);
+    const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...real, value: "win32" });
+    try {
+      void kit.repo.lockProject(p.id);
+    } finally {
+      Object.defineProperty(process, "platform", real);
+    }
+    expect(existsSync(copy)).toBe(false);
+    expect(statSync(dir).isFile()).toBe(true);
+    expect(heldCount()).toBe(0);
+    expect(entryCount()).toBe(0);
+    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    await new Promise((r) => setTimeout(r, LOCK_CANCEL_BOUND_MS + 300));
+    expect(readAll(held).toString()).toContain(IN_MARK); // only deleted, as before
   });
 });

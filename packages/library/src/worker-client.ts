@@ -50,6 +50,8 @@ import {
 } from "./job-journal.js";
 import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
+import { holdRemoveAndOwn } from "./lock-overwrites.js";
+import { onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes } from "./repo/io.js";
@@ -311,6 +313,9 @@ const TERMINAL = new Set(["done", "failed", "cancelled"]);
  */
 export const LOCK_CANCEL_BOUND_MS = 2_000;
 
+/** FR-828 Part 0: the libraries whose close already drains the lock's held copies. */
+const overwritesDrained = new WeakSet<Library>();
+
 /**
  * FR-825 (R852 2): how often the background "tail" of a job its project's lock cut, whose worker had not said within
  * LOCK_CANCEL_BOUND_MS that the job stopped, asks the worker how the job stands (until it says it ended).
@@ -390,6 +395,13 @@ export class WorkerClient {
   private readonly runs = new Set<{ projectId: string; settled: Promise<void> }>();
   /** FR-828 point 4: places a lock holds for a job process that had not exited by the bound (freed at its exit). */
   private readonly exitTails = new Set<Promise<void>>();
+  /** FR-828 Part 0: one close drain of the lock's held copies per library (lock-overwrites.ts). */
+  private readonly watchClose = (drain: () => Promise<void>): void => {
+    const lib = repoLibrary(this.repo);
+    if (overwritesDrained.has(lib)) return;
+    overwritesDrained.add(lib);
+    onClose(lib, { drain, holdsTurn: () => false });
+  };
 
   /**
    * FR-828 point 4: resolves once every job process of the project has exited and been reaped, or at `untilMs` (a
@@ -788,7 +800,8 @@ export class WorkerClient {
       cut.at = Date.now();
       cut.by = "lock";
       ownRef.proc?.kill(); // FR-828 point 4: SIGKILL is sent before lockProject returns, before the folder's name goes
-      holdPlace(tmp);
+      // FR-828 Part 0 (R882): its files are opened, then the names go (as before), then they are zeroed at the bound.
+      holdRemoveAndOwn(tmp, () => holdPlace(tmp), { root, projectId, at: cut.at, boundMs: LOCK_CANCEL_BOUND_MS, watchClose: this.watchClose });
     };
     // FR-834 (ruling 4): a destruction of the input moves the work folder aside at once (the destruction overwrites and
     // removes it) and holds its place with an empty file, as the lock does.
