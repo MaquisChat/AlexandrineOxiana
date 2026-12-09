@@ -2,8 +2,10 @@
 
 The app's engine starts this process for each transcription and ends it with SIGKILL when it must stop at once (a
 project locked, a cancel, a destruction, the library's close); the long-lived worker (`python -m ao_worker`) keeps the
-other jobs. Nothing needs to be cleaned up at a kill: the process writes nothing when the request asks for
-`returnText`, and its memory goes back to the system with it.
+other jobs. Nothing needs to be cleaned up at a kill: the process itself writes no file of the job when the request
+asks for `returnText`, and its memory goes back to the system with it. (A library the voice filter uses, onnxruntime,
+keeps a device id and a small database file in the user's cache folder and a session file in the temp folder; they
+hold no word, path or name.)
 
 The line protocol (each line one JSON object, ASCII only):
 
@@ -12,12 +14,14 @@ The line protocol (each line one JSON object, ASCII only):
   checked exactly as the worker's `POST /jobs` checks a job. Standard input then stays open: it is the process's
   LIFE LINE. Its end (the engine closed it, crashed or was killed) ends the process at once with exit code 70,
   whatever it is doing; so does an end before a whole request line arrived.
-- Standard output: frames. `{"event":"accepted"}`, then `{"event":"progress","value":v}` once per whole percent, then
-  exactly one of `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
-  then exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to standard
-  input afterwards; when standard input ends before it is whole, the exit code is 70 and no whole last frame
-  follows (a half one may). A request that cannot be run gets ONE `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}`
-  and exit 2. Anything a library prints goes to standard error, never between the frames.
+- Standard output: frames. `{"event":"accepted","pid":<this process's own id>}` (the engine compares it with the
+  process it started: a launcher that ran the helper in a child process would show), then
+  `{"event":"progress","value":v}` once per whole percent, then exactly one of
+  `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`, then exit 0.
+  Once that last frame is written whole and flushed, the exit code is 0 whatever happens to standard input
+  afterwards; when standard input ends before it is whole, the exit code is 70 and no whole last frame follows (a
+  half one may). A request that cannot be run gets ONE
+  `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}` and exit 2. Anything a library prints goes to standard error, never between the frames.
 - Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
 
 It refuses to run with an access token in its environment (it needs none), it sets no core files (a core file would
@@ -214,7 +218,7 @@ def main() -> int:
     level = os.environ.get("AO_WORKER_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(level=level if isinstance(logging.getLevelName(level), int) else "INFO", stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    frame(frames, {"event": "accepted"})
+    frame(frames, {"event": "accepted", "pid": os.getpid()})
     # 7. The job.
     from . import transcribe
 

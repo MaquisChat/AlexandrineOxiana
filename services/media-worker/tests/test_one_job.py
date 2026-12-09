@@ -231,7 +231,9 @@ def test_one_job_answers_accepted_progress_and_done_with_texts(tmp_path, helpers
     assert h.finish() == 0, h.stderr
     frames = h.frames()
     events = [f["event"] for f in frames]
-    assert events[0] == "accepted"
+    # The helper names its own process id: the engine (and the smoke test) compare it with the one they started,
+    # so a launcher that ran the helper in a child process would show.
+    assert frames[0] == {"event": "accepted", "pid": h.p.pid}
     assert events[-1] == "done" and events.count("done") == 1
     assert set(events) == {"accepted", "progress", "done"}
     values = [f["value"] for f in frames if f["event"] == "progress"]
@@ -732,7 +734,7 @@ def test_the_fake_speech_script_runs_one_job(tmp_path, helpers):
             p.kill()
             p.wait()
     frames = [json.loads(line) for line in out.decode("ascii").splitlines()]
-    assert frames[0] == {"event": "accepted"} and frames[-1]["event"] == "done"
+    assert frames[0] == {"event": "accepted", "pid": p.pid} and frames[-1]["event"] == "done"
     assert sorted(frames[-1]["result"]["texts"]) == ["segments.json", "transcript.vtt"]
 
 

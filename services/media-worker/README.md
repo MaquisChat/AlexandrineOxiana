@@ -74,16 +74,22 @@ project is locked. Nothing in the app starts it yet. Its line protocol, one JSON
   the **life line**. Its end, or an end before a whole line arrived, ends the process at once with exit
   code 70. On Linux the process also dies with its parent (`PR_SET_PDEATHSIG`) and exits 70 if `parent`
   is not its parent any more.
-- **Standard output:** `{"event":"accepted"}`, `{"event":"progress","value":v}` once per whole percent, then
-  exactly one `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`,
-  and exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to
+- **Standard output:** `{"event":"accepted","pid":<its own process id>}` (the engine and the smoke test
+  compare it with the process they started, so a launcher that ran the helper in a child would show),
+  `{"event":"progress","value":v}` once per whole percent, then exactly one
+  `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`, and
+  exit 0. Once that last frame is written whole and flushed, the exit code is 0 whatever happens to
   standard input afterwards; when standard input ends before it is whole, the exit code is 70 and no whole
-  last frame follows (a half one may). A request it will not run gets one `{"event":"refused","error":{"code":"INVALID_REQUEST",
-  "message"}}` and exit 2 (also when `AO_WORKER_TOKEN` is in its environment: it takes no token).
-  Anything a library prints goes to standard error, never between the frames.
+  last frame follows (a half one may). A request it will not run gets one
+  `{"event":"refused","error":{"code":"INVALID_REQUEST","message"}}` and exit 2 (also when
+  `AO_WORKER_TOKEN` is in its environment: it takes no token). Anything a library prints goes to standard
+  error, never between the frames.
 - **Standard error:** logs, with codes and counts only.
 
-It sets no core files (on Linux it is also not dumpable: `PR_SET_DUMPABLE` 0), starts no child process and has no scratch folder; with `returnText` it writes nothing.
+It sets no core files (on Linux it is also not dumpable: `PR_SET_DUMPABLE` 0), starts no child process and
+has no scratch folder. With `returnText` the helper itself writes no file of the job. A library the voice
+filter uses (onnxruntime) keeps a device id and a small database file in the user's cache folder and a
+session file in the temp folder, with no word, path or name in them.
 
 ## API
 
@@ -225,7 +231,8 @@ applied, not blank), the video proxy probed and fully decoded with the supplied 
 (MP4, H.264/AAC, 240 lines, the input's duration), a three-page OCR, and a transcript containing
 at least two of "curiosity", "beside", "moment" with a timed segment. SIGTERM must leave no
 process behind. Beside that worker, `ao-worker --one-job` must transcribe the clip (`accepted`, progress,
-one `done`), end within 2 s of a SIGKILL (at 1, 3 and 6 s into a clip of ten minutes made from the clip
+one `done`), name in `accepted` the pid that was started (in every check, on every system: a launcher that
+runs the helper in a child process fails), end within 2 s of a SIGKILL (at 1, 3 and 6 s into a clip of ten minutes made from the clip
 repeated), be gone within 3 s of its parent's SIGKILL, and leave the worker answering `/health`; one
 line starting `one-job:` gives the numbers, and the CI run summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
 requests: none may be made while starting, answering `/health`, or transcribing with the model on

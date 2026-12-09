@@ -23,8 +23,9 @@ is checked as the engine will use it, a second copy of the program beside the wo
 model gives `accepted`, progress and one `done` with the texts, exit 0; (b) a clip of more than ten minutes made here
 from the clip repeated, killed with SIGKILL 1, 3 and 6 s after the start, ends within 2 s each time; (c) started from
 a small parent process that is then SIGKILLed, it is gone within 3 s (its life line; on Linux also
-PR_SET_PDEATHSIG); (d) the worker still answers /health after every kill. One line starting `one-job:` gives the
-numbers (the CI run summaries show it).
+PR_SET_PDEATHSIG); (d) the worker still answers /health after every kill. In (a), (b) and (c), on every system, the
+pid in the helper's `accepted` frame must be the pid of the process that was started (a launcher that ran the helper
+in a child process would fail here). One line starting `one-job:` gives the numbers (the CI run summaries show it).
 
 Network: every proxy variable points at a local "sentinel" that refuses (HTTP 403) and records
 each request. Nothing may be requested while starting and answering /health, nor while
@@ -296,6 +297,11 @@ class OneJob:
     def ended(self) -> bool:
         return any(e in ("done", "failed", "refused") for e in self.events())
 
+    def named_pid(self) -> int | None:
+        """The process id the helper named in its `accepted` frame (None before that frame)."""
+        with self.cond:
+            return next((f.get("pid") for _, f in self.frames if f.get("event") == "accepted"), None)
+
     def kill_timed(self) -> float | None:
         """SIGKILL; the seconds until waitpid returned, or None when it had not after 10 s."""
         t = time.monotonic()
@@ -357,10 +363,12 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
     print("run 2, --one-job: one transcription in a process of its own, beside the worker", flush=True)
     nums: dict = {}
     names = {
-        "a": "one-job (a): the clip with the tiny model: accepted, progress, one done with the texts, exit 0, nothing written",
+        "a": "one-job (a): the clip with the tiny model: accepted (naming the pid started), progress, one done with the "
+             "texts, exit 0, nothing written",
         "b": f"one-job (b): a clip of {LONG_CLIP_MIN_S // 60}+ minutes SIGKILLed at {', '.join(map(str, ONE_JOB_KILL_AT_S))} s "
-             f"while recognising ends within {ONE_JOB_KILL_BOUND_S:g} s each time",
-        "c": f"one-job (c): its parent SIGKILLed, the helper is gone within {ONE_JOB_ORPHAN_BOUND_S:g} s",
+             f"while recognising ends within {ONE_JOB_KILL_BOUND_S:g} s each time (each helper names the pid started)",
+        "c": f"one-job (c): its parent SIGKILLed, the helper (naming the pid its parent started) is gone within "
+             f"{ONE_JOB_ORPHAN_BOUND_S:g} s",
     }
     if not SPEECH_CLIP.exists() or not have_model:
         for n in names.values():
@@ -412,11 +420,12 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
     except (ValueError, AttributeError):
         heard = ""
     found = [x for x in CLIP_WORDS if x in heard]
-    ok = (rc == 0 and events[:1] == ["accepted"] and "progress" in events and events.count("done") == 1
+    named = oj.named_pid()  # a launcher that ran the helper in a child process would name another pid
+    ok = (rc == 0 and events[:1] == ["accepted"] and named == oj.proc.pid and "progress" in events and events.count("done") == 1
           and events[-1] == "done" and not oj.malformed and (result.get("meta") or {}).get("model") == "tiny"
           and sorted(texts) == ["segments.json", "transcript.vtt"] and len(found) >= 2 and not (d / "a").exists())
     res.check(names["a"], ok, {"exit": rc, "events": sorted(set(events)), "frames": len(events), "wordsFound": found,
-                               "malformed": oj.malformed[:3], **({} if ok else {"stderr": oj.stderr[-5:]})})
+                               "pidStarted": oj.proc.pid, "pidNamed": named, "malformed": oj.malformed[:3], **({} if ok else {"stderr": oj.stderr[-5:]})})
     net = sentinel.take()
     res.check("one-job (a): no network request while transcribing with the model on disk", not net, net or None)
     # The model's load in a fresh process: from the progress frame sent before it (0.02) to the one after (0.05).
@@ -433,8 +442,10 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
     seconds = make_long_clip(SPEECH_CLIP, long_clip, LONG_CLIP_MIN_S)
     res.info["oneJobLongClipSec"] = round(seconds, 1)
     kills: list[float | None] = []
+    started_pids: list[int] = []
     running_at_kill: list[bool] = []
     phase_at_kill: list[str] = []  # where the helper was: starting, accepted, or its last progress value
+    pid_named: list[int | None] = []  # the pid in each helper's `accepted` frame (None: killed before it)
     for at in ONE_JOB_KILL_AT_S:
         oj = OneJob(argv, jenv, root, request(long_clip, f"b{at}"))
         try:
@@ -444,14 +455,19 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
                 last = oj.frames[-1][1] if oj.frames else {}
             phase_at_kill.append(str(last.get("value", last.get("event", "starting"))))
             kills.append(oj.kill_timed())
+            pid_named.append(oj.named_pid())
+            started_pids.append(oj.proc.pid)
         finally:
             oj.stop(5)
         answering.append(health())
-    ok = all(running_at_kill) and all(k is not None and k <= ONE_JOB_KILL_BOUND_S for k in kills)
+    same_pid = [n is None or n == s for n, s in zip(pid_named, started_pids)]
+    ok = (all(running_at_kill) and all(same_pid) and any(n is not None for n in pid_named)
+          and all(k is not None and k <= ONE_JOB_KILL_BOUND_S for k in kills))
     if all(k is not None for k in kills):
         nums["killMax"] = max(kills)
     res.check(names["b"], ok, {"killToExitMs": [None if k is None else round(k * 1000) for k in kills],
                                "stillRunningAtKill": running_at_kill, "phaseAtKill": phase_at_kill,
+                               "pidStarted": started_pids, "pidNamed": pid_named,
                                "clipSec": round(seconds, 1)})
 
     # (c): the parent SIGKILLed while the helper recognises.
@@ -472,8 +488,10 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
                     break
                 time.sleep(0.01)
         nums["orphan"] = gone
-        res.check(names["c"], gone is not None and gone <= ONE_JOB_ORPHAN_BOUND_S,
+        named = parent.named_pid()  # the helper's `accepted` frame comes on the parent's standard output
+        res.check(names["c"], gone is not None and gone <= ONE_JOB_ORPHAN_BOUND_S and named == child_pid,
                   {"recognising": started, "goneMs": None if gone is None else round(gone * 1000),
+                   "pidStarted": child_pid, "pidNamed": named,
                    **({} if started else {"events": parent.events(), "stderr": parent.stderr[-5:]})})
     finally:
         if parent.proc.poll() is None:
