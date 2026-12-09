@@ -118,7 +118,7 @@ def parse_request(line: bytes) -> tuple[str, str, dict, int]:
 
     try:
         body = json.loads(line)
-    except ValueError:
+    except Exception:  # noqa: BLE001 - any reason (ValueError, RecursionError for a line nested too deeply, ...)
         raise Refused("the request must be one JSON object on one line") from None
     if not isinstance(body, dict):
         raise Refused("the request must be one JSON object on one line")

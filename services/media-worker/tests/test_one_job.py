@@ -521,6 +521,33 @@ def test_a_request_that_is_not_one_json_object_is_refused(tmp_path, helpers, lin
     assert _refused(h)["code"] == "INVALID_REQUEST"
 
 
+NOT_ONE_OBJECT = "the request must be one JSON object on one line"
+
+
+def _deep(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize("case", ["deep nesting", "deep nesting in params"])
+def test_a_request_that_cannot_be_parsed_for_any_reason_is_refused(tmp_path, helpers, case):
+    """json raises RecursionError, not ValueError, for a line nested too deeply (well under 1 MiB): still ONE
+    `refused` frame with exit 2, no traceback, and nothing of the request in the message."""
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)})
+    if case == "deep nesting":
+        line = (_deep(200_000) + "\n").encode()
+    else:
+        body = json.dumps(_request(tmp_path, params={"model": "tiny", "x": "@@"}))
+        line = (body.replace('"@@"', _deep(200_000)) + "\n").encode()
+    assert len(line) < 1 << 20
+    h.send(line)
+    assert h.finish() == 2, h.stderr
+    assert _refused(h) == {"code": "INVALID_REQUEST", "message": NOT_ONE_OBJECT}
+    assert "Traceback" not in h.stderr
+    assert WORDS not in h.stdout.decode("ascii") + h.stderr
+    assert not mark.exists()
+
+
 @pytest.mark.parametrize("parent", [None, "1", True, 0, -5], ids=["missing", "text", "bool", "zero", "negative"])
 def test_the_parent_must_be_a_process_id(tmp_path, helpers, parent):
     body = _request(tmp_path)
