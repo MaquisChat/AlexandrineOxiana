@@ -75,6 +75,11 @@ interface RunningJob extends JobInputRef {
 export interface Ends {
   /** The project's lock stop (an encrypted project's; a plain project's never aborts): at its abort the folder is removed at once. */
   lockStop?: AbortSignal;
+  /**
+   * FR-828 Part 0 (M-2): the project's lock stop as it is now (a lock drops the project's stop and an unlock makes a new
+   * one, so `lockStop`, captured at the destruction's start, can be a stale, aborted one).
+   */
+  lockStopNow?: () => AbortSignal | undefined;
   /** The library's close has begun. */
   closed: () => boolean;
   /** Registers the drain the library's close runs (once per library; later calls do nothing). */
@@ -285,14 +290,17 @@ const noop = () => {};
 
 /**
  * Where a folder is recorded as set aside: when the destruction's project has a lock stop, the lock takes the folder
- * (`asideAtLock`). Armed once, whichever of `setAside` and `ended` comes first. A stop already aborted arms nothing (its
- * lock came before the cut): the destruction overwrites the folder as before, and a failure goes to the owner, which
- * ends at once through `endAtLock`. Never throws.
+ * (`asideAtLock`). Armed once, whichever of `setAside` and `ended` comes first, on the project's CURRENT stop
+ * (`lockStopNow`; the stop captured at the destruction's start only when there is none): a lock and an unlock since the
+ * start leave the captured stop aborted and the next lock aborts a new one (M-2, pinned by its test). A current stop
+ * that is aborted (the project is locked, or its lock is pending, right now) arms nothing: the destruction overwrites the
+ * folder as before, and a failure goes to the owner, which ends at once through `endAtLock`. Never throws.
  */
 function watchAside(j: RunningJob): void {
   try {
     if (j.offAside !== undefined || j.aside === undefined) return;
-    const stop = j.ended?.ends?.lockStop;
+    const ends = j.ended?.ends;
+    const stop = ends?.lockStopNow?.() ?? ends?.lockStop;
     if (!stop || stop.aborted) return;
     const onLock = () => asideAtLock(j);
     stop.addEventListener("abort", onLock, { once: true });
@@ -420,7 +428,10 @@ function sameId(now: FileId | undefined, id: FileId): boolean {
   return now !== undefined && now.ino === id.ino && (process.platform === "win32" || now.dev === id.dev);
 }
 
-/** The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). */
+/**
+ * The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). The owner keeps the
+ * stop captured at the destruction's start: a stale, aborted one makes it end at once through `endAtLock`, which is safe.
+ */
 function leaveAside(e: LeftAside): void {
   // A folder in place is moved to a set-aside name at once if it can be now (a crash then leaves a name the sweep overwrites).
   if (e.inPlace) moveOut(e);

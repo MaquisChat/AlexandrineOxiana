@@ -382,6 +382,14 @@ function ownerEnds(repo: Repo, projectId: string): Ends {
   }
   return {
     ...(lockStop ? { lockStop } : {}),
+    // FR-828 Part 0 (M-2): the project's lock stop as it is at each call (a lock and an unlock make a new one).
+    lockStopNow: () => {
+      try {
+        return repo.lockStopOf(projectId);
+      } catch {
+        return undefined;
+      }
+    },
     closed: () => isClosed(lib),
     watchClose: (drain) => {
       if (ownerDrained.has(lib)) return;

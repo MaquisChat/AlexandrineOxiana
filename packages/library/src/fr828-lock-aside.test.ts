@@ -1274,3 +1274,31 @@ describe("FR-868 (M-1): no removal reads or removes through a link put at the pa
     expect(unhandled).toEqual([]);
   });
 });
+
+describe("FR-828 Part 0 (M-2): the lock's listener is armed on the project's CURRENT stop", () => {
+  it("the destruction begins; the project is locked and unlocked (its stop is now a new one); a job enters, is cut and set aside; the project is locked again: when lockProject returns no name under .tmp reaches the plain words, and the held descriptor then reads zeros", async () => {
+    const p = await encryptedProject();
+    const first = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt"]);
+    const fd = readFd(join(place, "a.txt"));
+    // As retention.ts's ownerEnds: the stop captured at the start, and the stop as it is now.
+    const d = beginDestruction(kit.lib.root, p.id, { ...endsFor(first), lockStopNow: () => kit.repo.lockStopOf(p.id) });
+    await kit.repo.lockProject(p.id);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect(first.aborted).toBe(true);
+    expect(kit.repo.lockStopOf(p.id)).not.toBe(first);
+    const h = job(p.id, place, input);
+    coverPlan(d, [{ sourceId: "s1", assetId: id, path: `in-${id}.mp3` }]);
+    await endJobsOn(d, 50);
+    expect(setAsideNames(id)).toHaveLength(1);
+    await kit.repo.lockProject(p.id);
+    const plainAtLock = plainUnderTmpSync();
+    expect(plainAtLock).toEqual([]);
+    h.leave();
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(zeros(fd)).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+});
