@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ARM64_CONSTRAINTS, SMOKE_ABSENCES, applyConstraints, defaultConstraints, installRequirements, isCompletePinSet, manifestArgs, parseArgs, parseConstraints, smokeExtraArgs, targetTriple, venvStamp } from "../apps/desktop/scripts/build-sidecars.mjs";
+import { ARM64_CONSTRAINTS, SMOKE_ABSENCES, applyConstraints, childEnv, defaultConstraints, installRequirements, isCompletePinSet, manifestArgs, parseArgs, parseConstraints, smokeExtraArgs, smokeSteps, targetTriple, venvStamp } from "../apps/desktop/scripts/build-sidecars.mjs";
 
 test("target triples follow Tauri's sidecar names", () => {
   assert.equal(targetTriple("darwin", "arm64"), "aarch64-apple-darwin");
@@ -45,6 +45,37 @@ test("--telemetry-control reaches the smoke test; a plain run does not pass it; 
     for (const r of runs) assert.match(r, /--telemetry-control/, `${wf}: ${r}`);
     assert.match(text, /grep -ho 'telemetry: \[\^"\]\*' apps\/desktop\/sidecars\/\*\.smoke\.json/, `${wf}: no telemetry: line in the run summary`);
   }
+});
+
+test("main() runs the smoke test with the options that follow from ours, --telemetry-control included (FR-872)", () => {
+  const steps = (argv) => smokeSteps({ py: "/v/bin/python", bundle: "/b", exe: "/b/ao-worker", triple: "x86_64-unknown-linux-gnu", opts: parseArgs(argv) });
+  const [manifest, smoke] = steps(["--skip-build", "--smoke", "--telemetry-control"]);
+  assert.equal(manifest[0], "/v/bin/python");
+  assert.ok(manifest[1].includes("--check") && manifest[1].some((a) => a.endsWith("manifest.py")));
+  assert.equal(smoke[0], "/v/bin/python");
+  assert.ok(smoke[1].some((a) => a.endsWith("smoke_test.py")) && smoke[1].includes("--worker") && smoke[1].includes("/b/ao-worker"));
+  assert.deepEqual(smoke[1].slice(-1), ["--telemetry-control"]);
+  assert.ok(!steps(["--smoke"])[1][1].includes("--telemetry-control"));
+  assert.deepEqual(steps(["--smoke", "--no-model-download", "--allow-missing", "dng"])[1][1].slice(-3), ["--no-model-download", "--allow-missing", "dng"]);
+  // main() runs exactly these steps.
+  const src = readFileSync(new URL("../apps/desktop/scripts/build-sidecars.mjs", import.meta.url), "utf8");
+  const body = /\nfunction main\(\) \{([\s\S]*?)\n\}\n/.exec(src)[1];
+  assert.match(body, /for \(const \[exe, args\] of smokeSteps\(\{ py, bundle, exe: worker, triple, opts \}\)\) run\(exe, args\);/);
+  assert.doesNotMatch(body, /smoke_test\.py/);
+});
+
+test("every program the build starts runs with ORT_DISABLE_TELEMETRY=1, whatever came from outside (FR-872)", () => {
+  const env = childEnv({ PATH: "/bin", HOME: "/h", ORT_DISABLE_TELEMETRY: "0", ort_disable_telemetry: "0", Ort_Disable_Telemetry: "false" });
+  assert.deepEqual(Object.entries(env).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY"), [["ORT_DISABLE_TELEMETRY", "1"]]);
+  assert.equal(env.PATH, "/bin");
+  assert.equal(env.HOME, "/h");
+  assert.equal(childEnv({}).ORT_DISABLE_TELEMETRY, "1");
+  assert.equal(childEnv().ORT_DISABLE_TELEMETRY, "1"); // the build's own environment by default
+  // Every spawnSync in the build script passes that environment (pip, PyInstaller, the manifest, the smoke test).
+  const src = readFileSync(new URL("../apps/desktop/scripts/build-sidecars.mjs", import.meta.url), "utf8");
+  const calls = src.split("\n").filter((line) => /\bspawnSync\(/.test(line));
+  assert.ok(calls.length >= 3, `${calls.length} spawnSync calls`);
+  for (const c of calls) assert.match(c, /env: childEnv\(\)/, c);
 });
 
 test("each Mac takes its own constraints file by default; Linux and Windows none", () => {

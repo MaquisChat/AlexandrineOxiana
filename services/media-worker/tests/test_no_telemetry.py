@@ -585,3 +585,15 @@ def test_smoke_control_removes_the_folders_it_made_above_a_listed_place_even_aft
     assert failed == [] and not info["walk"]["complete"], (failed, info["walk"])
     assert str(dev / "deviceid") in info["realPlaces"]
     assert not (rh / ".cache").exists(), sorted(str(p) for p in rh.rglob("*"))
+
+
+def test_smoke_program_and_control_environments_do_not_inherit_the_build_s_switch(tmp_path, monkeypatch):
+    # build-sidecars.mjs runs the smoke test with ORT_DISABLE_TELEMETRY=1 (FR-872 review M-4): the program must still
+    # switch the reporting off itself, and the control must still run without the switch.
+    st = _smoke_module()
+    monkeypatch.setenv(VAR, "1")
+    monkeypatch.setenv(VAR.lower(), "1")
+    program = st.clean_env(tmp_path, "/bin", tmp_path / "models", tmp_path / "tools", "http://127.0.0.1:9")
+    control = st.control_env(tmp_path / "home", tmp_path / "tmp", "http://127.0.0.1:9")
+    for env in (program, control):
+        assert [k for k in env if k.upper() == VAR] == [], env
