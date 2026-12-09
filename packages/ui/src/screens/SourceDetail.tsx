@@ -173,6 +173,33 @@ function isHiddenLine(asset: Asset): boolean {
   return status === "destroyed" && hiddenFromListAt !== undefined;
 }
 
+/**
+ * FR-846 C: the file is drawn as a destroyed, listed line (the only line a right click opens the menu on). The list
+ * draws the menu by it, and a record shown closes the menu by it (R29-H M1), so the two cannot drift apart.
+ */
+function isListedDestroyedLine(asset: Asset | undefined): boolean {
+  return asset !== undefined && (asset as { status?: unknown }).status === "destroyed" && !isHiddenLine(asset);
+}
+
+/** The destroyed file whose menu is open, and where the focus was before the right click. */
+type LineMenu = { assetId: string; back: HTMLElement | null };
+
+/** The focus is lost: no element has it, the page's body has it, its element has left the page, or it is a disabled control. */
+function focusIsLost(): boolean {
+  const el = document.activeElement;
+  return !el || el === document.body || !el.isConnected || el.matches(":disabled");
+}
+
+/**
+ * R29-H M4: gives the focus back to `back` (where it was at the right click); when that cannot take it (there is none,
+ * it has left the page, or it is disabled), to the "Files" heading, never to the page's body.
+ */
+function giveFocusBack(back: HTMLElement | null, heading: HTMLElement | null) {
+  const takes = back !== null && back !== document.body && back.isConnected && !back.matches(":disabled");
+  if (takes) back.focus();
+  if (!takes || document.activeElement !== back) heading?.focus();
+}
+
 /** The one muted line under the list while destroyed files' lines are hidden (the owner's words). */
 const notListedWords = (n: number) => (n === 1 ? "1 destroyed file is not listed." : `${n} destroyed files are not listed.`);
 
@@ -182,7 +209,7 @@ const notListedWords = (n: number) => (n === 1 ? "1 destroyed file is not listed
  * item, or itself when the item is disabled in a read-only library); Escape or Tab, or a press outside, closes it and
  * gives the focus back to where it was (`onClose`).
  */
-function FileLineMenu({ labelledBy, disabled, onHide, onClose }: { labelledBy: string; disabled: boolean; onHide(): void; onClose(): void }) {
+function FileLineMenu({ id, labelledBy, disabled, onHide, onClose }: { id: string; labelledBy: string; disabled: boolean; onHide(): void; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const item = ref.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
@@ -211,7 +238,7 @@ function FileLineMenu({ labelledBy, disabled, onHide, onClose }: { labelledBy: s
     } else if (ev.key === "Enter" || ev.key === " ") ev.stopPropagation();
   };
   return (
-    <div ref={ref} role="menu" aria-labelledby={labelledBy} tabIndex={-1} className="ao-file-menu" onKeyDown={onKey}>
+    <div ref={ref} id={id} role="menu" aria-labelledby={labelledBy} tabIndex={-1} className="ao-file-menu" onKeyDown={onKey}>
       <button type="button" role="menuitem" tabIndex={-1} disabled={disabled} onClick={onHide}>
         Hide from this list
       </button>
@@ -319,6 +346,8 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   const showFile = (f: VerifiedSource) => {
     fileFor.current = shown.current;
     setFile(f);
+    // R29-H M1: every path that shows a record passes here.
+    menuFollowsRecord(f);
   };
   useEffect(
     () => () => {
@@ -348,8 +377,8 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       setRetry({ state: "idle" });
       // R29-H H-1: a hide or List again still out belongs to the source before; its end (dropped by `gen`) clears nothing.
       setRowsBusy(false);
-      // R29-H H-2: a line's menu belongs to the record it was opened on.
-      setLineMenu(undefined);
+      // R29-H H-2: a line's menu belongs to the source it was opened on.
+      putLineMenu(undefined);
     }
     const g = gen.current;
     let live = true;
@@ -361,7 +390,6 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
         if (!live || g !== gen.current) return;
         recordOut.current = false;
         setUnanswered(undefined);
-        setLineMenu(undefined);
         showFile(f as VerifiedSource);
       })
       .catch((err: unknown) => {
@@ -594,18 +622,48 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
 
   // ---- FR-846 C: hiding a destroyed file's line (right click only), and "List again" ----
   /** The destroyed file whose menu is open, and where the focus was before the right click. */
-  const [lineMenu, setLineMenu] = useState<{ assetId: string; back: HTMLElement | null } | undefined>();
+  const [lineMenu, setLineMenu] = useState<LineMenu | undefined>();
+  /** The menu as last put, read at once by a path that shows a record (R29-H M1), whichever render it started from. */
+  const lineMenuNow = useRef<LineMenu | undefined>(undefined);
+  const putLineMenu = (m: LineMenu | undefined) => {
+    lineMenuNow.current = m;
+    setLineMenu(m);
+  };
   const [rowsBusy, setRowsBusy] = useState(false);
   const filesHeading = useRef<HTMLHeadingElement>(null);
+  const menuId = `${id}-file-menu`;
+  /** R29-H M4: where a menu that a record closed while it held the focus gives it back, once the screen is redrawn. */
+  const backAfterDraw = useRef<{ back: HTMLElement | null } | undefined>(undefined);
+  const [drawn, setDrawn] = useState(0);
+  useEffect(() => {
+    const todo = backAfterDraw.current;
+    backAfterDraw.current = undefined;
+    if (todo && focusIsLost()) giveFocusBack(todo.back, filesHeading.current);
+  }, [drawn]);
+  /**
+   * R29-H M1 to M4: a record shown keeps the menu while its file is still drawn as a destroyed, listed line (the same
+   * element stays, with the focus), and closes it otherwise, so the line coming back later shows no menu. A menu that
+   * held the focus gives it back as Escape does, once the screen is redrawn without it.
+   */
+  const menuFollowsRecord = (f: VerifiedSource) => {
+    const m = lineMenuNow.current;
+    if (!m || isListedDestroyedLine(f.assets.find((a) => a.id === m.assetId))) return;
+    if (document.getElementById(menuId)?.contains(document.activeElement)) {
+      backAfterDraw.current = { back: m.back };
+      setDrawn((n) => n + 1);
+    }
+    putLineMenu(undefined);
+  };
   const openLineMenu = (ev: { preventDefault(): void }, assetId: string) => {
     ev.preventDefault();
-    const back = lineMenu ? lineMenu.back : document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setLineMenu({ assetId, back });
+    const open = lineMenuNow.current;
+    const back = open ? open.back : document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    putLineMenu({ assetId, back });
   };
   const closeLineMenu = () => {
-    const back = lineMenu?.back;
-    setLineMenu(undefined);
-    back?.focus();
+    const back = lineMenuNow.current?.back ?? null;
+    putLineMenu(undefined);
+    giveFocusBack(back, filesHeading.current);
   };
   /**
    * A change of the lines (a hide, List again): the answer is the record; a refusal reads it again and says why.
@@ -633,7 +691,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     }
   };
   const hideLine = (assetId: string) => {
-    setLineMenu(undefined);
+    putLineMenu(undefined);
     void changeLines(() => api.sources.hideRow(projectId, sourceId, assetId), true);
   };
   const listAgain = () => void changeLines(() => api.sources.showRows(projectId, sourceId));
@@ -857,13 +915,13 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
                     const nameId = `${id}-file-${a.id}`;
                     return (
                       // FR-846 C: only a destroyed file's line answers a right click (no button, no focus, no key: the owner's choice).
-                      <li key={a.id} className={destroyed ? "ao-file-line--destroyed" : undefined} onContextMenu={destroyed ? (ev) => openLineMenu(ev, a.id) : undefined}>
+                      <li key={a.id} className={destroyed ? "ao-file-line--destroyed" : undefined} onContextMenu={isListedDestroyedLine(a) ? (ev) => openLineMenu(ev, a.id) : undefined}>
                         <span id={nameId}>
                           <UserText>{baseName(a.path)}</UserText>
                         </span>{" "}
                         <span className="ao-muted">{destroyedWords(a) ?? [a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
                         <AcquiredLine asset={a} />
-                        {destroyed && lineMenu?.assetId === a.id && <FileLineMenu labelledBy={nameId} disabled={readOnly || rowsBusy} onHide={() => hideLine(a.id)} onClose={closeLineMenu} />}
+                        {isListedDestroyedLine(a) && lineMenu?.assetId === a.id && <FileLineMenu id={menuId} labelledBy={nameId} disabled={readOnly || rowsBusy} onHide={() => hideLine(a.id)} onClose={closeLineMenu} />}
                       </li>
                     );
                   })}

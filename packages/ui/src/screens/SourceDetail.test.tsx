@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -1089,10 +1089,12 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
   /**
    * Several sources' records, kept by the handlers as `serve` keeps one. A hide or List again of a source waits at that
    * source's gate (when it has one) before it changes the record; `answered` counts the changes that got past it.
+   * `base`: the record the sources are made from (the source's own fields), SOURCE_FILE by default.
    */
-  function serveMany(bySid: Record<string, Array<Record<string, unknown>>>, gates: Record<string, Promise<void>> = {}) {
+  function serveMany(bySid: Record<string, Array<Record<string, unknown>>>, gates: Record<string, Promise<void>> = {}, opts: { base?: Record<string, unknown> } = {}) {
+    const base = opts.base ?? SOURCE_FILE;
     const recs: Record<string, { assets: Array<Record<string, unknown>> } & Record<string, unknown>> = {};
-    for (const [sid, assets] of Object.entries(bySid)) recs[sid] = { ...SOURCE_FILE, source: { ...SOURCE_FILE.source, id: sid }, assets };
+    for (const [sid, assets] of Object.entries(bySid)) recs[sid] = { ...base, source: { ...(base.source as Record<string, unknown>), id: sid }, assets };
     const asked = { reads: 0, hides: [] as string[], shows: [] as string[], answered: 0 };
     server.use(
       http.get(url("/projects/:id/sources/:sid"), ({ params }) => {
@@ -1121,7 +1123,30 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     );
     return { asked, recs };
   }
-  const props = () => ({ api: testApi(), projectId: "p1", readOnly: false, onClose: () => undefined });
+  const props = (api = testApi()) => ({ api, projectId: "p1", readOnly: false, onClose: () => undefined });
+  /**
+   * The stand-in client: its reads and line changes count when they settle, so that a test can wait for that signal
+   * (and one more turn) instead of a fixed time (R29-H T3).
+   */
+  function countedApi() {
+    const api = testApi();
+    const settled = { get: 0, hideRow: 0, showRows: 0 };
+    const count =
+      <A extends unknown[], R>(name: keyof typeof settled, f: (...a: A) => Promise<R>) =>
+      (...a: A) =>
+        f(...a).finally(() => {
+          settled[name]++;
+        });
+    const sources = { ...api.sources, get: count("get", api.sources.get), hideRow: count("hideRow", api.sources.hideRow), showRows: count("showRows", api.sources.showRows) };
+    return { api: { ...api, sources }, settled };
+  }
+  /** Waits until `n` calls of `what` have settled in the stand-in client, then one more turn for the panel to draw. */
+  async function settledTo(settled: Record<string, number>, what: string, n: number) {
+    await waitFor(() => expect(settled[what]).toBe(n));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
   const listAgainOf = (region: HTMLElement) => within(region).getByRole("button", { name: "List again" }) as HTMLButtonElement;
 
   for (const what of ["a hide", "List again"] as const) {
@@ -1222,20 +1247,129 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
   });
 
   // ---- R29-H fixes: the open menu does not outlive the record it was opened on (H-2) ----
-  it("H-2: the open menu is closed when the panel reads its record again (refreshKey)", async () => {
+  // R29-H M2 (replaces H-2's "closed when the panel reads its record again"): a read that still draws the line keeps it.
+  it("R29-H M2: a re-read the person did not start (refreshKey) that still draws the line leaves the menu open: the same element, the focus still on its item", async () => {
     const { asked } = serveMany({ s1: [gone("g1", "one.m4a")] });
-    const view = render(<SourceDetail {...props()} sourceId="s1" refreshKey={0} />);
+    const { api, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
     const region = await screen.findByRole("region", { name: "Source details" });
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
     fireEvent.contextMenu(lineOf(region, "one.m4a")!);
-    expect(screen.getByRole("menu")).toBeTruthy();
-    const reads = asked.reads;
-    view.rerender(<SourceDetail {...props()} sourceId="s1" refreshKey={1} />);
-    await waitFor(() => expect(asked.reads).toBe(reads + 1));
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    const menu = screen.getByRole("menu");
+    const item = screen.getByRole("menuitem", { name: HIDE });
+    expect(document.activeElement).toBe(item);
+    const reads = settled.get;
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
+    await settledTo(settled, "get", reads + 1);
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(menu.isConnected).toBe(true);
+    expect(document.activeElement).toBe(item);
     expect(lineOf(region, "one.m4a")).toBeTruthy();
     expect(asked.hides).toEqual([]);
   });
+
+  it("R29-H M1 to M4: the 'Try again' follow-up's reads: one that still draws the line leaves the menu open; one that shows it hidden closes it and gives the focus back; listed again, the line shows no menu and takes no focus", async () => {
+    const { recs } = serveMany({ s1: [...PROXY_FAILED_SOURCE.assets, gone("g1", "one.m4a")] }, {}, { base: PROXY_FAILED_SOURCE });
+    server.use(http.post(url("/jobs/retry"), () => HttpResponse.json({ retrying: true })));
+    const { api, settled } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" retryPollMs={30} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const work = await screen.findByRole("region", { name: "Viewing copies and text recognition" });
+    fireEvent.click(within(work).getByRole("button", { name: "Try again" }));
+    await within(work).findByText("Trying again. This list follows the work as it finishes.");
+    const recheck = within(region).getByRole("button", { name: "Recheck" });
+    recheck.focus();
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    const menu = screen.getByRole("menu");
+    const item = screen.getByRole("menuitem", { name: HIDE });
+    expect(document.activeElement).toBe(item);
+    // M2: two of the follow-up's reads that still draw the line: the menu stays, the same element, with the focus.
+    const reads = settled.get;
+    await settledTo(settled, "get", reads + 2);
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(document.activeElement).toBe(item);
+    // M1: hidden elsewhere; the follow-up's next read shows it hidden, and the menu is closed with it.
+    recs.s1!.assets = recs.s1!.assets.map((a) => (a.id === "g1" ? { ...a, hiddenFromListAt: HID } : a));
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeUndefined());
+    const focusWhenClosed = document.activeElement;
+    // M3: listed again (here), then more of the follow-up's reads: no menu, and none takes the focus.
+    fireEvent.click(listAgainOf(region));
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const later = settled.get;
+    await settledTo(settled, "get", later + 1);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement?.closest('[role="menu"]') ?? null).toBeNull();
+    // M4: when the read closed the menu, the focus went where Escape puts it (Recheck, where it was before the right click).
+    expect(focusWhenClosed).toBe(recheck);
+  });
+
+  it("R29-H M4: a menu closed by a read while it holds the focus, opened when no element had the focus: the focus goes to the Files heading, not to the page's body", async () => {
+    const { recs } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a")] });
+    const { api, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const heading = within(region).getByRole("heading", { name: "Files" });
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: HIDE }));
+    recs.s1!.assets = recs.s1!.assets.map((a) => (a.id === "g1" ? { ...a, hiddenFromListAt: HID } : a));
+    const reads = settled.get;
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
+    await settledTo(settled, "get", reads + 1);
+    expect(lineOf(region, "one.m4a")).toBeUndefined();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(heading);
+  });
+
+  it("R29-H M4: a menu closed by a read (its file no longer in the record) while it holds the focus, when the element it would give the focus back to has left the page: the focus goes to the Files heading", async () => {
+    const { recs } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a", { hiddenFromListAt: HID })] });
+    const { api, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const heading = within(region).getByRole("heading", { name: "Files" });
+    const again = listAgainOf(region);
+    again.focus();
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: HIDE }));
+    // Elsewhere: two.m4a is listed again (so List again leaves the page) and one.m4a's file leaves the record.
+    recs.s1!.assets = recs.s1!.assets.filter((a) => a.id !== "g1").map((a) => Object.fromEntries(Object.entries(a).filter(([k]) => k !== "hiddenFromListAt")));
+    const reads = settled.get;
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
+    await settledTo(settled, "get", reads + 1);
+    expect(lineOf(region, "two.m4a")).toBeTruthy();
+    expect(again.isConnected).toBe(false);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(heading);
+  });
+
+  for (const way of ["Escape", "Tab", "a press outside"] as const) {
+    it(`R29-H M4: ${way} closes a menu opened while List again is out (its button disabled): the focus goes to the Files heading, not to the page's body`, async () => {
+      const a = gate();
+      const { asked } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g0", "zero.m4a", { hiddenFromListAt: HID })] }, { s1: a.held });
+      render(<SourceDetail {...props()} sourceId="s1" />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      const heading = within(region).getByRole("heading", { name: "Files" });
+      const again = listAgainOf(region);
+      again.focus();
+      fireEvent.click(again);
+      await waitFor(() => expect(asked.shows).toEqual(["s1"]));
+      expect(again.disabled).toBe(true);
+      fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+      const menu = screen.getByRole("menu");
+      expect(menu.contains(document.activeElement)).toBe(true);
+      if (way === "a press outside") fireEvent.mouseDown(within(region).getByRole("heading", { name: "Ethnography at Work" }));
+      else fireEvent.keyDown(menu, { key: way });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(heading);
+      expect(asked.hides).toEqual([]);
+      a.open();
+      await waitFor(() => expect(asked.answered).toBe(1));
+    });
+  }
 
   it("H-2: the open menu is closed when the source changes, and does not open on the next source's file of the same id", async () => {
     serveMany({ s1: [gone("g1", "one.m4a")], s2: [gone("g1", "other.m4a")] });
