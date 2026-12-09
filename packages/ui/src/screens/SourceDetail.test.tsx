@@ -1152,15 +1152,19 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
    */
   function countedApi() {
     const api = testApi();
+    /** `called`: the calls made (counted when the panel makes them); `settled`: the calls whose promise has settled. */
+    const called = { get: 0, hideRow: 0, showRows: 0 };
     const settled = { get: 0, hideRow: 0, showRows: 0 };
     const count =
       <A extends unknown[], R>(name: keyof typeof settled, f: (...a: A) => Promise<R>) =>
-      (...a: A) =>
-        f(...a).finally(() => {
+      (...a: A) => {
+        called[name]++;
+        return f(...a).finally(() => {
           settled[name]++;
         });
+      };
     const sources = { ...api.sources, get: count("get", api.sources.get), hideRow: count("hideRow", api.sources.hideRow), showRows: count("showRows", api.sources.showRows) };
-    return { api: { ...api, sources }, settled };
+    return { api: { ...api, sources }, called, settled };
   }
   /** Waits until `n` calls of `what` have settled in the stand-in client, then one more turn for the panel to draw. */
   async function settledTo(settled: Record<string, number>, what: string, n: number) {
@@ -1216,15 +1220,21 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
           }),
         );
       }
-      const view = render(<SourceDetail {...props()} sourceId="s1" refreshKey={0} />);
+      const { api, settled } = countedApi();
+      const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
       const region = await screen.findByRole("region", { name: "Source details" });
       await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
       fireEvent.contextMenu(lineOf(region, "one.m4a")!);
       fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
       await waitFor(() => expect(listAgainOf(region).disabled).toBe(true));
       const reads = asked.reads;
-      view.rerender(<SourceDetail {...props()} sourceId="s1" refreshKey={1} />);
+      const readsSettled = settled.get;
+      view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
       await waitFor(() => expect(asked.reads).toBe(reads + 1));
+      // R29-H T1: the re-read has been answered and drawn while the hide is still out: the mark stays.
+      await settledTo(settled, "get", readsSettled + 1);
+      expect(asked.answered).toBe(0);
+      expect(listAgainOf(region).disabled).toBe(true);
       a.open();
       await waitFor(() => expect(asked.answered).toBe(1));
       await waitFor(() => expect(listAgainOf(region).disabled).toBe(false));
@@ -1241,13 +1251,14 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     const a = gate();
     const b = gate();
     const { asked } = serveMany({ s1: [gone("g1", "one.m4a")], s2: [gone("g2", "two.m4a"), gone("g3", "three.m4a", { hiddenFromListAt: HID })] }, { s1: a.held, s2: b.held });
-    const view = render(<SourceDetail {...props()} sourceId="s1" />);
+    const { api, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" />);
     const region = await screen.findByRole("region", { name: "Source details" });
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
     fireEvent.contextMenu(lineOf(region, "one.m4a")!);
     fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
     await waitFor(() => expect(asked.hides).toEqual(["s1/g1"]));
-    view.rerender(<SourceDetail {...props()} sourceId="s2" />);
+    view.rerender(<SourceDetail {...props(api)} sourceId="s2" />);
     await waitFor(() => expect(lineOf(region, "two.m4a")).toBeTruthy());
     fireEvent.contextMenu(lineOf(region, "two.m4a")!);
     fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
@@ -1255,8 +1266,8 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(listAgainOf(region).disabled).toBe(true);
     // Source 1's answer arrives: source 2 is still marked busy, and its record and lines are still its own.
     a.open();
-    await waitFor(() => expect(asked.answered).toBe(1));
-    await new Promise((r) => setTimeout(r, 50));
+    await settledTo(settled, "hideRow", 1);
+    expect(asked.answered).toBe(1);
     expect(listAgainOf(region).disabled).toBe(true);
     expect(lineOf(region, "two.m4a")).toBeTruthy();
     expect(lineOf(region, "one.m4a")).toBeUndefined();
@@ -1267,6 +1278,49 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(listAgainOf(region).disabled).toBe(false);
     expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe("2 destroyed files are not listed.");
   });
+
+  for (const end of ["refuse", "net", "lock"] as const) {
+    const said = end === "refuse" ? "refusal (409)" : end === "net" ? "network failure" : "lock (423)";
+    it(`R29-H T2: an older hide's ${said} arriving while the newer source's List again is out: no alert, no extra read, no lock handler, the focus unchanged, the newer source still busy`, async () => {
+      const a = gate();
+      const b = gate();
+      const { asked } = serveMany({ s1: [gone("g1", "one.m4a")], s2: [gone("g2", "two.m4a"), gone("g3", "three.m4a", { hiddenFromListAt: HID })] }, { s1: a.held, s2: b.held }, { ends: { s1: end } });
+      const { api, called, settled } = countedApi();
+      const onLocked = vi.fn();
+      const view = render(<SourceDetail {...props(api)} sourceId="s1" onLocked={onLocked} />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+      fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+      await waitFor(() => expect(asked.hides).toEqual(["s1/g1"]));
+      view.rerender(<SourceDetail {...props(api)} sourceId="s2" onLocked={onLocked} />);
+      await waitFor(() => expect(lineOf(region, "two.m4a")).toBeTruthy());
+      const again = listAgainOf(region);
+      again.focus();
+      fireEvent.click(again);
+      await waitFor(() => expect(asked.shows).toEqual(["s2"]));
+      expect(again.disabled).toBe(true);
+      const focused = document.activeElement;
+      const reads = called.get;
+      const served = asked.reads;
+      // Source 1's end arrives while source 2's List again is still out.
+      a.open();
+      await settledTo(settled, "hideRow", 1);
+      expect(asked.answered).toBe(1);
+      expect(within(region).queryByRole("alert")).toBeNull();
+      expect(called.get).toBe(reads);
+      expect(asked.reads).toBe(served);
+      expect(onLocked).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(focused);
+      expect(listAgainOf(region)).toBe(again);
+      expect(again.disabled).toBe(true);
+      // Source 2's own answer then lists its lines.
+      b.open();
+      await settledTo(settled, "showRows", 1);
+      expect(lineOf(region, "three.m4a")).toBeTruthy();
+      expect(onLocked).not.toHaveBeenCalled();
+    });
+  }
 
   // ---- R29-H fixes: the open menu does not outlive the record it was opened on (H-2) ----
   // R29-H M2 (replaces H-2's "closed when the panel reads its record again"): a read that still draws the line keeps it.
@@ -1395,32 +1449,35 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
 
   it("H-2: the open menu is closed when the source changes, and does not open on the next source's file of the same id", async () => {
     serveMany({ s1: [gone("g1", "one.m4a")], s2: [gone("g1", "other.m4a")] });
-    const view = render(<SourceDetail {...props()} sourceId="s1" />);
+    const { api, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" />);
     const region = await screen.findByRole("region", { name: "Source details" });
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
     fireEvent.contextMenu(lineOf(region, "one.m4a")!);
     expect(screen.getByRole("menu")).toBeTruthy();
-    view.rerender(<SourceDetail {...props()} sourceId="s2" />);
-    await waitFor(() => expect(lineOf(region, "other.m4a")).toBeTruthy());
-    await new Promise((r) => setTimeout(r, 50));
+    const reads = settled.get;
+    view.rerender(<SourceDetail {...props(api)} sourceId="s2" />);
+    await settledTo(settled, "get", reads + 1);
+    expect(lineOf(region, "other.m4a")).toBeTruthy();
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("H-2: a line whose menu was open, then hidden (seen on a new read) and listed again, shows no menu", async () => {
     const { asked, recs } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a")] });
-    const view = render(<SourceDetail {...props()} sourceId="s1" refreshKey={0} />);
+    const { api, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
     const region = await screen.findByRole("region", { name: "Source details" });
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
     fireEvent.contextMenu(lineOf(region, "one.m4a")!);
     expect(screen.getByRole("menu", { name: "one.m4a" })).toBeTruthy();
     // Hidden elsewhere (another window): the panel's next read shows it hidden.
     recs.s1!.assets = recs.s1!.assets.map((a) => (a.id === "g1" ? { ...a, hiddenFromListAt: HID } : a));
-    view.rerender(<SourceDetail {...props()} sourceId="s1" refreshKey={1} />);
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
     await waitFor(() => expect(lineOf(region, "one.m4a")).toBeUndefined());
     fireEvent.click(listAgainOf(region));
-    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    await settledTo(settled, "showRows", 1);
+    expect(lineOf(region, "one.m4a")).toBeTruthy();
     expect(asked.shows).toEqual(["s1"]);
-    await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
