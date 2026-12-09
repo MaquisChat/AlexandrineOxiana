@@ -1,7 +1,12 @@
 #!/bin/sh
 # The real media worker with the fake faster-whisper next to this script first on PYTHONPATH
 # (e2e/fixtures.ts names this file in AO_WORKER_BIN when a test asks for `fakeControl`). The token
-# still arrives on standard input, which exec passes on unchanged.
+# still arrives on standard input, which exec passes on unchanged. `ao-worker --one-job` runs one
+# transcription in a process of its own, as the packaged program does (FR-828 point 4); its job line
+# and life line arrive on standard input the same way.
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../../../../services/media-worker" || exit 1
+if [ "$1" = "--one-job" ] && [ "$#" -eq 1 ]; then
+  PYTHONPATH="$here" exec ./.venv/bin/python -m ao_worker.one_job
+fi
 PYTHONPATH="$here" exec ./.venv/bin/python -m ao_worker

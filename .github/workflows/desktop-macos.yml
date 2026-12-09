@@ -274,7 +274,7 @@ jobs:
             ao-worker-smoke-models-tiny-v1-${{ matrix.runner }}-
       - name: Packaged worker smoke test (manifest, health, HEIC, proxy, transcription, imports)
         timeout-minutes: 15
-        run: node apps/desktop/scripts/build-sidecars.mjs --skip-build --smoke
+        run: node apps/desktop/scripts/build-sidecars.mjs --skip-build --smoke --telemetry-control
       - name: Save the tiny speech model
         if: ${{ !cancelled() && steps.model-cache.outcome == 'success' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -327,6 +327,10 @@ jobs:
             for f in apps/desktop/dist-macos/*.dmg; do [ -f "$f" ] && echo "- \`$(basename "$f")\`: $(du -h "$f" | cut -f1), sha256 \`$(cut -d' ' -f1 "$f.sha256")\`"; done
             app="apps/desktop/src-tauri/target/release/bundle/macos/Alexandrine Oxiana.app"
             [ -d "$app" ] && echo "- the app: $(du -sh "$app" | cut -f1) (worker $(du -sh "$app/Contents/Resources/ao-worker" | cut -f1), service $(du -sh "$app/Contents/Resources/library-service" | cut -f1), Node.js $(du -sh "$app/Contents/Resources/node" | cut -f1))"
+            # FR-828 point 4: the worker smoke test's `one-job:` line (its own exit code is the gate, not this line).
+            grep -ho 'one-job: kill to exit[^"]*' apps/desktop/sidecars/*.smoke.json 2>/dev/null | sed 's/^/- /' || true
+            # FR-872: the worker smoke test's `telemetry:` line (its own exit code is the gate, not this line).
+            grep -ho 'telemetry: [^"]*' apps/desktop/sidecars/*.smoke.json 2>/dev/null | sed 's/^/- /' || true
           } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Upload the worker's manifest and smoke results

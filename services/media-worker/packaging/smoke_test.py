@@ -18,10 +18,54 @@ the supplied ffprobe/ffmpeg, the transcript must contain words of the clip with 
 Each run ends with SIGTERM (in run 2 while a job is running); the worker and every process it
 started must be gone afterwards. A worker is also stopped if the test itself fails.
 
+In run 2, while that worker runs, `ao-worker --one-job` (one transcription in a process of its own, FR-828 point 4)
+is checked as the engine will use it, a second copy of the program beside the worker: (a) the clip with the `tiny`
+model gives `accepted`, progress and one `done` with the texts, exit 0; (b) a clip of more than ten minutes made here
+from the clip repeated, killed with SIGKILL (i) 1 s after the start (while starting: the model's load or the
+decoding), (ii) right after the first progress frame of the recognition, (iii) in a new run 3 s after that frame
+(still recognising), ends within 2 s each time; for (ii) and (iii) the check fails when that frame has not come within
+120 s or when the helper ended by itself before the kill (a clip too short); (c) started from
+a small parent process that is then SIGKILLed, it is gone within 3 s (its life line; on Linux also
+PR_SET_PDEATHSIG); (d) the worker still answers /health after every kill. In (a), (b) and (c), on every system, the
+pid in the helper's `accepted` frame must be the pid of the process that was started (a launcher that ran the helper
+in a child process would fail here; a kill (i) that comes before `accepted` has nothing to compare). A helper that
+ends without its last frame fails its check at once (the end of its output is the signal). One line starting
+`one-job:` gives the measured numbers, and `n/a` for anything not measured (the CI run summaries show it).
+
 Network: every proxy variable points at a local "sentinel" that refuses (HTTP 403) and records
 each request. Nothing may be requested while starting and answering /health, nor while
 transcribing with the model on disk. The only download is that of the `tiny` model, done before
 any worker starts (needs `huggingface_hub`, so run this script with the build venv's Python).
+No record is thrown away: any request during the whole life of each worker (and of the one-job
+helpers beside run 2's worker) fails the run. The worker never downloads a speech model by itself
+(a missing model is TOOL_NOT_INSTALLED), so run 1's transcription without a model may make none.
+
+The voice filter's library, onnxruntime, would write a device id and files and send a usage report
+about 9 s after its import unless the program switches it off (FR-872; the smoke test does not set
+the switch for the program). So: run 2's worker stays alive at least 25 s after its first
+transcription was submitted, and no request may come in that time (the seconds really watched are
+reported, and fewer than 25 fail); the self-check runs with the proxy variables at a sentinel of its
+own, and any request during its life fails the run; after the self-check, each worker and the
+one-job checks (each with a fresh HOME and TMPDIR of its own), none of its files (`deviceid`,
+`onnxruntime.db`, `.ses`, folders `Microsoft`, `.onnxruntime`) may be under the program's HOME and
+TMPDIR; and on macOS and Linux nothing may be new or changed in the real user's folders it may use
+when it ignores HOME (`~/Library/Caches`, `~/.cache`, `~/Library/Application Support`:
+`Microsoft/DeveloperTools/.onnxruntime`; `.ses` in the temp folder and /tmp), listed before the
+first program starts and after the last has ended.
+
+`--telemetry-control` (CI passes it) runs the control FIRST, before the program: onnxruntime alone in
+this Python WITHOUT the switch, a fresh HOME and TMPDIR, its life bounded by its own watchdog (gone
+within 3 s of its start; the parent waits at most 5 s for its line). It looks where the library
+wrote: its fresh HOME and TMPDIR, the listed real places, and every file named like the library's
+that is new or changed under the real `~/Library/Caches`, `~/Library/Application Support`, `~/.cache`,
+the temp folders and /tmp (a bounded walk; a file it finds counts only when the walk before the child
+was complete or had listed that file's folder). The program's file checks then also look at exactly those
+places. The run FAILS when the control was not in time, when the listed places changed between the
+start and the control (something else writes there), or when the control saw no file or could not load
+onnxruntime (the file checks would prove nothing on this system). The smoke test removes nothing outside
+its own temporary folders: what the control's child left elsewhere is reported (a line starting
+`telemetry control left outside its own folders:`) and stays. One line starting
+`telemetry:` sums it up (the CI run summaries show it).
 
 Every acceptance check is required: a missing fixture, model or tool FAILS the run, unless it is
 named in `--allow-missing` (model, clip, dng, ffmpeg, tesseract), which turns that absence into a
@@ -33,9 +77,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -64,6 +110,9 @@ class Results:
         self.checks: list[dict] = []
         self.info: dict = {}
         self.allow_missing = allow_missing
+        # FR-872: where the control saw the library write (paths relative to its fresh HOME and TMPDIR, real paths);
+        # the program's file checks look there too.
+        self.revealed: dict[str, list[str]] = {"home": [], "tmp": [], "real": []}
 
     def check(self, name: str, ok: bool, detail: object = None) -> bool:
         self.checks.append({"name": name, "status": "pass" if ok else "fail", "detail": detail})
@@ -87,15 +136,38 @@ class Results:
 
 
 class Sentinel:
-    """A local HTTP proxy that refuses everything (403) and records what was asked for."""
+    """A local HTTP proxy that records every request it receives (any method, a garbled line, a TLS hello) and then
+    refuses it (403, or the server's own 400 or 501). No record is ever thrown
+    away (FR-872): `take()` returns the records since the last take, and `unexpected()` gives every record of the
+    sentinel's whole life (no request is expected)."""
 
     def __init__(self) -> None:
-        self.requests: list[str] = []
+        self.log: list[tuple[float, str]] = []  # (time.monotonic(), "METHOD target"), every request ever made
+        self.cursor = 0  # the records before this index were returned by take()
+        self.lock = threading.Lock()
         outer = self
 
         class H(BaseHTTPRequestHandler):
+            timeout = 2  # a request without a line end (a TLS hello) is recorded, then dropped after this
+
+            def handle(self) -> None:
+                # Every request is recorded before it is refused, whatever its method or form: its first line, looked
+                # at without taking it ("METHOD target" when it reads as one, else the raw bytes).
+                try:
+                    head = self.connection.recv(512, socket.MSG_PEEK)
+                except OSError:
+                    head = b""
+                first = head.split(b"\n", 1)[0].rstrip(b"\r")
+                words = first.split()
+                if len(words) >= 2 and all(33 <= b < 127 for b in words[0] + words[1]):
+                    record = f"{words[0].decode()} {words[1].decode()}"
+                else:
+                    record = f"unparsed {first[:120]!r}" if first else "(connection, no bytes)"
+                with outer.lock:
+                    outer.log.append((time.monotonic(), record))
+                super().handle()
+
             def _refuse(self) -> None:
-                outer.requests.append(f"{self.command} {self.path}")
                 self.send_response(403, "blocked by smoke test")
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
@@ -112,12 +184,375 @@ class Sentinel:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def take(self) -> list[str]:
-        out, self.requests = self.requests, []
-        return out
+        """The records since the last take (they stay for `unexpected()`)."""
+        with self.lock:
+            start, self.cursor = self.cursor, len(self.log)
+            return [r for _, r in self.log[start:self.cursor]]
+
+    def since(self, t: float) -> list[str]:
+        """Every record made at or after the moment `t` (time.monotonic())."""
+        with self.lock:
+            return [r for when, r in self.log if when >= t]
+
+    def unexpected(self) -> list[str]:
+        """Every record of the sentinel's whole life."""
+        with self.lock:
+            return [r for _, r in self.log]
 
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+# ---------- what the voice filter's library would do by itself (FR-872) ----------
+
+# onnxruntime reports usage to an outside host unless ORT_DISABLE_TELEMETRY is set before its first import; the worker
+# forces it (ao_worker/__init__.py, packaging/entry.py). The smoke test does NOT set it for the worker: the program
+# must switch it off itself. "The files" the library writes when it is on:
+TELEMETRY_FILE_NAMES = {"deviceid", "onnxruntime.db", ".ses"}
+TELEMETRY_DIR_NAMES = {"Microsoft", ".onnxruntime"}
+TELEMETRY_QUIET_S = 25  # run 2's worker lives at least this long after its first transcription began
+# The control's child ends ITSELF at most this long after its start (its first sending attempt: ~9 s after the import),
+# whatever happens: a watchdog started before its import (a real-time alarm, which the kernel delivers even while the
+# interpreter is busy, and a timer that ends the process as a second line). The parent waits at most
+# CONTROL_LINE_WAIT_S for the child's `imported` line, kills it then, and measures its life from its start.
+CONTROL_KILL_S = 3
+CONTROL_LINE_WAIT_S = 5
+# Before each alarm: SIGALRM back to its default disposition and unblocked, so that a parent that ignores or blocks it
+# (both are inherited through exec) cannot switch the alarm off.
+ALARM_RESET = ("    signal.signal(signal.SIGALRM, signal.SIG_DFL)\n"
+               "    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})\n")
+CONTROL_WATCHDOG = (
+    "import os, signal, threading\n"
+    f"if hasattr(signal, 'setitimer'):\n{ALARM_RESET}    signal.setitimer(signal.ITIMER_REAL, {CONTROL_KILL_S - 0.5})\n"
+    f"_watchdog = threading.Timer({CONTROL_KILL_S - 0.4}, os._exit, (3,))\n"
+    "_watchdog.daemon = True\n"
+    "_watchdog.start()\n"
+)
+CONTROL_BODY = "import onnxruntime\nprint('imported', flush=True)\nimport time\ntime.sleep(60)\n"
+# Before the control, the library is loaded once WITH the switch (a cold disk or a first scan of its libraries would
+# otherwise count against the control's bound); that load too ends itself 8 s after its start.
+CONTROL_WARM_UP_S = 8
+CONTROL_WARM_UP_WATCHDOG = (f"import signal\nif hasattr(signal, 'setitimer'):\n{ALARM_RESET}"
+                            f"    signal.setitimer(signal.ITIMER_REAL, {CONTROL_WARM_UP_S})\n")
+CONTROL_WARM_UP = CONTROL_WARM_UP_WATCHDOG + "import onnxruntime\n"
+# The control's widened look (`control_roots()`): files with the library's names, at most this deep under each place,
+# within this many seconds per walk.
+CONTROL_WALK_DEPTH = 6
+CONTROL_WALK_BUDGET_S = 5.0
+
+
+def control_child() -> str:
+    """The control's child: the watchdog first, then the library loaded WITHOUT the switch."""
+    return CONTROL_WATCHDOG + CONTROL_BODY
+
+
+def telemetry_files(*dirs: Path) -> list[str]:
+    """The library's files and folders anywhere under `dirs`."""
+    out = []
+    for d in dirs:
+        if d.is_dir():
+            for p in d.rglob("*"):
+                if (p.is_dir() and p.name in TELEMETRY_DIR_NAMES) or (not p.is_dir() and p.name in TELEMETRY_FILE_NAMES):
+                    out.append(str(p))
+    return sorted(out)
+
+
+def real_home() -> Path:
+    """The user's real home folder from the password database (not $HOME)."""
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def real_places() -> list[Path]:
+    """Where the library may write when it ignores HOME and TMPDIR: its folder under the real home's caches, and
+    `.ses` in the real temp folder and in /tmp."""
+    home = real_home()
+    dev = Path("Microsoft") / "DeveloperTools" / ".onnxruntime"
+    return [home / "Library" / "Caches" / dev, home / ".cache" / dev, home / "Library" / "Application Support" / dev,
+            Path(tempfile.gettempdir()) / ".ses", Path("/tmp") / ".ses"]
+
+
+def real_listing(extra: list[Path] | tuple = ()) -> dict[str, tuple[int, int]]:
+    """Path -> (modification time, size) of everything at and under `real_places()` and the places in `extra` (the
+    real places the control revealed), on macOS and Linux only."""
+    out: dict[str, tuple[int, int]] = {}
+    if sys.platform not in ("darwin", "linux"):
+        return out
+    for place in [*real_places(), *extra]:
+        for p in [place, *(place.rglob("*") if place.is_dir() and not place.is_symlink() else [])]:
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            out[str(p)] = (st.st_mtime_ns, st.st_size)
+    return out
+
+
+def listing_changes(before: dict, after: dict) -> list[str]:
+    """What is new or changed in `after`."""
+    return sorted(p for p, v in after.items() if before.get(p) != v)
+
+
+def listing_differences(a: dict, b: dict) -> list[str]:
+    """What is new, changed or gone between two listings."""
+    return sorted(p for p in set(a) | set(b) if a.get(p) != b.get(p))
+
+
+def darwin_user_dirs() -> list[Path]:
+    """On macOS, the per-user temp and cache folders (`confstr`), which may differ from $TMPDIR."""
+    out: list[Path] = []
+    if sys.platform != "darwin":
+        return out
+    for name, number in (("CS_DARWIN_USER_TEMP_DIR", 65537), ("CS_DARWIN_USER_CACHE_DIR", 65538)):
+        try:
+            value = os.confstr(os.confstr_names.get(name, number))
+        except (OSError, ValueError):
+            value = None
+        if value:
+            out.append(Path(value))
+    return out
+
+
+def control_roots() -> list[Path]:
+    """The real user's places the control's widened look walks: the real home's `Library/Caches`,
+    `Library/Application Support` and `.cache`, the temp folders ($TMPDIR, the system's, on macOS the per-user temp and
+    cache folders) and /tmp."""
+    home = real_home()
+    roots = [home / "Library" / "Caches", home / "Library" / "Application Support", home / ".cache"]
+    roots += [Path(t) for t in (os.environ.get("TMPDIR"), tempfile.gettempdir()) if t]
+    roots += [*darwin_user_dirs(), Path("/tmp")]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        key = os.path.realpath(r)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def named_files(roots: list[Path], skip: Path) -> dict:
+    """A bounded walk by name: every file named `deviceid`, `onnxruntime.db` or `.ses` under `roots` (path ->
+    (modification time, size)), at most CONTROL_WALK_DEPTH folders down, within CONTROL_WALK_BUDGET_S; `skip` (the
+    control's own fresh folders) is not entered. Also the folders seen, the folders that could not be read (named),
+    and whether the walk was complete."""
+    files: dict[str, tuple[int, int]] = {}
+    dirs: set[str] = set()
+    unreadable: set[str] = set()
+    deadline = time.monotonic() + CONTROL_WALK_BUDGET_S
+    complete = True
+    skip_s = str(skip)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        depth0 = str(root).rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: unreadable.add(str(e.filename))):
+            if time.monotonic() > deadline:
+                complete = False
+                break
+            if dirpath == skip_s or dirpath.startswith(skip_s + os.sep):
+                dirnames[:] = []
+                continue
+            dirs.add(dirpath)
+            if dirpath.count(os.sep) - depth0 >= CONTROL_WALK_DEPTH:
+                dirnames[:] = []
+            for f in filenames:
+                if f in TELEMETRY_FILE_NAMES:
+                    q = os.path.join(dirpath, f)
+                    try:
+                        st = os.lstat(q)
+                    except OSError:
+                        continue
+                    files[q] = (st.st_mtime_ns, st.st_size)
+        if not complete:
+            break
+    return {"files": files, "dirs": dirs, "unreadable": sorted(unreadable), "complete": complete}
+
+
+def control_env(home: Path, tmp: Path, proxy: str) -> dict:
+    """The control child's environment, built from nothing: WITHOUT the switch, a fresh HOME, no XDG_CACHE_HOME, a fresh
+    TMPDIR, every proxy variable at the control's sentinel."""
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "TMPDIR": str(tmp), "LANG": "C.UTF-8",
+           "NO_PROXY": "", "no_proxy": ""}
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env[k] = proxy
+    return env
+
+
+def check_telemetry_files(res: Results, label: str, home: Path, tmp: Path) -> None:
+    """None of the library's files under the program's HOME and TMPDIR: anywhere by name, and at exactly the places
+    the control revealed under its own fresh HOME and TMPDIR (`res.revealed`)."""
+    found = set(telemetry_files(home, tmp))
+    for base, rels in ((home, res.revealed["home"]), (tmp, res.revealed["tmp"])):
+        found.update(str(base / r) for r in rels if (base / r).exists() or (base / r).is_symlink())
+    found = sorted(found)
+    res.info.setdefault("telemetry", {}).setdefault("files", []).extend(found)
+    res.check(f"{label}: none of the voice filter library's telemetry files (deviceid, onnxruntime.db, .ses, "
+              f"Microsoft, .onnxruntime) under the program's HOME and TMPDIR, nor where the control wrote",
+              not found, found or None)
+
+
+def check_whole_life(res: Results, label: str, sentinel: Sentinel) -> None:
+    left = sentinel.unexpected()
+    res.info.setdefault("telemetry", {}).setdefault("unexpected", []).extend(left)
+    res.check(f"{label}: no network request by the worker, its helpers or their libraries during the worker's whole "
+              f"life", not left, left or None)
+
+
+def telemetry_control(first: dict) -> dict:
+    """The control (`--telemetry-control`), run FIRST, before the program: onnxruntime alone, in this Python, WITHOUT
+    the switch (`control_env`), its life bounded by its own watchdog (`control_child`). Says WHERE the files appeared:
+    in its fresh HOME and TMPDIR, at the listed real places (listed in full), and where the widened look
+    (`control_roots`, `named_files`) finds a file with the library's names that is new or changed during the child's
+    life, but only with proof: the walk before the child was complete or had listed that file's folder. A walk-found
+    file without that proof counts for nothing. It removes nothing outside its own temporary folder: what its child
+    left elsewhere is reported (`leftOutside`) and stays (`deviceid` is shared with other programs). When the listing
+    right before the child differs from `first` (something else writes there), `control_checks` fails the run."""
+    info: dict = {"places": [], "realPlaces": [], "homeRel": [], "tmpRel": [], "leftOutside": []}
+    sentinel = Sentinel()
+    base = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-control-"))
+    home, tmp = base / "home", base / "tmp"
+    home.mkdir()
+    tmp.mkdir()
+    rhome = real_home()
+    roots = control_roots()
+    info["lookedAt"] = list(dict.fromkeys(["fresh HOME", "fresh TMPDIR", *(str(p) for p in real_places()),
+                                           *(str(r) for r in roots)]))
+    try:
+        # A first load WITH the switch (in folders of its own, its life bounded below the first sending attempt), so
+        # that a cold disk or a first scan of the libraries does not count against the control's own bound.
+        warm = base / "warm"
+        warm.mkdir()
+        w0 = time.monotonic()
+        try:
+            wr = subprocess.run([sys.executable, "-I", "-c", CONTROL_WARM_UP], cwd=warm, capture_output=True, timeout=30,
+                                env={**control_env(warm, warm, sentinel.url), "ORT_DISABLE_TELEMETRY": "1"})
+            ended = f"exit {wr.returncode}" if wr.returncode >= 0 else f"signal {-wr.returncode}"
+        except subprocess.TimeoutExpired:
+            ended = "killed at the 30 s time-out"
+        # What it proves: WITH the switch the library wrote no file in its folder and made no request.
+        info["warmUp"] = {"ended": ended, "ms": round((time.monotonic() - w0) * 1000),
+                          "files": [str(Path(f).relative_to(warm)) for f in telemetry_files(warm)],
+                          "requests": sentinel.take()}
+        # Right before the child: the listed places (compared with `first`) and a walk by name.
+        fresh = real_listing()
+        info["changedBeforeControl"] = listing_differences(first, fresh)
+        before = named_files(roots, base)
+        t0 = time.monotonic()
+        p = subprocess.Popen([sys.executable, "-I", "-c", control_child()], cwd=base, env=control_env(home, tmp, sentinel.url),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        lines: list[str] = []
+        reader = threading.Thread(target=lambda: lines.append(p.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(CONTROL_LINE_WAIT_S)
+        if p.poll() is None:
+            p.kill()
+        try:
+            _, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            _, err = p.communicate()
+        lived = time.monotonic() - t0
+        info["livedMs"] = round(lived * 1000)
+        info["lineInTime"] = bool(lines) and lines[0].strip() == "imported"
+        info["inTime"] = info["lineInTime"] and lived <= CONTROL_KILL_S
+        if not info["lineInTime"]:
+            info["noLine"] = {"exit": p.returncode, "stderr": (err or "")[-300:]}
+        for label, d, key in (("fresh home", home, "homeRel"), ("fresh tmp", tmp, "tmpRel")):
+            for f in telemetry_files(d):
+                rel = str(Path(f).relative_to(d))
+                info["places"].append(f"{label}/{rel}")
+                if Path(f).name in TELEMETRY_FILE_NAMES:
+                    info[key].append(rel)
+        after = named_files(roots, base)
+        # A walk-found file counts only with proof that it is new or changed: the first walk was complete, or had
+        # listed its folder (then it saw the file, or its absence). Older files beyond a cut-short first walk would
+        # otherwise look new.
+        proven, unproven = [], []
+        for f, v in after["files"].items():
+            if before["files"].get(f) != v:
+                (proven if before["complete"] or os.path.dirname(f) in before["dirs"] else unproven).append(f)
+        info["walk"] = {"complete": before["complete"] and after["complete"], "firstComplete": before["complete"],
+                        "notCountedWithoutProof": len(unproven),
+                        "unreadable": sorted(set(before["unreadable"]) | set(after["unreadable"]))}
+        listed = listing_changes(fresh, real_listing())
+        new = sorted(set(proven) | set(listed))
+        info["realPlaces"] = [f for f in new if Path(f).name in TELEMETRY_FILE_NAMES]
+        info["places"] += [f"real {f.replace(str(rhome), '~', 1)}" for f in new]
+        info["leftOutside"] = new  # reported, never removed
+        info["requests"] = sentinel.take()
+    finally:
+        sentinel.close()
+        shutil.rmtree(base, ignore_errors=True)
+    return info
+
+
+def control_checks(res: Results, info: dict) -> None:
+    """The control's own checks (only with `--telemetry-control`); then the program's file checks also look at exactly
+    the places it revealed."""
+    res.check(f"telemetry control: its child (onnxruntime without the switch) printed its line within "
+              f"{CONTROL_LINE_WAIT_S} s and was gone within {CONTROL_KILL_S} s of its start",
+              info["inTime"], {"livedMs": info["livedMs"], "lineInTime": info["lineInTime"], **({"noLine": info["noLine"]}
+                                                                                            if "noLine" in info else {})})
+    res.check("telemetry control: the watched places unchanged between the start and the control (else something "
+              "else writes there; nothing of it is removed)", not info["changedBeforeControl"],
+              info["changedBeforeControl"] or None)
+    saw = info["lineInTime"] and bool(info["homeRel"] or info["tmpRel"] or info["realPlaces"])
+    # What its child left outside its own folders stays there (never removed: `deviceid` is shared with other
+    # programs); it is reported here and in a line of its own, as information, not as a failure.
+    left = {"leftOutsideOwnFolders": info["leftOutside"]} if info["leftOutside"] else {}
+    cut = {} if info["walk"]["firstComplete"] else {"walk": info["walk"]}
+    res.check("telemetry control: onnxruntime without the switch wrote files on this system (else the file checks "
+              "prove nothing here)", saw,
+              ({**left, **cut} or None) if saw else {"lookedAt": info["lookedAt"], "walk": info["walk"],
+                                                     "places": info["places"], **left})
+    print(f"telemetry control left outside its own folders: {', '.join(info['leftOutside']) or 'nothing'}", flush=True)
+    res.check("telemetry control: no network request by its child", not info["requests"], info["requests"] or None)
+    warm = info["warmUp"]
+    warm_ok = not warm["files"] and not warm["requests"]
+    res.check("telemetry control: the first load WITH the switch wrote no file and made no request", warm_ok, warm)
+    res.revealed = {"home": list(info["homeRel"]), "tmp": list(info["tmpRel"]), "real": list(info["realPlaces"])}
+
+
+TELEMETRY_LINE_PLACES = 6  # the `telemetry:` line names at most this many places, then says how many more
+
+
+def telemetry_line(t: dict) -> str:
+    """The `telemetry:` summary line (the CI run summaries repeat it; it holds no double quote): one line, at most
+    TELEMETRY_LINE_PLACES places of the control (each proven, `telemetry_control`), then how many more."""
+    files, quiet, control, watched = t.get("files"), t.get("quiet"), t.get("control"), t.get("watchedS")
+    part1 = "files n/a" if files is None else ("no file" if not files else f"FILES FOUND ({len(set(files))})")
+    span = f"{TELEMETRY_QUIET_S} s" if watched is None else f"{watched} s watched (at least {TELEMETRY_QUIET_S})"
+    part2 = (f"requests n/a in {span}" if quiet is None else
+             f"no request in {span}" if not quiet else f"{len(quiet)} REQUEST(S) in {span}")
+    if watched is not None and watched < TELEMETRY_QUIET_S:
+        part2 += " TOO SHORT"
+    if t.get("unexpected"):
+        part2 += f", {len(t['unexpected'])} unexpected request(s) in the workers' lives"
+    if control is None:
+        return f"telemetry: {part1}, {part2}; control not run"
+    notes = []
+    if not control.get("lineInTime"):
+        notes.append(f"control NOT IN TIME (no line within {CONTROL_LINE_WAIT_S} s, onnxruntime not loaded)")
+    elif not control.get("inTime"):
+        notes.append(f"control NOT IN TIME (lived {control.get('livedMs')} ms, bound {CONTROL_KILL_S} s)")
+    if control.get("changedBeforeControl"):
+        notes.append(f"OTHER WRITES BEFORE THE CONTROL ({len(control['changedBeforeControl'])})")
+    if control.get("requests"):
+        notes.append(f"{len(control['requests'])} REQUEST(S) by the control")
+    if (control.get("walk") or {}).get("firstComplete") is False:
+        notes.append("control's first walk cut short (files it found count only in folders it had listed)")
+    places = sorted({str(Path(p).parent) if Path(p).name in ("deviceid", "onnxruntime.db") else p
+                     for p in control.get("places", []) if Path(p).name in TELEMETRY_FILE_NAMES})
+    if control.get("lineInTime") and places:
+        named = ", ".join(places[:TELEMETRY_LINE_PLACES])
+        more = len(places) - TELEMETRY_LINE_PLACES
+        notes.append(f"control wrote {named}{f' and {more} more' if more > 0 else ''} (lived {control.get('livedMs')} ms)")
+    else:
+        notes.append("the control saw NO FILE: the file checks prove nothing on this system")
+    return f"telemetry: {part1}, {part2}; " + "; ".join(notes)
 
 
 # ---------- the worker ----------
@@ -214,6 +649,376 @@ def alive(pid: int) -> bool:
         return True
     r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
+
+
+# ---------- one transcription in a process of its own (`ao-worker --one-job`) ----------
+
+ONE_JOB_KILL_STARTING_S = 1  # kill (i): this long after the start (the model's load or the decoding)
+ONE_JOB_KILL_RECOGNISING_S = 3  # kill (iii): this long after the recognition's first progress frame
+ONE_JOB_RECOGNITION_WAIT_S = 120  # kills (ii) and (iii) wait this long at most for that frame
+# Progress values: 0.02 once the audio is decoded, 0.05 once the model is loaded; a value above 0.05 comes from a
+# recognised segment, so the first such frame says that the recognition has begun.
+ONE_JOB_MODEL_LOADED = 0.05
+# Kills (ii) and (iii) wait for a value above this; then each asserts that the last value before its kill was above
+# ONE_JOB_MODEL_LOADED. Check (c) waits for a value above ONE_JOB_MODEL_LOADED before it kills the parent.
+ONE_JOB_RECOGNISING_ABOVE = ONE_JOB_MODEL_LOADED
+ONE_JOB_KILL_BOUND_S = 2.0  # SIGKILL to the end of the process, each time
+ONE_JOB_ORPHAN_BOUND_S = 3.0  # the parent SIGKILLed to the child gone
+LONG_CLIP_MIN_S = 600
+
+# The small parent of check (c): starts the helper, names its pid, sends the job, then waits to be killed.
+# The helper's standard output is this parent's, so the smoke test reads the helper's frames too.
+ONE_JOB_PARENT = r"""
+import json, os, subprocess, sys, time
+request = json.loads(sys.argv[2])
+request["parent"] = os.getpid()
+child = subprocess.Popen([sys.argv[1], "--one-job"], stdin=subprocess.PIPE)
+print(json.dumps({"event": "child", "pid": child.pid}), flush=True)
+child.stdin.write((json.dumps(request) + "\n").encode())
+child.stdin.flush()
+while True:
+    time.sleep(60)
+"""
+
+
+class OneJob:
+    """A process that speaks the one-job line protocol: frames (one JSON object per line) read on a thread, each with
+    the seconds since the start; standard input kept open (the life line) until `stop`."""
+
+    def __init__(self, argv: list[str], env: dict, cwd: Path, request: dict | None):
+        self.t0 = time.monotonic()
+        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE)
+        self.frames: list[tuple[float, dict]] = []
+        self.eof = False  # the end of its output: no further frame can come
+        self.malformed: list[str] = []
+        self.stderr: list[str] = []
+        self.cond = threading.Condition()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        threading.Thread(target=self._drain, daemon=True).start()
+        if request is not None:
+            self.proc.stdin.write((json.dumps(request) + "\n").encode())
+            self.proc.stdin.flush()
+
+    def _read(self) -> None:
+        for raw in self.proc.stdout:
+            t = time.monotonic() - self.t0
+            try:
+                f = json.loads(raw)
+            except ValueError:
+                f = None
+            with self.cond:
+                if isinstance(f, dict):
+                    self.frames.append((t, f))
+                else:
+                    self.malformed.append(raw[:120].decode("ascii", "replace"))
+                self.cond.notify_all()
+        with self.cond:
+            self.eof = True
+            self.cond.notify_all()
+
+    def _drain(self) -> None:
+        for line in self.proc.stderr:
+            self.stderr.append(line.decode("utf-8", "replace").rstrip())
+            del self.stderr[:-20]
+
+    def events(self) -> list[str]:
+        with self.cond:
+            return [f.get("event") for _, f in self.frames]
+
+    def wait_for(self, pred, timeout: float, gone=None) -> bool:
+        """True once `pred(frames)` holds. False at the time-out, or AT ONCE when the output has ended or `gone()` (if
+        given; looked at a few times a second) says the process that matters has ended: no further frame can come."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.cond:
+                if pred([f for _, f in self.frames]):
+                    return True
+                left = deadline - time.monotonic()
+                if self.eof or left <= 0:
+                    return False
+                self.cond.wait(min(left, 0.25) if gone is not None else left)
+                if pred([f for _, f in self.frames]):
+                    return True
+            if gone is not None and gone():
+                return False
+
+    def first_recognising(self) -> float | None:
+        """The time (since the start) of the first progress frame of the recognition, or None."""
+        with self.cond:
+            return next((t for t, f in self.frames if f.get("event") == "progress"
+                         and f.get("value", 0) > ONE_JOB_RECOGNISING_ABOVE), None)
+
+    def ended(self) -> bool:
+        return any(e in ("done", "failed", "refused") for e in self.events())
+
+    def named_pid(self) -> int | None:
+        """The process id the helper named in its `accepted` frame (None before that frame, or if it names none)."""
+        with self.cond:
+            return next((f.get("pid") for _, f in self.frames if f.get("event") == "accepted"), None)
+
+    def accepted(self) -> bool:
+        """Whether an `accepted` frame has come (with or without a pid)."""
+        return "accepted" in self.events()
+
+    def last_progress(self) -> float | None:
+        """The value of the last progress frame so far, or None."""
+        with self.cond:
+            return next((f.get("value") for _, f in reversed(self.frames) if f.get("event") == "progress"), None)
+
+    def kill_timed(self) -> float | None:
+        """SIGKILL; the seconds until waitpid returned. None when nothing was measured: the process had already ended
+        before the kill, or it had not ended 10 s after it."""
+        if self.proc.poll() is not None:
+            return None
+        t = time.monotonic()
+        self.proc.kill()
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            return None
+        return time.monotonic() - t
+
+    def stop(self, timeout: float = 10) -> int | None:
+        """The exit code once the process ended by itself (standard input still open until then)."""
+        try:
+            rc = self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            rc = None
+        self.reader.join(5)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        return rc
+
+
+def make_long_clip(src: Path, dst: Path, min_sec: float) -> float:
+    """`src` repeated until at least `min_sec` long (speech throughout, so the recognition is still running at the
+    kills); written in the temporary folder, never in the repository. Returns its length in seconds."""
+    import wave
+
+    with wave.open(str(src)) as r:
+        params = r.getparams()
+        frames = r.readframes(r.getnframes())
+    times = math.ceil(min_sec / (params.nframes / params.framerate))
+    with wave.open(str(dst), "wb") as w:
+        w.setparams(params)
+        for _ in range(times):
+            w.writeframes(frames)
+    return times * params.nframes / params.framerate
+
+
+def one_job_env(env: dict) -> dict:
+    """What the engine passes a one-job process: the worker's environment without its port and tools folder."""
+    return {k: v for k, v in env.items() if k not in ("AO_WORKER_PORT", "AO_TOOLS_DIR")}
+
+
+def one_job_line(nums: dict) -> str:
+    def ms(v) -> str:
+        return "n/a" if v is None else str(round(v * 1000))
+
+    answering = {True: "worker still answering", False: "worker NOT answering", None: "worker n/a"}[nums.get("answering")]
+    return (f"one-job: kill to exit max {ms(nums.get('killMax'))} ms; parent killed, child gone in {ms(nums.get('orphan'))} ms; "
+            f"{answering}; load tiny {ms(nums.get('load'))} ms")
+
+
+def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_model: bool, sentinel: Sentinel) -> None:
+    """Checks (a) to (d) of `ao-worker --one-job` beside the running worker `w` (see the module's docstring)."""
+    print("run 2, --one-job: one transcription in a process of its own, beside the worker", flush=True)
+    nums: dict = {}
+    names = {
+        "a": "one-job (a): the clip with the tiny model: accepted (naming the pid started), progress, one done with the "
+             "texts, exit 0, nothing written",
+        "b1": f"one-job (b i): a clip of {LONG_CLIP_MIN_S // 60}+ minutes SIGKILLed {ONE_JOB_KILL_STARTING_S} s "
+              f"after the start (while starting: the model's load or the decoding) ends within "
+              f"{ONE_JOB_KILL_BOUND_S:g} s",
+        "b2": f"one-job (b ii): SIGKILLed right after the first progress frame of the recognition (it has begun) ends "
+              f"within {ONE_JOB_KILL_BOUND_S:g} s, the helper naming the pid started",
+        "b3": f"one-job (b iii): SIGKILLed {ONE_JOB_KILL_RECOGNISING_S} s after that first progress frame in a new run "
+              f"(still recognising) ends within {ONE_JOB_KILL_BOUND_S:g} s, the helper naming the pid started",
+        "c": f"one-job (c): its parent SIGKILLed, the helper (naming the pid its parent started) is gone within "
+             f"{ONE_JOB_ORPHAN_BOUND_S:g} s",
+    }
+    if not SPEECH_CLIP.exists() or not have_model:
+        for n in names.values():
+            if not SPEECH_CLIP.exists():
+                res.missing(n, "clip", "speech clip missing: run `pnpm fetch-fixtures`")
+            else:
+                res.missing(n, "model", res.info.get("model", "tiny model not available"))
+        line = one_job_line(nums)
+        res.info["oneJob"] = line
+        print(line, flush=True)
+        return
+    d = root / "one-job"
+    d.mkdir()
+    # The helpers get a fresh HOME and TMPDIR of their own, so that a file is reported under the process that wrote it.
+    jhome, jtmp = root / "one-job-home", root / "one-job-tmp"
+    jhome.mkdir()
+    jtmp.mkdir()
+    jenv = {**one_job_env(env), "HOME": str(jhome), "TMPDIR": str(jtmp)}
+    argv = [str(exe), "--one-job"]
+
+    def request(clip: Path, out: str) -> dict:
+        return {"type": "audio.transcribe", "input": str(clip), "output": str(d / out),
+                "params": {"model": "tiny", "language": "en", "returnText": True}, "parent": os.getpid()}
+
+    def health() -> bool:
+        try:
+            status, body = w.request("GET", "/health")
+        except OSError:
+            return False
+        return status == 200 and isinstance(body, dict) and body.get("ok") is True
+
+    answering: list[bool] = []
+
+    # (a) and (d): a whole transcription in a second copy of the program while the worker runs.
+    net = sentinel.take()
+    res.check("one-job: no network request by the worker before the one-job checks", not net, net or None)
+    oj = OneJob(argv, jenv, root, request(SPEECH_CLIP, "a"))
+    try:
+        helper_gone = lambda: oj.proc.poll() is not None  # noqa: E731
+        accepted = oj.wait_for(lambda fs: any(f.get("event") in ("accepted", "refused") for f in fs), 120, helper_gone)
+        both = accepted and oj.proc.poll() is None and w.proc.poll() is None and health()
+        res.check("one-job (d): the helper and the worker run at once (the worker answers /health meanwhile)", both,
+                  None if both else {"events": oj.events(), "helperExit": oj.proc.poll(), "stderr": oj.stderr[-5:]})
+        oj.wait_for(lambda fs: any(f.get("event") in ("done", "failed", "refused") for f in fs), 600, helper_gone)
+        rc = oj.stop(30)
+    finally:
+        if oj.proc.poll() is None:
+            oj.proc.kill()
+    events = oj.events()
+    done = [f for _, f in oj.frames if f.get("event") == "done"]
+    result = done[0].get("result", {}) if done else {}
+    texts = result.get("texts") or {}
+    try:
+        heard = " ".join(s.get("text", "") for s in json.loads(texts.get("segments.json", "[]"))).lower()
+    except (ValueError, AttributeError):
+        heard = ""
+    found = [x for x in CLIP_WORDS if x in heard]
+    named = oj.named_pid()  # a launcher that ran the helper in a child process would name another pid
+    ok = (rc == 0 and events[:1] == ["accepted"] and named == oj.proc.pid and "progress" in events
+          and events.count("done") == 1 and events[-1] == "done" and not oj.malformed
+          and (result.get("meta") or {}).get("model") == "tiny" and sorted(texts) == ["segments.json", "transcript.vtt"]
+          and len(found) >= 2 and not (d / "a").exists())
+    res.check(names["a"], ok, {"exit": rc, "events": sorted(set(events)), "frames": len(events), "wordsFound": found,
+                               "pidStarted": oj.proc.pid, "pidNamed": named, "malformed": oj.malformed[:3],
+                               **({} if ok else {"stderr": oj.stderr[-5:]})})
+    net = sentinel.take()
+    res.check("one-job (a): no network request while transcribing with the model on disk", not net, net or None)
+    # The model's load in a fresh process: from the progress frame sent before it (0.02) to the one after (0.05).
+    pts = [(t, f.get("value", 0)) for t, f in oj.frames if f.get("event") == "progress"]
+    before = [t for t, v in pts if v < 0.05]
+    after = [t for t, v in pts if v >= 0.05]
+    if before and after:
+        nums["load"] = after[0] - before[-1]
+    res.info["oneJobSec"] = {"accepted": next((round(t, 2) for t, f in oj.frames if f.get("event") == "accepted"), None),
+                             "end": round(oj.frames[-1][0], 2) if oj.frames else None}
+
+    # (b) and (d): SIGKILL (i) while starting, (ii) once the recognition has begun, (iii) while still recognising.
+    long_clip = d / "long.wav"
+    seconds = make_long_clip(SPEECH_CLIP, long_clip, LONG_CLIP_MIN_S)
+    res.info["oneJobLongClipSec"] = round(seconds, 1)
+    kills: list[float | None] = []
+    for key, how in (("b1", "starting"), ("b2", "begun"), ("b3", "recognising")):
+        oj = OneJob(argv, jenv, root, request(long_clip, key))
+        why = None  # why nothing was measured
+        k: float | None = None
+        phase = "starting"
+        at_kill: float | None = None  # the last progress value before the kill
+        try:
+            if how == "starting":
+                time.sleep(max(0.0, oj.t0 + ONE_JOB_KILL_STARTING_S - time.monotonic()))
+            else:
+                began = oj.wait_for(lambda fs: any(f.get("event") == "progress"
+                                                   and f.get("value", 0) > ONE_JOB_RECOGNISING_ABOVE for f in fs),
+                                    ONE_JOB_RECOGNITION_WAIT_S, lambda: oj.proc.poll() is not None)
+                if not began and (oj.eof or oj.proc.poll() is not None or oj.ended()):
+                    why = "the helper ended by itself before its recognition began"
+                elif not began:
+                    why = f"the recognition did not begin within {ONE_JOB_RECOGNITION_WAIT_S} s"
+                elif how == "recognising":
+                    time.sleep(max(0.0, oj.t0 + oj.first_recognising() + ONE_JOB_KILL_RECOGNISING_S - time.monotonic()))
+            if why is None and (oj.proc.poll() is not None or oj.ended()):
+                why = ("the helper ended by itself before the kill (the clip was too short)" if oj.ended()
+                       else "the helper ended by itself, without a last frame, before the kill")
+            with oj.cond:
+                last = oj.frames[-1][1] if oj.frames else {}
+            phase = str(last.get("value", last.get("event", "starting")))
+            at_kill = oj.last_progress()
+            if why is None:
+                k = oj.kill_timed()
+                if k is None:
+                    why = "the helper had not ended 10 s after the kill"
+        finally:
+            if oj.proc.poll() is None:
+                oj.proc.kill()
+            oj.stop(5)
+        named = oj.named_pid()
+        # (i) may come before the `accepted` frame; (ii) and (iii) come after it, so they always compare. An
+        # `accepted` frame without a pid fails the comparison in every check.
+        same_pid = named == oj.proc.pid or (how == "starting" and not oj.accepted())
+        # (ii) and (iii) are kills while recognising: the last progress value before the kill must say so.
+        recognising = how == "starting" or (at_kill is not None and at_kill > ONE_JOB_MODEL_LOADED)
+        ok = why is None and k is not None and k <= ONE_JOB_KILL_BOUND_S and same_pid and recognising
+        kills.append(k if same_pid else None)  # the time of another process (a launcher) is not the helper's
+        res.check(names[key], ok, {"killToExitMs": None if k is None else round(k * 1000), "phaseAtKill": phase,
+                                   "pidStarted": oj.proc.pid, "pidNamed": named, "clipSec": round(seconds, 1),
+                                   **({"notKilled": why} if why else {}),
+                                   **({} if recognising else {
+                                       "notRecognising": f"the last progress value before the kill was {at_kill}, "
+                                                         f"not above {ONE_JOB_MODEL_LOADED}: the recognition had not "
+                                                         "begun"}),
+                                   **({} if ok else {"events": sorted(set(oj.events())), "stderr": oj.stderr[-5:]})})
+        answering.append(health())
+    if all(k is not None for k in kills):  # a number only when all three kills were measured on the helper
+        nums["killMax"] = max(kills)
+
+    # (c): the parent SIGKILLed while the helper recognises.
+    parent = OneJob([sys.executable, "-I", "-c", ONE_JOB_PARENT, str(exe), json.dumps(request(long_clip, "c"))], jenv, root, None)
+    child_pid = None
+    try:
+        # Each wait ends at once when the parent or (once named) the helper has ended by itself.
+        parent.wait_for(lambda fs: any(f.get("event") == "child" for f in fs), 120,
+                        lambda: parent.proc.poll() is not None)
+        child_pid = next((f.get("pid") for _, f in parent.frames if f.get("event") == "child"), None)
+        started = bool(child_pid) and parent.wait_for(
+            lambda fs: any(f.get("event") == "progress" and f.get("value", 0) > ONE_JOB_MODEL_LOADED for f in fs),
+            120, lambda: parent.proc.poll() is not None or not alive(child_pid))  # then the helper recognises
+        gone = None
+        if started and child_pid:
+            parent.proc.kill()
+            parent.proc.wait(10)
+            t = time.monotonic()
+            while time.monotonic() - t < 10:
+                if not alive(child_pid):
+                    gone = time.monotonic() - t
+                    break
+                time.sleep(0.01)
+        named = parent.named_pid()  # the helper's `accepted` frame comes on the parent's standard output
+        nums["orphan"] = gone if named == child_pid else None  # a launcher's end is not the helper's
+        res.check(names["c"], gone is not None and gone <= ONE_JOB_ORPHAN_BOUND_S and named == child_pid,
+                  {"recognising": started, "goneMs": None if gone is None else round(gone * 1000),
+                   **({} if started else {"notKilled": "the helper or its parent ended before the recognition began"}),
+                   "pidStarted": child_pid, "pidNamed": named,
+                   **({} if started else {"events": parent.events(), "stderr": parent.stderr[-5:]})})
+    finally:
+        if parent.proc.poll() is None:
+            parent.proc.kill()
+        parent.stop(5)
+        if child_pid and alive(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+    answering.append(health())
+
+    nums["answering"] = all(answering)
+    res.check("one-job (d): the worker still answers /health after every kill", all(answering), answering)
+    check_telemetry_files(res, "one-job", jhome, jtmp)
+    line = one_job_line(nums)
+    res.info["oneJob"] = line
+    print(line, flush=True)
 
 
 # ---------- fixtures and independent checks of outputs ----------
@@ -458,11 +1263,23 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
             res.check("transcription with no model on disk: TOOL_NOT_INSTALLED naming speech-tiny, nothing downloaded",
                       j["status"] == "failed" and err.get("code") == "TOOL_NOT_INSTALLED" and err.get("tool") == "speech-tiny", err)
             res.info["transcribeWithoutModel"] = err
-            res.info["networkTranscriptionWithoutModel"] = sentinel.take()
+            # The worker never downloads a model by itself: no request at all (FR-872 review M-1).
+            net = sentinel.take()
+            res.check("no network request while transcribing with no model on disk (nothing downloaded)", not net,
+                      net or None)
         sigterm_check(res, w, "run 1", None)
     finally:
         w.kill()
-        sentinel.close()
+        try:
+            check_whole_life(res, "run 1", sentinel)
+            check_telemetry_files(res, "run 1", root / "home", root / "tmp")
+        finally:
+            sentinel.close()
+
+
+def quiet_ok(quiet: list[str], alive: bool, watched: int) -> bool:
+    """Run 2's quiet span: no request, the worker alive, and at least TELEMETRY_QUIET_S seconds really watched."""
+    return not quiet and alive and watched >= TELEMETRY_QUIET_S
 
 
 def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, have_model: bool) -> None:
@@ -479,6 +1296,7 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             linked.append(name)
     res.info["toolsLinked"] = linked
     out = root / "out2"
+    first_transcription: float | None = None  # when the worker's first transcription was submitted
     w = Worker(exe, clean_env(root, str(bin_), models, tools, sentinel.url), cwd=root)
     try:
         res.info["startSec"].append(round(w.start_sec, 2))
@@ -514,8 +1332,9 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
         elif not have_model:
             res.missing(name, "model", res.info.get("model", "tiny model not available"))
         else:
-            sentinel.take()
-            t0 = time.monotonic()
+            net = sentinel.take()
+            res.check("no network request while making the video proxy and the OCR (run 2)", not net, net or None)
+            t0 = first_transcription = time.monotonic()
             j = w.run("audio.transcribe", SPEECH_CLIP, out / "t", {"model": "tiny", "language": "en"}, timeout=600)
             ok, facts = inspect_transcript(out / "t", wav_duration(SPEECH_CLIP)) if j["status"] == "done" else (False, j.get("error"))
             if isinstance(facts, dict):
@@ -524,11 +1343,57 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             net = sentinel.take()
             res.check("no network request while transcribing with the model on disk (the proxy refuses everything)", not net, net or None)
 
+        run_one_job(res, exe, root, w, clean_env(root, str(bin_), models, tools, sentinel.url), have_model, sentinel)
+
+        # FR-872: the voice filter's library would send its first report about 9 s after its import; the worker (and
+        # the one-job helpers beside it) stay alive at least TELEMETRY_QUIET_S after the first transcription began.
+        name = (f"no network request by the worker's libraries in the {TELEMETRY_QUIET_S} s after its first "
+                "transcription (run 2)")
+        if first_transcription is None:
+            res.missing(name, "clip" if not SPEECH_CLIP.exists() else "model", "no transcription was run")
+        else:
+            time.sleep(max(0.0, first_transcription + TELEMETRY_QUIET_S - time.monotonic()))
+            quiet = sentinel.since(first_transcription)
+            # The seconds really watched: from the submit of the first transcription to this look, the worker alive.
+            watched = int(time.monotonic() - first_transcription)
+            alive_now = w.proc.poll() is None
+            res.info.setdefault("telemetry", {}).update(quiet=quiet, watchedS=watched)
+            ok = quiet_ok(quiet, alive_now, watched)
+            res.check(name, ok, f"watched {watched} s since its first transcription was submitted, worker alive"
+                      if ok else {"requests": quiet, "workerAlive": alive_now, "watchedS": watched})
+
         job = w.submit("video.proxy", fx["long"], out / "long.mp4") if "long" in fx and "ffmpeg" in linked else None
         sigterm_check(res, w, "run 2", job)
     finally:
         w.kill()
-        sentinel.close()
+        try:
+            check_whole_life(res, "run 2", sentinel)
+            check_telemetry_files(res, "run 2", root / "home", root / "tmp")
+        finally:
+            sentinel.close()
+
+
+def run_self_check(res: Results, exe: Path, telemetry: dict) -> subprocess.CompletedProcess:
+    """`exe --self-check`: it imports onnxruntime and builds the voice-filter model, so it gets a fresh HOME and TMPDIR,
+    looked at after, and every proxy variable at a sentinel watched for its whole life."""
+    sc_root = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-selfcheck-"))
+    sc_sentinel = Sentinel()
+    try:
+        for d in ("home", "tmp"):
+            (sc_root / d).mkdir()
+        sc_env = {"PATH": os.devnull, "HOME": str(sc_root / "home"), "TMPDIR": str(sc_root / "tmp"),
+                  "NO_PROXY": "", "no_proxy": ""}
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            sc_env[k] = sc_sentinel.url
+        r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True, env=sc_env, timeout=120)
+        check_telemetry_files(res, "self-check", sc_root / "home", sc_root / "tmp")
+        net = sc_sentinel.unexpected()
+        telemetry.setdefault("unexpected", []).extend(net)
+        res.check("self-check: no network request during its whole life", not net, net or None)
+    finally:
+        sc_sentinel.close()
+        shutil.rmtree(sc_root, ignore_errors=True)
+    return r
 
 
 def main() -> int:
@@ -540,6 +1405,10 @@ def main() -> int:
     ap.add_argument("--allow-missing", default="", help=f"comma-separated absences reported as skips instead of failures: {', '.join(ABSENCES)}")
     ap.add_argument("--report", type=Path)
     ap.add_argument("--gallery-dl-wheel", type=Path, help="the pinned gallery-dl wheel (ao_worker/toolpins.py), to check the bundle runs it")
+    ap.add_argument("--telemetry-control", action="store_true",
+                    help="also run the control first: onnxruntime alone in this Python without the switch (FR-872), "
+                         "gone within 3 s of its start; fails the run when it is not in time or writes no file, and the "
+                         "program's file checks also look where it wrote (CI passes it)")
     args = ap.parse_args()
     allow = {x.strip() for x in args.allow_missing.split(",") if x.strip()}
     if allow - set(ABSENCES):
@@ -547,7 +1416,18 @@ def main() -> int:
     exe = args.worker.resolve()
     res = Results(allow)
 
-    r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True, env={"PATH": os.devnull, "HOME": tempfile.gettempdir()}, timeout=120)
+    # FR-872: the places outside the smoke root the voice filter's library may use, before anything runs.
+    first_listing = real_listing()
+    telemetry = res.info.setdefault("telemetry", {})
+    if args.telemetry_control:
+        # The control runs FIRST, before the program is started at all; the program's file checks then look at exactly
+        # the places it revealed too (res.revealed).
+        control = telemetry_control(first_listing)
+        telemetry["control"] = control
+        control_checks(res, control)
+    real_extra = [Path(f) for f in res.revealed["real"]]
+    program_listing = real_listing(real_extra)  # after the control, before the program first runs
+    r = run_self_check(res, exe, telemetry)
     try:
         sc = json.loads(r.stdout)
     except ValueError:
@@ -591,6 +1471,19 @@ def main() -> int:
         fx = make_fixtures(fxdir, shutil.which("ffmpeg"))
         run_without_tools(res, exe, root, fx)
         run_with_tools(res, exe, root, fx, args.models_dir, have_model)
+
+    # FR-872: nothing new or changed where the library may write when it ignores HOME and TMPDIR, nor at the real
+    # places where the control wrote.
+    changed = listing_changes(program_listing, real_listing(real_extra))
+    telemetry.setdefault("files", []).extend(changed)
+    res.check("nothing new or changed in the real user's folders the voice filter's library may use "
+              "(~/Library/Caches, ~/.cache, ~/Library/Application Support: Microsoft/DeveloperTools/.onnxruntime; "
+              ".ses in the temp folder and /tmp; the real places where the control wrote)", not changed, changed or None)
+    if "control" in telemetry:
+        print(f"telemetry control: {telemetry['control']}", flush=True)
+    line = telemetry_line(telemetry)
+    res.info["telemetryLine"] = line
+    print(line, flush=True)
 
     failed = res.failed
     skipped = [c["name"] for c in res.checks if c["status"] == "skipped"]
