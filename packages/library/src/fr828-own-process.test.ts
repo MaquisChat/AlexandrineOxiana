@@ -298,6 +298,24 @@ describe("FR-828 point 4: the job process launcher", () => {
     expect(overflows).toBe(1);
   });
 
+  it("E: an error on a pipe ends the reader once: the unfinished line is dropped, `end` is called once, nothing is thrown", async () => {
+    const input = new PassThrough();
+    const got: string[] = [];
+    let ends = 0;
+    readLines(input, 100, { line: (t) => void got.push(t), end: () => void ends++ });
+    // Without a listener of the reader's own, the stream's `error` would end this whole process (an uncaught error).
+    expect(input.listenerCount("error")).toBe(1);
+    input.write("a\nb");
+    await new Promise((r) => setImmediate(r));
+    input.destroy(new Error("a read error"));
+    await new Promise((r) => setImmediate(r));
+    expect(got).toEqual(["a"]);
+    expect(ends).toBe(1);
+    input.emit("end"); // a later end of the stream does nothing more
+    expect(got).toEqual(["a"]);
+    expect(ends).toBe(1);
+  });
+
   it("F11: the stand-in, as the helper: a request line it cannot read gets ONE refused frame and exit code 2", async () => {
     const child = spawn(process.execPath, [STANDIN, "ok"], { stdio: ["pipe", "pipe", "ignore"] });
     started.push(child);

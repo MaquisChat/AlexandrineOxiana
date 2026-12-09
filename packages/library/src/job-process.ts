@@ -127,7 +127,8 @@ export const FRAME_MAX_BYTES = 128 * 1024 * 1024;
 /**
  * Reads `input` line by line ("\n", a "\r" before it dropped) and never holds more than `maxBytes` of one line: the
  * rest of a longer line is dropped while it is read (`overflow` is called once, as soon as the line passes the bound),
- * and the line is then given cut (`cut` true). A last line without "\n" is given at the end. `end` once, after it.
+ * and the line is then given cut (`cut` true). A last line without "\n" is given at the end. `end` once, after it. An `error` of
+ * `input` ends the reader too (its unfinished line dropped, `end` once).
  */
 export function readLines(
   input: NodeJS.ReadableStream,
@@ -173,8 +174,21 @@ export function readLines(
       start = nl + 1;
     }
   });
+  let ended = false;
   input.on("end", () => {
+    if (ended) return;
+    ended = true;
     if (size > 0 || cut) give(false);
+    on.end();
+  });
+  // A read error must never end this process (an `error` without a listener would): it ends the reader, once; the
+  // unfinished line is dropped, and a later `end` does nothing more.
+  input.on("error", () => {
+    if (ended) return;
+    ended = true;
+    parts = [];
+    size = 0;
+    cut = false;
     on.end();
   });
 }
