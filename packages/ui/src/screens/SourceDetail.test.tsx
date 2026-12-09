@@ -1051,10 +1051,10 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(lineOf(region, "talk.m4a")).toBeTruthy();
   });
 
-  it("a refusal: the panel reads the record again and shows the service's own sentence (no new one); the line stays", async () => {
+  it("a refusal: the panel reads the record again and shows the service's own sentence (no new one); the line stays; the focus goes to the Files heading (R29-H H-3)", async () => {
     const reason = "Record a legal basis for identifiable data before storing it";
     const asked = serve([gone("gone", "talk.m4a")], { refuse: { status: 403, error: { code: "POLICY_DENIED", message: "This project's rules do not allow that.", reason } } });
-    const { region } = await panel();
+    const { region, heading } = await panel();
     const user = userEvent.setup();
     const reads = asked.reads;
     fireEvent.contextMenu(lineOf(region, "talk.m4a")!);
@@ -1065,6 +1065,7 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(asked.hides).toEqual(["gone"]);
     expect(lineOf(region, "talk.m4a")).toBeTruthy();
     expect(notListed(region)).toBeNull();
+    expect(document.activeElement).toBe(heading);
   });
 
   it("a refusal of List again also reads the record again and shows the service's sentence", async () => {

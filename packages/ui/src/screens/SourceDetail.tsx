@@ -607,8 +607,12 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     setLineMenu(undefined);
     back?.focus();
   };
-  /** A change of the lines (a hide, List again): the answer is the record; a refusal reads it again and says why. */
-  const changeLines = async (call: () => Promise<unknown>) => {
+  /**
+   * A change of the lines (a hide, List again): the answer is the record; a refusal reads it again and says why.
+   * `refusedToHeading`: the control that asked is gone (the menu's item), so a refusal also puts the focus on the
+   * "Files" heading, as an answer does (R29-H H-3).
+   */
+  const changeLines = async (call: () => Promise<unknown>, refusedToHeading = false) => {
     if (readOnly || rowsBusy) return;
     const g = gen.current;
     setRowsBusy(true);
@@ -623,13 +627,14 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       if (g !== gen.current) return;
       setError(failed(err, "The change could not be saved."));
       setReloads((n) => n + 1);
+      if (refusedToHeading) filesHeading.current?.focus();
     } finally {
       if (g === gen.current) setRowsBusy(false);
     }
   };
   const hideLine = (assetId: string) => {
     setLineMenu(undefined);
-    void changeLines(() => api.sources.hideRow(projectId, sourceId, assetId));
+    void changeLines(() => api.sources.hideRow(projectId, sourceId, assetId), true);
   };
   const listAgain = () => void changeLines(() => api.sources.showRows(projectId, sourceId));
 
