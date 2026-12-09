@@ -4197,4 +4197,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) **K12:** with Node 22.23.5, the real assertion passes without an injected handle and fails the same existing assertion when a benign inheritable pipe is pre-opened at fd 142. CI FD targets and provenance remain unknown.
 (3) **Scope and concurrent work:** the worker packaging change awaits the owner's approval. The FR-893 builder restarted from the clean join on a separate branch. The interface fix is being verified.
 
-Next ruling R996; next list number FR-899.
+## R996 — The lighter-process screen-reader timer fix is accepted and merged into `work-r30-join`; K12 remains a build gate (23:10 UTC, 9 December 2026)
+
+(1) The accepted fix on `work-r30-announcement` (2dab1203) is merged into `work-r30-join`; its actual head is ca44d6bb.
+(2) The test moved the simulated wall clock back 1 ms and reproduced the missing announcement on the original code. The current hold timer now releases the queued announcement when it fires. Independent source review found no issues. The 244 `FindAcquire` tests passed in both the builder's and the coordinator's runs. The coordinator's UI typecheck passed.
+(3) The precise timing of the GitHub failure is unknown. The worker isolation failure still blocks build 30.
+
+Next ruling R997; next list number FR-899.
