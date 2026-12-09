@@ -285,3 +285,109 @@ None was missed, and none was caught only by a time-out.
 | typecheck packages/ui | exit 0 | S3-fix-35-final2-typecheck-ui.log |
 
 Status `--short` is empty, and no process of mine is left.
+
+## Rulings after the second look (R-L1, R-L2, R-L3, R-U3, R-L6)
+
+Checked first: head 3c4c6cd, status empty. New head: **67ac98f**, one commit on top of 3c4c6cd. Status is empty;
+nothing was pushed.
+
+**R-L1: done.** Probe E1 is now a test in `Library.lockWait.test.tsx`: "a running-transcriptions read sent when the
+screen opens and answered during the lock's wait, listing the locked project's run, shows no line, also when the lock's
+own read fails". The read sent at the screen's opening is held, then answered after the press with a run of p2. The
+lock's own read after the answer fails (500). The test asserts that no "Transcribing recordings" line shows during the
+wait or after the answer. It passes at HEAD. With `lockEpoch.current += 1` moved after the await it fails by assertion:
+`no line from the earlier read during the wait: expected <span></span> to be null`.
+
+**R-L2: done.** Probe P6 is now a test in the stage file: "the wait's own timer holds the bound". A helper
+`engineWaitsNever()` makes the session's worker client's `processesEnded` and `settledFor` never resolve, through spies
+restored in a `finally`. The lock answers `{ unlocked: false }` in at least 1 990 ms and under 3 000 ms; measured
+2 001 ms. With the timer at `left * 2` it fails by assertion: `expected 3999 to be less than 3000`. The timer test's
+title and message now say what is counted: "the timers set in lockSettled (its own and the engine's two waits')".
+
+**R-L3: done.** In `state.ts`, `const left = Math.min(LOCK_SETTLE_BOUND_MS, Math.max(0, LOCK_SETTLE_BOUND_MS -
+(performance.now() - at)));`. The method's comment says that `left` is never more than the bound. Test: "the time left
+is never more than the bound". Both engine waits never resolve, and `lockSettled` is called with `performance.now() +
+60_000`. It is raced against a 4-second timer, which is cleared in a `finally`. The test asserts "resolved" and a time
+under 3 000 ms; measured 2 004 ms. First failure at 3c4c6cd: `AssertionError: expected 'late' to be 'resolved'`
+(`S3-fix-36-service-red-l3.log`).
+
+**R-U3: done.** In the "Lock project" handler, `const pressed = lockEpoch.current;` is taken after the raise. The
+request is wrapped in `try { await api.projects.lock(...) } catch (err) { … throw err; }`. The catch does three things:
+- It reads the project list again with `api.projects.list()`. This is the read `reloadProjects` makes.
+- When `pressed === lockEpoch.current && mounted.current`, it shows the answer with `showProjects(list)`. A failure of
+  the read is swallowed (`() => {}`).
+- It rethrows, so `edit`'s existing failure line shows as before.
+
+When the service's list says the project is unlocked, `locked` turns false, because `markLocked` had already taken the
+id out of `unlockedHere`. The screen's own effects then read the sources and collections again. No sentence or control
+was added. The handler's comment says the screen follows the service's list after a failed lock.
+
+I did not call `reloadProjects` itself, because it has no epoch check. That is why I answer the coordinator's question
+with "yes, it can":
+- Press 1 fails, and the list read goes out. While it is out the person unlocks with the form and presses
+  "Lock project" again (press 2).
+- If that read's answer was made while the service still held the key, it says "unlocked".
+- Shown without a check, it would turn `locked` false: press 2's lock would be undone on screen while the service has
+  the project locked.
+
+So the answer is dropped when a lock was pressed after the read was sent: `pressed === lockEpoch.current`, as the
+running-transcriptions read does. Test (5d) covers it. With the check removed (mutation U3-no-epoch-check) it fails by
+assertion: `the late list read does not undo the second lock: expected null not to be null`. Before R-U3, no read was
+made after a failed lock, so there was nothing to drop.
+
+Test (5) is replaced by (5a), (5b), (5c), plus (5d) for the check above. The stand-in service now models p2's lock
+state: an unlock unlocks it; a lock locks it on arrival, or on failure only with `lockedOnFailure`. The list answers
+with that state. After a failed lock, the list reads can fail (`listFails`) or be held (`holdList`), and a held answer
+is made when the read arrives.
+- **(5a)** The lock answers 500 and the service still holds the key. The screen shows "Locking the project could not
+  be done.", the project's sources again, and "Lock project", with no passphrase typed (unlocks still 1). A press then
+  sends a second lock. First failure at 3c4c6cd: `AssertionError: the project's sources are shown again: expected null
+  not to be null` (`S3-fix-37-ui-red-u3.log`).
+- **(5b)** The lock fails but the service locked. After the list read, the screen stays locked: the form is shown, the
+  list is gone, there is no "Lock project", and the failure line shows. At 3c4c6cd it fails at `expected +0 to be 1`,
+  because no list read was made.
+- **(5c)** The lock fails and the list read fails too. The screen stays locked, with only the failure line, and nothing
+  is thrown unhandled. At 3c4c6cd it fails as (5b).
+- **(5d)** As above. At 3c4c6cd it fails as (5b).
+
+**R-L6: done.**
+- K21b now also spies on `lockEncryptedNow` and asserts that the call just before `lockSettled`'s is `publishState`
+  (`toContain(waitBegan - 1)`) and the one before that is the lock's own steps (`waitBegan - 2`). With `publishState()`
+  moved after the wait it fails: `the call just before the wait is publishState: expected [ 3 ] to include 1`.
+- In `lock-during-change.test.ts`, each 4-second timer is kept in `late` and cleared right after the race.
+
+### Mutations (each alone, restored with git checkout)
+
+| Mutation | Log (`S3-fix-mut-…`) | Result |
+|---|---|---|
+| `lockEpoch` raised after the await | L-epoch-after-await-Library.lockWait | ASSERTION: the E1 test `no line from the earlier read during the wait` |
+| the own timer at `left * 2` | L-timer-double-fr825-service-lock | ASSERTION: own-timer test `expected 3999 to be less than 3000`; future-`at` test `expected 4001.2 to be less than 3000` |
+| the clamp's `Math.min` removed | L-no-min-fr825-service-lock | ASSERTION: future-`at` test `expected 'late' to be 'resolved'` |
+| R-U3's read removed | U3-read-removed-Library.lockWait | ASSERTION: (5a) `the project's sources are shown again`; (5b), (5c) and (5d) `expected +0 to be 1` |
+| R-U3's read after a successful lock only | U3-read-on-success-only-Library.lockWait | ASSERTION: the same four |
+| R-U3's epoch check removed (extra) | U3-no-epoch-check-Library.lockWait | ASSERTION: (5d) `the late list read does not undo the second lock` |
+| `publishState()` after the wait | M-publish-after-fr825-service-lock | ASSERTION: K21b `the call just before the wait is publishState: expected [ 3 ] to include 1` |
+| `markLocked` after the await | U3-marklocked-after-Library.lockWait | ASSERTION: (1), (2), (5b), (5c); (4) and (5d) by a testing-library "unable to find" error |
+| the old `locking` guard put back | U3-guard-back-Library.lockWait | ASSERTION: (4) `a second lock request is sent before anything is answered: expected 1 to be 2` |
+| R-E's guard outside the `try` | E2-guard-outside-fr825-service-lock | ASSERTION: the unknown-id test `expected 'rejected: NotFoundError: …' to be 'resolved'` |
+| the timer not cleared | M-timer-not-cleared-fr825-service-lock (run 2); run 1 kept as …-run1.log | ASSERTION: the timer test `every timer lockSettled set was cleared by the answer: expected [ 1996.6 ] to deeply equal []` |
+
+None was missed. One time-out in a mutation run: in the first run of "timer not cleared", test 3f (an OCR and a
+viewing copy run again at the unlock) failed by `Test timed out in 60000ms`. Rules say to run it once more. In the
+second run 3f passed and only the timer test failed, by assertion. 3f passed in every other run, including all the
+final runs.
+
+### Final runs
+
+| Run | Result | Log |
+|---|---|---|
+| service `src/fr825-service-lock.test.ts` | 30 passed, 80.1 s | S3-fix-42-final3-service-lock.log |
+| service `src/lock-during-change.test.ts` | 3 passed | S3-fix-43-final3-lock-during-change.log |
+| service `src/transcription-jobs.test.ts` | 45 passed | S3-fix-44-final3-transcription-jobs.log |
+| ui `src/screens/Library.lockWait.test.tsx` | 9 passed | S3-fix-45-final3-ui-lockwait.log |
+| ui `src/screens/Library.test.tsx` | 79 passed | S3-fix-46-final3-ui-library.log |
+| ui `src/screens/Library.firstReads.test.tsx` | 18 passed | S3-fix-47-final3-ui-firstreads.log |
+| typecheck apps/library-service | exit 0 | S3-fix-48-final3-typecheck-service.log |
+| typecheck packages/ui | exit 0 | S3-fix-49-final3-typecheck-ui.log |
+
+S3-L5 was not touched, as ruled. Status `--short` is empty, and no process of mine is left.
