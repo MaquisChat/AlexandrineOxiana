@@ -458,6 +458,23 @@ def test_one_job_sets_no_core_files(tmp_path, helpers):
         assert meta["pdeathsig"] == 9  # SIGKILL when the parent dies
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux's")
+def test_harden_makes_the_process_not_dumpable():
+    """After harden() no core file is written even by a crash handler that pipes cores, and no other process of the
+    same user can read the helper's memory: prctl(PR_GET_DUMPABLE) reads 0. (J1 runs a whole job through main
+    afterwards.)"""
+    code = ("import ctypes\nfrom ao_worker import one_job\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "before = libc.prctl(3, 0, 0, 0, 0)\n"  # PR_GET_DUMPABLE
+            "one_job.harden()\n"
+            "print(before, libc.prctl(3, 0, 0, 0, 0))\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=WORKER, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    before, after = r.stdout.split()
+    assert before == "1", "the child should start dumpable, or this test proves nothing"
+    assert after == "0", f"PR_GET_DUMPABLE after harden(): {after}"
+
+
 RECORD_AT_READ = """
 import ctypes, json, os, resource, sys
 from ao_worker import one_job

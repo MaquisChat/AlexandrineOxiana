@@ -83,7 +83,7 @@ project is locked. Nothing in the app starts it yet. Its line protocol, one JSON
   Anything a library prints goes to standard error, never between the frames.
 - **Standard error:** logs, with codes and counts only.
 
-It sets no core files, starts no child process and has no scratch folder; with `returnText` it writes nothing.
+It sets no core files (on Linux it is also not dumpable: `PR_SET_DUMPABLE` 0), starts no child process and has no scratch folder; with `returnText` it writes nothing.
 
 ## API
 

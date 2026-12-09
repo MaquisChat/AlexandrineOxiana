@@ -21,7 +21,9 @@ The line protocol (each line one JSON object, ASCII only):
 - Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
 
 It refuses to run with an access token in its environment (it needs none), it sets no core files (a core file would
-hold the recording), on Linux it dies with its parent (PR_SET_PDEATHSIG), and it starts no child process.
+hold the recording), on Linux it dies with its parent (PR_SET_PDEATHSIG) and is not dumpable (PR_SET_DUMPABLE 0:
+no core file even through a crash handler, no reading of its memory by other processes), and it starts no child
+process.
 """
 from __future__ import annotations
 
@@ -42,6 +44,7 @@ EXIT_REFUSED = 2
 TOKEN_ENV = "AO_WORKER_TOKEN"
 JOB_TYPE = "audio.transcribe"
 PR_SET_PDEATHSIG = 1
+PR_SET_DUMPABLE = 4
 NO_CHILD = "no child process in a one-job process"
 
 
@@ -50,7 +53,8 @@ class Refused(Exception):
 
 
 def harden() -> None:
-    """No core files (they would hold the recording); on Linux, SIGKILL when the parent dies."""
+    """No core files (they would hold the recording); on Linux, SIGKILL when the parent dies, and not dumpable (no
+    core even through a crash handler that pipes cores, no reading of its memory by other processes of the user)."""
     if os.name == "posix":
         import resource
 
@@ -62,6 +66,12 @@ def harden() -> None:
 
             ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
         except Exception:  # noqa: BLE001 - the life line still ends the process
+            pass
+        try:
+            import ctypes
+
+            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        except Exception:  # noqa: BLE001 - RLIMIT_CORE still holds
             pass
 
 
