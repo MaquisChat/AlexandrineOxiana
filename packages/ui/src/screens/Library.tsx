@@ -415,7 +415,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   /**
    * R28 (finding 2, second rulings): each read of the running transcriptions takes a number; `applied` is the number of
    * the newest read whose answer was used, and an answer of a lower number is dropped. `lockEpoch` goes up each time
-   * "Lock project" succeeds, before the lock's own read is sent; an answer to a read sent before that is dropped too.
+   * "Lock project" is pressed (FR-828 point 4: at the press, before the answer); an answer to a read sent before that is
+   * dropped too.
    */
   const readSeq = useRef(0);
   const applied = useRef(0);
@@ -433,7 +434,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     const epoch = lockEpoch.current;
     api.runningTranscriptions().then(
       (list) => {
-        // a newer read's answer was used, or a lock succeeded since this read was sent: it neither seeds nor prunes
+        // a newer read's answer was used, or a lock was pressed since this read was sent: it neither seeds nor prunes
         if (n < applied.current || epoch !== lockEpoch.current) return;
         applied.current = n;
         const listed = new Map(list.map((t) => [`transcription:${t.jobId}`, t]));
@@ -937,9 +938,12 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                 locking.current = true;
                 edit("Locking the project", async () => {
                   try {
-                    await api.projects.lock(project.id);
+                    // FR-828 point 4: the service counts the project locked at once but answers only once its work has
+                    // stopped (up to 2 s), so the screen counts it locked at the press; an unlock made while the answer
+                    // is out is not undone when it comes. A failed lock leaves it shown locked (the safe direction).
                     markLocked(project.id);
                     lockEpoch.current += 1;
+                    await api.projects.lock(project.id);
                     readTranscriptions();
                   } finally {
                     locking.current = false;
