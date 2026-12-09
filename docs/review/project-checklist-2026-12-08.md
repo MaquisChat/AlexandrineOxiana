@@ -2,6 +2,8 @@
 
 *Written 8 December 2026, 10:30 pm US Central, at the owner's request. All times are US Central.*
 
+*Updated 11:35 pm Central the same evening: the Microsoft-report fix is closed; build request 29 moves from about 8 am to about 5 am Wednesday.*
+
 *Updated 10:50 pm Central the same evening: the two second looks are back; build request 29 moves from about 6 am to about 8 am Wednesday.*
 
 **How to read the dates.** They assume work can go on without a pause for usage, that reviews find nothing large, and that the Mac builds turn green. Dates for this week rest on measured times. Dates for Phase 2 rest on the scope paper of 25 November, stretched by what the last week showed (safety rounds took about five of the last six days). Everything after Phase 2 has no plan yet: those are guesses, given as ranges.
@@ -29,10 +31,10 @@ Signs: ✅ done · 🔄 in work now · ⬜ not started · ⏸ waits for the owne
 - ⏸ Build 28: requested. I cannot see GitHub's result from here: I need the colour of its two runs from you.
 - Round 29:
   - ✅ The transcription helper (stage 1) and "Hide from this list"
-  - 🔄 The fix that stops the voice filter's library reporting to Microsoft: the second look found a fault in the build's check tool (not in the app); a second fix round is running. Closed about **2:30 am Wednesday 9 December**.
-  - ⬜ **Build request 29** (helper, "Hide from this list", the Microsoft fix): about **8 am Wednesday 9 December**. Then GitHub needs about 25 minutes, and I need the colours from you.
+  - ✅ The fix that stops the voice filter's library reporting to Microsoft: closed at 11:35 pm Central on Tuesday 8 December, after my own check of its second fix round (the fault was in the build's check tool, not in the app).
+  - 🔄 **Build request 29** (helper, "Hide from this list", the Microsoft fix): all three parts are closed; joining and the whole verification come next. About **5 am Wednesday 9 December**. Then GitHub needs about 25 minutes, and I need the colours from you.
   - ✅ Stage 2 (each transcription in its own process): closed at 11:02 pm Central on Tuesday 8 December, after my own check of its last small fix round.
-  - 🔄 Stages 3 to 5 (the lock waits until a transcription has really stopped; leftover copies erased safely): stage 3 is being built. All three closed about **midday Thursday 10 December**.
+  - 🔄 Stages 3 to 5 (the lock waits until a transcription has really stopped; leftover copies erased safely): stage 3 is built and with its reviewer. All three closed about **midday Thursday 10 December**.
   - ⬜ **Build request 30** (stages 2 to 5, two smaller privacy switches): **Thursday 10 December, evening**. It is held back until a Mac run of build 29 is known green.
   - ⬜ About a dozen small entries left on the review list: **Friday 11 to Saturday 12 December**.
 
