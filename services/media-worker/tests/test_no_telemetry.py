@@ -351,3 +351,138 @@ def test_u6_onnxruntime_version_is_the_one_checked():
     m = re.search(r"^onnxruntime==(\S+)", pins, re.MULTILINE)
     assert m and m.group(1) == PINNED, VERSION_MESSAGE
     assert metadata.version("onnxruntime") == PINNED, VERSION_MESSAGE
+
+
+# ---------- the smoke test's control (packaging/smoke_test.py, `--telemetry-control`), with stand-in children ----------
+# None of these children loads onnxruntime: each stands in for the control's child, and the real home, its caches and
+# the temp folders are stand-ins under tmp_path.
+
+
+def _smoke_module():
+    spec = importlib.util.spec_from_file_location("fr872_smoke_test", PACKAGING / "smoke_test.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def smoke(tmp_path, monkeypatch):
+    st = _smoke_module()
+    rh = tmp_path / "realhome"
+    realtmp = tmp_path / "realtmp"
+    for d in (rh, realtmp):
+        d.mkdir()
+    dev = Path("Microsoft") / "DeveloperTools" / ".onnxruntime"
+    monkeypatch.setattr(st, "real_home", lambda: rh)
+    monkeypatch.setattr(st, "real_places", lambda: [rh / "Library" / "Caches" / dev, rh / ".cache" / dev,
+                                                    rh / "Library" / "Application Support" / dev, realtmp / ".ses"])
+    monkeypatch.setattr(st, "control_roots", lambda: [rh / "Library" / "Caches", rh / "Library" / "Application Support",
+                                                      rh / ".cache", realtmp])
+    return st, rh, realtmp
+
+
+STAND_IN_TAIL = "print('imported', flush=True)\nimport time\ntime.sleep(60)\n"
+
+
+def _writes(*paths: Path) -> str:
+    """A stand-in body that writes `paths` (making their folders), then prints its line and waits."""
+    lines = ["import os"]
+    for p in paths:
+        lines += [f"os.makedirs({str(p.parent)!r}, exist_ok=True)", f"open({str(p)!r}, 'w').write('x')"]
+    return "\n".join(lines) + "\n" + STAND_IN_TAIL
+
+
+def _control(st, body: str, first=None) -> tuple[dict, list[str]]:
+    st.CONTROL_BODY = body
+    info = st.telemetry_control(st.real_listing() if first is None else first)
+    res = st.Results(set())
+    st.control_checks(res, info)
+    return info, res.failed
+
+
+def test_smoke_control_child_starts_its_watchdog_before_it_loads_the_library():
+    st = _smoke_module()
+    child = st.control_child()
+    assert "import onnxruntime" in child
+    assert child.index("setitimer") < child.index("import onnxruntime")
+    assert child.index("os._exit") < child.index("import onnxruntime")
+
+
+@pytest.mark.parametrize("body", [STAND_IN_TAIL, "import re\nre.match(r'(a*)*b', 'a' * 64)\n" + STAND_IN_TAIL],
+                         ids=["sleeping", "holding-the-interpreter-lock"])
+def test_smoke_control_child_is_gone_by_itself_within_the_bound(body):
+    st = _smoke_module()
+    st.CONTROL_BODY = body
+    t0 = time.monotonic()
+    p = subprocess.Popen([sys.executable, "-I", "-c", st.control_child()], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    try:
+        p.wait(10)  # nobody kills it
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    assert time.monotonic() - t0 <= st.CONTROL_KILL_S, f"the control's child lived {time.monotonic() - t0:.1f} s"
+
+
+def test_smoke_control_with_a_late_line_is_not_in_time_and_fails(smoke):
+    st, rh, _ = smoke
+    t0 = time.monotonic()
+    info, failed = _control(st, "import time\ntime.sleep(4)\n" + STAND_IN_TAIL)  # the review's case 6
+    assert time.monotonic() - t0 < 15
+    assert info["livedMs"] <= st.CONTROL_KILL_S * 1000, info
+    assert not info["lineInTime"], info
+    assert any("gone within" in n for n in failed), failed
+    assert any("wrote files" in n for n in failed), failed  # nothing loaded: the file checks would prove nothing
+    assert "NOT IN TIME" in st.telemetry_line({"files": [], "quiet": [], "control": info})
+
+
+def test_smoke_control_fails_and_removes_nothing_when_something_else_wrote_before_it(smoke):
+    st, rh, _ = smoke
+    (rh / ".cache").mkdir()
+    first = st.real_listing()
+    other = rh / ".cache" / "Microsoft" / "DeveloperTools" / ".onnxruntime" / "deviceid"
+    other.parent.mkdir(parents=True)
+    other.write_text("another process's")  # the review's case 4: after the first listing, before the control
+    info, failed = _control(st, STAND_IN_TAIL, first)
+    assert any("unchanged" in n for n in failed), failed
+    assert str(other) in info["changedBeforeControl"]
+    assert other.read_text() == "another process's" and info["removedUnderRealHome"] == []
+
+
+def test_smoke_control_removes_only_what_its_own_child_wrote(smoke):
+    st, rh, realtmp = smoke
+    (rh / "Library").mkdir()
+    keep = rh / "Library" / "Application Support" / "Kept" / "deviceid"
+    keep.parent.mkdir(parents=True)
+    keep.write_text("there before")
+    dev = rh / ".cache" / "Microsoft" / "DeveloperTools" / ".onnxruntime"
+    other_place = rh / "Library" / "Application Support" / "Other" / "Deeper" / "onnxruntime.db"
+    info, failed = _control(st, _writes(dev / "deviceid", other_place, realtmp / "sub" / ".ses", keep))
+    assert failed == [], failed
+    # Where it wrote: the listed place and a place only the widened look sees, and the temp folder.
+    assert str(dev / "deviceid") in info["realPlaces"] and str(other_place) in info["realPlaces"], info
+    assert str(realtmp / "sub" / ".ses") in info["realPlaces"] and str(keep) in info["realPlaces"]
+    # Removed: what it created under the real home, and the folders it made (~/.cache included); kept: what was
+    # there before (even if changed) and anything outside the real home.
+    assert not (rh / ".cache").exists() and not (rh / "Library" / "Application Support" / "Other").exists()
+    assert keep.exists() and (realtmp / "sub" / ".ses").exists()
+
+
+def test_smoke_control_that_sees_no_file_fails(smoke):
+    st, _, _ = smoke
+    info, failed = _control(st, STAND_IN_TAIL)  # the review's case 5
+    assert info["lineInTime"] and info["livedMs"] <= st.CONTROL_KILL_S * 1000, info
+    assert [n for n in failed if "wrote files" in n], failed
+    line = st.telemetry_line({"files": [], "quiet": [], "watchedS": 30, "control": info})
+    assert line.startswith("telemetry: ") and "prove nothing" in line and '"' not in line, line
+
+
+def test_smoke_control_removes_the_folders_it_made_above_a_listed_place_even_after_a_cut_short_walk(smoke, monkeypatch):
+    st, rh, _ = smoke
+    monkeypatch.setattr(st, "CONTROL_WALK_BUDGET_S", 0)  # the widened look gives up at once
+    dev = rh / ".cache" / "Microsoft" / "DeveloperTools" / ".onnxruntime"
+    info, failed = _control(st, _writes(dev / "deviceid"))
+    assert failed == [] and not info["walk"]["complete"], (failed, info["walk"])
+    assert str(dev / "deviceid") in info["realPlaces"]
+    assert not (rh / ".cache").exists(), sorted(str(p) for p in rh.rglob("*"))

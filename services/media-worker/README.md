@@ -167,18 +167,19 @@ MP4 muxer writes it with four decimals, e.g. `+40.7000-074.0000/`).
 The voice filter of faster-whisper runs on onnxruntime, whose usage reporting ("telemetry") is on by
 default (FR-872). At its first import it writes a device id and a small database under
 `<cache>/Microsoft/DeveloperTools/.onnxruntime/` and a session file `.ses` in the temp folder, and about
-9 seconds later it tries to send a report to `mobile.events.data.microsoft.com` (through `HTTPS_PROXY`
-when set). The report holds no word of the user's material, but the full path of the program, the
+9 seconds later it tries to send a report to `mobile.events.data.microsoft.com` (the Linux library
+through `HTTPS_PROXY` when set; what the Mac library obeys is not known). The report holds no word of the user's material, but the full path of the program, the
 system, the processor and that device id.
 
 `ORT_DISABLE_TELEMETRY=1` in the process's environment BEFORE the first `import onnxruntime` stops all
 of it (no file, no connection); set later it does nothing, the library's own
 `disable_telemetry_events()` does nothing, and `0` leaves it on. So the worker forces it to `1` (an
-assignment, never `setdefault`) as the first statement of two files: `ao_worker/__init__.py` (for
+assignment, never `setdefault`) before any other import in two files: `ao_worker/__init__.py` (for
 `python -m ao_worker`, `python -m ao_worker.one_job` and the tests) and `packaging/entry.py` (the
 packaged program in every mode: the worker, `--one-job`, `--self-check`, the `-m` children). The app
 also puts `ORT_DISABLE_TELEMETRY=1` into every worker's environment (`workerEnv()` in
-`packages/library/src/worker-client.ts`).
+`packages/library/src/worker-client.ts`), and the worker puts it into the environment of every tool it
+starts (`jobs.child_env()`).
 
 `tests/test_no_telemetry.py` proves it with fresh, empty HOME, XDG_CACHE_HOME and TMPDIR and every proxy
 variable at a local listener: no file after `import ao_worker` and the voice filter (with the variable
@@ -288,13 +289,24 @@ requests: none may be made while starting, answering `/health`, or transcribing 
 disk, and no record is thrown away: apart from the model download that run 1's transcription without
 a model tries, any request during a worker's whole life fails the run. For the voice filter's library
 (FR-872, "What the worker's libraries would do by themselves"): run 2's worker lives at least 25 s
-after its first transcription began with no request in that time; none of the library's files may be
-under the program's HOME and TMPDIR after the self-check, each worker and the one-job checks, nor new
-or changed in the real user's `~/Library/Caches`, `~/.cache` or `~/Library/Application Support`
-(`Microsoft/DeveloperTools/.onnxruntime`) or as `.ses` in the temp folder and `/tmp`;
-`--telemetry-control` (CI passes it, through `build-sidecars.mjs --telemetry-control`) also runs
-onnxruntime alone without the switch, killed at once after its import, and reports where its files
-appeared. One line starting `telemetry:` sums it up, and the CI run summaries repeat it. The only download is the `tiny` model, once, before any worker starts (kept in
+after its first transcription was submitted with no request in that time (the seconds really watched
+are reported; fewer than 25 fail); the self-check runs with the proxy variables at a sentinel, and any
+request during its life fails; none of the library's files may be under the program's HOME and TMPDIR
+after the self-check, each worker and the one-job checks (each with a HOME and TMPDIR of its own), nor
+new or changed in the real user's `~/Library/Caches`, `~/.cache` or `~/Library/Application Support`
+(`Microsoft/DeveloperTools/.onnxruntime`) or as `.ses` in the temp folder and `/tmp`.
+`--telemetry-control` (CI passes it, through `build-sidecars.mjs --telemetry-control`) first runs
+onnxruntime alone without the switch, before the program, its life bounded by its own watchdog (gone
+within 3 s of its start), and looks where it wrote: its fresh HOME and TMPDIR, the listed places, and
+every file named `deviceid`, `onnxruntime.db` or `.ses` that is new or changed under the real
+`~/Library/Caches`, `~/Library/Application Support`, `~/.cache`, the temp folders and `/tmp`; the
+program's file checks then also look at exactly those places. The run fails when the control is not in
+time, when the listed places changed before it (something else writes there; nothing of it is
+removed), or when it saw no file or could not load onnxruntime. The smoke test does not poll the
+program's sockets: the files are the fingerprint of the library's reporting having started, so once the
+control has shown that the library writes them on a system when its reporting is on, "no such file with
+the switch" proves that the reporting never started there. The network checks are the second line and,
+outside Linux, see only requests that go through the proxy variables. One line starting `telemetry:` sums it up, and the CI run summaries repeat it. The only download is the `tiny` model, once, before any worker starts (kept in
 `~/.cache/ao-worker-smoke-models` or `$AO_SMOKE_MODELS_DIR`; `--no-model-download` skips it). A
 missing fixture, model or tool **fails** the run; `--allow-missing model,clip,dng,ffmpeg,tesseract`
 turns the named absences into reported skips, for local experiments only (CI and the commands

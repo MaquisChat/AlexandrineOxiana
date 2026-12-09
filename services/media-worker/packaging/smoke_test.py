@@ -43,16 +43,26 @@ of the one-job helpers beside run 2's worker) fails the run.
 The voice filter's library, onnxruntime, would write a device id and files and send a usage report
 about 9 s after its import unless the program switches it off (FR-872; the smoke test does not set
 the switch for the program). So: run 2's worker stays alive at least 25 s after its first
-transcription began, and no request may come in that time; after the self-check (fresh HOME and
-TMPDIR), each worker and the one-job checks, none of its files (`deviceid`, `onnxruntime.db`,
-`.ses`, folders `Microsoft`, `.onnxruntime`) may be under the program's HOME and TMPDIR; and on
-macOS and Linux nothing may be new or changed in the real user's folders it may use when it
-ignores HOME (`~/Library/Caches`, `~/.cache`, `~/Library/Application Support`:
+transcription was submitted, and no request may come in that time (the seconds really watched are
+reported, and fewer than 25 fail); the self-check runs with the proxy variables at a sentinel of its
+own, and any request during its life fails the run; after the self-check, each worker and the
+one-job checks (each with a fresh HOME and TMPDIR of its own), none of its files (`deviceid`,
+`onnxruntime.db`, `.ses`, folders `Microsoft`, `.onnxruntime`) may be under the program's HOME and
+TMPDIR; and on macOS and Linux nothing may be new or changed in the real user's folders it may use
+when it ignores HOME (`~/Library/Caches`, `~/.cache`, `~/Library/Application Support`:
 `Microsoft/DeveloperTools/.onnxruntime`; `.ses` in the temp folder and /tmp), listed before the
-first program starts and after the last has ended. `--telemetry-control` (CI passes it) also runs
-the control: onnxruntime alone in this Python WITHOUT the switch, a fresh HOME and TMPDIR, killed
-at once after its import; where its files appeared is information, never a failure, and what it
-wrote under the real home is removed when it was not there before. One line starting
+first program starts and after the last has ended.
+
+`--telemetry-control` (CI passes it) runs the control FIRST, before the program: onnxruntime alone in
+this Python WITHOUT the switch, a fresh HOME and TMPDIR, its life bounded by its own watchdog (gone
+within 3 s of its start; the parent waits at most 5 s for its line). It looks where the library
+wrote: its fresh HOME and TMPDIR, the listed real places, and every file named like the library's
+that is new or changed under the real `~/Library/Caches`, `~/Library/Application Support`, `~/.cache`,
+the temp folders and /tmp (a bounded walk). The program's file checks then also look at exactly those
+places. The run FAILS when the control was not in time, when the listed places changed between the
+start and the control (something else writes there; nothing of it is removed), or when the control
+saw no file or could not load onnxruntime (the file checks would prove nothing on this system). What
+the control's own child wrote under the real home is removed, and nothing else. One line starting
 `telemetry:` sums it up (the CI run summaries show it).
 
 Every acceptance check is required: a missing fixture, model or tool FAILS the run, unless it is
@@ -97,6 +107,9 @@ class Results:
         self.checks: list[dict] = []
         self.info: dict = {}
         self.allow_missing = allow_missing
+        # FR-872: where the control saw the library write (paths relative to its fresh HOME and TMPDIR, real paths);
+        # the program's file checks look there too.
+        self.revealed: dict[str, list[str]] = {"home": [], "tmp": [], "real": []}
 
     def check(self, name: str, ok: bool, detail: object = None) -> bool:
         self.checks.append({"name": name, "status": "pass" if ok else "fail", "detail": detail})
@@ -188,8 +201,33 @@ def is_model_download(record: str) -> bool:
 TELEMETRY_FILE_NAMES = {"deviceid", "onnxruntime.db", ".ses"}
 TELEMETRY_DIR_NAMES = {"Microsoft", ".onnxruntime"}
 TELEMETRY_QUIET_S = 25  # run 2's worker lives at least this long after its first transcription began
-CONTROL_KILL_S = 3  # the control is killed at most this long after its import (its first sending attempt: ~9 s)
-CONTROL_CHILD = "import onnxruntime\nprint('imported', flush=True)\nimport time\ntime.sleep(60)\n"
+# The control's child ends ITSELF at most this long after its start (its first sending attempt: ~9 s after the import),
+# whatever happens: a watchdog started before its import (a real-time alarm, which the kernel delivers even while the
+# interpreter is busy, and a timer that ends the process as a second line). The parent waits at most
+# CONTROL_LINE_WAIT_S for the child's `imported` line, kills it then, and measures its life from its start.
+CONTROL_KILL_S = 3
+CONTROL_LINE_WAIT_S = 5
+CONTROL_WATCHDOG = (
+    "import os, signal, threading\n"
+    f"if hasattr(signal, 'setitimer'):\n    signal.setitimer(signal.ITIMER_REAL, {CONTROL_KILL_S - 0.5})\n"
+    f"_watchdog = threading.Timer({CONTROL_KILL_S - 0.4}, os._exit, (3,))\n"
+    "_watchdog.daemon = True\n"
+    "_watchdog.start()\n"
+)
+CONTROL_BODY = "import onnxruntime\nprint('imported', flush=True)\nimport time\ntime.sleep(60)\n"
+# Before the control, the library is loaded once WITH the switch (a cold disk or a first scan of its libraries would
+# otherwise count against the control's bound); that load too ends itself 8 s after its start.
+CONTROL_WARM_UP = ("import signal\nif hasattr(signal, 'setitimer'):\n    signal.setitimer(signal.ITIMER_REAL, 8)\n"
+                   "import onnxruntime\n")
+# The control's widened look (`control_roots()`): files with the library's names, at most this deep under each place,
+# within this many seconds per walk.
+CONTROL_WALK_DEPTH = 6
+CONTROL_WALK_BUDGET_S = 5.0
+
+
+def control_child() -> str:
+    """The control's child: the watchdog first, then the library loaded WITHOUT the switch."""
+    return CONTROL_WATCHDOG + CONTROL_BODY
 
 
 def telemetry_files(*dirs: Path) -> list[str]:
@@ -219,13 +257,14 @@ def real_places() -> list[Path]:
             Path(tempfile.gettempdir()) / ".ses", Path("/tmp") / ".ses"]
 
 
-def real_listing() -> dict[str, tuple[int, int]]:
-    """Path -> (modification time, size) of everything at and under `real_places()` (macOS and Linux only)."""
+def real_listing(extra: list[Path] | tuple = ()) -> dict[str, tuple[int, int]]:
+    """Path -> (modification time, size) of everything at and under `real_places()` and the places in `extra` (the
+    real places the control revealed), on macOS and Linux only."""
     out: dict[str, tuple[int, int]] = {}
     if sys.platform not in ("darwin", "linux"):
         return out
-    for place in real_places():
-        for p in [place, *(place.rglob("*") if place.is_dir() else [])]:
+    for place in [*real_places(), *extra]:
+        for p in [place, *(place.rglob("*") if place.is_dir() and not place.is_symlink() else [])]:
             try:
                 st = p.lstat()
             except OSError:
@@ -239,11 +278,103 @@ def listing_changes(before: dict, after: dict) -> list[str]:
     return sorted(p for p, v in after.items() if before.get(p) != v)
 
 
-def check_telemetry_files(res: Results, label: str, root: Path) -> None:
-    found = telemetry_files(root / "home", root / "tmp")
+def listing_differences(a: dict, b: dict) -> list[str]:
+    """What is new, changed or gone between two listings."""
+    return sorted(p for p in set(a) | set(b) if a.get(p) != b.get(p))
+
+
+def darwin_user_dirs() -> list[Path]:
+    """On macOS, the per-user temp and cache folders (`confstr`), which may differ from $TMPDIR."""
+    out: list[Path] = []
+    if sys.platform != "darwin":
+        return out
+    for name, number in (("CS_DARWIN_USER_TEMP_DIR", 65537), ("CS_DARWIN_USER_CACHE_DIR", 65538)):
+        try:
+            value = os.confstr(os.confstr_names.get(name, number))
+        except (OSError, ValueError):
+            value = None
+        if value:
+            out.append(Path(value))
+    return out
+
+
+def control_roots() -> list[Path]:
+    """The real user's places the control's widened look walks: the real home's `Library/Caches`,
+    `Library/Application Support` and `.cache`, the temp folders ($TMPDIR, the system's, on macOS the per-user temp and
+    cache folders) and /tmp."""
+    home = real_home()
+    roots = [home / "Library" / "Caches", home / "Library" / "Application Support", home / ".cache"]
+    roots += [Path(t) for t in (os.environ.get("TMPDIR"), tempfile.gettempdir()) if t]
+    roots += [*darwin_user_dirs(), Path("/tmp")]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for r in roots:
+        key = os.path.realpath(r)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def named_files(roots: list[Path], skip: Path) -> dict:
+    """A bounded walk by name: every file named `deviceid`, `onnxruntime.db` or `.ses` under `roots` (path ->
+    (modification time, size)), at most CONTROL_WALK_DEPTH folders down, within CONTROL_WALK_BUDGET_S; `skip` (the
+    control's own fresh folders) is not entered. Also the folders seen, the folders that could not be read (named),
+    and whether the walk was complete."""
+    files: dict[str, tuple[int, int]] = {}
+    dirs: set[str] = set()
+    unreadable: set[str] = set()
+    deadline = time.monotonic() + CONTROL_WALK_BUDGET_S
+    complete = True
+    skip_s = str(skip)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        depth0 = str(root).rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: unreadable.add(str(e.filename))):
+            if time.monotonic() > deadline:
+                complete = False
+                break
+            if dirpath == skip_s or dirpath.startswith(skip_s + os.sep):
+                dirnames[:] = []
+                continue
+            dirs.add(dirpath)
+            if dirpath.count(os.sep) - depth0 >= CONTROL_WALK_DEPTH:
+                dirnames[:] = []
+            for f in filenames:
+                if f in TELEMETRY_FILE_NAMES:
+                    q = os.path.join(dirpath, f)
+                    try:
+                        st = os.lstat(q)
+                    except OSError:
+                        continue
+                    files[q] = (st.st_mtime_ns, st.st_size)
+        if not complete:
+            break
+    return {"files": files, "dirs": dirs, "unreadable": sorted(unreadable), "complete": complete}
+
+
+def control_env(home: Path, tmp: Path, proxy: str) -> dict:
+    """The control child's environment, built from nothing: WITHOUT the switch, a fresh HOME, no XDG_CACHE_HOME, a fresh
+    TMPDIR, every proxy variable at the control's sentinel."""
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "TMPDIR": str(tmp), "LANG": "C.UTF-8",
+           "NO_PROXY": "", "no_proxy": ""}
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env[k] = proxy
+    return env
+
+
+def check_telemetry_files(res: Results, label: str, home: Path, tmp: Path) -> None:
+    """None of the library's files under the program's HOME and TMPDIR: anywhere by name, and at exactly the places
+    the control revealed under its own fresh HOME and TMPDIR (`res.revealed`)."""
+    found = set(telemetry_files(home, tmp))
+    for base, rels in ((home, res.revealed["home"]), (tmp, res.revealed["tmp"])):
+        found.update(str(base / r) for r in rels if (base / r).exists() or (base / r).is_symlink())
+    found = sorted(found)
     res.info.setdefault("telemetry", {}).setdefault("files", []).extend(found)
     res.check(f"{label}: none of the voice filter library's telemetry files (deviceid, onnxruntime.db, .ses, "
-              f"Microsoft, .onnxruntime) under the program's HOME and TMPDIR", not found, found or None)
+              f"Microsoft, .onnxruntime) under the program's HOME and TMPDIR, nor where the control wrote",
+              not found, found or None)
 
 
 def check_whole_life(res: Results, label: str, sentinel: Sentinel) -> None:
@@ -253,63 +384,98 @@ def check_whole_life(res: Results, label: str, sentinel: Sentinel) -> None:
               f"life (beyond what a check expects)", not left, left or None)
 
 
-def telemetry_control(first: dict, after_workers: dict) -> dict:
-    """The control (`--telemetry-control`): onnxruntime alone, in this Python, WITHOUT the switch, with a fresh HOME,
-    no XDG_CACHE_HOME, a fresh TMPDIR and the proxies at a sentinel; killed at most CONTROL_KILL_S after its import.
-    Says WHERE the files appeared (information, never a failure). What it wrote under the real home is removed, by
-    exact path, only where neither the first listing nor the one after the workers shows it."""
-    info: dict = {"places": []}
+def telemetry_control(first: dict) -> dict:
+    """The control (`--telemetry-control`), run FIRST, before the program: onnxruntime alone, in this Python, WITHOUT
+    the switch (`control_env`), its life bounded by its own watchdog (`control_child`). Says WHERE the files appeared:
+    in its fresh HOME and TMPDIR, at the listed real places, and anywhere the widened look (`control_roots`,
+    `named_files`) finds a file with the library's names that is new or changed during the child's life. Removes, by
+    exact path, only what appeared under the real home during its child's life and is absent from its own listing taken
+    right before the child (and the folders it made, once empty); when that listing differs from `first` (something
+    else writes there), nothing of the difference is removed and `control_checks` fails the run."""
+    info: dict = {"places": [], "realPlaces": [], "homeRel": [], "tmpRel": [], "removedUnderRealHome": []}
     sentinel = Sentinel()
     base = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-control-"))
     home, tmp = base / "home", base / "tmp"
     home.mkdir()
     tmp.mkdir()
-    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "TMPDIR": str(tmp), "LANG": "C.UTF-8",
-           "NO_PROXY": "", "no_proxy": ""}
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        env[k] = sentinel.url
     rhome = real_home()
-    ancestors = [rhome / sub / "Microsoft" / "DeveloperTools" for sub in ("Library/Caches", ".cache", "Library/Application Support")]
-    ancestors += [a.parent for a in ancestors]
-    existed = {str(a) for a in ancestors if a.exists()}
+    roots = control_roots()
+    info["lookedAt"] = list(dict.fromkeys(["fresh HOME", "fresh TMPDIR", *(str(p) for p in real_places()),
+                                           *(str(r) for r in roots)]))
     try:
-        p = subprocess.Popen([sys.executable, "-I", "-c", CONTROL_CHILD], cwd=base, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+        # A first load WITH the switch (in folders of its own, its life bounded below the first sending attempt), so
+        # that a cold disk or a first scan of the libraries does not count against the control's own bound.
+        warm = base / "warm"
+        warm.mkdir()
+        try:
+            subprocess.run([sys.executable, "-I", "-c", CONTROL_WARM_UP], cwd=warm, capture_output=True, timeout=30,
+                           env={**control_env(warm, warm, sentinel.url), "ORT_DISABLE_TELEMETRY": "1"})
+        except subprocess.TimeoutExpired:
+            pass
+        # Right before the child: the listed places (compared with `first`), the folders above them, a walk by name.
+        fresh = real_listing()
+        info["changedBeforeControl"] = listing_differences(first, fresh)
+        ancestors = {p for place in real_places() if place.is_relative_to(rhome)
+                     for p in place.parents if p != rhome and p.is_relative_to(rhome)}
+        existed = {str(a) for a in ancestors if a.exists()}
+        before = named_files(roots, base)
+        t0 = time.monotonic()
+        p = subprocess.Popen([sys.executable, "-I", "-c", control_child()], cwd=base, env=control_env(home, tmp, sentinel.url),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         lines: list[str] = []
         reader = threading.Thread(target=lambda: lines.append(p.stdout.readline()), daemon=True)
         reader.start()
-        reader.join(120)
-        imported = time.monotonic()
-        p.kill()
-        _, err = p.communicate(timeout=10)
-        info["killedAfterImportMs"] = round((time.monotonic() - imported) * 1000)
-        info["killedInTime"] = info["killedAfterImportMs"] <= CONTROL_KILL_S * 1000
-        if not lines or lines[0].strip() != "imported":
-            info["importFailed"] = (err or "")[-300:]
-        for label, d in (("fresh home", home), ("fresh tmp", tmp)):
-            info["places"] += [f"{label}/{Path(f).relative_to(d)}" for f in telemetry_files(d)]
-        now = real_listing()
-        new = listing_changes(after_workers, now)
+        reader.join(CONTROL_LINE_WAIT_S)
+        if p.poll() is None:
+            p.kill()
+        try:
+            _, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            _, err = p.communicate()
+        lived = time.monotonic() - t0
+        info["livedMs"] = round(lived * 1000)
+        info["lineInTime"] = bool(lines) and lines[0].strip() == "imported"
+        info["inTime"] = info["lineInTime"] and lived <= CONTROL_KILL_S
+        if not info["lineInTime"]:
+            info["noLine"] = {"exit": p.returncode, "stderr": (err or "")[-300:]}
+        for label, d, key in (("fresh home", home, "homeRel"), ("fresh tmp", tmp, "tmpRel")):
+            for f in telemetry_files(d):
+                rel = str(Path(f).relative_to(d))
+                info["places"].append(f"{label}/{rel}")
+                if Path(f).name in TELEMETRY_FILE_NAMES:
+                    info[key].append(rel)
+        after = named_files(roots, base)
+        info["walk"] = {"complete": before["complete"] and after["complete"],
+                        "unreadable": sorted(set(before["unreadable"]) | set(after["unreadable"]))}
+        walked = sorted(f for f, v in after["files"].items() if before["files"].get(f) != v)
+        listed = listing_changes(fresh, real_listing())
+        new = sorted(set(walked) | set(listed))
+        info["realPlaces"] = [f for f in new if Path(f).name in TELEMETRY_FILE_NAMES]
         info["places"] += [f"real {f.replace(str(rhome), '~', 1)}" for f in new]
-        removed: list[str] = []
         kept: list[str] = []
+        made: set[Path] = set()  # folders the child made (not in the walk before it), to remove once empty
         for f in sorted(new, key=len, reverse=True):
             q = Path(f)
-            if f in first or f in after_workers or not q.is_relative_to(rhome):
+            if f in fresh or f in before["files"] or f in info["changedBeforeControl"] or not q.is_relative_to(rhome):
                 continue
             try:
                 q.rmdir() if q.is_dir() and not q.is_symlink() else q.unlink()
-                removed.append(f)
+                info["removedUnderRealHome"].append(f)
             except OSError as e:
                 kept.append(f"{f}: {type(e).__name__}")
-        for a in sorted(ancestors, key=lambda x: len(str(x)), reverse=True):  # the folders it made above them
-            if str(a) not in existed and a.is_dir():
+                continue
+            if before["complete"]:  # then every folder under a walked place that existed before is in its list
+                made.update(a for a in q.parents if a != rhome and a.is_relative_to(rhome)
+                            and any(a.is_relative_to(r) for r in roots) and str(a) not in before["dirs"])
+        made.update(a for a in ancestors if str(a) not in existed)
+        for a in sorted(made, key=lambda x: len(str(x)), reverse=True):  # the folders it made, deepest first
+            if a.is_dir() and not a.is_symlink() and not any(a.iterdir()):
                 try:
                     a.rmdir()
-                    removed.append(str(a))
+                    info["removedUnderRealHome"].append(str(a))
                 except OSError as e:
                     kept.append(f"{a}: {type(e).__name__}")
-        info["removedUnderRealHome"] = removed
         if kept:
             info["notRemovedUnderRealHome"] = kept
         info["requests"] = sentinel.take()
@@ -319,25 +485,53 @@ def telemetry_control(first: dict, after_workers: dict) -> dict:
     return info
 
 
+def control_checks(res: Results, info: dict) -> None:
+    """The control's own checks (only with `--telemetry-control`); then the program's file checks also look at exactly
+    the places it revealed."""
+    res.check(f"telemetry control: its child (onnxruntime without the switch) printed its line within "
+              f"{CONTROL_LINE_WAIT_S} s and was gone within {CONTROL_KILL_S} s of its start",
+              info["inTime"], {"livedMs": info["livedMs"], "lineInTime": info["lineInTime"], **({"noLine": info["noLine"]}
+                                                                                            if "noLine" in info else {})})
+    res.check("telemetry control: the watched places unchanged between the start and the control (else something "
+              "else writes there; nothing of it is removed)", not info["changedBeforeControl"],
+              info["changedBeforeControl"] or None)
+    saw = info["lineInTime"] and bool(info["homeRel"] or info["tmpRel"] or info["realPlaces"])
+    res.check("telemetry control: onnxruntime without the switch wrote files on this system (else the file checks "
+              "prove nothing here)", saw,
+              None if saw else {"lookedAt": info["lookedAt"], "walk": info["walk"], "places": info["places"]})
+    res.check("telemetry control: no network request by its child", not info["requests"], info["requests"] or None)
+    res.revealed = {"home": list(info["homeRel"]), "tmp": list(info["tmpRel"]), "real": list(info["realPlaces"])}
+
+
 def telemetry_line(t: dict) -> str:
-    """The `telemetry:` summary line (the CI run summaries repeat it)."""
-    files, quiet, control = t.get("files"), t.get("quiet"), t.get("control")
+    """The `telemetry:` summary line (the CI run summaries repeat it; it holds no double quote)."""
+    files, quiet, control, watched = t.get("files"), t.get("quiet"), t.get("control"), t.get("watchedS")
     part1 = "files n/a" if files is None else ("no file" if not files else f"FILES FOUND ({len(set(files))})")
-    part2 = (f"requests n/a in {TELEMETRY_QUIET_S} s" if quiet is None else
-             f"no request in {TELEMETRY_QUIET_S} s" if not quiet else f"{len(quiet)} REQUEST(S) in {TELEMETRY_QUIET_S} s")
+    span = f"{TELEMETRY_QUIET_S} s" if watched is None else f"{watched} s watched (at least {TELEMETRY_QUIET_S})"
+    part2 = (f"requests n/a in {span}" if quiet is None else
+             f"no request in {span}" if not quiet else f"{len(quiet)} REQUEST(S) in {span}")
+    if watched is not None and watched < TELEMETRY_QUIET_S:
+        part2 += " TOO SHORT"
     if t.get("unexpected"):
         part2 += f", {len(t['unexpected'])} unexpected request(s) in the workers' lives"
     if control is None:
-        part3 = "control not run"
-    elif control.get("importFailed") is not None:
-        part3 = "the control could not import onnxruntime"
-    elif not control["places"]:
-        part3 = "the control saw no file"
+        return f"telemetry: {part1}, {part2}; control not run"
+    notes = []
+    if not control.get("lineInTime"):
+        notes.append(f"control NOT IN TIME (no line within {CONTROL_LINE_WAIT_S} s, onnxruntime not loaded)")
+    elif not control.get("inTime"):
+        notes.append(f"control NOT IN TIME (lived {control.get('livedMs')} ms, bound {CONTROL_KILL_S} s)")
+    if control.get("changedBeforeControl"):
+        notes.append(f"OTHER WRITES BEFORE THE CONTROL ({len(control['changedBeforeControl'])})")
+    if control.get("requests"):
+        notes.append(f"{len(control['requests'])} REQUEST(S) by the control")
+    places = sorted({str(Path(p).parent) if Path(p).name in ("deviceid", "onnxruntime.db") else p
+                     for p in control.get("places", []) if Path(p).name in TELEMETRY_FILE_NAMES})
+    if control.get("lineInTime") and places:
+        notes.append(f"control wrote {', '.join(places)} (lived {control.get('livedMs')} ms)")
     else:
-        places = sorted({str(Path(p).parent) if Path(p).name in ("deviceid", "onnxruntime.db") else p
-                         for p in control["places"] if Path(p).name in TELEMETRY_FILE_NAMES})
-        part3 = "control wrote " + (", ".join(places) or ", ".join(control["places"]))
-    return f"telemetry: {part1}, {part2}; {part3}"
+        notes.append("the control saw NO FILE: the file checks prove nothing on this system")
+    return f"telemetry: {part1}, {part2}; " + "; ".join(notes)
 
 
 # ---------- the worker ----------
@@ -640,7 +834,11 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
         return
     d = root / "one-job"
     d.mkdir()
-    jenv = one_job_env(env)
+    # The helpers get a fresh HOME and TMPDIR of their own, so that a file is reported under the process that wrote it.
+    jhome, jtmp = root / "one-job-home", root / "one-job-tmp"
+    jhome.mkdir()
+    jtmp.mkdir()
+    jenv = {**one_job_env(env), "HOME": str(jhome), "TMPDIR": str(jtmp)}
     argv = [str(exe), "--one-job"]
 
     def request(clip: Path, out: str) -> dict:
@@ -796,7 +994,7 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
 
     nums["answering"] = all(answering)
     res.check("one-job (d): the worker still answers /health after every kill", all(answering), answering)
-    check_telemetry_files(res, "one-job", root)
+    check_telemetry_files(res, "one-job", jhome, jtmp)
     line = one_job_line(nums)
     res.info["oneJob"] = line
     print(line, flush=True)
@@ -1051,7 +1249,7 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
         w.kill()
         try:
             check_whole_life(res, "run 1", sentinel)
-            check_telemetry_files(res, "run 1", root)
+            check_telemetry_files(res, "run 1", root / "home", root / "tmp")
         finally:
             sentinel.close()
 
@@ -1070,7 +1268,7 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             linked.append(name)
     res.info["toolsLinked"] = linked
     out = root / "out2"
-    first_transcription: float | None = None  # when the worker's first transcription began
+    first_transcription: float | None = None  # when the worker's first transcription was submitted
     w = Worker(exe, clean_env(root, str(bin_), models, tools, sentinel.url), cwd=root)
     try:
         res.info["startSec"].append(round(w.start_sec, 2))
@@ -1128,10 +1326,13 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
         else:
             time.sleep(max(0.0, first_transcription + TELEMETRY_QUIET_S - time.monotonic()))
             quiet = sentinel.since(first_transcription)
-            res.info.setdefault("telemetry", {})["quiet"] = quiet
-            res.check(name, not quiet and w.proc.poll() is None,
-                      {"requests": quiet, "workerAlive": w.proc.poll() is None} if quiet or w.proc.poll() is not None
-                      else f"alive {time.monotonic() - first_transcription:.0f} s after it began")
+            # The seconds really watched: from the submit of the first transcription to this look, the worker alive.
+            watched = int(time.monotonic() - first_transcription)
+            alive_now = w.proc.poll() is None
+            res.info.setdefault("telemetry", {}).update(quiet=quiet, watchedS=watched)
+            ok = not quiet and alive_now and watched >= TELEMETRY_QUIET_S
+            res.check(name, ok, f"watched {watched} s since its first transcription was submitted, worker alive"
+                      if ok else {"requests": quiet, "workerAlive": alive_now, "watchedS": watched})
 
         job = w.submit("video.proxy", fx["long"], out / "long.mp4") if "long" in fx and "ffmpeg" in linked else None
         sigterm_check(res, w, "run 2", job)
@@ -1139,7 +1340,7 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
         w.kill()
         try:
             check_whole_life(res, "run 2", sentinel)
-            check_telemetry_files(res, "run 2", root)
+            check_telemetry_files(res, "run 2", root / "home", root / "tmp")
         finally:
             sentinel.close()
 
@@ -1154,8 +1355,9 @@ def main() -> int:
     ap.add_argument("--report", type=Path)
     ap.add_argument("--gallery-dl-wheel", type=Path, help="the pinned gallery-dl wheel (ao_worker/toolpins.py), to check the bundle runs it")
     ap.add_argument("--telemetry-control", action="store_true",
-                    help="also run the control: onnxruntime alone in this Python without the switch (FR-872), killed 3 s "
-                         "after its import; reports where its files appeared (CI passes it)")
+                    help="also run the control first: onnxruntime alone in this Python without the switch (FR-872), "
+                         "gone within 3 s of its start; fails the run when it is not in time or writes no file, and the "
+                         "program's file checks also look where it wrote (CI passes it)")
     args = ap.parse_args()
     allow = {x.strip() for x in args.allow_missing.split(",") if x.strip()}
     if allow - set(ABSENCES):
@@ -1163,17 +1365,35 @@ def main() -> int:
     exe = args.worker.resolve()
     res = Results(allow)
 
-    # FR-872: the places outside the smoke root the voice filter's library may use, before the program first runs.
+    # FR-872: the places outside the smoke root the voice filter's library may use, before anything runs.
     first_listing = real_listing()
-    # The self-check imports onnxruntime and builds the voice-filter model: a fresh HOME and TMPDIR, looked at after.
+    telemetry = res.info.setdefault("telemetry", {})
+    if args.telemetry_control:
+        # The control runs FIRST, before the program is started at all; the program's file checks then look at exactly
+        # the places it revealed too (res.revealed).
+        control = telemetry_control(first_listing)
+        telemetry["control"] = control
+        control_checks(res, control)
+    real_extra = [Path(f) for f in res.revealed["real"]]
+    program_listing = real_listing(real_extra)  # after the control's own clean-up, before the program first runs
+    # The self-check imports onnxruntime and builds the voice-filter model: a fresh HOME and TMPDIR, looked at after,
+    # and every proxy variable at a sentinel watched for its whole life.
     sc_root = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-selfcheck-"))
+    sc_sentinel = Sentinel()
     try:
         for d in ("home", "tmp"):
             (sc_root / d).mkdir()
-        r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True,
-                           env={"PATH": os.devnull, "HOME": str(sc_root / "home"), "TMPDIR": str(sc_root / "tmp")}, timeout=120)
-        check_telemetry_files(res, "self-check", sc_root)
+        sc_env = {"PATH": os.devnull, "HOME": str(sc_root / "home"), "TMPDIR": str(sc_root / "tmp"),
+                  "NO_PROXY": "", "no_proxy": ""}
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            sc_env[k] = sc_sentinel.url
+        r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True, env=sc_env, timeout=120)
+        check_telemetry_files(res, "self-check", sc_root / "home", sc_root / "tmp")
+        net = sc_sentinel.unexpected()
+        telemetry.setdefault("unexpected", []).extend(net)
+        res.check("self-check: no network request during its whole life", not net, net or None)
     finally:
+        sc_sentinel.close()
         shutil.rmtree(sc_root, ignore_errors=True)
     try:
         sc = json.loads(r.stdout)
@@ -1219,18 +1439,16 @@ def main() -> int:
         run_without_tools(res, exe, root, fx)
         run_with_tools(res, exe, root, fx, args.models_dir, have_model)
 
-    # FR-872: nothing new or changed where the library may write when it ignores HOME and TMPDIR.
-    after_listing = real_listing()
-    changed = listing_changes(first_listing, after_listing)
-    res.info.setdefault("telemetry", {}).setdefault("files", []).extend(changed)
+    # FR-872: nothing new or changed where the library may write when it ignores HOME and TMPDIR, nor at the real
+    # places where the control wrote.
+    changed = listing_changes(program_listing, real_listing(real_extra))
+    telemetry.setdefault("files", []).extend(changed)
     res.check("nothing new or changed in the real user's folders the voice filter's library may use "
               "(~/Library/Caches, ~/.cache, ~/Library/Application Support: Microsoft/DeveloperTools/.onnxruntime; "
-              ".ses in the temp folder and /tmp)", not changed, changed or None)
-    if args.telemetry_control:
-        control = telemetry_control(first_listing, after_listing)
-        res.info["telemetry"]["control"] = control
-        print(f"telemetry control (information, not a check): {control}", flush=True)
-    line = telemetry_line(res.info["telemetry"])
+              ".ses in the temp folder and /tmp; the real places where the control wrote)", not changed, changed or None)
+    if "control" in telemetry:
+        print(f"telemetry control: {telemetry['control']}", flush=True)
+    line = telemetry_line(telemetry)
     res.info["telemetryLine"] = line
     print(line, flush=True)
 
