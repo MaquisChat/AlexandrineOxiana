@@ -83,6 +83,13 @@ def test_execute_maps_errors_as_run_did(name, handler, car, expected):
 # ---------- the one-job process, run as the engine runs it ----------
 
 
+def _is_frame(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except ValueError:
+        return False
+
+
 class Helper:
     """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
 
@@ -157,7 +164,10 @@ class Helper:
         return self._err.decode("utf-8", "replace")
 
     def frames(self) -> list[dict]:
-        return [json.loads(line) for line in self.stdout.decode("ascii").splitlines()]
+        lines = self.stdout.decode("ascii", "replace").splitlines()
+        bad = [line[:80] for line in lines if not _is_frame(line)]
+        assert not bad, f"lines on standard output that are not frames (one JSON object each): {bad}"
+        return [json.loads(line) for line in lines]
 
     def kill(self) -> None:
         if self.p.poll() is None:
@@ -285,7 +295,9 @@ def test_one_job_ends_at_end_of_input_while_busy(tmp_path, helpers):
     rc = h.wait(10)
     elapsed = time.monotonic() - t0
     assert rc == 70
-    assert elapsed < 1.0, f"exit took {elapsed:.3f} s"
+    # A bound for a busy machine: the test is about ending at the input's end while busy (the smoke test measures
+    # the time itself on the packaged program).
+    assert elapsed < 5.0, f"exit took {elapsed:.3f} s"
     events = [f["event"] for f in h.frames()]
     assert "done" not in events and "failed" not in events
 
@@ -341,15 +353,17 @@ transcribe.run = _report
 """
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
-def test_one_job_sets_no_core_files(tmp_path, helpers):
+def _allow_core_files() -> None:
+    """preexec_fn: whatever this machine's default, the helper starts with core files allowed."""
     import resource
 
-    def allow_core_files():  # whatever this machine's default, the helper starts with core files allowed
-        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
-        resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+    hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
 
-    h = _start(helpers, tmp_path, prelude=REPORT_HARDENING, preexec_fn=allow_core_files)
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_one_job_sets_no_core_files(tmp_path, helpers):
+    h = _start(helpers, tmp_path, prelude=REPORT_HARDENING, preexec_fn=_allow_core_files)
     h.send(_line(_request(tmp_path)))
     assert h.finish() == 0, h.stderr
     meta = h.frames()[-1]["result"]["meta"]
@@ -357,6 +371,61 @@ def test_one_job_sets_no_core_files(tmp_path, helpers):
     assert meta["stdin_is_devnull"]  # the engine's pipe is not on descriptor 0 any more
     if sys.platform.startswith("linux"):
         assert meta["pdeathsig"] == 9  # SIGKILL when the parent dies
+
+
+RECORD_AT_READ = """
+import ctypes, json, os, resource, sys
+from ao_worker import one_job
+_real_read = one_job.read_request
+def _record(fd, limit):
+    rec = {"core": list(resource.getrlimit(resource.RLIMIT_CORE))}
+    if sys.platform.startswith("linux"):
+        sig = ctypes.c_int(-1)
+        ctypes.CDLL(None, use_errno=True).prctl(2, ctypes.byref(sig), 0, 0, 0)  # PR_GET_PDEATHSIG
+        rec["pdeathsig"] = sig.value
+    tmp = os.environ["RECORD"] + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, os.environ["RECORD"])
+    return _real_read(fd, limit)
+one_job.read_request = _record
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_one_job_hardening_runs_before_the_request_is_read(tmp_path, helpers):
+    """No request is sent: the helper is hardened while it still waits for one (not only inside the job)."""
+    record = tmp_path / "at-read.json"
+    h = _start(helpers, tmp_path, prelude=RECORD_AT_READ, env={"RECORD": str(record)}, preexec_fn=_allow_core_files)
+    _wait_for(record.exists, 30, "the helper to start reading its request")
+    rec = json.loads(record.read_text())
+    assert rec["core"] == [0, 0], f"core files still allowed while the request is read: {rec}"
+    if sys.platform.startswith("linux"):
+        assert rec["pdeathsig"] == 9, f"no PR_SET_PDEATHSIG while the request is read: {rec}"
+    h.close_input()
+    assert h.wait(30) == 70
+    assert h.stdout == b""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_a_read_error_on_the_life_line_before_the_request_is_its_end(tmp_path, helpers):
+    """Standard input that cannot be read (here a folder, put on descriptor 0 once Python has started, since Python
+    itself refuses to start on one) ends the helper as a closed one does: exit 70."""
+    prelude = f"import os\nos.dup2(os.open({str(tmp_path)!r}, os.O_RDONLY), 0)\n"
+    h = _start(helpers, tmp_path, prelude=prelude)
+    assert h.wait(30) == 70, h.stderr
+    assert h.stdout == b""
+    assert "Traceback" not in h.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX only")
+def test_a_read_error_on_the_life_line_while_running_is_its_end(tmp_path):
+    """The life-line watcher reads a descriptor that fails (a folder): the process ends with exit 70."""
+    code = ("import os\nfrom ao_worker import one_job\n"
+            f"one_job.watch_life_line(os.open({str(tmp_path)!r}, os.O_RDONLY))\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=WORKER, capture_output=True, timeout=60)
+    assert r.returncode == 70, r.stderr.decode("utf-8", "replace")
+    assert b"Traceback" not in r.stderr
 
 
 def _line_of(tmp_path: Path, size: int) -> bytes:
@@ -536,3 +605,23 @@ def test_the_fake_speech_script_runs_one_job(tmp_path, helpers):
     frames = [json.loads(line) for line in out.decode("ascii").splitlines()]
     assert frames[0] == {"event": "accepted"} and frames[-1]["event"] == "done"
     assert sorted(frames[-1]["result"]["texts"]) == ["segments.json", "transcript.vtt"]
+
+
+def test_the_fake_speech_script_runs_the_helper_only_for_exactly_one_job(tmp_path, helpers):
+    """`--one-job` with another argument is not the helper's mode: the script starts the long-lived worker, which
+    takes the request line as its token, refuses it, and no `accepted` frame comes."""
+    h = _start(helpers, tmp_path)  # only for the planted model and the control folder
+    h.close_input()
+    h.wait(30)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AO_", "PYTHON"))}
+    env.update(AO_MODELS_DIR=str(tmp_path / "models"), AO_FAKE_SPEECH_CONTROL=str(h.control))
+    p = subprocess.Popen([str(FAKE_SPEECH / "ao-worker"), "--one-job", "extra"], env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        out, _ = p.communicate(_line(_request(tmp_path)), timeout=60)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    assert b'"accepted"' not in out, out[:200]
+    assert p.returncode == 2
