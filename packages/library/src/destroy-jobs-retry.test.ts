@@ -266,7 +266,9 @@ describe("FR-837 (R892): the owner of a set-aside folder whose overwrite failed"
     expect(retrySeams.held()).toEqual([aside]);
     await settleWithin(1_000, () => count(join(aside, "a.txt")) >= 2);
     await sleep(300);
-    expect(count(join(aside, "a.txt"))).toBe(2);
+    // Two tries, and one more ask from inside the lock: FR-828 Part 0's lock end opens the file through the guarded open
+    // (which asks the same seam, refused here, so it is only deleted). Nothing after the lock.
+    expect(count(join(aside, "a.txt"))).toBe(3);
     expect(retrySeams.timersRef()).toEqual([]);
     expect(retrySeams.held()).toEqual([]);
     expect(existsSync(aside)).toBe(false);

@@ -22,6 +22,7 @@ import { lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { folderStill, openForOverwrite, overwriteThrough, shredPath, type FileId } from "./fs/shred.js";
+import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
 /** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
@@ -241,7 +242,7 @@ function destroyAside(j: RunningJob): Promise<void> {
     try {
       await shredPath(aside, id, { carryOn: true });
     } catch (err) {
-      leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
+      leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), projectId: j.ended?.projectId ?? j.projectId, ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
       if (!inPlace) finishJob();
       throw err;
     }
@@ -277,6 +278,8 @@ interface LeftAside {
   readonly id: FileId;
   inPlace: boolean;
   readonly root: string;
+  /** FR-828 Part 0 (P0-8): the project of the destruction that cut the job (the key of the lock's zeroing). */
+  readonly projectId: string;
   readonly ends?: Ends;
   /** The job's end step, deferred while the folder is in place (its place stays held until then). */
   finish?: () => void;
@@ -415,6 +418,9 @@ async function removeBounded(e: LeftAside): Promise<void> {
 /**
  * The project's lock (inside `lockProject`: its stop's abort runs this synchronously): the folder is removed now, also
  * when a close has already begun to end it (that close's wait and removal come later). Never throws.
+ * FR-828 Part 0 (C.5.1): its files are opened before the names go and are zeroed at the bound (`holdRemoveAndOwn`). The
+ * owner has no writer of its own (its first try ran after the job had ended); a try in flight writes its zeros by name
+ * into files that then have no name, which is harmless, and meets a folder that is gone.
  */
 function endAtLock(e: LeftAside): void {
   try {
@@ -425,7 +431,16 @@ function endAtLock(e: LeftAside): void {
     return;
   }
   try {
-    if (sameId(idOf(e.path), e.id)) rmSync(e.path, { recursive: true, force: true });
+    if (sameId(idOf(e.path), e.id)) {
+      const path = e.path;
+      holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
+        root: e.root,
+        projectId: e.projectId,
+        at: Date.now(),
+        boundMs: e.ends?.boundMs ?? 2_000,
+        watchClose: lockWatch(e.root, e.ends),
+      });
+    }
   } catch {
     // (on Windows a file held open cannot be removed: the holdPlace limit)
   }
@@ -454,13 +469,32 @@ async function endAtClose(e: LeftAside): Promise<void> {
   }
 }
 
-/** The drain a library's close runs: every folder of that library its owner holds is ended. */
+/**
+ * The drain a library's close runs: every folder of that library its owner holds is ended, and the lock's zeroing of
+ * what was set aside there is drained (lock-overwrites.ts).
+ */
 function drainRoot(root: string): () => Promise<void> {
   return () =>
-    Promise.all([...leftAside.values()].filter((e) => e.root === root).map((e) => endAtClose(e))).then(
+    Promise.all([...[...leftAside.values()].filter((e) => e.root === root).map((e) => endAtClose(e)), lockDrains.get(root)?.()]).then(
       () => undefined,
       () => undefined,
     );
+}
+
+/** FR-828 Part 0: the lock's close drain of each library's root, for what this module's locks hold (see `lockWatch`). */
+const lockDrains = new Map<string, () => Promise<void>>();
+
+/**
+ * FR-828 Part 0: the close drain of the lock's zeroing goes through the owner's own drain of the library. `Ends.watchClose`
+ * keeps ONE drain per library (the first given); were the lock's drain given to it directly, a lock that came first would
+ * take that place and a later owner of the same library would never be ended at the close.
+ */
+function lockWatch(root: string, ends: Ends | undefined): ((drain: () => Promise<void>) => void) | undefined {
+  if (!ends) return undefined;
+  return (drain) => {
+    lockDrains.set(root, drain);
+    ends.watchClose(drainRoot(root));
+  };
 }
 
 /** The owner is done with the folder (once): its name is let go (a folder in place gets its empty file back) and the job's end step runs. */
