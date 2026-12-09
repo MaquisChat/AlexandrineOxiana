@@ -397,11 +397,17 @@ def telemetry_control(first: dict) -> dict:
         # that a cold disk or a first scan of the libraries does not count against the control's own bound.
         warm = base / "warm"
         warm.mkdir()
+        w0 = time.monotonic()
         try:
-            subprocess.run([sys.executable, "-I", "-c", CONTROL_WARM_UP], cwd=warm, capture_output=True, timeout=30,
-                           env={**control_env(warm, warm, sentinel.url), "ORT_DISABLE_TELEMETRY": "1"})
+            wr = subprocess.run([sys.executable, "-I", "-c", CONTROL_WARM_UP], cwd=warm, capture_output=True, timeout=30,
+                                env={**control_env(warm, warm, sentinel.url), "ORT_DISABLE_TELEMETRY": "1"})
+            ended = f"exit {wr.returncode}" if wr.returncode >= 0 else f"signal {-wr.returncode}"
         except subprocess.TimeoutExpired:
-            pass
+            ended = "killed at the 30 s time-out"
+        # What it proves: WITH the switch the library wrote no file in its folder and made no request.
+        info["warmUp"] = {"ended": ended, "ms": round((time.monotonic() - w0) * 1000),
+                          "files": [str(Path(f).relative_to(warm)) for f in telemetry_files(warm)],
+                          "requests": sentinel.take()}
         # Right before the child: the listed places (compared with `first`), the folders above them, a walk by name.
         fresh = real_listing()
         info["changedBeforeControl"] = listing_differences(first, fresh)
@@ -490,6 +496,9 @@ def control_checks(res: Results, info: dict) -> None:
               "prove nothing here)", saw,
               None if saw else {"lookedAt": info["lookedAt"], "walk": info["walk"], "places": info["places"]})
     res.check("telemetry control: no network request by its child", not info["requests"], info["requests"] or None)
+    warm = info["warmUp"]
+    warm_ok = not warm["files"] and not warm["requests"]
+    res.check("telemetry control: the first load WITH the switch wrote no file and made no request", warm_ok, warm)
     res.revealed = {"home": list(info["homeRel"]), "tmp": list(info["tmpRel"]), "real": list(info["realPlaces"])}
 
 

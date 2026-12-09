@@ -301,7 +301,10 @@ onnxruntime alone without the switch, before the program, its life bounded by it
 within 3 s of its start), and looks where it wrote: its fresh HOME and TMPDIR, the listed places, and
 every file named `deviceid`, `onnxruntime.db` or `.ses` that is new or changed under the real
 `~/Library/Caches`, `~/Library/Application Support`, `~/.cache`, the temp folders and `/tmp`; the
-program's file checks then also look at exactly those places. The run fails when the control is not in
+program's file checks then also look at exactly those places. Before it, the library is loaded once WITH
+the switch in a folder of its own (so that a cold disk does not count against the control's bound); that
+load must leave no file in its folder and make no request, else the run fails, so it also shows the
+switch at work in the build's own Python. The run fails when the control is not in
 time, when the listed places changed before it (something else writes there; nothing of it is
 removed), or when it saw no file or could not load onnxruntime. The smoke test does not poll the
 program's sockets: the files are the fingerprint of the library's reporting having started, so once the
