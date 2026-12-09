@@ -348,6 +348,8 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       setRetry({ state: "idle" });
       // R29-H H-1: a hide or List again still out belongs to the source before; its end (dropped by `gen`) clears nothing.
       setRowsBusy(false);
+      // R29-H H-2: a line's menu belongs to the record it was opened on.
+      setLineMenu(undefined);
     }
     const g = gen.current;
     let live = true;
@@ -359,6 +361,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
         if (!live || g !== gen.current) return;
         recordOut.current = false;
         setUnanswered(undefined);
+        setLineMenu(undefined);
         showFile(f as VerifiedSource);
       })
       .catch((err: unknown) => {

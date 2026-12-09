@@ -1219,4 +1219,51 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(listAgainOf(region).disabled).toBe(false);
     expect(notListed(region)!.querySelector(".ao-files-hidden__count")!.textContent).toBe("2 destroyed files are not listed.");
   });
+
+  // ---- R29-H fixes: the open menu does not outlive the record it was opened on (H-2) ----
+  it("H-2: the open menu is closed when the panel reads its record again (refreshKey)", async () => {
+    const { asked } = serveMany({ s1: [gone("g1", "one.m4a")] });
+    const view = render(<SourceDetail {...props()} sourceId="s1" refreshKey={0} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    const reads = asked.reads;
+    view.rerender(<SourceDetail {...props()} sourceId="s1" refreshKey={1} />);
+    await waitFor(() => expect(asked.reads).toBe(reads + 1));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(lineOf(region, "one.m4a")).toBeTruthy();
+    expect(asked.hides).toEqual([]);
+  });
+
+  it("H-2: the open menu is closed when the source changes, and does not open on the next source's file of the same id", async () => {
+    serveMany({ s1: [gone("g1", "one.m4a")], s2: [gone("g1", "other.m4a")] });
+    const view = render(<SourceDetail {...props()} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    view.rerender(<SourceDetail {...props()} sourceId="s2" />);
+    await waitFor(() => expect(lineOf(region, "other.m4a")).toBeTruthy());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("H-2: a line whose menu was open, then hidden (seen on a new read) and listed again, shows no menu", async () => {
+    const { asked, recs } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a")] });
+    const view = render(<SourceDetail {...props()} sourceId="s1" refreshKey={0} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    expect(screen.getByRole("menu", { name: "one.m4a" })).toBeTruthy();
+    // Hidden elsewhere (another window): the panel's next read shows it hidden.
+    recs.s1!.assets = recs.s1!.assets.map((a) => (a.id === "g1" ? { ...a, hiddenFromListAt: HID } : a));
+    view.rerender(<SourceDetail {...props()} sourceId="s1" refreshKey={1} />);
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeUndefined());
+    fireEvent.click(listAgainOf(region));
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    expect(asked.shows).toEqual(["s1"]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
 });
