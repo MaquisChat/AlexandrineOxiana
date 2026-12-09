@@ -443,7 +443,10 @@ ONE_JOB_KILL_RECOGNISING_S = 3  # kill (iii): this long after the recognition's 
 ONE_JOB_RECOGNITION_WAIT_S = 120  # kills (ii) and (iii) wait this long at most for that frame
 # Progress values: 0.02 once the audio is decoded, 0.05 once the model is loaded; a value above 0.05 comes from a
 # recognised segment, so the first such frame says that the recognition has begun.
-ONE_JOB_RECOGNISING_ABOVE = 0.05
+ONE_JOB_MODEL_LOADED = 0.05
+# Kills (ii) and (iii) wait for a value above this; then each asserts that the last value before its kill was above
+# ONE_JOB_MODEL_LOADED. Check (c) waits for a value above ONE_JOB_MODEL_LOADED before it kills the parent.
+ONE_JOB_RECOGNISING_ABOVE = ONE_JOB_MODEL_LOADED
 ONE_JOB_KILL_BOUND_S = 2.0  # SIGKILL to the end of the process, each time
 ONE_JOB_ORPHAN_BOUND_S = 3.0  # the parent SIGKILLed to the child gone
 LONG_CLIP_MIN_S = 600
@@ -536,9 +539,18 @@ class OneJob:
         return any(e in ("done", "failed", "refused") for e in self.events())
 
     def named_pid(self) -> int | None:
-        """The process id the helper named in its `accepted` frame (None before that frame)."""
+        """The process id the helper named in its `accepted` frame (None before that frame, or if it names none)."""
         with self.cond:
             return next((f.get("pid") for _, f in self.frames if f.get("event") == "accepted"), None)
+
+    def accepted(self) -> bool:
+        """Whether an `accepted` frame has come (with or without a pid)."""
+        return "accepted" in self.events()
+
+    def last_progress(self) -> float | None:
+        """The value of the last progress frame so far, or None."""
+        with self.cond:
+            return next((f.get("value") for _, f in reversed(self.frames) if f.get("event") == "progress"), None)
 
     def kill_timed(self) -> float | None:
         """SIGKILL; the seconds until waitpid returned. None when nothing was measured: the process had already ended
@@ -697,6 +709,7 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
         why = None  # why nothing was measured
         k: float | None = None
         phase = "starting"
+        at_kill: float | None = None  # the last progress value before the kill
         try:
             if how == "starting":
                 time.sleep(max(0.0, oj.t0 + ONE_JOB_KILL_STARTING_S - time.monotonic()))
@@ -716,6 +729,7 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
             with oj.cond:
                 last = oj.frames[-1][1] if oj.frames else {}
             phase = str(last.get("value", last.get("event", "starting")))
+            at_kill = oj.last_progress()
             if why is None:
                 k = oj.kill_timed()
                 if k is None:
@@ -725,13 +739,20 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
                 oj.proc.kill()
             oj.stop(5)
         named = oj.named_pid()
-        # (i) may come before the `accepted` frame; (ii) and (iii) come after it, so they always compare.
-        same_pid = named == oj.proc.pid or (how == "starting" and named is None)
-        ok = why is None and k is not None and k <= ONE_JOB_KILL_BOUND_S and same_pid
+        # (i) may come before the `accepted` frame; (ii) and (iii) come after it, so they always compare. An
+        # `accepted` frame without a pid fails the comparison in every check.
+        same_pid = named == oj.proc.pid or (how == "starting" and not oj.accepted())
+        # (ii) and (iii) are kills while recognising: the last progress value before the kill must say so.
+        recognising = how == "starting" or (at_kill is not None and at_kill > ONE_JOB_MODEL_LOADED)
+        ok = why is None and k is not None and k <= ONE_JOB_KILL_BOUND_S and same_pid and recognising
         kills.append(k if same_pid else None)  # the time of another process (a launcher) is not the helper's
         res.check(names[key], ok, {"killToExitMs": None if k is None else round(k * 1000), "phaseAtKill": phase,
                                    "pidStarted": oj.proc.pid, "pidNamed": named, "clipSec": round(seconds, 1),
                                    **({"notKilled": why} if why else {}),
+                                   **({} if recognising else {
+                                       "notRecognising": f"the last progress value before the kill was {at_kill}, "
+                                                         f"not above {ONE_JOB_MODEL_LOADED}: the recognition had not "
+                                                         "begun"}),
                                    **({} if ok else {"events": sorted(set(oj.events())), "stderr": oj.stderr[-5:]})})
         answering.append(health())
     if all(k is not None for k in kills):  # a number only when all three kills were measured on the helper
@@ -746,8 +767,8 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
                         lambda: parent.proc.poll() is not None)
         child_pid = next((f.get("pid") for _, f in parent.frames if f.get("event") == "child"), None)
         started = bool(child_pid) and parent.wait_for(
-            lambda fs: any(f.get("event") == "progress" and f.get("value", 0) >= 0.05 for f in fs), 120,
-            lambda: parent.proc.poll() is not None or not alive(child_pid))
+            lambda fs: any(f.get("event") == "progress" and f.get("value", 0) > ONE_JOB_MODEL_LOADED for f in fs),
+            120, lambda: parent.proc.poll() is not None or not alive(child_pid))  # then the helper recognises
         gone = None
         if started and child_pid:
             parent.proc.kill()

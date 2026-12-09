@@ -11,23 +11,36 @@ The line protocol (each line one JSON object, ASCII only):
 - Standard input: ONE request line, at most 1 MiB,
   `{"type":"audio.transcribe","input":<abs path>,"output":<abs path>,"params":{...},"parent":<engine pid>}`,
   checked exactly as the worker's `POST /jobs` checks a job. Standard input then stays open: it is the process's
-  LIFE LINE. Its end (the engine closed it, crashed or was killed) ends the process at once with exit code 70,
-  whatever it is doing; so does an end before a whole request line arrived.
+  LIFE LINE. Its end (the engine closed it, crashed or was killed) ends the process with exit code 70, at once
+  whatever it is doing, unless it has begun to write its last frame (see below); an end before a whole request line
+  arrived ends it with 70 too. The process is gone at most about one second (LIFE_LINE_GRACE_S) after its standard
+  input ended, whatever the reader of its standard output does.
 - Standard output: frames. `{"event":"accepted","pid":<this process's own id>}` (the engine compares it with the
   process it started: a launcher that ran the helper in a child process would show), then
   `{"event":"progress","value":v}` once per whole percent, then exactly one of
   `{"event":"done","result":{output, meta, texts?}}` or `{"event":"failed","error":{code, message}}`, then exit 0.
   Once that last frame is written whole and flushed, the exit code is 0 whatever happens to standard input
-  afterwards; when standard input ends before it is whole, the exit code is 70 and no whole last frame follows (a
-  half one may). A request that cannot be run gets ONE
+  afterwards. When standard input ends before the process has begun to write the last frame, the exit code is 70
+  and no last frame follows. When it ends while the last frame is being written, the process finishes the frame if
+  the reader takes it within one second (the whole frame, exit code 0), and otherwise ends with 70 and the frame may
+  be cut. Exit code 70 also means that the reader of standard output went away. A caller therefore trusts a `done`
+  frame only together with exit code 0. A request that cannot be run gets ONE
   `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}` and exit 2. Anything a library prints goes to standard
   error, never between the frames.
 - Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
 
+The caller's side:
+
+- it reads the process's standard output to its end, or kills the process;
+- it never hands that pipe to another process;
+- it keeps the process's standard input open for as long as it wants the result.
+
 It refuses to run with an access token in its environment (it needs none), it sets no core files (a core file would
 hold the recording), on Linux it dies with its parent (PR_SET_PDEATHSIG) and is not dumpable (PR_SET_DUMPABLE 0:
 no core file even through a crash handler, no reading of its memory by other processes), and it starts no child
-process.
+process. Not dumpable also means, on Linux, that another process of the same (non-root) user can no longer list the
+helper's open files or read its environment (`/proc/<pid>/fd`, `environ`, `maps`, `exe`, `cwd`; `lsof` silently
+leaves the helper out), so "nobody holds this file" cannot be proved that way.
 """
 from __future__ import annotations
 
@@ -82,6 +95,15 @@ def harden() -> None:
 def frame(out, body: dict) -> None:
     out.write(json.dumps(body, ensure_ascii=True) + "\n")
     out.flush()
+
+
+def send_frame_or_end(out, body: dict) -> None:
+    """`frame`, for the `accepted` and `refused` frames: when the reader of standard output is gone, the process ends
+    with exit code 70 (no traceback)."""
+    try:
+        frame(out, body)
+    except OSError:
+        os._exit(EXIT_PARENT_GONE)
 
 
 class OneJobContext(JobContext):
@@ -151,20 +173,32 @@ def parse_request(line: bytes) -> tuple[str, str, dict, int]:
 
 
 # Taken by whichever ends the process once the job runs, and never given back: the life line (exit 70) or the last
-# frame (written whole and flushed, then exit 0). So a whole last frame always comes with 0, and 70 with none.
+# frame (written whole and flushed, then exit 0). So a whole last frame comes with 0, and a 70 from a life line that
+# got the lock with no last frame. When the life line cannot get it within LIFE_LINE_GRACE_S (the last frame is being
+# written and not read), it ends the process itself: 0 if the frame is marked whole, else 70 (the frame cut).
 _THE_END = threading.Lock()
+# Set by the main thread once the last frame is written whole and flushed, just before its exit with 0.
+_LAST_FRAME_WHOLE = threading.Event()
+_exit = os._exit  # the ends of the process (a name of the module's own, so that tests can watch them)
+# How long the life line's end waits for a last frame that is being written: so the process is gone at most about
+# this long after its standard input ended, whatever the reader of its standard output does.
+LIFE_LINE_GRACE_S = 1.0
 
 
 def watch_life_line(fd: int) -> None:
-    """Blocks on the life line; its end ends the process at once (no clean shutdown: nothing is worth keeping),
-    unless the last frame is being written: that one is finished and the process ends with 0."""
+    """Blocks on the life line; its end ends the process at once with 70 (no clean shutdown: nothing is worth
+    keeping), unless the last frame is being written: then it waits up to LIFE_LINE_GRACE_S for that frame, and ends
+    the process with 0 if the frame was written whole and flushed, else with 70 (the frame cut or unread)."""
     try:
         while os.read(fd, 4096):
             pass
     except OSError:
         pass
-    _THE_END.acquire()
-    os._exit(EXIT_PARENT_GONE)
+    if _THE_END.acquire(timeout=LIFE_LINE_GRACE_S):
+        code = EXIT_PARENT_GONE  # the last frame has not been begun, and now never will be
+    else:  # the main thread holds the lock: it is writing the last frame
+        code = 0 if _LAST_FRAME_WHOLE.is_set() else EXIT_PARENT_GONE
+    _exit(code)
 
 
 def send_last_frame(frames, body: dict) -> None:
@@ -180,8 +214,10 @@ def send_last_frame(frames, body: dict) -> None:
         frames.write(text)
         frames.flush()
     except OSError:  # the reader is gone: the frame did not arrive whole
-        os._exit(EXIT_PARENT_GONE)
-    os._exit(0)
+        _exit(EXIT_PARENT_GONE)
+    else:
+        _LAST_FRAME_WHOLE.set()
+        _exit(0)
 
 
 def main() -> int:
@@ -208,7 +244,7 @@ def main() -> int:
             os._exit(EXIT_PARENT_GONE)  # the parent died before the request
         input_, output, params, parent = parse_request(line)
     except Refused as e:
-        frame(frames, {"event": "refused", "error": {"code": "INVALID_REQUEST", "message": str(e)}})
+        send_frame_or_end(frames, {"event": "refused", "error": {"code": "INVALID_REQUEST", "message": str(e)}})
         return EXIT_REFUSED
     if sys.platform.startswith("linux") and os.getppid() != parent:
         os._exit(EXIT_PARENT_GONE)  # the parent died before PR_SET_PDEATHSIG was set
@@ -218,7 +254,7 @@ def main() -> int:
     level = os.environ.get("AO_WORKER_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(level=level if isinstance(logging.getLevelName(level), int) else "INFO", stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    frame(frames, {"event": "accepted", "pid": os.getpid()})
+    send_frame_or_end(frames, {"event": "accepted", "pid": os.getpid()})
     # 7. The job.
     from . import transcribe
 

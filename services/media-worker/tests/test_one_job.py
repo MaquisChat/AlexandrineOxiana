@@ -94,10 +94,16 @@ class Helper:
     """One `ao_worker.one_job` process with pipes on 0, 1 and 2; standard error is drained on a thread."""
 
     def __init__(self, tmp_path: Path, prelude: str = "", env: dict | None = None, as_module: bool = False,
-                 preexec_fn=None, close_input_when=None):
+                 preexec_fn=None, close_input_when=None, pause_reading_when=None, read_output: bool = True,
+                 unbuffered: bool = True):
         self.tmp = tmp_path
         self._close_when = close_input_when  # a predicate on a frame: standard input is closed the moment one is read
         self._close_lock = threading.Lock()
+        # A predicate on the bytes read so far: the moment it holds, standard output is no longer read (the pipe stays
+        # open) until `resume_reading` (or the process's end, in `wait`).
+        self._pause_when = pause_reading_when
+        self.reading_paused = threading.Event()
+        self._resume = threading.Event()
         self.control = tmp_path / "control"
         self.control.mkdir(exist_ok=True)
         models = tmp_path / "models"
@@ -107,8 +113,10 @@ class Helper:
         (models / "models--Systran--faster-whisper-tiny" / "refs").mkdir(exist_ok=True)
         (models / "models--Systran--faster-whisper-tiny" / "refs" / "main").write_text("rev1")
         base = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AO_", "PYTHON"))}
-        base.update(PYTHONPATH=str(FAKE_SPEECH), PYTHONUNBUFFERED="1", AO_MODELS_DIR=str(models),
+        base.update(PYTHONPATH=str(FAKE_SPEECH), AO_MODELS_DIR=str(models),
                     AO_FAKE_SPEECH_CONTROL=str(self.control), AO_WORKER_LOG_LEVEL="DEBUG")
+        if unbuffered:  # else `sys.stdout` is block-buffered, as in the packaged program
+            base["PYTHONUNBUFFERED"] = "1"
         base.update(env or {})
         if as_module:
             argv = [sys.executable, "-m", "ao_worker.one_job"]
@@ -118,8 +126,9 @@ class Helper:
                                   stderr=subprocess.PIPE, preexec_fn=preexec_fn)
         self._err = bytearray()
         self._out = bytearray()
-        self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True),
-                         threading.Thread(target=self._read_frames, daemon=True)]
+        self._threads = [threading.Thread(target=self._drain, args=(self.p.stderr, self._err), daemon=True)]
+        if read_output:  # else the test reads (or closes) `p.stdout` itself
+            self._threads.append(threading.Thread(target=self._read_frames, daemon=True))
         for t in self._threads:
             t.start()
 
@@ -132,6 +141,10 @@ class Helper:
         seen = 0  # the whole lines already looked at
         for chunk in iter(lambda: self.p.stdout.read1(65536), b""):
             self._out.extend(chunk)
+            if self._pause_when is not None and self._pause_when(bytes(self._out)):
+                self._pause_when = None
+                self.reading_paused.set()
+                self._resume.wait()
             if self._close_when is None:
                 continue
             whole = bytes(self._out).split(b"\n")[:-1]
@@ -155,13 +168,18 @@ class Helper:
             except BrokenPipeError:
                 pass
 
+    def resume_reading(self) -> None:
+        self._resume.set()
+
     def wait(self, timeout: float = 60) -> int:
         try:
             rc = self.p.wait(timeout)
         except subprocess.TimeoutExpired:
             self.p.kill()
             self.p.wait()
+            self.resume_reading()
             raise AssertionError(f"the one-job process did not end within {timeout} s") from None
+        self.resume_reading()  # the process has ended: what is left in the pipe is read, and the reader ends
         for t in self._threads:
             t.join(5)
         self.close_input()
@@ -189,6 +207,7 @@ class Helper:
         if self.p.poll() is None:
             self.p.kill()
             self.p.wait()
+        self.resume_reading()
 
 
 @pytest.fixture
@@ -377,7 +396,12 @@ transcribe.run = _quick
 @pytest.mark.parametrize("text_bytes", [10, 4 << 20], ids=["small frame", "4 MB frame"])
 def test_input_closed_just_before_the_end_never_mixes_the_codes(tmp_path, helpers, text_bytes):
     """Standard input closed at `accepted` while a short job ends: either a whole last frame and exit 0, or exit 70
-    and no whole last frame; never a half frame with 0 nor a whole one with 70."""
+    and no whole last frame; never a half frame with 0 nor a whole one with 70.
+
+    What this proves: the two never mix, in whichever order the race falls. What it does not prove: that both
+    outcomes occur (every run could fall the same way); the 70 side is shown deterministically by
+    `test_input_closed_while_the_job_still_runs_exits_70_every_time`, the 0 side by the tests that close standard
+    input once `done` has arrived."""
     seen = []
     for ms in (0, 0, 1, 1, 2, 3, 5, 8, 13, 21):
         d = tmp_path / f"{len(seen)}"
@@ -388,6 +412,257 @@ def test_input_closed_just_before_the_end_never_mixes_the_codes(tmp_path, helper
         rc = h.wait(60)
         seen.append((ms, rc, _check_the_end(rc, h.stdout)))
     assert all(rc in (0, 70) for _, rc, _ in seen), seen
+
+
+GOES_ON = """
+import time
+from ao_worker import transcribe
+def _goes_on(job, ctx):
+    ctx.progress(0.5)
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        time.sleep(0.01)
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": "x", "transcript.vtt": ""}}
+transcribe.run = _goes_on
+"""
+
+
+def test_input_closed_while_the_job_still_runs_exits_70_every_time(tmp_path, helpers):
+    """The 70 side, deterministically: standard input closed once a progress frame has come, while the job goes on
+    for a minute: exit 70 and no whole last frame, every time."""
+    for i in range(5):
+        d = tmp_path / str(i)
+        d.mkdir()
+        h = _start(helpers, d, prelude=GOES_ON, close_input_when=lambda f: f.get("event") == "progress")
+        h.send(_line(_request(d)))
+        rc = h.wait(30)
+        assert rc == 70, (i, rc, h.stderr[-500:])
+        assert _check_the_end(rc, h.stdout) == "none"
+        assert [f["event"] for f in h.frames()] == ["accepted", "progress"]
+
+
+WAIT_FOR_GO = """
+import os, time
+from ao_worker import transcribe
+def _wait_for_go(job, ctx):
+    while not os.path.exists(os.environ["GO_FILE"]):
+        time.sleep(0.01)
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": "x", "transcript.vtt": ""}}
+transcribe.run = _wait_for_go
+"""
+
+
+def test_standard_output_closed_before_the_last_frame_exits_70(tmp_path, helpers):
+    """The reader of standard output goes away after `accepted`, before the last frame (standard input stays open):
+    the last frame cannot be written, exit 70, no traceback."""
+    go = tmp_path / "go"
+    h = _start(helpers, tmp_path, prelude=WAIT_FOR_GO, env={"GO_FILE": str(go)}, read_output=False)
+    h.send(_line(_request(tmp_path)))
+    first = h.p.stdout.readline()
+    assert json.loads(first) == {"event": "accepted", "pid": h.p.pid}
+    h.p.stdout.close()  # no thread of this test reads it: the pipe's read end is closed for real
+    go.write_text("go")
+    rc = h.wait(30)
+    assert rc == 70, h.stderr[-800:]
+    assert "Traceback" not in h.stderr
+
+
+STRAY_UNFLUSHED = """
+from ao_worker import transcribe
+def _stray(job, ctx):
+    print("a library's stray line, never flushed")  # sys.stdout is block-buffered here
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": "x", "transcript.vtt": ""}}
+transcribe.run = _stray
+"""
+
+
+def test_stray_output_still_buffered_reaches_the_logs_before_the_end(tmp_path, helpers):
+    """Without PYTHONUNBUFFERED (as in the packaged program), a library's print that nobody flushed is still in
+    `sys.stdout`'s buffer when the job ends; the helper flushes it to standard error before its exit, which skips
+    the interpreter's own flush."""
+    h = _start(helpers, tmp_path, prelude=STRAY_UNFLUSHED, unbuffered=False)
+    h.send(_line(_request(tmp_path)))
+    assert h.finish() == 0, h.stderr
+    assert h.frames()[-1]["event"] == "done"
+    assert "a library's stray line, never flushed" in h.stderr
+
+
+def test_the_last_frame_is_written_and_the_exit_called_with_the_lock_held(monkeypatch):
+    """`_THE_END` is taken before the last frame's write begins and is still held when the exit with 0 is called, so
+    the life line cannot end the process in between with 70."""
+    from ao_worker import one_job
+
+    monkeypatch.setattr(one_job, "_THE_END", threading.Lock())  # a lock of this test's own
+    seen: list[tuple[str, bool]] = []
+
+    class Frames:
+        def write(self, text):
+            seen.append(("write", one_job._THE_END.locked()))
+
+        def flush(self):
+            seen.append(("flush", one_job._THE_END.locked()))
+
+    monkeypatch.setattr(one_job, "_exit", lambda code: seen.append((f"exit {code}", one_job._THE_END.locked())))
+    try:
+        one_job.send_last_frame(Frames(), {"event": "done", "result": {}})
+    finally:
+        one_job._LAST_FRAME_WHOLE.clear()
+        if one_job._THE_END.locked():
+            one_job._THE_END.release()
+    assert seen == [("write", True), ("flush", True), ("exit 0", True)]
+
+
+# What a Mac would do, emulated: the helper's module sees another system, so no PR_SET_PDEATHSIG and no check of
+# the parent (the helper's own code paths only; it is not a Mac).
+MAC_LIKE = """
+import sys as _sys
+from ao_worker import one_job as _oj
+class _MacSys:
+    platform = "darwin"
+    def __getattr__(self, k):
+        return getattr(_sys, k)
+_oj.sys = _MacSys()
+"""
+
+LAST_FRAME_BYTES = 4 << 20  # many times a pipe's buffer (64 KiB on Linux, 16 to 64 KiB on a Mac)
+
+
+def _inside_the_last_frame(helpers, tmp_path: Path, prelude: str = "") -> Helper:
+    """A helper whose last frame (`done`, 4 MB) is being written while nobody reads it: the reader stops at the first
+    bytes of that frame, so the helper is known to be inside the write (holding `_THE_END`)."""
+    h = _start(helpers, tmp_path, prelude=QUICK_JOB + prelude,
+               env={"JOB_MS": "0", "TEXT_BYTES": str(LAST_FRAME_BYTES)},
+               pause_reading_when=lambda out: b'{"event": "done"' in out)
+    h.send(_line(_request(tmp_path)))
+    _wait_for(h.reading_paused.is_set, 60, "the first bytes of the last frame")
+    return h
+
+
+@pytest.mark.parametrize("prelude", ["", MAC_LIKE], ids=["this system", "mac-like"])
+def test_input_closed_while_an_unread_last_frame_is_written_exits_70(tmp_path, helpers, prelude):
+    """Standard input ends while the last frame is stuck in the write (its reader takes nothing more): the helper is
+    gone within the life line's grace time (1 s; 5 s here for a busy machine) with exit 70, whatever the reader of
+    standard output does."""
+    h = _inside_the_last_frame(helpers, tmp_path, prelude)
+    t0 = time.monotonic()
+    h.close_input()
+    rc = h.wait(5)  # kills the helper and fails if it has not ended by then
+    elapsed = time.monotonic() - t0
+    assert rc == 70, (rc, h.stderr[-500:])
+    assert _check_the_end(rc, h.stdout) == "none"
+    assert elapsed < 5.0, f"exit took {elapsed:.3f} s"
+    assert "Traceback" not in h.stderr
+
+
+def test_input_closed_while_the_last_frame_is_written_and_then_read_exits_0(tmp_path, helpers):
+    """The same, but the reader takes the rest of the frame at once after standard input ended: the frame is finished
+    within the grace time, whole, with exit 0."""
+    h = _inside_the_last_frame(helpers, tmp_path)
+    h.close_input()
+    h.resume_reading()
+    rc = h.wait(60)
+    assert _check_the_end(rc, h.stdout) == "done", (rc, h.stderr[-500:])
+    last = json.loads(h.stdout.splitlines()[-1])
+    assert len(last["result"]["texts"]["segments.json"]) == LAST_FRAME_BYTES
+
+
+def test_the_life_line_s_end_while_the_last_frame_is_written(monkeypatch):
+    """The life line's end with the lock held by another thread (the main thread writing the last frame): after the
+    grace time it ends the process with 0 when that frame is marked whole and flushed, else with 70; with the lock
+    free, with 70 at once."""
+    from ao_worker import one_job
+
+    codes: list[int] = []
+    monkeypatch.setattr(one_job, "_exit", codes.append)  # records the code; the test process lives on
+    monkeypatch.setattr(one_job, "_THE_END", threading.Lock())  # a lock of this test's own
+    stuck: list[threading.Thread] = []
+
+    def life_line_ends() -> float:
+        """Runs the life line on a pipe that has ended; the seconds it took. Fails if it does not return."""
+        r, w = os.pipe()
+        os.close(w)
+        t = threading.Thread(target=one_job.watch_life_line, args=(r,), daemon=True)
+        t0 = time.monotonic()
+        t.start()
+        t.join(10)
+        took = time.monotonic() - t0
+        if t.is_alive():
+            stuck.append(t)
+        assert not t.is_alive(), "the life line still waits for the lock 10 s after its end"
+        os.close(r)
+        return took
+
+    held, release = threading.Event(), threading.Event()
+    the_lock = one_job._THE_END
+
+    def holder() -> None:
+        with the_lock:
+            held.set()
+            release.wait()
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    assert held.wait(10)
+    try:
+        one_job._LAST_FRAME_WHOLE.set()
+        took_whole = life_line_ends()
+        one_job._LAST_FRAME_WHOLE.clear()
+        took_cut = life_line_ends()
+    finally:
+        one_job._LAST_FRAME_WHOLE.clear()
+        if not stuck:  # a life line still waiting would take the lock and exit once this test's patches are gone
+            release.set()
+            t.join(10)
+    assert codes == [0, 70]
+    assert one_job.LIFE_LINE_GRACE_S == 1.0
+    assert took_whole >= 0.9 * one_job.LIFE_LINE_GRACE_S and took_cut >= 0.9 * one_job.LIFE_LINE_GRACE_S
+    # The lock free (the last frame not begun): 70 without waiting; the life line keeps the lock.
+    took_free = life_line_ends()
+    assert codes == [0, 70, 70]
+    assert took_free < 0.9 * one_job.LIFE_LINE_GRACE_S
+    assert one_job._THE_END.locked()
+    one_job._THE_END.release()
+
+
+def test_the_last_frame_is_marked_whole_only_after_its_flush(monkeypatch):
+    """The mark the life line reads (`_LAST_FRAME_WHOLE`) is set after the last frame's write and flush, before the
+    exit with 0."""
+    from ao_worker import one_job
+
+    seen: list[tuple[str, bool]] = []
+
+    class Frames:
+        def write(self, text):
+            seen.append(("write", one_job._LAST_FRAME_WHOLE.is_set()))
+
+        def flush(self):
+            seen.append(("flush", one_job._LAST_FRAME_WHOLE.is_set()))
+
+    monkeypatch.setattr(one_job, "_exit",
+                        lambda code: seen.append((f"exit {code}", one_job._LAST_FRAME_WHOLE.is_set())))
+    monkeypatch.setattr(one_job, "_THE_END", threading.Lock())  # a lock of this test's own
+    try:
+        one_job.send_last_frame(Frames(), {"event": "done", "result": {}})
+    finally:
+        one_job._LAST_FRAME_WHOLE.clear()
+        if one_job._THE_END.locked():
+            one_job._THE_END.release()
+    assert seen == [("write", False), ("flush", False), ("exit 0", True)]
+
+
+@pytest.mark.parametrize("case", ["accepted", "refused"])
+def test_standard_output_closed_before_the_first_frame_exits_70(tmp_path, helpers, case):
+    """The reader of standard output is gone before the `accepted` frame (or a `refused` one) can be written: exit 70
+    (the reader went away), no traceback, and the job is not run."""
+    mark = tmp_path / "called"
+    h = _start(helpers, tmp_path, prelude=HANDLER_CALLED, env={"CALLED_MARK": str(mark)}, read_output=False)
+    h.p.stdout.close()  # no thread of this test reads it: the pipe's read end is closed for real
+    h.send(_line(_request(tmp_path)) if case == "accepted" else b"not json\n")
+    rc = h.wait(30)
+    assert rc == 70, h.stderr[-800:]
+    assert "Traceback" not in h.stderr
+    assert WORDS not in h.stderr
+    assert not mark.exists()
 
 
 def test_one_job_refuses_children(tmp_path, monkeypatch):
@@ -741,7 +1016,11 @@ def test_the_fake_speech_script_runs_one_job(tmp_path, helpers):
 
 def test_the_fake_speech_script_runs_the_helper_only_for_exactly_one_job(tmp_path, helpers):
     """`--one-job` with another argument is not the helper's mode: the script starts the long-lived worker, which
-    takes the request line as its token, refuses it, and no `accepted` frame comes."""
+    refuses the extra argument and exits 2, and no `accepted` frame comes.
+
+    Standard input stays open until the process has ended: were the script to run the helper here, the helper would
+    run the whole job and exit 0 (not race with a closing input), so the one assertion on the exit code below catches
+    it every time."""
     h = _start(helpers, tmp_path)  # only for the planted model and the control folder
     h.close_input()
     h.wait(30)
@@ -749,11 +1028,24 @@ def test_the_fake_speech_script_runs_the_helper_only_for_exactly_one_job(tmp_pat
     env.update(AO_MODELS_DIR=str(tmp_path / "models"), AO_FAKE_SPEECH_CONTROL=str(h.control))
     p = subprocess.Popen([str(FAKE_SPEECH / "ao-worker"), "--one-job", "extra"], env=env, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out = bytearray()
+    reader = threading.Thread(target=lambda: out.extend(p.stdout.read()), daemon=True)
+    reader.start()
     try:
-        out, _ = p.communicate(_line(_request(tmp_path)), timeout=60)
+        try:
+            p.stdin.write(_line(_request(tmp_path)))
+            p.stdin.flush()
+        except BrokenPipeError:  # the worker may have refused and ended before reading it
+            pass
+        rc = p.wait(60)
+        reader.join(10)
     finally:
         if p.poll() is None:
             p.kill()
             p.wait()
-    assert b'"accepted"' not in out, out[:200]
-    assert p.returncode == 2
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+    assert rc == 2, f"exit {rc}, output {bytes(out[:200])!r}"
+    assert b'"accepted"' not in out, bytes(out[:200])
