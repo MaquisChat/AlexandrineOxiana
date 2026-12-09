@@ -171,6 +171,10 @@ const HOLD_DEPTH = 16;
  * walk never follows a symbolic link (`lstat`); a link, a FIFO or a socket is skipped (the removal takes it). `plain`
  * counts the regular files not held (refused by the open, or over the cap) and the folders too deep to walk. Synchronous;
  * never throws (a descriptor already opened is closed when something fails). On Windows nothing is opened (B19).
+ * The walk is not bounded in the number of entries: it reads every entry of the folder to sort by size, also beyond the
+ * cap (measured: about 126 ms more for 20 000 files; listed for later). A folder inside the work folder that another
+ * program of the same user swaps for a link, between the walk and the open, can make the hold open a file outside the
+ * work folder; that file is never written (its link count is not 0 at the write) and is closed at the bound.
  */
 export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number } {
   if (process.platform === "win32") return { fds: [], plain: 0 };
@@ -231,7 +235,9 @@ const fsyncAsync = promisify(fsync);
  * FR-828 Part 0: the asynchronous twin of `overwriteDetachedSync` (a decrypted recording can be gigabytes: the zeros go
  * through the thread pool in 1 MB writes, never blocking the service). Zeros over the size found NOW, then fsync, only
  * when no name reaches the file (link count 0): true when written, false when a name still reaches it (nothing written).
- * Does not close `fd`. An I/O error is thrown (the caller counts it).
+ * Does not close `fd`. An I/O error is thrown (the caller counts it). The zeros are written over the file's whole size,
+ * so a sparse file takes real space while it is zeroed (a full disk is counted as a failed overwrite; listed for later).
+ * On macOS the sync is fsync(2), not F_FULLFSYNC, so the zeros can stay in the drive's own cache for a moment.
  */
 export async function overwriteDetached(fd: number): Promise<boolean> {
   const st = await fstatAsync(fd, { bigint: true });

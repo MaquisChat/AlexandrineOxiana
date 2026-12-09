@@ -63,7 +63,27 @@ export const lockOverwriteSeams: {
   capTotal?: number;
   /** Takes the log line instead of the standard error. */
   log?: (line: string) => void;
-} = {};
+  /**
+   * Test only (it does nothing outside NODE_ENV "test"): settles what a test left in the registry, so that the tests
+   * after it start clean. An entry not started yet is dropped: its timer cleared, every descriptor it holds closed (not
+   * zeroed), its waiters released. An entry whose zeroing has started is left to its own fill, which closes its
+   * descriptors. When no entry is left, the count of held descriptors is set back to 0.
+   */
+  settle: () => void;
+} = {
+  settle: () => {
+    if (!testing()) return;
+    for (const e of [...entries]) {
+      if (e.started) continue;
+      e.started = true;
+      if (e.timer) clearTimeout(e.timer);
+      giveUp(e.fds);
+      entries.delete(e);
+      e.resolveDone();
+    }
+    if (entries.size === 0) heldNow = 0;
+  },
+};
 
 const testing = () => process.env.NODE_ENV === "test";
 const capPerFolder = () => (testing() ? (lockOverwriteSeams.capPerFolder ?? LOCK_HOLD_CAP_PER_FOLDER) : LOCK_HOLD_CAP_PER_FOLDER);
@@ -151,6 +171,8 @@ function own(fds: number[], plain: number, meta: LockOverwriteMeta): void {
   const done = new Promise<void>((r) => (resolveDone = r));
   const e: Entry = { root: meta.root, projectId: meta.projectId, fds, plain, failed: 0, boundMs: meta.boundMs, started: false, done, resolveDone };
   // P0-1: ONE timer, at the lock's bound: the zeroing starts there and nowhere else (except the library's close).
+  // The timer is NOT unref'ed (ruled): a process that would otherwise end stays alive until the zeroing has run, because
+  // an unref'ed timer would let a clean exit leave the decrypted copy un-overwritten.
   e.timer = setTimeout(() => start(e), Math.max(0, meta.at + meta.boundMs - Date.now()));
   entries.add(e); // last: nothing after it can fail, so a registered entry's descriptors are closed only by its fill
 }
@@ -184,7 +206,8 @@ async function fill(e: Entry): Promise<void> {
  * The library's close (P0-5, judge F9): every entry of that library not started yet starts now, and the close waits at
  * most the bound for them; what is not done then goes on in the background while the process lives (a quit counts as
  * a crash for what is left). It may start early because the worker client's close, which comes before the library's,
- * has killed the job processes and awaited their exits; a job on the long-lived worker's HTTP path may still be alive
+ * has killed the job processes and waited at most the bound for their exits (a process that had not exited by then was
+ * not awaited); a job on the long-lived worker's HTTP path may still be alive
  * and write into a nameless file after the zeros (an accepted, listed limit: design H3). Never rejects.
  */
 async function drain(root: string): Promise<void> {

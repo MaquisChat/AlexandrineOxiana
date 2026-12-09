@@ -122,14 +122,17 @@ beforeEach(async () => {
   lockOverwriteSeams.log = (l) => void lines.push(l);
 });
 
-afterEach(async () => {
+afterEach(async (ctx) => {
   for (const r of holds.splice(0)) r();
   lockOverwriteSeams.beforeFill = undefined;
   lockOverwriteSeams.onHold = undefined;
   lockOverwriteSeams.capPerFolder = undefined;
   lockOverwriteSeams.capTotal = undefined;
-  // Every entry a test made has ended (zeroed or counted, its descriptors closed); a test that leaves one fails here.
+  // Every entry a test made has ended (zeroed or counted, its descriptors closed); a test that leaves one fails here,
+  // by its own name, after the registry has been settled (so that the tests after it start clean).
   const left = await within(until(() => entryCount() === 0 && heldCount() === 0, 10_000), 11_000).catch(() => "late");
+  const leak = left === "late" ? `the test "${ctx.task.name}" left the lock-overwrite registry not empty: ${entryCount()} entries, ${heldCount()} descriptors` : undefined;
+  if (leak) lockOverwriteSeams.settle();
   lockOverwriteSeams.log = undefined;
   lines.length = 0;
   for (const fd of opened.splice(0)) {
@@ -140,7 +143,7 @@ afterEach(async () => {
     }
   }
   await rm(scratch, { recursive: true, force: true });
-  if (left === "late") throw new Error(`the lock-overwrite registry was not empty after the test: ${entryCount()} entries, ${heldCount()} descriptors`);
+  if (leak) throw new Error(leak);
 });
 
 describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and owns)", () => {
@@ -288,7 +291,8 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     holdRemoveAndOwn(a.path, removal(a.path), meta("P1", { boundMs: 600, at: Date.now() + 60_000, watchClose }));
     expect(drains).toHaveLength(1);
     const t0 = Date.now();
-    await drains[0]!();
+    // Its time limit is asserted (not left to the test's time-out): a drain without a bound would answer "late" here.
+    expect(await within(drains[0]!().then(() => "drained"), 600 + 1_000)).toBe("drained");
     const took = Date.now() - t0;
     expect(h.calls.length).toBe(1); // started by the drain, long before its own time
     expect(took).toBeGreaterThanOrEqual(590);
@@ -297,6 +301,50 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     h.release();
     expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
     expect(readers.map(zeros)).toEqual([true, true]);
+  });
+
+  it("the close's drain takes only the entries of ITS OWN library: another library's entry is not started before its bound, and another library's held fill is not waited for", async () => {
+    const bound = 3_000;
+    const drainsA: Array<() => Promise<void>> = [];
+    const drainsB: Array<() => Promise<void>> = [];
+    const rootA = join(scratch, "library-a");
+    const rootB = join(scratch, "library-b");
+    // A work folder with one file whose size says whose it is: B's held fill 333 bytes, B's later entry 222, A's 111.
+    const sized = (name: string, n: number) => {
+      const path = join(scratch, name);
+      mkdirSync(path);
+      writeFileSync(join(path, "copy"), Buffer.alloc(n, 0x41));
+      return path;
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    holds.push(release);
+    const filled: number[] = [];
+    lockOverwriteSeams.beforeFill = async (fd) => {
+      const size = fstatSync(fd).size;
+      filled.push(size);
+      if (size === 333) await gate;
+    };
+    const bHeld = sized("b-held", 333);
+    holdRemoveAndOwn(bHeld, removal(bHeld), meta("PB", { root: rootB, at: Date.now() - bound, boundMs: bound, watchClose: (d) => void drainsB.push(d) }));
+    await until(() => filled.length === 1, 3_000).catch(() => {});
+    expect(filled).toEqual([333]); // B's first zeroing has started (at its bound) and is held
+    const bLater = sized("b-later", 222);
+    holdRemoveAndOwn(bLater, removal(bLater), meta("PB", { root: rootB, at: Date.now() + 60_000, boundMs: bound, watchClose: (d) => void drainsB.push(d) }));
+    const a = sized("a", 111);
+    holdRemoveAndOwn(a, removal(a), meta("PA", { root: rootA, at: Date.now() + 60_000, boundMs: bound, watchClose: (d) => void drainsA.push(d) }));
+    expect(drainsA).toHaveLength(1);
+    const t0 = Date.now();
+    expect(await within(drainsA[0]!().then(() => "drained"), bound + 1_000)).toBe("drained");
+    const took = Date.now() - t0;
+    expect(filled).toEqual([333, 111]); // A's entry started by A's close; B's later entry not (its bound is a minute away)
+    expect(took).toBeLessThan(bound / 2); // A's close did not wait for B's held fill (that would hold it the whole bound)
+    expect(await overwritesSettled("PA", Date.now() + 5_000)).toEqual({ pending: 0 });
+    // B's own close: its held fill released, its later entry started by it; everything zeroed and closed.
+    release();
+    expect(await within(drainsB[0]!().then(() => "drained"), bound + 1_000)).toBe("drained");
+    expect(await overwritesSettled("PB", Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(filled).toEqual([333, 111, 222]);
   });
 
   it("a fill that fails on one file goes on with the others and closes every descriptor (the failure counted in one line)", async () => {
@@ -672,7 +720,8 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
       expect(await overwritesSettled(p.id, Date.now() + 30_000)).toEqual({ pending: 0 });
       const fillMs = Date.now() - fillStart;
       expect(tick).toBeDefined();
-      expect(lockMs).toBeLessThan(100);
+      // A loose absolute limit (a loaded machine once took 246 ms here); the ratio below is the guard that bites.
+      expect(lockMs).toBeLessThan(1_000);
       // Spread over many turns of the event loop: a zeroing written in one synchronous run is one pause nearly as long
       // as the whole zeroing, whatever the machine's speed.
       expect(maxGap * 3).toBeLessThan(fillMs);
@@ -692,7 +741,9 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
     await c.close();
     const t0 = Date.now();
-    await kit.lib.close();
+    // Its time limit is asserted (not left to the test's time-out): a close that waited for the held zeroing would
+    // answer "late" here.
+    expect(await within(kit.lib.close().then(() => "closed"), LOCK_CANCEL_BOUND_MS + 1_000)).toBe("closed");
     const took = Date.now() - t0;
     expect(h.calls).toHaveLength(1); // started by the close
     expect(h.calls[0]!.at - lockAt).toBeLessThan(LOCK_CANCEL_BOUND_MS - 500); // long before its own time
@@ -708,18 +759,28 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
     lockOverwriteSeams.capPerFolder = 8;
     const { p, t, dir, copy } = await runningJob({ exitAfterKillMs: 0, pad: 4_000 });
     mkdirSync(join(dir, "out"), { recursive: true });
+    // Twenty small files of twenty different sizes (100 to 290 bytes), the sizes not in the order the files are made, so
+    // that no order of the directory's entries is also the order by size; the copy (about 4 000 bytes) is the largest.
+    const smallSize = (i: number) => 100 + ((i * 7) % 20) * 10;
     const smalls = Array.from({ length: 20 }, (_, i) => {
       const f = join(dir, "out", `page-${i}.txt`);
-      writeFileSync(f, `p${i} ${IN_MARK}`);
+      const text = `p${i} ${IN_MARK} `;
+      writeFileSync(f, text.padEnd(smallSize(i), "w"));
       return f;
     });
+    const copySize = statSync(copy).size;
+    expect(copySize).toBeGreaterThan(290);
     const heldCopy = readFd(copy);
     const heldSmall = smalls.map(readFd);
+    // "Largest first", seen by itself: the order in which the held files are zeroed, by their sizes.
+    const fillSizes: number[] = [];
+    lockOverwriteSeams.beforeFill = async (fd) => void fillSizes.push(fstatSync(fd).size);
     void kit.repo.lockProject(p.id);
     expect(statSync(dir).isFile()).toBe(true); // all 21 names gone
     expect(heldCount()).toBe(8);
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
     expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(fillSizes).toEqual([copySize, 290, 280, 270, 260, 250, 240, 230]);
     expect(zeros(heldCopy)).toBe(true);
     expect(heldSmall.filter(zeros)).toHaveLength(7);
     expect(heldSmall.filter((fd) => readAll(fd).toString().includes(IN_MARK))).toHaveLength(13); // the known bound

@@ -395,7 +395,11 @@ export class WorkerClient {
   private readonly runs = new Set<{ projectId: string; settled: Promise<void> }>();
   /** FR-828 point 4: places a lock holds for a job process that had not exited by the bound (freed at its exit). */
   private readonly exitTails = new Set<Promise<void>>();
-  /** FR-828 Part 0: one close drain of the lock's held copies per library (lock-overwrites.ts). */
+  /**
+   * FR-828 Part 0: one close drain of the lock's held copies per library (lock-overwrites.ts). A lock that arrives while
+   * its library's close is already running registers its drain too late to be run by that close, so its entry has only
+   * its timer.
+   */
   private readonly watchClose = (drain: () => Promise<void>): void => {
     const lib = repoLibrary(this.repo);
     if (overwritesDrained.has(lib)) return;

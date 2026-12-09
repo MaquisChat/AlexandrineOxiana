@@ -178,21 +178,31 @@ beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr828-p0-service-"));
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
 });
-afterEach(async () => {
-  for (const r of holds.splice(0)) r();
-  lockOverwriteSeams.beforeFill = undefined;
-  await svc?.close();
-  svc = undefined;
-  if (server) {
-    server.closeAllConnections();
-    await new Promise<void>((r) => server!.close(() => r()));
+afterEach(async (ctx) => {
+  try {
+    for (const r of holds.splice(0)) r();
+    lockOverwriteSeams.beforeFill = undefined;
+    await svc?.close();
+    svc = undefined;
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server!.close(() => r()));
+    }
+    server = undefined;
+    // Every held copy has been zeroed (or counted) and its descriptor closed: a test that leaves one fails here, by its
+    // own name, after the registry has been settled (so that the tests after it start clean).
+    const left = await until(() => entryCount() === 0 && heldCount() === 0, 10_000).then(
+      () => false,
+      () => true,
+    );
+    if (left) {
+      const leak = `the test "${ctx.task.name}" left the lock-overwrite registry not empty: ${entryCount()} entries, ${heldCount()} descriptors`;
+      lockOverwriteSeams.settle();
+      throw new Error(leak);
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
   }
-  server = undefined;
-  // Every held copy has been zeroed (or counted) and its descriptor closed: a test that leaves one fails here, loudly.
-  await until(() => entryCount() === 0 && heldCount() === 0, 10_000).catch(() => {
-    throw new Error(`the lock-overwrite registry was not empty after the test: ${entryCount()} entries, ${heldCount()} descriptors`);
-  });
-  await rm(tmp, { recursive: true, force: true });
 });
 
 describe("FR-828 Part 0, service: the lock route and the zeroing of a job's working copy", () => {
