@@ -668,9 +668,10 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
   });
 
-  it("K4: a process that does not exit within the bound: processesEnded and the job end at the bound; the name stays held; at the late exit the name is freed and the jobs are offered again, once", async () => {
+  it("K4: a process that does not exit within the bound: processesEnded and the job end at the bound; the name and the slot stay held; at the late exit the name is freed, the jobs are offered again, once, and the next transcription starts", async () => {
     const { p, input } = await encrypted();
     const launcher = fakeLauncher();
+    cleanups.push(() => launcher.procs.forEach((x) => x.exit())); // a failure here leaves no run holding the slot
     const { c, offers } = newClient(launcher);
     const t = track(c.submit(p.id, tjob(input, true)));
     await until(() => launcher.procs.length === 1);
@@ -680,16 +681,31 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const took = Date.now() - t0;
     expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
     expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
-    expect(await t.run).toBeInstanceOf(ProjectLockedError);
+    expect(await within(t.run, 3_000)).toBeInstanceOf(ProjectLockedError);
     const [dir] = await workDirs();
     expect(dir).toBeDefined();
     expect(heldTemp.has(dir!)).toBe(true);
+    // A: the one slot stays taken until the killed process exits: another project's transcription starts no process.
+    const b = await plain("B");
+    const second = track(c.submit(b.p.id, tjob(b.input, false)));
+    await until(async () => (await journalLines(b.p.id)).length === 1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(launcher.procs).toHaveLength(1);
+    expect(second.settled).toBe(false);
     await kit.repo.unlockProject(p.id, PASS);
     expect(offers).toEqual([]);
     launcher.procs[0]!.exit();
     await until(() => !heldTemp.has(dir!));
-    expect(await workDirs()).toEqual([]);
+    expect(await workDirs()).not.toContain(dir);
     await until(() => offers.length > 0);
+    // At the exit the slot is given back: the waiting transcription starts its process, and runs to its end.
+    await until(() => launcher.procs.length === 2, 5_000).catch(() => {});
+    expect(launcher.procs).toHaveLength(2);
+    const next = launcher.procs[1]!;
+    next.push({ event: "accepted", pid: next.pid });
+    next.push({ event: "done", result: { output: next.request.output, meta: {} } });
+    next.exit({ code: 0, signal: null });
+    expect(await within(second.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: false });
     await c.close(); // nothing more is offered
     expect(offers).toEqual([p.id]);
   });

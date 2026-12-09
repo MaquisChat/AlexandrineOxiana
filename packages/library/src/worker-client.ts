@@ -775,8 +775,9 @@ export class WorkerClient {
 
     const root = repoLibrary(this.repo).root;
     const tmp = join(root, ".tmp", `worker-${id}`);
-    // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below).
-    const ownRef: { proc?: JobProcess } = {};
+    // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below); `release`: its
+    // transcription slot, when a lock's bound passed before its exit (given back by the exit tail, at the exit).
+    const ownRef: { proc?: JobProcess; release?: () => void } = {};
     const onLock = () => {
       if (cut.at) return;
       cut.at = Date.now();
@@ -989,8 +990,9 @@ export class WorkerClient {
             if (life.destroyed === false) this.reofferIfFree(projectId);
           });
       } else if (cut.at && cut.posted && !cut.ended && ownRef.proc) {
-        // FR-828 point 4: a lock's bound passed before the job's process exited: its place stays held until the exit.
-        this.exitTail(tmp, ownRef.proc, projectId);
+        // FR-828 point 4: a lock's bound passed before the job's process exited: its place and its slot stay held until
+        // the exit.
+        this.exitTail(tmp, ownRef.proc, projectId, ownRef.release);
       } else if (cut.at && cut.posted && !cut.ended) {
         this.tail(tmp, cut, workerId, posting, projectId);
       } else {
@@ -1070,7 +1072,7 @@ export class WorkerClient {
     stop: AbortSignal,
     lockStop: AbortSignal | undefined,
     cut: LockCut,
-    ownRef: { proc?: JobProcess },
+    ownRef: { proc?: JobProcess; release?: () => void },
     endedBy: () => "lock" | "destroy" | undefined,
   ): Promise<WorkerJobState | undefined> {
     const callerStop = () => {
@@ -1089,6 +1091,7 @@ export class WorkerClient {
     let onCancel: (() => void) | undefined;
     let armBound: (() => void) | undefined;
     let boundTimer: ReturnType<typeof setTimeout> | undefined;
+    let boundWon = false;
     try {
       if (jobProcessSeams.beforeSpawn && process.env.NODE_ENV === "test") await jobProcessSeams.beforeSpawn();
       // ONE synchronous step from here to the registration: no lock can come between the check and `ownRef.proc` (B14).
@@ -1177,6 +1180,7 @@ export class WorkerClient {
         }
       })();
       const ended = await Promise.race([proc.exited, bound]);
+      boundWon = ended === "bound";
       if (ended !== "bound") {
         cut.ended = true; // exited and reaped: it holds nothing and writes nothing more
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1197,7 +1201,9 @@ export class WorkerClient {
       clearTimeout(boundTimer);
       if (armBound) lockStop?.removeEventListener("abort", armBound);
       if (onCancel) job.signal?.removeEventListener("abort", onCancel);
-      release();
+      // One transcription at a time, always: a process the bound left alive keeps the slot until its exit (exit tail).
+      if (boundWon) ownRef.release = release;
+      else release();
     }
   }
 
@@ -1304,10 +1310,12 @@ export class WorkerClient {
   /**
    * FR-828 point 4: the place of a job whose process had not exited by the lock's bound stays held (the empty file and
    * its name) until the process exits (SIGKILL was sent at the lock; the exit comes when the kernel lets it go); then it
-   * is freed and, if the project is unlocked, its pending jobs are offered again (once). No key, no content, no polling.
+   * is freed and, if the project is unlocked, its pending jobs are offered again (once). Its transcription slot
+   * (`release`) is given back at that exit too, never earlier. No key, no content, no polling.
    */
-  private exitTail(tmp: string, proc: JobProcess, projectId: string): void {
+  private exitTail(tmp: string, proc: JobProcess, projectId: string, release: (() => void) | undefined): void {
     const t = proc.exited.then(() => {
+      release?.();
       releasePlace(tmp);
       this.reofferIfFree(projectId);
     });
