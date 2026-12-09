@@ -1054,7 +1054,8 @@ export class WorkerClient {
    * FR-828 point 4: runs a job in a process of its own (design FR-828 P4, D.1 steps 2 to 10). Waits for the slot (one
    * transcription at a time; the wait ends at a lock, a destruction, the caller's abort or the client's close), then in
    * ONE synchronous step checks every stop and starts the process, registered at once where the lock and a destruction
-   * kill it (`ownRef`). Reads its frames (`accepted` records the job running; progress goes to `onProgress`), and awaits
+   * kill it (`ownRef`). Reads its frames (`accepted` records the job running, and kills a process whose `accepted` does not
+   * name its own pid; progress goes to `onProgress`), and awaits
    * its exit, at a lock only up to LOCK_CANCEL_BOUND_MS from the lock (`cut.ended` stays false: the place stays held).
    * Undefined when a lock or a destruction cut it; else the outcome as the worker's job state: done only after exactly one
    * `done` frame, the end of its output and exit code 0 with nothing malformed; a `failed` or `refused` frame is the
@@ -1138,6 +1139,14 @@ export class WorkerClient {
             continue;
           }
           if (e.event === "accepted" && !accepted) {
+            if (typeof e.pid !== "number" || e.pid !== proc.pid) {
+              // Not the process the engine started (another pid, or none): it is killed, never recorded running, and
+              // nothing more it sends is taken (FAILED at its exit).
+              malformed = true;
+              decided = true;
+              proc.kill();
+              continue;
+            }
             accepted = true;
             if (!stop.aborted && !job.signal?.aborted) {
               recording = this.transition(id, "running").catch((err: unknown) => {

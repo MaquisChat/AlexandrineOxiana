@@ -66,7 +66,7 @@ async function run() {
   report();
   switch (mode) {
     case "ok":
-      // As the helper after S1's fix round: `accepted` names its own pid (the other modes send it without: both are taken).
+      // As the helper: `accepted` names its own pid (the engine kills a process whose `accepted` names another, or none).
       frame({ event: "accepted", pid: process.pid });
       frame({ event: "progress", value: 0.5 });
       return frame({ event: "done", result: result() });
@@ -76,36 +76,42 @@ async function run() {
       frame({ event: "progress", value: 0.1 });
       await hold();
       return frame({ event: "done", result: result() });
+    case "wrong-pid":
+    case "no-pid":
+      // An `accepted` that does not name this process (another pid, or none); then it holds: only a kill ends it early.
+      frame(mode === "wrong-pid" ? { event: "accepted", pid: process.pid === 1 ? 2 : 1 } : { event: "accepted" });
+      await hold();
+      return frame({ event: "done", result: result() });
     case "progress":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       for (const v of [0.1, 0.1, 0.25, 0.25, 0.25, 0.6]) frame({ event: "progress", value: v });
       return frame({ event: "done", result: result() });
     case "failed":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       return frame({ event: "failed", error: { code: "TOOL_NOT_INSTALLED", message: "the model is not installed", tool: "speech-medium" } });
     case "done-exit-1":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });
       return process.exit(1);
     case "done-twice":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       frame({ event: "done", result: result() });
       return frame({ event: "progress", value: 1 });
     case "not-json":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       process.stdout.write("this is not a frame\n");
       return frame({ event: "done", result: result() });
     case "no-result":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       return process.exit(0);
     case "bad-texts":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       return frame({ event: "done", result: { output: request.output, meta: {}, texts: { "segments.json": TEXTS["segments.json"], "other.txt": "x" } } });
     case "self-kill":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       return process.kill(process.pid, "SIGKILL");
     case "chatty": {
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       // Blocking writes, as a Python library's: a pipe nobody reads blocks here once it is full (64 KiB).
       const line = `${"x".repeat(1023)}\n`;
       for (let i = 0; i < 1024; i++) writeSync(2, line);

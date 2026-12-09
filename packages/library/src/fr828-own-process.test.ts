@@ -113,6 +113,27 @@ function report(pid: number): { request: Record<string, unknown>; argv: string[]
 /** `p`, or "late" when it has not settled within `ms` (so that a wait that never ends fails by assertion). */
 const within = <T>(p: Promise<T>, ms: number): Promise<T | "late"> => Promise.race([p, new Promise<"late">((r) => setTimeout(() => r("late"), ms))]);
 
+/** Whether the one transcription slot is free now (taken and given back at once when it is; never left taken). */
+async function slotFree(ms = 100): Promise<boolean> {
+  const ac = new AbortController();
+  let late = false;
+  const got = acquireSlot(ac.signal).then(
+    (r) => {
+      if (late) r();
+      return r;
+    },
+    () => undefined,
+  );
+  const r = await within(got, ms);
+  if (r === "late") {
+    late = true;
+    ac.abort(new Error("probe"));
+    return false;
+  }
+  r?.();
+  return r !== undefined;
+}
+
 async function frames(p: JobProcess): Promise<unknown[]> {
   const out: unknown[] = [];
   for (;;) {
@@ -176,7 +197,7 @@ describe("FR-828 point 4: the job process launcher", () => {
     expect(typeof p.pid).toBe("number");
     const got = await frames(p);
     expect(got.map((f) => (f as { event: string }).event)).toEqual(["accepted", "progress", "done"]);
-    expect(got[0]).toEqual({ event: "accepted" }); // sent with the helper's pid: taken as accepted (the value not used here)
+    expect(got[0]).toEqual({ event: "accepted", pid: p.pid }); // the helper's own pid, kept for the engine to compare
     expect(await p.exited).toEqual({ code: 0, signal: null, startFailed: false });
     const r = report(p.pid!);
     expect(r.request).toEqual({ ...request(), parent: process.pid });
@@ -185,7 +206,7 @@ describe("FR-828 point 4: the job process launcher", () => {
   it("any line that is not a frame is `malformed` (not JSON, not an object, an unknown event)", async () => {
     const launcher = standinLauncher("not-json");
     const p = launcher.start(request(), { tmpDir: join(scratch, "job", "tmp") });
-    expect(await frames(p)).toEqual([{ event: "accepted" }, { event: "malformed" }, expect.objectContaining({ event: "done" })]);
+    expect(await frames(p)).toEqual([{ event: "accepted", pid: p.pid }, { event: "malformed" }, expect.objectContaining({ event: "done" })]);
     await p.exited;
   });
 
@@ -617,7 +638,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const { c } = newClient(launcher);
     const t = track(c.submit(p.id, tjob(input, true)));
     await until(() => launcher.procs.length === 1);
-    launcher.procs[0]!.push({ event: "accepted" });
+    launcher.procs[0]!.push({ event: "accepted", pid: launcher.procs[0]!.pid });
     void kit.repo.lockProject(p.id);
     expect(launcher.procs[0]!.kills).toBe(1);
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
@@ -704,7 +725,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const launcher = fakeLauncher({ exitAfterKillMs: 0 });
     const { c } = newClient(launcher);
     jobProcessSeams.afterSpawn = async () => {
-      launcher.procs[0]!.push({ event: "accepted" });
+      launcher.procs[0]!.push({ event: "accepted", pid: launcher.procs[0]!.pid });
       void kit.repo.lockProject(p.id);
     };
     expect(await c.submit(p.id, tjob(input, true)).catch((e: unknown) => e)).toBeInstanceOf(ProjectLockedError);
@@ -880,7 +901,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const t = track(c.submit(p.id, job));
     await until(() => launcher.procs.length === 1);
     const proc = launcher.procs[0]!;
-    proc.push({ event: "accepted" });
+    proc.push({ event: "accepted", pid: proc.pid });
     proc.push({ event: "done", result: { output: proc.request.output, meta: {} } });
     proc.exit({ code: 0, signal: null }, { eof: false });
     const err = await t.run;
@@ -897,6 +918,29 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     expect((err as WorkerJobError).code).toBe("TOOL_NOT_INSTALLED");
     expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "TOOL_NOT_INSTALLED" });
   });
+
+  for (const mode of ["wrong-pid", "no-pid"]) {
+    it(`P: an accepted frame that does not name the started process (${mode}): killed at once, never running, FAILED; nothing stored; the slot free`, async () => {
+      const { p, input } = await encrypted();
+      const launcher = standinLauncher(mode);
+      const { c } = newClient(launcher);
+      const job = tjob(input, true);
+      // The stand-in holds after its `accepted`: only the engine's kill ends it before the test's release.
+      const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+      expect(alive(launcher.procs[0]!.pid)).toBe(false);
+      expect(err).toBeInstanceOf(WorkerJobError);
+      expect((err as WorkerJobError).code).toBe("FAILED");
+      expect(launcher.procs).toHaveLength(1);
+      expect(job.finished).toEqual([]);
+      expect(await walk(dirname(job.output))).toEqual([]);
+      expect((await journalLines(p.id)).map((l) => [l.status, l.error])).toEqual([
+        ["queued", undefined],
+        ["failed", "FAILED"],
+      ]);
+      expect(await plainFiles()).toEqual([]);
+      expect(await slotFree()).toBe(true);
+    });
+  }
 
   it("K15: a process ended by someone else fails, it is not left pending; a later resumePending runs nothing", async () => {
     const { p, input } = await plain();

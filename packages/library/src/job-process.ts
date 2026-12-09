@@ -61,7 +61,7 @@ export function jobProcessEnv(env: NodeJS.ProcessEnv, tmpDir: string): Record<st
 
 /** One frame of a job process (anything that is not one of these is `malformed`). */
 export type OneJobEvent =
-  | { event: "accepted" }
+  | { event: "accepted"; pid: unknown }
   | { event: "progress"; value: unknown }
   | { event: "done"; result: unknown }
   | { event: "failed"; error: unknown }
@@ -115,7 +115,7 @@ function parseFrame(line: string): OneJobEvent {
   const o = v as Record<string, unknown>;
   switch (o.event) {
     case "accepted":
-      return { event: "accepted" };
+      return { event: "accepted", pid: o.pid };
     case "progress":
       return { event: "progress", value: o.value };
     case "done":
