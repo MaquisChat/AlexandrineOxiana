@@ -4203,4 +4203,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) The test moved the simulated wall clock back 1 ms and reproduced the missing announcement on the original code. The current hold timer now releases the queued announcement when it fires. Independent source review found no issues. The 244 `FindAcquire` tests passed in both the builder's and the coordinator's runs. The coordinator's UI typecheck passed.
 (3) The precise timing of the GitHub failure is unknown. The worker isolation failure still blocks build 30.
 
-Next ruling R997; next list number FR-899.
+## R997 — FR-893 builder-round regressions are investigated; one additional mutation hook is authorized with strict discard and retry ordering (23:19 UTC, 9 December 2026)
+
+(1) **Evidence:** `destroyed-text-overtaken.test.ts` exposed three regressions: two destructions unexpectedly took three passes rather than two, and another case remained marked after pass three. The destroyed-word assertions passed.
+(2) **Mechanism:** a discarded rebuild pass releases the already-committed destruction that overtook it. The existing reindex hook can then begin during the retry; that counted write dirties the retry and adds a pass.
+(3) **Ruling:** authorize exactly one additional file in D15, `repo/destroy.ts`, to associate a promise with that exact destruction's mutation and index-hook completion at the existing commit notification. The preceding pass must signal discard completion before a retry waits. Settle the promise on success or error; preserve close/abort, R871/R880, the three-pass cap, and old tests. No repo-wide queue barrier or write-count exemptions.
+(4) The new builder scope is in progress; independent review is pending. Existing clean-rebuild exact-object tests require the new dirty boolean to remain nonenumerable: direct access for callers, legacy serialized shape preserved. No final result or stage push is recorded.
+
+Next ruling R998; next list number FR-899.
