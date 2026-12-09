@@ -397,8 +397,8 @@ export class WorkerClient {
   private readonly exitTails = new Set<Promise<void>>();
   /**
    * FR-828 Part 0: one close drain of the lock's held copies per library (lock-overwrites.ts). A lock that arrives while
-   * its library's close is already running registers its drain too late to be run by that close, so its entry has only
-   * its timer.
+   * its library's close is already running is not taken by that close (the close's drain took its list of entries when
+   * it started, and a drain registered now comes too late to be run), so its entry has only its timer.
    */
   private readonly watchClose = (drain: () => Promise<void>): void => {
     const lib = repoLibrary(this.repo);

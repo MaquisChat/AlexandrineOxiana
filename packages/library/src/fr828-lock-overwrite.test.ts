@@ -367,6 +367,79 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/\b1\b/);
   });
+
+  it("the test-only `settle`: outside NODE_ENV \"test\" it does nothing; under it, an entry not started is dropped (every descriptor closed, its waiters released, its timer never fires)", async () => {
+    const a = folder("s", 2);
+    const inos = a.files.map(inoOf);
+    // The held numbers, taken inside the hold (the names are still there, the test has opened nothing on these files).
+    let heldFds: number[] = [];
+    lockOverwriteSeams.onHold = () => void (heldFds = linux ? inos.flatMap(fdsOn) : []);
+    const fills: number[] = [];
+    lockOverwriteSeams.beforeFill = async (fd) => void fills.push(fd);
+    const at = Date.now();
+    const boundMs = 300;
+    holdRemoveAndOwn(a.path, removal(a.path), meta("PS", { at, boundMs }));
+    expect(entryCount()).toBe(1);
+    expect(heldCount()).toBe(2);
+    if (linux) expect(heldFds).toHaveLength(2);
+    const openOn = (fd: number) => {
+      try {
+        return inos.includes(fstatSync(fd, { bigint: true }).ino);
+      } catch {
+        return false;
+      }
+    };
+    // (i) Outside tests: NODE_ENV is another value around this one call only (the other seams are read only under "test").
+    const env = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      lockOverwriteSeams.settle();
+    } finally {
+      if (env === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = env;
+    }
+    expect(entryCount()).toBe(1);
+    expect(heldCount()).toBe(2);
+    expect(heldFds.map(openOn)).toEqual(heldFds.map(() => true));
+    // (ii) Under "test": a waiter started before the call is released; the entry is dropped and its descriptors closed.
+    const waiter = overwritesSettled("PS", Date.now() + 5_000);
+    lockOverwriteSeams.settle();
+    // Checked right after the synchronous call, before anything else can open a file and take one of these numbers.
+    const badf = heldFds.map((fd) => {
+      try {
+        fstatSync(fd);
+        return "open";
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code;
+      }
+    });
+    expect(badf).toEqual(heldFds.map(() => "EBADF"));
+    expect(entryCount()).toBe(0);
+    expect(heldCount()).toBe(0);
+    expect(await within(waiter, 200)).toEqual({ pending: 0 });
+    // The entry's own timer never fires: its bound passes and no zeroing starts.
+    await new Promise((r) => setTimeout(r, Math.max(0, at + boundMs + 300 - Date.now())));
+    expect(fills).toEqual([]);
+  });
+
+  it("the test-only `settle` leaves an entry whose zeroing has started, and its held descriptors stay counted", async () => {
+    const h = holdFills();
+    const started = folder("started", 2);
+    holdRemoveAndOwn(started.path, removal(started.path), meta("PH", { at: Date.now() - 300 }));
+    await until(() => h.calls.length === 1, 3_000).catch(() => {});
+    expect(h.calls).toHaveLength(1); // its fill has started and is held at its first file
+    const later = folder("later", 1);
+    holdRemoveAndOwn(later.path, removal(later.path), meta("PL", { boundMs: 60_000 }));
+    expect(entryCount()).toBe(2);
+    expect(heldCount()).toBe(3);
+    lockOverwriteSeams.settle();
+    expect(entryCount()).toBe(1);
+    expect(heldCount()).toBe(2); // the held fill's two, not 0
+    h.release();
+    expect(await overwritesSettled("PH", Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(heldCount()).toBe(0);
+    expect(h.calls).toHaveLength(2); // the dropped entry never started
+  });
 });
 
 // ---------- the engine: a lock of an encrypted project while its transcription runs in a (stand-in) process ----------
@@ -760,7 +833,8 @@ describe("FR-828 Part 0: the lock of an encrypted project zeroes its job's worki
     const { p, t, dir, copy } = await runningJob({ exitAfterKillMs: 0, pad: 4_000 });
     mkdirSync(join(dir, "out"), { recursive: true });
     // Twenty small files of twenty different sizes (100 to 290 bytes), the sizes not in the order the files are made, so
-    // that no order of the directory's entries is also the order by size; the copy (about 4 000 bytes) is the largest.
+    // that neither the order in which the files are made nor its reverse is the order by size; the copy (about 4 000
+    // bytes) is the largest.
     const smallSize = (i: number) => 100 + ((i * 7) % 20) * 10;
     const smalls = Array.from({ length: 20 }, (_, i) => {
       const f = join(dir, "out", `page-${i}.txt`);
