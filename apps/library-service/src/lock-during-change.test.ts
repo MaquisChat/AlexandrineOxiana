@@ -79,7 +79,9 @@ describe("POST /projects/:id/lock while a change is being saved (R379)", () => {
     // change in progress still holds the key, which is wiped when that change ends.
     // Raced against 4 s (an answer that waited for the change would never come: the gate is opened then, so that the
     // test ends by this assertion and not by a time-out).
-    const answered = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), new Promise<"late">((r) => setTimeout(() => (release(), r("late")), 4_000))]);
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const answered = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), new Promise<"late">((r) => (late = setTimeout(() => (release(), r("late")), 4_000)))]);
+    clearTimeout(late);
     expect(answered, "the lock answered within 4 s").not.toBe("late");
     const lock = answered as Awaited<ReturnType<typeof call>>;
     expect(lock.status).toBe(200);
@@ -131,7 +133,9 @@ describe("R435 a: POST /projects/:id/unlock overtaken by a lock", () => {
     const unlock = call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } });
     while (!repo.isUnlocked(pid)) await new Promise((r) => setTimeout(r, 5));
     // Raced against 4 s, as above (the held change is let go then, so that the test ends by this assertion).
-    const answered = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), new Promise<"late">((r) => setTimeout(() => (release(), r("late")), 4_000))]);
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const answered = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), new Promise<"late">((r) => (late = setTimeout(() => (release(), r("late")), 4_000)))]);
+    clearTimeout(late);
     expect(answered, "the lock answered within 4 s").not.toBe("late");
     const lock = answered as Awaited<ReturnType<typeof call>>;
     expect(lock.status).toBe(200);

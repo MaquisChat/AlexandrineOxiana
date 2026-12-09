@@ -2927,9 +2927,10 @@ export class ServiceState {
    * FR-828 point 4 (stage 3; the owner's decision of 8 December 2026, amending R386 b for the lock route's answer only):
    * resolves once every job process of the ENCRYPTED project has exited and every run of its jobs (any kind) has
    * settled, at most LOCK_SETTLE_BOUND_MS after `at` (a `performance.now()` reading the route takes before the lock's own
-   * steps). The time left is read once, from the monotonic clock, and both waits and one timer of its own start at that
-   * instant, so a change of the machine's clock during the wait moves nothing. Only that project's work. At once without
-   * a worker client, and for a project that is not encrypted (its lock cuts nothing). Never rejects.
+   * steps). The time left is read once, from the monotonic clock, and is never more than the bound; both waits and one
+   * timer of its own start at that instant, so a change of the machine's clock during the wait moves nothing. Only that
+   * project's work. At once without a worker client, and for a project that is not encrypted (its lock cuts nothing).
+   * Never rejects.
    */
   async lockSettled(s: Session, id: string, at: number): Promise<void> {
     const c = s.workerClient;
@@ -2937,7 +2938,7 @@ export class ServiceState {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       if (!s.repo.getProject(id).encryption.enabled) return;
-      const left = Math.max(0, LOCK_SETTLE_BOUND_MS - (performance.now() - at));
+      const left = Math.min(LOCK_SETTLE_BOUND_MS, Math.max(0, LOCK_SETTLE_BOUND_MS - (performance.now() - at)));
       const until = Date.now() + left;
       await Promise.race([Promise.all([c.processesEnded(id, until), c.settledFor(id, until)]), new Promise<void>((r) => (timer = setTimeout(r, left)))]);
     } catch {

@@ -935,11 +935,25 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                 edit("Locking the project", async () => {
                   // FR-828 point 4: the service counts the project locked at once but answers only once its work has
                   // stopped (up to 2 s), so the screen counts it locked at the press (the button is gone then); an unlock
-                  // made while the answer is out is not undone when it comes, and every press locks. A failed lock
-                  // leaves it shown locked (the safe direction).
+                  // made while the answer is out is not undone when it comes, and every press locks. After a failed lock
+                  // the screen follows the service's list (below).
                   markLocked(project.id);
                   lockEpoch.current += 1;
-                  await api.projects.lock(project.id);
+                  const pressed = lockEpoch.current;
+                  try {
+                    await api.projects.lock(project.id);
+                  } catch (err) {
+                    // A lock that failed: the screen shows what the service holds (the project list read again; its
+                    // answer is dropped when a lock was pressed since, and a failure of the read changes nothing). The
+                    // failure line follows, as before.
+                    api.projects.list().then(
+                      ({ projects: list }) => {
+                        if (pressed === lockEpoch.current && mounted.current) showProjects(list);
+                      },
+                      () => {},
+                    );
+                    throw err;
+                  }
                   readTranscriptions();
                 });
               }}

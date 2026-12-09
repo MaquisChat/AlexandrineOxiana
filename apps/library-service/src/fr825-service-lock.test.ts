@@ -698,6 +698,7 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     // counted again for the settle (counted again, the answer would come at about 4 s).
     runSeams.beforeEnd = () => sleep(2_000);
     // The order of the route's steps: the state is published before the wait begins.
+    const steps = vi.spyOn(svc!.state, "lockEncryptedNow");
     const published = vi.spyOn(svc!.state, "publishState");
     const settled = vi.spyOn(svc!.state, "lockSettled");
     const t0 = Date.now();
@@ -711,7 +712,9 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
     expect(settled).toHaveBeenCalledTimes(1);
     const waitBegan = settled.mock.invocationCallOrder[0]!;
-    expect(published.mock.invocationCallOrder.some((n) => n < waitBegan), "the state was published before the wait began").toBe(true);
+    // The three calls follow one another: the lock's own steps, the state published, then the wait.
+    expect(published.mock.invocationCallOrder, "the call just before the wait is publishState").toContain(waitBegan - 1);
+    expect(steps.mock.invocationCallOrder, "the call just before publishState is the lock's own steps").toContain(waitBegan - 2);
     expect(proc.kills).toBe(1);
     expect(proc.exitedAt).toBe(0);
     const held = await workerDirsHeld();
@@ -1051,7 +1054,7 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     expect(took).toBeLessThan(1_000);
   });
 
-  it("the wait's timers are cleared: a lock whose work stops early (300 ms) leaves no timer of 1 ms to the bound that lockSettled set uncleared", async () => {
+  it("the wait's timers are cleared: a lock whose work stops early (300 ms) leaves none of the timers set in lockSettled (its own and the engine's two waits') uncleared", async () => {
     const launcher = fakeLauncher({ exitAfterKillMs: 300 });
     const pid = await encryptedService({ launcher });
     const { sid } = await source(pid, "audio", "talk.mp3");
@@ -1094,7 +1097,61 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     console.log(`timers: the lock answered ${lock.took} ms after the request; ${counted} timer(s) of 1 ms to the bound set in lockSettled; uncleared ${JSON.stringify(uncleared)}`);
     expect(lock.status).toBe(200);
     expect(lock.took).toBeLessThan(LOCK_SETTLE_BOUND_MS - 500);
-    expect(counted, "lockSettled set its own timer").toBeGreaterThanOrEqual(1);
+    expect(counted, "timers of 1 ms to the bound were set in lockSettled (its own and the engine's two waits')").toBeGreaterThanOrEqual(1);
     expect(uncleared, "every timer lockSettled set was cleared by the answer").toEqual([]);
+  });
+
+  /** Both engine waits of the session's worker client never resolve (the bound then rests on lockSettled's own timer). */
+  function engineWaitsNever(): () => void {
+    const wc = svc!.state.session!.workerClient!;
+    const a = vi.spyOn(wc, "processesEnded").mockImplementation(() => new Promise<void>(() => {}));
+    const b = vi.spyOn(wc, "settledFor").mockImplementation(() => new Promise<void>(() => {}));
+    return () => {
+      a.mockRestore();
+      b.mockRestore();
+    };
+  }
+
+  it("the wait's own timer holds the bound: both engine waits never resolve; the lock answers at the bound", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    await transcribe(launcher, pid, sid);
+    const restore = engineWaitsNever();
+    let lock: Awaited<ReturnType<typeof timedLock>> | "late";
+    try {
+      lock = await Promise.race([timedLock(pid), sleep(6_000).then(() => "late" as const)]);
+    } finally {
+      restore();
+    }
+    console.log(`own timer: the lock answered ${lock === "late" ? "late" : `${lock.took} ms`} after the request`);
+    expect(lock, "the lock answered within 6 s").not.toBe("late");
+    const l = lock as Awaited<ReturnType<typeof timedLock>>;
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(l.took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+  });
+
+  it("the time left is never more than the bound: an `at` sixty seconds in the future, both engine waits never resolving, resolves within the bound", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const restore = engineWaitsNever();
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const t0 = performance.now();
+    let outcome: string;
+    try {
+      outcome = await Promise.race([
+        svc!.state.lockSettled(svc!.state.session!, pid, performance.now() + 60_000).then(() => "resolved"),
+        new Promise<string>((r) => (late = setTimeout(() => r("late"), 4_000))),
+      ]);
+    } finally {
+      clearTimeout(late);
+      restore();
+    }
+    const took = performance.now() - t0;
+    console.log(`at in the future: lockSettled ${outcome} after ${Math.round(took)} ms`);
+    expect(outcome).toBe("resolved");
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
   });
 });
