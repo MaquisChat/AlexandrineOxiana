@@ -12,7 +12,8 @@
  * loudly, as in fr828-lock-overwrite.test.ts).
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { getEventListeners } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -313,13 +314,14 @@ describe("FR-828 Part 0 (C.5.1): the owner of a set-aside folder whose overwrite
     retrySeams.delaysMs = [60_000, 60_000, 60_000, 60_000];
     const p = await makeProject(kit, OPEN_GOV, true, "E");
     const watch = onceDrain();
-    // A: the project's lock stop is already aborted when A's folder is dealt with: the lock's end holds its file (zeroed
-    // at its bound, 5 s here: only the close's drain starts it earlier) and is the first to call the library's watch.
+    // A: the project's lock stop is already aborted when A's first overwrite fails: the owner ends at once through the
+    // lock's end, which holds the refused file (zeroed at its bound, 5 s here: only the close's drain starts it earlier)
+    // and is the first to call the library's watch.
     refuseFirstOnce();
     const a = await workFolder(["a.txt"]);
     job(p.id, a.place, a.input, { leaveAtCut: true });
     const dA = destruction(p.id, a.id, endsFor(AbortSignal.abort(), watch, 5_000));
-    await endJobsOn(dA, B).catch(() => {});
+    await expect(endJobsOn(dA, B)).rejects.toThrow("simulated overwrite failure");
     await endDestruction(dA, false, B);
     expect(retrySeams.held()).toEqual([]);
     expect(existsSync(a.place) && lstatSync(a.place).isDirectory()).toBe(false);
@@ -339,5 +341,216 @@ describe("FR-828 Part 0 (C.5.1): the owner of a set-aside folder whose overwrite
     expect(existsSync(heldB[0]!)).toBe(false);
     expect(entryCount()).toBe(0);
     expect(unhandled).toEqual([]);
+  });
+});
+
+// ---------- Part 2 ----------
+
+/**
+ * Holds the `nth` `lstat` (of `node:fs/promises`) of job `id`'s set-aside folder (or of `exact`, its own place when left
+ * in place): the first is the top of `shredPath`, the second its check of the folder (`folderStill`) before the first
+ * child, the third that check before the second child.
+ */
+function holdFolderCheck(id: string, nth: number, exact?: string) {
+  const held = gate();
+  const reached = gate();
+  let n = 0;
+  hooks.lstat = async (path) => {
+    const mine = exact !== undefined ? path === exact : dirname(path) === tmpd && basename(path).startsWith(`worker-${id}-`);
+    if (!mine || ++n !== nth) return;
+    reached.open();
+    await held.wait();
+  };
+  return { reached: reached.wait, release: held.open };
+}
+
+const setAsideNames = (id: string) => readdirSync(tmpd).filter((n) => n.startsWith(`worker-${id}-`));
+
+describe("FR-828 Part 0 (C.5.2, judge F1 and F7): a lock while a destruction has a folder set aside", () => {
+  it("F1's probe: the destruction's first try held at its check of the set-aside folder; when lockProject has returned no name under .tmp reaches the plain words", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const hold = holdFolderCheck(id, 2);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    const locking = kit.repo.lockProject(p.id);
+    const plainAtLock = plainUnderTmpSync();
+    await locking;
+    hold.release();
+    await ending;
+    await endDestruction(d, true, B);
+    expect(plainAtLock).toEqual([]);
+  });
+
+  it("W11 (the try ends without a failure): the first try held at its check of the set-aside folder; lockProject: no name reaches the plain words when it returns; the try then ends without throwing; the held descriptors read zeros; nothing is left", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    const fds = ["a.txt", "b.txt"].map((f) => readFd(join(place, f)));
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const hold = holdFolderCheck(id, 2);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    const [asideName] = setAsideNames(id);
+    expect(asideName).toBeDefined();
+    const locking = kit.repo.lockProject(p.id);
+    const plainAtLock = plainUnderTmpSync();
+    const asideAtLock = existsSync(join(tmpd, asideName!));
+    await locking;
+    expect(plainAtLock).toEqual([]);
+    expect(asideAtLock).toBe(false);
+    hold.release();
+    expect(await ending).toBe("resolved");
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(fds.map(zeros)).toEqual([true, true]);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(asideName!)).toBe(false);
+    expect(setAsideNames(id)).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("W11 (an earlier file of the try had failed): the try goes to the owner, which sees the lock and finds nothing there; the destruction's try fails as before; the held descriptors read zeros; nothing is left", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstOnce();
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    const fds = ["a.txt", "b.txt"].map((f) => readFd(join(place, f)));
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    // Held before the second child: the first child's overwrite has failed by then.
+    const hold = holdFolderCheck(id, 3);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    const [asideName] = setAsideNames(id);
+    const locking = kit.repo.lockProject(p.id);
+    const plainAtLock = plainUnderTmpSync();
+    await locking;
+    expect(plainAtLock).toEqual([]);
+    hold.release();
+    const out = await ending;
+    expect(out).toBeInstanceOf(Error);
+    expect((out as Error).message).toBe("simulated overwrite failure");
+    await endDestruction(d, false, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(retrySeams.held()).toEqual([]);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(fds.map(zeros)).toEqual([true, true]);
+    expect(activeTemp.has(asideName!)).toBe(false);
+    expect(setAsideNames(id)).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("a lock before the first try has begun (the job still runs): the set-aside name is gone when lockProject returns and out of use at once (F7); the job's end then finds nothing to overwrite; the held descriptors read zeros", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    const fds = ["a.txt", "b.txt"].map((f) => readFd(join(place, f)));
+    const h = job(p.id, place, input);
+    const d = destruction(p.id, id, endsFor(lockStop));
+    await endJobsOn(d, 50);
+    const [asideName] = setAsideNames(id);
+    expect(asideName).toBeDefined();
+    expect(activeTemp.has(asideName!)).toBe(true);
+    const locking = kit.repo.lockProject(p.id);
+    const goneAtLock = !existsSync(join(tmpd, asideName!));
+    const plainAtLock = plainUnderTmpSync();
+    const inUseAtLock = activeTemp.has(asideName!);
+    await locking;
+    expect(goneAtLock).toBe(true);
+    expect(plainAtLock).toEqual([]);
+    expect(inUseAtLock).toBe(false);
+    h.leave();
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(fds.map(zeros)).toEqual([true, true]);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(asideName!)).toBe(false);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("a lock after the destruction went through: the listener is gone (none left on the lock stop), nothing is held, nothing registered", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const before = getEventListeners(lockStop, "abort").length;
+    const { id, place, input } = await workFolder(["a.txt"]);
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    await endJobsOn(d, B);
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(setAsideNames(id)).toEqual([]);
+    expect(getEventListeners(lockStop, "abort").length).toBe(before);
+    const holds: string[] = [];
+    lockOverwriteSeams.onHold = (path) => void holds.push(path);
+    await kit.repo.lockProject(p.id);
+    expect(holds).toEqual([]);
+    expect(entryCount()).toBe(0);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("a plain project: with no lock stop nothing listens and nothing is held; with a plain project's stop (it never aborts) the listener is gone once the try has ended", async () => {
+    const holds: string[] = [];
+    lockOverwriteSeams.onHold = (path) => void holds.push(path);
+    const p = await makeProject(kit, OPEN_GOV, false, "Plain");
+    // No lock stop at all.
+    const one = await workFolder(["a.txt"]);
+    const fd1 = readFd(join(one.place, "a.txt"));
+    job(p.id, one.place, one.input, { leaveAtCut: true });
+    const d1 = destruction(p.id, one.id, endsFor(undefined));
+    await endJobsOn(d1, B);
+    await endDestruction(d1, true, B);
+    expect(zeros(fd1)).toBe(true);
+    expect(setAsideNames(one.id)).toEqual([]);
+    // The plain project's own stop.
+    const stop = kit.repo.lockStopOf(p.id);
+    const before = getEventListeners(stop, "abort").length;
+    const two = await workFolder(["a.txt"]);
+    job(p.id, two.place, two.input);
+    const d2 = destruction(p.id, two.id, endsFor(stop));
+    await endJobsOn(d2, 50);
+    expect(getEventListeners(stop, "abort").length).toBe(before + 1);
+    expect(stop.aborted).toBe(false);
+    await endDestruction(d2, true, B);
+    expect(getEventListeners(stop, "abort").length).toBe(before);
+    expect(holds).toEqual([]);
+    expect(entryCount()).toBe(0);
+  });
+
+  it("the set-aside name taken by another folder before the lock: the lock touches nothing of it (identity)", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt"]);
+    const h = job(p.id, place, input);
+    const d = destruction(p.id, id, endsFor(lockStop));
+    await endJobsOn(d, 50);
+    const [asideName] = setAsideNames(id);
+    const aside = join(tmpd, asideName!);
+    // Another program moves the folder away and puts its own under the name.
+    renameSync(aside, join(kit.lib.root, "moved-away"));
+    mkdirSync(aside);
+    writeFileSync(join(aside, "theirs.txt"), "someone else's words");
+    await kit.repo.lockProject(p.id);
+    expect(readFileSync(join(aside, "theirs.txt"), "utf8")).toBe("someone else's words");
+    h.leave();
+    await endDestruction(d, true, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(readFileSync(join(aside, "theirs.txt"), "utf8")).toBe("someone else's words");
+    expect(entryCount()).toBe(0);
   });
 });

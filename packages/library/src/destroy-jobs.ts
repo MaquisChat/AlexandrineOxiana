@@ -21,7 +21,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { folderStill, openForOverwrite, overwriteThrough, shredPath, type FileId } from "./fs/shred.js";
+import { NotTheCheckedFile, folderStill, openForOverwrite, overwriteThrough, shredPath, type FileId } from "./fs/shred.js";
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
@@ -51,6 +51,13 @@ interface RunningJob extends JobInputRef {
   aside?: string;
   /** FR-837: the identity of what was set aside, taken when it was set aside. */
   asideId?: FileId;
+  /**
+   * FR-828 Part 0 (judge F1): what the destruction's try is overwriting now (set before `shredPath`, cleared at that try's
+   * own end); `taken` once a lock has taken it.
+   */
+  shredding?: { path: string; id: FileId; inPlace: boolean; taken?: boolean };
+  /** FR-828 Part 0 (C.5.2): removes the lock listener of what is set aside (a no-op once removed or run). */
+  offAside?: () => void;
   /** Told how the destruction that ended it went. */
   after?: (destroyed: boolean) => Promise<void> | void;
   ended?: Destruction;
@@ -157,6 +164,8 @@ export function enterJob(j: JobInputRef): JobHandle | null {
     setAside: (path) => {
       entry.aside = path;
       entry.asideId = idOf(path);
+      // Before the destruction is known (`ended` not set yet) nothing is armed here: `endJobsOn` arms it.
+      watchAside(entry);
     },
     onAfter: (fn) => {
       entry.after = fn;
@@ -208,11 +217,24 @@ function within(p: Promise<unknown>, ms: number): Promise<void> {
  */
 function destroyAside(j: RunningJob): Promise<void> {
   j.shred ??= (async () => {
+    try {
+      await shredAside(j);
+    } finally {
+      // The try has ended (or the owner has taken the folder, and its own listener covers it now).
+      unwatchAside(j);
+    }
+  })();
+  return j.shred;
+}
+
+async function shredAside(j: RunningJob): Promise<void> {
+  {
     const aside = j.aside;
     let id = j.asideId;
     j.aside = undefined;
     j.asideId = undefined;
     const finishJob = () => {
+      unwatchAside(j);
       j.markShredded();
       const folder = j.folder;
       if (folder !== undefined) {
@@ -239,16 +261,99 @@ function destroyAside(j: RunningJob): Promise<void> {
     id ??= idOf(aside);
     // Nothing there: nothing to overwrite (as a missing folder always was).
     if (id === undefined) return done();
+    j.shredding = { path: aside, id, inPlace };
     try {
       await shredPath(aside, id, { carryOn: true });
     } catch (err) {
+      const taken = j.shredding?.taken === true;
+      j.shredding = undefined;
+      // A lock took the folder during this try (C.5.2): left in place, the walk meets the lock's empty file where the
+      // folder was. The lock holds and removes what was there; this try ends as at a folder that is gone.
+      if (taken && inPlace && err instanceof NotTheCheckedFile && err.kind === "folder") return done();
       leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), projectId: j.ended?.projectId ?? j.projectId, ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
       if (!inPlace) finishJob();
       throw err;
     }
+    j.shredding = undefined;
     done();
-  })();
-  return j.shred;
+  }
+}
+
+// ---------- FR-828 Part 0 (C.5.2, judge F1 and F7): a lock while a folder is set aside ----------
+
+const noop = () => {};
+
+/**
+ * Where a folder is recorded as set aside: when the destruction's project has a lock stop, the lock takes the folder
+ * (`asideAtLock`). Armed once, whichever of `setAside` and `ended` comes first. A stop already aborted arms nothing (its
+ * lock came before the cut): the destruction overwrites the folder as before, and a failure goes to the owner, which
+ * ends at once through `endAtLock`. Never throws.
+ */
+function watchAside(j: RunningJob): void {
+  try {
+    if (j.offAside !== undefined || j.aside === undefined) return;
+    const stop = j.ended?.ends?.lockStop;
+    if (!stop || stop.aborted) return;
+    const onLock = () => asideAtLock(j);
+    stop.addEventListener("abort", onLock, { once: true });
+    j.offAside = () => stop.removeEventListener("abort", onLock);
+  } catch {
+    // without the listener the folder is dealt with as before
+  }
+}
+
+/** The listener is removed (the try has ended, or the owner has taken the folder); never armed again. */
+function unwatchAside(j: RunningJob): void {
+  const off = j.offAside;
+  j.offAside = noop;
+  try {
+    off?.();
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * The lock (inside `lockProject`, synchronously): what is set aside, or what the destruction's try is overwriting now,
+ * is taken if it is still the folder that was set aside: its files are opened, the names removed, and the files zeroed
+ * at the destruction's bound (the job may still write until then: P0-1, one timer). A folder left in place gets its
+ * empty file back and its name stays held; a set-aside name is let go (F7). A try in flight then meets a folder that is
+ * gone. Never throws.
+ */
+function asideAtLock(j: RunningJob): void {
+  try {
+    j.offAside = noop;
+    let path: string;
+    let id: FileId | undefined;
+    let inPlace: boolean;
+    const fromAside = j.aside !== undefined;
+    if (j.aside !== undefined) {
+      path = j.aside;
+      id = j.asideId;
+      inPlace = heldTemp.has(basename(path));
+    } else if (j.shredding !== undefined && !j.shredding.taken) {
+      ({ path, id, inPlace } = j.shredding);
+    } else return;
+    if (id === undefined || !sameId(idOf(path), id)) return;
+    if (fromAside) {
+      // A `destroyAside` not yet begun finds nothing and only marks the job as done.
+      j.aside = undefined;
+      j.asideId = undefined;
+    } else j.shredding!.taken = true;
+    const root = j.ended?.root ?? resolve(j.root);
+    const ends = j.ended?.ends;
+    holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
+      root,
+      projectId: j.ended?.projectId ?? j.projectId,
+      at: Date.now(),
+      boundMs: ends?.boundMs ?? 2_000,
+      watchClose: lockWatch(root, ends),
+    });
+    if (inPlace) placeHolder(path);
+    else activeTemp.delete(basename(path));
+  } catch {
+    // nothing more can be done here
+  }
 }
 
 // ---------- FR-837 (R892): the owner of a set-aside folder whose overwrite failed ----------
@@ -537,6 +642,8 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
         j.aside = setAsideAndHold(j.folder);
         if (j.aside !== undefined) j.asideId = idOf(j.aside);
       }
+      // FR-828 Part 0 (C.5.2): `ended` is set now, whether the folder was set aside before or just above.
+      watchAside(j);
       await within(j.done, boundMs);
       // R892 1: a worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment
       // later): its end is waited for, at most one more bound IN ALL (the hits wait together, each from the same first

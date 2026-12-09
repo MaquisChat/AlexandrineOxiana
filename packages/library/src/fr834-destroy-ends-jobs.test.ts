@@ -14,7 +14,7 @@
  * and writes its outputs in the clear into the `out` folder it is given, as the real worker does.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { link, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { newId, verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, type Kit } from "./export/test-kit.js";
 import { queueSeams, retrySeams } from "./destroy-jobs.js";
+import { overwritesSettled } from "./lock-overwrites.js";
 import { shredSeams } from "./fs/shred.js";
 import { OcrQueue } from "./import/ocr.js";
 import { ProxyQueue } from "./import/proxies.js";
@@ -684,14 +685,18 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     const t = await transcribe(c, p, sf);
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
     const dir = `worker-${t.id}`;
-    const links = await linksTo(join(tmpDir(), dir));
+    // FR-828 Part 0 (C.5.2): the lock takes the set-aside folder, and a file with a second name is never written there
+    // (B1): read descriptors held on its files (not hard links) show the zeros.
+    const held = (await walkFiles(join(tmpDir(), dir))).map((rel) => openSync(join(tmpDir(), dir, rel), "r"));
+    onTestFinished(() => held.forEach((fd) => closeSync(fd)));
     kit.clock.now = DAY;
     const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
     expect(locked).toBe(true);
     expect(err).toBeInstanceOf(ProjectLockedError);
     expect(t.settled()).toBe(true);
     expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
-    expect(await overwritten(links)).toEqual([true, true, true]);
+    expect(await overwritesSettled(p.id, Date.now() + 10_000)).toEqual({ pending: 0 });
+    expect(held.map(heldZeros)).toEqual([true, true, true]);
     expect(await plainInTmp()).toEqual([]);
     expect(heldTemp.has(dir)).toBe(true);
     worker.stop(worker.jobs[0]!);
@@ -1204,6 +1209,18 @@ async function intoFinish(worker: Awaited<ReturnType<typeof heldWorker>>, j: Ret
 }
 
 const holdsWords = async (l: { link: string }) => (await readFile(l.link)).includes(OUT_MARK);
+
+/** Zeros only, over a length above 0, read through a held descriptor. */
+function heldZeros(fd: number): boolean {
+  const size = fstatSync(fd).size;
+  const buf = Buffer.alloc(size);
+  for (let off = 0; off < size; ) {
+    const n = readSync(fd, buf, off, size - off, off);
+    if (n === 0) break;
+    off += n;
+  }
+  return size > 0 && buf.every((x) => x === 0);
+}
 
 describe("FR-837 (R892): a set-aside work folder whose overwrite fails after a destruction is tried again", () => {
   it("R1. a failed overwrite after a change that went through: the destruction returns with its certificate, the folder is held (its name in use), and the next try overwrites and removes it", async () => {
