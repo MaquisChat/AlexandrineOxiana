@@ -170,6 +170,7 @@ import { toRel } from "./repo/txn.js";
 import type { FileId } from "./fs/shred.js";
 import { beginDestruction, coverPlan, endDestruction, endJobsOn, type Destruction, type Ends } from "./destroy-jobs.js";
 import { LOCK_CANCEL_BOUND_MS } from "./worker-client.js";
+import { overwritesSettled } from "./lock-overwrites.js";
 import { isDue, projectTimeZone } from "./retention-date.js";
 import type { DestructionOldCopiesPending } from "@ao/shared";
 
@@ -381,6 +382,14 @@ function ownerEnds(repo: Repo, projectId: string): Ends {
   }
   return {
     ...(lockStop ? { lockStop } : {}),
+    // FR-828 Part 0 (M-2): the project's lock stop as it is at each call (a lock and an unlock make a new one).
+    lockStopNow: () => {
+      try {
+        return repo.lockStopOf(projectId);
+      } catch {
+        return undefined;
+      }
+    },
     closed: () => isClosed(lib),
     watchClose: (drain) => {
       if (ownerDrained.has(lib)) return;
@@ -452,6 +461,9 @@ async function destroyRawPlanned(
     const copiesSaid = copies.notDestroyed.length > 0 || copies.unchecked;
     // FR-834 (rulings 3, 4): the jobs running on a file of the plan are ended, together, before the change.
     await endJobsOn(ending, LOCK_CANCEL_BOUND_MS);
+    // FR-828 Part 0 (R882, P0-6): a working copy of this project that a lock removed is zeroed before the change writes
+    // the certificate; not done within the bound: the destruction fails here, nothing changed (the general sentence).
+    if ((await overwritesSettled(projectId, Date.now() + LOCK_CANCEL_BOUND_MS)).pending > 0) throw new Error("a working copy of this project is still being overwritten");
     await testSeam(retentionSeams.betweenPlanAndChange, { projectId, attempt, hold });
     const res = await destroyProjectAssets(repo, projectId, {
       plan: [...plan.entries()].map(([sourceId, ids]) => ({ sourceId, assetIds: [...ids] })),

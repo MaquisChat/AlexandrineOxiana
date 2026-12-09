@@ -24,10 +24,15 @@
  * write-ahead log, which is opened before a synchronous SQLite step and written after it. An overwrite through a held
  * handle writes only into a file that no name reaches any more (its link count is 0), and the guarded open refuses a
  * file that has a second name (link count above 1): a file a person reaches through a hard link is never zeroed.
+ *
+ * FR-828 Part 0 (Ruling R882): a lock opens a work folder's files before it removes their names
+ * (`holdTreeForOverwriteSync`) and zeroes them after it has answered (`overwriteDetached`); only a file no name reaches
+ * is written.
  */
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, writeSync } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 const CHUNK = 1024 * 1024;
 
@@ -156,6 +161,101 @@ export function overwriteDetachedSync(fd: number): boolean {
   return true;
 }
 
+/** How many folders below its start a lock's walk goes down (a deeper folder is not walked: counted as plain). */
+const HOLD_DEPTH = 16;
+
+/**
+ * FR-828 Part 0 (Ruling R882): inside a lock, BEFORE the names are removed, the regular files under `path` are opened
+ * through the guarded open (`openForOverwriteSync`: no link followed, the file checked is the file opened, one name only),
+ * the LARGEST first, at most `cap` of them (so that a large decrypted copy is never among the files only deleted). The
+ * walk never follows a symbolic link (`lstat`); a link, a FIFO or a socket is skipped (the removal takes it). `plain`
+ * counts the regular files not held (refused by the open, or over the cap) and the folders too deep to walk. Synchronous;
+ * never throws (a descriptor already opened is closed when something fails). On Windows nothing is opened (B19).
+ * The walk is not bounded in the number of entries: it reads every entry of the folder to sort by size, also beyond the
+ * cap (measured: about 126 ms more for 20 000 files; listed for later). A folder inside the work folder that another
+ * program of the same user swaps for a link, between the walk and the open, can make the hold open a file outside the
+ * work folder; that file is never written (its link count is not 0 at the write) and is closed at the bound.
+ */
+export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number } {
+  if (process.platform === "win32") return { fds: [], plain: 0 };
+  const files: Array<{ path: string; size: bigint }> = [];
+  let plain = 0;
+  const walk = (p: string, depth: number): void => {
+    let st;
+    try {
+      st = lstatSync(p, { bigint: true, throwIfNoEntry: false });
+    } catch {
+      return;
+    }
+    if (st === undefined) return;
+    if (st.isFile()) {
+      files.push({ path: p, size: st.size });
+      return;
+    }
+    if (!st.isDirectory()) return;
+    if (depth > HOLD_DEPTH) {
+      plain++;
+      return;
+    }
+    let names: string[];
+    try {
+      names = readdirSync(p);
+    } catch {
+      return;
+    }
+    for (const name of names) walk(join(p, name), depth + 1);
+  };
+  const fds: number[] = [];
+  try {
+    walk(path, 0);
+    files.sort((a, b) => (a.size === b.size ? 0 : a.size > b.size ? -1 : 1));
+    for (const f of files) {
+      const fd = fds.length < cap ? openForOverwriteSync(f.path) : undefined;
+      if (fd === undefined) plain++;
+      else fds.push(fd);
+    }
+    return { fds, plain };
+  } catch {
+    for (const fd of fds.splice(0)) {
+      try {
+        closeSync(fd);
+      } catch {
+        // nothing was written through it
+      }
+    }
+    return { fds: [], plain: plain + files.length };
+  }
+}
+
+const fstatAsync = promisify(fstat);
+const writeAsync = promisify(write);
+const fsyncAsync = promisify(fsync);
+
+/**
+ * FR-828 Part 0: the asynchronous twin of `overwriteDetachedSync` (a decrypted recording can be gigabytes: the zeros go
+ * through the thread pool in 1 MB writes, never blocking the service). Zeros over the size found NOW, then fsync, only
+ * when no name reaches the file (link count 0): true when written, false when a name still reaches it (nothing written).
+ * Does not close `fd`. An I/O error is thrown (the caller counts it). The zeros are written over the file's whole size,
+ * so a sparse file takes real space while it is zeroed (a full disk is counted as a failed overwrite; listed for later).
+ * On macOS Node's fsync asks for F_FULLFSYNC (the drive's own cache is flushed too); where the file system refuses
+ * that, it falls back to F_BARRIERFSYNC and then to a plain fsync, after which the zeros can stay in the drive's cache
+ * for a moment.
+ */
+export async function overwriteDetached(fd: number): Promise<boolean> {
+  const st = await fstatAsync(fd, { bigint: true });
+  if (st.nlink !== 0n) return false;
+  const size = Number(st.size);
+  const zeros = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
+  for (let off = 0; off < size; ) {
+    const n = Math.min(zeros.length, size - off);
+    const { bytesWritten } = await writeAsync(fd, zeros, 0, n, off);
+    if (bytesWritten <= 0) throw new Error("nothing was written");
+    off += bytesWritten;
+  }
+  await fsyncAsync(fd);
+  return true;
+}
+
 /** True when no name reaches the file open at `fh` any more (link count 0). */
 export async function hasNoName(fh: fsp.FileHandle): Promise<boolean> {
   return (await fh.stat({ bigint: true })).nlink === 0n;
@@ -177,6 +277,72 @@ export async function folderStill(path: string, id: FileId): Promise<void> {
   if (!st.isDirectory() || !sameFile(st, id)) throw new NotTheCheckedFile("folder");
 }
 
+/** An answer that means the path is gone, or is no longer a folder (a lock's empty file took its place): nothing to do. */
+const goneOrFile = (err: unknown) => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+/** An answer of `rmdir` that means something is (again) inside the folder. */
+const notEmpty = (err: unknown) => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === "ENOTEMPTY" || code === "EEXIST";
+};
+/** Without a bound of time: the passes a removal makes, and the walks `shredPath` makes of a folder. */
+const HELD_PASSES = 2;
+
+/** Whether `lstat` (links not followed) still shows at `path` the folder `id` names: false when the path is gone, is not a directory, or has another identity. Another error is thrown. */
+async function stillTheFolder(path: string, id: FileId): Promise<boolean> {
+  let st;
+  try {
+    st = await fsp.lstat(path, { bigint: true });
+  } catch (err) {
+    if (goneOrFile(err)) return false;
+    throw err;
+  }
+  return st.isDirectory() && sameFile(st, id);
+}
+
+/**
+ * FR-868 (round 29 Part 3, ruling M-1): removes a folder that may be a HELD PLACE's own path without ever removing that
+ * path recursively; nothing is REMOVED through something put at the path (at most its names are read): what is inside is
+ * removed, then the folder itself with `rmdir`, which cannot remove a file and does not follow a link. `id` is the identity the
+ * caller checked. Right before each entry's removal and right before the `rmdir`, `lstat` must show a directory with that
+ * identity; if the path is gone, is not a directory, or has another identity, this returns with nothing more touched
+ * (what is there is not the folder walked: a link, a pipe or another folder is not ours and is left; a stray under
+ * `.tmp` is taken by the sweep at the next opening). Between a check and the step it guards a swap is still possible (a
+ * removal by path cannot close that); the checks close the long windows (a file's overwrite, a wait). At `rmdir`'s
+ * answers: the path is gone or has become a file (a lock's empty file put there meanwhile): done. The folder is not empty
+ * (something wrote into it meanwhile): what is inside is removed again, until `untilMs` (a Date.now() time), or for one
+ * pass more when no bound is given; then the removal has failed (thrown). Pinned by tests T1, T2 and T5.
+ */
+export async function removeHeldFolder(path: string, id: FileId, untilMs?: number): Promise<void> {
+  for (let pass = 1; ; pass++) {
+    let names: string[];
+    try {
+      names = await fsp.readdir(path);
+    } catch (err) {
+      if (goneOrFile(err)) return;
+      throw err;
+    }
+    for (const name of names) {
+      if (!(await stillTheFolder(path, id))) return;
+      try {
+        await fsp.rm(join(path, name), { recursive: true, force: true });
+      } catch (err) {
+        if (!goneOrFile(err)) throw err;
+      }
+    }
+    if (!(await stillTheFolder(path, id))) return;
+    try {
+      await fsp.rmdir(path);
+      return;
+    } catch (err) {
+      if (goneOrFile(err)) return;
+      if (!notEmpty(err) || (untilMs === undefined ? pass >= HELD_PASSES : Date.now() >= untilMs)) throw err;
+    }
+  }
+}
+
 /**
  * Overwrites and removes the file or folder at `path` (missing: nothing to do). `expect`, when given, is the identity
  * found when the path was collected: what is at the path now must be that (FR-851, a destruction's stray copies).
@@ -184,6 +350,13 @@ export async function folderStill(path: string, id: FileId): Promise<void> {
  * folder a destruction set aside, `destroyAside` and its owner's tries in destroy-jobs.ts): then a folder's walk goes on
  * past a child that failed, every other child is overwritten and removed, and the first failure is thrown at the end
  * with the folder left in place. A folder that is no longer the one walked still ends the walk at once.
+ * FR-868 (ruling M-1): the last removal of a folder is a plain `rmdir`, never a recursive removal (it cannot follow a
+ * link put at the path, nor remove a lock's empty file put there). Gone, or no longer a folder (ENOENT, ENOTDIR): done,
+ * nothing touched. Something written into the folder during the walk (ENOTEMPTY, EEXIST): the folder is walked again by
+ * this same checked walk, then `rmdir` again; at most two walks in all, after which that answer is thrown. Any other
+ * answer is thrown at once. A walk after the first begins with the folder's check, before it reads the names: a missing
+ * name ends it quietly (as in the first walk), and a folder that is no longer the one walked is `NotTheCheckedFile`.
+ * Pinned by tests T3, T4 and T8, and the N-1 and N-2 tests.
  */
 export async function shredPath(path: string, expect?: FileId, opts: { carryOn?: boolean } = {}): Promise<void> {
   let st;
@@ -195,33 +368,50 @@ export async function shredPath(path: string, expect?: FileId, opts: { carryOn?:
   }
   if (expect !== undefined && !sameFile(st, expect)) throw new NotTheCheckedFile("other");
   if (st.isDirectory()) {
-    let failed = false;
-    let first: unknown;
-    for (const name of await fsp.readdir(path)) {
-      try {
-        await folderStill(path, st);
-      } catch (err) {
-        // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          if (failed) throw first;
-          return;
+    for (let walk = 1; ; walk++) {
+      let failed = false;
+      let first: unknown;
+      if (walk > 1) {
+        try {
+          await folderStill(path, st);
+        } catch (err) {
+          // Gone since the last rmdir (a lock took it, or another program removed it): nothing has failed in this walk.
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+          throw err;
         }
-        throw err;
       }
-      if (!opts.carryOn) {
-        await shredPath(join(path, name));
-        continue;
+      for (const name of await fsp.readdir(path)) {
+        try {
+          await folderStill(path, st);
+        } catch (err) {
+          // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            if (failed) throw first;
+            return;
+          }
+          throw err;
+        }
+        if (!opts.carryOn) {
+          await shredPath(join(path, name));
+          continue;
+        }
+        try {
+          await shredPath(join(path, name), undefined, opts);
+        } catch (err) {
+          if (!failed) first = err;
+          failed = true;
+        }
       }
+      if (failed) throw first;
+      // FR-868 (M-1): the last removal is a plain rmdir (it neither follows a link put at the path nor removes a file).
       try {
-        await shredPath(join(path, name), undefined, opts);
+        await fsp.rmdir(path);
+        return;
       } catch (err) {
-        if (!failed) first = err;
-        failed = true;
+        if (goneOrFile(err)) return;
+        if (!notEmpty(err) || walk >= HELD_PASSES) throw err;
       }
     }
-    if (failed) throw first;
-    await fsp.rm(path, { recursive: true, force: true });
-    return;
   }
   if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");
   if (st.isFile()) {
