@@ -40,6 +40,8 @@ CHILD_ENV_NAMES = frozenset({
     "TESSDATA_PREFIX",
 })
 CHILD_ENV_PREFIXES: tuple[str, ...] = ("LC_", "XDG_")
+# Forced to "1" in every child tool's environment, any other spelling removed first (FR-872, FR-875, FR-876).
+OFF_SWITCHES = ("ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK")
 
 
 def child_env(tmpdir: str | None = None) -> dict[str, str]:
@@ -47,9 +49,10 @@ def child_env(tmpdir: str | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in CHILD_ENV_NAMES or k.startswith(CHILD_ENV_PREFIXES)}
     env.pop("AO_WORKER_TOKEN", None)
     # FR-872: a tool that loads onnxruntime must not report usage to an outside host, whatever came from outside.
-    for k in [k for k in env if k.upper() == "ORT_DISABLE_TELEMETRY"]:
+    # FR-875/FR-876: nor reach the speech library's hub (downloads, usage requests), nor let deno check for an update.
+    for k in [k for k in env if k.upper() in OFF_SWITCHES]:
         del env[k]
-    env["ORT_DISABLE_TELEMETRY"] = "1"
+    env.update(dict.fromkeys(OFF_SWITCHES, "1"))
     if tmpdir:
         env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)
     return env

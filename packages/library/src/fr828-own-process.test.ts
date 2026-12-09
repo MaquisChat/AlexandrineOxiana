@@ -375,6 +375,9 @@ describe("FR-828 point 4: the job process launcher", () => {
       TMP: "/t",
       PYTHONUNBUFFERED: "1",
       ORT_DISABLE_TELEMETRY: "1",
+      HF_HUB_OFFLINE: "1",
+      HF_HUB_DISABLE_TELEMETRY: "1",
+      DENO_NO_UPDATE_CHECK: "1",
     });
     withEnv({ LD_PRELOAD: "", LD_LIBRARY_PATH: "/nonexistent-ld-path", DYLD_INSERT_LIBRARIES: "/nonexistent.dylib" });
     const launcher = standinLauncher("ok");
@@ -454,7 +457,17 @@ describe("FR-828 point 4: the job process launcher", () => {
 
   it("jobProcessEnv: the allow-list, its own temporary folder, unbuffered Python, usage reporting always off", () => {
     const env = jobProcessEnv({ PATH: "/bin", HOME: "/h", Lang: "x", LC_CTYPE: "C", AO_WORKER_TOKEN: "t", AO_PASSPHRASE: "p", NODE_OPTIONS: "--x", PYTHONPATH: "/p", TMP: "/old" }, "/job/tmp");
-    expect(env).toEqual({ PATH: "/bin", HOME: "/h", Lang: "x", LC_CTYPE: "C", TMPDIR: "/job/tmp", TEMP: "/job/tmp", TMP: "/job/tmp", PYTHONUNBUFFERED: "1", ORT_DISABLE_TELEMETRY: "1" });
+    expect(env).toEqual({ PATH: "/bin", HOME: "/h", Lang: "x", LC_CTYPE: "C", TMPDIR: "/job/tmp", TEMP: "/job/tmp", TMP: "/job/tmp", PYTHONUNBUFFERED: "1", ORT_DISABLE_TELEMETRY: "1", HF_HUB_OFFLINE: "1", HF_HUB_DISABLE_TELEMETRY: "1", DENO_NO_UPDATE_CHECK: "1" });
+  });
+
+  it("FR-875/FR-876: jobProcessEnv: a parent's switches (any letter case) are never copied; the helper always gets all four, \"1\", one spelling each", () => {
+    const names = ["ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK"];
+    const parent: NodeJS.ProcessEnv = { PATH: "/bin" };
+    for (const k of names) Object.assign(parent, { [k]: "0", [k.toLowerCase()]: "0", [k[0] + k.slice(1).toLowerCase()]: "false" });
+    for (const from of [{ PATH: "/bin" }, parent]) {
+      const env = jobProcessEnv(from, "/job/tmp");
+      expect(Object.entries(env).filter(([k]) => names.includes(k.toUpperCase())).sort()).toEqual(names.map((k) => [k, "1"]).sort());
+    }
   });
 
   it("T: jobProcessEnv: a parent's ORT_DISABLE_TELEMETRY (any letter case) is never copied; the helper always gets exactly one, \"1\"", () => {

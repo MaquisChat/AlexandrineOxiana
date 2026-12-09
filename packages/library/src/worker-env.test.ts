@@ -4,16 +4,24 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { startWorker, workerEnv } from "./worker-client.js";
 
+// FR-872's switch and FR-875/FR-876's three: onnxruntime sends no usage reports, the speech library's hub stays offline
+// and sends no usage requests, the video downloader's helper program checks for no update.
+const SWITCHES = ["ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK"];
+const switchesIn = (env: Record<string, string>) => Object.entries(env).filter(([k]) => SWITCHES.includes(k.toUpperCase())).sort();
+const allOn = SWITCHES.map((k) => [k, "1"]).sort();
+const allOff = (): Record<string, string> =>
+  Object.fromEntries(SWITCHES.flatMap((k) => [[k, "0"], [k.toLowerCase(), "0"], [k[0] + k.slice(1).toLowerCase(), "false"]]));
+
 describe("workerEnv", () => {
   it("never passes the passphrase or the worker token, but keeps other AO_ settings", () => {
     const env = workerEnv({ PATH: "/bin", AO_PASSPHRASE: "secret", ao_passphrase: "secret2", AO_WORKER_TOKEN: "t", AO_TOOLS_DIR: "/t" });
-    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", "ORT_DISABLE_TELEMETRY", "PATH"]);
+    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", ...SWITCHES, "PATH"].sort());
     expect(JSON.stringify(env)).not.toContain("secret");
   });
 
   it("never passes the library service's own token variable, whatever its case (R98, defence in depth)", () => {
     const env = workerEnv({ PATH: "/bin", AO_SERVICE_TOKEN: "service-secret", ao_service_token: "service-secret2", AO_TOOLS_DIR: "/t" });
-    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", "ORT_DISABLE_TELEMETRY", "PATH"]);
+    expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", ...SWITCHES, "PATH"].sort());
     expect(JSON.stringify(env)).not.toContain("service-secret");
   });
 
@@ -22,6 +30,31 @@ describe("workerEnv", () => {
     const env = workerEnv({ PATH: "/bin", ORT_DISABLE_TELEMETRY: "0", ort_disable_telemetry: "0", Ort_Disable_Telemetry: "false" });
     expect(Object.entries(env).filter(([k]) => k.toUpperCase() === "ORT_DISABLE_TELEMETRY")).toEqual([["ORT_DISABLE_TELEMETRY", "1"]]);
   });
+
+  it("FR-875/FR-876: always forces all four switches to 1, in one spelling each, whatever the app's environment says", () => {
+    expect(switchesIn(workerEnv({ PATH: "/bin" }))).toEqual(allOn);
+    expect(switchesIn(workerEnv({ PATH: "/bin", ...allOff() }))).toEqual(allOn);
+  });
+
+  it("FR-875/FR-876: a started worker gets all four switches set to 1 even when the app's environment and opts.env say otherwise", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ao-worker-env-"));
+    const dump = join(dir, "env.json");
+    const script = `require("node:fs").writeFileSync(${JSON.stringify(dump)}, JSON.stringify(process.env)); console.log("AO_WORKER_READY port=1"); setInterval(() => {}, 1000);`;
+    const before = Object.fromEntries(SWITCHES.map((k) => [k, process.env[k]]));
+    for (const k of SWITCHES) process.env[k] = "0";
+    try {
+      const handle = await startWorker({ command: [process.execPath, "-e", script], env: allOff(), readyTimeoutMs: 30_000 });
+      await handle.stop();
+      const seen = JSON.parse(await readFile(dump, "utf8")) as Record<string, string>;
+      expect(switchesIn(seen)).toEqual(allOn);
+    } finally {
+      for (const [k, v] of Object.entries(before)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("a started worker gets ORT_DISABLE_TELEMETRY=1 even when the app's environment and opts.env say otherwise (FR-872)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ao-worker-env-"));
