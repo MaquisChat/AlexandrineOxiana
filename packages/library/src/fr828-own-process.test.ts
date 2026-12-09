@@ -95,7 +95,7 @@ async function until(fn: () => boolean | Promise<boolean>, ms = 20_000): Promise
 }
 
 /** The real launcher, running the stand-in program in `mode`; each process it starts is recorded. */
-function standinLauncher(mode: string, onLog?: (line: string) => void, more: { frameMaxBytes?: number } = {}): JobProcessLauncher & { procs: JobProcess[] } {
+function standinLauncher(mode: string, onLog?: (line: string) => void, more: { frameMaxBytes?: number; logLineMaxBytes?: number } = {}): JobProcessLauncher & { procs: JobProcess[] } {
   const real = defaultJobProcessLauncher({ command: [process.execPath, STANDIN, mode], ...(onLog ? { onLog } : {}), ...more });
   const procs: JobProcess[] = [];
   return {
@@ -314,6 +314,18 @@ describe("FR-828 point 4: the job process launcher", () => {
     input.emit("end"); // a later end of the stream does nothing more
     expect(got).toEqual(["a"]);
     expect(ends).toBe(1);
+  });
+
+  it("I3: a standard error line longer than its bound reaches onLog cut to the bound; the process still ends normally (its standard error drained)", async () => {
+    const lines: string[] = [];
+    const launcher = standinLauncher("long-log", (l) => lines.push(l), { logLineMaxBytes: 100 });
+    const p = launcher.start(request(), { tmpDir: join(scratch, "job", "tmp") });
+    const got = await within(frames(p), 10_000);
+    expect(got).not.toBe("late");
+    expect((got as unknown[]).at(-1)).toEqual(expect.objectContaining({ event: "done" }));
+    expect((await p.exited).code).toBe(0);
+    await until(() => lines.some((l) => l.startsWith("y")), 5_000);
+    expect(lines.filter((l) => l.startsWith("y"))).toEqual(["y".repeat(100)]);
   });
 
   it("F11: the stand-in, as the helper: a request line it cannot read gets ONE refused frame and exit code 2", async () => {
@@ -1114,6 +1126,49 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     expect(err).toBeInstanceOf(WorkerJobError);
     expect((err as WorkerJobError).code).toBe("FAILED");
     expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(job.finished).toEqual([]);
+    expect(await walk(dirname(job.output))).toEqual([]);
+    expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "FAILED" });
+    expect(await slotFree()).toBe(true);
+  });
+
+  for (const [mode, code] of [
+    ["failed-hang", "TOOL_NOT_INSTALLED"],
+    ["refused-hang", "INVALID_REQUEST"],
+  ] as const) {
+    it(`I1: a process that sends its last frame and does not exit is killed after EXIT_AFTER_LAST_FRAME_MS (${mode}): the frame's own code, the slot free`, async () => {
+      jobProcessSeams.exitAfterLastFrameMs = 300; // the test's own bound (the product's is ten seconds)
+      const { p, input } = await plain();
+      const launcher = standinLauncher(mode);
+      const { c } = newClient(launcher);
+      const job = tjob(input, false);
+      // The stand-in never exits by itself: only the engine's kill ends it.
+      const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+      expect(err).toBeInstanceOf(WorkerJobError);
+      expect((err as WorkerJobError).code).toBe(code);
+      expect(alive(launcher.procs[0]!.pid)).toBe(false);
+      expect(job.finished).toEqual([]);
+      expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: code });
+      expect(await slotFree()).toBe(true);
+    });
+  }
+
+  it("I2: a whole done frame, then a line past the frame bound, then exit 0 (the kill lands on a process already gone): malformed, FAILED, nothing stored", async () => {
+    const { p, input } = await plain();
+    const launcher = standinLauncher("done-overlong", undefined, { frameMaxBytes: 1_024 });
+    const { c } = newClient(launcher);
+    // Just after the start this process reads nothing until the stand-in has written everything and exited: its last
+    // bytes are then in the pipe, and the launcher's kill at the bound cannot end it (it exits 0 on its own).
+    jobProcessSeams.afterSpawn = async () => {
+      const pid = launcher.procs[0]!.pid;
+      const tick = new Int32Array(new SharedArrayBuffer(4));
+      for (const end = Date.now() + 5_000; alive(pid) && Date.now() < end; ) Atomics.wait(tick, 0, 0, 5);
+    };
+    const job = tjob(input, false);
+    const err = await within(c.submit(p.id, job).catch((e: unknown) => e), 5_000);
+    expect(await launcher.procs[0]!.exited).toEqual({ code: 0, signal: null, startFailed: false });
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("FAILED");
     expect(job.finished).toEqual([]);
     expect(await walk(dirname(job.output))).toEqual([]);
     expect((await journalLines(p.id)).at(-1)).toMatchObject({ status: "failed", error: "FAILED" });

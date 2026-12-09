@@ -169,6 +169,26 @@ async function run() {
       frame({ event: "done", result: result() });
       frame({ event: "progress", value: 1 });
       return await new Promise(() => {});
+    case "failed-hang":
+      // Its failed frame written, it never exits by itself (only a kill ends it).
+      frame({ event: "accepted", pid: process.pid });
+      frame({ event: "failed", error: { code: "TOOL_NOT_INSTALLED", message: "the model is not installed", tool: "speech-medium" } });
+      return await new Promise(() => {});
+    case "refused-hang":
+      // Its refused frame written, it never exits by itself (only a kill ends it).
+      frame({ event: "refused", error: { code: "INVALID_REQUEST", message: "the request is not valid" } });
+      return await new Promise(() => {});
+    case "done-overlong":
+      // A whole done frame, then a line longer than the test's bound (1 024 bytes) without its end; then exit 0.
+      frame({ event: "accepted", pid: process.pid });
+      frame({ event: "done", result: result() });
+      process.stdout.write("z".repeat(1_100));
+      return;
+    case "long-log":
+      // One standard error line far longer than the test's bound (100 bytes); then a normal end.
+      frame({ event: "accepted", pid: process.pid });
+      writeSync(2, `${"y".repeat(1_000)}\n`);
+      return frame({ event: "done", result: result() });
     case "chatty": {
       frame({ event: "accepted", pid: process.pid });
       // Blocking writes, as a Python library's: a pipe nobody reads blocks here once it is full (64 KiB).

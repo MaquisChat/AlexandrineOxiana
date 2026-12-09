@@ -223,7 +223,13 @@ function parseFrame(line: string): OneJobEvent {
  * `onLog` gets each line of the process's standard error (logs: counts and codes only).
  */
 export function defaultJobProcessLauncher(
-  opts: { onLog?: (line: string) => void; command?: string[]; cwd?: string; /** tests: FRAME_MAX_BYTES */ frameMaxBytes?: number } = {},
+  opts: {
+    onLog?: (line: string) => void;
+    command?: string[];
+    cwd?: string;
+    /** tests: FRAME_MAX_BYTES */ frameMaxBytes?: number;
+    /** tests: LOG_LINE_BYTES */ logLineMaxBytes?: number;
+  } = {},
 ): JobProcessLauncher {
   return {
     start(request, { tmpDir }) {
@@ -276,7 +282,7 @@ export function defaultJobProcessLauncher(
       });
       // B3: standard error is always read, so that a chatty library never blocks the process in a write; of one line no
       // more is kept than the log keeps.
-      readLines(child.stderr!, LOG_LINE_BYTES, {
+      readLines(child.stderr!, opts.logLineMaxBytes ?? LOG_LINE_BYTES, {
         line: (line) => {
           try {
             opts.onLog?.(line.slice(0, LOG_LINE_MAX));
