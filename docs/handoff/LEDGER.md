@@ -4223,4 +4223,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (3) Same-handle direct concurrent API calls remain unverified outside the app's serialized path. The neighbor matrix is still running and encountered overlay storage restrictions in backup and moves; the backup failure is confirmed on baseline, and service baseline comparison is underway.
 (4) The candidate is saved as `held/fr-893-index-swap` at 26714875. GitHub CI #436 is running the standard suite to cover the checks blocked by storage on this machine. FR-893 remains separate from build 30 and awaits the verification results. [CI #436](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48431481691)
 
-Next ruling R1000; next list number FR-899.
+## R1000 — FR-893 local parity matrix reproduces failures on the baseline; hosted CI #436 remains required for storage-sensitive cases (23:42 UTC, 9 December 2026)
+
+(1) On candidate 26714875, the 20 existing test files began with 655 passing, 89 failing and 45 skipped. All 89 failure cases and messages reproduced unchanged on baseline 6f7b3a6: 53 in open-library/find-routes/move-finish; 32 in `server` (including the resumed batch move stopped by POLICY_DENIED before completion and two citation tests run before installing the CSL bundle); one locked-backup `index`; one `damaged-project`; two `retention-plan-stale`.
+(2) The 44 `lock-mid-read` cases were not reached because the same backup setup refusal and teardown error prevented them. The remaining intentional skip is in link capture. The overlay leaves app-visible storage uncertain. After standard pinned `pnpm fetch-csl`, the targeted server citation rerun passed 2/2.
+(3) Focused FR-893 tests and the two destructive-neighbor files are green; the independent second look is READY (R999). Candidate 26714875 remains held separately. GitHub CI #436 is running and remains required for direct move/resume and backup verification on suitable storage.
+(4) Build 30 still awaits the owner's decision on the worker packaging fix.
+
+Next ruling R1001; next list number FR-899.
