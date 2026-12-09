@@ -527,6 +527,8 @@ const HELPER_NAMES = new Set([
   "AO_SERVICE_PORT", "AO_CONFIG_DIR", "AO_TOOLS_DIR", "AO_MODELS_DIR", "AO_WORKER_BIN", "AO_NO_WORKER",
   // set by the service for the worker (worker-client.ts)
   "AO_WORKER_PORT", "PYTHONUNBUFFERED",
+  // FR-872: forced by the service for the worker (withTelemetryOff, job-process.ts): onnxruntime sends no usage reports
+  "ORT_DISABLE_TELEMETRY",
 ]);
 
 /** Problems with a helper's environment names and command line (a token, or a name off the allow-list). */
@@ -593,9 +595,12 @@ export function envEvidenceProblems(who, names, required) {
   return missing.length ? [`could not check: ${who}'s environment as read lacks ${missing.join(", ")}, which it must have`] : [];
 }
 
-/** The names the service and the worker always have (helper_env.rs; worker-client.ts). */
+/**
+ * The names the service and the worker always have (helper_env.rs; worker-client.ts). FR-872: a worker started by the
+ * app without ORT_DISABLE_TELEMETRY fails this check (the switch that stops onnxruntime's usage reports).
+ */
 export const SERVICE_MUST_HAVE = ["PATH", "AO_SERVICE_PORT", "AO_CONFIG_DIR"];
-export const WORKER_MUST_HAVE = ["AO_WORKER_PORT"];
+export const WORKER_MUST_HAVE = ["AO_WORKER_PORT", "ORT_DISABLE_TELEMETRY"];
 
 /** Processes of any copy of the app: its program, and the helpers in its resources. */
 export function appProcesses(table, binary = "alexandrine-oxiana") {
