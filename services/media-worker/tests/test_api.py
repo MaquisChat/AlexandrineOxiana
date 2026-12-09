@@ -339,6 +339,36 @@ def test_child_tools_get_an_allowlisted_env_with_a_private_tmpdir(worker, tmp_pa
     assert not Path(env["TMPDIR"]).exists()  # removed when the job ended
 
 
+@pytest.mark.parametrize("outside", [None, "0", "false"], ids=["absent", "zero", "false"])
+def test_child_env_forces_the_voice_filter_library_s_reporting_off(monkeypatch, outside):
+    # FR-872: a tool the worker starts that loads onnxruntime (ocrmypdf has an engine that can) gets the switch too,
+    # whatever the worker's own environment holds, in any letter case.
+    from ao_worker import jobs
+
+    for name in ("ORT_DISABLE_TELEMETRY", "ort_disable_telemetry", "Ort_Disable_Telemetry"):
+        monkeypatch.delenv(name, raising=False)
+        if outside is not None:
+            monkeypatch.setenv(name, outside)
+    # Even a name the allowlist lets through in another letter case is dropped.
+    monkeypatch.setattr(jobs, "CHILD_ENV_PREFIXES", (*jobs.CHILD_ENV_PREFIXES, "ORT_", "ort_", "Ort_"))
+    for tmpdir in (None, "/somewhere/tmp"):
+        env = jobs.child_env(tmpdir)
+        assert [(k, v) for k, v in env.items() if k.upper() == "ORT_DISABLE_TELEMETRY"] == [("ORT_DISABLE_TELEMETRY", "1")]
+
+
+def test_child_tools_run_with_the_voice_filter_library_s_reporting_off(worker, tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("ORT_DISABLE_TELEMETRY", "0")
+    monkeypatch.setenv("FAKE_YTDLP_MODE", "env")
+    env_file = tmp_path / "env.json"
+    monkeypatch.setenv("FAKE_ENV_FILE", str(env_file))
+    job = worker.run("capture.download", "https://www.youtube.com/watch?v=abc123", str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "done", job
+    env = json.loads(env_file.read_text())
+    assert env.get("ORT_DISABLE_TELEMETRY") == "1"
+
+
 def test_bad_content_length_is_400(worker):
     import http.client
     from urllib.parse import urlsplit

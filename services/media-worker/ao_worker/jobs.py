@@ -46,6 +46,10 @@ def child_env(tmpdir: str | None = None) -> dict[str, str]:
     """The allowlisted environment for a child tool, with TMPDIR/TEMP/TMP set to `tmpdir`."""
     env = {k: v for k, v in os.environ.items() if k in CHILD_ENV_NAMES or k.startswith(CHILD_ENV_PREFIXES)}
     env.pop("AO_WORKER_TOKEN", None)
+    # FR-872: a tool that loads onnxruntime must not report usage to an outside host, whatever came from outside.
+    for k in [k for k in env if k.upper() == "ORT_DISABLE_TELEMETRY"]:
+        del env[k]
+    env["ORT_DISABLE_TELEMETRY"] = "1"
     if tmpdir:
         env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)
     return env
