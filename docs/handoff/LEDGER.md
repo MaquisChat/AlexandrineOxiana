@@ -3861,3 +3861,10 @@ Next ruling R952; next list number FR-875.
 7. **A slip of mine, without effect:** one of my commands held a push of a name that does not exist (`refs/remotes/origin/HEAD`); git refused it and nothing changed (checked: the remote has no such name).
 Running now: S2's adversarial reviewer, FR-872's adversarial reviewer, S1's second fixer (three test-running agents: the limit).
 Next ruling R953; next list number FR-875.
+
+2026-12-09 02:56 UTC — **Ruling R953 — FR-874 (what else opens a connection by itself) is split in two; part 1, a READ-ONLY reading, is at work.**
+1. **Part 1 (reading only; started now):** one fresh investigator reads the joined code of build 28 (`r28-join` 183c299, worktree `kg-join`), its node modules and the media worker's Python packages, and lists what can open a connection or look up a name without the user's asking: the worker's packages (the hub library's checks when a model is loaded, usage reporting, version checks), FILES the user imports that can make a library fetch something (a play list handed to the media library, XML, PDF, a saved page, SVG), the Node side, the desktop shell and its web view, the UI, the browser extension, and the environment switches the app sets or does not set. It runs nothing of the app, makes no request, changes nothing; it takes no test slot. Brief `docs/review/final-review/task-FR874-reading-brief.md`; report to come `.superpowers/sdd/PLAN/task-FR874-reading.md`. Findings are sorted: A by itself, B on the user's action but more than expected, C caused by an imported file, D by design, X not shipped.
+2. **Part 2 (later, when a test slot is free and part 1 says where to look):** the watch of a whole running session inside an empty network namespace, and the standing check in the build.
+3. Every finding of class A, B or C becomes a list entry and goes through the FULL process when mended; anything a person would see is shown to the owner first.
+Running now: S2's adversarial reviewer, FR-872's adversarial reviewer, S1's second fixer (the three test slots), and FR-874's reader (no tests).
+Next ruling R954; next list number FR-875.
