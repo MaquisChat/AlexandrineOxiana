@@ -15,7 +15,7 @@ import {
   closeSync,
   constants,
   fstatSync,
-  fsyncSync,
+  fsync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -115,7 +115,7 @@ async function measureZeroing(root, sizeMb) {
     try {
       const zeroed = await attempt(async () => {
         for (let i = 0; i < sizeMb; i++) await writeAsync(fd1, zeros);
-        fsyncSync(fd1);
+        await new Promise((resolve, reject) => fsync(fd1, (err) => (err ? reject(err) : resolve())));
       });
       const ended = performance.now();
       largest = Math.max(largest, performance.now() - last);
@@ -208,11 +208,11 @@ function measureLockMany(root) {
   return timeLockPart(folder);
 }
 
-/** (d) What a child of a Node process started with a soft limit of 256 open files reports as its own limit. */
+/** (d) The open-files limit a Node process reports for itself after being started with a soft limit of 256 (the hard limit stays). */
 function measureOpenFiles() {
   if (process.platform === "win32") return "not measured";
-  const inner = "process.stdout.write(require('child_process').spawnSync('sh',['-c','ulimit -n']).stdout.toString().trim())";
-  const r = spawnSync("sh", ["-c", `ulimit -n 256; exec "$0" -e "${inner}"`, process.execPath], { encoding: "utf8", timeout: 30000 });
+  const inner = "process.stdout.write(String(process.report.getReport().userLimits.open_files.soft))";
+  const r = spawnSync("sh", ["-c", `ulimit -S -n 256; exec "$0" -e "${inner}"`, process.execPath], { encoding: "utf8", timeout: 30000 });
   if (r.error) throw r.error;
   const said = (r.stdout ?? "").trim();
   if (!/^(\d+|unlimited)$/.test(said)) throw Object.assign(new Error(said || r.stderr), { code: "EBADOUT" });

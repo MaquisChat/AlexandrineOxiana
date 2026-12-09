@@ -307,7 +307,7 @@ jobs:
 
       # FR-887: asks the Mac's file system whether a file without a name can be overwritten (the lock's
       # zeroing needs it), and prints one `held-copy:` line; it can never turn the run red.
-      - name: Held-copy probe (FR-887: can a file without a name be overwritten on this file system?)
+      - name: Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)
         if: ${{ !cancelled() }}
         continue-on-error: true
         timeout-minutes: 10

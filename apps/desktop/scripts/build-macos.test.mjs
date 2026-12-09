@@ -506,8 +506,19 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     for (const name of ["Launch check A-D", "Launch check R"]) assert.match(wf.slice(at(`name: ${name}`), wf.indexOf("run:", at(`name: ${name}`))), /if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}/, name);
   });
 
+  it("holds no name that YAML cannot read as plain text (no colon and space, no space and #, no trailing colon)", () => {
+    const names = wf.split("\n").map((l) => /^\s*(?:- )?name: (.*)$/.exec(l)).filter(Boolean);
+    assert.ok(names.length > 20);
+    for (const [line, value] of names) {
+      if (value.startsWith('"') || value.startsWith("'")) continue;
+      assert.doesNotMatch(value, /: /, line);
+      assert.doesNotMatch(value, / #/, line);
+      assert.doesNotMatch(value, /:$/, line);
+    }
+  });
+
   describe("the held-copy probe (FR-887)", () => {
-    const NAME = "Held-copy probe (FR-887: can a file without a name be overwritten on this file system?)";
+    const NAME = "Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)";
     const steps = wf.split(/\n(?= {6}- name: )/);
     const probeSteps = steps.filter((s) => s.includes("held-copy-probe.mjs"));
     const stepNamed = (prefix) => steps.find((s) => s.startsWith(`      - name: ${prefix}`));
