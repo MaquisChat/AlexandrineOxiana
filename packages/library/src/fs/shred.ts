@@ -238,7 +238,8 @@ const fsyncAsync = promisify(fsync);
  * Does not close `fd`. An I/O error is thrown (the caller counts it). The zeros are written over the file's whole size,
  * so a sparse file takes real space while it is zeroed (a full disk is counted as a failed overwrite; listed for later).
  * On macOS Node's fsync asks for F_FULLFSYNC (the drive's own cache is flushed too); where the file system refuses
- * that, it falls back to a plain fsync, after which the zeros can stay in the drive's cache for a moment.
+ * that, it falls back to F_BARRIERFSYNC and then to a plain fsync, after which the zeros can stay in the drive's cache
+ * for a moment.
  */
 export async function overwriteDetached(fd: number): Promise<boolean> {
   const st = await fstatAsync(fd, { bigint: true });

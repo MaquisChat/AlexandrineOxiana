@@ -171,8 +171,10 @@ function own(fds: number[], plain: number, meta: LockOverwriteMeta): void {
   const done = new Promise<void>((r) => (resolveDone = r));
   const e: Entry = { root: meta.root, projectId: meta.projectId, fds, plain, failed: 0, boundMs: meta.boundMs, started: false, done, resolveDone };
   // P0-1: ONE timer, at the lock's bound: the zeroing starts there and nowhere else (except the library's close).
-  // The timer is NOT unref'ed (ruled): a process that would otherwise end stays alive until the zeroing has run, because
-  // an unref'ed timer would let a clean exit leave the decrypted copy un-overwritten.
+  // The timer is NOT unref'ed (ruled): a process that ends because its event loop runs empty stays alive until the
+  // zeroing has run (an unref'ed timer would let it end with the decrypted copy un-overwritten). The service does not
+  // end that way: it ends by `process.exit` after its library's close, so there only the close's drain, which waits at
+  // most the bound, zeroes what is left.
   e.timer = setTimeout(() => start(e), Math.max(0, meta.at + meta.boundMs - Date.now()));
   entries.add(e); // last: nothing after it can fail, so a registered entry's descriptors are closed only by its fill
 }
