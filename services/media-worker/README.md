@@ -172,6 +172,9 @@ after the voice filter is built; a control (onnxruntime alone, killed 1 s after 
 its first sending attempt) that DOES write its files; the switch's place and form in both files; and the
 version.
 
+The packaged smoke test checks the same on every build, the Mac ones included (see "Smoke test"
+below and its `telemetry:` line); only a Mac build run shows what the Mac program does.
+
 **At every change of onnxruntime's version, read its `Privacy.md` and run these again.**
 
 ## Packaging
@@ -267,7 +270,16 @@ and leave the worker answering `/health`; a helper that ends without its last fr
 line starting `one-job:` gives the measured numbers (`n/a` for anything not measured), and the CI run
 summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
 requests: none may be made while starting, answering `/health`, or transcribing with the model on
-disk. The only download is the `tiny` model, once, before any worker starts (kept in
+disk, and no record is thrown away: apart from the model download that run 1's transcription without
+a model tries, any request during a worker's whole life fails the run. For the voice filter's library
+(FR-872, "What the worker's libraries would do by themselves"): run 2's worker lives at least 25 s
+after its first transcription began with no request in that time; none of the library's files may be
+under the program's HOME and TMPDIR after the self-check, each worker and the one-job checks, nor new
+or changed in the real user's `~/Library/Caches`, `~/.cache` or `~/Library/Application Support`
+(`Microsoft/DeveloperTools/.onnxruntime`) or as `.ses` in the temp folder and `/tmp`;
+`--telemetry-control` (CI passes it, through `build-sidecars.mjs --telemetry-control`) also runs
+onnxruntime alone without the switch, killed at once after its import, and reports where its files
+appeared. One line starting `telemetry:` sums it up, and the CI run summaries repeat it. The only download is the `tiny` model, once, before any worker starts (kept in
 `~/.cache/ao-worker-smoke-models` or `$AO_SMOKE_MODELS_DIR`; `--no-model-download` skips it). A
 missing fixture, model or tool **fails** the run; `--allow-missing model,clip,dng,ffmpeg,tesseract`
 turns the named absences into reported skips, for local experiments only (CI and the commands

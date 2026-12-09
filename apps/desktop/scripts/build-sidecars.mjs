@@ -29,6 +29,8 @@
 // Needs Python 3.12+ ($PYTHON, else python3.13 / python3.12 / python3) and network access to PyPI.
 // `--smoke` runs services/media-worker/packaging/smoke_test.py, which needs ffmpeg, ffprobe and
 // tesseract on this machine and may download the `tiny` speech model once (outside the bundle).
+// `--telemetry-control` (with `--smoke`; the CI workflows pass it) also runs the smoke test's FR-872 control:
+// onnxruntime alone without the switch, killed 3 s after its import, to report where its files appear.
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -74,7 +76,7 @@ export function isCompletePinSet(file) {
 }
 
 export function parseArgs(argv) {
-  const out = { smoke: false, skipBuild: false, clean: false, constraints: undefined, resolveFor: undefined, noModelDownload: false, allowMissing: [], listSymlinks: false };
+  const out = { smoke: false, skipBuild: false, clean: false, constraints: undefined, resolveFor: undefined, noModelDownload: false, allowMissing: [], listSymlinks: false, telemetryControl: false };
   for (let i = 0; i < argv.length; i++) {
     const [flag, inline] = argv[i].split(/=(.*)/s, 2);
     const value = () => {
@@ -87,6 +89,7 @@ export function parseArgs(argv) {
     else if (flag === "--clean") out.clean = true;
     else if (flag === "--no-model-download") out.noModelDownload = true;
     else if (flag === "--list-symlinks") out.listSymlinks = true;
+    else if (flag === "--telemetry-control") out.telemetryControl = true;
     else if (flag === "--allow-missing") {
       out.allowMissing = value().split(",").map((x) => x.trim()).filter(Boolean);
       const bad = out.allowMissing.filter((x) => !SMOKE_ABSENCES.includes(x));
@@ -100,6 +103,15 @@ export function parseArgs(argv) {
     else throw new Error(`unknown option ${argv[i]}`);
   }
   return out;
+}
+
+/** The smoke test's options that follow from ours (`--telemetry-control`: the FR-872 control, passed by CI). */
+export function smokeExtraArgs(opts) {
+  return [
+    ...(opts.noModelDownload ? ["--no-model-download"] : []),
+    ...(opts.allowMissing.length ? ["--allow-missing", opts.allowMissing.join(",")] : []),
+    ...(opts.telemetryControl ? ["--telemetry-control"] : []),
+  ];
 }
 
 const canonical = (name) => name.toLowerCase().replace(/[-_.]+/g, "-");
@@ -312,8 +324,7 @@ function main() {
     // The manifest must list exactly what the bundle holds (every package and native library).
     run(py, ["-I", join(PACKAGING, "manifest.py"), "--bundle", bundle, "--out", join(bundle, "sidecar-manifest.json"), "--check"]);
     run(py, ["-I", join(PACKAGING, "smoke_test.py"), "--worker", exe, "--report", join(OUT, `ao-worker-${triple}.smoke.json`),
-      ...(opts.noModelDownload ? ["--no-model-download"] : []),
-      ...(opts.allowMissing.length ? ["--allow-missing", opts.allowMissing.join(",")] : [])]);
+      ...smokeExtraArgs(opts)]);
   }
   console.log(`\nworker: ${relative(REPO, exe)}  (AO_WORKER_BIN=${exe})`);
 }

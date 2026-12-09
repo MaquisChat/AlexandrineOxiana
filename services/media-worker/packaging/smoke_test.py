@@ -36,6 +36,24 @@ Network: every proxy variable points at a local "sentinel" that refuses (HTTP 40
 each request. Nothing may be requested while starting and answering /health, nor while
 transcribing with the model on disk. The only download is that of the `tiny` model, done before
 any worker starts (needs `huggingface_hub`, so run this script with the build venv's Python).
+No record is thrown away: the only request a check expects is the model's download that run 1's
+transcription without a model tries; any other request during the whole life of each worker (and
+of the one-job helpers beside run 2's worker) fails the run.
+
+The voice filter's library, onnxruntime, would write a device id and files and send a usage report
+about 9 s after its import unless the program switches it off (FR-872; the smoke test does not set
+the switch for the program). So: run 2's worker stays alive at least 25 s after its first
+transcription began, and no request may come in that time; after the self-check (fresh HOME and
+TMPDIR), each worker and the one-job checks, none of its files (`deviceid`, `onnxruntime.db`,
+`.ses`, folders `Microsoft`, `.onnxruntime`) may be under the program's HOME and TMPDIR; and on
+macOS and Linux nothing may be new or changed in the real user's folders it may use when it
+ignores HOME (`~/Library/Caches`, `~/.cache`, `~/Library/Application Support`:
+`Microsoft/DeveloperTools/.onnxruntime`; `.ses` in the temp folder and /tmp), listed before the
+first program starts and after the last has ended. `--telemetry-control` (CI passes it) also runs
+the control: onnxruntime alone in this Python WITHOUT the switch, a fresh HOME and TMPDIR, killed
+at once after its import; where its files appeared is information, never a failure, and what it
+wrote under the real home is removed when it was not there before. One line starting
+`telemetry:` sums it up (the CI run summaries show it).
 
 Every acceptance check is required: a missing fixture, model or tool FAILS the run, unless it is
 named in `--allow-missing` (model, clip, dng, ffmpeg, tesseract), which turns that absence into a
@@ -102,15 +120,21 @@ class Results:
 
 
 class Sentinel:
-    """A local HTTP proxy that refuses everything (403) and records what was asked for."""
+    """A local HTTP proxy that refuses everything (403) and records what was asked for. No record is ever thrown
+    away (FR-872): `take()` returns the records since the last take, `expect()` marks the ones a check expects, and
+    `unexpected()` gives every other record of the sentinel's whole life."""
 
     def __init__(self) -> None:
-        self.requests: list[str] = []
+        self.log: list[tuple[float, str]] = []  # (time.monotonic(), "METHOD target"), every request ever made
+        self.cursor = 0  # the records before this index were returned by take()
+        self.expected: set[int] = set()  # indexes of records a check expects
+        self.lock = threading.Lock()
         outer = self
 
         class H(BaseHTTPRequestHandler):
             def _refuse(self) -> None:
-                outer.requests.append(f"{self.command} {self.path}")
+                with outer.lock:
+                    outer.log.append((time.monotonic(), f"{self.command} {self.path}"))
                 self.send_response(403, "blocked by smoke test")
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
@@ -126,13 +150,194 @@ class Sentinel:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def take(self) -> list[str]:
-        out, self.requests = self.requests, []
+    def take(self, expect=None) -> list[str]:
+        """The records since the last take. Those for which `expect(record)` is true are marked as expected; every
+        other record stays unexpected for `unexpected()`."""
+        with self.lock:
+            start, self.cursor = self.cursor, len(self.log)
+            out = [r for _, r in self.log[start:self.cursor]]
+            if expect is not None:
+                self.expected.update(i for i in range(start, self.cursor) if expect(self.log[i][1]))
         return out
+
+    def since(self, t: float) -> list[str]:
+        """Every record made at or after the moment `t` (time.monotonic())."""
+        with self.lock:
+            return [r for when, r in self.log if when >= t]
+
+    def unexpected(self) -> list[str]:
+        """Every record of the sentinel's whole life that no check expected."""
+        with self.lock:
+            return [r for i, (_, r) in enumerate(self.log) if i not in self.expected]
 
     def close(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def is_model_download(record: str) -> bool:
+    """The one request a check expects: run 1's transcription without a model tries the model's download."""
+    return "huggingface.co" in record or "hf.co" in record
+
+
+# ---------- what the voice filter's library would do by itself (FR-872) ----------
+
+# onnxruntime reports usage to an outside host unless ORT_DISABLE_TELEMETRY is set before its first import; the worker
+# forces it (ao_worker/__init__.py, packaging/entry.py). The smoke test does NOT set it for the worker: the program
+# must switch it off itself. "The files" the library writes when it is on:
+TELEMETRY_FILE_NAMES = {"deviceid", "onnxruntime.db", ".ses"}
+TELEMETRY_DIR_NAMES = {"Microsoft", ".onnxruntime"}
+TELEMETRY_QUIET_S = 25  # run 2's worker lives at least this long after its first transcription began
+CONTROL_KILL_S = 3  # the control is killed at most this long after its import (its first sending attempt: ~9 s)
+CONTROL_CHILD = "import onnxruntime\nprint('imported', flush=True)\nimport time\ntime.sleep(60)\n"
+
+
+def telemetry_files(*dirs: Path) -> list[str]:
+    """The library's files and folders anywhere under `dirs`."""
+    out = []
+    for d in dirs:
+        if d.is_dir():
+            for p in d.rglob("*"):
+                if (p.is_dir() and p.name in TELEMETRY_DIR_NAMES) or (not p.is_dir() and p.name in TELEMETRY_FILE_NAMES):
+                    out.append(str(p))
+    return sorted(out)
+
+
+def real_home() -> Path:
+    """The user's real home folder from the password database (not $HOME)."""
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def real_places() -> list[Path]:
+    """Where the library may write when it ignores HOME and TMPDIR: its folder under the real home's caches, and
+    `.ses` in the real temp folder and in /tmp."""
+    home = real_home()
+    dev = Path("Microsoft") / "DeveloperTools" / ".onnxruntime"
+    return [home / "Library" / "Caches" / dev, home / ".cache" / dev, home / "Library" / "Application Support" / dev,
+            Path(tempfile.gettempdir()) / ".ses", Path("/tmp") / ".ses"]
+
+
+def real_listing() -> dict[str, tuple[int, int]]:
+    """Path -> (modification time, size) of everything at and under `real_places()` (macOS and Linux only)."""
+    out: dict[str, tuple[int, int]] = {}
+    if sys.platform not in ("darwin", "linux"):
+        return out
+    for place in real_places():
+        for p in [place, *(place.rglob("*") if place.is_dir() else [])]:
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            out[str(p)] = (st.st_mtime_ns, st.st_size)
+    return out
+
+
+def listing_changes(before: dict, after: dict) -> list[str]:
+    """What is new or changed in `after`."""
+    return sorted(p for p, v in after.items() if before.get(p) != v)
+
+
+def check_telemetry_files(res: Results, label: str, root: Path) -> None:
+    found = telemetry_files(root / "home", root / "tmp")
+    res.info.setdefault("telemetry", {}).setdefault("files", []).extend(found)
+    res.check(f"{label}: none of the voice filter library's telemetry files (deviceid, onnxruntime.db, .ses, "
+              f"Microsoft, .onnxruntime) under the program's HOME and TMPDIR", not found, found or None)
+
+
+def check_whole_life(res: Results, label: str, sentinel: Sentinel) -> None:
+    left = sentinel.unexpected()
+    res.info.setdefault("telemetry", {}).setdefault("unexpected", []).extend(left)
+    res.check(f"{label}: no network request by the worker, its helpers or their libraries during the worker's whole "
+              f"life (beyond what a check expects)", not left, left or None)
+
+
+def telemetry_control(first: dict, after_workers: dict) -> dict:
+    """The control (`--telemetry-control`): onnxruntime alone, in this Python, WITHOUT the switch, with a fresh HOME,
+    no XDG_CACHE_HOME, a fresh TMPDIR and the proxies at a sentinel; killed at most CONTROL_KILL_S after its import.
+    Says WHERE the files appeared (information, never a failure). What it wrote under the real home is removed, by
+    exact path, only where neither the first listing nor the one after the workers shows it."""
+    info: dict = {"places": []}
+    sentinel = Sentinel()
+    base = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-control-"))
+    home, tmp = base / "home", base / "tmp"
+    home.mkdir()
+    tmp.mkdir()
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "TMPDIR": str(tmp), "LANG": "C.UTF-8",
+           "NO_PROXY": "", "no_proxy": ""}
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env[k] = sentinel.url
+    rhome = real_home()
+    ancestors = [rhome / sub / "Microsoft" / "DeveloperTools" for sub in ("Library/Caches", ".cache", "Library/Application Support")]
+    ancestors += [a.parent for a in ancestors]
+    existed = {str(a) for a in ancestors if a.exists()}
+    try:
+        p = subprocess.Popen([sys.executable, "-I", "-c", CONTROL_CHILD], cwd=base, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        lines: list[str] = []
+        reader = threading.Thread(target=lambda: lines.append(p.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(120)
+        imported = time.monotonic()
+        p.kill()
+        _, err = p.communicate(timeout=10)
+        info["killedAfterImportMs"] = round((time.monotonic() - imported) * 1000)
+        info["killedInTime"] = info["killedAfterImportMs"] <= CONTROL_KILL_S * 1000
+        if not lines or lines[0].strip() != "imported":
+            info["importFailed"] = (err or "")[-300:]
+        for label, d in (("fresh home", home), ("fresh tmp", tmp)):
+            info["places"] += [f"{label}/{Path(f).relative_to(d)}" for f in telemetry_files(d)]
+        now = real_listing()
+        new = listing_changes(after_workers, now)
+        info["places"] += [f"real {f.replace(str(rhome), '~', 1)}" for f in new]
+        removed: list[str] = []
+        kept: list[str] = []
+        for f in sorted(new, key=len, reverse=True):
+            q = Path(f)
+            if f in first or f in after_workers or not q.is_relative_to(rhome):
+                continue
+            try:
+                q.rmdir() if q.is_dir() and not q.is_symlink() else q.unlink()
+                removed.append(f)
+            except OSError as e:
+                kept.append(f"{f}: {type(e).__name__}")
+        for a in sorted(ancestors, key=lambda x: len(str(x)), reverse=True):  # the folders it made above them
+            if str(a) not in existed and a.is_dir():
+                try:
+                    a.rmdir()
+                    removed.append(str(a))
+                except OSError as e:
+                    kept.append(f"{a}: {type(e).__name__}")
+        info["removedUnderRealHome"] = removed
+        if kept:
+            info["notRemovedUnderRealHome"] = kept
+        info["requests"] = sentinel.take()
+    finally:
+        sentinel.close()
+        shutil.rmtree(base, ignore_errors=True)
+    return info
+
+
+def telemetry_line(t: dict) -> str:
+    """The `telemetry:` summary line (the CI run summaries repeat it)."""
+    files, quiet, control = t.get("files"), t.get("quiet"), t.get("control")
+    part1 = "files n/a" if files is None else ("no file" if not files else f"FILES FOUND ({len(set(files))})")
+    part2 = (f"requests n/a in {TELEMETRY_QUIET_S} s" if quiet is None else
+             f"no request in {TELEMETRY_QUIET_S} s" if not quiet else f"{len(quiet)} REQUEST(S) in {TELEMETRY_QUIET_S} s")
+    if t.get("unexpected"):
+        part2 += f", {len(t['unexpected'])} unexpected request(s) in the workers' lives"
+    if control is None:
+        part3 = "control not run"
+    elif control.get("importFailed") is not None:
+        part3 = "the control could not import onnxruntime"
+    elif not control["places"]:
+        part3 = "the control saw no file"
+    else:
+        places = sorted({str(Path(p).parent) if Path(p).name in ("deviceid", "onnxruntime.db") else p
+                         for p in control["places"] if Path(p).name in TELEMETRY_FILE_NAMES})
+        part3 = "control wrote " + (", ".join(places) or ", ".join(control["places"]))
+    return f"telemetry: {part1}, {part2}; {part3}"
 
 
 # ---------- the worker ----------
@@ -440,7 +645,8 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
     answering: list[bool] = []
 
     # (a) and (d): a whole transcription in a second copy of the program while the worker runs.
-    sentinel.take()
+    net = sentinel.take()
+    res.check("one-job: no network request by the worker before the one-job checks", not net, net or None)
     oj = OneJob(argv, jenv, root, request(SPEECH_CLIP, "a"))
     try:
         helper_gone = lambda: oj.proc.poll() is not None  # noqa: E731
@@ -569,6 +775,7 @@ def run_one_job(res: Results, exe: Path, root: Path, w: Worker, env: dict, have_
 
     nums["answering"] = all(answering)
     res.check("one-job (d): the worker still answers /health after every kill", all(answering), answering)
+    check_telemetry_files(res, "one-job", root)
     line = one_job_line(nums)
     res.info["oneJob"] = line
     print(line, flush=True)
@@ -816,11 +1023,16 @@ def run_without_tools(res: Results, exe: Path, root: Path, fx: dict) -> None:
             res.check("transcription with no model on disk: TOOL_NOT_INSTALLED naming speech-tiny, nothing downloaded",
                       j["status"] == "failed" and err.get("code") == "TOOL_NOT_INSTALLED" and err.get("tool") == "speech-tiny", err)
             res.info["transcribeWithoutModel"] = err
-            res.info["networkTranscriptionWithoutModel"] = sentinel.take()
+            # The model's download that this transcription tries is expected; any other record is not.
+            res.info["networkTranscriptionWithoutModel"] = sentinel.take(expect=is_model_download)
         sigterm_check(res, w, "run 1", None)
     finally:
         w.kill()
-        sentinel.close()
+        try:
+            check_whole_life(res, "run 1", sentinel)
+            check_telemetry_files(res, "run 1", root)
+        finally:
+            sentinel.close()
 
 
 def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, have_model: bool) -> None:
@@ -837,6 +1049,7 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
             linked.append(name)
     res.info["toolsLinked"] = linked
     out = root / "out2"
+    first_transcription: float | None = None  # when the worker's first transcription began
     w = Worker(exe, clean_env(root, str(bin_), models, tools, sentinel.url), cwd=root)
     try:
         res.info["startSec"].append(round(w.start_sec, 2))
@@ -872,8 +1085,9 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
         elif not have_model:
             res.missing(name, "model", res.info.get("model", "tiny model not available"))
         else:
-            sentinel.take()
-            t0 = time.monotonic()
+            net = sentinel.take()
+            res.check("no network request while making the video proxy and the OCR (run 2)", not net, net or None)
+            t0 = first_transcription = time.monotonic()
             j = w.run("audio.transcribe", SPEECH_CLIP, out / "t", {"model": "tiny", "language": "en"}, timeout=600)
             ok, facts = inspect_transcript(out / "t", wav_duration(SPEECH_CLIP)) if j["status"] == "done" else (False, j.get("error"))
             if isinstance(facts, dict):
@@ -884,11 +1098,29 @@ def run_with_tools(res: Results, exe: Path, root: Path, fx: dict, models: Path, 
 
         run_one_job(res, exe, root, w, clean_env(root, str(bin_), models, tools, sentinel.url), have_model, sentinel)
 
+        # FR-872: the voice filter's library would send its first report about 9 s after its import; the worker (and
+        # the one-job helpers beside it) stay alive at least TELEMETRY_QUIET_S after the first transcription began.
+        name = (f"no network request by the worker's libraries in the {TELEMETRY_QUIET_S} s after its first "
+                "transcription (run 2)")
+        if first_transcription is None:
+            res.missing(name, "clip" if not SPEECH_CLIP.exists() else "model", "no transcription was run")
+        else:
+            time.sleep(max(0.0, first_transcription + TELEMETRY_QUIET_S - time.monotonic()))
+            quiet = sentinel.since(first_transcription)
+            res.info.setdefault("telemetry", {})["quiet"] = quiet
+            res.check(name, not quiet and w.proc.poll() is None,
+                      {"requests": quiet, "workerAlive": w.proc.poll() is None} if quiet or w.proc.poll() is not None
+                      else f"alive {time.monotonic() - first_transcription:.0f} s after it began")
+
         job = w.submit("video.proxy", fx["long"], out / "long.mp4") if "long" in fx and "ffmpeg" in linked else None
         sigterm_check(res, w, "run 2", job)
     finally:
         w.kill()
-        sentinel.close()
+        try:
+            check_whole_life(res, "run 2", sentinel)
+            check_telemetry_files(res, "run 2", root)
+        finally:
+            sentinel.close()
 
 
 def main() -> int:
@@ -900,6 +1132,9 @@ def main() -> int:
     ap.add_argument("--allow-missing", default="", help=f"comma-separated absences reported as skips instead of failures: {', '.join(ABSENCES)}")
     ap.add_argument("--report", type=Path)
     ap.add_argument("--gallery-dl-wheel", type=Path, help="the pinned gallery-dl wheel (ao_worker/toolpins.py), to check the bundle runs it")
+    ap.add_argument("--telemetry-control", action="store_true",
+                    help="also run the control: onnxruntime alone in this Python without the switch (FR-872), killed 3 s "
+                         "after its import; reports where its files appeared (CI passes it)")
     args = ap.parse_args()
     allow = {x.strip() for x in args.allow_missing.split(",") if x.strip()}
     if allow - set(ABSENCES):
@@ -907,7 +1142,18 @@ def main() -> int:
     exe = args.worker.resolve()
     res = Results(allow)
 
-    r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True, env={"PATH": os.devnull, "HOME": tempfile.gettempdir()}, timeout=120)
+    # FR-872: the places outside the smoke root the voice filter's library may use, before the program first runs.
+    first_listing = real_listing()
+    # The self-check imports onnxruntime and builds the voice-filter model: a fresh HOME and TMPDIR, looked at after.
+    sc_root = Path(tempfile.mkdtemp(prefix="ao-worker-smoke-selfcheck-"))
+    try:
+        for d in ("home", "tmp"):
+            (sc_root / d).mkdir()
+        r = subprocess.run([str(exe), "--self-check"], capture_output=True, text=True,
+                           env={"PATH": os.devnull, "HOME": str(sc_root / "home"), "TMPDIR": str(sc_root / "tmp")}, timeout=120)
+        check_telemetry_files(res, "self-check", sc_root)
+    finally:
+        shutil.rmtree(sc_root, ignore_errors=True)
     try:
         sc = json.loads(r.stdout)
     except ValueError:
@@ -951,6 +1197,21 @@ def main() -> int:
         fx = make_fixtures(fxdir, shutil.which("ffmpeg"))
         run_without_tools(res, exe, root, fx)
         run_with_tools(res, exe, root, fx, args.models_dir, have_model)
+
+    # FR-872: nothing new or changed where the library may write when it ignores HOME and TMPDIR.
+    after_listing = real_listing()
+    changed = listing_changes(first_listing, after_listing)
+    res.info.setdefault("telemetry", {}).setdefault("files", []).extend(changed)
+    res.check("nothing new or changed in the real user's folders the voice filter's library may use "
+              "(~/Library/Caches, ~/.cache, ~/Library/Application Support: Microsoft/DeveloperTools/.onnxruntime; "
+              ".ses in the temp folder and /tmp)", not changed, changed or None)
+    if args.telemetry_control:
+        control = telemetry_control(first_listing, after_listing)
+        res.info["telemetry"]["control"] = control
+        print(f"telemetry control (information, not a check): {control}", flush=True)
+    line = telemetry_line(res.info["telemetry"])
+    res.info["telemetryLine"] = line
+    print(line, flush=True)
 
     failed = res.failed
     skipped = [c["name"] for c in res.checks if c["status"] == "skipped"]

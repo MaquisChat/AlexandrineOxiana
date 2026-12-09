@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { ARM64_CONSTRAINTS, SMOKE_ABSENCES, applyConstraints, defaultConstraints, installRequirements, isCompletePinSet, manifestArgs, parseArgs, parseConstraints, targetTriple, venvStamp } from "../apps/desktop/scripts/build-sidecars.mjs";
+import { ARM64_CONSTRAINTS, SMOKE_ABSENCES, applyConstraints, defaultConstraints, installRequirements, isCompletePinSet, manifestArgs, parseArgs, parseConstraints, smokeExtraArgs, targetTriple, venvStamp } from "../apps/desktop/scripts/build-sidecars.mjs";
 
 test("target triples follow Tauri's sidecar names", () => {
   assert.equal(targetTriple("darwin", "arm64"), "aarch64-apple-darwin");
@@ -13,7 +13,7 @@ test("target triples follow Tauri's sidecar names", () => {
 });
 
 test("arguments", () => {
-  const none = { smoke: false, skipBuild: false, clean: false, constraints: undefined, resolveFor: undefined, noModelDownload: false, allowMissing: [], listSymlinks: false };
+  const none = { smoke: false, skipBuild: false, clean: false, constraints: undefined, resolveFor: undefined, noModelDownload: false, allowMissing: [], listSymlinks: false, telemetryControl: false };
   assert.deepEqual(parseArgs([]), none);
   assert.deepEqual(parseArgs(["--smoke", "--constraints", "c.txt"]), { ...none, smoke: true, constraints: "c.txt" });
   assert.equal(parseArgs(["--constraints=none"]).constraints, "none");
@@ -29,6 +29,22 @@ test("--allow-missing names absences the smoke test may skip; nothing is allowed
   assert.deepEqual(parseArgs(["--allow-missing=clip"]).allowMissing, ["clip"]);
   assert.throws(() => parseArgs(["--allow-missing", "model,everything"]), /model, clip, dng, ffmpeg, tesseract/);
   assert.equal(parseArgs(["--list-symlinks", "--skip-build"]).listSymlinks, true);
+});
+
+test("--telemetry-control reaches the smoke test; a plain run does not pass it; both workflows pass it (FR-872)", () => {
+  assert.deepEqual(smokeExtraArgs(parseArgs(["--smoke"])), []);
+  assert.deepEqual(smokeExtraArgs(parseArgs(["--smoke", "--telemetry-control"])), ["--telemetry-control"]);
+  assert.deepEqual(smokeExtraArgs(parseArgs(["--skip-build", "--smoke", "--no-model-download", "--allow-missing", "dng", "--telemetry-control"])),
+    ["--no-model-download", "--allow-missing", "dng", "--telemetry-control"]);
+  const smoke = readFileSync(new URL("../services/media-worker/packaging/smoke_test.py", import.meta.url), "utf8");
+  assert.match(smoke, /add_argument\("--telemetry-control"/);
+  for (const wf of ["ci.yml", "desktop-macos.yml"]) {
+    const text = readFileSync(new URL(`../.github/workflows/${wf}`, import.meta.url), "utf8");
+    const runs = [...text.matchAll(/build-sidecars\.mjs[^\n]*--smoke[^\n]*/g)].map((m) => m[0]);
+    assert.ok(runs.length >= 1, `${wf}: no smoke invocation found`);
+    for (const r of runs) assert.match(r, /--telemetry-control/, `${wf}: ${r}`);
+    assert.match(text, /grep -ho 'telemetry: \[\^"\]\*' apps\/desktop\/sidecars\/\*\.smoke\.json/, `${wf}: no telemetry: line in the run summary`);
+  }
 });
 
 test("each Mac takes its own constraints file by default; Linux and Windows none", () => {
