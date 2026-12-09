@@ -368,7 +368,8 @@ def _quick(job, ctx):
     end = time.monotonic() + float(os.environ["JOB_MS"]) / 1000
     while time.monotonic() < end:
         pass
-    return {"output": job.output, "meta": {}, "texts": {"segments.json": "x" * int(os.environ["TEXT_BYTES"]), "transcript.vtt": ""}}
+    text = "x" * int(os.environ["TEXT_BYTES"])
+    return {"output": job.output, "meta": {}, "texts": {"segments.json": text, "transcript.vtt": ""}}
 transcribe.run = _quick
 """
 

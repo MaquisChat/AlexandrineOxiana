@@ -232,9 +232,13 @@ applied, not blank), the video proxy probed and fully decoded with the supplied 
 at least two of "curiosity", "beside", "moment" with a timed segment. SIGTERM must leave no
 process behind. Beside that worker, `ao-worker --one-job` must transcribe the clip (`accepted`, progress,
 one `done`), name in `accepted` the pid that was started (in every check, on every system: a launcher that
-runs the helper in a child process fails), end within 2 s of a SIGKILL (at 1, 3 and 6 s into a clip of ten minutes made from the clip
-repeated), be gone within 3 s of its parent's SIGKILL, and leave the worker answering `/health`; one
-line starting `one-job:` gives the numbers, and the CI run summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
+runs the helper in a child process fails), end within 2 s of a SIGKILL on a clip of ten minutes made from
+the clip repeated (1 s after the start, while starting; right after the first progress frame of the
+recognition; 3 s after that frame in a new run, still recognising: these two fail when the recognition does
+not begin within 120 s or the helper ends by itself first), be gone within 3 s of its parent's SIGKILL,
+and leave the worker answering `/health`; a helper that ends without its last frame fails at once. One
+line starting `one-job:` gives the measured numbers (`n/a` for anything not measured), and the CI run
+summaries repeat it. Every proxy variable points at a local sentinel that refuses and records
 requests: none may be made while starting, answering `/health`, or transcribing with the model on
 disk. The only download is the `tiny` model, once, before any worker starts (kept in
 `~/.cache/ao-worker-smoke-models` or `$AO_SMOKE_MODELS_DIR`; `--no-model-download` skips it). A

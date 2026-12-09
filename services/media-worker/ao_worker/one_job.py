@@ -21,7 +21,8 @@ The line protocol (each line one JSON object, ASCII only):
   Once that last frame is written whole and flushed, the exit code is 0 whatever happens to standard input
   afterwards; when standard input ends before it is whole, the exit code is 70 and no whole last frame follows (a
   half one may). A request that cannot be run gets ONE
-  `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}` and exit 2. Anything a library prints goes to standard error, never between the frames.
+  `{"event":"refused","error":{"code":"INVALID_REQUEST",...}}` and exit 2. Anything a library prints goes to standard
+  error, never between the frames.
 - Standard error: logs (counts and codes only: never a word of a transcript, a path or a file name).
 
 It refuses to run with an access token in its environment (it needs none), it sets no core files (a core file would
