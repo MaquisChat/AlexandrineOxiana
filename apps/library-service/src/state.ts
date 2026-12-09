@@ -2934,14 +2934,15 @@ export class ServiceState {
   async lockSettled(s: Session, id: string, at: number): Promise<void> {
     const c = s.workerClient;
     if (!c) return;
-    if (!s.repo.getProject(id).encryption.enabled) return;
-    const left = Math.max(0, LOCK_SETTLE_BOUND_MS - (performance.now() - at));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      if (!s.repo.getProject(id).encryption.enabled) return;
+      const left = Math.max(0, LOCK_SETTLE_BOUND_MS - (performance.now() - at));
       const until = Date.now() + left;
       await Promise.race([Promise.all([c.processesEnded(id, until), c.settledFor(id, until)]), new Promise<void>((r) => (timer = setTimeout(r, left)))]);
     } catch {
-      // never: both resolve at the deadline at the latest and never reject (a stand-in client may lack them)
+      // never in the product: both waits resolve at the deadline at the latest and never reject (a stand-in client may
+      // lack them; an unknown project lands here too): the lock's answer never fails
     } finally {
       clearTimeout(timer);
     }

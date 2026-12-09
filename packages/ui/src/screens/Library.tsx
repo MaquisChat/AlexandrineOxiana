@@ -374,8 +374,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [forgetDecrypted]);
   const markGoneLockedRef = useRef(markGoneLocked);
   markGoneLockedRef.current = markGoneLocked;
-  /** "Lock project" is on its way: a second press sends nothing. */
-  const locking = useRef(false);
   /** A failure: PROJECT_LOCKED returns to UnlockProject; anything else is shown in plain words. */
   const fail = useCallback(
     (err: unknown, fallback: string, show: (m: string) => void = setError) => {
@@ -934,20 +932,15 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
               type="button"
               disabled={!project}
               onClick={() => {
-                if (locking.current) return;
-                locking.current = true;
                 edit("Locking the project", async () => {
-                  try {
-                    // FR-828 point 4: the service counts the project locked at once but answers only once its work has
-                    // stopped (up to 2 s), so the screen counts it locked at the press; an unlock made while the answer
-                    // is out is not undone when it comes. A failed lock leaves it shown locked (the safe direction).
-                    markLocked(project.id);
-                    lockEpoch.current += 1;
-                    await api.projects.lock(project.id);
-                    readTranscriptions();
-                  } finally {
-                    locking.current = false;
-                  }
+                  // FR-828 point 4: the service counts the project locked at once but answers only once its work has
+                  // stopped (up to 2 s), so the screen counts it locked at the press (the button is gone then); an unlock
+                  // made while the answer is out is not undone when it comes, and every press locks. A failed lock
+                  // leaves it shown locked (the safe direction).
+                  markLocked(project.id);
+                  lockEpoch.current += 1;
+                  await api.projects.lock(project.id);
+                  readTranscriptions();
                 });
               }}
             >

@@ -110,21 +110,35 @@ describe("FR-828 point 4: Lock project while the service's answer is still out",
     expect(svc.seen.reads).toBe(reads + 1);
   });
 
-  it("a second press while the first answer is out sends no second request", async () => {
+  it("a press after an unlock made while the first answer is held always locks: a second request at once, shown locked at once and after both answers; one more unlock shows it unlocked", async () => {
     const svc = serve();
     const user = userEvent.setup();
     render(<Library api={testApi()} current={CURRENT_RW as never} />);
     await unlockClinic(user);
     await user.click(screen.getByRole("button", { name: "Lock project" }));
     await waitFor(() => expect(svc.seen.locks).toBe(1));
-    // Unlocked again while the answer is held, so that "Lock project" is offered again, and pressed.
+    // Unlocked again while the first answer is held, and "Lock project" pressed again.
     await unlockClinic(user, false);
     await user.click(screen.getByRole("button", { name: "Lock project" }));
-    await flush();
-    expect(svc.seen.locks).toBe(1);
+    await waitFor(() => expect(svc.seen.locks, "a second lock request is sent before anything is answered").toBe(2));
+    expect(screen.queryByLabelText(PASSPHRASE_FIELD), "the unlock form is shown at the second press").not.toBeNull();
+    expect(screen.queryByText("Ethnography at Work")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+    // Both answers arrive: the project is still shown locked.
+    const reads = svc.seen.reads;
     svc.release();
+    await waitFor(() => expect(svc.seen.reads).toBe(reads + 2));
     await flush();
-    expect(svc.seen.locks).toBe(1);
+    expect(screen.queryByLabelText(PASSPHRASE_FIELD), "still shown locked after both answers").not.toBeNull();
+    expect(screen.queryByText("Ethnography at Work")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    // One more unlock: shown unlocked, and it stays so.
+    await unlockClinic(user, false);
+    await flush();
+    expect(screen.queryByLabelText(PASSPHRASE_FIELD)).toBeNull();
+    expect(screen.getByText("Ethnography at Work")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Lock project" })).toBeTruthy();
+    expect(svc.seen.locks).toBe(2);
   });
 
   it("a lock request that fails: the screen stays on locked and says the lock could not be done", async () => {

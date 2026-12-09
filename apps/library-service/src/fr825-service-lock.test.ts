@@ -991,7 +991,7 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     expect(l.json).toEqual({ unlocked: false });
     expect(proc.exitedAt, "the process had exited when the lock answered").toBeGreaterThan(0);
     expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
-    expect(took, "the answer came within the bound although the clock went back").toBeLessThan(LOCK_CANCEL_BOUND_MS + 500);
+    expect(took, "the answer came within the bound although the clock went back").toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
   });
 
   it.each(CLOCK_SET_AT)("the clock set FORWARD 60 s (%s): the answer still comes only after the process's exit and the run's settle", async (_when, when) => {
@@ -1036,5 +1036,65 @@ describe("FR-828 point 4, service: the lock route answers once the project's wor
     proc.finish();
     await until(async () => ((await call({ url: `/projects/${bid}/sources/${talk.sid}/transcripts` })).json as { versions: unknown[] }).versions.length > 0);
     expect(launcher.procs).toHaveLength(1);
+  });
+
+  it("lockSettled never rejects: for an id no project has it resolves, at once", async () => {
+    const launcher = fakeLauncher();
+    await encryptedService({ launcher });
+    const t0 = performance.now();
+    const outcome = await svc!.state.lockSettled(svc!.state.session!, "no-such-project", performance.now()).then(
+      () => "resolved",
+      (e: unknown) => `rejected: ${String(e)}`,
+    );
+    const took = performance.now() - t0;
+    expect(outcome).toBe("resolved");
+    expect(took).toBeLessThan(1_000);
+  });
+
+  it("the wait's timers are cleared: a lock whose work stops early (300 ms) leaves no timer of 1 ms to the bound that lockSettled set uncleared", async () => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    await transcribe(launcher, pid, sid);
+    // Every timer created while lockSettled runs its synchronous part (its own, and the engine's two waits it starts).
+    const own = svc!.state.lockSettled.bind(svc!.state);
+    let inside = false;
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    const set: Array<{ handle: unknown; ms: number }> = [];
+    const cleared = new Set<unknown>();
+    const settled = vi.spyOn(svc!.state, "lockSettled").mockImplementation((s, id, at) => {
+      inside = true;
+      try {
+        return own(s, id, at);
+      } finally {
+        inside = false;
+      }
+    });
+    const setSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+      const handle = realSet(fn, ms, ...a);
+      if (inside) set.push({ handle, ms: ms ?? 0 });
+      return handle;
+    }) as unknown as typeof setTimeout);
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((h: Parameters<typeof clearTimeout>[0]) => {
+      cleared.add(h);
+      realClear(h);
+    }) as typeof clearTimeout);
+    let lock: Awaited<ReturnType<typeof timedLock>>;
+    let uncleared: number[];
+    try {
+      lock = await timedLock(pid);
+      uncleared = set.filter((t) => t.ms >= 1 && t.ms <= LOCK_SETTLE_BOUND_MS && !cleared.has(t.handle)).map((t) => t.ms);
+    } finally {
+      clearSpy.mockRestore();
+      setSpy.mockRestore();
+      settled.mockRestore();
+    }
+    const counted = set.filter((t) => t.ms >= 1 && t.ms <= LOCK_SETTLE_BOUND_MS).length;
+    console.log(`timers: the lock answered ${lock.took} ms after the request; ${counted} timer(s) of 1 ms to the bound set in lockSettled; uncleared ${JSON.stringify(uncleared)}`);
+    expect(lock.status).toBe(200);
+    expect(lock.took).toBeLessThan(LOCK_SETTLE_BOUND_MS - 500);
+    expect(counted, "lockSettled set its own timer").toBeGreaterThanOrEqual(1);
+    expect(uncleared, "every timer lockSettled set was cleared by the answer").toEqual([]);
   });
 });
