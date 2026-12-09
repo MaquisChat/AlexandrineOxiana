@@ -19,7 +19,7 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OPEN_GOV, PASS, makeKit, makeProject, type Kit } from "./export/test-kit.js";
 import { beginDestruction, coverPlan, endDestruction, endJobsOn, enterJob, retrySeams, setAsideAndHold, type Ends } from "./destroy-jobs.js";
-import { removeHeldFolder, shredPath, shredSeams, type FileId } from "./fs/shred.js";
+import { NotTheCheckedFile, removeHeldFolder, shredPath, shredSeams, type FileId } from "./fs/shred.js";
 import { entryCount, heldCount, lockOverwriteSeams, overwritesSettled } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
@@ -38,8 +38,8 @@ const hooks = vi.hoisted(() => ({
   /** Run right after each `rm` and `rmdir` of `node:fs/promises` has ended (resolved or failed), before its caller goes on. */
   afterRemoval: undefined as undefined | ((path: string) => void),
   readdir: undefined as undefined | ((path: string) => Promise<void> | void),
-  /** Run before each `rmdirSync` of `node:fs` (FR-868). */
-  rmdirSync: undefined as undefined | ((path: string) => void),
+  /** Run before each `lstatSync` of `node:fs` (it may throw, as an `lstat` that fails would). */
+  lstatSync: undefined as undefined | ((path: string) => void),
   /** Every recursive removal asked of `node:fs` or `node:fs/promises` (`rm`, `rmSync` with `recursive`), by path. */
   recursive: [] as string[],
   /** `rmSync` fails with EPERM, before it removes anything, for a path this matches (a lock's removal that fails). */
@@ -56,11 +56,11 @@ vi.mock("node:fs", async (orig) => {
     if (o?.recursive) hooks.recursive.push(String(p));
     return real.rmSync(p as string, o as never);
   }) as typeof real.rmSync;
-  const rmdirSync = ((p: unknown, o?: unknown) => {
-    hooks.rmdirSync?.(String(p));
-    return real.rmdirSync(p as string, o as never);
-  }) as typeof real.rmdirSync;
-  const over = { renameSync, rmSync, rmdirSync };
+  const lstatSync = ((p: unknown, o?: unknown) => {
+    hooks.lstatSync?.(String(p));
+    return real.lstatSync(p as string, o as never);
+  }) as typeof real.lstatSync;
+  const over = { renameSync, rmSync, lstatSync };
   return { ...real, ...over, default: { ...real, ...over } };
 });
 vi.mock("node:fs/promises", async (orig) => {
@@ -133,7 +133,7 @@ afterEach(async (ctx) => {
   hooks.rmdir = undefined;
   hooks.afterRemoval = undefined;
   hooks.readdir = undefined;
-  hooks.rmdirSync = undefined;
+  hooks.lstatSync = undefined;
   hooks.recursive.length = 0;
   hooks.rmSyncFails = undefined;
   shredSeams.failFor = undefined;
@@ -1273,6 +1273,61 @@ describe("FR-868 (M-1): no removal reads or removes through a link put at the pa
     expect(placeAtLock).toBe(true);
     expect(unhandled).toEqual([]);
   });
+
+  for (const where of ["endAtLock", "asideAtLock"] as const) {
+    it(`${where === "endAtLock" ? "T6" : "T7"} (set aside): inside lockProject (${where === "endAtLock" ? "the owner's endAtLock" : "asideAtLock, before the first try"}), a SET-ASIDE name swapped for a link to a folder whose entries bear the job's names, between the hold's opens and the removal: that folder is intact, the link is removed as a link, nothing is thrown out of lockProject`, async () => {
+      lockOverwriteSeams.log = () => {};
+      retrySeams.delaysMs = [60_000, 60_000, 60_000, 60_000];
+      const x = target(`${where}-aside`);
+      const p = await encryptedProject();
+      const lockStop = kit.repo.lockStopOf(p.id);
+      const { id, place, input } = await workFolder(["keep.txt"]);
+      let aside: string;
+      let h: ReturnType<typeof job>;
+      let d: ReturnType<typeof destruction>;
+      let ending: Promise<unknown> | undefined;
+      if (where === "asideAtLock") {
+        h = job(p.id, place, input);
+        d = destruction(p.id, id, endsFor(lockStop));
+        ending = endJobsOn(d, 2_000).then(
+          () => "resolved",
+          (e: unknown) => e,
+        );
+        aside = join(tmpd, setAsideNames(id)[0]!);
+      } else {
+        refuseFirstOnce();
+        h = job(p.id, place, input, { leaveAtCut: true });
+        d = destruction(p.id, id, endsFor(lockStop));
+        await expect(endJobsOn(d, B)).rejects.toThrow("simulated overwrite failure");
+        await endDestruction(d, false, B);
+        aside = retrySeams.held()[0]!;
+      }
+      expect(isFolder(aside)).toBe(true);
+      let swapped = false;
+      lockOverwriteSeams.onHold = (q) => {
+        if (q !== aside || swapped) return;
+        swapped = true;
+        swapFor(aside, x, "link");
+      };
+      const out = await kit.repo.lockProject(p.id).then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      const atLock = lstatSync(aside, { throwIfNoEntry: false });
+      if (where === "asideAtLock") {
+        h.leave();
+        expect(await ending).toBe("resolved");
+        await endDestruction(d, true, B);
+      }
+      expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(swapped).toBe(true);
+      expect(out).toBe("resolved");
+      expect(intact(x)).toBe(true);
+      expect(atLock).toBeUndefined();
+      expect(retrySeams.held()).toEqual([]);
+      expect(unhandled).toEqual([]);
+    });
+  }
 });
 
 describe("FR-828 Part 0 (M-2): the lock's listener is armed on the project's CURRENT stop", () => {
@@ -1299,6 +1354,79 @@ describe("FR-828 Part 0 (M-2): the lock's listener is armed on the project's CUR
     expect(await within(h.shredded, 1_000)).not.toBe("late");
     expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
     expect(zeros(fd)).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+
+  /**
+   * N-7: the destruction begins; the project is locked and unlocked; a job enters and is cut; the first try fails once
+   * on a file. Returns what the owner had at the moment the try rejected.
+   */
+  async function ownerAfterLockAndUnlock(lines: string[], holds: string[]) {
+    lockOverwriteSeams.log = (l) => void lines.push(l);
+    lockOverwriteSeams.onHold = (q) => void holds.push(q);
+    const p = await encryptedProject();
+    const first = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt", "b.txt", "c.txt"]);
+    const fds = ["a.txt", "b.txt", "c.txt"].map((f) => readFd(join(place, f)));
+    // As retention.ts's ownerEnds: the stop captured at the start, and the stop as it is now.
+    const d = beginDestruction(kit.lib.root, p.id, { ...endsFor(first), lockStopNow: () => kit.repo.lockStopOf(p.id) });
+    await kit.repo.lockProject(p.id);
+    await kit.repo.unlockProject(p.id, PASS);
+    expect(first.aborted).toBe(true);
+    const refused = refuseFirstOnce();
+    job(p.id, place, input, { leaveAtCut: true });
+    coverPlan(d, [{ sourceId: "s1", assetId: id, path: `in-${id}.mp3` }]);
+    await expect(endJobsOn(d, B)).rejects.toThrow("simulated overwrite failure");
+    // Right when the try has rejected (no timer can have run since the owner took the folder).
+    const heldThen = retrySeams.held();
+    const holdsThen = [...holds];
+    const folderThen = heldThen.length === 1 && isFolder(heldThen[0]!);
+    await endDestruction(d, false, B);
+    return { p, fds, refused, heldThen, holdsThen, folderThen };
+  }
+
+  it("N-7: after a lock and an unlock since the destruction began, a first try that fails goes to an owner that does NOT end at once (nothing held, the folder still set aside under its name); the owner's next try overwrites and removes it by name", async () => {
+    retrySeams.delaysMs = [200, 60_000, 60_000, 60_000];
+    const lines: string[] = [];
+    const holds: string[] = [];
+    const { fds, refused, heldThen, holdsThen, folderThen } = await ownerAfterLockAndUnlock(lines, holds);
+    expect(holdsThen).toEqual([]);
+    expect(heldThen).toHaveLength(1);
+    expect(folderThen).toBe(true);
+    const aside = heldThen[0]!;
+    expect(dirname(refused()!)).toBe(aside);
+    await until(() => retrySeams.held().length === 0, 5_000);
+    expect(existsSync(aside)).toBe(false);
+    expect(holds).toEqual([]);
+    expect(fds.map(zeros)).toEqual([true, true, true]);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+    expect(lines).toEqual([]);
+    expect(entryCount()).toBe(0);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("N-7: the same, and the project is locked while that owner waits: the lock ends the owner (the set-aside name is gone and nothing plain is named when lockProject returns; the held descriptors read zeros after the settle)", async () => {
+    retrySeams.delaysMs = [60_000, 60_000, 60_000, 60_000];
+    const lines: string[] = [];
+    const holds: string[] = [];
+    const { p, fds, heldThen, holdsThen, folderThen } = await ownerAfterLockAndUnlock(lines, holds);
+    expect(holdsThen).toEqual([]);
+    expect(heldThen).toHaveLength(1);
+    expect(folderThen).toBe(true);
+    const aside = heldThen[0]!;
+    expect(retrySeams.held()).toEqual([aside]);
+    const locking = kit.repo.lockProject(p.id);
+    const goneAtLock = !existsSync(aside);
+    const plainAtLock = plainUnderTmpSync();
+    await locking;
+    expect(goneAtLock).toBe(true);
+    expect(plainAtLock).toEqual([]);
+    expect(holds).toEqual([aside]);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(fds.map(zeros)).toEqual([true, true, true]);
+    expect(retrySeams.held()).toEqual([]);
+    expect(activeTemp.has(basename(aside))).toBe(false);
+    expect(lines).toEqual([]);
     expect(unhandled).toEqual([]);
   });
 });
@@ -1453,6 +1581,288 @@ describe("FR-828 Part 0 (M-4): the bound of the lock's zeroing of a set-aside fo
     // A timer may fire a millisecond early.
     expect(fills[0]!).toBeGreaterThanOrEqual(t0 + B - 2);
     expect(zeros(fd)).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+});
+
+describe("FR-868 (M-1): shredPath's walks after the first begin with the folder's check", () => {
+  for (const kind of ["aside", "inPlace"] as const) {
+    it(`N-1 (S5L-2a, ${kind === "aside" ? "set aside" : "in place"}): a lock takes the folder between the rmdir that answered "not empty" and shredPath's second walk: the try resolves, nothing plain is named when lockProject returns, and the late file's held descriptor reads zeros after the settle`, async () => {
+      lockOverwriteSeams.log = () => {};
+      const p = await encryptedProject();
+      const lockStop = kit.repo.lockStopOf(p.id);
+      const { id, place, input } = await workFolder(["a.txt"]);
+      if (kind === "inPlace") hooks.renameFails = (from) => from === place;
+      const h = job(p.id, place, input, { leaveAtCut: true });
+      const d = destruction(p.id, id, endsFor(lockStop));
+      const mine = (q: string) => (kind === "inPlace" ? q === place : dirname(q) === tmpd && basename(q).startsWith(`worker-${id}-`));
+      // A late file written right before the first rmdir (so it answers "not empty"), then the lock right after it.
+      let lateFd: number | undefined;
+      let rmdirSeen = false;
+      hooks.rmdir = (q) => {
+        if (!mine(q) || rmdirSeen) return;
+        rmdirSeen = true;
+        writeFileSync(join(q, "late.txt"), MARK.repeat(20));
+        lateFd = readFd(join(q, "late.txt"));
+      };
+      let locking: Promise<void> | undefined;
+      let plainAtLock: string[] | undefined;
+      hooks.afterRemoval = (q) => {
+        if (!mine(q) || !rmdirSeen || locking) return;
+        locking = kit.repo.lockProject(p.id);
+        plainAtLock = plainUnderTmpSync();
+      };
+      const out = await endJobsOn(d, B).then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      await locking;
+      await endDestruction(d, out === "resolved", B);
+      expect(await within(h.shredded, 1_000)).not.toBe("late");
+      expect(locking).toBeDefined();
+      expect(out).toBe("resolved");
+      expect(plainAtLock).toEqual([]);
+      expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lateFd).toBeDefined();
+      expect(zeros(lateFd!)).toBe(true);
+      expect(retrySeams.held()).toEqual([]);
+      if (kind === "inPlace") {
+        expect(isEmptyFile(place)).toBe(true);
+        expect(heldTemp.has(basename(place))).toBe(true);
+      } else expect(setAsideNames(id)).toEqual([]);
+      expect(unhandled).toEqual([]);
+    });
+  }
+
+  it("N-1 (S5L-2b): another program removes the set-aside folder between the rmdir that answered \"not empty\" and shredPath's second walk (no lock): the try resolves and the owner holds nothing", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Plain");
+    const { id, place, input } = await workFolder(["a.txt"]);
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(undefined));
+    const mine = (q: string) => dirname(q) === tmpd && basename(q).startsWith(`worker-${id}-`);
+    let rmdirSeen = false;
+    hooks.rmdir = (q) => {
+      if (!mine(q) || rmdirSeen) return;
+      rmdirSeen = true;
+      writeFileSync(join(q, "late.txt"), "late");
+    };
+    let removed = false;
+    hooks.afterRemoval = (q) => {
+      if (!mine(q) || !rmdirSeen || removed) return;
+      removed = true;
+      rmSync(q, { recursive: true, force: true });
+    };
+    const out = await endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await endDestruction(d, out === "resolved", B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(removed).toBe(true);
+    expect(out).toBe("resolved");
+    expect(retrySeams.held()).toEqual([]);
+    expect(setAsideNames(id)).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("N-2 (S5L-1d, i): written into at the first rmdir, then the folder swapped for a link to another folder before shredPath's second walk reads its names: that folder is intact, the link is left, and shredPath rejects with NotTheCheckedFile", async () => {
+    for (const carryOn of [false, true]) {
+      const x = target(`n2i-${carryOn}`);
+      const f = join(tmpd, `worker-${randomUUID()}`);
+      mkdirSync(f);
+      writeFileSync(join(f, "a.txt"), MARK);
+      let rmdirs = 0;
+      hooks.rmdir = (q) => {
+        if (q === f && ++rmdirs === 1) writeFileSync(join(f, "late.txt"), MARK);
+      };
+      let swapped = false;
+      hooks.afterRemoval = (q) => {
+        if (q !== f || rmdirs !== 1 || swapped) return;
+        swapped = true;
+        swapFor(f, x, "link");
+      };
+      const out = await shredPath(f, undefined, { carryOn }).then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      hooks.rmdir = undefined;
+      hooks.afterRemoval = undefined;
+      expect(swapped).toBe(true);
+      expect(out).toBeInstanceOf(NotTheCheckedFile);
+      expect(intact(x)).toBe(true);
+      expect(isLink(f)).toBe(true);
+    }
+  });
+
+  it("N-2 (S5L-1d, ii): written into at the first rmdir with entries that bear another folder's names, then the folder swapped for a link to that folder right AFTER shredPath's second walk has read its names, before its first child: that folder is intact, the link is left, and shredPath rejects with NotTheCheckedFile", async () => {
+    for (const carryOn of [false, true]) {
+      const x = target(`n2ii-${carryOn}`);
+      const f = join(tmpd, `worker-${randomUUID()}`);
+      mkdirSync(f);
+      writeFileSync(join(f, "a.txt"), MARK);
+      let rmdirs = 0;
+      hooks.rmdir = (q) => {
+        if (q !== f || ++rmdirs !== 1) return;
+        mkdirSync(join(f, "keepdir"));
+        writeFileSync(join(f, "keep.txt"), MARK);
+        writeFileSync(join(f, "keepdir", "k.txt"), MARK);
+      };
+      let reads = 0;
+      hooks.readdir = (q) => void (q === f && reads++);
+      // The first `lstat` of the folder or of a child of it after the second walk's readdir has begun (that readdir has
+      // then read the names): the walk's check of the folder before its first child, or that child's own `lstat`.
+      let swapped = false;
+      hooks.lstat = (q) => {
+        if (swapped || reads !== 2 || (q !== f && dirname(q) !== f)) return;
+        swapped = true;
+        swapFor(f, x, "link");
+      };
+      const out = await shredPath(f, undefined, { carryOn }).then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      hooks.rmdir = undefined;
+      hooks.readdir = undefined;
+      hooks.lstat = undefined;
+      expect(swapped).toBe(true);
+      expect(intact(x)).toBe(true);
+      expect(out).toBeInstanceOf(NotTheCheckedFile);
+      expect(isLink(f)).toBe(true);
+    }
+  });
+});
+
+describe("FR-828 Part 0 (M-3): the conditions of the try's quiet end and of shredPath's last removal", () => {
+  it("S5L-7a: a SET-ASIDE folder taken by a lock right before the first try's last removal (its rmdir then answers ENOENT): the try resolves, and the held descriptor reads zeros after the settle", async () => {
+    lockOverwriteSeams.log = () => {};
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt"]);
+    const fd = readFd(join(place, "a.txt"));
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    let locking: Promise<void> | undefined;
+    hooks.rmdir = (q) => {
+      if (dirname(q) !== tmpd || !basename(q).startsWith(`worker-${id}-`) || locking) return;
+      locking = kit.repo.lockProject(p.id);
+    };
+    const out = await endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await locking;
+    await endDestruction(d, out === "resolved", B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(locking).toBeDefined();
+    expect(out).toBe("resolved");
+    expect(zeros(fd)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(setAsideNames(id)).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("S5L-7c: a folder IN PLACE swapped by another program for another folder while the first try (with an earlier failure) waits at its folder check; the lock finds another identity and takes nothing: the try does not end quietly (it rejects), and the other folder is untouched", async () => {
+    lockOverwriteSeams.log = () => {};
+    const holds: string[] = [];
+    lockOverwriteSeams.onHold = (q) => void holds.push(q);
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstOnce();
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    hooks.renameFails = (from) => from === place;
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const hold = holdFolderCheck(id, 3, place);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    const x = target("7c");
+    swapFor(place, x, "folder");
+    await kit.repo.lockProject(p.id);
+    hold.release();
+    const out = await ending;
+    await endDestruction(d, false, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(holds).toEqual([]);
+    expect(out).toBeInstanceOf(NotTheCheckedFile);
+    expect(intact(place)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("S5L-7d: a folder IN PLACE taken by a lock (with an earlier failure), then another program puts ANOTHER folder at the place before the try's next check: the folder walked is gone, so the try ends quietly; the other folder is untouched", async () => {
+    lockOverwriteSeams.log = () => {};
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstOnce();
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    hooks.renameFails = (from) => from === place;
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const hold = holdFolderCheck(id, 3, place);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    await kit.repo.lockProject(p.id);
+    expect(isEmptyFile(place)).toBe(true);
+    // The lock's empty file is there; another program replaces it with a folder of its own.
+    const x = target("7d");
+    rmSync(place, { force: true });
+    renameSync(x, place);
+    hold.release();
+    const out = await ending;
+    await endDestruction(d, out === "resolved", B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(out).toBe("resolved");
+    expect(intact(place)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("stillAt: an lstat error other than a missing name (EIO) when the try asks whether its folder in place is still there, after a lock took it: the folder is not known to be gone, so the try rejects (the failure goes to the owner) instead of ending quietly", async () => {
+    lockOverwriteSeams.log = () => {};
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstOnce();
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    hooks.renameFails = (from) => from === place;
+    const fds = ["a.txt", "b.txt"].map((f) => readFd(join(place, f)));
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const hold = holdFolderCheck(id, 3, place);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    await kit.repo.lockProject(p.id);
+    expect(isEmptyFile(place)).toBe(true);
+    // Only the `lstatSync` that destroy-jobs.ts's `stillAt` makes of the place, once.
+    let failedAt = 0;
+    hooks.lstatSync = (q) => {
+      if (failedAt > 0 || q !== place || !(new Error().stack ?? "").includes("stillAt")) return;
+      failedAt++;
+      throw Object.assign(new Error("EIO: i/o error, lstat"), { code: "EIO" });
+    };
+    hold.release();
+    const out = await ending;
+    hooks.lstatSync = undefined;
+    await endDestruction(d, out === "resolved", B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(failedAt).toBe(1);
+    expect(out).toBeInstanceOf(NotTheCheckedFile);
+    // The owner ended at once (the project is locked): the place is the empty file again, its name held.
+    expect(retrySeams.held()).toEqual([]);
+    expect(isEmptyFile(place)).toBe(true);
+    expect(heldTemp.has(basename(place))).toBe(true);
+    expect(fds.map(zeros)).toEqual([true, true]);
     expect(unhandled).toEqual([]);
   });
 });

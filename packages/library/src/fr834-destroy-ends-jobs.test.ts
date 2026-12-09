@@ -763,6 +763,54 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(unhandled).toEqual([]);
   });
 
+  it("10a-stale. a lock and an unlock after the destruction began and before its cut (the project's lock stop is then a new one); a job that started after the unlock is cut; a lock inside the worker's cancel takes its set-aside folder: no set-aside name is left when lockProject returns, and the held descriptors read zeros", async () => {
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    let dir: string | undefined;
+    let asideAtLock: string[] | undefined;
+    let held: number[] = [];
+    onTestFinished(() => held.forEach((fd) => closeSync(fd)));
+    const worker = await heldWorker(writeTranscript, "slow", {
+      onCancel: async () => {
+        await kit.repo.lockProject(p.id);
+        asideAtLock = readdirSync(tmpDir()).filter((n) => n.startsWith(`${dir}-`));
+      },
+    });
+    const { c } = client(worker);
+    let t: Awaited<ReturnType<typeof transcribe>> | undefined;
+    // The destruction's first read of a source (after `beginDestruction`, before its plan is covered): the project is
+    // locked and unlocked there, and the job starts after the unlock.
+    const getSource = kit.repo.getSource.bind(kit.repo);
+    let once = false;
+    vi.spyOn(kit.repo, "getSource").mockImplementation(async (projectId: string, id: string) => {
+      if (!once) {
+        once = true;
+        await kit.repo.lockProject(p.id);
+        await kit.repo.unlockProject(p.id, "correct horse battery staple");
+        t = await transcribe(c, p, sf);
+        await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+        dir = `worker-${t.id}`;
+        held = (await walkFiles(join(tmpDir(), dir))).map((rel) => openSync(join(tmpDir(), dir!, rel), "r"));
+      }
+      return getSource(projectId, id);
+    });
+    kit.clock.now = DAY;
+    const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
+    expect(once).toBe(true);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(await t!.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(asideAtLock).toEqual([]);
+    expect(await overwritesSettled(p.id, Date.now() + 10_000)).toEqual({ pending: 0 });
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.map(heldZeros)).toEqual(held.map(() => true));
+    expect(await plainInTmp()).toEqual([]);
+    worker.stop(worker.jobs[0]!);
+    await c.tailsEnded();
+    expect(await workEntries()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
   it("10b. a destruction while a lock is ending the same job (lock, unlock, destroy within the bound): one cancel in all, nothing unhandled, nothing readable, the name released once; the ended job never runs again", async () => {
     const p = await makeProject(kit, GOV(true), true);
     const sf = await rawSource(p);

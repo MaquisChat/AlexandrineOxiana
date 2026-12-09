@@ -277,7 +277,9 @@ async function shredAside(j: RunningJob): Promise<void> {
       // the take from an earlier failure. So when the folder is really gone from its place (the lock's removal worked),
       // the try ends quietly whatever the error was: the lock holds, or has counted in its log line, what was left. When
       // the folder is still at its place (the lock's removal failed), the error goes to the owner and is thrown, as any
-      // failure is. For a set-aside name nothing changes: an earlier failure is thrown, otherwise the try resolves.
+      // failure is. For a set-aside name nothing changes: an earlier failure is thrown, otherwise the try resolves (a
+      // missing name ends a walk quietly), except when the name goes in the moment between shredPath's check of the
+      // folder and its reading of the names: that ENOENT is thrown, and the owner then finds nothing there.
       if (taken && inPlace && !stillAt(aside, id)) return done();
       leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), projectId: j.ended?.projectId ?? j.projectId, ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
       if (!inPlace) finishJob();
@@ -358,7 +360,7 @@ function asideAtLock(j: RunningJob): void {
     const ends = j.ended?.ends;
     // FR-868 (M-1): no recursive removal of a held place's own path OUTSIDE a lock's synchronous step. This is that step:
     // nothing of this process runs between the identity check above, this removal and the empty file put back below,
-    // and a link another program puts at the path is removed as a link (tests T6 and T7).
+    // and a link another program puts at the path is removed as a link (tests T6 and T7, in place and set aside).
     holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
       root,
       projectId: j.ended?.projectId ?? j.projectId,
@@ -448,19 +450,22 @@ function sameId(now: FileId | undefined, id: FileId): boolean {
 }
 
 /**
- * The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). The owner keeps the
- * stop captured at the destruction's start: a stale, aborted one makes it end at once through `endAtLock`, which is safe.
+ * The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). The owner reads the
+ * project's CURRENT stop (`lockStopNow`; the stop captured at the destruction's start only when there is none): after a
+ * lock and an unlock since the start it tries again by name, as for a project that was never locked, and the next lock
+ * ends it; while the project is locked, or its lock is pending, it ends at once through `endAtLock` (N-7, pinned by its
+ * tests).
  */
 function leaveAside(e: LeftAside): void {
   // A folder in place is moved to a set-aside name at once if it can be now (a crash then leaves a name the sweep overwrites).
   if (e.inPlace) moveOut(e);
-  if (e.ends?.lockStop?.aborted) return endAtLock(e);
+  const stop = e.ends?.lockStopNow?.() ?? e.ends?.lockStop;
+  if (stop?.aborted) return endAtLock(e);
   if (e.ends?.closed()) {
     void endAtClose(e);
     return;
   }
   leftAside.set(e.path, e);
-  const stop = e.ends?.lockStop;
   if (stop) {
     const onLock = () => endAtLock(e);
     stop.addEventListener("abort", onLock, { once: true });
@@ -546,7 +551,8 @@ async function giveUp(e: LeftAside): Promise<void> {
  * Removes the folder if it is still the one set aside, waiting at most the bound (a drive gone does not hold anything up). Never throws.
  * FR-868 (M-1): what is inside, then the folder with `rmdir` (`removeHeldFolder`, given the identity checked here, which
  * it checks again before each step): a lock that lands during this removal of a folder left in place puts its empty
- * file there, and this removal leaves that file; a link put at the path is left, and nothing is read through it (test T5).
+ * file there, and this removal leaves that file; a link put at the path is left, and nothing is removed through it (at
+ * most its names are read; test T5).
  */
 async function removeBounded(e: LeftAside): Promise<void> {
   try {
@@ -580,7 +586,7 @@ function endAtLock(e: LeftAside): void {
       const path = e.path;
       // FR-868 (M-1): no recursive removal of a held place's own path OUTSIDE a lock's synchronous step. This is that
       // step: nothing of this process runs between the identity check above, this removal and the empty file `settle`
-      // puts back, and a link another program puts at the path is removed as a link (tests T6 and T7).
+      // puts back, and a link another program puts at the path is removed as a link (tests T6 and T7, in place and set aside).
       holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
         root: e.root,
         projectId: e.projectId,
