@@ -66,12 +66,13 @@ async function run() {
   report();
   switch (mode) {
     case "ok":
-      frame({ event: "accepted" });
+      // As the helper after S1's fix round: `accepted` names its own pid (the other modes send it without: both are taken).
+      frame({ event: "accepted", pid: process.pid });
       frame({ event: "progress", value: 0.5 });
       return frame({ event: "done", result: result() });
     case "hold":
     case "trapterm":
-      frame({ event: "accepted" });
+      frame({ event: "accepted", pid: process.pid });
       frame({ event: "progress", value: 0.1 });
       await hold();
       return frame({ event: "done", result: result() });

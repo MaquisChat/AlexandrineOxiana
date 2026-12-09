@@ -36,6 +36,7 @@ import {
 import { ProjectLockedError } from "./repo/errors.js";
 import { decryptBytes, encryptBytes } from "./repo/io.js";
 import { projectDataKey } from "./repo/repo.js";
+import { startMediaWorker } from "./media-worker.js";
 import { mediaWorkerSourceDir } from "./resources.js";
 import { destroyRaw } from "./retention.js";
 import { heldTemp } from "./tmp-registry.js";
@@ -175,6 +176,7 @@ describe("FR-828 point 4: the job process launcher", () => {
     expect(typeof p.pid).toBe("number");
     const got = await frames(p);
     expect(got.map((f) => (f as { event: string }).event)).toEqual(["accepted", "progress", "done"]);
+    expect(got[0]).toEqual({ event: "accepted" }); // sent with the helper's pid: taken as accepted (the value not used here)
     expect(await p.exited).toEqual({ code: 0, signal: null, startFailed: false });
     const r = report(p.pid!);
     expect(r.request).toEqual({ ...request(), parent: process.pid });
@@ -1058,3 +1060,67 @@ async function recording(p: Project): Promise<SourceFile> {
   const files = [{ path: await scratchFile(kit, "interview.mp3", `RAW interview audio bytes ${IN_MARK}`), role: "original" as const, handling: "copy" as const }];
   return addSource(kit, p, { type: "interview", title: "Interview one", identifiable: true, files });
 }
+
+/**
+ * A stand-in for the packaged program named by AO_WORKER_BIN: with `--one-job` the line-protocol stand-in ("ok"), else a
+ * long-lived worker answering HTTP that records every request (and whether its body names a transcription) in the
+ * control folder. Returns the program's path.
+ */
+async function recordingWorkerBin(dir: string): Promise<string> {
+  const worker = join(dir, "worker-standin.mjs");
+  await writeFile(
+    worker,
+    `import { createServer } from "node:http";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+const control = process.env.AO_FAKE_SPEECH_CONTROL;
+let started = false;
+process.stdin.on("data", () => {
+  if (started) return;
+  started = true;
+  const s = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      appendFileSync(join(control, "http-requests"), req.method + " " + req.url + (body.includes("audio.transcribe") ? " audio.transcribe" : "") + "\\n");
+      const ok = req.url === "/health";
+      res.writeHead(ok ? 200 : 500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(ok ? { versions: {} } : { error: { code: "INTERNAL", message: "no" } }));
+    });
+  });
+  s.listen(0, "127.0.0.1", () => process.stdout.write("AO_WORKER_READY port=" + s.address().port + "\\n"));
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+  );
+  const bin = join(dir, "ao-worker");
+  await writeFile(bin, `#!/bin/sh\nif [ "$1" = "--one-job" ]; then exec ${JSON.stringify(process.execPath)} ${JSON.stringify(STANDIN)} ok; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(worker)}\n`, { mode: 0o755 });
+  return bin;
+}
+
+describe("FR-828 point 4: the command line's worker gives the launcher", () => {
+  beforeEach(async () => {
+    kit = await makeKit("ao-fr828-cli-");
+    files = join(kit.lib.root, ".tmp", "test-files");
+    await mkdir(files, { recursive: true });
+  });
+  afterEach(async () => {
+    for (const c of cleanups.splice(0)) await c();
+    await kit.close();
+  });
+
+  it.runIf(process.platform !== "win32")("K22 (command line): startMediaWorker's client runs a transcription in its own process; the worker's HTTP gets none", async () => {
+    withEnv({ AO_WORKER_BIN: await recordingWorkerBin(scratch) });
+    const mw = await startMediaWorker({ repo: kit.repo });
+    cleanups.push(() => mw.stop());
+    const { p, input } = await plain();
+    const job = tjob(input, false);
+    const r = (await mw.client.submit(p.id, job)) as JobResult;
+    expect(r.files.map((f) => f.slice(f.lastIndexOf("/") + 1)).sort()).toEqual(["segments.json", "transcript.vtt"]);
+    const reports = readdirSync(control).filter((n) => n.startsWith("standin-"));
+    expect(reports).toHaveLength(1);
+    const http = existsSync(join(control, "http-requests")) ? readFileSync(join(control, "http-requests"), "utf8") : "";
+    expect(http).not.toContain("audio.transcribe");
+    await mw.client.close();
+  });
+});
