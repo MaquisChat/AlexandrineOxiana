@@ -1,0 +1,679 @@
+# Check B of rehearsal-b28-B.md (group B: cards T1, T2, T5)
+
+Read in full: the brief `rehearsal-b28-check-brief.md`; the rehearsal brief `rehearsal-b28-brief.md` (sections "What build 28 changes", C3 to C6, "Report"); the report `rehearsal-b28-B.md` (status line: "finished", all four scenarios written; nothing was missing); cards T1, T2 and T5 of `docs/review/test-build-27.md`, Part 2. Nothing was run but `ls`, `grep -F -c`, `wc` and one script of my own, `S/check-b28/check-B.py` (run with `python3 -I`; it pulls every double-quoted string out of each report line, splits it at "…", and looks it up by exact match in the evidence files named on that line, then with runs of white space made one space, then in every other `B-` evidence file; its raw output is `S/check-b28/check-B-out.txt`, and it wrote the quoted-string lines of Part 1 below). No product code was read. Screenshots looked at with the Read tool: B-C4x-b1-during-hold.png (the button "Re-transcribe" greyed, list on "medium"), B-C4x-c3-after-press.png (red line under "medium"), B-C4x-c4-after-answer.png (list on tiny, no red line, the empty band under the player), B-C4-05a-library-at-once.png ("Transcribing recordings 0/100" with a bar at the top right, the empty band), B-C6-a-report.png (the heading "Collections and tags created" once), B-C6-c2-1s-after-lock.png (the two-sentence lock line in red, "Scan" under it). Every evidence file the report names exists, with ONE exception: `B-C4-05b-transcript-during-run-band.png` (report line 80, written "B-C4-05b-transcript-during-run-band.txt, .png"); the picture that exists is `B-C4-05b-transcript-during-run.png`. In the `.txt` files the cells of a table row are separated by a TAB and some sentences are on separate lines, as the report warns: such strings are marked "checked with white space made one space". S = `/tmp/claude-0/-home-user-AlexandrineOxiana/ac3b5cb4-f467-5f83-9948-4e7d2e34f036/scratchpad`, evidence in `S/rehearsal-b28/`.
+
+## Part 1: the claims of the report, in report order
+
+### Part 1a: every double-quoted string (written by the script; L = line of the report)
+
+Strings that are card text, the report's own words, build 27's values or absence claims are marked so; the card texts are checked in Part 2.
+
+- L9 | "Speech model" | OK not in the file named on the line; in B-C4-04b-transcript-open.txt, B-C4-05b-transcript-during-run.txt, B-C4-08b-transcript-rerun.txt and 16 more B files
+- L9 | "Re-transcribe" | OK B-log.txt
+- L15 | "1 passed (34.9s)" | OK B-run-1.log
+- L15 | "C3" (a part of a quote broken at "…") | OK B-run-1.log
+- L15 | "A scanned book" | OK B-log.txt
+- L17 | "Choose a library" | OK B-C3-00-choose-library.txt
+- L17 | "Choose a library" | OK B-C3-00-choose-library.txt
+- L17 | "No libraries yet. Open a library folder, or create a new library below." | OK B-C3-00-choose-library.txt
+- L17 | "Library folder" | OK B-C3-00-choose-library.txt
+- L17 | "New library name" | OK B-C3-00-choose-library.txt
+- L17 | "Create a new library in that folder" | OK B-C3-00-choose-library.txt
+- L17 | "New project" | OK B-C3-01-dialog.txt
+- L17 | "Scan test" | OK B-C3-01-recovery.txt
+- L17 | "This project holds identifiable information about people" | OK B-C3-01-dialog.txt
+- L17 | "Encrypt this project" | OK B-C3-01-dialog.txt
+- L17 | "Encryption is optional for these rules." | OK B-C3-01-dialog.txt
+- L17 | "identifiable false, encrypt true disabled false" | OK B-log.txt
+- L17 | "Create project" | OK B-C3-01-dialog.txt
+- L17 | "Save the recovery code" | OK B-C3-01-recovery.txt
+- L17 | "Scan test is created and encrypted. This is its recovery code. This is the only time it is shown: the app does not keep a copy." | OK B-C3-01-recovery.txt
+- L17 | "I have saved the recovery code" | OK B-C3-01-recovery.txt
+- L17 | "Done" | OK B-C3-01-recovery.txt
+- L19 | "Import" | OK B-C3-03-source-step.txt
+- L19 | "Bulk import" | OK B-C3-03-source-step.txt
+- L19 | "Import from" | OK B-C3-03-source-step.txt
+- L19 | "Folder" | OK B-C3-03-source-step.txt
+- L19 | "A folder and its subfolders, including ZIP archives inside it." | OK B-C3-03-source-step.txt
+- L19 | "Folder path" | OK B-C3-03-source-step.txt
+- L19 | "Scan" | OK B-C3-03-source-step.txt
+- L19 | "Scan results" | OK B-C3-03-scan.txt
+- L19 | "Nothing has been imported or changed yet. Scanned: /tmp/ao-e2e-" (a part of a quote broken at "…") | OK B-C3-03-scan.txt
+- L19 | "/scan-folder" (a part of a quote broken at "…") | OK B-C3-03-scan.txt
+- L19 | "Items 1" | OK B-C3-03-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Likely duplicates 0" | OK B-C3-03-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Already imported 0" | OK B-C3-03-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Unreadable 0" | OK B-C3-03-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Size of the new files 17 KB · pdf: 1" | OK B-C3-03-scan.txt
+- L19 | "Scan" | OK B-C3-03-source-step.txt
+- L19 | "Next" | OK B-C3-03-scan.txt
+- L19 | "Review" | OK B-C3-03-source-step.txt
+- L19 | "Next" | OK B-C3-03-scan.txt
+- L19 | "Next" | OK B-C3-03-scan.txt
+- L19 | "Options" | OK B-C3-03-source-step.txt
+- L19 | "OCR scanned PDFs" | OK B-log.txt
+- L19 | "OCR scanned PDFs checked true" | OK B-log.txt
+- L19 | "Link in place" | OK B-C3-03-options.txt
+- L19 | "Not available: this project keeps its files encrypted, so they are always copied." | OK B-C3-03-options.txt
+- L19 | "Start import" | OK B-C3-03-options.txt
+- L19 | "Report and undo" | OK B-C3-03-source-step.txt
+- L19 | "Import 1. The import finished." | OK B-C3-03-report.txt
+- L19 | "Created 0" | OK B-C3-03-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Waiting for review 1" | OK B-C3-03-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Files copied into the library 1" | OK B-C3-03-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Files left as links 0" | OK B-C3-03-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L19 | "Open the review queue (1 item)" | OK B-C3-03-report.txt
+- L19 | "%PDF-1.7" | OK B-log.txt
+- L20 | "Back to library" | OK not in the file named on the line; in B-C3-03-options.txt, B-C3-03-report.txt, B-C3-03-review.txt and 48 more B files
+- L20 | "A scanned book" | OK B-C3-04-source.txt
+- L20 | "Viewing copies and text recognition" | OK B-C3-04-source.txt
+- L20 | "Text recognition of 2026-12-08 Unknown - A scanned book.pdf.enc has not run yet. It runs in the background; if the media helper is not running, it waits until it is running." | OK B-C3-04-source.txt
+- L20 | "Files" | OK B-C3-04-source.txt
+- L20 | "2026-12-08 Unknown - A scanned book.pdf.enc pdf · 17 KB · encrypted" | OK B-C3-04-source.txt
+- L21 | "Lock project" | OK B-log.txt
+- L21 | "Scan test is locked" | OK B-C3-05-locked.txt
+- L21 | "This project is encrypted. Enter its passphrase, or the recovery code you saved when it was created, to open it on this computer." | OK B-C3-05-locked.txt
+- L21 | "Passphrase or recovery code" | OK B-C3-05-locked.txt
+- L21 | "Unlock" | OK B-C3-05-locked.txt
+- L21 | "Locked" | OK B-C3-05-locked.txt
+- L21 | "Scan test" | OK B-C3-05-locked.txt
+- L23 | "Unlock" | OK not in the file named on the line; in B-C3-05-locked.txt, B-C4-05d-locked.txt, B-C4-05f-locked-5s.txt
+- L23 | "has not run yet" | OK B-C3-07b-first-click.txt
+- L23 | "Close" | OK B-C3-07b-first-click.txt
+- L23 | "has not run yet" | OK B-C3-07b-first-click.txt
+- L23 | "Viewing copies and text recognition" | OK B-C3-07b-first-click.txt
+- L23 | "Files" | OK B-C3-07b-first-click.txt
+- L23 | "2026-12-08 Unknown - A scanned book - ocr-text - ocrmypdf - modified 2026-12-08 2343.txt.enc ocr-text · 99 bytes · encrypted" | OK B-C3-07c-click-again-3.txt
+- L23 | "Close" | OK B-C3-07b-first-click.txt
+- L28 | "Scan" | OK not in the file named on the line; in B-C3-01-created.txt, B-C3-01-recovery.txt, B-C3-03-options.txt
+- L28 | "Next" | OK not in the file named on the line; in B-C3-03-review.txt, B-C3-03-scan.txt, B-C6-a-scan.txt
+- L38 | "1 passed (19.7s)" | OK B-run-3.log
+- L38 | "1 passed (20.7s)" | OK B-run-2.log
+- L38 | "C4 start" | OK B-log.txt
+- L38 | "tiny" | OK B-log.txt
+- L38 | "tiny" | OK B-log.txt
+- L38 | "Re-transcribe" | OK B-log.txt
+- L40 | "Choose a library" | OK B-C4-00-choose-library.txt
+- L40 | "New project" | OK B-C4-01-dialog.txt
+- L40 | "Lock test" | OK B-C4-01-recovery.txt
+- L40 | "This project holds identifiable information about people" | OK B-C4-01-dialog.txt
+- L40 | "Encrypt this project" | OK B-C4-01-dialog.txt
+- L40 | "identifiable true, encrypt true disabled true" | OK B-log.txt
+- L40 | "Encryption is required. The project holds identifiable information, so its list of pseudonyms must be kept encrypted." | OK B-C4-01-dialog.txt
+- L40 | "Create project" | OK B-C4-01-dialog.txt
+- L40 | "Save the recovery code" | OK B-C4-01-recovery.txt
+- L40 | "Done" | OK B-C4-01-recovery.txt
+- L42 | "Drop PDFs, EPUBs, images, audio or video here to attach them." | OK B-C4-02a-drop-without-step2.txt
+- L42 | "interview-kumasi.m4a — Not added: Record a legal basis for identifiable data before storing it" | OK B-C4-02a-drop-without-step2.txt
+- L42 | "0 sources" | OK B-C4-02a-drop-without-step2.txt
+- L43 | "Import" | OK B-C4-02b-source-step.txt
+- L43 | "Bulk import" | OK B-C4-02b-source-step.txt
+- L43 | "Import from" | OK B-C4-02b-source-step.txt
+- L43 | "Folder" | OK B-C4-02b-source-step.txt
+- L43 | "Folder path" | OK B-C4-02b-source-step.txt
+- L43 | "Scan" | OK B-C4-02b-source-step.txt
+- L43 | "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" | OK B-C4-02b-import-scan-without-step2.txt
+- L43 | "The project's rules do not allow this." | OK an absence claim: 0 in B-C4-02b-import-scan-without-step2.txt
+- L44 | "Governance and records" | OK not in the file named on the line; in B-C3-01-created.txt, B-C3-05-locked.txt, B-C4-01-created.txt and 22 more B files
+- L44 | "Every identifiable source records its legal basis" | OK B-C4-02-saved.txt
+- L44 | "Record a reason" | OK B-C4-02-reason-dialog.txt
+- L44 | "Setting consent.requireLegalBasis to false loosens the project's rules, so it needs a reason." | OK B-C4-02-reason-dialog.txt
+- L44 | "Reason" | OK B-C4-02-reason-dialog.txt
+- L44 | "Approved by" | OK B-C4-02-reason-dialog.txt
+- L44 | "Record reason" | OK B-C4-02-reason-dialog.txt
+- L44 | "Cancel" | OK B-C4-02-reason-dialog.txt
+- L44 | "Record reason" | OK B-C4-02-reason-dialog.txt
+- L44 | "Save changes" | OK B-C4-02-saved.txt
+- L44 | "Saved." | OK B-C4-02-saved.txt
+- L44 | "Back to library" | OK B-C4-02-saved.txt
+- L45 | "interview-kumasi.m4a — Stored; it needs review: Some details could not be confirmed, so the source is in the review queue." | OK B-C4-03-dropped.txt
+- L46 | "interview-kumasi" | OK B-C4-04a-source.txt
+- L46 | "Play the recording and transcribe it" | OK B-C4-04a-source.txt
+- L46 | "Files" | OK B-C4-04a-source.txt
+- L46 | "2026-12-08 Unknown - interview-kumasi.m4a.enc audio · 65 KB · encrypted" | OK B-C4-04a-source.txt
+- L46 | "Transcript: interview-kumasi" | OK B-C4-04b-transcript-open.txt
+- L46 | "tiny (quickest, least accurate)" | OK B-C4-04b-transcript-open.txt
+- L46 | "small (fast) (not installed)" | OK B-C4-04b-transcript-open.txt
+- L46 | "medium (not installed)" | OK B-C4-04b-transcript-open.txt
+- L46 | "large-v3 (most accurate, slowest) (not installed)" | OK B-C4-04b-transcript-open.txt
+- L46 | "Re-transcribe" | OK B-C4-04b-transcript-open.txt
+- L46 | "is not installed on this computer." (a part of a quote broken at "…") | OK an absence claim: 0 in B-C4-04b-transcript-open.txt (the words are in B-C4x-d5-small-after-answer.txt)
+- L46 | "Re-transcribe" | OK B-C4-04b-transcript-open.txt
+- L46 | "Transcribing with the tiny model. This can take several minutes. You can leave this screen: the transcription goes on, and the new version will appear under Version. Re-transcribe is off for this source until it finishes." | OK B-C4-05b-transcript-during-run.txt
+- L46 | "Stop transcribing" | OK B-C4-05b-transcript-during-run.txt
+- L48 | "Back to library" | OK B-log.txt
+- L48 | "Re-transcribe" | OK B-log.txt
+- L48 | "Transcribing recordings 0/100" | OK B-log.txt
+- L48 | "walk1" | OK B-log.txt
+- L49 | "Back to library" | OK B-log.txt
+- L49 | "Re-transcribe" | OK B-log.txt
+- L49 | "Transcribing recordings 5/100" | OK B-log.txt
+- L49 | "walk2" | OK B-log.txt
+- L50 | "Lock project" | OK B-C4-05e-after-lock-samples.txt
+- L50 | "Transcribing recordings 5/100" | OK B-C4-05e-after-lock-samples.txt
+- L50 | "Lock test is locked" | OK B-C4-05d-locked.txt
+- L50 | "Lock test is locked" | OK B-C4-05d-locked.txt
+- L50 | "This project is encrypted. Enter its passphrase, or the recovery code you saved when it was created, to open it on this computer." | OK B-C4-05d-locked.txt
+- L50 | "Passphrase or recovery code" | OK B-C4-05d-locked.txt
+- L50 | "Unlock" | OK B-C4-05d-locked.txt
+- L50 | "Locked" | OK B-C4-05d-locked.txt
+- L50 | "Lock test" | OK B-C4-05d-locked.txt
+- L51 | "Lock project" | OK B-log.txt
+- L51 | "held speech while locked: 0" | OK B-log.txt
+- L52 | "Unlock" | OK B-log.txt
+- L52 | "Transcribing recordings 0/100" | OK B-log.txt
+- L52 | "5/100" | OK B-log.txt
+- L53 | "Play the recording and transcribe it" | OK B-C4-08a-source.txt
+- L53 | "tiny (quickest, least accurate)" | OK B-C4-08b-transcript-rerun.txt
+- L53 | "Re-transcribe" | OK B-C4-08b-transcript-rerun.txt
+- L53 | "Transcribing with the tiny model." (a part of a quote broken at "…") | OK B-C4-08b-transcript-rerun.txt
+- L53 | "Stop transcribing" | OK B-C4-08b-transcript-rerun.txt
+- L53 | "The new transcript is ready (1 segment is flagged for review). It is shown below." | OK B-C4-08c-done.txt
+- L53 | "Welcome to the market in Kumasi." | OK B-C4-08c-done.txt
+- L53 | "The traders open their stalls before sunrise." | OK B-C4-08c-done.txt
+- L53 | "⚑ Flagged for review: Low confidence" | OK B-C4-08c-done.txt
+- L53 | "Prices are agreed by talking, never written down." | OK B-C4-08c-done.txt
+- L53 | "Version" | OK B-C4-08b-transcript-rerun.txt
+- L53 | "Speech recognition (faster-whisper, model tiny), 12/8/2026, 11:45:55 PM — 1 segment flagged" | OK B-C4-08c-done.txt
+- L53 | "tiny (quickest, least accurate)" | OK B-C4-08b-transcript-rerun.txt
+- L55 | "Re-transcribe" | OK B-C4-08c-done.txt
+- L55 | "AOENC1" | OK B-C4-06x-run-seen-in-tmp.txt
+- L55 | "[" | OK B-C4x-plain-run-seen-in-tmp.txt
+- L55 | "WEBVTT" | OK B-C4x-plain-run-seen-in-tmp.txt
+- L55 | "Speech recognition (faster-whisper, model tiny), 12/8/2026, 11:47:18 PM — 1 segment flagged" | OK B-C4x-plain-done.txt
+- L57 | "Lock test is locked" | OK B-C4-09-restart-locked.txt
+- L59 | "tiny" | OK not in the file named on the line; in B-C4-04b-transcript-open-state.txt, B-C4-04b-transcript-open.txt, B-C4-05b-transcript-during-run.txt and 34 more B files
+- L61 | "1 passed (1.2m)" | OK B-run-4.log
+- L61 | "C4x" (a part of a quote broken at "…") | OK B-log.txt
+- L61 | "Speech test" | OK B-C4x-00-dropped.txt
+- L61 | "Back to library" | OK B-log.txt
+- L61 | "Play the recording and transcribe it" | OK not in the file named on the line; in B-C4-04a-source.txt, B-C4-08a-source.txt (+1)
+- L64 | "Speech model" | OK B-C4x-b1-during-hold.txt
+- L64 | "medium" | OK B-C4x-b1-during-hold.txt
+- L64 | "tiny (quickest, least accurate)" | OK B-C4x-b1-during-hold.txt
+- L64 | "small (fast)" | OK B-C4x-b1-during-hold.txt
+- L64 | "medium" | OK B-C4x-b1-during-hold.txt
+- L64 | "large-v3 (most accurate, slowest)" | OK B-C4x-b1-during-hold.txt
+- L64 | "(not installed)" | OK B-log.txt
+- L64 | "Re-transcribe" | OK B-C4x-b1-during-hold.txt
+- L64 | "POST transcribe after the click during the hold: 0; held speech 0" | OK B-log.txt
+- L64 | "tiny (quickest, least accurate)" | OK B-C4x-b1-during-hold.txt
+- L64 | "(not installed)" | OK B-log.txt
+- L64 | "Re-transcribe" | OK B-C4x-b1-during-hold.txt
+- L65 | "medium" | OK B-C4x-c1-at-3s-state.txt
+- L65 | "Re-transcribe" | OK B-C4x-c1-at-3s-state.txt
+- L65 | "Re-transcribe" | OK B-C4x-c1-at-3s-state.txt
+- L65 | "medium" | OK B-C4x-c1-at-3s-state.txt
+- L65 | "The speech model “medium” is not installed on this computer, so nothing was transcribed with it. Install it from the Optional tools screen." | OK B-C4x-c3-after-press.txt
+- L65 | "medium" | OK B-C4x-c1-at-3s-state.txt
+- L65 | "tiny (quickest, least accurate)" | OK B-C4x-c1-at-3s-state.txt
+- L65 | "Re-transcribe" | OK B-C4x-c1-at-3s-state.txt
+- L66 | "Re-transcribe" | OK B-C4x-d1-refused.txt
+- L66 | "medium" | OK B-C4x-d1-refused.txt
+- L66 | "small (fast)" | OK B-C4x-d1-refused.txt
+- L66 | "medium" | OK B-C4x-d1-refused.txt
+- L66 | "tiny (quickest, least accurate)" | OK B-C4x-d1-refused.txt
+- L66 | "small (fast) (not installed)" | OK B-C4x-d4-after-answer.txt
+- L66 | "Re-transcribe" | OK B-C4x-d1-refused.txt
+- L66 | "The speech model “small” is not installed on this computer. Install it from the Optional tools screen." | OK B-C4x-d5-small-after-answer.txt
+- L67 | "The new transcript is ready (1 segment is flagged for review). It is shown below." | OK B-C4x-plain-done.txt
+- L69 | "known small fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L69 | "Re-transcribe" | OK not in the file named on the line; in B-C4-04b-transcript-open-state.txt, B-C4-04b-transcript-open.txt, B-C4-05b-transcript-during-run.txt and 33 more B files
+- L69 | "medium" | OK not in the file named on the line; in B-C4-04b-transcript-open-state.txt, B-C4-04b-transcript-open.txt, B-C4-05b-transcript-during-run.txt and 35 more B files
+- L76 | "Transcribing recordings 0/100" | OK B-C4-05a-library-during-run-band.txt
+- L77 | "Lock project" | OK not in the file named on the line; in B-C3-01-created.txt, B-C4-01-created.txt, B-C4-02a-after-refused-drop-band.txt and 16 more B files
+- L78 | "Lock test is locked" | OK B-C4-09-restart-locked-band.txt
+- L80 | "Version" | OK B-C4-05b-transcript-during-run-band.txt
+- L80 | "Version" | OK B-C4-05b-transcript-during-run-band.txt
+- L83 | "Scan" | OK not in the file named on the line; in B-C3-01-created.txt, B-C3-01-recovery.txt, B-C3-03-options.txt
+- L83 | "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" | OK not in the file named on the line; in B-C4-02b-import-scan-without-step2.txt, B-C5-03c-no-basis-capturing.txt, B-C5-03c-no-basis-done.txt
+- L83 | "The project's rules do not allow this." | OK an absence claim: 0 in B-C4-02b-import-scan-without-step2.txt
+- L84 | "Re-transcribe" | OK not in the file named on the line; in B-C4-04b-transcript-open-state.txt, B-C4-04b-transcript-open.txt, B-C4-05b-transcript-during-run.txt and 33 more B files
+- L85 | "Transcribing recordings" | OK not in the file named on the line; in B-C4-05a-library-at-once.txt, B-C4-05a-library-during-run-band.txt, B-C4-05c-library-later.txt
+- L85 | "0/100" | OK not in the file named on the line; in B-C4-05a-library-at-once.txt, B-C4-05a-library-during-run-band.txt, B-C4-07a-unlocked.txt
+- L85 | "5/100" | OK not in the file named on the line; in B-C4-05c-library-later.txt, B-C4-05e-after-lock-samples.txt, B-log.txt
+- L85 | "Lock project" | OK not in the file named on the line; in B-C3-01-created.txt, B-C4-01-created.txt, B-C4-02a-after-refused-drop-band.txt and 16 more B files
+- L85 | "0/100" | OK not in the file named on the line; in B-C4-05a-library-at-once.txt, B-C4-05a-library-during-run-band.txt, B-C4-07a-unlocked.txt
+- L85 | "5/100" | OK not in the file named on the line; in B-C4-05c-library-later.txt, B-C4-05e-after-lock-samples.txt, B-log.txt
+- L87 | "65 KB" | OK not in the file named on the line; in B-C4-04a-source.txt, B-C4-08a-source.txt
+- L87 | "70 KB" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L95 | "1 passed (34.6s)" | OK B-run-5.log
+- L95 | "C5" (a part of a quote broken at "…") | OK B-run-5.log
+- L95 | "C5f" (a part of a quote broken at "…") | OK B-log.txt
+- L95 | "toolbar button" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L99 | "New project" | OK B-C5-01-dialog.txt
+- L99 | "Web test" | OK B-log.txt
+- L99 | "Encrypt this project" | OK B-C5-01-dialog.txt
+- L99 | "Create project" | OK B-C5-01-dialog.txt
+- L99 | "Save the recovery code" | OK B-C5-01-recovery.txt
+- L99 | "Done" | OK B-C5-01-recovery.txt
+- L100 | "Browser extension" | OK B-C5-02a-before-code.txt
+- L100 | "Choose “Show a pairing code” below. A 6-digit code appears here." | OK B-C5-02a-before-code.txt
+- L100 | "Port 41391" | OK B-C5-02a-before-code.txt
+- L100 | "Show a pairing code" | OK B-C5-02a-before-code.txt
+- L100 | "A pairing code is showing. It is valid for 5 minutes." | OK B-C5-02b-code-shown.txt
+- L100 | "Pairing code" | OK B-C5-02a-before-code.txt
+- L100 | "210834" | OK B-C5-02b-code-shown.txt
+- L100 | "Valid for 5:00" | OK B-C5-02b-code-shown.txt
+- L100 | "Show a new code" | OK B-C5-02b-code-shown.txt
+- L100 | "Pair with the desktop app" | OK B-C5-02a-before-code.txt
+- L100 | "In Alexandrine Oxiana, with your library open, choose “Browser extension” at the top of the window, then “Show a pairing code”. It shows a port number and a 6-digit code." | OK B-C5-02c-popup-before-pair.txt
+- L100 | "Port" | OK B-C5-02a-before-code.txt
+- L100 | "Pairing code" | OK B-C5-02a-before-code.txt
+- L100 | "Pair" | OK B-C5-02a-before-code.txt
+- L100 | "Pair" | OK B-C5-02a-before-code.txt
+- L100 | "Paired with the desktop app (port 41391). Unpair" | OK B-C5-02d-popup-paired.txt
+- L100 | "No project allows browser capture. Allow it in a project's rules in the desktop app." | OK B-C5-02d-popup-paired.txt
+- L100 | "Pairing done. Choose a project below." | OK B-C5-02d-popup-paired.txt
+- L101 | "Back to library" | OK B-C5-03a-browser-saved.txt
+- L101 | "Governance and records" | OK not in the file named on the line; in B-C3-01-created.txt, B-C3-05-locked.txt, B-C4-01-created.txt and 22 more B files
+- L101 | "Capture methods" | OK B-C5-03a-browser-saved.txt
+- L101 | "Browser capture: pages and posts saved with the browser extension" | OK B-C5-03a-browser-dialog.txt
+- L101 | "Record a reason" | OK B-C5-03a-browser-dialog.txt
+- L101 | "Allowing “Browser capture: pages and posts saved with the browser extension” loosens the project's rules, so it needs a reason." | OK B-C5-03a-browser-dialog.txt
+- L101 | "Record reason" | OK B-C5-03a-browser-dialog.txt
+- L101 | "Save changes" | OK B-C5-03a-browser-saved.txt
+- L101 | "Saved." | OK B-C5-03a-browser-saved.txt
+- L101 | "Downloader: videos and posts saved from their links on the Capture screen" | OK B-C5-03a-browser-saved.txt
+- L101 | "Allowing “Downloader: videos and posts saved from their links on the Capture screen” loosens the project's rules, so it needs a reason." | OK B-C5-03b-downloader-dialog.txt
+- L101 | "Saved." | OK B-C5-03a-browser-saved.txt
+- L101 | "What a capture from the web also needs before it will run:" | OK B-C5-03a-browser-saved.txt
+- L101 | "A legal basis, because this project holds identifiable data and its rules require one." (a part of a quote broken at "…") | OK B-C5-03a-browser-saved.txt
+- L102 | "Project" | OK B-C5-03c-no-basis-popup.txt
+- L102 | "Web test" | OK B-C5-03c-no-basis-popup.txt
+- L102 | "Also download media with the downloader" | OK B-C5-03c-no-basis-popup.txt
+- L102 | "Capture this page" | OK B-C5-03c-no-basis-popup.txt
+- L102 | "Capture this page" | OK B-C5-03c-no-basis-popup.txt
+- L102 | "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" | OK B-C5-03c-no-basis-done.txt
+- L103 | "Public task, GDPR Art. 6(1)(e)" | OK B-C5-03d-basis-dialog.txt
+- L103 | "Default legal basis for captures from the web (recorded with each capture that gives none)" | OK B-C5-03d-saved.txt
+- L103 | "Setting the default legal basis for captures from the web to “Public task, GDPR Art. 6(1)(e)” loosens the project's rules, so it needs a reason." | OK B-C5-03d-basis-dialog.txt
+- L103 | "Record reason" | OK B-C5-03d-basis-dialog.txt
+- L103 | "Save changes" | OK B-C5-03d-saved.txt
+- L103 | "Saved." | OK B-C5-03d-saved.txt
+- L103 | "Nothing else under these rules." | OK B-C5-03d-saved.txt
+- L104 | "Project" | OK B-C5-04v-popup.txt
+- L104 | "Web test" | OK B-C5-04v-popup-state.txt
+- L104 | "Also download media with the downloader" | OK B-C5-04v-popup-state.txt
+- L104 | "project" | OK B-C5-04v-popup-state.txt
+- L104 | "Web test" | OK B-C5-04v-popup-state.txt
+- L104 | "Also download media with the downloader: ticked" | OK B-C5-04v-popup-state.txt
+- L104 | "Capture this page" | OK B-C5-04v-popup.txt
+- L104 | "Capturing" (a part of a quote broken at "…") | OK B-C5-04v-capturing.txt
+- L104 | "keep this tab in front until it finishes." (a part of a quote broken at "…") | OK B-C5-04v-capturing.txt
+- L105 | "AOENC1" | OK B-C5-04v-3s-held-tmp.txt
+- L105 | "Capturing" (a part of a quote broken at "…") | OK B-C5-04v-still-capturing.txt
+- L105 | "keep this tab in front until it finishes." (a part of a quote broken at "…") | OK B-C5-04v-still-capturing.txt
+- L106 | "Captured: added to the downloaded source." | OK B-C5-04v-done.txt
+- L106 | "....ftyp" | OK B-C5-04v-seen-in-tmp.txt (starts "\u0000\u0000\u0000\u0018ftyp": four bytes written as dots)
+- L107 | "Capturing" (a part of a quote broken at "…") | OK B-C5-04p-capturing.txt
+- L107 | "keep this tab in front until it finishes." (a part of a quote broken at "…") | OK B-C5-04p-capturing.txt
+- L107 | "AOENC1" | OK B-C5-04p-3s-held-tmp.txt
+- L107 | "Captured: saved to your library." | OK B-C5-04p-done.txt
+- L108 | "2 sources" | OK B-C5-06c-library.txt
+- L108 | "Market day in Kumasi: a walk through the stalls" | OK B-C5-06c-library.txt
+- L108 | "Needs review" | OK B-C5-06c-library.txt
+- L108 | "Ama Test Channel" | OK B-C5-06c-library.txt
+- L108 | "2020" | OK B-C5-06c-library.txt
+- L108 | "Video" | OK B-C5-06c-library.txt
+- L108 | "Morning light over the estuary. Notes on tide levels to follow. #fieldwork #tides" | OK B-C5-06c-library.txt
+- L108 | "Fieldnotes Example" | OK B-C5-06c-library.txt
+- L108 | "2026" | OK B-C5-06c-library.txt
+- L108 | "Social post" | OK B-C5-06c-library.txt
+- L108 | "Files" | OK B-C5-06e-source-1.txt
+- L108 | "2020-11-09 P-001 - Market day in Kumasi.mp4.enc video · 41 bytes · encrypted" | OK B-C5-06e-source-1.txt
+- L108 | ".webp.enc thumbnail · 26 bytes · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-1.txt
+- L108 | ".json.enc platform-metadata · 1 KB · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-1.txt
+- L108 | "- platform-captions - en - platform - modified 2026-12-08 2349.vtt.enc platform-captions · 55 bytes · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-1.txt
+- L108 | "- page screenshot 2026-12-08 UTC.png.enc screenshot · 36 KB · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-1.txt
+- L108 | "- page snapshot 2026-12-08 UTC.html.enc html-snapshot · 2 KB · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-1.txt
+- L108 | "Conflict" | OK B-C5-06e-source-1.txt
+- L108 | ".png.enc screenshot · 310 KB · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-2.txt
+- L108 | ".html.enc html-snapshot · 2 KB · encrypted" (a part of a quote broken at "…") | OK B-C5-06e-source-1.txt
+- L110 | "known small fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L112 | "New project" | OK B-C5f-01-dialog.txt
+- L112 | "Web test two" | OK B-C5f-01-recovery.txt
+- L112 | "Governance and records" | OK not in the file named on the line; in B-C3-01-created.txt, B-C3-05-locked.txt, B-C4-01-created.txt and 22 more B files
+- L112 | "Browser capture:" (a part of a quote broken at "…") | OK B-C5f-02a-browser-saved.txt
+- L112 | "Downloader:" (a part of a quote broken at "…") | OK B-C5f-02a-browser-saved.txt
+- L112 | "Saved." | OK B-C5f-02a-browser-saved.txt
+- L113 | "Web test" | OK B-C5f-03-extension-popup-state.txt
+- L113 | "Web test two" | OK B-C5f-03-extension-popup-state.txt
+- L113 | "Web test two" | OK B-C5f-03-extension-popup-state.txt
+- L113 | "Capture this page" | OK B-C5f-03-extension-done.txt
+- L113 | "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" | OK B-C5f-03-extension-done.txt
+- L114 | "Capture from the web" | OK not in the file named on the line; in B-C3-01-created.txt, B-C4-01-created.txt, B-C4-02a-after-refused-drop-band.txt and 16 more B files
+- L114 | "Web test two" | OK B-C5f-04a-capture-screen.txt
+- L114 | "Links, one per line" | OK B-C5f-04a-capture-screen.txt
+- L114 | "YouTube — video" | OK B-C5f-04a-capture-screen.txt
+- L114 | "Capture links" | OK B-C5f-04a-capture-screen.txt
+- L114 | "Legal basis" | OK B-C5f-04a-capture-screen.txt
+- L114 | "Legal basis" | OK B-C5f-04a-capture-screen.txt
+- L114 | "Enter the legal basis for this capture. This project's rules need one for social-media data that can identify people, and they give no default." | OK B-C5f-04b-after-capture-links.txt
+- L114 | "(nothing)" | OK B-C5f-04-seen-in-tmp.txt
+- L116 | "If you leave out the legal basis in step 3, the extension says “This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)”." | card text (proposed); its quoted part is OK in B-C5-03c-no-basis-done.txt and B-C5f-03-extension-done.txt; checked in Part 2
+- L116 | "known small fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L119 | "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" | OK not in the file named on the line; in B-C4-02b-import-scan-without-step2.txt, B-C5-03c-no-basis-capturing.txt, B-C5-03c-no-basis-done.txt
+- L119 | "This project's rules do not allow that." | OK not in the file named on the line; in B-C4-02b-import-scan-without-step2.txt, B-C5-03c-no-basis-capturing.txt, B-C5-03c-no-basis-done.txt
+- L120 | "AOENC1" | OK B-C5-04v-seen-in-tmp.txt
+- L121 | "Captured: added to the downloaded source." | OK not in the file named on the line; in B-C5-04v-done.txt, B-log.txt
+- L121 | "Captured: saved to your library." | OK not in the file named on the line; in B-C5-04p-done.txt, B-log.txt
+- L121 | "Files" | OK not in the file named on the line; in B-C3-03-options.txt, B-C3-03-report.txt, B-C3-04-source.txt and 37 more B files
+- L129 | "1 passed (51.4s)" | OK B-run-7.log
+- L129 | "C6 start" | OK B-log.txt
+- L129 | "PDF" | OK B-log.txt
+- L129 | "Items 1" | PROBLEM: run 6 left no evidence of these words (B-run-6.log holds only "1 passed (51.8s)"; run 6's .txt files were overwritten; the only "Items 1" is in B-C3-03-scan.txt, scenario C3)
+- L129 | "Unreadable 1" | PROBLEM: run 6 left no evidence of these words (B-run-6.log holds only "1 passed (51.8s)"; run 6's .txt files were overwritten; the only "Items 1" is in B-C3-03-scan.txt, scenario C3)
+- L129 | "Files test" | OK B-C6-00-recovery.txt
+- L129 | "Encrypt this project" | OK B-C6-00-dialog.txt
+- L129 | "Encryption is optional for these rules." | OK B-C6-00-dialog.txt
+- L129 | "identifiable false, encrypt true disabled false" | OK B-log.txt
+- L131 | "Archive paper one" | OK B-C6-00-folder.txt
+- L131 | "Archive paper two" | OK not in the file named on the line; in B-C6-a-seen-in-tmp.txt, B-C6-a5-library.txt, B-C6-a6-source-2.txt
+- L133 | "Import" | OK B-C6-a-report.txt
+- L133 | "Folder" | OK not in the file named on the line; in B-C3-03-options.txt, B-C3-03-source-step.txt, B-C4-02b-import-scan-without-step2.txt
+- L133 | "Folder path" | OK not in the file named on the line; in B-C3-03-source-step.txt, B-C4-02b-import-scan-without-step2.txt, B-C4-02b-source-step.txt
+- L133 | "Scan" | OK B-C6-a-scan.txt
+- L133 | "Scan results" | OK B-C6-a-scan.txt
+- L133 | "Nothing has been imported or changed yet. Scanned: /tmp/ao-e2e-" (a part of a quote broken at "…") | OK B-C6-a-scan.txt
+- L133 | "/zip-folder" (a part of a quote broken at "…") | OK B-C6-a-scan.txt
+- L133 | "Items 3" | OK B-C6-a-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Likely duplicates 1" | OK B-C6-a-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Already imported 0" | OK B-C6-a-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Unreadable 0" | OK B-C6-a-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Size of the new files 2.2 KB · pdf: 3" | OK B-C6-a-scan.txt
+- L133 | "Next" | OK B-C6-a-scan.txt
+- L133 | "Next" | OK B-C6-a-scan.txt
+- L133 | "OCR scanned PDFs" | OK B-log.txt
+- L133 | "Start import" | OK the label is in B-C3-03-options.txt (the same wizard in C3); no C6 Options file was written
+- L133 | "Import 1. The import finished." | OK B-C6-a-report.txt
+- L133 | "Created 0" | OK B-C6-a-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Waiting for review 2" | OK B-C6-a-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Skipped as duplicates 1" | OK B-C6-a-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Files copied into the library 2" | OK B-C6-a-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Files left as links 0" | OK B-C6-a-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Collections created 1" | OK B-C6-a-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L133 | "Open the review queue (2 items)" | OK B-C6-a-report.txt
+- L133 | "Collections and tags created" | OK B-C6-a-report.txt
+- L134 | "AOENC1" | OK B-C6-a-seen-in-tmp.txt
+- L135 | "Back to library" | OK not in the file named on the line; in B-C3-03-options.txt, B-C3-03-report.txt, B-C3-03-review.txt and 48 more B files
+- L136 | "2 sources" | OK B-C6-a5-library.txt
+- L136 | "Archive paper one" | OK B-C6-a5-library.txt
+- L136 | "Needs review" | OK B-C6-a5-library.txt
+- L136 | "Owusu, Ama" | OK B-C6-a5-library.txt
+- L136 | "Other" | OK B-C6-a5-library.txt
+- L136 | "Archive paper two" | OK B-C6-a5-library.txt
+- L136 | "Needs review" | OK B-C6-a5-library.txt
+- L136 | "Mensah, Kofi" | OK B-C6-a5-library.txt
+- L136 | "Other" | OK B-C6-a5-library.txt
+- L136 | "papers" | OK B-C6-a5-library.txt
+- L136 | "Files" | OK B-C6-a5-library.txt
+- L136 | "2026-12-08 Owusu - Archive paper one.pdf.enc pdf · 1 KB · encrypted" | OK B-C6-a6-source-1.txt
+- L136 | "2026-12-08 Owusu - Archive paper one - ocr-text - ocrmypdf - modified 2026-12-08 2353.txt.enc ocr-text · 26 bytes · encrypted" | OK B-C6-a6-source-1.txt
+- L138 | "Items 3" | OK B-C6-b-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "Likely duplicates 0" | OK B-C6-b-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "Already imported 3" | OK B-C6-b-scan.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "Size of the new files 0 bytes · pdf: 3" | OK B-C6-b-scan.txt
+- L138 | "Import 2. The import finished." | OK B-C6-b-report.txt
+- L138 | "Created 0" | OK B-C6-b-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "Skipped as duplicates 3" | OK B-C6-b-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "Files copied into the library 0" | OK B-C6-b-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "Files left as links 0" | OK B-C6-b-report.txt (checked with white space made one space: TAB-separated cells or separate lines)
+- L138 | "2 sources" | OK B-C6-b5-library.txt
+- L140 | "Import" | OK B-C6-c1-scanning.txt
+- L140 | "Folder" | OK B-C6-c1-scanning.txt
+- L140 | "Scan" | OK B-C6-c1-scanning.txt
+- L140 | "Scanning" (a part of a quote broken at "…") | OK B-C6-c1-scanning.txt
+- L140 | "nothing is changed yet." (a part of a quote broken at "…") | OK B-C6-c1-scanning.txt
+- L140 | "Scan" | OK B-C6-c1-scanning.txt
+- L140 | "Lock project" | OK not in the file named on the line; in B-C3-01-created.txt, B-C4-01-created.txt, B-C4-02a-after-refused-drop-band.txt and 16 more B files
+- L140 | "unlocked" | OK not in the file named on the line; in B-log.txt
+- L140 | "Lock project" | OK not in the file named on the line; in B-C3-01-created.txt, B-C4-01-created.txt, B-C4-02a-after-refused-drop-band.txt and 16 more B files
+- L140 | "The project is locked: unlock it, then try again. This project is locked. Its passphrase is needed." | OK B-C6-c2-1s-after-lock.txt
+- L140 | "Scan" | OK B-C6-c1-scanning.txt
+- L140 | "Back to library" | OK B-C6-c1-scanning.txt
+- L140 | "Files test is locked" | OK B-C6-c6-library-locked.txt
+- L140 | "This project is encrypted. Enter its passphrase," (a part of a quote broken at "…") | OK B-C6-c6-library-locked.txt
+- L140 | "Passphrase or recovery code" | OK B-C6-c6-library-locked.txt
+- L140 | "Unlock" | OK B-C6-c6-library-locked.txt
+- L142 | "Drop PDFs, EPUBs, images, audio or video here to attach them." | OK B-C6-d1-dropped.txt
+- L142 | "Market notes.pdf — Stored; it needs review: Some details could not be confirmed, so the source is in the review queue." | OK B-C6-d1-dropped.txt
+- L142 | "3 sources" | OK B-C6-d1-dropped.txt
+- L142 | "Market notes" | OK B-C6-d1-dropped.txt
+- L142 | "Needs review" | OK B-C6-d1-dropped.txt
+- L142 | "Owusu, Ama" | OK B-C6-d1-dropped.txt
+- L142 | "Other" | OK B-C6-d1-dropped.txt
+- L142 | "Files" | OK B-C6-d1-dropped.txt
+- L142 | "2026-12-08 Owusu - Market notes.pdf.enc pdf · 1 KB · encrypted" | OK B-C6-d3-source.txt
+- L142 | "Files test" | OK B-C6-d1-dropped.txt
+- L142 | "Locked" | OK B-C6-d5-reopened.txt
+- L142 | "Files test is locked" | OK B-C6-d5-reopened.txt
+- L142 | "This project is encrypted. Enter its passphrase, or the recovery code you saved when it was created, to open it on this computer." | OK B-C6-d5-reopened.txt
+- L142 | "Passphrase or recovery code" | OK B-C6-d5-reopened.txt
+- L142 | "Unlock" | OK B-C6-d5-reopened.txt
+- L142 | "Unlock" | OK B-C6-d5-reopened.txt
+- L142 | "3 sources" | OK B-C6-d1-dropped.txt
+- L145 | "Files" | OK not in the file named on the line; in B-C3-03-options.txt, B-C3-03-report.txt, B-C3-04-source.txt and 37 more B files
+- L146 | "The project is locked: unlock it, then try again. This project is locked. Its passphrase is needed." | OK not in the file named on the line; in B-C6-c2-1s-after-lock.txt, B-C6-c4-5s-after-lock.txt, B-C6-c5-15s-after-lock.txt
+- L148 | "Lock project" | OK not in the file named on the line; in B-C3-01-created.txt, B-C4-01-created.txt, B-C4-02a-after-refused-drop-band.txt and 16 more B files
+- L154 | "known small fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L154 | "You should see" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L158 | "Encryption is required." (a part of a quote broken at "…") | OK B-C4-01-dialog.txt
+- L159 | "(Without this step a file you drop is refused with “Not added: Record a legal basis for identifiable data before storing it”, and the Import's “Scan” says “This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)”.)" | card text (old or proposed); checked in Part 2
+- L159 | "The project's rules do not allow this." | OK an absence claim: 0 in B-C4-02b-import-scan-without-step2.txt
+- L159 | "That is a fault I found in the rehearsal: decision 41." | card text (old or proposed); checked in Part 2
+- L161 | "Click the recording's title in the list, then “Play the recording and transcribe it”. Look at the list “Speech model”: check that a model you have installed is shown (the list starts on “medium” if you have installed it, otherwise on the most accurate model you have installed; a model that is not installed has “(not installed)” after its name). Right after the screen opens the list may show “medium” for a moment, with no “(not installed)” after any name, and “Re-transcribe” is grey: wait until the list shows a model you have installed and “Re-transcribe” can be pressed. Then press “Re-transcribe”." | card text (old or proposed); checked in Part 2
+- L161 | "Re-transcribe DISABLED" | OK B-C4x-b1-during-hold-state.txt
+- L161 | "POST transcribe after the click during the hold: 0" | OK B-log.txt
+- L162 | "You should see" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L162 | "(unless you pressed too early, see the fault below)" | card text (old or proposed); checked in Part 2
+- L162 | "the list shows a model you have installed, and no line saying “" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L162 | "is not installed on this computer." (a part of a quote broken at "…") | OK an absence claim: 0 in B-C4-04b-transcript-open.txt (the words are in B-C4x-d5-small-after-answer.txt)
+- L162 | "”; after “Re-transcribe”: “Transcribing with the" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L162 | "model. This can take several minutes." (a part of a quote broken at "…") | OK B-C4-05b-transcript-during-run.txt
+- L162 | "” and a button “Stop transcribing”." (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L163 | "known small fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L163 | "If the app has not learnt within 20 seconds which models are installed, “Re-transcribe” comes on with the list on “medium”; pressed then, it transcribes nothing and says in red “The speech model “medium” is not installed on this computer, so nothing was transcribed with it. Install it from the Optional tools screen.”; the red line goes by itself when the list moves to your model." | card text (old or proposed); checked in Part 2
+- L164 | "You should see" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L164 | "Step 5: before you lock, “Transcribing recordings 0/100” (or another number) with a bar shows at the top of the Library screen. The box “(project) is locked” appears at once, with “Passphrase or recovery code” and “Unlock”, and “Locked” stands beside the project's name; the line “Transcribing recordings" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L164 | "” goes at the same moment, and then nothing on the screen speaks of the transcription." (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L164 | "Transcribing recordings 0/100" | OK B-C4-05a-library-at-once.txt
+- L164 | "Transcribing recordings 5/100" | OK B-C4-05c-library-later.txt
+- L165 | ".tmp holds no folder with your recording in it (in the rehearsal an empty file “worker-" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L165 | "” stayed for a moment right after the lock, and .tmp was empty within 3 seconds)" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L166 | "within a second or two “Transcribing recordings 0/100” (or another number) appears with a bar" | card text (old or proposed); checked in Part 2
+- L166 | "5/100 (or another number)" | card text (old or proposed); checked in Part 2
+- L168 | "Normal, not a fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L168 | "Wrong would be" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L169 | "*Why:*" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L169 | "Build 28: the line “Transcribing recordings” shows whenever the Library screen is open during a transcription and goes with the lock; “Re-transcribe” waits until the app knows which models are installed (rehearsed)." | card text (old or proposed); checked in Part 2
+- L174 | "You should see" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L174 | "“Report and undo” with “Waiting for review 1” and “Files copied into the library 1”" | card text (old or proposed); checked in Part 2
+- L174 | "Text recognition of" (a part of a quote broken at "…") | OK B-C3-04-source.txt
+- L174 | "has not run yet. It runs in the background;" (a part of a quote broken at "…") | OK B-C3-04-source.txt
+- L174 | "worker-" (a part of a quote broken at "…") | OK B-C3-03-report-at-once-tmp.txt
+- L174 | "worker-ocr-" (a part of a quote broken at "…") | OK B-C3-03-report-at-once-tmp.txt
+- L174 | "has not run yet" | OK B-C3-04-source.txt
+- L174 | "ocr-text" | OK B-C3-07c-click-again-3.txt
+- L174 | "Scan" | OK B-C3-01-recovery.txt
+- L174 | "Next" | OK not in the file named on the line; in B-C3-03-review.txt, B-C3-03-scan.txt, B-C6-a-scan.txt
+- L174 | "*Why:*" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L174 | "a 40-page scan, which was read in about 7 seconds" | card text (old or proposed); checked in Part 2
+- L177 | "known small fault" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L181 | "You should see" | not a screen claim (card wording, the report's own word, or build 27's value)
+- L181 | "Step 2: “Paired with the desktop app (port" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L181 | ").” and, until step 3 is done, “No project allows browser capture. Allow it in a project's rules in the desktop app.”" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L181 | "Step 4: “Capturing" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L181 | "keep this tab in front until it finishes.”" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L181 | "Step 5:" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L181 | "both began with the letters AOENC1" (a part of a quote broken at "…") | card text (old or proposed); checked in Part 2
+- L181 | "Step 6: for a post with a video “Captured: added to the downloaded source.” (for a picture post “Captured: saved to your library.”), .tmp is empty and the post is in the project's list." | card text (old or proposed); checked in Part 2
+- L181 | "worker-" (a part of a quote broken at "…") | OK B-C5-04v-3s-held-tmp.txt
+- L181 | "out" | OK B-C5-04v-3s-held-tmp.txt
+- L183 | "If you leave out the legal basis in step 3, the extension says only “This project's rules do not allow that.” (a known small fault: it does not name what is missing)." | card text (old or proposed); checked in Part 2
+- L183 | "If you leave out the legal basis in step 3, the extension says “This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)”." | card text (old or proposed); checked in Part 2
+- L183 | "The Capture screen does not send a link without it and says “Enter the legal basis for this capture. This project's rules need one for social-media data that can identify people, and they give no default.”" | card text (old or proposed); checked in Part 2
+- L190 | "Version" | OK not in the file named on the line; in B-C4-04b-transcript-open.txt, B-C4-05b-transcript-during-run-band.txt, B-C4-05b-transcript-during-run.txt and 18 more B files
+- L191 | "The project is locked: unlock it, then try again. This project is locked. Its passphrase is needed." | OK not in the file named on the line; in B-C6-c2-1s-after-lock.txt, B-C6-c4-5s-after-lock.txt, B-C6-c5-15s-after-lock.txt
+- L192 | "Re-transcribe" | OK B-C4x-c1-at-3s-state.txt
+- L192 | "medium" | OK B-C4x-c1-at-3s-state.txt
+- L193 | "Stored; it needs review: Some details could not be confirmed, so the source is in the review queue." | OK not in the file named on the line; in B-C4-03-dropped.txt (+2)
+- L193 | "Conflict" | OK not in the file named on the line; in B-C5-06e-source-1.txt
+- L194 | "Unreadable 1" | PROBLEM: run 6 left no evidence of these words (B-run-6.log holds only "1 passed (51.8s)"; run 6's .txt files were overwritten; the only "Items 1" is in B-C3-03-scan.txt, scenario C3)
+- L202 | "library-service|vite|media_worker|chromium" | not a screen claim (card wording, the report's own word, or build 27's value)
+
+### Part 1b: states, timings and `.tmp` listings (checked by hand against the files and `B-log.txt`)
+
+- L15 | 100-page PDF, 17169 bytes | OK B-C3-03-report-at-once-tmp.txt "(file, 17169 bytes, starts "%PDF-1.7")"
+- L17 | identifiable unticked, "Encrypt this project" ticked and not grey | OK B-log.txt "C3-01 identifiable false, encrypt true disabled false"
+- L19 | `.tmp` empty before, after "Scan", after the first and the second "Next" | OK B-C3-03-before-tmp.txt, B-C3-03-after-scan-tmp.txt, B-C3-03-after-next-tmp.txt, B-C3-03-after-second-next-tmp.txt, each "(empty)"
+- L19 | "OCR scanned PDFs" checked | OK B-log.txt "C3 OCR scanned PDFs checked true"
+- L19 | `.tmp` at once after the report: `worker-16826757-…/in/…pdf`, `out/.work-…/`, empty `worker-ocr-f87f8a80-…` | OK B-C3-03-report-at-once-tmp.txt
+- L21 | the lock box seen 827 ms after the press | OK B-log.txt "C3 locked shown after 827 ms"
+- L22 | right after the lock: empty file `worker-16826757-…` (0 bytes) and empty folder `worker-ocr-f87f8a80-…`, no PDF; 3 s later empty | OK B-C3-06a-right-after-lock-tmp.txt "(file, 0 bytes, starts -)"; B-C3-06b-3s-tmp.txt "(empty)"
+- L23 | 1 s after "Unlock" a new `worker-b8b446fd-…/in/…pdf` (17169 bytes), `out/.work-…/`, empty `worker-ocr-a1b1ae48-…` | OK B-C3-07a-1s-after-unlock-tmp.txt (listing at +14046 ms; the unlock was at about +13041 ms, from B-log.txt "click again 1 at +7614ms after unlock" logged at +20655 ms)
+- L23 | clicks again at 7.6 s and 13.5 s still "has not run yet"; at 19.1 s the section is gone and the ocr-text line is there | OK B-log.txt "+7614ms … has-not-run true", "+13506ms … has-not-run true", "+19095ms … has-not-run false, ocr-text true"; "Viewing copies and text recognition" 0 and "has not run yet" 0 in B-C3-07c-click-again-3.txt, 1 in -1.txt and -2.txt
+- L23 | after "Close" and the title the same panel | OK B-C3-07d-close-and-title.txt ("ocr-text · 99 bytes · encrypted" 1, "has not run yet" 0)
+- L23 | `.tmp` at the end empty | OK B-C3-07c-end-tmp.txt, B-C3-08-end-tmp.txt "(empty)"
+- L27 | the reading after the unlock took about 19 s | OK B-log.txt (19095 ms)
+- L38 | runs 2 and 3 "1 passed (20.7s)" / "1 passed (19.7s)" | OK B-run-2.log, B-run-3.log
+- L40 | identifiable ticked, encrypt ticked and grey | OK B-log.txt "C4-01 identifiable true, encrypt true disabled true"
+- L42 | after the refused drop "0 sources" | OK B-C4-02a-drop-without-step2.txt
+- L46 | list on tiny, three "(not installed)" marks, "Re-transcribe" enabled, no line "… is not installed on this computer. …" | OK B-C4-04b-transcript-open-state.txt; "is not installed on this computer" 0 in B-C4-04b-transcript-open.txt
+- L48 | walk 1: "Back to library" 109 ms after "Re-transcribe", "Transcribing recordings 0/100" seen 75 ms after, with a bar at the top right | OK B-log.txt (second C4 block) "walk1 Back to library 109 ms after Re-transcribe; line "Transcribing recordings 0/100" seen 75 ms after"; B-C4-05a-library-at-once.png looked at (bar at the top right)
+- L49 | walk 2: 2440 ms after, "5/100" seen 53 ms after | OK B-log.txt "walk2 Back to library 2440 ms after Re-transcribe; line "Transcribing recordings 5/100" seen 53 ms after"
+- L50 | "Lock project" pressed at +8143 ms; at +4 ms the line still shown; at +59 ms gone with the box; gone for 5 s | OK B-log.txt "C4 Lock project pressed at +8143ms", "line gone from +59ms"; B-C4-05e-after-lock-samples.txt (93 lines, "Transcribing recordings" only in the "+4ms line SHOWN" line; "+59ms locked box shown"; last sample "+4967ms line gone")
+- L51 | `.tmp` 1 ms after the press: `worker-9470d7dd-…/in/…m4a` (66842 bytes) and `out/` | OK B-C4-06a-right-after-lock-tmp.txt (listing at +8144 ms)
+- L51 | folder with the recording last seen +8132 ms; empty file `worker-9470d7dd-…` (0 bytes) +8152 to +8352 ms | OK B-C4-06x-run-seen-in-tmp.txt
+- L51 | 1 s and 5 s after the lock empty; the stand-in held nothing while locked | OK B-C4-06a2-1s-after-lock-tmp.txt, B-C4-06b-5s-after-lock-tmp.txt "(empty)"; B-log.txt "held speech while locked: 0"
+- L52 | "Unlock" at +13245 ms, line seen after 369 ms; running again in `.tmp`, the watch from +13602 ms | OK B-log.txt "Unlock pressed at +13245ms", "Transcribing recordings seen at +369ms"; B-C4-07b-running-again-tmp.txt; B-C4-06x-run-seen-in-tmp.txt "+13602ms..+14045ms"
+- L53 | step 8: list on tiny greyed, "Re-transcribe" off; afterwards tiny, enabled; `.tmp` empty | OK B-C4-08b-transcript-rerun-state.txt "[list greyed, disabled] … Re-transcribe DISABLED"; B-C4-08c-done-state.txt; B-C4-08c-tmp.txt "(empty)"
+- L55 | encrypted: `out/` stayed empty; `transcript/` for about 20 ms with `segments.json.tmp-…`, then `segments.json` (670 bytes) and `transcript.vtt` (311 bytes), all three "AOENC1" | OK B-C4-06x-run-seen-in-tmp.txt (no file under `out/`; `transcript/` +14024..+14045 ms)
+- L55 | "together with the app's transaction files `txn-….json` and `txn-….orig-0` (sealed)" | PROBLEM: only `txn-….orig-0` starts "AOENC1"; `txn-01a2580c-ace6-….json` starts "{\"format" (plain) in B-C4-06x-run-seen-in-tmp.txt; the bracket reads as if both were sealed
+- L55 | plain project: `out/segments.json` (616 bytes, "[") and `out/transcript.vtt` (257 bytes, "WEBVTT") for about 100 ms, then `transcript/` for one look; no `in/` | OK B-C4x-plain-run-seen-in-tmp.txt (+67369..+67471 ms; `transcript/` +67491 ms only; no `in/` entry)
+- L57 | after `app.restart()` the app opens on "Lock test is locked" | OK B-C4-09-restart-locked.txt
+- L64 | (b) during the hold: "medium", no marks, "Re-transcribe" DISABLED; the picture shows it greyed | OK B-C4x-b1-during-hold-state.txt; B-C4x-b1-during-hold.png looked at (button greyed)
+- L64 | a forced click sent no `POST …/transcribe`, held speech 0, no red line | OK B-log.txt "POST transcribe after the click during the hold: 0; held speech 0"; B-C4x-posts.txt (first POST at +27619 ms, in part c); "is not installed" 0 in B-C4x-b2-after-click-during-hold.txt
+- L64 | answer handed over at +6578 ms; list on tiny 4.56 s after the click; marks; enabled | OK B-log.txt "handed to page at +6578ms", "list on tiny at +4562ms"; B-C4x-b3-after-answer-state.txt
+- L64 | "(1 s after the screen opened)" | OK as far as the log shows: the request reached the service at +2839 ms, the state was read at +3651 ms (B-log.txt)
+- L65 | (c) at 3 s: "medium", no marks, DISABLED | OK B-C4x-c1-at-3s-state.txt
+- L65 | button on 20.17 s after the click on the link, list on "medium", no marks | OK B-log.txt "Re-transcribe on at +20169ms"; B-C4x-c2-button-on-state.txt
+- L65 | pressed: one POST, held speech 0, the red line | OK B-C4x-posts.txt first line; B-log.txt "held speech 0"; B-C4x-c3-after-press.txt (red line 1); B-C4x-c3-after-press.png looked at (red)
+- L65 | answer at +32557 ms; tiny at 25.4 s; marks; enabled; red line gone; still gone 1.5 s later | OK B-log.txt; B-C4x-c4-after-answer-state.txt; red line 0 in B-C4x-c4-after-answer.txt and B-C4x-c5-after-answer-1500ms.txt; B-C4x-c4-after-answer.png looked at
+- L66 | (d) on at 20.18 s; refused press with the red line | OK B-log.txt "+20178ms"; B-C4x-d1-refused.txt (1); B-C4x-posts.txt second line
+- L66 | "small (fast)" by hand: line stays; tiny by hand: line stays | OK B-C4x-d2-small-picked.txt (1), B-C4x-d3-tiny-picked.txt (1), with -state.txt "selected: small (fast)" / "selected: tiny (quickest, least accurate)"
+- L66 | after the answer: tiny, marks, line gone; "small (fast) (not installed)": DISABLED and the "small" line; tiny again: line gone, button on | OK B-C4x-d4-after-answer.txt (0), B-C4x-d5-small-after-answer.txt (small line 1), -state.txt "DISABLED"; B-C4x-d6-tiny-after-answer.txt (0), -state.txt "enabled"
+- L69 | "the line goes by itself as soon as the list moves to an installed model (c, d)" | PROBLEM: in (d) the list moved to tiny (installed) by hand and the line stayed: B-C4x-d3-tiny-picked-state.txt "selected: tiny (quickest, least accurate)" with the red line count 1 in B-C4x-d3-tiny-picked.txt; it went only when the app's answer came (B-C4x-d4-after-answer.txt, 0)
+- L69 | "Only if the app has not learnt within 20 seconds … does the button come on" | OK B-C4x-c2-button-on-state.txt, B-log.txt "+20169ms", "+20178ms"
+- L74–79 | Library band: `div.ao-first-use-live`, no text; 201 px (131–332) after the refused drop; 170 px (162–332) during a run; 449 px (89–538) locked and after a restart locked; `aside`/`main` begin at its bottom | OK B-C4-02a-after-refused-drop-band.txt, B-C4-05a-library-during-run-band.txt, B-C4-05f-locked-band.txt, B-C4-09-restart-locked-band.txt (the element boxes). Note: each file's own summary line, measured from text to text, reads 232, 201 and 489 px; the report gives the element's height, which the files also show
+- L80 | Transcript band: player 168 px, audio 56 px, empty `div.ao-tx__player-note` 112 px (172–284), "Version" at 300, about 128 px; the same during a run and when done | OK B-C4-05b-transcript-during-run-band.txt, B-C4-08c-transcript-done-band.txt
+- L80 | evidence "B-C4-05b-transcript-during-run-band.txt, .png, looked at" | PROBLEM: `B-C4-05b-transcript-during-run-band.png` does not exist; the picture is `B-C4-05b-transcript-during-run.png`
+- L99 | "Web test": identifiable ticked, encrypt ticked and grey | OK B-log.txt "C5-01 identifiable true, encrypt true disabled true"
+- L100 | port 41391, code 210834 | OK B-log.txt "C5 port 41391 code 210834"
+- L102 | capture without basis: a `capture-…` folder with sealed `page.html`, `screenshot.png` for one look; empty right after and 1.5 s later | OK B-C5-03c-no-basis-seen-in-tmp.txt (+6672 ms only), B-C5-03c-no-basis-right-after-done-tmp.txt, B-C5-03c-no-basis-1500ms-after-done-tmp.txt "(empty)"
+- L104 | the popup: "Web test", the box ticked | OK B-C5-04v-popup-state.txt
+- L105 | 3 s held: `capture-6f61a01c-…/page.html` 2181 bytes and `screenshot.png` 36538 bytes, both "AOENC1"; empty `capture-a2fe1122-…`; `worker-f2b90e2a-…` with empty `.work-…` and `out` | OK B-C5-04v-3s-held-tmp.txt
+- L106 | `worker-…/out/aoTest00001.mp4` 41 bytes, unsealed, with `.info.json`, `.en.vtt`, `.webp`, about 120 ms; then sealed in the capture folder; sealed `.info.json` one look; empty after and 1.5 s later | OK B-C5-04v-seen-in-tmp.txt (+12663..+12785 ms; `.info.json` 2828 bytes "AOENC1" +12785 ms only); B-C5-04v-right-after-done-tmp.txt, B-C5-04v-1500ms-after-done-tmp.txt "(empty)"
+- L107 | picture post: `capture-7f517dfa-…/page.html` 2430 bytes, `screenshot.png` 317743 bytes, "AOENC1"; empty right after and 1.5 s later | OK B-C5-04p-3s-held-tmp.txt; B-C5-04p-right-after-done-tmp.txt, B-C5-04p-1500ms-after-done-tmp.txt
+- L108 | `.tmp` empty when the list showed | OK B-C5-06c-when-shown-in-library-tmp.txt
+- L112 | "Web test two": identifiable ticked, encrypt grey | OK B-log.txt "C5f-01 identifiable true, encrypt true disabled true"
+- L113 | the popup lists both projects, "Web test two" picked, box ticked; `.tmp` one look, then empty | OK B-C5f-03-extension-popup-state.txt; B-C5f-03-extension-seen-in-tmp.txt (+24164 ms only); B-C5f-03-extension-right-after-done-tmp.txt, -1500ms-after-done-tmp.txt "(empty)"
+- L114 | "the screen does not send the capture at all" | PROBLEM: no evidence file shows that no request was sent (there is no request count here, unlike B-C4x-posts.txt for the transcription); the files show only the red line (B-C5f-04b-after-capture-links.txt, B-C5f-04c-6s.txt) and an empty `.tmp` (B-C5f-04-seen-in-tmp.txt "(nothing)")
+- L114 | `.tmp`: nothing appeared | OK B-C5f-04-seen-in-tmp.txt "(nothing)", B-C5f-04b-after-capture-links-tmp.txt, B-C5f-04c-6s-tmp.txt "(empty)"
+- L129 | run 6: the ZIP's scan answered "Items 1" / "Unreadable 1" | PROBLEM: no evidence file holds these words for run 6: B-run-6.log has three lines (only "1 passed (51.8s)"), the first C6 block of B-log.txt has no "Unreadable", and the run's `.txt` files were overwritten by run 7 (as the report says)
+- L129 | "Files test": identifiable unticked, encrypt ticked, not grey | OK B-log.txt "C6-00 identifiable false, encrypt true disabled false"
+- L133 | "OCR scanned PDFs" checked | OK B-log.txt "C6-a OCR scanned PDFs checked true"
+- L133 | "Collections and tags created" twice in the .txt, once in the picture | OK count 2 in B-C6-a-report.txt; B-C6-a-report.png looked at (once)
+- L134 | `batch-dry-…/zip-1/` one look; `batch-…/zip-2/` about 180 ms; transaction files; OCR worker with `out/ocr.pdf`; `worker-ocr-…/ocr.pdf`, `ocr.pdf.txt` "AOENC1"; the loose copy never in `.tmp` | OK B-C6-a-seen-in-tmp.txt (+4956..+5137 ms; "copy" 0)
+- L135 | right after the report: only the OCR worker with `in/…Archive paper one.pdf` (1098 bytes) and `out/.work-…/`, an empty `worker-ocr-…`; 3 s, after closing, 5 s later: empty | OK B-C6-a-report-at-once-tmp.txt, B-C6-a1-right-after-report-tmp.txt; B-C6-a2-3s-tmp.txt, B-C6-a3-after-closing-report-tmp.txt, B-C6-a4-5s-after-closing-tmp.txt "(empty)"
+- L138 | (b) seen: `batch-dry-…/` one look, `batch-…/zip-4/` with two PDFs, transaction files; `.tmp` empty at the four moments | OK B-C6-b-seen-in-tmp.txt; B-C6-b-report-at-once-tmp.txt, B-C6-b1-…, B-C6-b2-…, B-C6-b3-…, B-C6-b4-… "(empty)"
+- L140 | `.tmp` held a folder `batch-dry-01a25813-…/` before the lock; the lock 59 ms after "Scan", answered 200 `{"unlocked":false}` | OK B-C6-c1-before-lock-tmp.txt; B-log.txt "lock answered 200 at +23591ms (59 ms after Scan) {"unlocked":false}"
+- L140 | from +1 to +82 ms an EMPTY FILE `batch-dry-01a25813-…`; from +102 ms empty to the end of the 5 s | PROBLEM in part: the timing and "a file, no longer a folder" are OK in B-C6-c3-tmp-every-20ms-after-lock.txt ("+1ms batch-dry-01a25813-8263-7795-8590-90fc7008c3da (file)" … "+82ms", then "+102ms (empty)" … "+4989ms (empty)"), but no size is recorded ("bytes" 0 in that file), so "EMPTY" is not shown (also in the DIFFERS line L146 "turns the `batch-dry-…` folder into an empty file")
+- L140 | the Import screen 1 s, 5 s, 15 s after: the red two-sentence line with "Scan"; `.tmp` empty at 5 s, 15 s, after the unlock | OK B-C6-c2-1s-after-lock.txt, B-C6-c4-5s-after-lock.txt, B-C6-c5-15s-after-lock.txt (1 each); B-C6-c2-1s-after-lock.png looked at (red); B-C6-c4-5s-after-lock-tmp.txt, B-C6-c5-15s-after-lock-tmp.txt, B-C6-c7-after-unlock-tmp.txt "(empty)"
+- L142 | (d) `.tmp` right after and 3 s later empty; one transaction file seen; empty after the restart and at the end; reopened locked; after "Unlock" "3 sources" | OK B-C6-d1-right-after-drop-tmp.txt, B-C6-d2-3s-tmp.txt, B-C6-d4-after-restart-tmp.txt, B-C6-d7-end-tmp.txt "(empty)"; B-C6-d-seen-in-tmp.txt (one `txn-….json`); B-C6-d5-reopened.txt; B-C6-d6-unlocked.txt ("3 sources" 1)
+- L190 | FAULTS MET, Transcript band seen in B-C4x-c4-after-answer.png | OK looked at (an empty space between the player and "Version")
+- L192 | FAULTS MET: grey for up to 20 s with "medium" and nothing on the screen saying why | OK B-C4x-c1-at-3s-state.txt "DISABLED"; B-C4x-c1-at-3s.txt holds no line about it (the list and "Re-transcribe" only)
+- L194 | FAULTS MET: run 6's ZIP "Unreadable 1" | PROBLEM: as L129, no evidence file
+- L202 | runs 1 to 7 ended, "1 passed" each | OK B-run-1.log … B-run-7.log (34.9s, 20.7s, 19.7s, 1.2m, 34.6s, 51.8s, 51.4s)
+
+## Part 2: the CARDS section
+
+### T1 (report lines 154 to 170)
+
+- Step 1 (still exactly so) | OK B-C4-01-dialog.txt ("University IRB", "Funder DMP", "Encryption is required. The project holds identifiable information, so its list of pseudonyms must be kept encrypted."), B-log.txt "encrypt true disabled true", B-C4-01-recovery.txt ("I have saved the recovery code")
+- Step 2, the steps (still exactly so) | OK B-C4-02-saved.txt ("Consent and provenance", "Every identifiable source records its legal basis", "Save changes", "Saved."), B-C4-02-reason-dialog.txt ("Record a reason", "Approved by", "Record reason")
+- Step 2, the bracket (new words) | OK as replaced: "Not added: Record a legal basis for identifiable data before storing it" in B-C4-02a-drop-without-step2.txt (1); "This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" in B-C4-02b-import-scan-without-step2.txt (1); "The project's rules do not allow this." 0 there. The last sentence "That is a fault I found in the rehearsal: decision 41." is left to the owner (no screen claim)
+- Step 3 (still exactly so) | OK B-C4-03-dropped.txt ("interview-kumasi.m4a — Stored; it needs review: Some details could not be confirmed, so the source is in the review queue."); "a few minutes" not rehearsed (8 s tone), stated in the report's "Not rehearsed" line
+- Step 4 (new words), the first moment: "the list may show “medium” for a moment, with no “(not installed)” after any name, and “Re-transcribe” is grey" | OK B-C4x-b1-during-hold-state.txt, B-C4x-b1-during-hold.png looked at
+- Step 4 (new words), "wait until the list shows a model you have installed and “Re-transcribe” can be pressed. Then press “Re-transcribe”." | OK B-C4x-b3-after-answer-state.txt, B-C4-04b-transcript-open-state.txt
+- Step 4 (new words), the kept bracket "(the list starts on “medium” if you have installed it, otherwise on the most accurate model you have installed; a model that is not installed has “(not installed)” after its name)" | PROBLEM: only "tiny" was installed on build 28, so "starts on “medium” if you have installed it" was not walked; it rests on the owner's card (an earlier rehearsal) and is not marked "(not rehearsed)". The rest is OK: "(not installed)" marks in B-C4-04b-transcript-open-state.txt; tiny is the most accurate installed model there
+- "You should see", step 4, the sentence without "(unless you pressed too early, see the fault below)" | OK B-C4-04b-transcript-open.txt ("is not installed on this computer" 0), B-C4-04b-transcript-open-state.txt (tiny), B-C4-05b-transcript-during-run.txt ("Transcribing with the tiny model. This can take several minutes. …", "Stop transcribing")
+- The "known small fault" of step 4: "as written it no longer happens … The paragraph can go" | OK as replaced: in the first moment the button is grey (B-C4x-b1-during-hold-state.txt) and a click sends nothing (B-log.txt "POST transcribe after the click during the hold: 0")
+- The fault's optional sentence: "comes on with the list on “medium”; pressed then, it transcribes nothing and says in red “The speech model “medium” is not installed on this computer, so nothing was transcribed with it. Install it from the Optional tools screen.”" | OK B-C4x-c2-button-on-state.txt, B-C4x-c3-after-press.txt (1), B-C4x-c3-after-press.png looked at, B-log.txt "held speech 0"
+- The fault's optional sentence: "the red line goes by itself when the list moves to your model" | PROBLEM: B-C4x-d3-tiny-picked.txt (red line 1) with -state.txt "selected: tiny (quickest, least accurate)": the list on your model, picked by hand before the answer, and the line stays; it goes when the app learns which models are installed (B-C4x-d4-after-answer.txt, 0). The report's own bracket says so, but the proposed card sentence does not
+- Step 5, the steps (still exactly so) | OK B-log.txt walks 1 and 2, B-C4-05a-library-at-once.txt ("Lock project" label in B-C4-05c-library-later.txt and B-C4-05a-library-at-once.txt)
+- "You should see", step 5 (new words): "“Transcribing recordings 0/100” (or another number) with a bar shows at the top of the Library screen" | OK B-C4-05a-library-at-once.txt (1), B-C4-05a-library-at-once.png looked at, B-C4-05c-library-later.txt ("Transcribing recordings 5/100" 1)
+- "You should see", step 5: "The box “(project) is locked” appears at once, with “Passphrase or recovery code” and “Unlock”, and “Locked” stands beside the project's name" | OK B-C4-05d-locked.txt ("Lock test is locked", "Passphrase or recovery code", "Unlock", "Locked" 1 each); B-C4-05e-after-lock-samples.txt "+59ms locked box shown"
+- "You should see", step 5: "the line “Transcribing recordings …” goes at the same moment, and then nothing on the screen speaks of the transcription" | OK B-C4-05e-after-lock-samples.txt (gone from +59 ms to +4967 ms); "ranscri" 0 in B-C4-05f-locked-5s.txt
+- Step 6 (still exactly so; listed instead of Finder) | OK B-C4-06x-run-seen-in-tmp.txt (empty file +8152..+8352 ms, no folder with the recording after +8132 ms), B-C4-06a2-1s-after-lock-tmp.txt "(empty)"
+- Step 7 (still so, with "0/100") | OK as replaced: B-C4-07a-unlocked.txt ("Transcribing recordings 0/100" 1), B-log.txt "+369ms". The report leaves two wordings open ("0/100" or the card's "5/100 (or another number)")
+- Step 8 and its "You should see" (still exactly so) | OK B-C4-08a-source.txt ("Play the recording and transcribe it"), B-C4-08b-transcript-rerun-state.txt (tiny, greyed), B-C4-08b-transcript-rerun.txt ("Transcribing with the tiny model."), B-C4-08c-done.txt ("The new transcript is ready (1 segment is flagged for review). It is shown below.", the three segments), B-C4-08c-done-state.txt (stays on tiny)
+- "Normal, not a fault" (still exactly so) | OK B-C4-06a-right-after-lock-tmp.txt (folder with the recording before the lock), B-C4-07b-running-again-tmp.txt (again after the unlock)
+- "Wrong would be" (still exactly so) | OK nothing of it seen: B-C4-05d-locked.txt (no hang), B-C4-06b-5s-after-lock-tmp.txt "(empty)", B-C4-05e-after-lock-samples.txt, B-C4-07a-unlocked.txt
+- "*Why:*" addition: "“Re-transcribe” waits until the app knows which models are installed (rehearsed)" | PROBLEM: B-C4x-c2-button-on-state.txt "selected: medium … Re-transcribe enabled" with no marks at 20.17 s: after 20 s the button comes on although the app does not know; the sentence leaves out the limit. The first half ("shows whenever the Library screen is open during a transcription and goes with the lock") is OK (B-C4-05a-library-at-once.txt, B-C4-05c-library-later.txt, B-C4-05e-after-lock-samples.txt)
+- "(Not rehearsed: a real speech model, a recording of several minutes, Finder, a slow Mac.)" | OK marked
+
+### T2 (report lines 172 to 175)
+
+- Step 1 | OK B-C3-01-dialog.txt ("Encryption is optional for these rules."), B-log.txt "identifiable false, encrypt true disabled false", B-C3-01-recovery.txt; the bracket "(Such a project takes files with no change on the Governance screen.)" OK B-C3-03-report.txt (import without a Governance change)
+- Step 2 | OK a made-up 100-page picture-only PDF (17169 bytes, B-C3-03-report-at-once-tmp.txt); a real long scan is marked not rehearsed
+- Step 3 | OK B-C3-03-source-step.txt ("Import from", "Folder", "Folder path"), B-C3-03-scan.txt, B-C3-03-review.txt, B-C3-03-options.txt ("After import", "OCR scanned PDFs", "Start import"), B-log.txt "checked true"
+- Step 4 | OK B-C3-04-source.txt
+- Step 5 | OK B-log.txt "C3 step 4 has-not-run true" at +8361 ms, the lock right after
+- Step 6 | OK listed instead of Finder (B-C3-06a-right-after-lock-tmp.txt, B-C3-06b-3s-tmp.txt)
+- Step 7 | OK B-C3-07c-click-again-1.txt, -2.txt, -3.txt (clicked without "Close")
+- "You should see", step 3: "“Report and undo” with “Waiting for review 1” and “Files copied into the library 1”; the reading starts by itself" | OK B-C3-03-report.txt ("Report and undo" 2; the two rows checked with white space made one space), B-C3-03-report-at-once-tmp.txt
+- "You should see", step 4: "Text recognition of … has not run yet. It runs in the background; …" | OK B-C3-04-source.txt
+- "You should see", step 4: "This line is the only sign that the reading is still going on." | OK B-C3-04-source.txt (no other line about the reading; "Transcribing"/"Reading" 0)
+- "You should see", step 5: "“(project) is locked” appears at once" (still exactly so) | PROBLEM: the box came 827 ms after the press (B-log.txt "C3 locked shown after 827 ms"), ten times build 27; the report keeps "at once" and puts the time down to load "(not proved)". Not settled whether "at once" still holds
+- "You should see", step 6 | OK B-C3-06a-right-after-lock-tmp.txt (empty file "worker-…" 0 bytes, empty folder "worker-ocr-…"), B-C3-06b-3s-tmp.txt "(empty)"
+- "You should see", step 7 | OK B-C3-07a-1s-after-unlock-tmp.txt, B-C3-07c-click-again-3.txt ("has not run yet" 0, "ocr-text" line 1)
+- "Wrong would be" | OK nothing of it seen: no PDF in B-C3-06a-right-after-lock-tmp.txt or B-C3-06b-3s-tmp.txt; the line went (B-C3-07c-click-again-3.txt)
+- "*Why:*" (the 40-page, 7 s figures from an older rehearsal; 19 s here) | OK as a remark; B-log.txt "+19095ms after unlock"
+
+### T5 (report lines 177 to 184)
+
+- Step 1 | OK B-C5-01-dialog.txt, B-log.txt "C5-01 identifiable true, encrypt true disabled true", B-C5-01-recovery.txt
+- Step 2 | OK B-C5-02a-before-code.txt ("Show a pairing code"), B-C5-02b-code-shown.txt, B-C5-02c-popup-before-pair.txt ("Pair with the desktop app"), B-C5-02d-popup-paired.txt
+- Step 3 | OK B-C5-03a-browser-saved.txt ("Capture methods"), B-C5-03a-browser-dialog.txt, B-C5-03b-downloader-dialog.txt, B-C5-03d-basis-dialog.txt ("Record a reason" each), B-C5-03d-saved.txt ("Default legal basis for captures from the web (recorded with each capture that gives none)")
+- Step 4 | OK B-C5-04v-popup-state.txt ("Web test", ticked), B-C5-04v-popup.txt ("Capture this page")
+- Step 5 | OK as far as rehearsed: listed instead of Finder (B-C5-04v-3s-held-tmp.txt); opening the files was not tried (C5's "COULD NOT BE DONE HERE")
+- Step 6 | OK B-C5-04v-done.txt
+- "You should see", step 2 | OK B-C5-02d-popup-paired.txt ("Paired with the desktop app (port " and "No project allows browser capture. Allow it in a project's rules in the desktop app.")
+- "You should see", step 4 | OK B-C5-04v-capturing.txt, B-C5-04v-still-capturing.txt
+- "You should see", step 5: "both began with the letters AOENC1" | OK B-C5-04v-3s-held-tmp.txt; "does not open as a picture / readable page" not tried (as above)
+- "You should see", step 6 | OK B-C5-04v-done.txt, B-C5-04p-done.txt, B-C5-04v-right-after-done-tmp.txt "(empty)", B-C5-06c-library.txt
+- The unsealed video in "worker-…" ("out"), gone when done | OK B-C5-04v-seen-in-tmp.txt, B-C5-04v-right-after-done-tmp.txt
+- The legal-basis sentence (new words) | OK as replaced: B-C5-03c-no-basis-done.txt and B-C5f-03-extension-done.txt ("This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)" 1 each); the old "(a known small fault …)" goes
+- The optional addition: "The Capture screen does not send a link without it and says “Enter the legal basis for this capture. …”" | PROBLEM in part: the words are OK in B-C5f-04b-after-capture-links.txt and B-C5f-04c-6s.txt (1 each), but "does not send a link" is not shown by any file (see L114)
+- "Wrong would be" | OK not seen: both files "AOENC1" (B-C5-04v-3s-held-tmp.txt, B-C5-04p-3s-held-tmp.txt)
+- "(Not rehearsed: installing the extension in your own browser, a real platform page, a real video download, Finder.)" | OK marked
+
+## Counts
+
+Claims checked: 636: quoted strings 513 (of which 46 are card text, the report's own words or build 27's values, passed on to Part 2 or not screen claims), states and timings 71, owner sentences and steps 52.
+
+OK: 575 (quoted 464, states and timings 64, cards 47). PROBLEM lines: 15 (quoted 3, states and timings 7, cards 5); distinct problems: 9.
+
+Distinct problems:
+1. A named evidence file does not exist: `B-C4-05b-transcript-during-run-band.png` (L80); the picture is `B-C4-05b-transcript-during-run.png`.
+2. Run 6's "Items 1" / "Unreadable 1" (L129, FAULTS MET L194) is in no evidence file.
+3. "An EMPTY FILE `batch-dry-…`" (L140, L146): the 20 ms listing records "(file)" with no size, so empty is not shown.
+4. Hint 6 (L55): the bracket "(sealed)" after `txn-….json` and `txn-….orig-0`: the `.json` starts "{\"format", plain.
+5. T1's red line "goes by itself when the list moves to your model" (L69, CARDS L163) is contradicted by B-C4x-d3-tiny-picked.txt: tiny picked by hand, the line stays until the app's answer.
+6. T1 step 4's new words keep "the list starts on “medium” if you have installed it", not walked on build 28 (only tiny installed) and not marked "(not rehearsed)".
+7. T1's suggested "*Why:*" addition says "Re-transcribe" waits until the app knows the models; B-C4x-c2-button-on-state.txt shows it on after 20 s with the list on "medium" and no marks.
+8. T2 step 5 "appears at once" is kept as still exactly so with the box seen 827 ms after the press; not settled.
+9. "The Capture screen does not send …" (L114, CARDS L183): no evidence file shows that nothing was sent.
+
+**Verdict: problems.**
