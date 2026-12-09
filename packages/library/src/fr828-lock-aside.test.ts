@@ -12,14 +12,14 @@
  * loudly, as in fr828-lock-overwrite.test.ts).
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { OPEN_GOV, makeKit, makeProject, type Kit } from "./export/test-kit.js";
+import { OPEN_GOV, PASS, makeKit, makeProject, type Kit } from "./export/test-kit.js";
 import { beginDestruction, coverPlan, endDestruction, endJobsOn, enterJob, retrySeams, setAsideAndHold, type Ends } from "./destroy-jobs.js";
-import { removeHeldFolder, removeHeldFolderSync, shredSeams } from "./fs/shred.js";
+import { removeHeldFolder, shredPath, shredSeams, type FileId } from "./fs/shred.js";
 import { entryCount, heldCount, lockOverwriteSeams, overwritesSettled } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
@@ -42,6 +42,8 @@ const hooks = vi.hoisted(() => ({
   rmdirSync: undefined as undefined | ((path: string) => void),
   /** Every recursive removal asked of `node:fs` or `node:fs/promises` (`rm`, `rmSync` with `recursive`), by path. */
   recursive: [] as string[],
+  /** `rmSync` fails with EPERM, before it removes anything, for a path this matches (a lock's removal that fails). */
+  rmSyncFails: undefined as undefined | ((path: string) => boolean),
 }));
 vi.mock("node:fs", async (orig) => {
   const real = await orig<typeof import("node:fs")>();
@@ -50,6 +52,7 @@ vi.mock("node:fs", async (orig) => {
     return real.renameSync(from as string, to as string);
   }) as typeof real.renameSync;
   const rmSync = ((p: unknown, o?: { recursive?: boolean }) => {
+    if (hooks.rmSyncFails?.(String(p))) throw Object.assign(new Error("EPERM: operation not permitted, rm"), { code: "EPERM" });
     if (o?.recursive) hooks.recursive.push(String(p));
     return real.rmSync(p as string, o as never);
   }) as typeof real.rmSync;
@@ -132,10 +135,12 @@ afterEach(async (ctx) => {
   hooks.readdir = undefined;
   hooks.rmdirSync = undefined;
   hooks.recursive.length = 0;
+  hooks.rmSyncFails = undefined;
   shredSeams.failFor = undefined;
   retrySeams.delaysMs = undefined;
   lockOverwriteSeams.onHold = undefined;
   lockOverwriteSeams.beforeFill = undefined;
+  lockOverwriteSeams.log = undefined;
   // Every owner a test left (a test that failed half-way) ends now, at its lock or as at the library's close.
   for (const s of stops.splice(0)) s.abort();
   for (const id of toLock.splice(0)) await kit.repo.lockProject(id).catch(() => {});
@@ -682,6 +687,43 @@ const isEmptyFile = (p: string) => {
 };
 const isFolder = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
 
+/** What `lstat` (links not followed) gives as the identity of the folder at `p` now. */
+const idNow = (p: string): FileId => {
+  const st = lstatSync(p, { bigint: true });
+  return { dev: st.dev, ino: st.ino };
+};
+const KEEP = "someone else's words, not the job's";
+const KEEP_K = "someone else's words in a folder, not the job's";
+/** A folder of the test's own (inside its temporary library folder, outside `.tmp`) holding `keep.txt` and `keepdir/k.txt`. */
+function target(name: string): string {
+  const x = join(kit.lib.root, `target-${name}-${randomUUID()}`);
+  mkdirSync(join(x, "keepdir"), { recursive: true });
+  writeFileSync(join(x, "keep.txt"), KEEP);
+  writeFileSync(join(x, "keepdir", "k.txt"), KEEP_K);
+  return x;
+}
+/** Both files of a target are still there, with their content. */
+const intact = (x: string) =>
+  existsSync(join(x, "keep.txt")) &&
+  existsSync(join(x, "keepdir", "k.txt")) &&
+  readFileSync(join(x, "keep.txt"), "utf8") === KEEP &&
+  readFileSync(join(x, "keepdir", "k.txt"), "utf8") === KEEP_K;
+const isLink = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+/** Where a test moves a folder it swaps away (inside its temporary library folder). */
+const movedAway = () => join(kit.lib.root, `moved-${randomUUID()}`);
+/** Another program swaps the folder at `p`: moved away, and a symbolic link to `x` (or the folder `x` itself) put there. */
+function swapFor(p: string, x: string, as: "link" | "folder"): void {
+  const refuse = hooks.renameFails;
+  hooks.renameFails = undefined;
+  try {
+    renameSync(p, movedAway());
+    if (as === "link") symlinkSync(x, p, "dir");
+    else renameSync(x, p);
+  } finally {
+    hooks.renameFails = refuse;
+  }
+}
+
 describe("FR-868: no recursive removal against a held place's own path (the helper)", () => {
   /** A folder with two files, under the scratch `.tmp`. */
   async function folderWith(): Promise<string> {
@@ -689,6 +731,14 @@ describe("FR-868: no recursive removal against a held place's own path (the help
     await mkdir(f);
     await writeFile(join(f, "a.txt"), "plain A");
     await writeFile(join(f, "b.txt"), "plain B");
+    return f;
+  }
+  /** A folder under `.tmp` whose entries bear the same names as a target's (`keep.txt`, `keepdir/k.txt`). */
+  async function sameNames(): Promise<string> {
+    const f = join(tmpd, `place-${randomUUID()}`);
+    await mkdir(join(f, "keepdir"), { recursive: true });
+    await writeFile(join(f, "keep.txt"), "the job's words");
+    await writeFile(join(f, "keepdir", "k.txt"), "the job's words in a folder");
     return f;
   }
   /** What a lock does to a place: the folder removed, the empty file put there. */
@@ -700,6 +750,7 @@ describe("FR-868: no recursive removal against a held place's own path (the help
 
   it("the path has become a file (the lock's empty file) when the removal begins: it is left as it is", async () => {
     const f = await folderWith();
+    const id = idNow(f);
     let once = false;
     const atStart = (p: string) => {
       if (p !== f || once) return;
@@ -708,32 +759,34 @@ describe("FR-868: no recursive removal against a held place's own path (the help
     };
     hooks.readdir = atStart;
     hooks.rm = (p) => atStart(p);
-    await removeHeldFolder(f).catch(() => {});
+    await removeHeldFolder(f, id).catch(() => {});
     expect(once).toBe(true);
     expect(isEmptyFile(f)).toBe(true);
   });
 
   it("the path has become a file at the folder's own removal (rmdir): it is left as it is", async () => {
     const f = await folderWith();
+    const id = idNow(f);
     let once = false;
     hooks.rmdir = (p) => {
       if (p !== f || once) return;
       once = true;
       lockAt(f);
     };
-    await removeHeldFolder(f).catch(() => {});
+    await removeHeldFolder(f, id).catch(() => {});
     expect(once).toBe(true);
     expect(isEmptyFile(f)).toBe(true);
   });
 
   it("something written into the folder meanwhile is removed again, and the folder goes; never a recursive removal of the path itself", async () => {
     const f = await folderWith();
+    const id = idNow(f);
     let rmdirs = 0;
     hooks.rmdir = (p) => {
       if (p !== f) return;
       if (++rmdirs === 1) writeFileSync(join(f, "late.txt"), "a late write");
     };
-    await removeHeldFolder(f);
+    await removeHeldFolder(f, id);
     expect(rmdirs).toBe(2);
     expect(existsSync(f)).toBe(false);
     expect(hooks.recursive.filter((p) => p === f)).toEqual([]);
@@ -741,12 +794,13 @@ describe("FR-868: no recursive removal against a held place's own path (the help
 
   it("written into again at every try: it gives up at its bound (the removal has failed) without a recursive removal of the path; the folder is left", async () => {
     const f = await folderWith();
+    const id = idNow(f);
     let rmdirs = 0;
     hooks.rmdir = (p) => {
       if (p === f) writeFileSync(join(f, `late-${++rmdirs}.txt`), "a late write");
     };
     const t0 = Date.now();
-    const out = await removeHeldFolder(f, Date.now() + 300).then(
+    const out = await removeHeldFolder(f, id, Date.now() + 300).then(
       () => "removed",
       (e: unknown) => e,
     );
@@ -759,13 +813,14 @@ describe("FR-868: no recursive removal against a held place's own path (the help
     expect(hooks.recursive.filter((p) => p === f)).toEqual([]);
   });
 
-  it("without a bound (shredPath's last removal): one pass more, as a recursive removal makes, then it has failed", async () => {
+  it("without a bound: one pass more, as a recursive removal makes, then it has failed", async () => {
     const f = await folderWith();
+    const id = idNow(f);
     let rmdirs = 0;
     hooks.rmdir = (p) => {
       if (p === f) writeFileSync(join(f, `late-${++rmdirs}.txt`), "a late write");
     };
-    const out = await removeHeldFolder(f).then(
+    const out = await removeHeldFolder(f, id).then(
       () => "removed",
       (e: unknown) => e,
     );
@@ -775,38 +830,160 @@ describe("FR-868: no recursive removal against a held place's own path (the help
     expect(hooks.recursive.filter((p) => p === f)).toEqual([]);
   });
 
-  it("the synchronous twin: a path that has become a file is left; something written meanwhile is removed again; written at every try it fails after one pass more; never a recursive removal of the path", async () => {
-    const f1 = await folderWith();
-    let once = false;
-    hooks.rmdirSync = (p) => {
-      if (p !== f1 || once) return;
-      once = true;
-      lockAt(f1);
+  it("T1: a symbolic link to another folder at the path from the start (the identity given is the real folder's that was there before): the helper returns, the other folder is intact, the link is left", async () => {
+    const x = target("t1");
+    const f = await folderWith();
+    const id = idNow(f);
+    swapFor(f, x, "link");
+    const out = await removeHeldFolder(f, id).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(out).toBe("resolved");
+    expect(intact(x)).toBe(true);
+    expect(isLink(f)).toBe(true);
+  });
+
+  for (const as of ["link", "folder"] as const) {
+    it(`T2: the folder swapped right before its SECOND entry's removal for ${as === "link" ? "a symbolic link to a folder" : "another real folder"} whose entries bear the same names: nothing of that folder is removed`, async () => {
+      const x = target(`t2-${as}`);
+      const f = await sameNames();
+      const id = idNow(f);
+      let removed = 0;
+      // Right after the first entry's removal has ended, before the helper goes on to the second.
+      hooks.afterRemoval = (q) => {
+        if (dirname(q) !== f || ++removed !== 1) return;
+        swapFor(f, x, as);
+      };
+      const out = await removeHeldFolder(f, id).then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+      expect(removed).toBeGreaterThanOrEqual(1);
+      expect(out).toBe("resolved");
+      if (as === "link") {
+        expect(intact(x)).toBe(true);
+        expect(isLink(f)).toBe(true);
+      } else {
+        // The other folder is the one at the path now.
+        expect(isFolder(f)).toBe(true);
+        expect(intact(f)).toBe(true);
+      }
+    });
+  }
+
+  it("T2: the folder swapped right before its own rmdir for another real folder that is EMPTY: that folder is still there afterwards", async () => {
+    const f = await folderWith();
+    const id = idNow(f);
+    let removed = 0;
+    // Right after the last (second) entry's removal has ended: the next step is the folder's own rmdir.
+    hooks.afterRemoval = (q) => {
+      if (dirname(q) !== f || ++removed !== 2) return;
+      const empty = join(kit.lib.root, `empty-${randomUUID()}`);
+      mkdirSync(empty);
+      swapFor(f, empty, "folder");
     };
-    try {
-      removeHeldFolderSync(f1);
-    } catch {
-      // judged below
-    }
-    expect(once).toBe(true);
-    expect(isEmptyFile(f1)).toBe(true);
-    const f2 = await folderWith();
-    let n2 = 0;
-    hooks.rmdirSync = (p) => {
-      if (p === f2 && ++n2 === 1) writeFileSync(join(f2, "late.txt"), "a late write");
+    const out = await removeHeldFolder(f, id).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(removed).toBe(2);
+    expect(out).toBe("resolved");
+    expect(isFolder(f)).toBe(true);
+    expect(readdirSync(f)).toEqual([]);
+  });
+});
+
+describe("FR-868 (M-1): shredPath's last removal of a folder is a plain rmdir, walked again when something was written in", () => {
+  it("T3: a SUBFOLDER swapped for a link to another folder after its last child was overwritten and removed: that folder is intact; the link is removed AS A LINK by the top folder's second walk, and the top folder is gone", async () => {
+    const x = target("t3");
+    const top = join(tmpd, `worker-${randomUUID()}`);
+    const sub = join(top, "sub");
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, "a.txt"), MARK.repeat(50));
+    writeFileSync(join(top, "z.txt"), MARK.repeat(50));
+    let swapped = false;
+    hooks.afterRemoval = (q) => {
+      if (q !== join(sub, "a.txt") || swapped) return;
+      swapped = true;
+      swapFor(sub, x, "link");
     };
-    removeHeldFolderSync(f2);
-    expect(n2).toBe(2);
-    expect(existsSync(f2)).toBe(false);
-    const f3 = await folderWith();
-    let n3 = 0;
-    hooks.rmdirSync = (p) => {
-      if (p === f3) writeFileSync(join(f3, `late-${++n3}.txt`), "a late write");
+    let walks = 0;
+    hooks.readdir = (p) => void (p === top && walks++);
+    const out = await shredPath(top, undefined, { carryOn: true }).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(swapped).toBe(true);
+    expect(out).toBe("resolved");
+    expect(intact(x)).toBe(true);
+    expect(walks).toBe(2);
+    expect(lstatSync(top, { throwIfNoEntry: false })).toBeUndefined();
+  });
+
+  it("T4: the TOP folder swapped for a link right before its last removal: shredPath resolves, the other folder is intact, the link is left", async () => {
+    const x = target("t4");
+    const top = join(tmpd, `worker-${randomUUID()}`);
+    mkdirSync(top);
+    writeFileSync(join(top, "a.txt"), MARK.repeat(50));
+    let swapped = false;
+    hooks.afterRemoval = (q) => {
+      if (q !== join(top, "a.txt") || swapped) return;
+      swapped = true;
+      swapFor(top, x, "link");
     };
-    expect(() => removeHeldFolderSync(f3)).toThrow();
-    expect(n3).toBe(2);
-    expect(isFolder(f3)).toBe(true);
-    expect(hooks.recursive.filter((p) => p === f1 || p === f2 || p === f3)).toEqual([]);
+    const out = await shredPath(top, undefined, { carryOn: true }).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(swapped).toBe(true);
+    expect(out).toBe("resolved");
+    expect(intact(x)).toBe(true);
+    expect(isLink(top)).toBe(true);
+  });
+
+  it("T8: a file written into the folder after the first walk and before its rmdir is overwritten (zeros through a descriptor held on it) and removed in a second walk, and the folder goes", async () => {
+    const f = join(tmpd, `worker-${randomUUID()}`);
+    mkdirSync(f);
+    writeFileSync(join(f, "a.txt"), MARK.repeat(50));
+    let fd: number | undefined;
+    const beforeLast = (p: string) => {
+      if (p !== f || fd !== undefined) return;
+      writeFileSync(join(f, "late.txt"), MARK.repeat(50));
+      fd = readFd(join(f, "late.txt"));
+    };
+    hooks.rmdir = beforeLast;
+    hooks.rm = (p) => beforeLast(p);
+    const out = await shredPath(f).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(out).toBe("resolved");
+    expect(fd).toBeDefined();
+    expect(zeros(fd!)).toBe(true);
+    expect(lstatSync(f, { throwIfNoEntry: false })).toBeUndefined();
+  });
+
+  it("T8: a folder written into again before every rmdir (the writer stops by itself after five files) is walked exactly twice and the ENOTEMPTY answer is thrown; the folder is left", async () => {
+    const f = join(tmpd, `worker-${randomUUID()}`);
+    mkdirSync(f);
+    writeFileSync(join(f, "a.txt"), MARK.repeat(50));
+    let writes = 0;
+    let walks = 0;
+    hooks.readdir = (p) => void (p === f && walks++);
+    const beforeLast = (p: string) => {
+      if (p === f && writes < 5) writeFileSync(join(f, `late-${++writes}.txt`), "a late write");
+    };
+    hooks.rmdir = beforeLast;
+    hooks.rm = (p) => beforeLast(p);
+    const out = await shredPath(f).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(out).toBeInstanceOf(Error);
+    expect((out as NodeJS.ErrnoException).code).toBe("ENOTEMPTY");
+    expect(walks).toBe(2);
+    expect(isFolder(f)).toBe(true);
   });
 });
 
@@ -998,6 +1175,102 @@ describe("FR-868: a lock during the last removal of a folder left IN PLACE leave
     expect(await within(h.shredded, 1_000)).not.toBe("late");
     expect(isEmptyFile(place)).toBe(true);
     expect(heldTemp.has(basename(place))).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+});
+
+describe("FR-868 (M-1): no removal reads or removes through a link put at the path", () => {
+  it("T5: the owner's last try (giveUp, removeBounded): the set-aside name swapped for a link to another folder between its identity check and the helper's first step: that folder is intact", async () => {
+    retrySeams.delaysMs = [50];
+    const x = target("t5");
+    const p = await makeProject(kit, OPEN_GOV, false, "Plain");
+    const stop = new AbortController();
+    stops.push(stop);
+    shredSeams.failFor = (path) => basename(path) === "a.txt";
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(stop.signal));
+    // The reads of the set-aside folder: the first try's walk, the one try again's walk, then the helper's (removeBounded).
+    let reads = 0;
+    let swapped: string | undefined;
+    hooks.readdir = (q) => {
+      if (dirname(q) !== tmpd || !basename(q).startsWith(`worker-${id}-`) || ++reads !== 3) return;
+      swapped = q;
+      swapFor(q, x, "link");
+    };
+    await expect(endJobsOn(d, B)).rejects.toThrow("simulated overwrite failure");
+    await endDestruction(d, false, B);
+    await until(() => retrySeams.held().length === 0, 5_000);
+    expect(swapped).toBeDefined();
+    expect(intact(x)).toBe(true);
+    expect(isLink(swapped!)).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("T6: inside lockProject (the owner's endAtLock), a folder IN PLACE swapped for a link to another folder between the hold's opens and the removal: that folder is intact, nothing is thrown out of lockProject, the place is the lock's empty file", async () => {
+    retrySeams.delaysMs = [60_000, 60_000, 60_000, 60_000];
+    lockOverwriteSeams.log = () => {};
+    const x = target("t6");
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstOnce();
+    const { id, place, input } = await workFolder(["a.txt", "b.txt"]);
+    hooks.renameFails = (from) => from === place;
+    job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    await expect(endJobsOn(d, B)).rejects.toThrow("simulated overwrite failure");
+    await endDestruction(d, false, B);
+    expect(retrySeams.held()).toEqual([place]);
+    let swapped = false;
+    lockOverwriteSeams.onHold = (q) => {
+      if (q !== place || swapped) return;
+      swapped = true;
+      swapFor(place, x, "link");
+    };
+    const out = await kit.repo.lockProject(p.id).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(swapped).toBe(true);
+    expect(out).toBe("resolved");
+    expect(intact(x)).toBe(true);
+    expect(isEmptyFile(place)).toBe(true);
+    expect(retrySeams.held()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("T7: inside lockProject (asideAtLock, before the first try), a folder IN PLACE swapped for a link to another folder between the hold's opens and the removal: that folder is intact, nothing is thrown out of lockProject, the place is the lock's empty file", async () => {
+    lockOverwriteSeams.log = () => {};
+    const x = target("t7");
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt"]);
+    hooks.renameFails = (from) => from === place;
+    const h = job(p.id, place, input);
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const ending = endJobsOn(d, 2_000).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    expect(isFolder(place)).toBe(true);
+    let swapped = false;
+    lockOverwriteSeams.onHold = (q) => {
+      if (q !== place || swapped) return;
+      swapped = true;
+      swapFor(place, x, "link");
+    };
+    const out = await kit.repo.lockProject(p.id).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    const placeAtLock = isEmptyFile(place);
+    h.leave();
+    expect(await ending).toBe("resolved");
+    await endDestruction(d, true, B);
+    expect(swapped).toBe(true);
+    expect(out).toBe("resolved");
+    expect(intact(x)).toBe(true);
+    expect(placeAtLock).toBe(true);
     expect(unhandled).toEqual([]);
   });
 });

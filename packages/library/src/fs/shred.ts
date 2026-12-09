@@ -29,7 +29,7 @@
  * (`holdTreeForOverwriteSync`) and zeroes them after it has answered (`overwriteDetached`); only a file no name reaches
  * is written.
  */
-import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, rmSync, rmdirSync, write, writeSync } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -287,17 +287,35 @@ const notEmpty = (err: unknown) => {
   const code = (err as NodeJS.ErrnoException).code;
   return code === "ENOTEMPTY" || code === "EEXIST";
 };
-/** Without a bound of time: the passes a removal makes (Node's own recursive removal makes one more at ENOTEMPTY). */
+/** Without a bound of time: the passes a removal makes, and the walks `shredPath` makes of a folder (Node's own recursive removal makes one more at ENOTEMPTY). */
 const HELD_PASSES = 2;
 
+/** Whether `lstat` (links not followed) still shows at `path` the folder `id` names: false when the path is gone, is not a directory, or has another identity. Another error is thrown. */
+async function stillTheFolder(path: string, id: FileId): Promise<boolean> {
+  let st;
+  try {
+    st = await fsp.lstat(path, { bigint: true });
+  } catch (err) {
+    if (goneOrFile(err)) return false;
+    throw err;
+  }
+  return st.isDirectory() && sameFile(st, id);
+}
+
 /**
- * FR-868 (round 29 Part 3): removes a folder that may be a HELD PLACE's own path without ever removing that path
- * recursively: what is inside is removed, then the folder itself with `rmdir`, which cannot remove a file. At each
- * answer: the path is gone or has become a file (a lock's empty file put there meanwhile): done, nothing touched. The
- * folder is not empty (something wrote into it meanwhile): what is inside is removed again, until `untilMs` (a
- * Date.now() time), or for one pass more when no bound is given; then the removal has failed (thrown).
+ * FR-868 (round 29 Part 3, ruling M-1): removes a folder that may be a HELD PLACE's own path without ever removing that
+ * path recursively, and without ever reading or removing through something put at the path: what is inside is removed,
+ * then the folder itself with `rmdir`, which cannot remove a file and does not follow a link. `id` is the identity the
+ * caller checked. Right before each entry's removal and right before the `rmdir`, `lstat` must show a directory with that
+ * identity; if the path is gone, is not a directory, or has another identity, this returns with nothing more touched
+ * (what is there is not the folder walked: a link, a pipe or another folder is not ours and is left; a stray under
+ * `.tmp` is taken by the sweep at the next opening). Between a check and the step it guards a swap is still possible, as
+ * inside Node's own recursive removal; the checks close the long windows (a file's overwrite, a wait). At `rmdir`'s
+ * answers: the path is gone or has become a file (a lock's empty file put there meanwhile): done. The folder is not empty
+ * (something wrote into it meanwhile): what is inside is removed again, until `untilMs` (a Date.now() time), or for one
+ * pass more when no bound is given; then the removal has failed (thrown). Pinned by tests T1, T2 and T5.
  */
-export async function removeHeldFolder(path: string, untilMs?: number): Promise<void> {
+export async function removeHeldFolder(path: string, id: FileId, untilMs?: number): Promise<void> {
   for (let pass = 1; ; pass++) {
     let names: string[];
     try {
@@ -307,45 +325,20 @@ export async function removeHeldFolder(path: string, untilMs?: number): Promise<
       throw err;
     }
     for (const name of names) {
+      if (!(await stillTheFolder(path, id))) return;
       try {
         await fsp.rm(join(path, name), { recursive: true, force: true });
       } catch (err) {
         if (!goneOrFile(err)) throw err;
       }
     }
+    if (!(await stillTheFolder(path, id))) return;
     try {
       await fsp.rmdir(path);
       return;
     } catch (err) {
       if (goneOrFile(err)) return;
       if (!notEmpty(err) || (untilMs === undefined ? pass >= HELD_PASSES : Date.now() >= untilMs)) throw err;
-    }
-  }
-}
-
-/** FR-868: the synchronous twin of `removeHeldFolder` (for a caller inside a lock), without a bound of time: one pass more. */
-export function removeHeldFolderSync(path: string): void {
-  for (let pass = 1; ; pass++) {
-    let names: string[];
-    try {
-      names = readdirSync(path);
-    } catch (err) {
-      if (goneOrFile(err)) return;
-      throw err;
-    }
-    for (const name of names) {
-      try {
-        rmSync(join(path, name), { recursive: true, force: true });
-      } catch (err) {
-        if (!goneOrFile(err)) throw err;
-      }
-    }
-    try {
-      rmdirSync(path);
-      return;
-    } catch (err) {
-      if (goneOrFile(err)) return;
-      if (!notEmpty(err) || pass >= HELD_PASSES) throw err;
     }
   }
 }
@@ -357,6 +350,11 @@ export function removeHeldFolderSync(path: string): void {
  * folder a destruction set aside, `destroyAside` and its owner's tries in destroy-jobs.ts): then a folder's walk goes on
  * past a child that failed, every other child is overwritten and removed, and the first failure is thrown at the end
  * with the folder left in place. A folder that is no longer the one walked still ends the walk at once.
+ * FR-868 (ruling M-1): the last removal of a folder is a plain `rmdir`, never a recursive removal (it cannot follow a
+ * link put at the path, nor remove a lock's empty file put there). Gone, or no longer a folder (ENOENT, ENOTDIR): done,
+ * nothing touched. Something written into the folder during the walk (ENOTEMPTY, EEXIST): the folder is walked again by
+ * this same checked walk, then `rmdir` again; at most two walks in all, after which that answer is thrown. Any other
+ * answer is thrown at once. Pinned by tests T3, T4 and T8.
  */
 export async function shredPath(path: string, expect?: FileId, opts: { carryOn?: boolean } = {}): Promise<void> {
   let st;
@@ -368,34 +366,41 @@ export async function shredPath(path: string, expect?: FileId, opts: { carryOn?:
   }
   if (expect !== undefined && !sameFile(st, expect)) throw new NotTheCheckedFile("other");
   if (st.isDirectory()) {
-    let failed = false;
-    let first: unknown;
-    for (const name of await fsp.readdir(path)) {
-      try {
-        await folderStill(path, st);
-      } catch (err) {
-        // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          if (failed) throw first;
-          return;
+    for (let walk = 1; ; walk++) {
+      let failed = false;
+      let first: unknown;
+      for (const name of await fsp.readdir(path)) {
+        try {
+          await folderStill(path, st);
+        } catch (err) {
+          // The folder's name is gone (removed by another program): its walk ends here, as at the start (a missing name follows nothing).
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            if (failed) throw first;
+            return;
+          }
+          throw err;
         }
-        throw err;
+        if (!opts.carryOn) {
+          await shredPath(join(path, name));
+          continue;
+        }
+        try {
+          await shredPath(join(path, name), undefined, opts);
+        } catch (err) {
+          if (!failed) first = err;
+          failed = true;
+        }
       }
-      if (!opts.carryOn) {
-        await shredPath(join(path, name));
-        continue;
-      }
+      if (failed) throw first;
+      // FR-868 (M-1): the last removal is a plain rmdir (it neither follows a link put at the path nor removes a file).
       try {
-        await shredPath(join(path, name), undefined, opts);
+        await fsp.rmdir(path);
+        return;
       } catch (err) {
-        if (!failed) first = err;
-        failed = true;
+        if (goneOrFile(err)) return;
+        if (!notEmpty(err) || walk >= HELD_PASSES) throw err;
       }
     }
-    if (failed) throw first;
-    // FR-868: never a recursive removal of the folder's own path (a lock may have put its empty file there meanwhile).
-    await removeHeldFolder(path);
-    return;
   }
   if (shredSeams.failFor?.(path)) throw new Error("simulated overwrite failure");
   if (st.isFile()) {
