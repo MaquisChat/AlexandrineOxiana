@@ -14,6 +14,12 @@ set -u
 export NODE_OPTIONS="$(echo "${NODE_OPTIONS:-}" | sed -E 's/--max-old-space-size=[0-9]+//g; s/  +/ /g; s/^ +| +$//g')"
 # ONLY="typecheck root-test e2e-app" runs just those steps (a re-run after a mend).
 ONLY="${ONLY:-}"
+# R949 (FR-872): every run that can start the media worker's Python carries ORT_DISABLE_TELEMETRY=1; the worker's own
+# suite (which on purpose holds short runs that load onnxruntime WITHOUT the switch) runs inside an empty network
+# namespace with only the loopback interface up (verify-netns.py beside this file; it needs root), so nothing can
+# leave the machine.
+export ORT_DISABLE_TELEMETRY=1
+NETNS=${AO_VERIFY_NETNS:-$(cd "$(dirname "$0")" && pwd)/verify-netns.py}
 I=${AO_VERIFY_CHECKOUT:?set AO_VERIFY_CHECKOUT to the worktree kept for verification}
 BASE=${AO_VERIFY_BASE:-claude/pdf-reader-highlights}
 label=$1; branches=$2; shift 2; extra=" $* "
@@ -52,7 +58,7 @@ step e2e-app nice -n -15 pnpm e2e -- --app-only --trace off
 if [[ "$extra" == *" ext "* ]]; then
   step e2e-extension nice -n -15 pnpm e2e -- --extension-only --trace off
 fi
-if [[ "$extra" == *" py "* ]]; then step py pnpm test:py; fi
+if [[ "$extra" == *" py "* ]]; then step py unshare -n /usr/bin/python3 -I "$NETNS" pnpm test:py; fi
 if [[ "$extra" == *" desktop "* ]]; then
   step desktop-test pnpm --filter @ao/desktop test
   step build-linux pnpm --filter @ao/desktop run build:linux
