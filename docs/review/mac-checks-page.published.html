@@ -1,0 +1,783 @@
+<title>Mac Checks, Build 25</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --surface: #ffffff;
+    --ink: #161b2c;
+    --muted: #586177;
+    --line: #dde2ee;
+    --accent: #26479f;
+    --accent-ink: #ffffff;
+    --accent-soft: #e7ecfa;
+    --good: #1c7449;
+    --good-soft: #e2f2e8;
+    --warn: #975000;
+    --warn-soft: #fbedd8;
+    --skip: #586177;
+    --skip-soft: #eceff6;
+    --shadow: 0 1px 2px rgba(22, 27, 44, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0e1220;
+      --surface: #161b2d;
+      --ink: #e7eaf5;
+      --muted: #9aa4bb;
+      --line: #293049;
+      --accent: #93abf2;
+      --accent-ink: #0e1220;
+      --accent-soft: #1c274a;
+      --good: #72d0a0;
+      --good-soft: #132f22;
+      --warn: #f0b266;
+      --warn-soft: #38290f;
+      --skip: #9aa4bb;
+      --skip-soft: #1e2438;
+      --shadow: none;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0e1220;
+    --surface: #161b2d;
+    --ink: #e7eaf5;
+    --muted: #9aa4bb;
+    --line: #293049;
+    --accent: #93abf2;
+    --accent-ink: #0e1220;
+    --accent-soft: #1c274a;
+    --good: #72d0a0;
+    --good-soft: #132f22;
+    --warn: #f0b266;
+    --warn-soft: #38290f;
+    --skip: #9aa4bb;
+    --skip-soft: #1e2438;
+    --shadow: none;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  .wrap {
+    max-width: 720px;
+    margin: 0 auto;
+    padding-top: 28px;
+    padding-bottom: 96px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  h1, h2, h3 { font-family: "Space Grotesk", Inter, system-ui, sans-serif; line-height: 1.25; margin: 0; }
+  h1 { font-size: 28px; font-weight: 600; letter-spacing: -0.01em; }
+  h2 { font-size: 21px; font-weight: 600; }
+  h3 { font-size: 17px; font-weight: 600; }
+  p { margin: 0; }
+  a { color: var(--accent); overflow-wrap: anywhere; }
+  .eyebrow { color: var(--accent); font-size: 13px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 6px; }
+  .lede { color: var(--muted); margin-top: 10px; }
+  .notice {
+    margin-top: 16px; padding: 12px 14px; border-radius: 10px;
+    background: var(--warn-soft); color: var(--ink); border: 1px solid var(--line);
+  }
+  .notice strong { color: var(--warn); }
+
+  .bar {
+    position: sticky; top: 0; z-index: 5;
+    margin: 20px -8px 0; padding: 10px 12px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .bar-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bar-text { flex: 1 1 220px; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .bar-sub { color: var(--muted); font-weight: 400; }
+  .track { height: 6px; border-radius: 3px; background: var(--skip-soft); display: flex; overflow: hidden; margin-top: 8px; }
+  .track span { display: block; height: 100%; }
+  .track .g { background: var(--good); }
+  .track .w { background: var(--warn); }
+  .track .s { background: var(--skip); opacity: 0.55; }
+  .save { font-size: 13px; color: var(--muted); margin-top: 6px; min-height: 1.4em; }
+  .save.err { color: var(--warn); }
+  button {
+    font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+    border-radius: 8px; padding: 8px 12px; border: 1px solid var(--accent);
+    background: var(--accent); color: var(--accent-ink);
+  }
+  button.quiet { background: transparent; color: var(--accent); border-color: transparent; padding: 4px 6px; font-weight: 500; }
+  button:focus-visible, a:focus-visible, summary:focus-visible, textarea:focus-visible, input:focus-visible + span {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+
+  section, details.sec { margin-top: 36px; }
+  .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .sec-count { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sec-intro { color: var(--muted); margin-top: 6px; }
+  details.sec > summary { cursor: pointer; list-style: none; padding: 14px; border: 1px dashed var(--line); border-radius: 12px; background: var(--surface); }
+  details.sec > summary::-webkit-details-marker { display: none; }
+  details.sec > summary .hint { display: block; color: var(--accent); font-size: 14px; font-weight: 600; margin-top: 8px; }
+  details.sec[open] > summary .hint { display: none; }
+
+  .card {
+    margin-top: 14px; padding: 16px; background: var(--surface);
+    border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .card, section, details.sec { scroll-margin-top: 110px; }
+  .card[data-state="good"] { border-left-color: var(--good); }
+  .card[data-state="warn"] { border-left-color: var(--warn); }
+  .card[data-state="skip"] { border-left-color: var(--skip); }
+  .card-head { display: flex; gap: 10px; align-items: baseline; }
+  .num { color: var(--muted); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; min-width: 1.6em; }
+  .card-head h3 { flex: 1; }
+  .min { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .why { color: var(--muted); margin-top: 6px; font-size: 15px; }
+  .tag { display: inline-block; margin-top: 8px; font-size: 13px; padding: 2px 8px; border-radius: 999px; background: var(--skip-soft); color: var(--muted); }
+  ol.steps { margin: 12px 0 0; padding-left: 22px; }
+  ol.steps li { margin-top: 4px; overflow-wrap: anywhere; }
+  .expect { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); }
+  .expect b { display: block; font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin-bottom: 2px; }
+  fieldset { border: 0; margin: 14px 0 0; padding: 0; min-width: 0; }
+  legend { padding: 0; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  .opts { display: grid; gap: 6px; }
+  .opt { position: relative; display: block; cursor: pointer; }
+  .opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .opt span {
+    display: block; padding: 10px 12px 10px 38px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface); position: relative;
+  }
+  .opt span::before {
+    content: ""; position: absolute; left: 12px; top: 50%; width: 16px; height: 16px; margin-top: -8px;
+    border-radius: 50%; border: 2px solid var(--muted); background: var(--surface);
+  }
+  .opt:hover span { border-color: var(--muted); }
+  .opt input:checked + span { font-weight: 600; }
+  .opt[data-kind="good"] input:checked + span { background: var(--good-soft); border-color: var(--good); }
+  .opt[data-kind="good"] input:checked + span::before { border-color: var(--good); background: var(--good); box-shadow: inset 0 0 0 3px var(--good-soft); }
+  .opt[data-kind="warn"] input:checked + span { background: var(--warn-soft); border-color: var(--warn); }
+  .opt[data-kind="warn"] input:checked + span::before { border-color: var(--warn); background: var(--warn); box-shadow: inset 0 0 0 3px var(--warn-soft); }
+  .opt[data-kind="skip"] input:checked + span { background: var(--skip-soft); border-color: var(--skip); }
+  .opt[data-kind="skip"] input:checked + span::before { border-color: var(--skip); background: var(--skip); box-shadow: inset 0 0 0 3px var(--skip-soft); }
+  .opt[data-kind="chosen"] input:checked + span { background: var(--accent-soft); border-color: var(--accent); }
+  .opt[data-kind="chosen"] input:checked + span::before { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px var(--accent-soft); }
+  .opt span { overflow-wrap: anywhere; }
+  .opt .letter { font-weight: 700; margin-right: 4px; }
+  .opt .rec { display: inline-block; margin-left: 6px; font-style: normal; font-size: 13px; font-weight: 600; color: var(--accent); }
+  .card[data-state="chosen"] { border-left-color: var(--accent); }
+  .sents { margin-top: 12px; display: grid; gap: 8px; }
+  .sent { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  .sent-head { display: flex; gap: 8px; align-items: baseline; font-size: 13px; color: var(--muted); }
+  .sent-n { font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; }
+  .sent-text { margin-top: 2px; overflow-wrap: anywhere; }
+  .note-row { margin-top: 10px; }
+  .note-row label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 4px; }
+  textarea {
+    width: 100%; min-height: 44px; resize: vertical; font: inherit; font-size: 16px; color: var(--ink);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  }
+  .card-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; min-height: 28px; }
+  .from { color: var(--muted); font-size: 12px; }
+
+  .copybox { margin-top: 10px; display: none; }
+  .copybox.on { display: block; }
+  .copybox textarea { min-height: 160px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  .end { margin-top: 40px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+  .end p + p { margin-top: 8px; }
+  @media (max-width: 480px) {
+    h1 { font-size: 24px; }
+    .card { padding: 14px 12px; }
+    .bar { margin-left: 0; margin-right: 0; padding: 8px 10px; }
+    .bar-row { gap: 8px; flex-wrap: nowrap; align-items: flex-start; }
+    .bar-text { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+    .bar button { font-size: 13px; padding: 6px 10px; white-space: nowrap; }
+    .save { font-size: 12px; }
+  }
+</style>
+
+<div class="wrap">
+  <header>
+    <p class="eyebrow">Alexandrine Oxiana</p>
+    <h1 id="page-title">Mac checks</h1>
+    <p class="lede">Go down the list on your Mac. For each check, do the steps, then click what happened. Your answers are saved as you click, so you can stop and come back. A note is never required, but helps when something looked wrong. The first section is reading only: sentences to approve before they are built.</p>
+    <div class="notice" id="notice" hidden></div>
+  </header>
+
+  <div class="bar" role="region" aria-label="Progress">
+    <div class="bar-row">
+      <div class="bar-text" id="bar-text">Loading…</div>
+      <button type="button" id="copy-btn">Copy my answers</button>
+    </div>
+    <div class="track" aria-hidden="true"><span class="g" id="t-g"></span><span class="w" id="t-w"></span><span class="s" id="t-s"></span></div>
+    <div class="save" id="save" aria-live="polite"></div>
+    <div class="copybox" id="copybox">
+      <label for="copytext" class="save">Select all of this and copy it, then paste it into the chat:</label>
+      <textarea id="copytext" readonly></textarea>
+    </div>
+  </div>
+
+  <main id="main"></main>
+
+  <div class="end">
+    <p><strong>When you are done</strong> (or have done as much as you want), say so in the chat. I can read the answers you clicked here; you do not need to copy them unless this page says they were saved on this device only.</p>
+    <p>Anything marked "something looked wrong" or "did not work" is what I will look at first.</p>
+  </div>
+</div>
+
+<script type="application/json" id="checks">{"build": 29, "ready": true, "notice": "9 December, 11:18 am Central: BUILD 29 IS CONFIRMED GREEN. Your photo of GitHub's page shows both runs named “Build request 29: …” with a green tick (CI #423 and Desktop (macOS) #41), so build 29 is the build to test, and every card can be done with it. I have marked the first card “Both green” for you. From that card one thing is still open: the two lines that begin “telemetry:” and “one-job:” on the page of the run “Desktop (macOS)” (its step 5); a photo of that box is enough. What is new for you: under “Files”, a right click on a destroyed file's line offers “Hide from this list”, and “List again” brings hidden lines back; its card is the last one of the section “What builds 24 to 29 changed”. It was walked in the running app of build 29, and so were four of the six older cards of that section again; they did what their cards say. Also new since build 26: under “Files” a destroyed file's line says “destroyed on” and the date (its first word is the file's kind as the list writes it, “audio” for a recording); “Re-transcribe” stays grey for a moment until the app knows which speech models you have installed; the Import's “Scan” says its refusal once, and the extension's refusal names what is missing. Build 27 changed how a destruction overwrites a file, and build 28 what happens when an overwrite fails; both could only be tested on Linux, so the two destruction cards are their first run on a Mac: if a destruction fails or says something new, please tell me at once. Every sentence and decision on this page is answered; what is open from you are the hands-on cards.", "sections": [{"id": "sentences", "kind": "sentences", "title": "To read now: the new sentences for scheduled profile checks", "intro": "These are all the words the first stage of scheduled profile checks would add to the app: 42 sentences, labels and buttons, in five groups (S42 was added on 3 December, in the fourth group). No screen with these words is built until you have answered. In them, {p} is the project's name, {date} a day such as “7 Dec”, {n} a number, and {reason} the app's own reason in its existing words (for example “Protocol expired on 1 December 2026”).", "checks": [{"id": "sent-1", "title": "The “Capture profile” form (S1 to S6)", "why": "Shown on the Capture screen, in the form where you capture a profile.", "items": [{"n": "S1", "role": "label", "text": "\"Check again\""}, {"n": "S2", "role": "choices", "text": "\"Never\" · \"Every day\" · \"Every week\""}, {"n": "S3", "role": "hint", "text": "\"With every day or every week, the app captures this profile again by itself while it is open, and saves what is new as this capture does. A check always reads the whole profile: a “Posts until” date and a maximum number of items are not kept for it.\""}, {"n": "S4", "role": "note (a \"Posts from\" date with a check chosen)", "text": "\"Checks keep the “Posts from” date, so posts removed from the platform are not noticed for this profile.\""}, {"n": "S5", "role": "after the start, schedule set", "text": "\"The capture has started. This profile is checked again every week; the next check is on {date}.\" (and \"every day\")"}, {"n": "S6", "role": "after the start, schedule not set", "text": "\"The capture has started, but its scheduled check could not be set: {reason} Set it under “Scheduled checks” below.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 2}, {"id": "sent-2", "title": "The “Scheduled checks” list (S7 to S28)", "why": "Shown in the new list on the Capture screen, below the capture queue. S28 is a line in the capture queue itself.", "items": [{"n": "S7", "role": "heading", "text": "\"Scheduled checks\""}, {"n": "S8", "role": "intro", "text": "\"These profiles are captured again by themselves while the app is open. A check that was due while the app was closed runs once, a few minutes after the library is opened.\""}, {"n": "S9", "role": "empty", "text": "\"No profile is checked by itself yet. Choose “Check again” when you capture a profile, or add one you captured earlier.\""}, {"n": "S10", "role": "columns", "text": "\"Profile\" · \"How often\" · \"Last check\" · \"Next check\"; values \"Every day\" · \"Every week\""}, {"n": "S11", "role": "after Remove", "text": "\"The scheduled check of this profile is removed. Nothing it captured is removed.\""}, {"n": "S12", "role": "buttons", "text": "\"Check now\" · \"Pause\" · \"Resume\" · \"Remove\" · \"Add a profile\" · \"Add\" · \"Cancel\""}, {"n": "S13", "role": "after Check now", "text": "\"The check has started. Its progress is shown in the capture queue.\""}, {"n": "S14", "role": "after Add or a change", "text": "\"This profile is checked again every week; the next check is on {date}.\" (and \"every day\")"}, {"n": "S15", "role": "last check, none", "text": "\"Not checked yet\""}, {"n": "S16", "role": "refused", "text": "\"{date} — could not run: {reason}\""}, {"n": "S17", "role": "failed", "text": "\"{date} — failed: {reason}\""}, {"n": "S18", "role": "completed", "text": "\"{date} — {change line}\""}, {"n": "S19", "role": "failed, sign-in (NOT built in this stage after all: the app cannot yet tell that the computer is asking for permission; see the chat of 3 December)", "text": "\"{date} — failed: the browser's sign-in could not be read, because the computer asked for permission and nobody answered within 15 minutes.\""}, {"n": "S20", "role": "attempt without outcome, or paused run", "text": "\"{date} — did not finish. Press “Resume downloads” to go on, or stop that download.\""}, {"n": "S21", "role": "stopped", "text": "\"{date} — stopped by you\""}, {"n": "S22", "role": "checking", "text": "\"Checking now\""}, {"n": "S23", "role": "paused", "text": "\"Paused\" (next check \"—\")"}, {"n": "S24", "role": "next check held, run waiting", "text": "\"Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on.\""}, {"n": "S25", "role": "next check held, busy", "text": "\"Waiting for another download of this project to finish.\""}, {"n": "S26", "role": "next check held, read-only", "text": "\"Waiting: the library cannot be changed right now.\""}, {"n": "S27", "role": "next check due", "text": "\"Due now\""}, {"n": "S28", "role": "queue line", "text": "\"Started by a scheduled check.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 6}, {"id": "sent-3", "title": "“Add a profile” (S29 to S33)", "why": "Shown when you add a profile you captured earlier to the list.", "items": [{"n": "S29", "role": "label", "text": "\"Profile\"; option \"{Platform} · {title}\""}, {"n": "S30", "role": "label", "text": "\"How often\""}, {"n": "S31", "role": "hint", "text": "\"The check repeats the options of this profile's last capture, with the legal basis you confirm here.\""}, {"n": "S32", "role": "legal basis hint (rules need one)", "text": "\"This project's rules need a legal basis for social-media data that can identify people. Confirm it here; each check records it with what it saves.\""}, {"n": "S33", "role": "no candidates", "text": "\"There is no profile captured earlier in this project to add. Capture a profile above and choose “Check again”.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 2}, {"id": "sent-4", "title": "When something goes wrong (S34 to S37, and S42)", "why": "S36 is the notice shown on every screen while a profile's last check was refused or failed.", "items": [{"n": "S34", "role": "newer", "text": "\"The scheduled checks of this project were saved by a newer version of the app, so they do not run here. Update the app to change them.\""}, {"n": "S35", "role": "unreadable", "text": "\"The scheduled checks of this project could not be read, so none of them runs. Nothing else in the project is affected.\""}, {"n": "S36", "role": "the notice", "text": "\"The last scheduled check of a profile in {p} could not run or failed. The reason is under “Scheduled checks” on the Capture screen; the check is tried again at its next time.\""}, {"n": "S37", "role": "a change not saved", "text": "\"This could not be saved.\""}, {"n": "S42", "role": "added 3 December: next check waiting, the project's rules cannot be read", "text": "\"Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 2}, {"id": "sent-5", "title": "The “what changed” line (S38 to S41)", "why": "Pieces joined with commas after a check, for example “3 new videos, 1 removed, bio changed”. It says “post” on Instagram and TikTok and “video” on YouTube.", "items": [{"n": "S38", "role": "", "text": "\"{n} new post\" / \"{n} new posts\" · \"{n} new video\" / \"{n} new videos\""}, {"n": "S39", "role": "", "text": "\"{n} removed\" · \"{n} back on the platform\" · \"{n} caption edited\" / \"{n} captions edited\" · \"{n} not saved\""}, {"n": "S40", "role": "", "text": "\"name changed\" · \"bio changed\" · \"links changed\""}, {"n": "S41", "role": "nothing", "text": "\"nothing new\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 1}]}, {"id": "sentences2", "kind": "sentences", "title": "To read now: the new sentences for saved pages and saved comments (stage 2)", "intro": "Stage 2 makes the text of pages saved with the browser extension searchable, and shows saved comments with their post and makes them searchable too. These are all the words it would add: 28 sentences, 23 new and 5 that change an existing sentence (each of those shows the present words after “was”). No screen with these words is built until you have answered. In them, {n}, {m} and {r} are numbers, {v} is the legal basis you typed, {date} is a day such as “3 Dec 2026”, {author} is a commenter, and {error} is the app's own reason.", "checks": [{"id": "s2sent-1", "title": "The extension and the Governance screen (N1 to N6)", "why": "Web pages get their own legal basis. Until you set one, pages saved with the extension borrow the social-media basis, and these sentences say so.", "items": [{"n": "N1", "role": "shown by the extension after a page is saved", "text": "\"This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.\""}, {"n": "N2", "role": "label", "text": "\"Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)\" (its hint is the existing \"For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason.\")"}, {"n": "N3", "role": "reason dialog", "text": "\"Setting the default legal basis for web pages to “{v}”\""}, {"n": "N4", "role": "changes an existing sentence: label (was \"Default legal basis for captures from the web (recorded with each capture that gives none)\")", "text": "\"Default legal basis for social-media captures (recorded with each capture that gives none)\""}, {"n": "N5", "role": "changes an existing sentence: reason dialog (was \"Setting the default legal basis for captures from the web to “{v}”\")", "text": "\"Setting the default legal basis for social-media captures to “{v}”\""}, {"n": "N6", "role": "warning", "text": "\"Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s2sent-2", "title": "A page's details, and the “Make saved pages searchable” button (N7 to N14)", "why": "Pages you saved before this build become searchable only when you press this button on the Library screen.", "items": [{"n": "N7", "role": "evidence name", "text": "\"the details the page declares\" (read as \"… (from the details the page declares)\")"}, {"n": "N8", "role": "above the button, when pages are not searchable yet", "text": "\"1 page saved with the browser extension is not searchable yet.\" / \"{n} pages saved with the browser extension are not searchable yet.\""}, {"n": "N9", "role": "what the button does", "text": "\"The app reads each saved page and adds its text to the search. Nothing else in the pages is changed.\""}, {"n": "N10", "role": "button and progress", "text": "\"Make saved pages searchable\"; progress label \"Saved pages progress\"; while running: \"Reading the saved pages' text.\""}, {"n": "N11", "role": "when it has finished", "text": "\"Finished: 1 page made searchable.\" / \"Finished: {n} pages made searchable.\" with, when some failed, \", {m} could not be read.\" in place of the full stop."}, {"n": "N12", "role": "when it stopped early", "text": "\"Stopped before the end, because the project was locked or the library closed. Press “Make saved pages searchable” again to go on with the pages left.\""}, {"n": "N13", "role": "when it failed", "text": "\"The saved pages could not be made searchable. {error}\""}, {"n": "N14", "role": "when the button is pressed while it runs", "text": "\"The saved pages of this project are already being read.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s2sent-3", "title": "Saved comments, shown with their post (N15 to N23)", "why": "Comments are other people's words and names, so the app says so before it shows them.", "items": [{"n": "N15", "role": "heading", "text": "\"Saved comments\""}, {"n": "N16", "role": "under the heading", "text": "\"Comments are other people's words and names. They were saved with this post on {date} and are shown as they were saved.\""}, {"n": "N17", "role": "buttons", "text": "\"Show the comments\" · \"Hide the comments\""}, {"n": "N18", "role": "count", "text": "\"1 comment\" / \"{n} comments\" / \"{n} comments, {r} of them replies\"; a reply's line: \"In reply to {author}\""}, {"n": "N19", "role": "when a post has more than 2,000 comments", "text": "\"The first 2,000 of {n} comments are shown. All of them are searchable.\""}, {"n": "N20", "role": "authors", "text": "\"Commenter {n}\" · \"The account that posted\" · \"Unknown commenter\""}, {"n": "N21", "role": "pseudonymized", "text": "\"This project's rules pseudonymize names, so commenters are shown by number.\""}, {"n": "N22", "role": "unreadable", "text": "\"The saved comments could not be read. The file is kept as it was.\""}, {"n": "N23", "role": "loading", "text": "\"Reading the saved comments…\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s2sent-4", "title": "Search results (N24 to N28)", "why": "A search hit says when it was found in a comment; three existing notices about the search index now name comments too.", "items": [{"n": "N24", "role": "hit", "text": "\"Found in a saved comment\""}, {"n": "N25", "role": "partial", "text": "\"(Only part of its saved comments is searchable)\""}, {"n": "N26", "role": "changes an existing sentence: (was \"The search index is being rebuilt: annotations become searchable when it finishes.\")", "text": "\"The search index is being rebuilt: annotations and saved comments become searchable when it finishes.\""}, {"n": "N27", "role": "changes an existing sentence: (was \"Annotations are not searchable yet: …\")", "text": "\"Annotations and saved comments are not searchable yet: this library's search index needs rebuilding. To rebuild it now, close the library here and run the command-line tool's rebuild-index command on it; other searches work meanwhile.\""}, {"n": "N28", "role": "changes an existing sentence: (was \"… not the full text, and not annotations.\")", "text": "\"This library is open read-only, so only titles are searched: not the full text, not annotations and not saved comments.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 2}]}, {"id": "sentences3", "kind": "sentences", "title": "To read now: the new sentences for saving a web page from its address (stage 3)", "intro": "Stage 3 lets you paste a web address on the Capture screen. The app opens the page once in a separate browser that it downloads for this purpose (signed out, with nothing of yours) and saves a picture of the whole page, a PDF and the page's text. These are all the words it would add: 63 entries, 62 new and one that changes a stage 2 sentence (P28 replaces N2). The first group (P1 to P17) belongs to a small trial build whose only job is to check that the browser works on your Mac; those words go away again in a later build. No screen with these words is built until you have answered. In them, {n}, {w}, {h} and {s} are numbers, {size} is a size such as “105 MB”, {status} is the number the site answered (such as 404), {reason} is the app's own reason and {note} is the page cleaner's.", "checks": [{"id": "s3sent-1", "title": "The trial build (P1 to P17)", "why": "A first small build downloads the browser and makes one PDF and one picture of a public test page, so that you can confirm it works on your Mac before anything is built on it. Nothing is added to a library.", "items": [{"n": "P1", "role": "heading", "text": "\"Trial: the browser for saving web pages (temporary)\""}, {"n": "P2", "role": "sentence", "text": "\"This trial downloads the browser the app will use to save web pages (about 105 MB) and uses it once to make a PDF and a picture of one public test page, https://example.com/. Nothing is added to a library. It is here only to check that the browser works on this Mac, and it goes in a later build.\""}, {"n": "P3", "role": "buttons", "text": "\"Download the browser and try it\" · \"Try it again\""}, {"n": "P4", "role": "progress", "text": "\"Downloading the browser…\" · \"Starting the browser and opening the test page…\""}, {"n": "P5", "role": "sentence", "text": "\"The browser works on this computer. It made a PDF of {n} page ({size}) and a picture of {w} × {h} pixels in {s} seconds.\" (\"{n} pages\" for more than one)"}, {"n": "P6", "role": "details heading and lines", "text": "\"Details for the developers\" · \"Browser: {version}\" · \"Signature: {signature}\" · \"The download was marked as quarantined: yes\" / \"… no\""}, {"n": "P7", "role": "button", "text": "\"Copy the details\""}, {"n": "P8", "role": "sentence", "text": "\"macOS marked the downloaded browser as quarantined and the app could not clear the mark, so it was not started. Nothing was installed.\""}, {"n": "P9", "role": "sentence", "text": "\"macOS stopped the browser as soon as it started, which usually means it did not accept the browser's signature. The browser cannot be used on this Mac yet.\""}, {"n": "P10", "role": "sentence", "text": "\"The downloaded browser is not made for this kind of Mac, so it could not start.\""}, {"n": "P11", "role": "sentence", "text": "\"The browser could not be started, because the app's tools folder does not allow programs to run.\""}, {"n": "P12", "role": "sentence", "text": "\"The browser started but did not answer within 30 seconds, so it was stopped.\""}, {"n": "P13", "role": "sentence", "text": "\"The browser started but could not open the test page within 30 seconds. Check the internet connection, then try again.\""}, {"n": "P14", "role": "sentence", "text": "\"The browser opened the test page but could not make a PDF of it.\""}, {"n": "P15", "role": "sentence", "text": "\"The browser made the PDF but could not make the picture of the page.\""}, {"n": "P16", "role": "sentence", "text": "\"The browser stopped unexpectedly during the trial.\""}, {"n": "P17", "role": "sentence", "text": "\"If macOS showed a message or asked for a permission during the trial, write down what it said: that is part of what this trial checks.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s3sent-2", "title": "The Optional tools screen and the first-use question (P18 to P26)", "why": "The browser is an optional tool like the others: offered when first needed, downloaded once, checked before every use, removable.", "items": [{"n": "P18", "role": "name", "text": "\"Browser for saving web pages\""}, {"n": "P19", "role": "purpose", "text": "\"Opens a web address you paste on the Capture screen in a separate browser, signed out and with nothing of yours, and saves a picture of the whole page, a PDF and its text (Chrome Headless Shell, from Chrome for Testing).\""}, {"n": "P20", "role": "without", "text": "\"Web pages cannot be saved from a pasted address; they can still be saved with the browser extension.\""}, {"n": "P21", "role": "notice", "text": "\"This browser is published by Google under the Chromium licences for automated use. The app downloads the exact version it was built with and checks it before every use.\""}, {"n": "P22", "role": "missing", "text": "\"The browser for saving web pages is not installed on this computer, so pasted addresses cannot be saved.\""}, {"n": "P23", "role": "activity", "text": "\"Save web pages from their address\" — hint \"Paste a web address on the Capture screen and keep the page as a picture, a PDF and its text.\""}, {"n": "P24", "role": "offer", "text": "\"Saving a pasted address needs the browser for saving web pages, a download of about {size} used only for this. It is downloaded once from Google's Chrome for Testing site and checked before every use.\" — button \"Download the browser\"; progress \"Downloading the browser… {n}%\""}, {"n": "P25", "role": "outdated", "text": "\"This version of the app needs a newer browser for saving web pages, because the one on this computer may have known security faults. Update it on the Optional tools screen (about {size}).\""}, {"n": "P26", "role": "changed", "text": "\"The browser for saving web pages on this computer is not the one the app downloaded (one of its files has changed), so it was not started. Remove it on the Optional tools screen and download it again.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s3sent-3", "title": "The Governance screen (P27 to P29)", "why": "Saving a pasted address is its own switch in a project's rules, off until you turn it on, and it needs the legal basis for web pages.", "items": [{"n": "P27", "role": "method", "text": "\"Pasted addresses: web pages the app opens and saves in its own browser\""}, {"n": "P28", "role": "changes a stage 2 sentence (N2): label", "text": "\"Default legal basis for web pages (saved with the browser extension or from a pasted address; recorded with each page that gives none)\""}, {"n": "P29", "role": "need", "text": "\"Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 1}, {"id": "s3sent-4", "title": "The Capture screen: “Save a web page” (P30 to P39, P42)", "why": "The address box, its buttons, and what it says before anything is opened.", "items": [{"n": "P30", "role": "heading", "text": "\"Save a web page\""}, {"n": "P31", "role": "sentence", "text": "\"Paste the address of a web page. The app opens it once in its own browser, signed out and with nothing of yours, and saves a picture of the whole page, a PDF, its text and its details.\""}, {"n": "P32", "role": "label and buttons", "text": "\"Web page address\" · \"Save the page\" · \"Stop\""}, {"n": "P33", "role": "hint", "text": "\"For a page behind a sign-in or a consent banner, use the browser extension instead: it saves the page as you see it.\""}, {"n": "P34", "role": "off", "text": "\"Saving pasted addresses is switched off in this project's rules. Turn on “Pasted addresses” on the Governance screen to use it.\""}, {"n": "P35", "role": "progress", "text": "\"Opening the page…\" · \"Saving the page…\""}, {"n": "P36", "role": "done", "text": "\"The page is saved: a picture, a PDF and its text.\" — link \"Show it in the library\"; when the HTML was refused: \"The page is saved as a picture and a PDF; its HTML was not kept: {note}\""}, {"n": "P37", "role": "legal field", "text": "\"Legal basis for this page\" — hint \"This project's rules need a legal basis for web pages that can identify people, and give no default. It is recorded with the page.\""}, {"n": "P38", "role": "sentence", "text": "\"Enter the legal basis for this page. This project's rules need one for web pages that can identify people, and they give no default.\""}, {"n": "P39", "role": "sentence", "text": "\"Paste the address of a web page.\""}, {"n": "P42", "role": "sentence", "text": "\"This is a YouTube, Instagram or TikTok address. Capture it under “Capture links” or “Capture profile” above, which save the post with its details.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s3sent-5", "title": "What was not saved, or only partly, and why (P43 to P57)", "why": "Refusals, limits reached, and pages that come out empty or blocked.", "items": [{"n": "P43", "role": "sentence", "text": "\"The page was not saved: its address leads to this computer or to a private network (such as a home or office network), which the app's browser never opens.\""}, {"n": "P44", "role": "sentence", "text": "\"Some parts of the page were not loaded, because they are on this computer or on a private network; the saved copy shows the page without them.\""}, {"n": "P45", "role": "sentence", "text": "\"The page was not saved: its address uses a port other than the usual web ports (80 and 443), which the app's browser does not open.\""}, {"n": "P46", "role": "sentence", "text": "\"The page did not answer within 30 seconds, so nothing was saved. Try again later.\""}, {"n": "P47", "role": "sentence", "text": "\"The page was still loading after 30 seconds; it is saved as it was then.\""}, {"n": "P48", "role": "sentence", "text": "\"Saving the page took longer than 90 seconds, so it was stopped and nothing was saved.\""}, {"n": "P49", "role": "sentence", "text": "\"The picture shows only the top of the page (16,384 pixels), because the page is longer than that.\""}, {"n": "P50", "role": "sentence", "text": "\"The PDF holds only the first 100 pages of this page.\""}, {"n": "P51", "role": "sentence", "text": "\"The page loaded more than 100 MB, so loading was stopped there; the page is saved as it was then.\""}, {"n": "P52", "role": "sentence", "text": "\"The page used more memory than the app allows (1.5 GB), so it was stopped and nothing was saved.\""}, {"n": "P53", "role": "sentence", "text": "\"The page's PDF was larger than 50 MB, so it was not kept; the picture and the text were.\""}, {"n": "P54", "role": "sentence", "text": "\"The page's picture was larger than 25 MB, so it was not kept; the PDF and the text were.\""}, {"n": "P55", "role": "sentence", "text": "\"The address answered “{status}” (for example, page not found). The page is saved as the site showed it.\""}, {"n": "P56", "role": "sentence", "text": "\"The saved page looks empty or blocked: the site may need a sign-in, show a consent banner, or refuse automated browsers. To save it as you see it, use the browser extension.\""}, {"n": "P57", "role": "sentence", "text": "\"The address leads to a file to download, not a web page, so nothing was saved. To keep a file from the web, download it and add it to the library.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}, {"id": "s3sent-6", "title": "Stopping, and the rest (P59 to P66)", "why": "What the screen says when a save is stopped, by you, by a lock or by a close, and when the browser fails.", "items": [{"n": "P59", "role": "sentence", "text": "\"Another page is being saved. Wait until it has finished, then try again.\""}, {"n": "P60", "role": "sentence", "text": "\"Stopped. Nothing was saved.\""}, {"n": "P61", "role": "sentence", "text": "\"Stopped because the project was locked. Nothing of the page was kept.\""}, {"n": "P62", "role": "sentence", "text": "\"Stopped because the library was closed or moved. Nothing was saved.\""}, {"n": "P63", "role": "sentence", "text": "\"The app's browser stopped unexpectedly while opening the page, so nothing was saved. Try again; if it happens again, the page may be too heavy for it.\""}, {"n": "P64", "role": "sentence", "text": "\"The browser for saving web pages could not be started: {one of P9–P12}\""}, {"n": "P65", "role": "sentence", "text": "\"The page was not saved: {reason}\""}, {"n": "P66", "role": "file label", "text": "\"page PDF\" (beside the existing \"page screenshot\" and \"page snapshot\")"}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 2}]}, {"id": "decisions", "kind": "decisions", "title": "To decide now: fourteen questions with lettered answers", "intro": "Each question has two or three answers; pick one. My recommendation is marked, with the reason in the question's text. Nothing a person can see is built on a recommendation before you have answered. A to E are about saved pages and saved comments (stage 2); 38 is about encrypted projects and comes from a fault found on 3 December; 39 is about destroying texts and was added on 3 December at 4:34 pm Central; 41 is about files you add yourself and was added on 7 December; the five marked “Stage 3” are about saving a web page from a pasted address (stage 3's own question E is the same as 38).", "checks": [{"id": "dec-A", "title": "A. Which saved pages get their text in the search?", "why": "The text of a page saved with the browser extension becomes searchable. A saved Instagram or TikTok page also shows comments, and their text would then be searchable without the rules for comments (question C).", "options": [{"letter": "a", "text": "Web pages only (articles, reports, any page that is not a social post).", "recommended": true}, {"letter": "b", "text": "Also the pages of social posts saved with the extension."}]}, {"id": "dec-B", "title": "B. What does the button “Make saved pages searchable” add to pages saved earlier?", "why": "Pages saved before this build become searchable only when you press one button. The design says the press only adds; filling in details changes what those sources show.", "options": [{"letter": "a", "text": "Their text only.", "recommended": true}, {"letter": "b", "text": "Their text, and also the title, author, date and site the page itself declares (each marked as “from the page”)."}]}, {"id": "dec-C", "title": "C. How are commenters' names treated?", "why": "Saved comments are other people's words and names. They will be shown with their post and their text becomes searchable.", "options": [{"letter": "a", "text": "Names are never searchable. They are shown, except in a project whose rules replace names: there they read “Commenter 1”, “Commenter 2”…", "recommended": true}, {"letter": "b", "text": "Names are never searchable, and are shown by name in every project."}, {"letter": "c", "text": "Names are never shown: always “Commenter 1”, “Commenter 2”…"}]}, {"id": "dec-D", "title": "D. Comments of videos saved before this build: when do they become searchable?", "why": "Comments you already saved are in the library but not in the search. Making them searchable rebuilds the search index; nothing in the library itself changes.", "options": [{"letter": "a", "text": "By themselves, the first time the library is opened after the update.", "recommended": true}, {"letter": "b", "text": "Only after you press a button, as for saved pages."}]}, {"id": "dec-E", "title": "E. Where does the warning show that web pages are saved under the social-media legal basis?", "why": "Until you record a legal basis for web pages, pages saved with the extension borrow the one for social media (your earlier answer). The warning says so.", "options": [{"letter": "a", "text": "In the extension with each saved page, and on the project's Governance screen.", "recommended": true}, {"letter": "b", "text": "There, and also as a notice on every screen until a legal basis for web pages is recorded."}]}, {"id": "dec-38", "title": "38. Where may the app keep an UNSEALED working copy while it works on a file of an encrypted project?", "why": "The programs that transcribe a recording, read a scanned PDF or make a viewing copy cannot read a sealed file. For the length of a job (an hour for a long interview) an unsealed working copy has to exist somewhere. Today it lies in the library's own temporary folder. Whatever you choose, locking the project will end the job and remove the copy at once.", "options": [{"letter": "a", "text": "Inside the library's own folder, as now. The copy never leaves the disk the library is on: good for a library on an encrypted external disk, bad for a library in a folder that a sync service copies (iCloud Drive, Dropbox, a network share), because the unsealed copy can be copied away."}, {"letter": "b", "text": "In a private folder on this computer, outside the library, removed when the job ends, when the project is locked and at every start of the app. A synced or shared library folder then never holds an unsealed copy; the price is that the copy is on the computer's own disk for the length of the job.", "recommended": true}, {"letter": "c", "text": "As (a), and the app warns when a library that holds an encrypted project lies in a folder that a sync service copies."}]}, {"id": "dec-39", "title": "39. “Destroy raw data” keeps transcripts, scan text and a saved page's text. Should the app be able to destroy those too?", "why": "Today the Governance screen's “Destroy raw data” destroys every original file whose retention date has passed (recordings, scans, saved pages) with its viewing copies, and its dialog says so: “Transcripts and other text made from them are kept.” Those texts stay in the project and stay searchable, and no screen can destroy them. So if a participant withdraws, you cannot remove their words inside the app. The engine can already destroy such texts safely (two of build 24's mends are about exactly that), but nothing in the app asks it to. I found this on 3 December while correcting two check cards. I recommend b: a tick box covers the end of a study, and a withdrawal needs one person's material gone without waiting for the project's date.", "options": [{"letter": "a", "text": "Add a tick box to the “Destroy raw data” dialog, off by default: also destroy the texts made from these files. One new sentence, for you to read first. A small change."}, {"letter": "b", "text": "The tick box of a, and also put on the Phase 2 list: destroying ONE source with its texts before the retention date (for a participant who withdraws), with a short design for you first.", "recommended": true}, {"letter": "c", "text": "Leave it as it is: raw data only. Texts are kept on purpose (recordings go, transcripts stay)."}]}, {"id": "dec-40", "title": "40. After “Destroy raw data”, a kept transcript can no longer be corrected. What should happen?", "why": "Found on 3 December while tracing the screens for these cards; it is in every build you have. When a recording has been destroyed, its transcript is kept, and the transcript screen still offers “Edit” and “Save edits as a new version”. But every save is refused, with: “Your edits were not saved and are still here. Something changed in the meantime. The file this would be made from is no longer there.” The cause is an old rule of the engine: nothing may be made again from destroyed raw data. It was meant to stop a new transcription or scan reading of a destroyed file, and it also catches a person's own corrections. I recommend a: researchers correct and anonymise transcripts long after the recordings had to go, and an edit takes nothing from the recording. Because it changes a rule about destroyed data, I would build a with the full review process.", "options": [{"letter": "a", "text": "Allow it: a kept transcript can still be edited and saved as a new version after its recording is destroyed. No new sentence.", "recommended": true}, {"letter": "b", "text": "Keep refusing, but say so honestly: the editing buttons are not shown for such a transcript, and one sentence says why (a new sentence, for you to read first)."}, {"letter": "c", "text": "Leave it as it is."}]}, {"id": "dec-41", "title": "41. A new project refuses every file you add yourself. What should the app do?", "why": "Found on 7 December by walking the checks through the running app; it is in every build you have. A project made with the usual choices (it holds identifiable information, no compliance profile ticked) asks for a legal basis for every identifiable source. For something captured from the web you can give one with the capture, or set a default on the Governance screen. For a file you drop, attach or import there is no place on any screen to give one, so every file is refused: “Not added: Record a legal basis for identifiable data before storing it”. Today the only ways round are to switch that rule off (with a reason), to make the project without identifiable information, or to type into governance.yaml. I recommend a: it is the same kind of field that exists for web captures, a person sets it once, and a first-time user is told where. The new words would come to you to read first.", "options": [{"letter": "a", "text": "Add a field for it: “Default legal basis for files you add yourself” on the Governance screen and in the “New project” box when the project holds identifiable information; the refusal then says where to set it.", "recommended": true}, {"letter": "b", "text": "As a, and also ask each time files are added to such a project when no default is set (a small box at the drop or the import)."}, {"letter": "c", "text": "Leave it as it is; the rule is switched off by hand in each project."}]}, {"id": "dec-3A", "title": "Stage 3, A. When a newer version of the app needs a newer browser for saving web pages", "why": "The app downloads one exact version of this browser and checks it before every use. A later version of the app will name a newer one, because an old browser may have known security faults, and this browser opens pages written by strangers.", "options": [{"letter": "a", "text": "Pasted addresses are refused until you download the update (about 105 MB); a sentence says so.", "recommended": true}, {"letter": "b", "text": "The old browser keeps working, and the Optional tools screen offers the update."}]}, {"id": "dec-3B", "title": "Stage 3, B. A pasted address that answers with an error (page not found, server error)", "why": "Sometimes the error page is itself the evidence, for example for a post that was taken down.", "options": [{"letter": "a", "text": "Save the page as the site showed it, with a note that the address answered an error.", "recommended": true}, {"letter": "b", "text": "Save nothing, and say why."}]}, {"id": "dec-3C", "title": "Stage 3, C. A YouTube, Instagram or TikTok address pasted into the web-page box", "why": "These have their own captures (“Capture links” and “Capture profile”), with their own rules and details. Opened signed out in the app's browser they mostly show a sign-in wall.", "options": [{"letter": "a", "text": "Refuse it there and point to “Capture links” or “Capture profile”.", "recommended": true}, {"letter": "b", "text": "Save it as an ordinary web page."}]}, {"id": "dec-3D", "title": "Stage 3, D. How the PDF of a saved page looks", "why": "A site can have a separate layout for printing, which often leaves parts of the page out.", "options": [{"letter": "a", "text": "As on screen, with backgrounds, so that it matches the picture.", "recommended": true}, {"letter": "b", "text": "As the site would print it."}]}, {"id": "dec-3F", "title": "Stage 3, F. Opening a project in an OLDER build of the app after “Pasted addresses” was switched on in its rules", "why": "An older build does not know this new way of capturing. It then cannot read that project's rules, so it refuses every change in that project, and it cannot read a pasted page's record. Nothing is damaged, and the newer build reads everything.", "options": [{"letter": "a", "text": "Accept this; the build's note says so.", "recommended": true}, {"letter": "b", "text": "Record pasted pages under the browser extension's method instead. Older builds keep working, but a project's rules can then not allow the one and refuse the other."}]}]}, {"id": "sentences4", "kind": "sentences", "title": "To read when you have time: the new sentences for Instagram stories and for comments on picture posts (a design, nothing built)", "intro": "You asked for these two additions on 3 December, each behind a switch that is off by default and says its risk. This is their design's wording: 19 entries, 18 new and one that changes an existing sentence (CM4). The most important are ST2, ST3 and CM2: the words that explain the risk where the switch is turned on. In them, {date} is a day, and {n} and {s} are numbers. The full design is in the repository: docs/superpowers/specs/2026-12-03-instagram-stories-comments-design.md. Please answer the sections above first; this one is for a later piece of Phase 2.", "checks": [{"id": "igsent-1", "title": "Instagram stories (ST1 to ST12)", "why": "The switch in the project's rules with its risk, the option in a profile capture, and what the app says when stories cannot be saved.", "items": [{"n": "ST1", "role": "the switch's label, in the project's rules", "text": "\"Instagram stories: posts Instagram shows for 24 hours, saved with your browser's sign-in\""}, {"n": "ST2", "role": "the risk, under the label", "text": "\"Stories are meant to disappear after 24 hours; saving one keeps what its author chose not to keep. Instagram shows the person who posts a story a list of the accounts that viewed it. The app does not tell Instagram that you viewed a story, and in a test on {date} the saving account was not on that list. Instagram can change this at any time, so the app cannot promise it.\""}, {"n": "ST3", "role": "the risk, second paragraph", "text": "\"Stories of a private account are saved only if your account follows it. Stories shared with a “close friends” list are saved if your account is on it. Both are especially private: your protocol should say whether you may keep them.\""}, {"n": "ST4", "role": "the title of the dialog that asks for a reason", "text": "\"Turning on Instagram stories for this project\""}, {"n": "ST5", "role": "an option in a profile capture", "text": "\"Also save the profile's current stories\""}, {"n": "ST6", "role": "the hint under that option", "text": "\"Needs your browser's sign-in. Instagram keeps stories for 24 hours, so a daily check saves them only if the app is open when the check is due; stories posted and removed while the app is closed are missed.\""}, {"n": "ST7", "role": "when the switch is off", "text": "\"Saving Instagram stories is switched off in this project's rules. Turn on “Instagram stories” on the Governance screen to use it.\""}, {"n": "ST8", "role": "when no browser sign-in is chosen", "text": "\"Stories can be saved only with your browser's sign-in. Choose your browser under the sign-in option first.\""}, {"n": "ST9", "role": "when nothing was saved", "text": "\"No stories were saved: this profile has none at the moment, or your account cannot see them.\""}, {"n": "ST10", "role": "the result", "text": "\"1 story saved.\" / \"{n} stories saved.\""}, {"n": "ST11", "role": "under a weekly check", "text": "\"Stories are not saved by weekly checks: they are gone after 24 hours.\""}, {"n": "ST12", "role": "the label on a saved story", "text": "\"Story, posted {date}. Instagram shows stories for 24 hours.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 4}, {"id": "igsent-2", "title": "Comments on Instagram picture posts (CM1 to CM7)", "why": "The switch in the project's rules with its risk, and what the app says about comments it could not save or saved only in part.", "items": [{"n": "CM1", "role": "the switch's label, in the project's rules", "text": "\"Comments on Instagram picture posts, fetched with your browser's sign-in\""}, {"n": "CM2", "role": "the risk, under the label", "text": "\"Fetching comments is what Instagram limits most strictly. Each picture post with comments means two more requests from your account, and Instagram may slow down, restrict or close an account it believes is automated. Comments are other people's words and names, written without research in mind. Instagram sends only the first part of a post's comments; the app saves that part and says how many it saved.\""}, {"n": "CM3", "role": "the title of the dialog that asks for a reason", "text": "\"Turning on comments on Instagram picture posts for this project\""}, {"n": "CM4", "role": "changes an existing sentence: (was \"Off unless you need them. Comments are other people's personal data: saving them always needs a legal basis, and they are kept as a separate file of each post.\")", "text": "\"Off unless you need them. Comments are other people's personal data: saving them always needs a legal basis, and they are kept as a separate file of each post. On Instagram, comments on picture posts are saved only when this project's rules allow it.\""}, {"n": "CM5", "role": "when the switch is off", "text": "\"Comments on Instagram picture posts are switched off in this project's rules, so none were saved for this post.\""}, {"n": "CM6", "role": "when only part was saved (also for videos and reels)", "text": "\"{s} of {n} comments were saved: Instagram sends only the first part of a post's comments.\""}, {"n": "CM7", "role": "when Instagram refuses the comments", "text": "\"The post was saved without its comments: Instagram refused them.\""}], "options": ["These are fine", "I want changes (see my note)", "I have not read these yet"], "minutes": 3}]}, {"id": "decisions2", "kind": "decisions", "title": "To decide when you have time: eight questions about the two Instagram additions", "intro": "Four questions about saving 24-hour stories (B1 to B4) and four about comments on picture posts (C1 to C4). My recommendation is marked, with the reason in the question's text. One thing comes before any of it is built: a check on your Mac with two Instagram accounts, to see whether the person who posted a story finds your account among its viewers. I read the tool's code: it never sends Instagram the “seen” message. Whether Instagram counts the fetching itself, only that check can show. It needs a small trial build, which I make once you have approved the design.", "checks": [{"id": "dec-IB1", "title": "Stories, B1. Where the switch for saving stories lives", "why": "A switch in a project's rules travels with the project, every change of it is written to the audit log, and a project that never asked for stories never gets them.", "options": [{"letter": "a", "text": "In each project's rules, so the project must allow it.", "recommended": true}, {"letter": "b", "text": "In the app's settings on this computer."}, {"letter": "c", "text": "Both."}]}, {"id": "dec-IB2", "title": "Stories, B2. What one saved story becomes", "why": "A profile can post several stories a day. As separate sources, each has its own date and can be cited on its own.", "options": [{"letter": "a", "text": "One source for each story picture or video, in the profile's collection.", "recommended": true}, {"letter": "b", "text": "One source per profile per day, with all that day's stories as its files."}]}, {"id": "dec-IB3", "title": "Stories, B3. Stories and the scheduled checks", "why": "A story is gone after 24 hours, and the app does not check while it is closed. A daily check adds no new timing and no more requests; a weekly one would miss most stories.", "options": [{"letter": "a", "text": "“Also save current stories” only with daily checks; the screen says what is missed.", "recommended": true}, {"letter": "b", "text": "Also offer a check every 12 hours for stories: fewer missed, twice the requests from your account."}, {"letter": "c", "text": "Stories only when you press a button."}]}, {"id": "dec-IB4", "title": "Stories, B4. If the check on your Mac shows that the poster DOES see your account among the viewers", "why": "Being seen could expose your research and the people in it.", "options": [{"letter": "a", "text": "Do not build stories.", "recommended": true}, {"letter": "b", "text": "Build it, and the switch says plainly that the poster will see your account."}]}, {"id": "dec-IC1", "title": "Comments, C1. Which tool fetches the comments of a picture post", "why": "The tool the app already uses for video comments (yt-dlp) gets the first part of a post's comments, without replies, with two requests per post, in the form the app already reads. Fetching everything means many more requests from your account, which is what Instagram limits most strictly.", "options": [{"letter": "a", "text": "The tool the app already has: the first part of the comments, no replies, two requests per post.", "recommended": true}, {"letter": "b", "text": "A further free tool (instaloader): all comments with their replies, many more requests and more risk to your account."}, {"letter": "c", "text": "The browser extension: only the comments you have opened on screen."}]}, {"id": "dec-IC2", "title": "Comments, C2. Where the switch for picture-post comments lives", "why": "The same reasons as for stories (B1).", "options": [{"letter": "a", "text": "In each project's rules.", "recommended": true}, {"letter": "b", "text": "In the app's settings on this computer."}]}, {"id": "dec-IC3", "title": "Comments, C3. The commenters' profile pictures", "why": "Each comment arrives with the web address of its writer's profile picture. It is not needed to read a comment, and it is more personal data.", "options": [{"letter": "a", "text": "Remove each commenter's profile-picture address before storing.", "recommended": true}, {"letter": "b", "text": "Keep it as the tool gives it."}]}, {"id": "dec-IC4", "title": "Comments, C4. Picture-post comments without a sign-in", "why": "Signed out, Instagram gives only the few comments that come with the post, and no account of yours is at risk.", "options": [{"letter": "a", "text": "Allowed: the few comments that come with the post are saved.", "recommended": true}, {"letter": "b", "text": "Picture-post comments only with your browser's sign-in."}]}]}, {"id": "start", "title": "Getting and starting build 29", "intro": "First see that GitHub built the app, then download it and open it once. Everything after this needs the app running on your Mac.", "checks": [{"id": "start-1-b29", "title": "The two build runs on GitHub are green", "why": "Build 29 counts as ready to test only when its Mac app is known to exist. I cannot see GitHub's build pages, so this check comes first, and nothing after it can be done until “Desktop (macOS)” is green. Build 29 also runs a new check for the first time on a Mac: it proves that the voice filter's library sends no usage reports to Microsoft. I have not seen the page that shows its result, so step 5 describes it loosely.", "steps": ["In your browser open https://github.com/MaquisChat/AlexandrineOxiana/actions?query=branch%3Aclaude%2Fpdf-reader-highlights", "Find the two runs named \"Build request 29: …\" near the top of the list: one is \"CI\", the other \"Desktop (macOS)\".", "Look at the mark in front of each name (green tick, red cross or a spinning circle). Go on to the next card only when \"Desktop (macOS)\" has a green tick.", "If \"Desktop (macOS)\" has a red cross: click it and read the name of the step with the red cross. If that step is \"Packaged worker smoke test\", do NOT re-run: tell me that name (the new check failed, and that is a fact I need; the app is still under \"Artifacts\" on that page). If it is any other step, or the run never started, press \"Re-run jobs\", then \"Re-run failed jobs\", and look again about 25 minutes later.", "Click the run \"Desktop (macOS)\". On its page, below the picture of the jobs, is a box with sizes and checksums. In it, find the line that begins \"telemetry:\" and the line that begins \"one-job:\" and copy both to me. If you cannot find them, say so and go on."], "expect": "Both runs named \"Build request 29: …\" have a green tick, above all \"Desktop (macOS)\", which makes the Mac app; and the run's page has one line beginning \"telemetry:\" and one beginning \"one-job:\".", "options": ["Both green", "One or both red", "Still running", "I cannot find them"], "minutes": 5}, {"id": "start-2", "title": "Download the Mac app and the browser extension", "why": "This is the first time you see whether the download is something a person can open without help.", "steps": ["On the page of a green \"Build request 29: …\" run, scroll down to \"Artifacts\".", "Click the Mac app file (its name begins \"alexandrine-oxiana-macos-apple-silicon\") and let it download.", "Click the browser extension file beside it and let it download too.", "In the Finder open each downloaded file. Count how many times you had to unzip each one."], "expect": "The app file opens to the app after unzipping. Note it if you had to unzip the extension twice.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 4 and part 8, kept for build 25", "minutes": 5}, {"id": "start-3", "title": "The app opens for the first time", "why": "If the app does not start, no other check can be done.", "steps": ["Drag the app into your Applications folder, then open it. If the Mac asks whether you are sure, allow it.", "Wait for the first screen.", "If you are asked to \"Choose a library\", choose a folder on your Mac's own disk and go on."], "expect": "The app opens to the library screen, with your projects listed on the left under \"Projects\", and no error window.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 3}]}, {"id": "build24", "title": "What builds 24 to 29 changed: locking, destroying and saved pages", "intro": "Rewritten on 7 December, 8:20 pm Central, and no longer on hold. This time nothing was taken from reading the code: an agent did every step in the running app with a scripted browser and read the words from the screen; I looked at its pictures. What could not be done there is said in each card (Finder, a real speech model, your own browser). Please use a test project, not real data. Two things to know before you start. First: a new project made with the usual choices refuses every file until one rule is changed (step 2 of the first card); that is a fault; you have decided how it is mended (decision 41), and the mend is not in build 29 yet. Second: the library's folder is shown only on the screen “Choose a library” (Library screen, “Switch library”); going there closes the library and locks encrypted projects, so read where the folder is before you start a card, then press “Open” and unlock. To see the hidden folder .tmp inside the library's folder, open that folder in Finder and press Command-Shift-Period. The cards need the Mac app of build 29 (it holds everything the builds before it held). All six were walked again in the running app of build 28 on 8 December. A fault of looks you will meet in these cards (listed, not yet mended): on the Library screen a tall empty band can stand between the top line and the list, during a transcription and larger when the project is locked; on the Transcript screen a smaller one stands under the player. Nothing is missing there. On 9 December four of the six (the first, third, fourth and sixth card) were walked again in the running app of build 29, with the new seventh card; the second and fifth were not walked again, because nothing they touch changed. Use the Mac app of build 29 for all of them once its run is green; build 28's app does everything but the seventh card.", "checks": [{"id": "b24-1", "title": "Lock an encrypted project during a transcription", "why": "Build 24: locking a project now stops its transcription and removes the job's unsealed working copy at once; the transcription starts again by itself after the unlock. Rehearsed in the running app with a stand-in speech model. Not rehearsed: a real speech model, a recording of several minutes, Finder. Build 27: the “Speech model” list stays on the model of a transcription that has ended (rehearsed). Build 28: the line “Transcribing recordings” shows whenever the Library screen is open during a transcription and goes with the lock; “Re-transcribe” stays grey until the app knows which models are installed, at most 20 seconds (rehearsed). Build 28 also changed how an encrypted project's transcript travels from the speech model to the app; that was rehearsed with a stand-in model, so your run is the first with a real model: if a transcription fails or its transcript looks wrong, please tell me at once.", "steps": ["On the Library screen press “New project”. Type a name. Leave “University IRB”, “GDPR”, “HIPAA” and “Funder DMP” unticked, and leave “This project holds identifiable information about people” ticked (“Encrypt this project” is then ticked and grey). Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”.", "Open “Governance and records”. In the box “Consent and provenance” click “Every identifiable source records its legal basis”. A box “Record a reason” opens: type a reason, type your name under “Approved by”, press “Record reason”. Press “Save changes” at the bottom, wait for “Saved.”, then press “Back to library”. (Without this step a file you drop is refused with “Not added: Record a legal basis for identifiable data before storing it”, and the Import's “Scan” says “This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)”. That is a fault I found in the rehearsal; you have decided how it is mended (decision 41), and the mend is not in build 29 yet.)", "Drop a recording of a few minutes on “Drop PDFs, EPUBs, images, audio or video here to attach them.” Wait for the line “… — Stored; it needs review: Some details could not be confirmed, so the source is in the review queue.”", "Click the recording's title in the list, then “Play the recording and transcribe it”. Look at the list “Speech model”: check that a model you have installed is shown (the list starts on “medium” if you have installed it, otherwise on the most accurate model you have installed; a model that is not installed has “(not installed)” after its name) (Not rehearsed with “large-v3” installed.). Right after the screen opens the list may show “medium” for a moment, with no “(not installed)” after any name, and “Re-transcribe” is grey: wait until the list shows a model you have installed and “Re-transcribe” can be pressed. Then press “Re-transcribe”.", "While it transcribes, press “Back to library”, then “Lock project”.", "If you want to see it yourself: look into the library's hidden folder .tmp in Finder now.", "Type the passphrase into “Passphrase or recovery code” and press “Unlock”. Watch the top of the Library screen.", "Click the recording's title, then “Play the recording and transcribe it”, and wait until it has finished."], "expect": "Step 4: the list shows a model you have installed, and (except in the rare case below) no line saying “… is not installed on this computer. …”; after “Re-transcribe”: “Transcribing with the … model. This can take several minutes. …” and a button “Stop transcribing”. Rare, and made in the rehearsal only by holding the app back (a known small fault, listed): if the app has not learnt within 20 seconds which models are installed, “Re-transcribe” comes on with the list on “medium”; pressed then, it transcribes nothing and says in red “The speech model “medium” is not installed on this computer, so nothing was transcribed with it. Install it from the Optional tools screen.”; the red line goes by itself once the app has learnt which models are installed (the list then shows your model); choosing your model by hand before that does not remove it. Step 5: before you lock, “Transcribing recordings 0/100” (or another number) with a bar shows at the top of the Library screen. The box “(project) is locked” appears at once, with “Passphrase or recovery code” and “Unlock”, and “Locked” stands beside the project's name. The line “Transcribing recordings …” goes at once (in the rehearsal at the same moment as the box appeared), and then nothing on the screen speaks of the transcription. Step 6: .tmp holds no folder with your recording in it (in the rehearsal an empty file “worker-…” stayed for a moment right after the lock, and .tmp was empty within 3 seconds). Step 7: within a second or two “Transcribing recordings 5/100” (or another number) appears with a bar: the transcription has started again by itself. Step 8: the list shows the model it runs with, and it stays on that model when the transcription has ended; “Transcribing with the … model …”, and when it ends “The new transcript is ready … It is shown below.” with the transcript. Normal, not a fault: while a transcription runs (before the lock, and again after the unlock) .tmp holds a folder “worker-…” with your recording in it. Wrong would be: a lock that hangs; a folder holding your recording in .tmp while the project is locked; “Transcribing recordings” still showing a few seconds after the lock; no “Transcribing recordings” after the unlock.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 24", "minutes": 15}, {"id": "b24-2", "title": "Lock during a scan reading", "why": "Build 24: a lock also stops the text recognition of a scan and removes its working copy. Rehearsed with a 40-page scan, which was read in about 7 seconds: use a long scan and be quick. Not rehearsed: Finder, and the viewing copy of a video (that half of the old card is left out). Build 27: a click on the title of the source whose panel is open shows the source as it is now (rehearsed).", "steps": ["On the Library screen press “New project”. Type a name, leave the four boxes “University IRB”, “GDPR”, “HIPAA”, “Funder DMP” unticked, and UNTICK “This project holds identifiable information about people”. Leave “Encrypt this project” ticked. Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”. (Such a project takes files with no change on the Governance screen.)", "Put a long scanned PDF that has no text in it (a hundred pages or more) alone in a folder.", "On the Library screen press “Import”. Under “Import from” choose “Folder”, type the folder's path into “Folder path”, press “Scan”, then “Next”, then “Next”. On “Options”, under “After import”, see that “OCR scanned PDFs” is ticked. Press “Start import”.", "Press “Back to library” at once and click the PDF's title.", "While the line of step 4 still shows, press “Lock project”.", "If you want to see it yourself: look into .tmp in Finder a few seconds later.", "Type the passphrase and press “Unlock”. Click the PDF's title. From time to time click the PDF's title again: each click shows the source as it is now."], "expect": "Step 3: “Report and undo” with “Waiting for review 1” and “Files copied into the library 1”; the reading starts by itself. Step 4: under “Viewing copies and text recognition”: “Text recognition of … has not run yet. It runs in the background; …”. This line is the only sign that the reading is still going on. Step 5: “(project) is locked” appears at once. Step 6: .tmp holds no file of your PDF (in the rehearsal an empty file “worker-…” and an empty folder “worker-ocr-…” stayed for a moment, and .tmp was empty within 3 seconds). Step 7: the reading starts again by itself; when it is done, a click on the title shows the panel without the “has not run yet” line, and “Files” has a new line with “ocr-text” in it. Wrong would be: your PDF in .tmp while the project is locked; the “has not run yet” line staying for ever however often you click the title.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 24", "minutes": 15}, {"id": "b24-3", "title": "Destroy raw data: what goes and what stays", "why": "Build 24: destroying a recording removes it, keeps its transcript, and the search still finds the transcript's words. Rehearsed in the running app with a stand-in speech model. Not rehearsed: a real speech model, the Mac's date picker (the date was typed). Build 27 changed how a destruction overwrites a file: it now checks that the file is still the one it looked at. That could only be tested on Linux, so your run of this card is the first on a Mac. If a destruction fails or says something new, please tell me at once. Build 28: under “Files” a destroyed file's line says so, with the date and without a size (rehearsed; not rehearsed: the date on a computer in another time zone than the rehearsal's).", "steps": ["Make a project and change its one rule exactly as in steps 1 and 2 of the first card of this section.", "Drop a short recording and wait for “… — Stored; it needs review: …”. Click its title, then “Play the recording and transcribe it”, choose an installed “Speech model”, press “Re-transcribe” and wait for “The new transcript is ready …”. Note a rare word of the transcript.", "Press “Back to library”. Type the word into “Search sources” above the list.", "Open “Governance and records”. In the box “Retention and destruction” set “Destroy raw data after” to yesterday's date. Press “Save changes” and wait for “Saved.”.", "Press “Back to library”, then open “Governance and records” again.", "Press “Destroy raw data”. Read the box, type destroy into “Type destroy to confirm”, press “Destroy permanently”.", "Press “Back to library”. Search for the word again. Click the recording's title, then “Open the transcript”.", "Press “Edit” on one segment, change a word, press “Done”, then “Save edits as a new version”. Then press “Discard edits” and “Back to library”."], "expect": "Step 3: “1 source”, your recording. Step 4: no reason is asked, and right after “Saved.”, without leaving the screen, “Due for destruction” lists “(title) (1 file)”. Step 5: under “Due for destruction”: still “(title) (1 file)”. Step 6: the box says “1 raw original will be overwritten and deleted, with the copies in this app's backups. This cannot be undone. Transcripts and other text made from them are kept.”; it shows no progress and closed in under a second in the rehearsal; then “Nothing is due for destruction.” and a new entry under “Destruction certificates” (the next card). Step 7: the search still finds the recording; the Transcript screen says “This source has no recording to play. Its transcript is shown below.”, shows the transcript, and under “Transcribe again” only “This source has no recording to transcribe.”; there is no player. Step 8: “Your edits were not saved and are still here. Something changed in the meantime. The file this would be made from is no longer there.” (whether a kept transcript should stay editable is decision 40). “Discard edits” brings back the kept text; without it, “Back to library” does not leave the screen and only adds, in red, “You have edits that are not saved. Save them as a new version or discard them first.” Step 7 also: in the source's “Files” list the recording's line ends with “audio · destroyed on ” and then the day of the destruction, written like “Dec 8, 2026”, with no size; the transcript's lines still give their size and “encrypted”. Wrong would be: nothing under “Due for destruction” at step 4 or at step 5; the recording still plays; the search no longer finds the transcript; the recording's line under “Files” still giving a size.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 24", "minutes": 15}, {"id": "b24-4", "title": "The destruction certificate", "why": "Every destruction writes a certificate; this card is what the screen shows of it. Rehearsed in the running app. Not rehearsed: which name your Mac puts after “by”.", "steps": ["Do this during the card before: right after its step 6 and before its step 7, stay on the Governance screen and look at the newest entry under “Destruction certificates”."], "expect": "In this order: “Destruction certificate destruction-(date) (time).json.enc” (the certificate's own file name, not the recording's); “1 file destroyed on (a date and time written like 2026-12-08T02:06:47.646Z) by (a name).”; “(the same time) — Backups holding them: no listed backup held these files.” (when no backup holds them); “This certificate matches the project's audit log.” (for a moment, under half a second in the rehearsal, this line is missing or reads “Checking…” first); a note beginning “Each file was overwritten with zeros and then deleted. This is a best effort”; “Saved as Projects/(project)/retention/destruction-….json.enc”; and a button “Copy the reading”. The screen gives the number of files, not their names. In the rehearsal the name after “by” was the computer's user; please tell me which name your Mac shows. Wrong would be: no new entry; “0 files”; the line “This certificate is not confirmed by the project's audit log.”; “Checking…” that stays.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 24", "minutes": 3}, {"id": "b24-5", "title": "Save a page with a video post into an encrypted project", "why": "Build 24: a page saved with the browser extension into an encrypted project is sealed while it is being stored. Rehearsed with the built extension in a scripted browser, a made-up Instagram post and a stand-in downloader. Not rehearsed: installing the extension in your own browser, a real platform page, a real video download, Finder. Build 28: when the project's rules refuse a capture, the extension names what is missing (rehearsed).", "steps": ["On the Library screen press “New project”. Type a name. Leave “University IRB”, “GDPR”, “HIPAA” and “Funder DMP” unticked, and leave “This project holds identifiable information about people” ticked (“Encrypt this project” is then ticked and grey). Type a passphrase twice, press “Create project”, tick “I have saved the recovery code”, press “Done”.", "On the Library screen click “Browser extension”, then “Show a pairing code”. Note the port and the 6-digit code. In your browser click the extension's button; under “Pair with the desktop app” type both and press “Pair”.", "In the app press “Back to library”, then open “Governance and records”, box “Capture methods”. Three changes, each followed by “Save changes” and a wait for “Saved.”: (1) click “Browser capture: pages and posts saved with the browser extension”: a box “Record a reason” opens; type a reason and your name, press “Record reason”; (2) click “Downloader: videos and posts saved from their links on the Capture screen”: the same box; (3) into “Default legal basis for captures from the web (recorded with each capture that gives none)” type a basis, for example “Public task, GDPR Art. 6(1)(e)”, and press Enter: the same box once more.", "In the browser open the page of ONE post that has a video (an Instagram post, a YouTube video or a TikTok). Click the extension's button. See that “Project” shows your project and “Also download media with the downloader” is ticked. Press “Capture this page” and keep the tab in front.", "While it says “Capturing…”, look into .tmp in Finder: open the folder “capture-…” that holds page.html and screenshot.png, and try to open both files.", "Wait until the popup has finished."], "expect": "Step 2: “Paired with the desktop app (port …).” and, until step 3 is done, “No project allows browser capture. Allow it in a project's rules in the desktop app.” Step 4: “Capturing… keep this tab in front until it finishes.” Step 5: screenshot.png does not open as a picture and page.html does not open as a readable page (in the rehearsal both began with the letters AOENC1, the app's seal). Step 6: for a post with a video “Captured: added to the downloaded source.” (for a picture post “Captured: saved to your library.”), .tmp is empty and the post is in the project's list. If you leave out the legal basis in step 3, the extension says “This project's rules do not allow that. (Record a legal basis for identifiable data before storing it)”. In the rehearsal, with a made-up video page and a stand-in downloader, the video itself lay unsealed in a folder “worker-…” (in its folder “out”) while the capture worked, and was gone when the popup said it was done. Wrong would be: screenshot.png opens as a picture, or page.html as readable text.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 24", "minutes": 15}, {"id": "b25-1", "title": "Build 25: destroy raw data while a transcription runs", "why": "Build 25: destroying a recording now stops the transcription that is running on it and overwrites that job's working copy. Rehearsed in the running app with a stand-in speech model. Not rehearsed: a real speech model (the box may then stay for a few seconds), a recording of several minutes (a short sound was used and the transcription was held), Finder. Build 27 changed how a destruction overwrites a file (see the card “Destroy raw data: what goes and what stays”); your run of this card is among the first on a Mac. Build 28: “Transcribing recordings” shows whenever the Library screen opens during a transcription, and the destroyed recording's line under “Files” says so (rehearsed).", "steps": ["Make a project and change its one rule exactly as in steps 1 and 2 of the first card of this section. Drop a recording of a few minutes and wait for “… — Stored; it needs review: …”. Do not transcribe it yet.", "Open “Governance and records”. In “Retention and destruction” set “Destroy raw data after” to yesterday's date, press “Save changes”, wait for “Saved.”, press “Back to library”.", "Click the recording's title, then “Play the recording and transcribe it”, choose an installed “Speech model”, press “Re-transcribe”.", "While it transcribes, press “Back to library”, then open “Governance and records”. Press “Destroy raw data”, type destroy, press “Destroy permanently”.", "If you want to see it yourself: look into .tmp in Finder.", "Press “Back to library” and click the recording's title. Look again a few minutes later (in the rehearsal: one minute later)."], "expect": "Step 2: right after “Saved.”, “Due for destruction” already lists “(title) (1 file)”. Step 3: “Transcribing with the … model …” and “Stop transcribing”. Step 4: at the top of the Library screen “Transcribing recordings 0/100” (or another number) with a bar shows (in the rehearsal it showed both when “Back to library” was pressed at once after “Re-transcribe” and when it was pressed two seconds later); under “Due for destruction”: “(title) (1 file)”; the box shows no progress and closed in under half a second in the rehearsal; then “Nothing is due for destruction.” and a new certificate as in the card before. Nothing on the screen says that a transcription was stopped. Step 5: .tmp is empty. Step 6: the line “Transcribing recordings” is gone; the source has neither “Play the recording and transcribe it” nor “Open the transcript”: the recording is gone and no transcript was saved, and none appears later. Its “Files” list shows the recording's line ending with “audio · destroyed on ” and then the day of the destruction, written like “Dec 8, 2026”, with no size. Wrong would be: no “Transcribing recordings” at step 4; a transcript appears afterwards; a folder “worker-…” holding your recording is still in .tmp a minute later; an error.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 25", "minutes": 12}, {"id": "b29-1", "title": "Build 29: take a destroyed file's line off the list", "why": "Build 29: in a source's panel, the line of a destroyed file under “Files” can be taken off the list with a right click, and listed again with one button. Rehearsed in the running app on Linux, in a scripted browser, with a mouse's right click: on the recording destroyed in the card “Destroy raw data: what goes and what stays”, on a video whose viewing copy was destroyed with it (two lines), on a line destroyed during a transcription, after leaving the source, after quitting and reopening the app, and with the project locked. Not rehearsed: a Mac; the Mac's Control-click and the two-finger click on a trackpad; the Mac's own menu, which may open where the app's does not; where the app's menu opens when you click far to the right on the line. The menu opens only by a right click, as you chose: in the rehearsal the keyboard could not reach it (no line under “Files” takes the keyboard's place, and the menu key opened nothing).", "steps": ["Do this right after the card “Destroy raw data: what goes and what stays”, in the same project; you are on the Library screen. Click the recording's title. Under “Files” find the recording's line, the one that ends with “audio · destroyed on ” and the date.", "Right-click that line (on a Mac: click with two fingers on the trackpad, or hold Control and click). Read the small menu that opens. If no menu of the app opens, tell me which way of clicking you tried: neither could be tried in the rehearsal.", "Press Escape. Then right-click the line again.", "Click “Hide from this list”.", "Right-click one of the transcript's lines (they end with “encrypted”).", "Press “Governance and records”, then “Back to library”, and click the recording's title again.", "Quit the app with Command-Q and open it again. Where it says the project is locked, type the passphrase into “Passphrase or recovery code” and press “Unlock”. Click the recording's title. (In the rehearsal the app came back on the locked project; what your Mac shows first after a restart is the card “Quit the app, open it again”.)", "Press “Governance and records” and look at the newest entry under “Destruction certificates”. Then click “Audit log” and look at the newest lines. Press “Back to library” and click the recording's title.", "Press “List again”. Then right-click the recording's line once more, and press Escape."], "expect": "Step 2: a small menu with one button, “Hide from this list”, just under the line at its left edge, over the start of the next lines. Step 3: Escape closes it. Step 4: within a moment the recording's line is gone, the transcript's lines stay as they were, and under the list one grey line says “1 destroyed file is not listed.” with a button “List again”. Step 5: no menu of the app opens (your Mac may show its own menu; that could not be tried). Steps 6 and 7: the line is still not listed, and “1 destroyed file is not listed.” is still there. Step 8: the certificate reads exactly as in the card “The destruction certificate”; among the newest lines of the audit log is one with “store” and “asset.hide-row” (in the rehearsal it was the fourth from the top, under a line with “key.unlock” and two lines about a backup). Step 9: the line that ends with “audio · destroyed on ” and the date is back and the grey line is gone; the right click offers “Hide from this list” again. Not a step, but good to know: in a source with two destroyed lines (a video destroyed together with its viewing copy), hiding both leaves the list under “Files” empty, and the grey line says “2 destroyed files are not listed.”. Wrong would be: a menu of the app on a transcript's line; the line back after step 6 or step 7 without “List again”; the certificate changed; an error window or a red line. Small things you may notice, all listed and none losing anything (FR-883): the menu opens under the line, not where you click; nothing marks a destroyed line as one that answers a right click; after Escape the keyboard's place is the page as a whole, not the line; the audit log names the two actions only by their codes (“asset.hide-row”, and “asset.show-row” for “List again”); and if the project is locked from elsewhere while the menu is open, “Hide from this list” hides nothing and the screen goes to the unlock box without a sentence (after unlocking, the line is still listed).", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "minutes": 8}]}, {"id": "basics", "title": "The basics Phase 2 stands on", "intro": "Nothing on record shows that a real capture, a real transcription or a capture from the browser extension has ever been done on your Mac. Phase 2 will be built on these, so please try them for real. Use a test project that is not encrypted.", "checks": [{"id": "basics-1", "title": "Capture one real YouTube video", "why": "Only a real video from the real YouTube shows whether capturing works on your Mac.", "steps": ["In the library select your test project, then click \"Capture from the web\".", "Under \"Capture links\", paste the address of one short YouTube video into \"Links, one per line\".", "Press \"Capture links\".", "Go back to the library and wait until the video appears among the project's sources."], "expect": "The video appears in the project. Open it: it plays inside the app, and its picture is clear (larger and sharper than in earlier builds).", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17 and the Phase 2 caution", "minutes": 5}, {"id": "basics-2", "title": "Transcribe that video", "why": "Transcription is the other half of Phase 2 and has never been seen working on a real Mac.", "steps": ["Capture a second short video as before, or start from \"Capture profile\" in the next check.", "When the capture box shows \"Transcribe each video on this Mac …\", tick it before you press \"Start\". For a single video you can instead open its source and press \"Play the recording and transcribe it\".", "Watch the progress line: first \"measuring…\", then a time left.", "When it is done, open the source and press \"Open the transcript\"."], "expect": "The progress line says \"measuring…\" and then gives a time left that looks sensible. The transcript opens with the words of the video, and the recording plays beside it.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 5}, {"id": "basics-3", "title": "Capture one whole small channel", "why": "Whole channels are the main new thing of the last builds, and only a real one proves it.", "steps": ["Click \"Capture from the web\", and scroll to \"Capture profile\".", "Paste the address of a small real YouTube channel (about 3 to 6 videos) into \"Profile, channel or playlist link\" and press \"Capture profile\".", "Read the estimate. Choose \"Up to 720p\" and tick the transcription box.", "Press \"Start\" and watch the progress line move until the videos are in the library."], "expect": "An estimate appears first (number of videos, disk space, time). After \"Start\", the progress line moves, and each video ends up in the project.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 9}, {"id": "basics-4", "title": "Quit in the middle, open again, \"Resume downloads\"", "why": "It shows that a stopped download is not lost and does not restart by itself.", "steps": ["Start another channel capture, or a longer one, as in the previous check.", "While it is still downloading, quit the app (Command-Q).", "Open the app again and go to the library.", "Read what the library says about the capture, then press \"Resume downloads\"."], "expect": "The library says the capture \"…was interrupted…\" and nothing is downloading. After \"Resume downloads\" the downloading carries on.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 4}, {"id": "basics-5", "title": "Save one page with the browser extension", "why": "A page saved from your own browser has never been tried on a real Mac.", "steps": ["In the app click \"Browser extension\" and press \"Show a pairing code\". Keep the page open.", "Install the extension in your browser (Chrome, Edge or Firefox). Open its popup, type the \"Port\" and the six digits of \"Pairing code\", and press \"Pair\".", "Open an ordinary web page in that browser, open the extension's popup and press \"Capture this page\".", "In the app open your test project and look for the new source."], "expect": "The extension says it is paired, and the page you saved appears as a new source in the project you chose.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 4", "minutes": 5}, {"id": "basics-6", "title": "Capture a profile or channel a second time", "why": "A second run must find only what is new and must not copy what is already there.", "steps": ["Click \"Capture from the web\" and \"Capture profile\".", "Paste the same channel address as before and press \"Capture profile\" again."], "expect": "The estimate says that the videos already in the project are not downloaded again. If nothing new was added, it reads \"Nothing new to download: every video listed is already in this project.\"", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 3}]}, {"id": "reading", "title": "Reading and finding", "intro": "The PDF reader with highlights, and the screen that finds a PDF for a reference.", "checks": [{"id": "reading-1", "title": "Open a PDF and highlight some text", "why": "Reading and marking text is the daily work of the app.", "steps": ["Use a source that has a PDF (or attach one with \"Choose files…\" on the library screen).", "Press \"Read the PDF\".", "Select a few words with the mouse. A small toolbar \"Highlight the selected text\" should appear under them.", "Press \"Highlight\", or choose a colour such as \"Highlight in Yellow\".", "Zoom in a long way (past 200%) and look at the text."], "expect": "The selected words get a coloured highlight, the toolbar goes away, and the highlight is still there when you scroll away and back. The text stays sharp when zoomed.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 4", "minutes": 5}, {"id": "reading-2", "title": "Find and acquire with a few of your own references", "why": "It decides whether the app really finds the right PDF for your own references.", "steps": ["On the library screen click \"Find and acquire\".", "Add 3 to 5 of your own references, or use \"Check everything I have\".", "For each one look at \"Where to get it\" and press one of its offers, for example \"Open in my browser\", \"Get through my library\" or \"Get through my library in my own browser\".", "Look at the queue and at what the app holds for each reference."], "expect": "Each reference ends with a PDF added, or with a plain sentence saying why not. At least one PDF is the right file for its reference.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 4", "minutes": 5}]}, {"id": "latest", "title": "What the latest builds changed", "intro": "The library's folder gone and back (an external disk unplugged), dates that now end in UTC, and backups. For the two date checks, the evening in the US Central time zone is when they show something; before that the date looks like your own day.", "checks": [{"id": "latest-1", "title": "Unplug the disk the library is on, then plug it back", "why": "A pulled disk used to leave the app confused; now it should say so and recover on its own.", "steps": ["Put a test library on an external disk (\"Choose a library\" on first start, or \"Switch library\" on the library screen) and open a project.", "With the app open, unplug the disk (eject it first if the Mac insists, or pull it).", "Within ten seconds look at the top of the screen for a notice about the library's folder.", "Plug the disk back in and wait."], "expect": "A notice says \"The folder your library is kept in cannot be found.\" and nothing is saved meanwhile. After you plug the disk in, the library opens again by itself, on the screen you were on.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 5}, {"id": "latest-2", "title": "Withdraw a consent, and read its date", "why": "The date must say plainly that it is in UTC, so that nobody mistakes it for the local day.", "steps": ["Do this in the evening (US Central), in a test project.", "On the library screen click \"Governance and records\", then \"Fieldwork\".", "Under the consents, press \"Withdraw\" on a test consent (add one first if there is none), then press \"Withdraw consent\" in the box that opens.", "Read the words that replace the buttons."], "expect": "It reads \"Withdrawn on\", then the date, then the word UTC, for example \"Withdrawn on 2026-12-04 UTC\" (a day ahead of your own day in the evening).", "options": ["It ends with UTC", "It shows a date without UTC", "No label appeared", "I could not try this"], "from": "part 23", "minutes": 3}, {"id": "latest-3", "title": "Add a PDF and read the name it is given", "why": "The name of an added file carries the day and the time, and must say which clock it uses.", "steps": ["Do this in the evening (US Central).", "On the library screen select your test project and a source that already has a PDF.", "Press \"Choose files…\" (or drop a PDF on the box) and add another PDF.", "Look at the label or file name of the new file."], "expect": "The label carries the day and time and ends with UTC, for example \"pdf added 2026-12-04 0215 UTC\" for a file added at 8:15 pm US Central on 3 December.", "options": ["It ends with UTC", "It shows a date without UTC", "No label appeared", "I could not try this"], "from": "part 23", "minutes": 3}, {"id": "latest-4", "title": "\"Back up now\"", "why": "A backup is the way back if anything goes wrong, so it has to work.", "steps": ["On the library screen click \"Governance and records\", then \"Governance\".", "Find \"Back up now\" and press it.", "Read what the screen says about the backup."], "expect": "The button shows \"Backing up…\" and then a sentence says that a backup was made. The state of the backups is written in sentences, not codes.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 16", "minutes": 2}]}, {"id": "again", "title": "Quitting and starting again", "intro": "What is kept when the app is closed, and what happens after the Mac has slept.", "checks": [{"id": "again-1", "title": "Quit the app, open it again", "why": "Everything you did today must still be there after a normal quit.", "steps": ["Quit the app with Command-Q.", "Open it again.", "Open your test project and look at its sources, the transcript and the PDF highlight you made."], "expect": "The app opens without a long wait or an error. The videos, the transcript, the saved page and the highlight are all still there.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 3}, {"id": "again-2", "title": "Close the Mac's lid during a capture", "why": "After the Mac sleeps, the screens used to stop following what the app was doing.", "steps": ["Start a channel capture or a transcription (as in the basics) and leave its screen open.", "Close the lid for a few minutes, then open it.", "Wait about a minute and look at the progress."], "expect": "Within about a minute the screen follows again and the progress carries on from where it was.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 16 and part 17", "minutes": 4}]}, {"id": "more", "title": "If you have more time", "intro": "The less important checks, and those that need two Macs, a network share or a cloud folder. Do as many as you like.", "checks": [{"id": "more-1", "title": "Each video quality once", "why": "Each quality is a different way of downloading, and each has to play in the app.", "steps": ["Capture four short videos into a test project with \"Capture profile\" or \"Capture links\", each with a different quality: \"Up to 720p\", \"Up to 1080p\", \"Best available\", \"Audio only\".", "Open each one in the app and play it."], "expect": "Each plays inside the app. \"Audio only\" plays sound without a picture.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 8}, {"id": "more-2", "title": "Transcribe everything without a transcript", "why": "It catches up the videos that were captured before transcription was ticked.", "steps": ["Use a project that already has videos without a transcript.", "On the library screen press \"Transcribe everything without a transcript\".", "Read the question, then press \"Transcribe them\"."], "expect": "The app says how many it will transcribe, then puts them on the transcription list and starts.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 3}, {"id": "more-3", "title": "A list with one address that does not exist", "why": "One wrong address must not stop the rest.", "steps": ["Under \"Capture links\" paste two real video addresses and one made-up one, one per line, and press \"Capture links\".", "When the run ends, press \"Show them\" on its line."], "expect": "The two real videos are captured. The made-up address shows its own error, and the run went on.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 4}, {"id": "more-4", "title": "Two channels one after the other", "why": "Two big jobs must queue politely instead of fighting.", "steps": ["Start a channel capture with \"Capture profile\" and \"Start\".", "Straight away start a second channel in the same way."], "expect": "The second one waits its turn and starts when the first has finished.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 17", "minutes": 6}, {"id": "more-5", "title": "The list of destruction certificates", "why": "An ethics board may ask to read a certificate, so you must be able to copy it out.", "steps": ["Use a project that has a destruction certificate (if none, skip this).", "Click \"Governance and records\", then \"Governance\", and find \"Retention and destruction\".", "Press \"Copy the reading\" on a certificate, then paste it into a text document."], "expect": "The pasted text reads as a sentence-by-sentence account of the certificate.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 18", "minutes": 3}, {"id": "more-6", "title": "The check for missing files", "why": "On a big library the check takes long, so it must show progress and be stoppable.", "steps": ["On the library screen open the \"Missing files\" check.", "Watch the progress line. Press \"Stop\", then press \"Check again\"."], "expect": "A progress line moves, \"Stop\" ends it, and \"Check again\" starts it afresh.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 16", "minutes": 3}, {"id": "more-7", "title": "Encrypted project unlocked, disk unplugged for different times", "why": "After ten minutes without the disk, an unlocked encrypted project must lock itself.", "steps": ["Put a library with an encrypted project on an external disk and unlock the project.", "Unplug the disk, plug it back within 10 minutes, and look at the project.", "Then unplug it again, wait more than 10 minutes, and plug it back."], "expect": "Back within 10 minutes: still unlocked, no passphrase asked. After more than 10 minutes: locked, its screens closed, and the notice says the projects were locked.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 14}, {"id": "more-8", "title": "Rename the library's folder while the app is open", "why": "A renamed folder must not make the app invent a new empty library under the old name.", "steps": ["With the app open, rename the library's folder in the Finder.", "Look at the top of the app's screen, and at the Finder for a new folder under the old name.", "Rename the folder back."], "expect": "The notice \"The folder your library is kept in cannot be found.\" appears and nothing is re-created under the old name. After you rename it back, the library opens again.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 4}, {"id": "more-9", "title": "Type a note, unplug the disk, plug it back, save", "why": "It shows whether a note you were typing survives a short loss of the disk.", "steps": ["With the library on an external disk, open the PDF reader and start typing a note on a highlight.", "Unplug the disk, plug it back within a few minutes, then save the note."], "expect": "The note is saved once the library is back, with the words you typed.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 5}, {"id": "more-10", "title": "Sleep with the library on an external disk", "why": "Sleep can look to the app like a lost disk.", "steps": ["With the library on an external disk and a project open, let the Mac sleep for a few minutes.", "Wake it and look at the app."], "expect": "The library comes back smoothly. If an unlocked encrypted project was locked, say so in your answer.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 5}, {"id": "more-11", "title": "The capture card with a project's own time zone", "why": "A protocol that ends today must not be shown as still valid in another time zone.", "steps": ["In a test project click \"Governance and records\", then \"Governance\".", "Under \"Retention and destruction\" set \"The project's time zone (protocol and retention dates)\" to a place where it is already tomorrow.", "Give the project a protocol that ends today, then look at \"How sources may come in from the web\" and the sentences under it."], "expect": "The card says the protocol has expired, and that a capture from the web is refused.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 23", "minutes": 6, "unconfirmed": true}, {"id": "more-12", "title": "Two Macs and one shared library", "why": "Two computers must not write into the same library at once.", "steps": ["Put a library in a shared folder both Macs can reach.", "Open it on the first Mac, leave it open, then try to open the same library on the second."], "expect": "The second Mac says the library is open on the first.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 23", "minutes": 6}, {"id": "more-13", "title": "A network share switched off in the middle of an import", "why": "The app must tell you it is waiting, and let you stop waiting.", "steps": ["Put the library on a network share, and start a large import of files.", "Switch the network off (Wi-Fi off) and wait about half a minute.", "Look for the notice at the top, press \"Stop waiting\", then switch the network on and try to save."], "expect": "A notice about the library's folder appears after about half a minute. \"Stop waiting\" clears it, and saving works again when the share is back.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "parts 19 to 22", "minutes": 8}, {"id": "more-14", "title": "Choosing a library in iCloud Drive or Dropbox", "why": "A library in a cloud folder is risky, so the app should say so.", "steps": ["Press \"Switch library\" on the library screen, then \"Choose a library\".", "Choose a folder inside iCloud Drive or Dropbox and read the screen.", "Then choose a folder on your Mac's own disk."], "expect": "A note appears for the cloud folder and no note for the folder on the disk.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 20", "minutes": 4}, {"id": "more-15", "title": "A library whose Sources folder holds a .DS_Store file", "why": "The Finder adds this hidden file by itself, and it once stopped a library from opening.", "steps": ["In the Finder open a project's \"Sources\" folder inside the library and change the view (for example to \"as List\") so that the Mac writes its hidden file.", "Quit the app and open it again, then open the library."], "expect": "The library opens as usual.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 21", "minutes": 3}, {"id": "more-16", "title": "Add a watched folder while thirty files are copied in", "why": "Many files arriving at once used to stop a watched folder with a false alarm.", "steps": ["Click \"Watched folders\" on the library screen and start watching a folder that already holds many files.", "While it starts, copy thirty more files into that folder."], "expect": "The files come in, and no message says \"most files disappeared\".", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "part 22", "minutes": 5}, {"id": "more-17", "title": "Capture one real Instagram post", "why": "Only a real post from the real Instagram shows whether capturing works with your sign-in.", "steps": ["If the post is a picture post, first install the picture tool: on the library screen click \"Optional tools\", find \"Image downloader\" and press \"Install Image downloader\". Wait until it says it is installed.", "In the library select your test project, then click \"Capture from the web\".", "Under \"Capture links\", paste the address of one public Instagram post or reel into \"Links, one per line\".", "Under \"Options for links and profiles\", tick \"Use my browser session\" and choose the browser in \"Browser\". You must be signed in to Instagram in that browser.", "If a box asks \"Use your browser session?\", read it and press \"I understand, use my browser session\".", "Press \"Capture links\".", "Go back to the library and wait until the post appears among the project's sources."], "expect": "The post appears in the project with its picture or pictures, or its video, the first line of its caption as the title, and the author's name. A video plays inside the app.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "the Instagram question of 3 December", "minutes": 8}, {"id": "more-18", "title": "Capture a small Instagram profile", "why": "Scheduled checks, the next thing to be built, repeat exactly this capture.", "steps": ["Click \"Capture from the web\" and scroll to \"Capture profile\".", "Paste the address of a small public Instagram profile (fewer than about 30 posts) into \"Profile, channel or playlist link\".", "Type a small number, for example 10, into \"Maximum number of items\".", "Under \"Options for links and profiles\", tick \"Use my browser session\" and choose your browser, as in the previous check.", "Press \"Capture profile\", read the estimate, then press \"Start\".", "Watch the progress line on the library screen until it finishes, then read the line for this capture (it says how many posts were downloaded)."], "expect": "The posts appear as sources. The run ends by itself without an error. If Instagram asks the app to slow down, the app says so and waits, then goes on, or pauses and shows a \"Resume downloads\" button.", "options": ["It worked as described", "It worked, but something looked wrong", "It did not work", "I could not try this"], "from": "the Instagram question of 3 December", "minutes": 12}]}]}</script>
+<script>
+(function () {
+  "use strict";
+  var data = JSON.parse(document.getElementById("checks").textContent);
+  var BUILD = data.build;
+  var LOCAL_KEY = "mac-checks-build-" + BUILD;
+  var NOTE_MAX = 4000;
+
+  var checks = [];      // flat list: {id, title, options, core, ...}
+  var byId = {};
+  var state = {};       // id -> {choice: number|null, label, note, at}
+  var ui = {};          // id -> {card, radios[], note, clear}
+  var secUi = [];       // {section, countEl}
+
+  var db = null;
+  var mode = "loading"; // "db" | "local" | "loading"
+  var queue = {};       // id -> body | null (delete)
+  var busy = {};
+  var noteTimer = {};
+  var noteDirty = {};
+  var saveFailed = false;
+  var stale = false;
+  var loadTimer = null;
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function kindOf(check, idx) {
+    if (idx == null) return "";
+    if (idx === 0) return "good";
+    var label = check.options[idx] || "";
+    if (/^(I could not|I cannot|I have not|Still running)/.test(label)) return "skip";
+    return "warn";
+  }
+
+  // Text with https:// addresses turned into links; everything else stays text.
+  function appendLinked(parent, text) {
+    var parts = String(text).split(/(https:\/\/[^\s]+)/);
+    parts.forEach(function (part) {
+      if (/^https:\/\//.test(part)) {
+        var a = el("a", null, part);
+        a.href = part;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        parent.appendChild(a);
+      } else if (part) {
+        parent.appendChild(document.createTextNode(part));
+      }
+    });
+  }
+
+  function hasChoice(a) {
+    return !!a && (typeof a.choice === "number" || (typeof a.choice === "string" && a.choice !== ""));
+  }
+
+  // The option of a decision with this letter, or null.
+  function decOption(check, letter) {
+    for (var i = 0; i < check.options.length; i++) {
+      if (check.options[i].letter === letter) return check.options[i];
+    }
+    return null;
+  }
+
+  function minutesText(n) { return n + " min"; }
+
+  // ---------- build the page ----------
+  function build() {
+    document.getElementById("page-title").textContent = "Mac checks for build " + BUILD;
+    if (data.notice) {
+      var nb = document.getElementById("notice");
+      var strong = el("strong", null, data.ready ? "Note. " : "Not ready yet. ");
+      nb.appendChild(strong);
+      nb.appendChild(document.createTextNode(data.notice));
+      nb.hidden = false;
+    }
+    var main = document.getElementById("main");
+    var n = 0;
+    data.sections.forEach(function (sec) {
+      var optional = sec.id === "more";
+      var aside = sec.kind === "sentences";
+      var decision = sec.kind === "decisions";
+      var total = sec.checks.reduce(function (a, c) { return a + (c.minutes || 0); }, 0);
+      var holder, body;
+      var head = el("div", "sec-head");
+      var h2 = el("h2", null, sec.title);
+      var count = el("span", "sec-count");
+      head.appendChild(h2);
+      head.appendChild(count);
+      var intro = el("p", "sec-intro", sec.intro || "");
+      if (optional) {
+        holder = el("details", "sec");
+        var sum = el("summary");
+        sum.appendChild(head);
+        sum.appendChild(intro);
+        sum.appendChild(el("span", "hint", "Show these " + sec.checks.length + " optional checks (about " + total + " minutes in all)"));
+        holder.appendChild(sum);
+        body = holder;
+      } else {
+        holder = el("section");
+        holder.appendChild(head);
+        holder.appendChild(intro);
+        body = holder;
+      }
+      holder.id = "sec-" + sec.id;
+      sec.checks.forEach(function (c) {
+        if (!aside && !decision) n += 1;
+        var check = {
+          id: c.id, title: c.title, options: c.options, core: !optional && !aside && !decision, aside: aside, decision: decision,
+          minutes: c.minutes || 0, number: aside || decision ? "" : n + "."
+        };
+        checks.push(check);
+        byId[c.id] = check;
+        body.appendChild(card(c, check));
+      });
+      secUi.push({ section: sec, countEl: count, total: total, decision: decision });
+      main.appendChild(holder);
+    });
+  }
+
+  function card(c, check) {
+    var art = el("article", "card");
+    art.id = "check-" + c.id;
+    var head = el("div", "card-head");
+    if (check.number) head.appendChild(el("span", "num", check.number));
+    head.appendChild(el("h3", null, c.title));
+    if (!check.decision) head.appendChild(el("span", "min", minutesText(check.minutes)));
+    art.appendChild(head);
+    if (c.why) art.appendChild(el("p", "why", c.why));
+    if (c.unconfirmed) art.appendChild(el("span", "tag", "The names on screen may differ a little from these steps"));
+    if (check.decision) {
+      /* a decision has a question and lettered options only */
+    } else if (c.items) {
+      var sents = el("div", "sents");
+      c.items.forEach(function (it) {
+        var row = el("div", "sent");
+        var rowHead = el("div", "sent-head");
+        rowHead.appendChild(el("span", "sent-n", it.n));
+        if (it.role) rowHead.appendChild(el("span", null, it.role));
+        row.appendChild(rowHead);
+        row.appendChild(el("p", "sent-text", it.text));
+        sents.appendChild(row);
+      });
+      art.appendChild(sents);
+    } else {
+      var ol = el("ol", "steps");
+      (c.steps || []).forEach(function (s) {
+        var li = el("li");
+        appendLinked(li, s);
+        ol.appendChild(li);
+      });
+      art.appendChild(ol);
+      var ex = el("div", "expect");
+      ex.appendChild(el("b", null, "You should see"));
+      var exText = el("span");
+      appendLinked(exText, c.expect || "");
+      ex.appendChild(exText);
+      art.appendChild(ex);
+    }
+
+    var fs = el("fieldset");
+    fs.appendChild(el("legend", null, check.decision ? "Pick one answer" : c.items ? "Are these fine?" : "What happened?"));
+    var opts = el("div", "opts");
+    var radios = [];
+    c.options.forEach(function (label, idx) {
+      var lab = el("label", "opt");
+      var input = document.createElement("input");
+      input.type = "radio";
+      input.name = "opt-" + c.id;
+      var body;
+      if (check.decision) {
+        lab.setAttribute("data-kind", "chosen");
+        input.value = label.letter;
+        body = el("span");
+        body.appendChild(el("b", "letter", label.letter + "."));
+        body.appendChild(document.createTextNode(" " + label.text));
+        if (label.recommended) body.appendChild(el("em", "rec", "recommended"));
+        input.addEventListener("change", function () {
+          if (input.checked) choose(c.id, label.letter);
+        });
+      } else {
+        lab.setAttribute("data-kind", kindOf(check, idx));
+        input.value = String(idx);
+        body = el("span", null, label);
+        input.addEventListener("change", function () {
+          if (input.checked) choose(c.id, idx);
+        });
+      }
+      lab.appendChild(input);
+      lab.appendChild(body);
+      opts.appendChild(lab);
+      radios.push(input);
+    });
+    fs.appendChild(opts);
+    art.appendChild(fs);
+
+    var noteRow = el("div", "note-row");
+    var noteLabel = el("label", null, check.decision ? "Note (optional): anything you want to add?" : c.items ? "Note: which numbers, and what should change?" : "Note (optional): what did you see?");
+    var note = document.createElement("textarea");
+    note.id = "note-" + c.id;
+    note.rows = 1;
+    note.maxLength = NOTE_MAX;
+    noteLabel.htmlFor = note.id;
+    note.addEventListener("input", function () { noteTyped(c.id); });
+    note.addEventListener("blur", function () { noteCommit(c.id); });
+    noteRow.appendChild(noteLabel);
+    noteRow.appendChild(note);
+    art.appendChild(noteRow);
+
+    var foot = el("div", "card-foot");
+    foot.appendChild(el("span", "from", c.from ? "From " + c.from + " of the review" : ""));
+    var clear = el("button", "quiet", "Clear my answer");
+    clear.type = "button";
+    clear.hidden = true;
+    clear.addEventListener("click", function () { clearAnswer(c.id); });
+    foot.appendChild(clear);
+    art.appendChild(foot);
+
+    ui[c.id] = { card: art, radios: radios, note: note, clear: clear };
+    return art;
+  }
+
+  // ---------- state and rendering ----------
+  function paint(id) {
+    var a = state[id];
+    var u = ui[id];
+    var check = byId[id];
+    if (!u || !check) return;
+    if (check.decision) {
+      var letter = a && typeof a.choice === "string" ? a.choice : null;
+      u.radios.forEach(function (r) { r.checked = r.value === letter; });
+      u.card.setAttribute("data-state", letter ? "chosen" : "");
+    } else {
+      var choice = a && typeof a.choice === "number" ? a.choice : null;
+      u.radios.forEach(function (r, idx) { r.checked = idx === choice; });
+      u.card.setAttribute("data-state", kindOf(check, choice));
+    }
+    if (document.activeElement !== u.note && !noteDirty[id]) {
+      u.note.value = a && a.note ? a.note : "";
+    }
+    u.clear.hidden = !a;
+  }
+
+  function summary() {
+    var core = checks.filter(function (c) { return c.core; });
+    var counts = { good: 0, warn: 0, skip: 0 };
+    var left = 0;
+    core.forEach(function (c) {
+      var a = state[c.id];
+      var k = a && typeof a.choice === "number" ? kindOf(c, a.choice) : "";
+      if (k) counts[k] += 1; else left += c.minutes;
+    });
+    var done = counts.good + counts.warn + counts.skip;
+    var extraDone = checks.filter(function (c) {
+      return !c.core && !c.aside && !c.decision && state[c.id] && typeof state[c.id].choice === "number";
+    }).length;
+    var text = document.getElementById("bar-text");
+    text.textContent = "";
+    text.appendChild(document.createTextNode(done + " of " + core.length + " checks answered"));
+    var bits = [];
+    if (counts.warn) bits.push(counts.warn + " to look at");
+    if (counts.skip) bits.push(counts.skip + " not tried");
+    if (left) bits.push("about " + left + " min left");
+    if (extraDone) bits.push(extraDone + " optional");
+    var aside = checks.filter(function (c) { return c.aside; });
+    if (aside.length) {
+      var asideDone = aside.filter(function (c) { return state[c.id] && typeof state[c.id].choice === "number"; }).length;
+      bits.push("sentences " + asideDone + " of " + aside.length);
+    }
+    var decs = checks.filter(function (c) { return c.decision; });
+    if (decs.length) {
+      var decDone = decs.filter(function (c) { return hasChoice(state[c.id]); }).length;
+      bits.push("decisions " + decDone + " of " + decs.length);
+    }
+    if (done === core.length && !left) bits.unshift("all done");
+    if (bits.length) text.appendChild(el("span", "bar-sub", " · " + bits.join(" · ")));
+    var pct = function (x) { return (100 * x / core.length) + "%"; };
+    document.getElementById("t-g").style.width = pct(counts.good);
+    document.getElementById("t-w").style.width = pct(counts.warn);
+    document.getElementById("t-s").style.width = pct(counts.skip);
+
+    secUi.forEach(function (s) {
+      var d = s.section.checks.filter(function (c) {
+        return hasChoice(state[c.id]);
+      }).length;
+      s.countEl.textContent = d + " of " + s.section.checks.length + (s.decision ? "" : " · about " + s.total + " min");
+    });
+  }
+
+  function saveStatus() {
+    var node = document.getElementById("save");
+    var pending = Object.keys(queue).length > 0 || Object.keys(busy).some(function (k) { return busy[k]; });
+    node.className = "save";
+    if (mode === "loading") {
+      node.textContent = stale ? "Your saved answers cannot be reached yet. You can still read the checks." : "Looking for your saved answers…";
+      if (stale) node.className = "save err";
+    } else if (mode === "local") {
+      node.textContent = "Saved on this device only. When you are done, press “Copy my answers” and paste them into the chat.";
+    } else if (saveFailed) {
+      node.textContent = "The last answer could not be saved. When you are done, press “Copy my answers” and paste them into the chat.";
+      node.className = "save err";
+    } else if (pending) {
+      node.textContent = "Saving…";
+    } else if (stale) {
+      node.textContent = "Your saved answers cannot be reached right now; what is shown may be out of date.";
+      node.className = "save err";
+    } else {
+      node.textContent = "Answers are saved as you click.";
+    }
+  }
+
+  // ---------- user actions ----------
+  function touch(id) {
+    var a = state[id] || { choice: null, label: "", note: "" };
+    a.at = new Date().toISOString();
+    state[id] = a;
+    return a;
+  }
+
+  function choose(id, idx) {
+    var a = touch(id);
+    a.choice = idx;
+    a.label = byId[id].decision ? decOption(byId[id], idx).text : byId[id].options[idx];
+    persist(id);
+    paint(id);
+    summary();
+  }
+
+  function clearAnswer(id) {
+    clearTimeout(noteTimer[id]);
+    noteDirty[id] = false;
+    delete state[id];
+    ui[id].note.value = "";
+    persist(id);
+    paint(id);
+    summary();
+  }
+
+  function noteTyped(id) {
+    noteDirty[id] = true;
+    clearTimeout(noteTimer[id]);
+    noteTimer[id] = setTimeout(function () { noteCommit(id); }, 900);
+  }
+
+  function noteCommit(id) {
+    clearTimeout(noteTimer[id]);
+    if (!noteDirty[id]) return;
+    noteDirty[id] = false;
+    var value = ui[id].note.value.slice(0, NOTE_MAX);
+    var before = state[id] ? state[id].note || "" : "";
+    if (value === before) return;
+    if (!state[id] && !value) return;
+    var a = touch(id);
+    a.note = value;
+    if (a.choice == null && !a.note) delete state[id];
+    persist(id);
+    ui[id].clear.hidden = !state[id];
+  }
+
+  // ---------- saving ----------
+  function bodyFor(id) {
+    var a = state[id];
+    if (!a) return null;
+    return { build: BUILD, choice: a.choice, label: a.label || "", note: a.note || "", at: a.at };
+  }
+
+  function persist(id) {
+    mirrorLocal();
+    if (!db || mode === "local") { saveStatus(); return; }
+    queue[id] = bodyFor(id);
+    flush(id);
+    saveStatus();
+  }
+
+  function mirrorLocal() {
+    try { localStorage.setItem(LOCAL_KEY, JSON.stringify(state)); } catch (e) { /* not available */ }
+  }
+
+  function readLocal() {
+    try {
+      var raw = localStorage.getItem(LOCAL_KEY);
+      if (!raw) return;
+      var saved = JSON.parse(raw);
+      Object.keys(saved || {}).forEach(function (id) { applyRemote(id, saved[id]); });
+    } catch (e) { /* not available */ }
+  }
+
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  async function writeOnce(id, body) {
+    var ref = db.doc("answers/" + id);
+    if (body === null) await ref.delete(); else await ref.set(body);
+  }
+
+  async function flush(id) {
+    if (busy[id]) return;
+    busy[id] = true;
+    while (Object.prototype.hasOwnProperty.call(queue, id)) {
+      var body = queue[id];
+      delete queue[id];
+      try {
+        try {
+          await writeOnce(id, body);
+        } catch (e) {
+          var code = e && e.code;
+          var transient = code === "unavailable" || !/^(invalid_argument|resource_exhausted|quota_exceeded|revoked|not_granted|capability_disabled|capability_removed|transform_error)$/.test(code || "");
+          if (!transient) throw e;
+          await wait(600 + Math.random() * 900);
+          await writeOnce(id, body);
+        }
+        saveFailed = false;
+      } catch (e2) {
+        saveFailed = true;
+      }
+    }
+    busy[id] = false;
+    saveStatus();
+  }
+
+  // A saved answer arriving from the store (or from this device's copy).
+  function applyRemote(id, v) {
+    var check = byId[id];
+    if (!check) return;
+    if (!v || typeof v !== "object") {
+      if (state[id]) { delete state[id]; paint(id); }
+      return;
+    }
+    var choice;
+    if (check.decision) {
+      choice = typeof v.choice === "string" && decOption(check, v.choice) ? v.choice : null;
+    } else choice = typeof v.choice === "number" && v.choice >= 0 && v.choice < check.options.length && Math.floor(v.choice) === v.choice ? v.choice : null;
+    var note = typeof v.note === "string" ? v.note.slice(0, NOTE_MAX) : "";
+    if (choice == null && !note) {
+      if (state[id]) { delete state[id]; paint(id); }
+      return;
+    }
+    state[id] = {
+      choice: choice,
+      label: choice == null ? "" : check.decision ? decOption(check, choice).text : check.options[choice],
+      note: note,
+      at: typeof v.at === "string" ? v.at.slice(0, 40) : ""
+    };
+    paint(id);
+  }
+
+  function locked(id) {
+    return Object.prototype.hasOwnProperty.call(queue, id) || busy[id] || noteDirty[id];
+  }
+
+  function onSnap(snap) {
+    var confirmed = !snap.metadata.fromCache;
+    if (confirmed) { clearTimeout(loadTimer); stale = false; }
+    if (mode === "loading") mode = "db";
+    var seen = {};
+    snap.docs.forEach(function (d) {
+      seen[d.id] = true;
+      if (!locked(d.id)) applyRemote(d.id, d.data());
+    });
+    if (confirmed) {
+      Object.keys(state).forEach(function (id) {
+        if (!seen[id] && !locked(id)) applyRemote(id, null);
+      });
+    }
+    summary();
+    saveStatus();
+  }
+
+  function onSnapError() {
+    clearTimeout(loadTimer);
+    if (mode === "loading") { mode = "local"; readLocal(); summary(); }
+    else { stale = true; }
+    saveStatus();
+  }
+
+  async function start() {
+    build();
+    summary();
+    saveStatus();
+    var store = null;
+    try {
+      store = window.claude && typeof window.claude.use === "function" ? await window.claude.use("db") : null;
+    } catch (e) { store = null; }
+    if (!store) {
+      mode = "local";
+      readLocal();
+      summary();
+      saveStatus();
+      return;
+    }
+    db = store;
+    loadTimer = setTimeout(function () { stale = true; saveStatus(); }, 10000);
+    try {
+      db.collection("answers").onSnapshot(onSnap, onSnapError);
+    } catch (e) {
+      onSnapError();
+    }
+  }
+
+  // ---------- copy my answers ----------
+  function answersText() {
+    var lines = ["Mac checks, build " + BUILD + " — my answers"];
+    var open = [];
+    checks.forEach(function (c) {
+      var a = state[c.id];
+      var has = hasChoice(a);
+      if (!has && !(a && a.note)) { if (c.core || c.aside || c.decision) open.push(c.id); return; }
+      if (c.decision) {
+        var dl = c.id + " " + c.title + ": " + (has ? "(" + a.choice + ") " + a.label : "(no choice)");
+        if (a.note) dl += " | Note: " + a.note.replace(/\s+/g, " ").trim();
+        lines.push(dl);
+        return;
+      }
+      var k = has ? kindOf(c, a.choice) : "";
+      var mark = k === "good" ? "[OK]" : k === "warn" ? "[LOOK]" : k === "skip" ? "[NOT TRIED]" : "[NOTE ONLY]";
+      var line = mark + " " + c.id + " " + c.title + (has ? " — " + a.label : "");
+      if (a.note) line += " | Note: " + a.note.replace(/\s+/g, " ").trim();
+      lines.push(line);
+    });
+    if (open.length) lines.push("Not answered (" + open.length + "): " + open.join(", "));
+    return lines.join("\n");
+  }
+
+  function copyAnswers() {
+    Object.keys(noteDirty).forEach(function (id) { if (noteDirty[id]) noteCommit(id); });
+    var text = answersText();
+    var btn = document.getElementById("copy-btn");
+    var box = document.getElementById("copybox");
+    var area = document.getElementById("copytext");
+    function shown() {
+      area.value = text;
+      box.className = "copybox on";
+      area.focus();
+      area.select();
+    }
+    function done() {
+      btn.textContent = "Copied. Paste it into the chat";
+      setTimeout(function () { btn.textContent = "Copy my answers"; }, 4000);
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, shown);
+      } else { shown(); }
+    } catch (e) { shown(); }
+  }
+
+  document.getElementById("copy-btn").addEventListener("click", copyAnswers);
+  start();
+})();
+</script>

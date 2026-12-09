@@ -1,6 +1,6 @@
 # Alexandrine Oxiana — notes for agents
 
-**Start with `docs/handoff/HANDOFF.md`.** Then read `docs/handoff/PROCESS.md`, then `docs/PLAN.md` (the working plan: what to do next and each task's status).
+**Start with `docs/handoff/HANDOVER-2026-12-09.md`** (the newest hand-over: state, rules, next steps). Then read `docs/handoff/PROCESS.md`, then `docs/PLAN.md` (the working plan: what to do next and each task's status). `docs/handoff/HANDOFF.md` is the long history before that hand-over.
 
 The binding rules (rulings R1–R119, with new ones appended from R120) are in `docs/handoff/LEDGER.md`, which is kept in git and appended to directly. They override defaults. `docs/handoff/LEDGER-INDEX.md` is a one-line-per-ruling lookup; grep the ledger by ruling number.
 
