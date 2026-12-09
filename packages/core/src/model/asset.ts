@@ -61,6 +61,12 @@ export const Asset = z
   acquired: AcquiredFrom.optional(),
   /** When the file was destroyed (with `status: "destroyed"`). */
   destroyedAt: Timestamp.optional(),
+  /**
+   * FR-846 B: when the researcher hid this destroyed file's line from its source's list of files (absent: listed).
+   * Only the line is hidden: the record stays, and everything that reads it (backups, restore, re-import, export)
+   * still sees the destroyed file. Set and cleared by governed changes of the record (`asset.hide-row`, `asset.show-row`).
+   */
+  hiddenFromListAt: Timestamp.optional(),
   metadata: z
     .object({
       capturedAt: Timestamp.optional(),
