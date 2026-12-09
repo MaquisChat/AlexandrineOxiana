@@ -1089,13 +1089,25 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
   /**
    * Several sources' records, kept by the handlers as `serve` keeps one. A hide or List again of a source waits at that
    * source's gate (when it has one) before it changes the record; `answered` counts the changes that got past it.
-   * `base`: the record the sources are made from (the source's own fields), SOURCE_FILE by default.
+   * `base`: the record the sources are made from (the source's own fields), SOURCE_FILE by default. `ends`: a source's
+   * hide and List again end this way instead of with the record: a refusal (409), a network failure or a lock (423).
    */
-  function serveMany(bySid: Record<string, Array<Record<string, unknown>>>, gates: Record<string, Promise<void>> = {}, opts: { base?: Record<string, unknown> } = {}) {
+  function serveMany(
+    bySid: Record<string, Array<Record<string, unknown>>>,
+    gates: Record<string, Promise<void>> = {},
+    opts: { base?: Record<string, unknown>; ends?: Record<string, "refuse" | "net" | "lock"> } = {},
+  ) {
     const base = opts.base ?? SOURCE_FILE;
     const recs: Record<string, { assets: Array<Record<string, unknown>> } & Record<string, unknown>> = {};
     for (const [sid, assets] of Object.entries(bySid)) recs[sid] = { ...base, source: { ...(base.source as Record<string, unknown>), id: sid }, assets };
     const asked = { reads: 0, hides: [] as string[], shows: [] as string[], answered: 0 };
+    const ended = (sid: string) => {
+      const end = opts.ends?.[sid];
+      if (end === "refuse") return HttpResponse.json({ error: { code: "CONFLICT", message: "Something changed in the meantime." } }, { status: 409 });
+      if (end === "net") return HttpResponse.error();
+      if (end === "lock") return HttpResponse.json({ error: { code: "PROJECT_LOCKED", message: "This project is locked." } }, { status: 423 });
+      return undefined;
+    };
     server.use(
       http.get(url("/projects/:id/sources/:sid"), ({ params }) => {
         asked.reads++;
@@ -1106,6 +1118,11 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
         const sid = String(params.sid);
         asked.hides.push(`${sid}/${String(params.aid)}`);
         await gates[sid];
+        const end = ended(sid);
+        if (end) {
+          asked.answered++;
+          return end;
+        }
         const r = recs[sid]!;
         r.assets = r.assets.map((a) => (a.id === params.aid ? { ...a, hiddenFromListAt: HID } : a));
         asked.answered++;
@@ -1115,6 +1132,11 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
         const sid = String(params.sid);
         asked.shows.push(sid);
         await gates[sid];
+        const end = ended(sid);
+        if (end) {
+          asked.answered++;
+          return end;
+        }
         const r = recs[sid]!;
         r.assets = r.assets.map((a) => (a.status === "destroyed" ? Object.fromEntries(Object.entries(a).filter(([k]) => k !== "hiddenFromListAt")) : a));
         asked.answered++;
@@ -1400,6 +1422,119 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(asked.shows).toEqual(["s1"]);
     await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  // ---- R29-H rule F: the focus is moved to the Files heading only when it is lost ----
+  it("R29-H F2 (a): a hide asked through the menu that fails on the network, nothing else touched: the focus is on the Files heading", async () => {
+    serveMany({ s1: [gone("g1", "one.m4a")] }, {}, { ends: { s1: "net" } });
+    const { api, settled } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const heading = within(region).getByRole("heading", { name: "Files" });
+    const reads = settled.get;
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+    await settledTo(settled, "hideRow", 1);
+    await settledTo(settled, "get", reads + 1);
+    expect(await within(region).findByRole("alert")).toBeTruthy();
+    expect(lineOf(region, "one.m4a")).toBeTruthy();
+    expect(document.activeElement).toBe(heading);
+  });
+
+  for (const end of ["answer", "refuse", "net"] as const) {
+    it(`R29-H F2 (b): a hide is held and the person is in the Title field of Edit details when its ${end === "answer" ? "answer" : end === "refuse" ? "refusal (409)" : "network failure"} arrives: the focus stays in the Title field`, async () => {
+      const a = gate();
+      const { asked } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g2", "two.m4a")] }, { s1: a.held }, end === "answer" ? {} : { ends: { s1: end } });
+      const { api, settled } = countedApi();
+      render(<SourceDetail {...props(api)} sourceId="s1" />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+      fireEvent.click(screen.getByRole("menuitem", { name: HIDE }));
+      await waitFor(() => expect(asked.hides).toEqual(["s1/g1"]));
+      fireEvent.click(within(region).getByRole("button", { name: "Edit details" }));
+      const title = within(region).getByLabelText("Title") as HTMLInputElement;
+      title.focus();
+      const reads = settled.get;
+      a.open();
+      await settledTo(settled, "hideRow", 1);
+      if (end === "answer") expect(lineOf(region, "one.m4a")).toBeUndefined();
+      else {
+        await settledTo(settled, "get", reads + 1);
+        expect(await within(region).findByRole("alert")).toBeTruthy();
+      }
+      expect(title.isConnected).toBe(true);
+      expect(document.activeElement).toBe(title);
+    });
+  }
+
+  for (const end of ["refuse", "net"] as const) {
+    it(`R29-H F2 (c): a List again that is ${end === "refuse" ? "refused (409)" : "lost to a network failure"} keeps the focus on its button`, async () => {
+      serveMany({ s1: [gone("g1", "one.m4a"), gone("g0", "zero.m4a", { hiddenFromListAt: HID })] }, {}, { ends: { s1: end } });
+      const { api, settled } = countedApi();
+      render(<SourceDetail {...props(api)} sourceId="s1" />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      const again = listAgainOf(region);
+      again.focus();
+      const reads = settled.get;
+      fireEvent.click(again);
+      await settledTo(settled, "showRows", 1);
+      await settledTo(settled, "get", reads + 1);
+      expect(await within(region).findByRole("alert")).toBeTruthy();
+      expect(listAgainOf(region)).toBe(again);
+      expect(again.disabled).toBe(false);
+      expect(document.activeElement).toBe(again);
+    });
+  }
+
+  it("R29-H F2 (d): List again answered with no hidden line left (its button gone): with the person in the Title field meanwhile, the focus stays there", async () => {
+    const a = gate();
+    const { asked } = serveMany({ s1: [gone("g1", "one.m4a", { hiddenFromListAt: HID })] }, { s1: a.held });
+    const { api, settled } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    const again = await waitFor(() => listAgainOf(region));
+    again.focus();
+    fireEvent.click(again);
+    await waitFor(() => expect(asked.shows).toEqual(["s1"]));
+    fireEvent.click(within(region).getByRole("button", { name: "Edit details" }));
+    const title = within(region).getByLabelText("Title") as HTMLInputElement;
+    title.focus();
+    a.open();
+    await settledTo(settled, "showRows", 1);
+    expect(lineOf(region, "one.m4a")).toBeTruthy();
+    expect(again.isConnected).toBe(false);
+    expect(document.activeElement).toBe(title);
+  });
+
+  it("R29-H F2 (e): a menu opened on another destroyed line while List again is out stays open at the answer, the same element, and keeps the focus; Escape then gives it to the Files heading (List again has left the page)", async () => {
+    const a = gate();
+    const { asked } = serveMany({ s1: [gone("g1", "one.m4a"), gone("g0", "zero.m4a", { hiddenFromListAt: HID })] }, { s1: a.held });
+    const { api, settled } = countedApi();
+    render(<SourceDetail {...props(api)} sourceId="s1" />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const heading = within(region).getByRole("heading", { name: "Files" });
+    const again = listAgainOf(region);
+    again.focus();
+    fireEvent.click(again);
+    await waitFor(() => expect(asked.shows).toEqual(["s1"]));
+    fireEvent.contextMenu(lineOf(region, "one.m4a")!);
+    const menu = screen.getByRole("menu");
+    const had = document.activeElement;
+    expect(menu.contains(had)).toBe(true);
+    a.open();
+    await settledTo(settled, "showRows", 1);
+    expect(lineOf(region, "zero.m4a")).toBeTruthy();
+    expect(again.isConnected).toBe(false);
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(document.activeElement).toBe(had);
+    expect((screen.getByRole("menuitem", { name: HIDE }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(heading);
   });
 
   // ---- R29-H H-4: guards and details with no test before ----

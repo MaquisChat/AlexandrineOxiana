@@ -632,14 +632,23 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   const [rowsBusy, setRowsBusy] = useState(false);
   const filesHeading = useRef<HTMLHeadingElement>(null);
   const menuId = `${id}-file-menu`;
-  /** R29-H M4: where a menu that a record closed while it held the focus gives it back, once the screen is redrawn. */
-  const backAfterDraw = useRef<{ back: HTMLElement | null } | undefined>(undefined);
+  /**
+   * Focus work that waits until the screen is redrawn (`drawn` moves on in the same update): `menuBack`, where a menu
+   * that a record closed while it held the focus gives it back (R29-H M4); `headingIfLost`, the end of the panel's own
+   * hide or List again, which puts the focus on the "Files" heading only if it is lost by then (R29-H F1).
+   */
+  const afterDraw = useRef<{ menuBack?: { back: HTMLElement | null }; headingIfLost?: boolean }>({});
   const [drawn, setDrawn] = useState(0);
   useEffect(() => {
-    const todo = backAfterDraw.current;
-    backAfterDraw.current = undefined;
-    if (todo && focusIsLost()) giveFocusBack(todo.back, filesHeading.current);
+    const todo = afterDraw.current;
+    afterDraw.current = {};
+    if (todo.menuBack && focusIsLost()) giveFocusBack(todo.menuBack.back, filesHeading.current);
+    if (todo.headingIfLost && focusIsLost()) filesHeading.current?.focus();
   }, [drawn]);
+  const headingIfLost = () => {
+    afterDraw.current.headingIfLost = true;
+    setDrawn((n) => n + 1);
+  };
   /**
    * R29-H M1 to M4: a record shown keeps the menu while its file is still drawn as a destroyed, listed line (the same
    * element stays, with the focus), and closes it otherwise, so the line coming back later shows no menu. A menu that
@@ -649,7 +658,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     const m = lineMenuNow.current;
     if (!m || isListedDestroyedLine(f.assets.find((a) => a.id === m.assetId))) return;
     if (document.getElementById(menuId)?.contains(document.activeElement)) {
-      backAfterDraw.current = { back: m.back };
+      afterDraw.current.menuBack = { back: m.back };
       setDrawn((n) => n + 1);
     }
     putLineMenu(undefined);
@@ -666,11 +675,12 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
     giveFocusBack(back, filesHeading.current);
   };
   /**
-   * A change of the lines (a hide, List again): the answer is the record; a refusal reads it again and says why.
-   * `refusedToHeading`: the control that asked is gone (the menu's item), so a refusal also puts the focus on the
-   * "Files" heading, as an answer does (R29-H H-3).
+   * A change of the lines (a hide, List again): the answer is the record; a refusal reads it again and says why. At
+   * its end the focus goes to the "Files" heading only if it is lost once the screen is redrawn (the menu's item that
+   * asked is gone, or List again left with the last hidden line); a field or control the person moved to keeps it
+   * (R29-H F1). An older request's end (another source shown since) moves nothing.
    */
-  const changeLines = async (call: () => Promise<unknown>, refusedToHeading = false) => {
+  const changeLines = async (call: () => Promise<unknown>) => {
     if (readOnly || rowsBusy) return;
     const g = gen.current;
     setRowsBusy(true);
@@ -679,20 +689,20 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       const f = await call();
       if (g !== gen.current) return;
       showFile(f as VerifiedSource);
-      filesHeading.current?.focus();
+      headingIfLost();
       onChanged?.();
     } catch (err) {
       if (g !== gen.current) return;
       setError(failed(err, "The change could not be saved."));
       setReloads((n) => n + 1);
-      if (refusedToHeading) filesHeading.current?.focus();
+      headingIfLost();
     } finally {
       if (g === gen.current) setRowsBusy(false);
     }
   };
   const hideLine = (assetId: string) => {
     putLineMenu(undefined);
-    void changeLines(() => api.sources.hideRow(projectId, sourceId, assetId), true);
+    void changeLines(() => api.sources.hideRow(projectId, sourceId, assetId));
   };
   const listAgain = () => void changeLines(() => api.sources.showRows(projectId, sourceId));
 
