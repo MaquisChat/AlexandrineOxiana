@@ -14,7 +14,7 @@
  * and writes its outputs in the clear into the `out` folder it is given, as the real worker does.
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { link, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
@@ -22,7 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { newId, verifyChain, type Asset, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { addSource, auditEvents, makeKit, makeProject, plainOf, scratchFile, type Kit } from "./export/test-kit.js";
 import { queueSeams, retrySeams } from "./destroy-jobs.js";
-import { overwritesSettled } from "./lock-overwrites.js";
+import { lockOverwriteSeams, overwritesSettled } from "./lock-overwrites.js";
 import { shredSeams } from "./fs/shred.js";
 import { OcrQueue } from "./import/ocr.js";
 import { ProxyQueue } from "./import/proxies.js";
@@ -708,6 +708,59 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     // The destruction did not happen: the job stays pending and runs again at the unlock.
     await kit.repo.unlockProject(p.id, "correct horse battery staple");
     expect((await journalOf(p)).map((r) => r.status)).toEqual(["running"]);
+  });
+
+  it("10a-link. as 10a, with a working file to which another program has given a SECOND NAME (a hard link): the lock deletes it and counts it in its log line, it does not overwrite it (a lock writes only into files that have no name left); the set-aside name is gone when lockProject returns; the second name still holds the content", async () => {
+    const lines: string[] = [];
+    lockOverwriteSeams.log = (l) => void lines.push(l);
+    onTestFinished(() => {
+      lockOverwriteSeams.log = undefined;
+    });
+    const p = await makeProject(kit, GOV(true), true);
+    const sf = await rawSource(p);
+    const original = sf.assets[0]!;
+    let locked = false;
+    let asideAtLock: string[] | undefined;
+    let asideBefore: string[] | undefined;
+    const worker = await heldWorker(writeTranscript, "slow", {
+      onCancel: async () => {
+        locked = true;
+        asideBefore = readdirSync(tmpDir()).filter((n) => n.startsWith(`${dir}-`));
+        await kit.repo.lockProject(p.id);
+        asideAtLock = readdirSync(tmpDir()).filter((n) => n.startsWith(`${dir}-`));
+      },
+    });
+    const { c } = client(worker);
+    const t = await transcribe(c, p, sf);
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    const dir = `worker-${t.id}`;
+    const rels = await walkFiles(join(tmpDir(), dir));
+    const input = rels.find((r) => r.startsWith("in/"))!;
+    expect(input).toBeDefined();
+    // Another program gives the decrypted copy of the input a second name (outside the library).
+    const second = join(kit.tmp, `second-name-${randomUUID()}`);
+    await link(join(tmpDir(), dir, input), second);
+    const content = await readFile(second);
+    expect(content.includes(IN_MARK)).toBe(true);
+    const others = rels.filter((r) => r !== input);
+    const held = others.map((rel) => openSync(join(tmpDir(), dir, rel), "r"));
+    onTestFinished(() => held.forEach((fd) => closeSync(fd)));
+    kit.clock.now = DAY;
+    const err = await destroyRaw(kit.repo, p.id, [original.id], "tester").catch((e: unknown) => e);
+    expect(locked).toBe(true);
+    expect(err).toBeInstanceOf(ProjectLockedError);
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    expect(asideBefore).toHaveLength(1);
+    expect(asideAtLock).toEqual([]);
+    expect(await overwritesSettled(p.id, Date.now() + 10_000)).toEqual({ pending: 0 });
+    expect((await readFile(second)).equals(content)).toBe(true);
+    expect(held.map(heldZeros)).toEqual(others.map(() => true));
+    expect(lines).toEqual(["A lock deleted 1 working files of a job without overwriting them, and 0 overwrites of working files failed (FR-828)."]);
+    expect(await plainInTmp()).toEqual([]);
+    worker.stop(worker.jobs[0]!);
+    await c.tailsEnded();
+    expect(await workEntries()).toEqual([]);
+    expect(unhandled).toEqual([]);
   });
 
   it("10b. a destruction while a lock is ending the same job (lock, unlock, destroy within the bound): one cancel in all, nothing unhandled, nothing readable, the name released once; the ended job never runs again", async () => {

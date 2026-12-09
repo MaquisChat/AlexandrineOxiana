@@ -1425,3 +1425,34 @@ describe("FR-828 Part 0 (M-3): a try whose folder in place the lock took ends qu
     expect(unhandled).toEqual([]);
   });
 });
+
+describe("FR-828 Part 0 (M-4): the bound of the lock's zeroing of a set-aside folder", () => {
+  it("a lock takes the set-aside folder of a job that has NOT ended: nothing is zeroed before the entry's time plus its bound (a held descriptor still reads the plain words shortly before it; the zeroing starts at or after it)", async () => {
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    const { id, place, input } = await workFolder(["a.txt"]);
+    const fd = readFd(join(place, "a.txt"));
+    const h = job(p.id, place, input);
+    const d = destruction(p.id, id, endsFor(lockStop));
+    await endJobsOn(d, 50);
+    expect(setAsideNames(id)).toHaveLength(1);
+    const fills: number[] = [];
+    lockOverwriteSeams.beforeFill = async () => void fills.push(Date.now());
+    // The entry's time is taken inside lockProject, so at or after t0: its zeroing is due at or after t0 + B.
+    const t0 = Date.now();
+    await kit.repo.lockProject(p.id);
+    await sleep(Math.max(0, t0 + B - 100 - Date.now()));
+    const plainBefore = readAll(fd).includes(MARK);
+    const fillsBefore = fills.length;
+    h.leave();
+    await endDestruction(d, true, B);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(plainBefore).toBe(true);
+    expect(fillsBefore).toBe(0);
+    expect(fills).toHaveLength(1);
+    // A timer may fire a millisecond early.
+    expect(fills[0]!).toBeGreaterThanOrEqual(t0 + B - 2);
+    expect(zeros(fd)).toBe(true);
+    expect(unhandled).toEqual([]);
+  });
+});
