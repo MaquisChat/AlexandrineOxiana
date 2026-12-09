@@ -983,3 +983,112 @@ export async function relinkLinkedAsset(
     { op: "asset.relink", entity: { type: "asset", id: assetId } },
   );
 }
+
+/**
+ * FR-846 B: a hide asked for a file that is in the source but not destroyed (a live original, a transcript): only a
+ * destroyed file's line may be hidden. Nothing was written.
+ */
+export class AssetNotDestroyedError extends Error {
+  override name = "AssetNotDestroyedError";
+  constructor(readonly assetId: string) {
+    super(`Asset ${assetId} is not destroyed; nothing was changed`);
+  }
+}
+
+/** Thrown inside a change that finds, once it has read the record again, that it has nothing to change: rolled back, not audited. */
+class NothingToChange extends Error {
+  override name = "NothingToChange";
+}
+
+/** The source's destroyed file `assetId` (NotFoundError when the source has no such file; AssetNotDestroyedError when it is not destroyed). */
+function destroyedAssetIn(sf: SourceFile, assetId: string): Asset {
+  const a = sf.assets.find((x) => x.id === assetId);
+  if (!a) throw new NotFoundError("Asset", assetId);
+  if (a.status !== "destroyed") throw new AssetNotDestroyedError(assetId);
+  return a;
+}
+
+/** The destroyed files of a source whose line is hidden (FR-846 B). */
+const hiddenDestroyed = (sf: SourceFile): Asset[] => sf.assets.filter((a) => a.status === "destroyed" && a.hiddenFromListAt !== undefined);
+
+/**
+ * FR-846 B: hides a destroyed file's line from its source's list of files, by ONE governed, audited change of that
+ * file's record (R26; modelled on relinkLinkedAsset): `hiddenFromListAt` is set to the change's time. The record is
+ * never deleted. Refused, writing nothing, for a read-only library, a locked project, a file the source does not have
+ * (NotFoundError) and a file that is not destroyed (AssetNotDestroyedError); the project's rules are asked the store
+ * request every change of a source's record asks (a refusal is audited). A line already hidden changes nothing (no
+ * audit entry) and the record is the answer. Nothing the search index holds changes, so nothing is re-indexed (F4).
+ */
+export async function hideAssetRow(core: RepoCore, projectId: string, sourceId: string, assetId: string): Promise<SourceFile> {
+  core.assertWritable();
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  const current = await readSourceFile(core, st, sourceId);
+  if (destroyedAssetIn(current, assetId).hiddenFromListAt !== undefined) return current;
+  try {
+    return await runMutation(
+      core,
+      projectId,
+      storeRequest(current.source.provenance),
+      async (tx) => {
+        const cur = await readSourceFile(core, st, sourceId);
+        const before = destroyedAssetIn(cur, assetId);
+        if (before.hiddenFromListAt !== undefined) throw new NothingToChange();
+        const after: Asset = { ...before, hiddenFromListAt: tx.at };
+        const sf: SourceFile = {
+          ...cur,
+          source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor },
+          assets: cur.assets.map((a) => (a.id === assetId ? after : a)),
+        };
+        await writeSourceFile(core, tx, sf);
+        tx.entity("asset", assetId);
+        tx.record("asset", assetId, before, after);
+        return sf;
+      },
+      { op: "asset.hide-row", entity: { type: "asset", id: assetId } },
+    );
+  } catch (err) {
+    if (err instanceof NothingToChange) return readSourceFile(core, st, sourceId);
+    throw err;
+  }
+}
+
+/**
+ * FR-846 B ("List again"): lists again every hidden destroyed file of a source, by ONE governed, audited change that
+ * clears `hiddenFromListAt` on each (each file's record before and after in the change log). Refused, writing nothing,
+ * for a read-only library and a locked project; with nothing hidden it changes nothing (no audit entry) and the record
+ * is the answer. Nothing is re-indexed.
+ */
+export async function showAssetRows(core: RepoCore, projectId: string, sourceId: string): Promise<SourceFile> {
+  core.assertWritable();
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  const current = await readSourceFile(core, st, sourceId);
+  if (!hiddenDestroyed(current).length) return current;
+  try {
+    return await runMutation(
+      core,
+      projectId,
+      storeRequest(current.source.provenance),
+      async (tx) => {
+        const cur = await readSourceFile(core, st, sourceId);
+        const hidden = new Set(hiddenDestroyed(cur).map((a) => a.id));
+        if (!hidden.size) throw new NothingToChange();
+        const assets = cur.assets.map((a) => {
+          if (!hidden.has(a.id)) return a;
+          const { hiddenFromListAt: _at, ...listed } = a;
+          return listed as Asset;
+        });
+        const sf: SourceFile = { ...cur, source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor }, assets };
+        await writeSourceFile(core, tx, sf);
+        tx.entity("source", sourceId);
+        for (const [i, a] of cur.assets.entries()) if (hidden.has(a.id)) tx.record("asset", a.id, a, assets[i]!);
+        return sf;
+      },
+      { op: "asset.show-row", entity: { type: "source", id: sourceId } },
+    );
+  } catch (err) {
+    if (err instanceof NothingToChange) return readSourceFile(core, st, sourceId);
+    throw err;
+  }
+}

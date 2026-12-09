@@ -448,6 +448,10 @@ export function libraryApi(client: ApiClient) {
         }),
       get: (pid: string, sid: string, opts: { signal?: AbortSignal } = {}) => r<SourceFile>("GET", `${proj(pid)}/sources/${seg(sid)}`, opts.signal ? { signal: opts.signal } : {}),
       update: (pid: string, sid: string, patch: SourcePatch) => r<SourceFile>("PATCH", `${proj(pid)}/sources/${seg(sid)}`, { body: patch }),
+      /** FR-846 B: hides a destroyed file's line from the source's list of files; the answer is the source's record. */
+      hideRow: (pid: string, sid: string, aid: string) => r<SourceFile>("POST", `${proj(pid)}/sources/${seg(sid)}/assets/${seg(aid)}/hide-row`),
+      /** FR-846 B ("List again"): lists again every hidden destroyed file of the source; the answer is its record. */
+      showRows: (pid: string, sid: string) => r<SourceFile>("POST", `${proj(pid)}/sources/${seg(sid)}/show-rows`),
       /** `attachId` (FR-783): the page's own id for this attach, so that `stopAttach` can stop it. */
       attach: async (pid: string, paths: string[], toSourceId?: string, attachId?: string) =>
         (await r<{ items: AttachOutcome[] }>("POST", `${proj(pid)}/attach`, { body: { paths, ...(toSourceId ? { toSourceId } : {}), ...(attachId ? { attachId } : {}) } })).items,

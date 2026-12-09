@@ -65,6 +65,37 @@ describe("library API (R113: typed methods on request())", () => {
     expect(path).toBe("/projects/p%201/sources/s%2F2");
   });
 
+  it("FR-846 B: hides a destroyed file's line and lists them again with POSTs that answer with the source's record", async () => {
+    const seen: string[] = [];
+    const rec = { formatVersion: 1, source: { id: "s/2" }, assets: [] };
+    server.use(
+      http.post(url("/projects/:id/sources/:sid/assets/:aid/hide-row"), ({ request }) => {
+        seen.push(`${request.method} ${new URL(request.url).pathname}`);
+        return HttpResponse.json(rec);
+      }),
+      http.post(url("/projects/:id/sources/:sid/show-rows"), ({ request }) => {
+        seen.push(`${request.method} ${new URL(request.url).pathname}`);
+        return HttpResponse.json(rec);
+      }),
+    );
+    expect(await testApi().sources.hideRow("p 1", "s/2", "a 3")).toEqual(rec);
+    expect(await testApi().sources.showRows("p 1", "s/2")).toEqual(rec);
+    expect(seen).toEqual(["POST /projects/p%201/sources/s%2F2/assets/a%203/hide-row", "POST /projects/p%201/sources/s%2F2/show-rows"]);
+  });
+
+  it("FR-846 B (R29-H H-4 b): the file's id is encoded as one segment of the address, even when it holds a slash", async () => {
+    const seen: string[] = [];
+    const rec = { formatVersion: 1, source: { id: "s1" }, assets: [] };
+    server.use(
+      http.post(url("/projects/:id/sources/:sid/assets/:aid/hide-row"), ({ request, params }) => {
+        seen.push(`${new URL(request.url).pathname} ${String(params.aid)}`);
+        return HttpResponse.json(rec);
+      }),
+    );
+    expect(await testApi().sources.hideRow("p1", "s1", "a/3")).toEqual(rec);
+    expect(seen).toEqual(["/projects/p1/sources/s1/assets/a%2F3/hide-row a/3"]);
+  });
+
   it("posts attach with the paths and returns the per-file outcomes", async () => {
     let body: unknown;
     server.use(
