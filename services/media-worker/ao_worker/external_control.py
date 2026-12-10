@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import fetch, toolpins, tools
 from .download_config import DownloadConfig
-from .download_storage import ArtifactDirectory, open_storage
+from .download_storage import ArtifactDirectory, check_private_volume, open_storage
 from .external_model_receipts import ModelReceipts
 from .external_tool_install import download_inputs, install_static
 from .external_tool_receipts import ArtifactPin, ReceiptError, ToolReceipts
@@ -23,6 +23,12 @@ def _selected(config: DownloadConfig, role: str):
     with ExitStack() as stack:
         try:
             store = stack.enter_context(open_storage(config.location, role))
+            store.volume_space()
+            try:
+                check_private_volume(config.receipt_root)
+            except FileNotFoundError:
+                # Before first install, the receipt directory will be created on its parent's volume.
+                check_private_volume(config.receipt_root.parent)
         except (ValueError, OSError) as error:
             raise JobError("TOOL_UNAVAILABLE", _UNAVAILABLE) from error
         try:

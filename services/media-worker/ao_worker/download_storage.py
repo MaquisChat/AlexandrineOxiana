@@ -32,6 +32,29 @@ class DownloadLocation:
     models: DirectoryIdentity
 
 
+def _writable_usage(fd: int) -> os.statvfs_result:
+    usage = os.fstatvfs(fd)
+    if usage.f_flag & os.ST_RDONLY:
+        raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+    # Ask the filesystem about this process's write and search access, including ACLs.
+    try:
+        allowed = os.access(".", os.W_OK | os.X_OK, dir_fd=fd)
+    except NotImplementedError as error:
+        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP)) from error
+    if not allowed:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+    return usage
+
+
+def check_private_volume(directory: os.PathLike[str]) -> None:
+    """Check the trusted local receipt or temporary directory before a mutation."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _writable_usage(fd)
+    finally:
+        os.close(fd)
+
+
 def _volume_uuid(fd: int) -> str:
     """Darwin sys/attr.h: five attribute sets and a length-prefixed 16-byte UUID."""
     if sys.platform != "darwin":
@@ -156,9 +179,9 @@ class ArtifactDirectory:
         return self._fd
 
     def volume_space(self) -> tuple[int, int]:
-        """Device and bytes available to this process, measured on the held directory."""
+        """Writable device and available bytes, measured on the held directory."""
         fd = self._descriptor()
-        usage = os.fstatvfs(fd)
+        usage = _writable_usage(fd)
         return os.fstat(fd).st_dev, usage.f_bavail * usage.f_frsize
 
     def _check_device(self, device: int) -> None:

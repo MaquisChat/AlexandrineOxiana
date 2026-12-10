@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from . import fetch, toolpins
+from .download_storage import check_private_volume
 from .external_tool_receipts import ArtifactPin, ArtifactStore, ReceiptError, ToolReceipts
 from .jobs import JobCancelled, JobError
 from .toolpins import Component, Download, Unavailable
@@ -45,6 +46,7 @@ def download_inputs(
     """Fetch the admitted plan into anonymous files and close them together."""
     if store.component != component.root:
         raise ReceiptError("Tool receipts require a verified download directory.")
+    check_private_volume(private_temp)
     info = private_temp.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ReceiptError("Tool archives require a private local directory.")
