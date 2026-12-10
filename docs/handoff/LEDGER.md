@@ -4402,4 +4402,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) The physical-drive check can proceed now using the separate Apple Silicon development preview. The external feature remains unreleased until full hosted verification and the physical result are complete. The preview and test instructions are in `docs/review/test-external-download-location.md`.
 (3) R1025's “test-only” qualifier describes its fast-forward commit. R1026's preview status allows the physical check while CI continues. The owner's two Build 30 checks remain the priority when practical. The external feature stays in development, and Build 30 remains on its own owner-check path.
 
-Next ruling R1028; next list number FR-900.
+## R1028 — Hosted checks pass for the external-drive preview (04:41 UTC, 10 December 2026)
+
+(1) Linux CI #473 on exact held head `bd4151fc881871a8b57e78262862ee2611208341`, run 48461407745 job 148862552726, completed successfully at 04:41:20 UTC. It reports 14,497 unit tests passed and five skipped across 505 files, 838 Python checks, 9 extension checks, 246 Chromium/WebKit app end-to-end tests in 43.2 minutes, and scale 85,481 ms / 361 MB. Build, typecheck, report, and upload steps also passed.
+(2) Mac Desktop #44 passed on `f0f541b2`, which has the same application code as the held head. Debug and release disk-image launch checks passed. The Apple Silicon disk image 16361608387, extension 16361132449, and worker bundle report 16363650839 remain available. [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745) · [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Apple Silicon disk image](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151/artifacts/16361608387)
+(3) The disposable-library physical-drive check is the remaining release condition for this feature. The separate development preview is available for that check. Build 30 is unchanged and remains READY FOR THE OWNER'S TWO CHECKS. Moving `main` requires separate explicit owner approval.
+
+Next ruling R1029; next list number FR-900.

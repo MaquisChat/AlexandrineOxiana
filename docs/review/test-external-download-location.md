@@ -1,6 +1,6 @@
 # External download location on your Mac
 
-**The separate development preview passed its Mac checks and is ready for this check.** The Linux unit and worker tests passed and the final browser tests are running. The drive check and final Linux result are the two remaining release checks. This preview is for the optional download location and stays separate from Build 30. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745)
+**The external-drive preview passed its automated Mac and Linux checks.** Try the physical-drive check with the disposable libraries below. Its result is the remaining release condition for this feature. This preview stays separate from Build 30. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745)
 
 Download and unzip the [Apple Silicon disk image artifact](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151/artifacts/16361608387). Open the disk image, quit any other copy of the app, and run the test app from the mounted disk image. This keeps the regular Build 30 installation in place. The Mac debug and release disk-image launch checks passed, but no physical external-drive behavior has been rehearsed.
 
