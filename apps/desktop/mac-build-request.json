@@ -1,5 +1,5 @@
 {
   "request": 30,
   "architectures": "apple-silicon",
-  "note": "Build 29 plus the transcription worker and library lock changes, two smaller privacy switches, the Mac held-copy check, and the screen-reader fix."
+  "note": "Build 30 retry. The app is unchanged. The backup scan and citation timeout tests are corrected."
 }
