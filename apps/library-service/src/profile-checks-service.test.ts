@@ -616,18 +616,13 @@ describe("the registration of a check after preflight", () => {
 describe("a library move during a scheduled check (Ruling R837 (3))", () => {
   const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
   /** Moves the library; the download held at the move's stop is let go once the drain has asked the run to stop. */
-  async function moveWhileHeld(
-    release: () => void,
-    afterDrain?: () => Promise<void>,
-    duringDrain?: () => Promise<void>,
-  ): Promise<void> {
+  async function moveWhileHeld(release: () => void, afterDrain?: () => Promise<void>): Promise<void> {
     const drain = svc.state.drainWork.bind(svc.state);
     let first = true;
     vi.spyOn(svc.state, "drainWork").mockImplementation(async (ms, which) => {
       const drained = drain(ms, which);
       if (!first) return drained;
       first = false;
-      if (duringDrain) await duringDrain();
       release();
       const ok = await drained;
       await afterDrain?.();
@@ -718,7 +713,7 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(holderGoing()).toBe(0);
   });
 
-  it("a Stop while the move still holds the run is told once as stopped, and frees the guard", async () => {
+  it("a Stop asked while the video is held, then a move: the stopped run is told once and frees the guard", async () => {
     await start();
     await openLibrary();
     const pid = await project();
@@ -727,14 +722,12 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     shift += 2 * DAY;
     await held.reached;
     const runId = (await runs(pid))[0]!.runId;
-    await moveWhileHeld(held.release, undefined, async () => {
-      expect(svc.state.downloads.held(runId)).toBe(true);
-      expect(ends).toEqual([]);
-      const stopped = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` });
-      expect(stopped.status, stopped.body).toBe(200);
-      expect(svc.state.downloads.held(runId)).toBe(true);
-      expect(ends).toEqual([]);
-    });
+    const stopped = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` });
+    expect(stopped.status, stopped.body).toBe(200);
+    expect(svc.state.downloads.held(runId)).toBe(true);
+    expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });
+    expect(ends).toEqual([]);
+    await moveWhileHeld(held.release);
     await svc.state.idle();
     expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
     expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });

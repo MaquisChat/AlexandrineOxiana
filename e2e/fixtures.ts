@@ -801,11 +801,13 @@ export function plantSchedule(
 ): void {
   const code = [
     'import { KeyRing, deviceDeps, openLibrary, openRepo } from "./src/index.ts";',
-    'import { recordScheduleOutcome, setSchedule } from "./src/repo/index.ts";',
+    'import { listSchedules, recordScheduleOutcome, setSchedule } from "./src/repo/index.ts";',
     "const o = JSON.parse(process.env.AO_E2E_PLANT);",
     "const lib = await openLibrary(o.library, deviceDeps(o.configDir));",
     "const repo = await openRepo(lib, new KeyRing(), { clock: () => new Date(o.lastAttemptAt) });",
-    "const check = await setSchedule(repo, o.projectId, { url: o.url, every: o.every, options: {} });",
+    "const existing = (await listSchedules(repo, o.projectId)).find((s) => s.url === o.url);",
+    "if (!existing) throw new Error('The profile has no existing scheduled check');",
+    "const check = await setSchedule(repo, o.projectId, { url: existing.url, every: o.every, options: existing.options, ...(existing.title !== undefined ? { title: existing.title } : {}), ...(existing.legalBasis !== undefined ? { legalBasis: existing.legalBasis } : {}) });",
     "await recordScheduleOutcome(repo, o.projectId, check.id, { kind: 'completed', at: o.lastAttemptAt, runId: 'e2e-seed', created: 0, removed: 0, back: 0, edited: 0, notSaved: 0 }, { trigger: 'scheduled' });",
     "await lib.close();",
   ].join("\n");
