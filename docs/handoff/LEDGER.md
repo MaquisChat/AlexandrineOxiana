@@ -4331,4 +4331,21 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) macOS UUID behavior and physical drive detachment remain unverified. Tool receipt and model staging worktrees are in development. Temporary model space is about 3.1 GB for large-v3 while running, with no persistent duplicate.
 (3) This setting remains separate from build 30, whose Linux rerun is in progress.
 
-Next ruling R1016; next list number FR-900.
+## R1016 — Native preference, storage binding, and tool receipts pass isolated review (02:10 UTC, 10 December 2026)
+
+(1) Native preference `85cc2b43` on `held/external-download-location-native` passed second look after fixing ranked findings. It uses one canonical drive key including aliases and requires the local setting directory to be fsynced before external enrollment, with recovery for ambiguous rename. Coordinator scoped Rust tests passed 3/3, the Apple Silicon Rust module cross-check passed, and portable launch-inventory passed 66/66. Full Tauri launch and physical drive behavior remain unverified.
+(2) Storage binding `baa1d167` is held on the storage branch after 29/29 checks. Tool receipts `16fdc1ab` are held on `held/external-download-location-tools` after 14/14 checks. Review verified the store holds the binding and tools role, and private receipt durability is checked before external writes.
+(3) Model staging had an initial 9 passing checks, but review requires private staging and receipt/role validation before acceptance. Native startup wiring, static archive installation, and verified stage extraction are assigned to separate branches. No behavior is released. Build 30 CI #438 attempt 2 remains in progress.
+
+## R1017 — Model staging accepted; preparatory join awaits integration and Mac checks (02:12 UTC, 10 December 2026)
+
+(1) Model staging passed review after a private-directory revision and is held and pushed at `held/external-download-location-model` (aca01199). Coordinator verification passed 17/17. It checks the exact built-in pins, receipt role and binding, and private fd-anchored copies. Loader and force-kill wiring are not included.
+(2) Preparatory join `held/external-download-location-join` (6e8c5f64) is pushed and includes all five isolated pieces. It remains held pending real worker integration and Mac checks. It is not testable yet.
+(3) Parser, native wiring, static archive installation and runtime, and model receipts are separate work in progress. Build 30 remains separate. CI #438 attempt 2 is still running.
+
+## R1018 — Linux unit job passes; CI and owner test gate remain open (02:15 UTC, 10 December 2026)
+
+(1) On build 30 retry 8bf98e77, CI #438 attempt 2 main Linux job 148826484896 completed `pnpm test` successfully and advanced to scale checks at about 02:13 UTC. The overall CI run remains in progress. Mac #43 remains green. Owner checks stay gated until the complete CI run is green. No FR-899 test change was made. The owner's optional fix was conditional on a failed retry.
+(2) Three legacy local external-drive adapter tests stopped during fixture setup because `/home/agent/.cache/ao-worker-test-models` is read-only. This was reported to the owner and no bypass was taken. Full regression remains pending.
+
+Next ruling R1019; next list number FR-900.
