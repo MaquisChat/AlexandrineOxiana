@@ -82,6 +82,9 @@ def downloads_for(c: Component) -> tuple[Download, ...] | Unavailable:
         found = c.downloads.get("any")
     if found is None:
         return Unavailable(f"{c.name} is not offered for this kind of computer.")
+    if (c.id == toolpins.TESSERACT.id and isinstance(found, Unavailable)
+            and download_config.current().mode != "internal"):
+        return Unavailable(toolpins.TESSERACT_UNAVAILABLE)
     return found
 
 

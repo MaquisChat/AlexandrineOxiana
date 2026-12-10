@@ -190,9 +190,9 @@ FFMPEG = Component(
 
 # ---------- OCR: tesseract and its English language data ----------
 
-_NO_TESSERACT = ("No tesseract build is published for this platform yet: tesseract publishes no Mac or "
-                 "Linux programs, and the app's own signed build (ADR 0014) does not exist yet. A "
-                 "tesseract already installed on this computer is used.")
+TESSERACT_UNAVAILABLE = ("No tesseract build is published for this platform yet: tesseract publishes no Mac or "
+                         "Linux programs, and the app's own signed build (ADR 0014) does not exist yet.")
+_NO_TESSERACT = TESSERACT_UNAVAILABLE + " A tesseract already installed on this computer is used."
 TESSERACT = Component(
     id="tesseract", name="Text recognition (tesseract)", version="5.5", licence="Apache-2.0", kind="pinned",
     root="tools", folder="tesseract", executables=("bin/tesseract",),
