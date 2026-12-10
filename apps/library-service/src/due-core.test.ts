@@ -138,6 +138,22 @@ describe("the timing core (fake timers, the fake clock)", () => {
     expect(keys()).toEqual(["a"]);
   });
 
+  it("a pause during an outstanding obstacle check invalidates the selection before it starts", async () => {
+    items = [item("paused"), item("other")];
+    let release!: () => void;
+    make({ obstacle: async (i) => {
+      if (i.key === "paused") await new Promise<void>((resolve) => { release = resolve; });
+      return undefined;
+    } }).start();
+    await minutes(2);
+    expect(release).toBeTypeOf("function");
+    items[0]!.paused = true;
+    core!.itemsChanged();
+    release();
+    await core!.idle();
+    expect(keys()).toEqual(["other"]);
+  });
+
   it("checks run one at a time, oldest due first; the next after the first has ended", async () => {
     items = [
       item("a", { lastAttemptAt: iso(T0 - 10 * DAY) }),

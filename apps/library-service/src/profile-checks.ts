@@ -49,26 +49,14 @@ import {
   type ProfileSchedule,
   type RunOptions,
 } from "@ao/library";
-import { CAPTURE_RUNNING, CAPTURE_STOPPING, PROFILE_CHECK_INTERVAL_MS, RUN_ALREADY_RUNNING, type DownloadRunState, type ScheduledCheckOutcome } from "@ao/shared";
+import { CAPTURE_RUNNING, CAPTURE_STOPPING, PROFILE_CHECK_INTERVAL_MS, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type CheckHold, type DownloadRunState, type ScheduledCheckOutcome } from "@ao/shared";
 import type { RunEnd } from "./downloads.js";
 import { CHECK_FIRST_RUN_MS, CHECK_STEADY_FLOOR_MS, DueCore, type DueItem, type DueObstacle, type DueRunEnd } from "./due-core.js";
 import { ApiError, kindNote } from "./errors.js";
 import { requireUnlocked, startProfileRun } from "./routes/capture.js";
 import type { ServiceState, Session } from "./state.js";
 
-/** Why a check waits (nothing is written): the library cannot be changed, a run waits for Resume, another run goes, the rules. */
-export type CheckHold = "read-only" | "run-waiting" | "busy" | "rules-unreadable";
-
-/**
- * The words of each hold, as "New sentences" S26, S24, S25 and S42 of the plan give them (Check now's 409 CHECK_HELD
- * carries them until the list's own texts, Task 4, replace this map).
- */
-const CHECK_HELD_TEXT: Record<CheckHold, string> = {
-  "read-only": "Waiting: the library cannot be changed right now.",
-  "run-waiting": "Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on.",
-  busy: "Waiting for another download of this project to finish.",
-  "rules-unreadable": "Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on.",
-};
+export type { CheckHold } from "@ao/shared";
 
 /** A run in one of these states waits for the researcher ("Resume downloads", or a stop): the project's checks wait too. */
 const RUN_WAITING: ReadonlySet<DownloadRunState> = new Set(["interrupted", "paused", "paused-rate-limited", "paused-disk", "paused-tool"]);
@@ -230,6 +218,11 @@ export class ProfileChecks {
     for (const g of [...this.going]) if (g.projectId === projectId) g.forget();
   }
 
+  /** A schedule was set, paused, resumed or removed while a pass might be checking its holds. */
+  itemsChanged(): void {
+    this.core?.itemsChanged();
+  }
+
   /** An unlock: the project's first check no sooner than 2 minutes from now. */
   projectOpened(projectId: string): void {
     this.core?.activate(projectId);
@@ -283,9 +276,9 @@ export class ProfileChecks {
     const sch = (await this.deps.listSchedules(s.repo, projectId)).find((x) => x.id === scheduleId);
     if (!sch) throw new NotFoundError("Scheduled check", scheduleId);
     const hold = await this.hold(state, s, projectId);
-    if (hold) throw new ApiError(409, "CHECK_HELD", CHECK_HELD_TEXT[hold], hold);
+    if (hold) throw new ApiError(409, "CHECK_HELD", SCHEDULED_CHECK_TEXT.held[hold], hold);
     const started = await this.begin(state, s, projectId, sch, "now");
-    if ("held" in started) throw started.held instanceof ApiError && started.held.status === 423 ? started.held : new ApiError(409, "CHECK_HELD", CHECK_HELD_TEXT.busy, "busy");
+    if ("held" in started) throw started.held instanceof ApiError && started.held.status === 423 ? started.held : new ApiError(409, "CHECK_HELD", SCHEDULED_CHECK_TEXT.held.busy, "busy");
     if (!this.lockedNow(s, projectId)) this.core?.noteAttempt(itemOf(projectId, sch));
     if ("refused" in started) throw started.refused;
     void started.ended;

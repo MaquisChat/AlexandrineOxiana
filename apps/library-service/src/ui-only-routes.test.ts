@@ -23,6 +23,7 @@ import { registerCapture } from "./routes/capture.js";
 import { registerDocuments } from "./routes/documents.js";
 import { registerFind } from "./routes/find.js";
 import { registerImport } from "./routes/import.js";
+import { registerScheduledChecks } from "./routes/scheduled-checks.js";
 import { registerSearchSettings } from "./routes/search-settings.js";
 import { registerTools } from "./routes/tools.js";
 import type { Ctx } from "./routes/util.js";
@@ -46,6 +47,12 @@ const UI_ONLY: ReadonlyArray<readonly [method: "GET" | "POST" | "PUT" | "PATCH" 
   ["GET", "/extension/pair/status/:codeId", "A pairing code's status is shown in the desktop app only."],
   ["GET", "/import/zotero-data-folders", DESKTOP],
   ["POST", "/media-tickets/revoke", DESKTOP],
+  ["GET", "/projects/:id/scheduled-checks", DESKTOP],
+  ["POST", "/projects/:id/scheduled-checks", DESKTOP],
+  ["POST", "/projects/:id/scheduled-checks/:sid/pause", DESKTOP],
+  ["POST", "/projects/:id/scheduled-checks/:sid/resume", DESKTOP],
+  ["POST", "/projects/:id/scheduled-checks/:sid/remove", DESKTOP],
+  ["POST", "/projects/:id/scheduled-checks/:sid/check-now", DESKTOP],
   ["GET", "/projects/:id/sources/:sid/annotations", DESKTOP],
   ["POST", "/projects/:id/sources/:sid/annotations", DESKTOP],
   ["DELETE", "/projects/:id/sources/:sid/annotations/:anid", DESKTOP],
@@ -149,7 +156,7 @@ describe("FR-331: the browser extension and the routes for the desktop app only"
       void reply.status(e.status).send(errorBody(e, []));
     });
     const ctx = inertContext(touched, armed);
-    for (const register of [registerAnnotations, registerCapture, registerImport, registerAppearance, registerTools, registerMedia, registerDocuments, registerFind, registerZoteroSync, registerSearchSettings, registerYourLibrary]) {
+    for (const register of [registerAnnotations, registerCapture, registerScheduledChecks, registerImport, registerAppearance, registerTools, registerMedia, registerDocuments, registerFind, registerZoteroSync, registerSearchSettings, registerYourLibrary]) {
       register(bare, ctx);
     }
     await bare.ready();

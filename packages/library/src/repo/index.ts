@@ -3,7 +3,7 @@ export { RECOVERY_CODE_UNSHOWN_WARNING } from "./projects.js";
 // The project's rules as a capture reads them (null when they cannot be read): scheduled checks are held then (R829).
 export { projectPolicy } from "./repo.js";
 export { listSchedules, setSchedule, pauseSchedule, resumeSchedule, removeSchedule, recordScheduleAttempt, recordScheduleOutcome } from "./repo.js";
-export { SchedulesNewerError, type ProfileSchedule, type ScheduleInput } from "./schedules.js";
+export { scheduledOptions, SchedulesNewerError, SchedulesUnreadableError, type ProfileSchedule, type ScheduleInput } from "./schedules.js";
 export { GOVERNANCE_MAX_BYTES, GovernanceConflictError, GovernanceLooseningError, GOVERNANCE_UNOPENABLE_SAVE, type GovernanceFileState, type GovernanceRepair } from "./governance-edit.js";
 export type { GovernanceEditResult } from "./governance-edit.js";
 export type { AuditCheck, RepoOptions } from "./repo.js";

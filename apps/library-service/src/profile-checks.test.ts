@@ -12,7 +12,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
-import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
+import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunEnd } from "./downloads.js";
 import { ApiError } from "./errors.js";
@@ -691,7 +691,7 @@ describe("locks, memory and settling", () => {
       on();
       const err = await holder.checkNow(state, session, "p1", "s1").catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ApiError);
-      expect(err).toMatchObject({ status: 409, code: "CHECK_HELD", reason: hold });
+      expect(err).toMatchObject({ status: 409, code: "CHECK_HELD", reason: hold, message: SCHEDULED_CHECK_TEXT.held[hold] });
     }
     expect(doorCalls).toEqual([]);
     expect(writes).toEqual([]);
