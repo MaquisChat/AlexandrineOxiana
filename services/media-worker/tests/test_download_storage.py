@@ -219,3 +219,34 @@ def test_darwin_uuid_probe_is_required_outside_macos(tmp_path):
             storage._volume_uuid(fd)
     finally:
         os.close(fd)
+
+
+def test_verified_binding_follows_root_and_component(selected, tmp_path):
+    _, first = selected
+    second_root = tmp_path / "other"
+    second_root.mkdir()
+    for component in ("tools", "models"):
+        (second_root / component).mkdir()
+    second = replace(first, folder_path=str(second_root), marker="cd" * 32,
+                     folder=replace(first.folder, inode=second_root.stat().st_ino),
+                     tools=replace(first.tools, inode=(second_root / "tools").stat().st_ino),
+                     models=replace(first.models, inode=(second_root / "models").stat().st_ino))
+    (second_root / ".ao-download-location").write_text(second.marker)
+    seen = set()
+    for record in (first, second):
+        for component in ("tools", "models"):
+            with storage.open_storage(record, component) as directory:
+                assert directory.binding_id == record.marker
+                assert directory.component == component
+                seen.add((directory.binding_id, directory.component))
+                with directory.child("package", create=True) as child:
+                    assert (child.binding_id, child.component) == (record.marker, component)
+                with pytest.raises(AttributeError):
+                    directory.binding_id = "00" * 32
+                with pytest.raises(AttributeError):
+                    directory.component = "other"
+            with pytest.raises(ValueError):
+                _ = directory.binding_id
+    assert len(seen) == 4
+    with pytest.raises(OSError), storage.open_storage(replace(second, marker=first.marker), "tools"):
+        pytest.fail("exposed binding for a mismatched marker")

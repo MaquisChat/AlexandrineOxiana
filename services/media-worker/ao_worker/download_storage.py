@@ -76,8 +76,8 @@ def _open_dir(name: str, parent: int | None = None) -> int:
 
 
 @contextmanager
-def _directory(fd: int) -> Iterator[ArtifactDirectory]:
-    directory = ArtifactDirectory(fd)
+def _directory(fd: int, binding_id: str, component: str) -> Iterator[ArtifactDirectory]:
+    directory = ArtifactDirectory(fd, binding_id, component)
     try:
         yield directory
     finally:
@@ -109,7 +109,7 @@ def open_storage(location: DownloadLocation, component: str) -> Iterator[Artifac
         with _regular_file(fd, ".ao-download-location", root_dev) as marker:
             if marker.read(65) != location.marker.encode("ascii"):
                 raise OSError(errno.ESTALE, "selected download marker has changed")
-        with _directory(_open_dir(component, fd)) as directory:
+        with _directory(_open_dir(component, fd), location.marker, component) as directory:
             directory._check_device(root_dev)
             _check_identity(directory._descriptor(), getattr(location, component))
             yield directory
@@ -134,8 +134,21 @@ def _regular_file(parent: int, name: str, device: int) -> Iterator[BinaryIO]:
 class ArtifactDirectory:
     """A borrowed directory handle, valid only inside its owning context manager."""
 
-    def __init__(self, fd: int):
+    def __init__(self, fd: int, binding_id: str, component: str):
         self._fd: int | None = fd
+        self._binding_id = binding_id
+        self._component = component
+
+    @property
+    def binding_id(self) -> str:
+        """The selected root marker verified when opening this handle."""
+        self._descriptor()
+        return self._binding_id
+
+    @property
+    def component(self) -> str:
+        self._descriptor()
+        return self._component
 
     def _descriptor(self) -> int:
         if self._fd is None:
@@ -156,7 +169,7 @@ class ArtifactDirectory:
                 os.mkdir(name, 0o700, dir_fd=fd)
             except FileExistsError:
                 pass
-        with _directory(_open_dir(name, fd)) as child:
+        with _directory(_open_dir(name, fd), self._binding_id, self._component) as child:
             child._check_device(os.fstat(fd).st_dev)
             yield child
 
