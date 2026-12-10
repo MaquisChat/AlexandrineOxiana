@@ -1,13 +1,12 @@
 """Produce a complete offline model cache inside an owned transcription job."""
 from __future__ import annotations
 
-import ctypes
 import errno
 import os
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from .exclusive_rename import rename_noreplace
 from .jobs import JobCancelled
 from .model_stage import (
     ArtifactReader,
@@ -23,21 +22,7 @@ from .toolpins import model_folder
 
 
 def _publish_cache(source: str, job_fd: int) -> None:
-    if sys.platform == "darwin":
-        symbol, no_replace = "renameatx_np", 0x00000004  # Darwin RENAME_EXCL
-    elif sys.platform == "linux":
-        symbol, no_replace = "renameat2", 1  # Linux RENAME_NOREPLACE
-    else:
-        raise OSError(errno.ENOTSUP, "exclusive model cache publication is unavailable")
-    libc = ctypes.CDLL(None, use_errno=True)
-    rename = getattr(libc, symbol, None)
-    if rename is None:
-        raise OSError(errno.ENOTSUP, "exclusive model cache publication is unavailable")
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    if rename(job_fd, os.fsencode(source), job_fd, b"models", no_replace) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
+    rename_noreplace(job_fd, source, job_fd, "models")
 
 
 def prepare_model(

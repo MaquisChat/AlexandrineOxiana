@@ -40,6 +40,10 @@ class ModelReceipts:
             raise ReceiptError("Tool receipt does not match the expected pins.")
         self._receipts.install(component, store, {pin: inputs[name] for name, pin in by_name.items()}, check_cancelled=check_cancelled)
 
+    def current_is_healthy(self, model: str, store: ArtifactStore, check_cancelled: Callable[[], None]) -> bool:
+        component, _, pins = _snapshot(model)
+        return self._receipts.current_is_healthy(component, store, pins, check_cancelled)
+
     def remove(self, model: str, store: ArtifactStore, check_cancelled: Callable[[], None]) -> bool:
         component, _, _ = _snapshot(model)
         return self._receipts.remove(component, store, check_cancelled)

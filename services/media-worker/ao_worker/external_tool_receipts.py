@@ -77,6 +77,12 @@ class _Artifact:
             raise ReceiptError("Invalid artifact generation.")
 
 
+@dataclass(frozen=True)
+class _Receipt:
+    active: tuple[_Artifact, ...]
+    retired: tuple[_Artifact, ...]
+
+
 class _CancellableReader:
     def __init__(self, source: BinaryIO, check: Callable[[], None]):
         self.source = source
@@ -201,7 +207,8 @@ class ToolReceipts:
             raise ReceiptError("Tool receipts require distinct artifact names.")
         self.prepare_directory()
         with self._writer(path, check_cancelled):
-            previous = self._owned_if_present(path, location, component)
+            receipt = self._read_if_present(path, location, component)
+            previous = receipt.retired + receipt.active if receipt else ()
             known = {item.generation for item in previous}
             artifacts = []
             for pin, source in inputs.items():
@@ -231,15 +238,21 @@ class ToolReceipts:
         location, path = self._binding(store, component)
         self.prepare_directory()
         with self._writer(path, check_cancelled):
-            artifacts = self._owned_if_present(path, location, component)
-            if not artifacts:
+            receipt = self._read_if_present(path, location, component)
+            if receipt is None:
                 return False
-            for artifact in artifacts:
-                check_cancelled()
-                with store.removing(artifact.generation) as source:
-                    if source is not None:
-                        _verified_copy(_CancellableReader(source, check_cancelled), artifact.pin)
-                        check_cancelled()
+            for artifacts, retired in ((receipt.retired, True), (receipt.active, False)):
+                for artifact in artifacts:
+                    check_cancelled()
+                    try:
+                        with store.removing(artifact.generation) as source:
+                            if source is not None:
+                                _verified_copy(_CancellableReader(source, check_cancelled), artifact.pin)
+                                check_cancelled()
+                    except ArtifactIntegrityError:
+                        # A repaired generation can have been replaced with unrelated bytes.
+                        if not retired:
+                            raise
             directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.unlink(path.name, dir_fd=directory)
@@ -248,15 +261,13 @@ class ToolReceipts:
                 os.close(directory)
             return True
 
-    def _owned_if_present(self, path: Path, location: str, component: str) -> tuple[_Artifact, ...]:
+    def _read_if_present(self, path: Path, location: str, component: str) -> _Receipt | None:
         try:
-            return self._read(path, location, component, include_retired=True)
-        except ReceiptError as error:
-            if isinstance(error.__cause__, FileNotFoundError):
-                return ()
-            raise
+            return self._read(path, location, component)
+        except ReceiptMissingError:
+            return None
 
-    def _read(self, path: Path, location: str, component: str, *, include_retired: bool = False) -> tuple[_Artifact, ...]:
+    def _read(self, path: Path, location: str, component: str) -> _Receipt:
         try:
             self._check_directory()
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -266,22 +277,19 @@ class ToolReceipts:
                         or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
                     raise ReceiptError("Tool receipt is not a private file.")
                 record = json.load(file)
-            if (record["schema"] != 1 or record["location"] != location or record["component"] != component
+            if (type(record["schema"]) is not int or record["schema"] != 1 or record["location"] != location or record["component"] != component
                     or record.get("role", "tools") != self._role):
                 raise ReceiptError("Tool receipt does not match this location and component.")
             artifacts = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in record["artifacts"])
             if not artifacts or len({item.pin.name.casefold() for item in artifacts}) != len(artifacts):
                 raise ReceiptError("Tool receipt contains no artifacts or duplicate names.")
-            if include_retired:
-                # Earlier schema-1 receipts have only active generations.
-                retired = record.get("retired", [])
-                if not isinstance(retired, list):
-                    raise ReceiptError("Invalid retired artifacts.")
-                owned = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in retired) + artifacts
-                if len({item.generation for item in owned}) != len(owned):
-                    raise ReceiptError("Duplicate artifact generation.")
-                return owned
-            return artifacts
+            retired = record.get("retired", [])
+            if not isinstance(retired, list):
+                raise ReceiptError("Invalid retired artifacts.")
+            retired = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in retired)
+            if len({item.generation for item in retired + artifacts}) != len(retired) + len(artifacts):
+                raise ReceiptError("Duplicate artifact generation.")
+            return _Receipt(artifacts, retired)
         except ReceiptError:
             raise
         except FileNotFoundError as exc:
@@ -299,7 +307,7 @@ class ToolReceipts:
         self, component: str, store: ArtifactStore, expected_pins: Iterable[ArtifactPin] | None,
     ) -> tuple[str, tuple[_Artifact, ...]]:
         location, path = self._binding(store, component)
-        artifacts = self._read(path, location, component)
+        artifacts = self._read(path, location, component).active
         if expected_pins is not None and set(expected_pins) != {item.pin for item in artifacts}:
             raise ReceiptError("Tool receipt does not match the expected pins.")
         return location, artifacts
@@ -316,13 +324,33 @@ class ToolReceipts:
         _, artifacts = self._pinned_artifacts(component, store, None)
         return tuple(item.pin for item in artifacts)
 
+    def current_is_healthy(
+        self, component: str, store: ArtifactStore, expected_pins: Iterable[ArtifactPin],
+        check_cancelled: Callable[[], None],
+    ) -> bool:
+        """Authorize a download only for a missing, superseded, or damaged installation."""
+        location, path = self._binding(store, component)
+        receipt = self._read_if_present(path, location, component)
+        if receipt is None or set(expected_pins) != {item.pin for item in receipt.active}:
+            return False
+        healthy = True
+        for item in receipt.active:
+            check_cancelled()
+            try:
+                with store.open_file(item.generation) as source:
+                    _verified_copy(_CancellableReader(source, check_cancelled), item.pin)
+            except (FileNotFoundError, ArtifactIntegrityError):
+                healthy = False
+        check_cancelled()
+        return healthy
+
     def verify(
         self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin],
         check_cancelled: Callable[[], None],
     ) -> None:
         """Check the current receipt's bytes without staging or updating it."""
         location, path = self._binding(store, component)
-        artifacts = self._read(path, location, component)
+        artifacts = self._read(path, location, component).active
         if set(expected_pins) != {item.pin for item in artifacts}:
             raise ReceiptError("Tool receipt does not match the expected pins.")
         for item in artifacts:

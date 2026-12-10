@@ -114,7 +114,8 @@ def test_empty_destination_created_after_absence_check_is_not_replaced(job, snap
 
 def test_missing_exclusive_rename_refuses_publication_without_fallback(job, snapshot, monkeypatch):
     receipt, reader, _ = snapshot
-    monkeypatch.setattr(model_prepare.ctypes, "CDLL", lambda *args, **kwargs: object())
+    from ao_worker import exclusive_rename
+    monkeypatch.setattr(exclusive_rename.ctypes, "CDLL", lambda *args, **kwargs: object())
     with pytest.raises(JobError):
         prepare_model("tiny", receipt, reader, job)
     assert list(job.path.iterdir()) == []
