@@ -791,6 +791,29 @@ export function plantCaptureConflict(app: AppHarness, o: { library: string; proj
   if (r.status !== 0) throw new Error(`Planting the conflict failed (status ${r.status}): ${r.stderr}`);
 }
 
+/**
+ * Plants a weekly or daily check through the library's governed schedule APIs while the service is
+ * stopped. The past completed outcome makes it due without editing the schedules file directly.
+ */
+export function plantSchedule(
+  app: AppHarness,
+  o: { library: string; projectId: string; url: string; every: "daily" | "weekly"; lastAttemptAt: string },
+): void {
+  const code = [
+    'import { KeyRing, deviceDeps, openLibrary, openRepo } from "./src/index.ts";',
+    'import { recordScheduleOutcome, setSchedule } from "./src/repo/index.ts";',
+    "const o = JSON.parse(process.env.AO_E2E_PLANT);",
+    "const lib = await openLibrary(o.library, deviceDeps(o.configDir));",
+    "const repo = await openRepo(lib, new KeyRing(), { clock: () => new Date(o.lastAttemptAt) });",
+    "const check = await setSchedule(repo, o.projectId, { url: o.url, every: o.every, options: {} });",
+    "await recordScheduleOutcome(repo, o.projectId, check.id, { kind: 'completed', at: o.lastAttemptAt, runId: 'e2e-seed', created: 0, removed: 0, back: 0, edited: 0, notSaved: 0 }, { trigger: 'scheduled' });",
+    "await lib.close();",
+  ].join("\n");
+  const env = { ...process.env, AO_E2E_PLANT: JSON.stringify({ library: o.library, projectId: o.projectId, configDir: app.configDir, url: o.url, every: o.every, lastAttemptAt: o.lastAttemptAt }) };
+  const r = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { cwd: LIBRARY_DIR, env, encoding: "utf8", timeout: 60_000 });
+  if (r.status !== 0) throw new Error(`Planting the scheduled check failed (status ${r.status}): ${r.stderr}`);
+}
+
 /** A recorded defect (Task 45 report): its id and the step it blocks, in words. */
 export interface Defect {
   id: string;
