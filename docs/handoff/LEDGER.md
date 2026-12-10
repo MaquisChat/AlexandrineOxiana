@@ -4261,4 +4261,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Build request 30 was pushed non-force as ce775e76383e1ac701c55d04bf4f53b5e6524796 to `claude/pdf-reader-highlights` at 6:33 pm Central on 9 December (00:33 UTC, 10 December), Apple Silicon.
 (3) Both workflows started. The Linux tests are underway and the Apple-silicon job is queued. [CI #437](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248) · [Desktop (macOS) #42](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719246)
 
-Next ruling R1006; next list number FR-900.
+## R1006 — Build 30 hands-on checks are rehearsed with synthetic audio in Chromium; hosted main and Mac checks remain incomplete (00:42 UTC, 10 December 2026)
+
+(1) **Rehearsal:** on exact staging 00d41ea8 (release 2d024c75 differs only in build-request JSON), Chromium checked Library startup and worker tools, the standard lock scenario, and visible Lock/Unlock during transcription. No helper remained at the lock response; a transcript was saved after unlock.
+(2) An eligible disposable synthetic recording was destroyed while transcription was held. No helper remained on return; the visible certificate matched the audit log, the destroyed-file line appeared, and no transcript was saved. An initially ineligible fixture was stopped before any destruction. Mac filesystem behavior, held descriptors, and a real user speech model were outside this rehearsal.
+(3) The two draft check cards are in `docs/review/test-build-30.md` for the owner's review. Their quoted controls come from the rehearsal or the approved build 29 setup.
+(4) The Linux desktop, Mac planning, and browser extension jobs passed. The full Linux test job and the Apple-silicon build are running. [CI #437](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248) · [Desktop (macOS) #42](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719246)
+
+Next ruling R1007; next list number FR-900.
