@@ -8,7 +8,7 @@
  * the mode it is given; and, where a test must decide when a process exits, a fake launcher whose `exited` the test
  * resolves by hand. Every process a test starts is ended by the test (afterEach), also when it fails.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync, type StdioOptions } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -260,6 +260,21 @@ describe("FR-828 point 4: the job process launcher", () => {
     expect(() => p.kill()).not.toThrow();
   });
 
+  it.runIf(process.platform === "linux" || process.platform === "darwin")("K23: distinguishes exec failures from worker exit codes", async () => {
+    const bad = join(scratch, "non-executable");
+    await writeFile(bad, "", { mode: 0o600 });
+    for (const command of [[bad], ["ao-missing-one-job-program"]]) {
+      const p = defaultJobProcessLauncher({ command }).start(request(), { tmpDir: scratch });
+      expect(await p.exited).toEqual({ code: null, signal: null, startFailed: true });
+      expect(await p.next()).toBe("eof");
+    }
+    for (const code of [126, 127]) {
+      const command = ["/bin/sh", "-c", `exit ${code}`];
+      const p = defaultJobProcessLauncher({ command }).start(request(), { tmpDir: scratch });
+      expect(await p.exited).toEqual({ code, signal: null, startFailed: false });
+    }
+  });
+
   it("K24 (launcher): a chatty standard error (1 MB) does not block the process: its done frame comes and it exits 0; the lines go to onLog", async () => {
     const lines: string[] = [];
     const launcher = standinLauncher("chatty", (l) => lines.push(l));
@@ -423,6 +438,18 @@ describe("FR-828 point 4: the job process launcher", () => {
     // Its command line is exactly the one given (nothing of the job's paths is added to it).
     expect(r.argv.slice(1)).toEqual([STANDIN, "ok"]);
     expect(r.argv.join(" ")).not.toContain(scratch);
+  });
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin")("K12: the launcher closes inherited high descriptors and its status pipe", () => {
+    // Supply harmless handles to the fresh library process, independent of the test runner's own descriptors.
+    const stdio: Exclude<StdioOptions, string> = Array(146).fill("ignore");
+    stdio[1] = "pipe";
+    stdio[142] = stdio[145] = 1;
+    const fixture = resolve(HERE, "../tests/fixtures/job-process-descriptors.mjs");
+    const result = spawnSync(process.execPath, ["--import", "tsx", fixture], { cwd: REPO_ROOT, stdio, encoding: "utf8" });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ code: 0, signal: null, startFailed: false });
   });
 
   it.runIf(process.platform === "linux")("K12 (launcher): on Linux the process has descriptors 0, 1 and 2 only, while this process holds a database and a file open", async () => {

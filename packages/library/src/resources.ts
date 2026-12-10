@@ -30,6 +30,7 @@ declare const __AO_BUNDLE__: { libraryVersion: string } | undefined;
 
 /** Where each resource sits inside a built folder (relative paths; the build script uses the same). */
 export const BUNDLE_LAYOUT = {
+  jobLauncher: "ao-job-launcher",
   sandboxWorker: "workers/citation-sandbox-worker.mjs",
   htmlStripWorker: "workers/html-strip-worker.mjs",
   migrations: "migrations",
@@ -63,6 +64,7 @@ export interface Resolver {
   citeprocRequireFrom(): string;
   /** The media worker's source folder (its dev venv); undefined in a built folder. */
   mediaWorkerSourceDir(): string | undefined;
+  jobLauncherPath(): string;
   libraryVersion(): string;
 }
 
@@ -78,6 +80,7 @@ export function sourceResolver(): Resolver {
     migrationsUrl: () => here("./index/migrations/"),
     cslBundleDir: () => join(dirname(corePackageJson()), "csl"),
     citeprocRequireFrom: corePackageJson,
+    jobLauncherPath: () => fileURLToPath(here("../build/" + BUNDLE_LAYOUT.jobLauncher)),
     mediaWorkerSourceDir: () => fileURLToPath(here("../../../services/media-worker/")).replace(/[\\/]$/, ""),
     libraryVersion: () => (version ??= (JSON.parse(readFileSync(here("../package.json"), "utf8")) as { version: string }).version),
   };
@@ -102,6 +105,7 @@ export function bundleResolver(root: string, info: { libraryVersion: string }): 
       // (checked just above), before Node would look anywhere else.
       return join(root, "package.json");
     },
+    jobLauncherPath: () => join(root, BUNDLE_LAYOUT.jobLauncher),
     mediaWorkerSourceDir: () => undefined,
     libraryVersion: () => info.libraryVersion,
   };
@@ -134,3 +138,4 @@ export const cslBundleDir = (): string => resolver().cslBundleDir();
 export const citeprocRequireFrom = (): string => resolver().citeprocRequireFrom();
 export const mediaWorkerSourceDir = (): string | undefined => resolver().mediaWorkerSourceDir();
 export const libraryVersion = (): string => resolver().libraryVersion();
+export const jobLauncherPath = (): string => resolver().jobLauncherPath();
