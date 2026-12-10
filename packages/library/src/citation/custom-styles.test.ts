@@ -4,7 +4,8 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { Worker } from "node:worker_threads";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CustomStyleSandboxError, renderBibliography, type CslItem, type Project } from "@ao/core";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -466,14 +467,37 @@ describe.skipIf(!HAVE_BUNDLE)("R89: the sandbox pool", () => {
     await import("node:fs/promises").then((fs) => fs.mkdir(stylesDir(), { recursive: true }));
     // Bytes no earlier test has probed (verdicts are remembered by sha256).
     await writeFile(join(stylesDir(), "dropped-ok.csl"), style({ id: "http://www.zotero.org/styles/dropped-ok", title: `Dropped OK ${Date.now()}` }));
-    configureSandbox({ renderTimeoutMs: 1 });
-    expect((await listCustomStyles(lib)).map((s) => s.id)).toEqual([]);
-    configureSandbox({});
+    async function expireRender(kind: SandboxRequest["kind"], check: () => Promise<void>): Promise<void> {
+      const postMessage = Worker.prototype.postMessage;
+      const withheld: SandboxRequest["kind"][] = [];
+      // Let the worker prepare. Withhold the render request so no reply can beat the real deadline.
+      const spy = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, message, transferList) {
+        if (message.type === "render") {
+          withheld.push(message.kind);
+          return;
+        }
+        postMessage.call(this, message, transferList);
+      });
+      configureSandbox({ renderTimeoutMs: 1 });
+      try {
+        await check();
+        expect(withheld).toEqual([kind]);
+      } finally {
+        spy.mockRestore();
+        configureSandbox({});
+      }
+    }
+
+    await expireRender("probe", async () => {
+      expect((await listCustomStyles(lib)).map((s) => s.id)).toEqual([]);
+    });
     expect((await listCustomStyles(lib)).map((s) => s.id)).toEqual(["dropped-ok"]);
     // A render that timed out does not poison the worker either.
-    configureSandbox({ renderTimeoutMs: 1 });
-    await expect(renderBibliographyIn(lib, [item(1)], "dropped-ok", "text")).rejects.toBeInstanceOf(CustomStyleError);
-    configureSandbox({});
+    await expireRender("bibliography", async () => {
+      const rendered = renderBibliographyIn(lib, [item(1)], "dropped-ok", "text");
+      await expect(rendered).rejects.toBeInstanceOf(CustomStyleError);
+      await expect(rendered).rejects.toThrow("took too long");
+    });
     expect(await renderBibliographyIn(lib, [item(1)], "dropped-ok", "text")).toBe("Rosa Diaz. Lab notes 1");
   }, 60_000);
 });

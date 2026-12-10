@@ -63,7 +63,12 @@ describe("the purposes of line-sealed files are declared in one place", () => {
     for await (const f of glob("**/*.ts", { cwd: root })) {
       if (f.endsWith(".test.ts") || f.includes("sealed-purposes") || f.endsWith("test-kit.ts")) continue;
       const text = await readFile(join(root, f), "utf8");
-      for (const m of text.matchAll(/["'`](ao-[a-z][a-z-]*)["'`]/gu)) found.set(m[1]!, f);
+      // Only the filename in BUNDLE_LAYOUT.jobLauncher is a packaged executable.
+      const layout = f === "resources.ts" ? /^export const BUNDLE_LAYOUT = \{\r?\n  jobLauncher: /mu.exec(text) : null;
+      for (const m of text.matchAll(/["'`](ao-[a-z][a-z-]*)["'`]/gu)) {
+        if (layout && m.index === layout.index + layout[0].length && m[0] === '"ao-job-launcher"') continue;
+        found.set(m[1]!, f);
+      }
     }
     const unknown = [...found].filter(([p]) => !SEALED_LINE_PURPOSES.includes(p) && !NOT_PROJECT_LINES.has(p));
     expect(unknown).toEqual([]);
