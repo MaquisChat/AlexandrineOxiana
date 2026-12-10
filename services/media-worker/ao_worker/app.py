@@ -11,7 +11,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 
-from . import download, image_proxy, ocr, tools, transcribe, video_proxy
+from . import download, image_proxy, model_prepare_job, ocr, tools, transcribe, video_proxy
 from .jobs import JOB_TYPES, TOOL_JOB_TYPES, JobError, JobManager
 from .location import LOCATION_MODES
 
@@ -28,6 +28,7 @@ HANDLERS = {
     "image.proxy": image_proxy.run,
     "video.proxy": video_proxy.run,
     "pdf.ocr": ocr.run,
+    model_prepare_job.JOB_TYPE: model_prepare_job.run,
     **{t: tools.run for t in TOOL_JOB_TYPES},
 }
 
@@ -211,6 +212,13 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and path == "/jobs":
                 type_, input_, output, params = validate_job(body)
                 job = self.server.manager.submit(type_, input_, output, params)
+                return self._send(202, {"id": job.id})
+            if method == "POST" and path == "/model-preparations":
+                try:
+                    model, name = model_prepare_job.parse_request(body)
+                except ValueError as e:
+                    raise BadRequest(str(e)) from None
+                job = self.server.manager.submit(model_prepare_job.JOB_TYPE, "", "", {"model": model, "job": name})
                 return self._send(202, {"id": job.id})
             if method == "GET" and path == "/tools":
                 return self._send(200, tools.catalogue())
