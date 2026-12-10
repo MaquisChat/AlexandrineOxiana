@@ -1,6 +1,8 @@
 # External download location on your Mac
 
-**Development draft.** This check has not been run on a physical Mac. It awaits Mac workflow #44 and Linux CI #473. It is separate from Build 30 and is not a numbered release. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745)
+**Separate development preview available.** Mac #44 passed on `f0f541b2`. Its application code matches held test-only head `bd4151fc`; only the test file differs. The physical-drive check itself has not been run. Linux CI #473 is still running its unit job. This preview is separate from Build 30 and is not a numbered release. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745)
+
+Download and unzip the [Apple Silicon disk image artifact](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151/artifacts/16361608387). Open the disk image, quit any other copy of the app, and run the test app from the mounted disk image. This keeps the regular Build 30 installation in place. The Mac debug and release disk-image launch checks passed, but no physical external-drive behavior has been rehearsed.
 
 Use an Apple Silicon Mac, a writable external drive, and a recording you can throw away. The Linux test used a simulated drive and rejected a replacement with the same name.
 

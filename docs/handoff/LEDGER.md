@@ -4390,4 +4390,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Final joined serial workspace typecheck passed. Desktop bridge passed 17, FR-828 passed 85 with one pre-existing environment-dependent skip, and launch inventory passed 66. Scoped Python groups passed 41/20/1/11/7/7/4.
 (3) This join is test-only and remains held. Mac #44 checks equivalent product code with only the test file differing. Linux CI #473 targets the exact new SHA. Both are development verification and were queued at the latest status read. Physical checks remain pending. Build 30 remains ready for its two owner checks. No release or main change.
 
-Next ruling R1026; next list number FR-900.
+## R1026 — External-download Mac development preview is available for the physical check (03:34 UTC, 10 December 2026)
+
+(1) Mac workflow #44 (run 48460764151) passed on `f0f541b2`. Its application code is identical to held test-only head `bd4151fc` and differs only in the test file. Apple Silicon debug app and release disk-image launch checks passed. Nonexpired artifacts are the Apple Silicon disk image 16361608387, extension 16361132449, and worker bundle report 16363650839. The run reported one-job max 73 ms, child gone 16 ms after parent exit, telemetry with no file or request for 48 seconds while the positive control wrote, and held-copy 2048 MB in 1108 ms with 10 ms max pause.
+(2) The physical external-drive check is available using this separate development preview. It is not a numbered release and does not affect Build 30. Linux CI #473 (run 48461407745) targets exact test-only head `bd4151fc`; its unit job is still running. Physical checks and feature release remain gated on review and hosted verification.
+(3) Build 30 remains ready for the owner's two checks as recorded in R1023. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Apple Silicon disk image](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151/artifacts/16361608387) · [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745)
+
+Next ruling R1027; next list number FR-900.
