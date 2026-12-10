@@ -4,6 +4,8 @@
 
 The private **Build 30 Mac checks** checklist covers both owner checks. It saves answers in the browser so the owner can copy them to chat. The Apple Silicon download was verified on 10 December. [Build 30 instructions](review/test-build-30.md)
 
+The owner reported a `large-v3` save error and ample disk space. The app, download location, and point of failure remain to be confirmed. The service uses its disk-space hint for all `TOOL_WRITE_FAILED` errors. External preview installation stages a verified copy on the Mac and needs about 3.16 GB free on each of two volumes, or 6.25 GB when both paths use one volume. Build 30 and the preview's **Use this Mac** setting can use Homebrew Tesseract when its bin directory is on the app's PATH. The preview in external mode requires an app-managed OCR tool, pending a signed Mac Tesseract bundle.
+
 For the full-spec rough finish range and proposal to run Web alongside Capture, see the dated planning note in the owner checklist. The timetable below remains canonical pending a priority decision.
 
 The [external-drive Mac check](review/test-external-download-location.md) is drafted for the separate development build.
