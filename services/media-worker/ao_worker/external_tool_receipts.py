@@ -30,6 +30,14 @@ class ReceiptError(ValueError):
     """An artifact cannot be admitted from this location."""
 
 
+class ReceiptMissingError(ReceiptError):
+    """No private receipt exists for this tool."""
+
+
+class ArtifactIntegrityError(ReceiptError):
+    """External artifact bytes differ from their trusted pin."""
+
+
 class ReceiptDurabilityError(OSError):
     """Publication completed, but the directory sync could not confirm durability."""
 
@@ -85,15 +93,15 @@ def _verified_copy(source: BinaryIO, pin: ArtifactPin, target: BinaryIO | None =
     while remaining:
         data = source.read(min(_CHUNK, remaining))
         if not data or len(data) > remaining:
-            raise ReceiptError("External artifact size differs from its trusted pin.")
+            raise ArtifactIntegrityError("External artifact size differs from its trusted pin.")
         digest.update(data)
         if target is not None:
             target.write(data)
         remaining -= len(data)
     if source.read(1):
-        raise ReceiptError("External artifact size differs from its trusted pin.")
+        raise ArtifactIntegrityError("External artifact size differs from its trusted pin.")
     if digest.hexdigest() != pin.sha256:
-        raise ReceiptError("External artifact digest differs from its trusted pin.")
+        raise ArtifactIntegrityError("External artifact digest differs from its trusted pin.")
 
 
 class ToolReceipts:
@@ -276,6 +284,14 @@ class ToolReceipts:
             return artifacts
         except ReceiptError:
             raise
+        except FileNotFoundError as exc:
+            try:
+                parent = self.directory.parent.lstat()
+            except OSError as parent_error:
+                raise ReceiptError("No readable trusted receipt exists for this tool.") from parent_error
+            if not stat.S_ISDIR(parent.st_mode):
+                raise ReceiptError("Tool receipts require a private local directory.") from exc
+            raise ReceiptMissingError("No readable trusted receipt exists for this tool.") from exc
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ReceiptError("No readable trusted receipt exists for this tool.") from exc
 
@@ -299,6 +315,21 @@ class ToolReceipts:
         """Read private receipt metadata without opening any external artifacts."""
         _, artifacts = self._pinned_artifacts(component, store, None)
         return tuple(item.pin for item in artifacts)
+
+    def verify(
+        self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin],
+        check_cancelled: Callable[[], None],
+    ) -> None:
+        """Check the current receipt's bytes without staging or updating it."""
+        location, path = self._binding(store, component)
+        artifacts = self._read(path, location, component)
+        if set(expected_pins) != {item.pin for item in artifacts}:
+            raise ReceiptError("Tool receipt does not match the expected pins.")
+        for item in artifacts:
+            check_cancelled()
+            with store.open_file(item.generation) as source:
+                _verified_copy(_CancellableReader(source, check_cancelled), item.pin)
+        check_cancelled()
 
     @contextmanager
     def stage(

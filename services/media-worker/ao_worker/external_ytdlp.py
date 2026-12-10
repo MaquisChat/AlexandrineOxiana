@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import download
-from .external_tool_receipts import ArtifactPin, ArtifactStore, ReceiptError, ToolReceipts
+from .external_tool_receipts import ArtifactIntegrityError, ArtifactPin, ArtifactStore, ReceiptError, ReceiptMissingError, ToolReceipts
 from .jobs import JobCancelled, JobError
 
 if TYPE_CHECKING:
@@ -47,10 +47,15 @@ def install_external_ytdlp(
             raise JobError("TOOL_WRITE_FAILED", "there is not enough space on the disk to install this tool")
 
     check_cancelled()
+    store.volume_space()  # Establish that the enrolled drive is available before the network lookup.
+    tag = download._official_ytdlp_tag(cancelled)
+    if _current_is_healthy(store, receipts, tag, check_cancelled):
+        return tag
     check_space()
+    check_cancelled()
     with tempfile.TemporaryDirectory(prefix=".yt-dlp-", dir=private_temp) as download_dir:
         directory = Path(download_dir)
-        release = download._ytdlp_release(cancelled, private_temp=directory)
+        release = download._ytdlp_release(cancelled, private_temp=directory, tag=tag)
         check_cancelled()
         artifact = directory / release.asset
         size = download._fetch_ytdlp_asset(release, artifact, progress, cancelled)
@@ -62,6 +67,20 @@ def install_external_ytdlp(
         with artifact.open("rb") as source:
             receipts.install(_COMPONENT, store, {pin: source}, check_cancelled=check_cancelled)
     return release.tag
+
+
+def _current_is_healthy(
+    store: ArtifactStore, receipts: ToolReceipts, tag: str, check_cancelled: Callable[[], None],
+) -> bool:
+    check_cancelled()
+    try:
+        pin, installed_tag = ytdlp_receipt(store, receipts)
+        if installed_tag != tag:
+            return False
+        receipts.verify(_COMPONENT, store, expected_pins=(pin,), check_cancelled=check_cancelled)
+    except (ReceiptMissingError, ArtifactIntegrityError, FileNotFoundError):
+        return False
+    return True
 
 
 def ytdlp_receipt(store: ArtifactStore, receipts: ToolReceipts) -> tuple[ArtifactPin, str]:
