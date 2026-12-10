@@ -9,7 +9,7 @@ from . import fetch, toolpins, tools
 from .download_config import DownloadConfig
 from .download_storage import ArtifactDirectory, open_storage
 from .external_model_receipts import ModelReceipts
-from .external_tool_install import download_inputs, install_static
+from .external_tool_install import download_inputs, install_static, static_plan
 from .external_tool_receipts import ArtifactPin, ReceiptError, ToolReceipts
 from .jobs import JobContext, JobError
 
@@ -75,15 +75,20 @@ def run_external(config: DownloadConfig, tool: toolpins.Tool, components: list[t
         from .download_resolver import component_status
         todo, skipped, installed, updated = [], [], [], []
         for component in components:
-            state = component_status(component)
-            update = action == "update" and component.kind == "ytdlp" and state.installed
-            if state.installed and state.usable and not state.outdated and not update:
+            state = None
+            update = False
+            if component.kind == "ytdlp":
+                state = component_status(component)
+                update = action == "update" and state.installed
+                healthy = state.installed and state.usable and not state.outdated and not update
+            elif component.kind == "model":
+                healthy = models.current_is_healthy(component.id.removeprefix("model-"), store, ctx.check_cancelled)
+            else:
+                pins = [pin for _, pin in static_plan(component)]
+                healthy = receipts.current_is_healthy(component.id, store, pins, ctx.check_cancelled)
+            if healthy:
                 skipped.append(component.id)
                 continue
-            if component.kind != "ytdlp":
-                plan = tools.downloads_for(component)
-                if isinstance(plan, toolpins.Unavailable):
-                    raise JobError("TOOL_UNAVAILABLE", plan.reason, tool=tool.id)
             todo.append((component, state, update))
 
         progress = tools.Progress(ctx, sum(tools._download_size(c)[0] for c, _, _ in todo))

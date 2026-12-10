@@ -14,6 +14,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import BinaryIO, Iterator
 
+from .exclusive_rename import rename_noreplace
+
 
 @dataclass(frozen=True)
 class DirectoryIdentity:
@@ -131,6 +133,57 @@ def _regular_file(parent: int, name: str, device: int) -> Iterator[BinaryIO]:
         os.close(fd)
 
 
+def _entry(parent: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _removal_identity(info: os.stat_result) -> bytes:
+    return f"{info.st_ino}:{_birth_ns(info)}".encode("ascii")
+
+
+def _removal_journal(quarantine: int, source: os.stat_result | None, device: int) -> bytes | None:
+    """Publish the expected inode and birth time durably before moving any generation."""
+    try:
+        with _regular_file(quarantine, "identity", device) as marker:
+            identity = marker.read(80)
+            if not re.fullmatch(rb"[1-9][0-9]{0,19}:-?[0-9]{1,20}", identity):
+                raise OSError(errno.ESTALE, "invalid removal journal")
+            return identity
+    except FileNotFoundError:
+        if _entry(quarantine, "captured") is not None:
+            raise OSError(errno.ESTALE, "missing removal journal") from None
+    if source is None:
+        return None
+    identity = _removal_identity(source)
+    temporary = ".identity-" + secrets.token_hex(16)
+    flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+    with os.fdopen(os.open(temporary, flags, 0o600, dir_fd=quarantine), "wb") as marker:
+        marker.write(identity)
+        marker.flush()
+        os.fsync(marker.fileno())
+    rename_noreplace(quarantine, temporary, quarantine, "identity")
+    os.fsync(quarantine)
+    return identity
+
+
+def _release_quarantine(parent: int, name: str, quarantine: int) -> None:
+    if _entry(quarantine, "identity") is not None:
+        os.unlink("identity", dir_fd=quarantine)
+    os.fsync(quarantine)
+    if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), os.fstat(quarantine)):
+        raise OSError(errno.ESTALE, "removal directory has changed")
+    try:
+        os.rmdir(name, dir_fd=parent)
+    except OSError as error:
+        if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+        # An interrupted marker write or an unrelated entry is never swept.
+    os.fsync(parent)
+
+
 class ArtifactDirectory:
     """A borrowed directory handle, valid only inside its owning context manager."""
 
@@ -181,29 +234,89 @@ class ArtifactDirectory:
 
     @contextmanager
     def open_file(self, name: str) -> Iterator[BinaryIO]:
-        """Open external bytes for reading; consumers verify their pins before use."""
+        """Open one regular generation and check its identity through the caller's verification."""
         fd = self._descriptor()
         if not re.fullmatch(r"\.ao-artifact-[0-9a-f]{32}", name):
             raise ValueError("invalid artifact generation name")
         with _regular_file(fd, name, os.fstat(fd).st_dev) as source:
-            yield source
+            before = os.fstat(source.fileno())
+            try:
+                yield source
+            finally:
+                try:
+                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError as error:
+                    raise OSError(errno.ESTALE, "artifact generation has changed") from error
+                if (not os.path.samestat(entry, before) or entry.st_nlink != 1 or entry.st_size != before.st_size
+                        or entry.st_mtime_ns != before.st_mtime_ns or entry.st_ctime_ns != before.st_ctime_ns):
+                    raise OSError(errno.ESTALE, "artifact generation has changed")
 
     @contextmanager
     def removing(self, name: str) -> Iterator[BinaryIO | None]:
-        """Unlink the inspected generation on successful verification by the caller."""
-        fd = self._descriptor()
-        with ExitStack() as stack:
-            try:
-                source = stack.enter_context(self.open_file(name))
-            except FileNotFoundError:
+        """Claim one generation before verifying and deleting it, resuming interrupted claims."""
+        if not re.fullmatch(r"\.ao-artifact-[0-9a-f]{32}", name):
+            raise ValueError("invalid artifact generation name")
+        parent = self._descriptor()
+        device = os.fstat(parent).st_dev
+        slot = ".ao-remove-" + name.removeprefix(".ao-artifact-")
+        original = _entry(parent, name)
+        if _entry(parent, slot) is None:
+            if original is None:
                 yield None
-            else:
-                yield source
-                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if entry.st_nlink != 1 or not os.path.samestat(entry, os.fstat(source.fileno())):
+                os.fsync(parent)
+                return
+            with self.open_file(name) as existing:
+                original = os.fstat(existing.fileno())
+            os.mkdir(slot, 0o700, dir_fd=parent)
+            os.fsync(parent)
+
+        quarantine = _open_dir(slot, parent)
+        try:
+            info = os.fstat(quarantine)
+            if info.st_dev != device or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise OSError(errno.EACCES, "removal requires a private directory on the selected volume")
+            expected = _removal_journal(quarantine, original, device)
+            if _entry(quarantine, "captured") is None:
+                if original is None:
+                    _release_quarantine(parent, slot, quarantine)
+                    yield None
+                    return
+                if _removal_identity(original) != expected:
                     raise OSError(errno.ESTALE, "artifact generation has changed")
-                os.unlink(name, dir_fd=fd)
-            os.fsync(fd)
+                rename_noreplace(parent, name, quarantine, "captured")
+            os.fsync(quarantine)
+            os.fsync(parent)
+
+            claimed = os.stat("captured", dir_fd=quarantine, follow_symlinks=False)
+            matched = _removal_identity(claimed) == expected
+            try:
+                if not matched:
+                    raise OSError(errno.ESTALE, "artifact generation has changed")
+                with _regular_file(quarantine, "captured", device) as source:
+                    snapshot = os.fstat(source.fileno())
+                    if _removal_identity(snapshot) != expected:
+                        raise OSError(errno.ESTALE, "artifact generation has changed")
+                    try:
+                        yield source
+                    finally:
+                        current = os.stat("captured", dir_fd=quarantine, follow_symlinks=False)
+                        if (not os.path.samestat(snapshot, current) or snapshot.st_ctime_ns != current.st_ctime_ns
+                                or snapshot.st_size != current.st_size or _entry(parent, name) is not None):
+                            raise OSError(errno.ESTALE, "artifact generation has changed")
+                    os.unlink("captured", dir_fd=quarantine)
+            except BaseException:
+                # A caller may reject the bytes or cancel. Never overwrite a newly arrived entry.
+                rename_noreplace(quarantine, "captured", parent, name)
+                os.fsync(parent)
+                os.fsync(quarantine)
+                if matched:
+                    _release_quarantine(parent, slot, quarantine)
+                # Preserve the original identity after restoring a substitute, even across retries.
+                raise
+            os.fsync(quarantine)
+            _release_quarantine(parent, slot, quarantine)
+        finally:
+            os.close(quarantine)
 
     def store(self, source: BinaryIO, *, size: int, sha256: str) -> str:
         """Return a fresh generation name after verification. Only a private receipt activates it."""
