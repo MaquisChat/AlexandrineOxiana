@@ -1,0 +1,214 @@
+"""App-private receipts for external tool artifacts.
+
+The caller supplies pins from the built-in release list or an authenticated
+upstream release lookup. The external store supplies bytes and opaque names only.
+This layer stages inert files; it never unpacks or executes them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import BinaryIO, Protocol
+
+_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+_GENERATION = re.compile(r"\.ao-artifact-[a-f0-9]{32}")
+_CHUNK = 1024 * 1024
+
+
+class ReceiptError(ValueError):
+    """An artifact cannot be admitted from this location."""
+
+
+class ReceiptDurabilityError(OSError):
+    """Publication completed, but the directory sync could not confirm durability."""
+
+
+class ArtifactStore(Protocol):
+    @property
+    def binding_id(self) -> str: ...
+
+    @property
+    def component(self) -> str: ...
+
+    def store(self, source: BinaryIO, *, size: int, sha256: str) -> str: ...
+
+    def open_file(self, generation: str) -> AbstractContextManager[BinaryIO]: ...
+
+
+@dataclass(frozen=True)
+class ArtifactPin:
+    name: str
+    size: int
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.name, str) or not _NAME.fullmatch(self.name)
+                or type(self.size) is not int or self.size < 0
+                or not isinstance(self.sha256, str) or not _SHA256.fullmatch(self.sha256)):
+            raise ReceiptError("Invalid trusted artifact pin.")
+
+
+@dataclass(frozen=True)
+class _Artifact:
+    pin: ArtifactPin
+    generation: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.generation, str) or not _GENERATION.fullmatch(self.generation):
+            raise ReceiptError("Invalid artifact generation.")
+
+
+def _verified_copy(source: BinaryIO, pin: ArtifactPin, target: BinaryIO | None = None) -> None:
+    digest = hashlib.sha256()
+    remaining = pin.size
+    while remaining:
+        data = source.read(min(_CHUNK, remaining))
+        if not data or len(data) > remaining:
+            raise ReceiptError("External artifact size differs from its trusted pin.")
+        digest.update(data)
+        if target is not None:
+            target.write(data)
+        remaining -= len(data)
+    if source.read(1):
+        raise ReceiptError("External artifact size differs from its trusted pin.")
+    if digest.hexdigest() != pin.sha256:
+        raise ReceiptError("External artifact digest differs from its trusted pin.")
+
+
+class ToolReceipts:
+    """Receipts and temporary copies under a local, app-private directory.
+
+    The caller supplies this directory under its trusted local app settings.
+    The verified storage handle supplies the enrolled root's binding. Old
+    external generations remain available to readers that captured a receipt.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    def _check_directory(self, parent: int | None = None) -> None:
+        if parent is None:
+            info = self.directory.lstat()
+        else:
+            info = os.stat(self.directory.name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ReceiptError("Tool receipts require a private local directory.")
+
+    def _prepare_directory(self) -> None:
+        parent = os.open(self.directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                os.mkdir(self.directory.name, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            self._check_directory(parent)
+            # Another creator may have stopped before syncing the new directory entry.
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+    def _binding(self, store: ArtifactStore, component: str) -> tuple[str, Path]:
+        if store.component != "tools":
+            raise ReceiptError("Tool receipts require a verified tools directory.")
+        location = store.binding_id
+        if not _SHA256.fullmatch(location) or not _NAME.fullmatch(component):
+            raise ReceiptError("Invalid tool receipt binding.")
+        key = hashlib.sha256(f"{location}\0{component}".encode()).hexdigest()
+        return location, self.directory / f"{key}.json"
+
+    @contextmanager
+    def _writer(self, path: Path) -> Iterator[None]:
+        import fcntl
+
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+        fd = os.open(path.with_suffix(".lock"), flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _publish(self, path: Path, record: dict) -> None:
+        fd, temporary = tempfile.mkstemp(prefix=".receipt-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(record, file)
+                file.flush()
+                os.fsync(file.fileno())
+            directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.replace(temporary, path)
+                try:
+                    os.fsync(directory)
+                except OSError as exc:
+                    raise ReceiptDurabilityError("The verified receipt was published but could not be synced.") from exc
+            finally:
+                os.close(directory)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+    def install(self, component: str, store: ArtifactStore, inputs: Mapping[ArtifactPin, BinaryIO]) -> None:
+        """Publish one receipt after all new generations have verified."""
+        location, path = self._binding(store, component)
+        inputs = dict(inputs)
+        if not inputs or len({pin.name.casefold() for pin in inputs}) != len(inputs):
+            raise ReceiptError("Tool receipts require distinct artifact names.")
+        self._prepare_directory()
+        with self._writer(path):
+            artifacts = []
+            for pin, source in inputs.items():
+                generation = store.store(source, size=pin.size, sha256=pin.sha256)
+                artifact = _Artifact(pin, generation)
+                with store.open_file(generation) as candidate:
+                    _verified_copy(candidate, pin)
+                artifacts.append(asdict(artifact))
+            self._publish(path, {"schema": 1, "location": location, "component": component, "artifacts": artifacts})
+
+    def _read(self, path: Path, location: str, component: str) -> tuple[_Artifact, ...]:
+        try:
+            self._check_directory()
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as file:
+                info = os.fstat(file.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise ReceiptError("Tool receipt is not a private file.")
+                record = json.load(file)
+            if record["schema"] != 1 or record["location"] != location or record["component"] != component:
+                raise ReceiptError("Tool receipt does not match this location and component.")
+            artifacts = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in record["artifacts"])
+            if not artifacts or len({item.pin.name.casefold() for item in artifacts}) != len(artifacts):
+                raise ReceiptError("Tool receipt contains no artifacts or duplicate names.")
+            return artifacts
+        except ReceiptError:
+            raise
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise ReceiptError("No readable trusted receipt exists for this tool.") from exc
+
+    @contextmanager
+    def stage(
+        self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin] | None = None,
+    ) -> Iterator[Path]:
+        """Yield a private directory only after every byte matches the receipt."""
+        location, path = self._binding(store, component)
+        artifacts = self._read(path, location, component)
+        if expected_pins is not None and set(expected_pins) != {item.pin for item in artifacts}:
+            raise ReceiptError("Tool receipt does not match the expected pins.")
+        with tempfile.TemporaryDirectory(prefix=".stage-", dir=self.directory) as stage:
+            directory = Path(stage)
+            for item in artifacts:
+                with store.open_file(item.generation) as source:
+                    fd = os.open(directory / item.pin.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as target:
+                        _verified_copy(source, item.pin, target)
+            yield directory
