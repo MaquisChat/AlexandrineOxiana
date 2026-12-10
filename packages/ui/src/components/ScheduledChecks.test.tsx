@@ -2,7 +2,7 @@ import { act, render, screen, within, waitFor } from "@testing-library/react";
 import { HttpResponse } from "msw";
 import userEvent from "@testing-library/user-event";
 import { afterAll, beforeAll, describe, expect, it, vi, afterEach, onTestFinished } from "vitest";
-import { SCHEDULED_CHECK_TEXT as t, type ScheduledCheckView, type ScheduledChecksResponse, type ProfileCandidateView } from "@ao/shared";
+import { checkChangeLine, SCHEDULED_CHECK_TEXT as t, type ScheduledCheckView, type ScheduledChecksResponse, type ProfileCandidateView } from "@ao/shared";
 import { scheduledDate } from "../api/scheduledChecks";
 import { SERVICE_UNREACHABLE } from "../api/client";
 import { Capture } from "../screens/Capture";
@@ -62,13 +62,25 @@ describe("Scheduled checks", () => {
       check({ id: "1", lastAttemptAt: at, lastOutcome: { kind: "stopped", at: old, runId: "a" } }),
       check({ id: "2", lastOutcome: { kind: "failed", at, code: "UNKNOWN", reason } }),
       check({ id: "3", lastOutcome: { kind: "paused", at: old, runId: "a" } }),
-      check({ id: "4", lastOutcome: { kind: "completed", at, runId: "a", created: 1, removed: 0, back: 0, edited: 0, notSaved: 0 } }),
       check({ id: "5", lastOutcome: { kind: "stopped", at, runId: "b" } }),
       check({ id: "6", running: true }), check({ id: "7", nextDueAt: old }),
     ]);
     await screen.findByRole("table");
-    for (const text of [t.unfinished("7 Dec"), t.failed("7 Dec", reason), t.stopped("7 Dec"), t.unfinished("1 Oct"), "7 Dec", t.notChecked, t.dueNow, t.checking])
+    for (const text of [t.unfinished("7 Dec"), t.failed("7 Dec", reason), t.stopped("7 Dec"), t.unfinished("1 Oct"), t.notChecked, t.dueNow, t.checking])
       expect(screen.getAllByText(text).length).toBeGreaterThan(0);
+  });
+
+  it("a completed check shows its dated counts and profile changes or the empty change line", async () => {
+    const unchanged = { kind: "completed" as const, at, runId: "a", created: 0, removed: 0, back: 0, edited: 0, notSaved: 0 };
+    const changed = { ...unchanged, runId: "b", created: 3, removed: 1, profile: { bio: true as const } };
+    setup([
+      check({ lastOutcome: changed }),
+      check({ id: "2", platform: "instagram", lastOutcome: unchanged }),
+    ]);
+    const table = within(await screen.findByRole("table", { name: t.heading }));
+    for (const line of [checkChangeLine(changed, "youtube"), checkChangeLine(unchanged, "instagram")]) {
+      expect(table.getByText(t.completed("7 Dec", line)).closest("td")).toBeTruthy();
+    }
   });
 
   it("Add a profile offers the candidates, needs the legal basis where the rules do, and says S14 after adding", async () => {

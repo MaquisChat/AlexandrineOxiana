@@ -43,7 +43,7 @@ import {
   type ApiClient,
   type ServiceEvent,
 } from "../api/client";
-import { errorText } from "../api/library";
+import { errorText, type LibraryState } from "../api/library";
 import { noteLibraryState } from "../api/projectKinds";
 import { libraryFolderOf, sourceWaitApi, sourceWaitOf, type LibraryFolderView, type SourceWaitView } from "../api/sourceWait";
 import { projectInQuery, type AppLocation } from "../navigation";
@@ -151,6 +151,7 @@ export function SourceWaitNotice({
   listenAgainMs = STREAM_LISTEN_AGAIN_MS,
   now = monotonic,
   onProjectsLocked,
+  onLibraryState,
 }: {
   client: ApiClient;
   loc: AppLocation;
@@ -161,6 +162,8 @@ export function SourceWaitNotice({
   now?: () => number;
   /** FR-795 (third fix round): told whether S3b (`projectsLocked`) is said, for the shell's gate (App.tsx). */
   onProjectsLocked?: (locked: boolean) => void;
+  /** The shell's current state frame, cleared when the stream or an offline lock invalidates it. */
+  onLibraryState?: (state: LibraryState | undefined) => void;
 }) {
   const api = useMemo(() => sourceWaitApi(client), [client]);
   const [wait, setWait] = useState<SourceWaitView | undefined>();
@@ -223,14 +226,17 @@ export function SourceWaitNotice({
       lastHeard = clock();
     };
     const onEvent = (e: ServiceEvent) => {
+      if (ac.signal.aborted) return;
       heard();
       noAnswers = 0;
       setSilent(false);
       if (!e.data || typeof e.data !== "object") return;
       if (e.type === "library.state") {
-        const d = e.data as { open?: unknown; libraryId?: unknown; sourceWait?: unknown; libraryFolder?: unknown };
+        const d = e.data as LibraryState & { sourceWait?: unknown; libraryFolder?: unknown };
+        const folder = libraryFolderOf(d.libraryFolder);
         noteLibraryState(client, d);
-        setFolder(libraryFolderOf(d.libraryFolder));
+        setFolder(folder);
+        onLibraryState?.(folder?.projectsLocked ? undefined : d);
         setClosed(d.open === false);
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
         return;
@@ -238,7 +244,11 @@ export function SourceWaitNotice({
       if (e.type !== "source.wait") return;
       const d = e.data as { wait?: unknown; ended?: unknown; libraryFolder?: unknown };
       // Each kind comes in frames of its own: a frame without a key leaves that key's state as it was.
-      if ("libraryFolder" in d) setFolder(libraryFolderOf(d.libraryFolder));
+      if ("libraryFolder" in d) {
+        const folder = libraryFolderOf(d.libraryFolder);
+        setFolder(folder);
+        if (folder?.projectsLocked) onLibraryState?.(undefined);
+      }
       if (!("wait" in d)) return;
       const next = sourceWaitOf(d.wait);
       const before = waitRef.current;
@@ -263,6 +273,7 @@ export function SourceWaitNotice({
         if (ac.signal.aborted) return;
         // What the lost stream said may no longer be true: nothing is said until a stream says it again.
         show(undefined);
+        onLibraryState?.(undefined);
         if (noAnswer) {
           // FR-786 (R758 ruling 4): no answer. L1 stays (still true); L2 only at the second no-answer in a row, and only
           // once nothing has been heard for `streamQuietMs`. Keep-alives are not handed to us, so `lastHeard` may be
@@ -288,7 +299,7 @@ export function SourceWaitNotice({
       }
     })();
     return () => ac.abort();
-  }, [client, streamOpenMs, streamQuietMs, listenAgainMs]);
+  }, [client, streamOpenMs, streamQuietMs, listenAgainMs, onLibraryState]);
 
   const stopping = !!wait && (wait.stopping || asked === wait.id);
   const press = () => {

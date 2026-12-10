@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import {
-  PROFILE_CHECK_EVERY, platformName, SCHEDULED_CHECK_TEXT as t,
+  checkChangeLine, PROFILE_CHECK_EVERY, platformName, SCHEDULED_CHECK_TEXT as t,
   type ProfileCandidateView, type ProfileCheckEvery, type ScheduledChecksResponse, type ScheduledCheckView,
 } from "@ao/shared";
 import type { CapturePolicy } from "../api/capture";
@@ -81,7 +81,7 @@ function lastCheck(check: ScheduledCheckView, timeZone?: string): string {
   if (!outcome) return t.notChecked;
   const date = scheduledDate(outcome.at, timeZone);
   switch (outcome.kind) {
-    case "completed": return date;
+    case "completed": return t.completed(date, checkChangeLine(outcome, check.platform));
     case "paused": return t.unfinished(date);
     case "stopped": return t.stopped(date);
     case "failed": return t.failed(date, outcome.reason);

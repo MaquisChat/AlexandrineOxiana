@@ -6,10 +6,14 @@
  * the library shows a "Back to library" link. Without a service connection only the appearance
  * settings can be shown.
  */
-import { useMemo, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
+import { SCHEDULED_CHECK_FAILED_WARNING } from "@ao/shared";
 import { createClient, type ApiClient } from "./api/client";
+import { FIRST_READ_TIMEOUT_MS, readWithin } from "./api/firstRead";
+import { libraryApi, type LibraryState, type ProjectSummary } from "./api/library";
 import { mayBeEncrypted, withProjectKinds } from "./api/projectKinds";
 import { SourceWaitNotice } from "./components/SourceWaitNotice";
+import { bannersFor, StatusBanner, type BannerVariant } from "./components/StatusBanner";
 import { BackToLibrary, normalisePath, PATHS, projectInQuery, useDropGuard, useLocation, type AppLocation } from "./navigation";
 import { GovernanceRoutes, isGovernancePath } from "./routes/governance";
 import { importRoute, isImportPath } from "./routes/import";
@@ -98,8 +102,55 @@ export function routeFor(loc: AppLocation, client: ApiClient, port?: number): Re
   return <Shell client={client} loc={loc} back={route?.back !== false} screen={screen} />;
 }
 
+/** On screens without the Library banner area, resolve the names for the warnings the stream currently reports. */
+function ScheduledCheckWarnings({ client, projectIds, onNameReadFailed }: {
+  client: ApiClient;
+  projectIds: string[];
+  onNameReadFailed: (projectIds: string[]) => void;
+}) {
+  const [banners, setBanners] = useState<BannerVariant[]>([]);
+  useEffect(() => {
+    const ac = new AbortController();
+    const show = (projects: ProjectSummary[]) => {
+      if (ac.signal.aborted) return;
+      const byId = new Map(projects.map(p => [p.id, p]));
+      const visible = projectIds.filter(id => {
+        const project = byId.get(id);
+        return !project?.encrypted || project.unlocked;
+      });
+      const projectWarnings = Object.fromEntries(visible.map(id => [id, [SCHEDULED_CHECK_FAILED_WARNING]]));
+      const projectNames = Object.fromEntries(projects.filter(p => visible.includes(p.id)).map(p => [p.id, p.name]));
+      setBanners(bannersFor({ projectWarnings }, { projectNames }));
+    };
+    const { projects } = libraryApi(client);
+    void readWithin(signal => projects.list({ signal }), FIRST_READ_TIMEOUT_MS, ac.signal)
+      .then(({ projects }) => show(projects), () => {
+        if (ac.signal.aborted) return;
+        show([]);
+        onNameReadFailed(projectIds);
+      });
+    return () => ac.abort();
+  }, [client, projectIds, onNameReadFailed]);
+  return banners.map((variant, i) => <StatusBanner key={i} variant={variant} />);
+}
+
 function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocation; back: boolean; screen: ReactElement }) {
   const [projectsLocked, setProjectsLocked] = useState(false);
+  const [scheduledWarnings, setScheduledWarnings] = useState<{ client: ApiClient; key: string; projectIds: string[]; retryNames?: true }>();
+  const retryNamesOnNextFrame = useCallback((projectIds: string[]) => {
+    setScheduledWarnings(before => before?.projectIds === projectIds ? { ...before, retryNames: true } : before);
+  }, []);
+  const noteScheduledWarnings = useCallback((state: LibraryState | undefined) => {
+    const projectIds = state?.open ? Object.entries(state.projectWarnings ?? {})
+      .filter(([, kinds]) => Array.isArray(kinds) && kinds.includes(SCHEDULED_CHECK_FAILED_WARNING))
+      .map(([id]) => id).sort() : [];
+    const key = JSON.stringify([state?.libraryId, projectIds]);
+    setScheduledWarnings(before => {
+      if (!projectIds.length) return undefined;
+      if (before?.client === client && before.key === key && !before.retryNames) return before;
+      return { client, key, projectIds };
+    });
+  }, [client]);
   const projectId = projectInQuery(loc.search);
   const path = normalisePath(loc.pathname);
   // While the notice says `projectsLocked`, one of the five screens of a project that is encrypted, or whose kind the
@@ -112,7 +163,10 @@ function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocat
   return (
     <>
       {/* FR-783 (R735): saving waits on a file that has not answered: said at the top of every screen, above "Back to library". */}
-      <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} />
+      <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} onLibraryState={noteScheduledWarnings} />
+      {!isLibraryPath(path) && scheduledWarnings?.client === client && (
+        <ScheduledCheckWarnings key={scheduledWarnings.key} client={client} projectIds={scheduledWarnings.projectIds} onNameReadFailed={retryNamesOnNextFrame} />
+      )}
       {back && <BackToLibrary projectId={projectId} />}
       {shut ? (
         <main className="ao-page" aria-labelledby="ao-gate-title">

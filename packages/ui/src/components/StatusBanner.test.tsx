@@ -1,7 +1,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { SOURCE_CHANGE_UNFINISHED, SOURCE_CHANGE_UNFINISHED_READ_ONLY } from "@ao/shared";
+import { SCHEDULED_CHECK_FAILED_WARNING, SCHEDULED_CHECK_TEXT, SOURCE_CHANGE_UNFINISHED, SOURCE_CHANGE_UNFINISHED_READ_ONLY } from "@ao/shared";
 import { StatusBanner, bannersFor, volumeOf, warningText } from "./StatusBanner";
 
 describe("device-level notices (Task 68)", () => {
@@ -164,6 +164,20 @@ describe("StatusBanner", () => {
     cleanup();
     render(<StatusBanner variant={{ kind: "warning", warning: "audit-append-failed-at-open", project: name }} />);
     expect([...screen.getByRole("status").querySelectorAll("[dir=auto]")].map((el) => el.textContent)).toEqual([name, name]);
+  });
+
+  it("shows the scheduled-check warning with the project name as text until the state clears it", () => {
+    const name = "مقابلات <b>Fieldwork</b>";
+    const projectNames = { p1: name };
+    const banners = (projectWarnings: Record<string, string[]>) => bannersFor({ projectWarnings }, { projectNames })
+      .map(variant => <StatusBanner key={SCHEDULED_CHECK_FAILED_WARNING} variant={variant} />);
+    const { rerender } = render(<>{banners({ p1: [SCHEDULED_CHECK_FAILED_WARNING] })}</>);
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe(SCHEDULED_CHECK_TEXT.failureWarning(name));
+    expect([...status.querySelectorAll('[dir="auto"]')].map(el => el.textContent)).toEqual([name]);
+    expect(status.querySelector("b")).toBeNull();
+    rerender(<>{banners({})}</>);
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("every warning kind the service emits has its own sentence", () => {
