@@ -34,6 +34,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -227,10 +228,13 @@ def managed_ytdlp_path() -> Path:
     return tools_dir() / ("yt-dlp.exe" if sys.platform == "win32" else "yt-dlp")
 
 
-def _fetch(url: str, cancelled=None) -> bytes:
+def _fetch(url: str, cancelled=None, *, private_temp: Path | None = None) -> bytes:
     """A small file (the checksum list), downloaded like every tool file: the same redirect rules,
     connect and header limits, stall limit, deadline and cancel."""
-    fd, tmp = tempfile.mkstemp(prefix=".yt-dlp.sums.", dir=tools_dir() if tools_dir().is_dir() else None)
+    directory = private_temp
+    if directory is None:
+        directory = tools_dir() if tools_dir().is_dir() else None
+    fd, tmp = tempfile.mkstemp(prefix=".yt-dlp.sums.", dir=directory)
     os.close(fd)
     os.unlink(tmp)  # fetch.download creates it itself (and only ever deletes what it created)
     try:
@@ -269,15 +273,21 @@ def _latest_tag(cancelled=None) -> str:
     return tag
 
 
-def _download_ytdlp(dest: Path, progress=None, cancelled=None) -> None:
-    """Downloads the official standalone yt-dlp release to `dest`, verified against SHA2-256SUMS
-    before it is made executable; nothing is left behind on failure or cancel."""
+@dataclass(frozen=True)
+class _YtdlpRelease:
+    tag: str
+    asset: str
+    sha256: str
+
+
+def _ytdlp_release(cancelled=None, *, private_temp: Path | None = None) -> _YtdlpRelease:
+    """Use one official release tag for both the checksum list and the binary."""
     asset = ytdlp_asset_name()
     try:
-        # One tag for both files, so a release published in between cannot mix checksums and binary.
         tag = _latest_tag(cancelled)
         base = f"{YTDLP_RELEASES}download/{tag}/"
-        sums = _fetch(base + "SHA2-256SUMS", cancelled).decode("utf-8", "replace")
+        url = base + "SHA2-256SUMS"
+        sums = (_fetch(url, cancelled) if private_temp is None else _fetch(url, cancelled, private_temp=private_temp))
     except (ToolError, JobCancelled):
         raise
     except JobError as e:
@@ -287,20 +297,32 @@ def _download_ytdlp(dest: Path, progress=None, cancelled=None) -> None:
             raise ToolError("TOOL_DOWNLOAD_UNTRUSTED", fetch.UNTRUSTED_MESSAGE, fetch.failure_detail(e)) from e
         raise ToolError("TOOL_DOWNLOAD_FAILED", "yt-dlp could not be downloaded", fetch.failure_detail(e)) from e
     expected = None
-    for line in sums.splitlines():
+    for line in sums.decode("utf-8", "replace").splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1].lstrip("*") == asset and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
             expected = parts[0].lower()
     if expected is None:
         raise ToolError("TOOL_CHECKSUM_MISMATCH", "the yt-dlp release lists no checksum for this computer's program")
+    return _YtdlpRelease(tag, asset, expected)
+
+
+def _fetch_ytdlp_asset(release: _YtdlpRelease, dest: Path, progress=None, cancelled=None) -> int:
+    url = f"{YTDLP_RELEASES}download/{release.tag}/{release.asset}"
+    try:
+        return fetch.download(url, dest, sha256=release.sha256, size=None, hosts=YTDLP_HOSTS, max_bytes=YTDLP_MAX_BYTES,
+                              progress=progress, cancelled=cancelled)
+    except fetch.ToolInstallError as e:
+        raise ToolError(e.code, e.message.replace("the download", "the yt-dlp download"), e.detail) from e
+
+
+def _download_ytdlp(dest: Path, progress=None, cancelled=None) -> None:
+    """Downloads the official standalone yt-dlp release to `dest`, verified against SHA2-256SUMS
+    before it is made executable; nothing is left behind on failure or cancel."""
+    release = _ytdlp_release(cancelled)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".yt-dlp.{os.getpid()}.{os.urandom(6).hex()}"
     try:
-        try:
-            fetch.download(base + asset, tmp, sha256=expected, size=None, hosts=YTDLP_HOSTS, max_bytes=YTDLP_MAX_BYTES,
-                           progress=progress, cancelled=cancelled)
-        except fetch.ToolInstallError as e:
-            raise ToolError(e.code, e.message.replace("the download", "the yt-dlp download"), e.detail) from e
+        _fetch_ytdlp_asset(release, tmp, progress, cancelled)
         os.chmod(tmp, 0o755)  # verified: only now is it made executable
         from .tools import _strip_quarantine
 
@@ -311,7 +333,7 @@ def _download_ytdlp(dest: Path, progress=None, cancelled=None) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    log.info("installed managed yt-dlp %s", tag)
+    log.info("installed managed yt-dlp %s", release.tag)
 
 
 def install_ytdlp(progress=None, cancelled=None) -> None:

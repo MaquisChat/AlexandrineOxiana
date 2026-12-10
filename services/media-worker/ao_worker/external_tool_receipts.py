@@ -222,6 +222,11 @@ class ToolReceipts:
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ReceiptError("No readable trusted receipt exists for this tool.") from exc
 
+    def pins(self, component: str, store: ArtifactStore) -> tuple[ArtifactPin, ...]:
+        """Read private receipt metadata without opening any external artifacts."""
+        location, path = self._binding(store, component)
+        return tuple(item.pin for item in self._read(path, location, component))
+
     @contextmanager
     def stage(
         self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin] | None = None,
