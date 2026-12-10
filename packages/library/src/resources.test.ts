@@ -19,6 +19,12 @@ import {
   useResolverForTests,
 } from "./resources.js";
 
+it("resolves the native job launcher beside the service or under the library build folder", () => {
+  const name = "ao-job-launcher";
+  expect(bundleResolver("/service", { libraryVersion: "1" }).jobLauncherPath()).toBe(join("/service", name));
+  expect(sourceResolver().jobLauncherPath()).toBe(fileURLToPath(new URL("../build/" + name, import.meta.url)));
+});
+
 describe("resources: the test seam (R47)", () => {
   it("replaces the resolver only while NODE_ENV is test, and is restored with undefined", () => {
     const fake = { ...sourceResolver(), roots: () => ({ layout: "bundle" as const, root: "/x" }) };

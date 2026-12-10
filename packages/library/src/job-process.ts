@@ -13,8 +13,8 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { mediaWorkerSourceDir } from "./resources.js";
+import { isAbsolute, join } from "node:path";
+import { jobLauncherPath, mediaWorkerSourceDir } from "./resources.js";
 
 /** The media worker's source folder (its dev venv); none in a built folder, where AO_WORKER_BIN is required. */
 export const workerDir = (): string => {
@@ -94,7 +94,7 @@ export interface JobProcessExit {
 }
 
 export interface JobProcess {
-  /** Undefined when the process could not be started. */
+  /** PID of the started process, including while the POSIX launcher is preparing to exec the worker. */
   readonly pid: number | undefined;
   /** The next frame, in order; "eof" once its standard output has ended (and every frame was taken). */
   next(): Promise<OneJobEvent | "eof">;
@@ -237,17 +237,35 @@ export function defaultJobProcessLauncher(
   return {
     start(request, { tmpDir }) {
       const { argv, cwd } = opts.command ? { argv: opts.command, cwd: opts.cwd } : workerArgv("one-job");
-      const child = spawn(argv[0]!, argv.slice(1), {
+      const native = process.platform === "linux" || process.platform === "darwin";
+      const startFailure: JobProcessExit = { code: null, signal: null, startFailed: true };
+      // Keep the synchronous missing-program result. The actual exec remains authoritative after this check.
+      if (native && isAbsolute(argv[0]!) && !existsSync(argv[0]!)) {
+        return { pid: undefined, exited: Promise.resolve(startFailure), next: async () => "eof", kill() {} };
+      }
+      const child = spawn(native ? jobLauncherPath() : argv[0]!, native ? argv : argv.slice(1), {
         ...(cwd !== undefined ? { cwd } : {}),
         env: jobProcessEnv(process.env, tmpDir),
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: native ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
+      // The native launcher writes one byte if setup or exec fails. Exec closes the private pipe,
+      // leaving the worker free to use every exit code (including 126 and 127).
+      const status = child.stdio[3];
+      const execFailed = new Promise<boolean>((resolve) => {
+        if (!native) return resolve(false);
+        if (!status || !("readable" in status)) return resolve(true);
+        status.on("data", () => resolve(true));
+        status.once("error", () => resolve(true));
+        status.once("end", () => resolve(false));
+        status.once("close", () => resolve(true));
+      });
       const exited = new Promise<JobProcessExit>((resolve) => {
-        child.once("exit", (code, signal) => resolve({ code, signal, startFailed: false }));
-        // A process that could not be started emits `error` and never `exit` (B6).
+        child.once("exit", (code, signal) => {
+          void execFailed.then((failed) => resolve(failed ? startFailure : { code, signal, startFailed: false }));
+        });
         child.once("error", () => {
-          if (child.pid === undefined) resolve({ code: null, signal: null, startFailed: true });
+          if (child.pid === undefined) resolve(startFailure);
         });
       });
       // The request, then the life line stays open (never ended here: its end tells the process to stop).
