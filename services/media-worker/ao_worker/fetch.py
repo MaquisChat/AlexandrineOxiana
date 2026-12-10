@@ -312,7 +312,7 @@ def _open_for_write(path: Path):
 
 def download(
     url: str,
-    dest: Path,
+    dest: Path | int,
     *,
     sha256: str | None,
     size: int | None,
@@ -321,7 +321,7 @@ def download(
     progress: Callable[[int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> int:
-    """Fetches `url` into `dest` (a new file) and verifies it. Returns the number of bytes.
+    """Fetch and verify into a new path or a borrowed empty temporary file descriptor.
 
     `sha256` None: the caller verifies (yt-dlp, whose checksum comes from its release's list).
     Raises ToolInstallError (TOOL_DOWNLOAD_FAILED, TOOL_DOWNLOAD_UNTRUSTED, TOOL_CHECKSUM_MISMATCH,
@@ -349,8 +349,11 @@ def download(
             raise opening_error(e) from e
         with resp:
             try:
-                f = _open_for_write(dest)
-                created = True
+                if isinstance(dest, int):
+                    f = os.fdopen(os.dup(dest), "wb")
+                else:
+                    f = _open_for_write(dest)
+                    created = True
             except OSError as e:
                 raise _write_error(e) from e
             watch = _Watchdog(sockets, cancelled, deadline_for(limit))

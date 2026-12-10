@@ -155,6 +155,12 @@ class ArtifactDirectory:
             raise ValueError("download directory is closed")
         return self._fd
 
+    def volume_space(self) -> tuple[int, int]:
+        """Device and bytes available to this process, measured on the held directory."""
+        fd = self._descriptor()
+        usage = os.fstatvfs(fd)
+        return os.fstat(fd).st_dev, usage.f_bavail * usage.f_frsize
+
     def _check_device(self, device: int) -> None:
         if os.fstat(self._descriptor()).st_dev != device:
             raise OSError(errno.EXDEV, "download directory is on a different volume")
