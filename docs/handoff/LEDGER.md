@@ -4242,4 +4242,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) **CI unit totals:** 14,513 passed, five skipped, two failed: the known K12 extra descriptors and a test-only FR-796 timing race at `packages/library/src/find/runner.test.ts:1074`. CI showed `{code:'switched-off',by:'settings'}`. Test settings disable all copy providers. `settled()` checks only `record-complete`; the runner first writes that state without a reason, then writes the same state with the reason when the optional-copy phase sees settings off (R312(c), existing test around line 4259). A temporary probe on the unchanged library baseline waited before the original assertion for the second valid write and reproduced the exact CI failure. Clean targeted baseline and candidate runs were each 5/5; the whole `runner.test.ts` file later passed 350/350 on candidate 26714875. No production change was needed and no fault fix was attempted; this test-only issue is listed as FR-899.
 (3) **Limit and build 30:** if changes interrupt all three rebuild passes, search can still miss new changes until the library/app is reopened or a manual rebuild is run (FR-898). FR-893 remains held separately for after build 30. Build request 30 has not been requested and waits for the owner's decision on the larger worker-packaging fix; K12 remains its gate.
 
-Next ruling R1003; next list number FR-900.
+## R1003 — The owner authorizes the larger worker repair, packaging change, and full review (00:24 UTC, 10 December 2026)
+
+(1) The owner chose A: proceed with the larger worker repair and packaging change under the full review process.
+(2) The launcher and packaging builders started from staging commit ca44d6bb. The native launcher closes extra POSIX handles before executing the worker, preserving its process ID and standard streams. The packaged library service ships the launcher with its other resources.
+(3) The work goes through independent review, fixes, a second look, and verification. The build request then goes to `claude/pdf-reader-highlights` and triggers its two GitHub workflows. FR-893 is held for the following build at `held/fr-893-index-swap` (26714875).
+
+Next ruling R1004; next list number FR-900.

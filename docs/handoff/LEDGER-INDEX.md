@@ -925,3 +925,4 @@ R999 (2026-12-09 UTC): FR-893 candidate 26714875 fixes stalls; tests, mutants an
 R1000 (2026-12-09 UTC): 89 local FR-893 neighbor failures reproduce unchanged on baseline 6f7b3a6; overlay storage uncertainty remains; CI #436 checks move/resume and backup behavior.
 R1001 (2026-12-09 UTC): CI #435 confirms screen-reader test and Linux desktop pass; K12 is the remaining build 30 isolation failure; owner decision on worker packaging pending.
 R1002 (2026-12-10 UTC): FR-893 accepted and held at 26714875 for build after 30 after CI #436 product checks; CI reports separate FR-796 test-only timing race (FR-899); build request 30 awaits owner worker-packaging decision.
+R1003 (2026-12-10 UTC): owner chose A, authorizing the larger worker repair, packaging change, and full review; two builders work from ca44d6bb on a same-PID native helper that closes unintended POSIX handles; FR-893 stays held for build after 30.
