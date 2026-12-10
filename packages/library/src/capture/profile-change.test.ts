@@ -101,7 +101,7 @@ it("an aborted asset read does not open the file after its source metadata arriv
   let release!: () => void;
   vi.spyOn(p.repo, "getSource").mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(source); }));
   const read = vi.spyOn(io, "readMaybe");
-  onTestFinished(() => vi.restoreAllMocks());
+  onTestFinished(() => { vi.restoreAllMocks(); });
   const stop = new AbortController();
   const result = assets.readAssetText(p.repo, p.projectId, p.sourceId, asset.id, stop.signal);
   stop.abort(new ProjectLockedError(p.projectId));
