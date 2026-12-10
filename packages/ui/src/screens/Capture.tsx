@@ -33,6 +33,9 @@ import {
   CAPTURE_RUNNING,
   CAPTURE_STOPPING,
   estimateText,
+  PROFILE_CHECK_EVERY,
+  SCHEDULED_CHECK_TEXT as scheduledText,
+  type ProfileCheckEvery,
   type CaptureEstimate as Estimate,
   type CapturePlatform,
   type DownloadQuality,
@@ -72,6 +75,9 @@ import {
 import { isValidId } from "../api/import";
 import { errorText } from "../api/library";
 import { CaptureEstimate, initialQuality } from "../components/CaptureEstimate";
+import { CaptureLegalBasis } from "../components/CaptureLegalBasis";
+import { ScheduledChecks, useScheduledChecks } from "../components/ScheduledChecks";
+import { scheduleFromCapture, scheduledDate, scheduleWriteReason } from "../api/scheduledChecks";
 import { CaptureQueue } from "../components/CaptureQueue";
 import { useEventFeed, WorkLines } from "../components/WorkLines";
 import { PageReads, usePageHost, usePageRead } from "../components/PageReads";
@@ -393,6 +399,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   const legalRef = useRef<HTMLInputElement>(null);
   // Profile.
   const [profileUrl, setProfileUrl] = useState("");
+  const [checkAgain, setCheckAgain] = useState<ProfileCheckEvery | "never">("never");
   const [since, setSince] = useState("");
   const [until, setUntil] = useState("");
   const [maxItems, setMaxItems] = useState("");
@@ -860,7 +867,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   const maxNumber = maxItems.trim() === "" ? undefined : Number(maxItems);
 
   /** The profile form as it is now: the address and every option that goes into the request (R683 B1). */
-  const profileForm = JSON.stringify([profileUrl.trim(), since, until, maxItems, types, metadataOnly, comments, legalBasis.trim(), useSession, browser, transcribe, model, refresh]);
+  const profileForm = JSON.stringify([profileUrl.trim(), checkAgain, since, until, maxItems, types, metadataOnly, comments, legalBasis.trim(), useSession, browser, transcribe, model, refresh]);
   const profileUrlNow = useRef(profileUrl);
   profileUrlNow.current = profileUrl;
 
@@ -977,12 +984,29 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         if (!live.current || projectNow.current !== asked) return;
         addQueue(profileQueue(queueId, url));
         // An address typed since Start was pressed is not wiped.
-        if (profileUrlNow.current.trim() === url) setProfileUrl("");
+        if (profileUrlNow.current.trim() === url) {
+          setProfileUrl("");
+          setCheckAgain("never");
+        }
         if (estimateOf.current?.form === shown.form) {
           estimateOf.current = null;
           setShown(null);
         }
         profileRef.current?.focus();
+        if (checkAgain !== "never") {
+          try {
+            const { check } = await schedules.api.set(scheduleFromCapture(url, estimate.title, checkAgain, options));
+            if (!live.current || projectNow.current !== asked) return;
+            const list = await schedules.refresh();
+            if (!live.current || projectNow.current !== asked) return;
+            if (check.nextDueAt) setNotice(scheduledText.captureScheduled(check.every, scheduledDate(check.nextDueAt, list?.timeZone ?? schedules.data?.timeZone)));
+          } catch (err) {
+            if (live.current && projectNow.current === asked) {
+              setNotice(scheduledText.captureScheduleFailed(scheduleWriteReason(err)));
+              void schedules.refresh();
+            }
+          }
+        }
       } catch (err) {
         // A missing tool is named as for a refused estimate; the estimate stays, so another quality can be chosen (R685).
         if (live.current && projectNow.current === asked) refused(err, "The profile capture could not be started.", true);
@@ -1034,15 +1058,27 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
     }
   };
 
-  const locked = project?.unlocked === false;
-  const ready = !!policy && project !== undefined && !locked && project !== null;
+  const canReadSchedules = !!policy && !!project && project.unlocked !== false;
+  const queueState = queues.filter(q => q.startedBy === "schedule").map(q => `${q.queueId}:${q.finished}`).join(",");
+  const schedules = useScheduledChecks(client, projectId, canReadSchedules, firstReadMs, queueState, feed.events);
+  const locked = project?.unlocked === false || schedules.locked;
+  const ready = canReadSchedules && !locked;
+  useEffect(() => {
+    if (!locked) return;
+    // A lock ends this project's queues at the service. Discard their addresses and any reads still in flight.
+    conn.current++;
+    known.current.clear();
+    looked.current.clear();
+    startedHere.current.clear();
+    early.current = [];
+    setQueues([]);
+    setNotice(null);
+  }, [locked]);
   const ids = {
     links: `${id}-links`,
     linksHint: `${id}-links-hint`,
     linksError: `${id}-links-error`,
     legal: `${id}-legal`,
-    legalHint: `${id}-legal-hint`,
-    legalError: `${id}-legal-error`,
     max: `${id}-max`,
     maxHint: `${id}-max-hint`,
     profile: `${id}-profile`,
@@ -1238,25 +1274,8 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         </label>
         <Hint id={ids.refresh}>For a post already in the project, save a new dated snapshot of its platform data. Otherwise it is skipped.</Hint>
         {showLegal && (
-          <div className="ao-capture__legal">
-            <label className="ao-capture__field" htmlFor={ids.legal}>
-              <span>Legal basis</span>
-            </label>
-            <input
-              id={ids.legal}
-              ref={legalRef}
-              type="text"
-              maxLength={2000}
-              value={legalBasis}
-              aria-required={legalRequired}
-              aria-invalid={legalError ? true : undefined}
-              aria-describedby={describe(ids.legalHint, legalError && ids.legalError)}
-              onChange={(e) => {
-                setLegalBasis(e.target.value);
-                setLegalError(null);
-              }}
-            />
-            <Hint id={ids.legalHint}>
+          <CaptureLegalBasis id={ids.legal} inputRef={legalRef} value={legalBasis} required={legalRequired} error={legalError}
+            onChange={value => { setLegalBasis(value); setLegalError(null); }}>
               {fallback ? (
                 <>
                   Leave it empty to use the project&apos;s default for social media: <UserText>{fallback}</UserText>
@@ -1268,9 +1287,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
               ) : (
                 "Comments are other people's personal data, so saving them needs a legal basis. It is recorded with each source."
               )}
-            </Hint>
-            <FieldError id={ids.legalError} error={legalError} />
-          </div>
+          </CaptureLegalBasis>
         )}
       </fieldset>
 
@@ -1348,6 +1365,14 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         <Hint id={ids.comments}>
           Off unless you need them. Comments are other people&apos;s personal data: saving them always needs a legal basis, and they are kept as a separate file of each post.
         </Hint>
+        <label htmlFor={`${id}-check-again`}>{scheduledText.checkAgain}</label>
+        <select id={`${id}-check-again`} value={checkAgain}
+          aria-describedby={describe(`${id}-again-hint`, checkAgain !== "never" && !!since && `${id}-again-since`)}
+          onChange={e => setCheckAgain(e.target.value as ProfileCheckEvery | "never")}>
+          {(["never", ...PROFILE_CHECK_EVERY] as const).map(v => <option key={v} value={v}>{scheduledText.frequency[v]}</option>)}
+        </select>
+        <Hint id={`${id}-again-hint`}>{scheduledText.checkAgainHint}</Hint>
+        {checkAgain !== "never" && since && <Hint id={`${id}-again-since`}>{scheduledText.sinceHint}</Hint>}
         <FieldError id={ids.profileError} error={profileError} />
         {shown && (
           <CaptureEstimate
@@ -1388,13 +1413,14 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
           </MissingToolNotice>
         </div>
       )}
-      {notice && <p role="status">{notice}</p>}
+      {notice && <p role="status"><UserText>{notice}</UserText></p>}
 
       <p className="ao-capture__hint">
         Captures started earlier or from the browser extension are shown here too, for as long as the library service runs; a finished capture stays listed for up to an hour.
       </p>
       {!locked && <WorkLines client={client} projectId={projectId} events={feed.events} />}
-      <CaptureQueue queues={queues} />
+      {!locked && <CaptureQueue queues={queues} />}
+      {ready && <ScheduledChecks key={projectId} schedules={schedules} policy={policy} />}
 
       <CaptureTools api={api} />
 

@@ -5,7 +5,7 @@
  */
 import { http, HttpResponse, type RequestHandler } from "msw";
 import { setupServer } from "msw/node";
-import type { CaptureEstimate, CaptureQueueDetail } from "@ao/shared";
+import { SCHEDULED_CHECK_TEXT, type CaptureEstimate, type CaptureQueueDetail, type ScheduledChecksResponse, type ScheduledCheckSetRequest, type ScheduledCheckView } from "@ao/shared";
 import { createClient, type ApiClient } from "../api/client";
 import { backgroundDefaults } from "./backgroundService";
 
@@ -54,6 +54,9 @@ export interface Recorded {
 
 export interface CaptureSetup {
   governance?: Record<string, string>;
+  scheduled?: Record<string, ScheduledChecksResponse>;
+  scheduleReadError?: () => Response | undefined;
+  scheduleWriteError?: () => Response | undefined;
   /** Projects that have acknowledged the browser session. */
   acknowledged?: string[];
   /** Answer of POST /projects/:id/capture (default: a new queue id). */
@@ -133,6 +136,10 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
   const estimateRequests: Request[] = [];
   const settled = new Map<string, number>();
   const enc = new TextEncoder();
+  const scheduled = structuredClone(o.scheduled ?? {});
+  const schedulesFor = (id: string) => scheduled[id] ??= { checks: [], candidates: [] };
+  let scheduleCount = 0;
+  const nextDueAt = "2027-12-06T23:30:00Z";
   const acks = new Set(o.acknowledged ?? []);
   const url = (p: string) => `${BASE}${p}`;
   const wait = (ms: number | undefined) => (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
@@ -203,6 +210,51 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
       if (answer instanceof Response) return answer;
       const asked = (body as { options?: { metadataOnly?: boolean } } | undefined)?.options;
       return HttpResponse.json(answer ?? exampleEstimate({ metadataOnly: asked?.metadataOnly === true }));
+    }),
+    http.get(url("/projects/:id/scheduled-checks"), async ({ request, params }) => {
+      await rec(request, `/projects/${params.id}/scheduled-checks`);
+      return o.scheduleReadError?.() ?? HttpResponse.json(schedulesFor(String(params.id)));
+    }),
+    http.post(url("/projects/:id/scheduled-checks"), async ({ request, params }) => {
+      const body = await rec(request, `/projects/${params.id}/scheduled-checks`) as ScheduledCheckSetRequest;
+      const error = o.scheduleWriteError?.();
+      if (error) return error;
+      const list = schedulesFor(String(params.id));
+      const existing = list.checks.find(c => c.url === body.url);
+      const platform = list.candidates.find(c => c.url === body.url)?.platform ?? exampleEstimate().platform;
+      const check: ScheduledCheckView = {
+        id: existing?.id ?? `new-schedule-${++scheduleCount}`, url: body.url, platform, every: body.every,
+        paused: false, running: false, nextDueAt, ...(body.title && { title: body.title }),
+      };
+      list.checks = [...list.checks.filter(c => c !== existing), check];
+      return HttpResponse.json({ check });
+    }),
+    http.post(url("/projects/:id/scheduled-checks/:sid/:action"), async ({ request, params }) => {
+      await rec(request, `/projects/${params.id}/scheduled-checks/${params.sid}/${params.action}`);
+      const list = schedulesFor(String(params.id));
+      const check = list.checks.find(c => c.id === params.sid);
+      if (!check) return errorResponse(404, "NOT_FOUND", SCHEDULED_CHECK_TEXT.saveFailed);
+      const error = o.scheduleWriteError?.();
+      if (error) return error;
+      switch (params.action) {
+        case "pause":
+          check.paused = true;
+          delete check.nextDueAt;
+          return HttpResponse.json({ check });
+        case "resume":
+          check.paused = false;
+          check.nextDueAt = nextDueAt;
+          return HttpResponse.json({ check });
+        case "remove":
+          list.checks = list.checks.filter(c => c !== check);
+          return HttpResponse.json({ removed: true });
+        case "check-now":
+          if (check.held) return errorResponse(409, "CHECK_HELD", SCHEDULED_CHECK_TEXT.held[check.held], check.held);
+          check.running = true;
+          return HttpResponse.json({ runId: "run-1" });
+        default:
+          return errorResponse(404, "NOT_FOUND", SCHEDULED_CHECK_TEXT.saveFailed);
+      }
     }),
     http.get(url("/projects/:id/automation"), async ({ request, params }) => {
       await rec(request, `/projects/${params.id as string}/automation`);
