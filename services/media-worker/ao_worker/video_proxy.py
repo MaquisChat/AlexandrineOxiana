@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from . import download_config
 from .download import redact
 from .jobs import Job, JobContext, JobError, child_env
 from .location import coarsen_iso6709
@@ -43,14 +44,18 @@ def _program(name: str) -> str:
     return found
 
 
-def probe(path: Path) -> dict:
-    r = subprocess.run(
-        [_program("ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", str(path)],
-        capture_output=True, text=True, env=child_env(),
-    )
-    if r.returncode != 0:
+def probe(path: Path, ctx: JobContext | None = None) -> dict:
+    argv = [_program("ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", str(path)]
+    if ctx is not None and download_config.current().mode != "internal":
+        proc = ctx.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stdout, _ = proc.communicate()
+        rc = ctx.wait(proc)
+    else:
+        result = subprocess.run(argv, capture_output=True, text=True, env=child_env())
+        stdout, rc = result.stdout, result.returncode
+    if rc != 0:
         raise JobError("UNSUPPORTED_INPUT", "the input is not a readable video file")
-    return json.loads(r.stdout or "{}")
+    return json.loads(stdout or "{}")
 
 
 def metadata_args(tags: dict, mode: str) -> list[str]:
@@ -80,7 +85,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     if not src.is_file():
         raise JobError("INPUT_NOT_FOUND", "the input file does not exist")
     _program("ffmpeg")
-    info = probe(src)
+    info = probe(src, ctx)
     streams = info.get("streams", [])
     if not any(s.get("codec_type") == "video" for s in streams):
         raise JobError("UNSUPPORTED_INPUT", "the input has no video stream")
@@ -128,7 +133,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     finally:
         errf.close()
         tmp.unlink(missing_ok=True)
-    result = probe(out)
+    result = probe(out, ctx)
     vs = next((s for s in result.get("streams", []) if s.get("codec_type") == "video"), {})
     return {
         "output": str(out),

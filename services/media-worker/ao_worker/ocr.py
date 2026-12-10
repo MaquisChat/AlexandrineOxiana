@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import download_config
 from .download import redact
 from .jobs import Job, JobContext, JobError
 
@@ -35,7 +36,10 @@ EXIT_CODES = {
 def ocrmypdf_cmd() -> list[str]:
     """`python -m ocrmypdf` from the worker's environment, or `AO_OCRMYPDF_BIN` (tests, packaged builds)."""
     env = os.environ.get("AO_OCRMYPDF_BIN")
-    return [env] if env else [sys.executable, "-m", "ocrmypdf"]
+    if download_config.current().mode == "internal":
+        return [env] if env else [sys.executable, "-m", "ocrmypdf"]
+    flags = [] if getattr(sys, "frozen", False) else ["-P"]
+    return [sys.executable, *flags, "-m", "ocrmypdf"]
 
 
 def valid_languages(langs) -> bool:
@@ -55,6 +59,10 @@ def run(job: Job, ctx: JobContext) -> dict:
         raise not_installed("ocr")
     extra_env = {"PATH": os.pathsep.join([os.path.dirname(tesseract), os.environ.get("PATH", "")])}
     tessdata = managed_tessdata()
+    if download_config.current().mode != "internal":
+        if not tessdata:
+            raise not_installed("ocr")
+        extra_env["PATH"] = os.path.dirname(tesseract)
     if tessdata:
         extra_env["TESSDATA_PREFIX"] = tessdata
     sidecar = Path(str(out) + ".txt")

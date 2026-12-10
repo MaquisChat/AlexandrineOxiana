@@ -11,7 +11,7 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 
-from . import download, image_proxy, ocr, tools, transcribe, video_proxy
+from . import download, download_config, download_resolver, image_proxy, ocr, toolpins, tools, transcribe, video_proxy
 from .jobs import JOB_TYPES, TOOL_JOB_TYPES, JobError, JobManager
 from .location import LOCATION_MODES
 
@@ -24,10 +24,10 @@ _TOOL_PATH = re.compile(r"^/tools/([a-z0-9-]{1,64})/(install|update|remove)$")
 
 HANDLERS = {
     "audio.transcribe": transcribe.run,
-    "capture.download": download.run,
+    "capture.download": download_resolver.with_runtime(download.run),
     "image.proxy": image_proxy.run,
-    "video.proxy": video_proxy.run,
-    "pdf.ocr": ocr.run,
+    "video.proxy": download_resolver.with_runtime(video_proxy.run),
+    "pdf.ocr": download_resolver.with_runtime(ocr.run),
     **{t: tools.run for t in TOOL_JOB_TYPES},
 }
 
@@ -65,6 +65,9 @@ def _program_version(name: str, flag: str, pattern: str) -> str | None:
 
 
 def versions() -> dict:
+    if download_config.current().mode != "internal":
+        components = {"ffmpeg": "ffmpeg", "tesseract": "tesseract", "yt_dlp": "yt-dlp", "gallery_dl": "gallery-dl"}
+        return {**_static_versions(), **{key: tools.component_status(toolpins.COMPONENTS[c]).version for key, c in components.items()}}
     return {
         **_static_versions(),
         "ffmpeg": _program_version("ffmpeg", "-version", r"ffmpeg version (\S+)"),

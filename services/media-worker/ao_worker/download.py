@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from . import fetch, toolpins
+from . import download_config, download_resolver
 from .jobs import Job, JobCancelled, JobContext, JobError, child_env
 
 log = logging.getLogger("ao_worker.download")
@@ -344,6 +345,9 @@ def install_ytdlp(progress=None, cancelled=None) -> None:
 def resolve_ytdlp(download: bool = False) -> tuple[str, bool] | None:
     """(path, managed). Env override, managed binary, PATH. With `download`, the latest release is
     installed when nothing else exists (only `POST /tools/update` asks for that; a capture never does)."""
+    if download_config.current().mode != "internal":
+        path, _ = download_resolver.staged("yt-dlp")
+        return (str(path), True) if path is not None else None
     env = os.environ.get("AO_YTDLP_BIN")
     if env:
         return env, False
@@ -362,14 +366,16 @@ def resolve_ytdlp(download: bool = False) -> tuple[str, bool] | None:
 def gallerydl_cmd() -> tuple[list[str], dict[str, str]] | None:
     """(argv, extra environment) for gallery-dl: `AO_GALLERYDL_BIN`, else the app's own copy; None when neither."""
     env = os.environ.get("AO_GALLERYDL_BIN")
-    if env:
+    if env and download_config.current().mode == "internal":
         return [env], {}
     from .tools import gallerydl_env, gallerydl_lib
 
     lib = gallerydl_lib()
     if lib is None:
         return None
-    return [sys.executable, "-m", "gallery_dl"], gallerydl_env(lib)
+    # Source Python otherwise prepends its current directory to the verified module search path.
+    flags = ["-P"] if download_config.current().mode != "internal" and not getattr(sys, "frozen", False) else []
+    return [sys.executable, *flags, "-m", "gallery_dl"], gallerydl_env(lib)
 
 
 def tool_version(argv: list[str]) -> str | None:
@@ -384,11 +390,15 @@ def tool_version(argv: list[str]) -> str | None:
 
 
 def ytdlp_version() -> str | None:
+    if download_config.current().mode != "internal":
+        return download_resolver.staged("yt-dlp")[1]
     r = resolve_ytdlp(download=False)
     return tool_version([r[0]]) if r else None
 
 
 def gallerydl_version() -> str | None:
+    if download_config.current().mode != "internal":
+        return download_resolver.staged("gallery-dl")[1]
     cmd = gallerydl_cmd()
     if cmd is None:
         return None
@@ -610,7 +620,9 @@ def run(job: Job, ctx: JobContext) -> dict:
         if ffmpeg is None and downloads and params.get("quality") not in (None, *QUALITY_WITHOUT_FFMPEG):
             raise not_installed("ffmpeg")
         cmd = [resolved[0]]
-        version = tool_version(cmd)
+        if download_config.current().mode != "internal":
+            cmd.append("--no-plugin-dirs")
+        version = tool_version(cmd) if download_config.current().mode == "internal" else download_resolver.staged("yt-dlp")[1]
         argv = [*cmd, *build_ytdlp_args(job.input, str(out), params, js_runtime=deno_path(), ffmpeg=ffmpeg)]
     else:
         g = gallerydl_cmd()
