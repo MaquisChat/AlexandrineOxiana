@@ -1079,8 +1079,8 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   };
 
   const canReadSchedules = !!policy && !!project && project.unlocked !== false;
-  // Any capture can hold a check while it runs. Refresh when queues start or finish.
-  const queueState = queues.map(q => `${q.queueId}:${q.finished}`).join(",");
+  // A scheduled run changes its row at start and finish. An ordinary run can release a hold at finish.
+  const queueState = queues.filter(q => q.startedBy === "schedule" || q.finished).map(q => `${q.queueId}:${q.finished}`).join(",");
   const schedules = useScheduledChecks(client, projectId, canReadSchedules, firstReadMs, queueState, feed.events, lockGeneration);
   const locked = project?.unlocked === false || schedules.locked;
   const ready = canReadSchedules && !locked;
