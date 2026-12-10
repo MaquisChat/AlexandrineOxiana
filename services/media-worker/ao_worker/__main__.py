@@ -135,6 +135,7 @@ def main() -> int:
         reader = StdinToken(life_line)
         token = read_token(reader, TOKEN_STDIN_TIMEOUT_S)
         check_token(token, env, argv)
+        del env
     except Refused as e:
         print(f"The media worker will not start: {e}", file=sys.stderr)
         return 2
@@ -145,6 +146,10 @@ def main() -> int:
         return 2
     logging.basicConfig(level=os.environ.get("AO_WORKER_LOG_LEVEL", "INFO").upper(), stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from .download_config import initialize
+
+    initialize()
+
     from .app import make_server
 
     server = make_server(token=token, port=port)
