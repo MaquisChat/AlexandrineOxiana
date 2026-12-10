@@ -33,6 +33,7 @@ import { ChoiceDialog } from "../components/ReasonDialog";
 import { SavedSwitch } from "../components/SavedSwitch";
 import { TryAgain } from "../components/TryAgain";
 import { UserText } from "../components/UserText";
+import { desktopShell, type DownloadLocation } from "../desktopShell";
 import type { AppLocation } from "../navigation";
 import "./GovernanceScreens.css";
 import "./ToolsSetup.css";
@@ -91,6 +92,106 @@ export function ToolsSetupRoute({ client, loc, memory }: { client: ApiClient; lo
   useEffect(() => recordToolsScreenSeen(memory), [memory]);
   const focusTool = new URLSearchParams(loc.search).get("tool") ?? undefined;
   return <ToolsSetup api={api} background={background} {...(focusTool ? { focusTool } : {})} />;
+}
+
+function DownloadLocationSetting() {
+  const shell = desktopShell();
+  const titleId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [location, setLocation] = useState<DownloadLocation | null>(null);
+  const [candidate, setCandidate] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  const refreshing = useRef(false);
+  const selectionVersion = useRef(0);
+
+  useEffect(() => {
+    if (!shell?.getDownloadLocation || !shell.setDownloadLocation) return;
+    let current = true;
+    void shell.getDownloadLocation().then((value) => {
+      if (current) setLocation(value);
+    }).catch(() => {}); // Older shells do not register these commands.
+    return () => { current = false; };
+  }, [shell]);
+
+  const custom = location?.custom;
+  useEffect(() => {
+    const read = shell?.getDownloadLocation;
+    if (!custom || busy || !read) return;
+    let current = true;
+    const refresh = async () => {
+      if (document.hidden || refreshing.current) return;
+      refreshing.current = true;
+      const version = selectionVersion.current;
+      try {
+        const status = await read();
+        if (current && version === selectionVersion.current) setLocation(status);
+      } catch {
+        // Keep the last known status until a later read succeeds.
+      } finally {
+        refreshing.current = false;
+      }
+    };
+    const timer = setInterval(refresh, 10_000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      current = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [shell, custom, busy]);
+
+  if (!location || !shell?.setDownloadLocation) return null;
+  const choose = async () => {
+    setBusy(true);
+    try {
+      const path = await shell.pickFolder("Choose folder…");
+      if (path !== null) {
+        setCandidate(path);
+        setInvalid(false);
+      }
+    } catch {
+      setInvalid(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const save = async (folder: string | null, from: HTMLButtonElement) => {
+    selectionVersion.current++;
+    setBusy(true);
+    try {
+      const saved = await shell.setDownloadLocation!(folder);
+      if (saved && (document.activeElement === from || document.activeElement === document.body)) heading.current?.focus();
+      setLocation(saved);
+      setCandidate(null);
+      setInvalid(false);
+    } catch {
+      setInvalid(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="ao-tools__group" aria-labelledby={titleId}>
+      <h2 id={titleId} ref={heading} tabIndex={-1}>Download location</h2>
+      <div aria-live="polite">
+        {location.pending || !location.available ? <UserText as="p">{location.folder}</UserText> : (
+          <p>Optional tools and speech models are stored in <UserText>{location.folder}</UserText>.</p>
+        )}
+        {location.pending ? <p>Quit and reopen the app to use this folder. Existing downloads stay where they are.</p> : null}
+        {!location.available ? <p>The download folder is unavailable. Reconnect the drive or choose another folder.</p> : null}
+        {candidate !== null ? <UserText as="p">{candidate}</UserText> : null}
+      </div>
+      {invalid ? <p role="alert">Choose a folder on a local drive you can write to.</p> : null}
+      <div className="ao-actions">
+        <button type="button" disabled={busy} onClick={() => void choose()}>Choose folder…</button>
+        {candidate !== null ? <button type="button" disabled={busy} onClick={(e) => void save(candidate, e.currentTarget)}>Use this folder</button> : null}
+        {location.custom ? <button type="button" disabled={busy} onClick={(e) => void save(null, e.currentTarget)}>Use this Mac</button> : null}
+      </div>
+    </section>
+  );
 }
 
 /** The service refused a change because the setting's file (background.json) cannot be read (Task 68, R692). */
@@ -674,6 +775,7 @@ export function ToolsSetup({
           ))}
         </span>
       </p>
+      <DownloadLocationSetting />
       {loadError ? (
         <div role="alert" className="ao-warning">
           <UserText as="p">{loadError}</UserText>

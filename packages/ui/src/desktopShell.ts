@@ -26,7 +26,18 @@ export interface DropHandlers {
   onOver?(over: boolean): void;
 }
 
+export interface DownloadLocation {
+  folder: string;
+  available: boolean;
+  pending: boolean;
+  custom: boolean;
+}
+
 export interface DesktopShell {
+  /** Selected optional-download folder. Null on platforms without this setting. */
+  getDownloadLocation?(): Promise<DownloadLocation | null>;
+  /** Null selects the default. A rejected folder leaves the previous selection in place. */
+  setDownloadLocation?(folder: string | null): Promise<DownloadLocation | null>;
   /** The native folder picker: the chosen folder's absolute path, or null when cancelled. */
   pickFolder(title: string): Promise<string | null>;
   /** The native file picker: the chosen files' absolute paths ([] when cancelled). */
@@ -245,6 +256,14 @@ function createShell(): DesktopShell {
   };
 
   return {
+    async getDownloadLocation() {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<DownloadLocation | null>("get_download_location");
+    },
+    async setDownloadLocation(folder) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<DownloadLocation | null>("set_download_location", { folder });
+    },
     async pickFolder(title) {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const r: unknown = await open({ directory: true, multiple: false, title });
