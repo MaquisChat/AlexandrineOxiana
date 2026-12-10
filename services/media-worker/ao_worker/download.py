@@ -34,6 +34,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -280,14 +281,10 @@ class _YtdlpRelease:
     sha256: str
 
 
-def _ytdlp_release(cancelled=None, *, private_temp: Path | None = None) -> _YtdlpRelease:
-    """Use one official release tag for both the checksum list and the binary."""
-    asset = ytdlp_asset_name()
+@contextmanager
+def _ytdlp_lookup_errors():
     try:
-        tag = _latest_tag(cancelled)
-        base = f"{YTDLP_RELEASES}download/{tag}/"
-        url = base + "SHA2-256SUMS"
-        sums = (_fetch(url, cancelled) if private_temp is None else _fetch(url, cancelled, private_temp=private_temp))
+        yield
     except (ToolError, JobCancelled):
         raise
     except JobError as e:
@@ -296,6 +293,21 @@ def _ytdlp_release(cancelled=None, *, private_temp: Path | None = None) -> _Ytdl
         if fetch.untrusted(e):  # the release lookup's own connection (R476 b)
             raise ToolError("TOOL_DOWNLOAD_UNTRUSTED", fetch.UNTRUSTED_MESSAGE, fetch.failure_detail(e)) from e
         raise ToolError("TOOL_DOWNLOAD_FAILED", "yt-dlp could not be downloaded", fetch.failure_detail(e)) from e
+
+
+def _official_ytdlp_tag(cancelled=None) -> str:
+    with _ytdlp_lookup_errors():
+        return _latest_tag(cancelled)
+
+
+def _ytdlp_release(cancelled=None, *, private_temp: Path | None = None, tag: str | None = None) -> _YtdlpRelease:
+    """Use one official release tag for both the checksum list and the binary."""
+    asset = ytdlp_asset_name()
+    if tag is None:
+        tag = _official_ytdlp_tag(cancelled)
+    url = f"{YTDLP_RELEASES}download/{tag}/SHA2-256SUMS"
+    with _ytdlp_lookup_errors():
+        sums = (_fetch(url, cancelled) if private_temp is None else _fetch(url, cancelled, private_temp=private_temp))
     expected = None
     for line in sums.decode("utf-8", "replace").splitlines():
         parts = line.split()
