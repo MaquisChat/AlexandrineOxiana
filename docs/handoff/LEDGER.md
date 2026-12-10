@@ -4396,4 +4396,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) The physical external-drive check is available using this separate development preview. It is not a numbered release and does not affect Build 30. Linux CI #473 (run 48461407745) targets exact test-only head `bd4151fc`; its unit job is still running. Physical checks and feature release remain gated on review and hosted verification.
 (3) Build 30 remains ready for the owner's two checks as recorded in R1023. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Apple Silicon disk image](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151/artifacts/16361608387) · [Linux CI #473](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48461407745)
 
-Next ruling R1027; next list number FR-900.
+## R1027 — Physical external-drive check may proceed while Linux verification continues (04:00 UTC, 10 December 2026)
+
+(1) Linux CI #473 on exact held head `bd4151fc`, run 48461407745 job 148862552726, has passed typecheck/build, unit, scale, scripts, Python worker, and browser-extension checks. App end-to-end is in progress. Mac #44 passed on `f0f541b2`, with identical application code and only the test file differing from `bd4151fc`.
+(2) The physical-drive check can proceed now using the separate Apple Silicon development preview. The external feature remains unreleased until full hosted verification and the physical result are complete. The preview and test instructions are in `docs/review/test-external-download-location.md`.
+(3) R1025's “test-only” qualifier describes its fast-forward commit. R1026's preview status allows the physical check while CI continues. The owner's two Build 30 checks remain the priority when practical. The external feature stays in development, and Build 30 remains on its own owner-check path.
+
+Next ruling R1028; next list number FR-900.
