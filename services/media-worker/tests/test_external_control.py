@@ -104,6 +104,46 @@ def test_exact_model_downloads_and_removal(external, monkeypatch):
     assert action("speech-tiny", "remove")["removed"] == ["model-tiny"]
 
 
+def test_model_upgrade_hides_old_revision_and_removes_both_owned_generations(external, monkeypatch):
+    location, _, receipts, replies, requests, _ = external
+    files = {"model.bin": b"tiny weights", "tokenizer.json": b"{}"}
+    pins = tuple((name, hashlib.sha256(data).hexdigest(), len(data)) for name, data in files.items())
+
+    def publish_pins(revision):
+        monkeypatch.setitem(toolpins.MODEL_PINS, "tiny", (revision, pins))
+        component = toolpins._model_component("tiny")
+        monkeypatch.setitem(toolpins.COMPONENTS, component.id, component)
+        for download, data in zip(component.downloads["any"], files.values(), strict=True):
+            replies[download.url] = data
+        return component
+
+    original = publish_pins("1" * 40)
+    assert action("speech-tiny", "install")["installed"] == ["model-tiny"]
+    folder = Path(location.folder_path) / "models"
+    first_generation = set(folder.iterdir())
+    assert len(first_generation) == len(files)
+    assert tools.component_status(original).version == original.version
+
+    upgraded = publish_pins("2" * 40)
+    state = tools.component_status(upgraded)
+    assert not state.installed and not state.usable
+    assert requests == [download.url for download in original.downloads["any"]]
+    assert action("speech-tiny", "update")["installed"] == ["model-tiny"]
+    assert requests == [download.url for component in (original, upgraded) for download in component.downloads["any"]]
+    state = tools.component_status(upgraded)
+    assert state.installed and state.usable and state.version == upgraded.version
+    active_generation = set(folder.iterdir())
+    assert first_generation < active_generation
+    assert len(active_generation) == 2 * len(files)
+
+    orphan = folder / (".ao-artifact-" + "f" * 32)
+    orphan.write_bytes(b"unrelated")
+    assert action("speech-tiny", "remove")["removed"] == ["model-tiny"]
+    assert list(folder.iterdir()) == [orphan]
+    assert orphan.read_bytes() == b"unrelated"
+    assert not list(receipts.directory.glob("*.json"))
+
+
 def test_legacy_and_job_update_use_authenticated_adapter(external, monkeypatch):
     location, component, receipts, replies, _, resolver = external
     from ao_worker.external_tool_install import static_plan
