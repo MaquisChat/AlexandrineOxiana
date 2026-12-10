@@ -92,6 +92,7 @@ test.describe("scheduled profile checks, Chromium rehearsal (Task 6)", () => {
     await allowDownloader(page);
     await captureProfile(page, projectId);
     await expect.poll(() => capturedPostIds(app, projectId), { timeout: 120_000 }).toEqual(["fakeSched01"]);
+    await expect.poll(async () => (await app.api<{ runs: Array<{ state: string }> }>("GET", `/projects/${projectId}/downloads`)).body.runs[0]?.state, { timeout: 120_000 }).toBe("finished");
 
     const checksPath = `/projects/${projectId}/scheduled-checks`;
     const first = await app.api<{ checks: Array<{ id: string; every: "weekly"; nextDueAt?: string }>; timeZone?: string }>("GET", checksPath);
