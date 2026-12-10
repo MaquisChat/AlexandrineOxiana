@@ -170,6 +170,32 @@ describe("Scheduled checks", () => {
     expect(within(screen.getByText("Other profile").closest("tr")!).getByText(t.held.busy)).toBeTruthy();
   });
 
+  it("refreshes the next check when a manual profile capture finishes", async () => {
+    vi.setSystemTime(new Date("2026-12-10T12:00:00Z"));
+    const queueId = "manual-run";
+    const nextDueAt = "2026-12-17T09:00:00Z";
+    let busy = true;
+    const m = mockCapture({
+      queues: [{ kind: "profile", url, queueId, projectId: P1, done: 0, total: 1, finished: false, startedAt: at, startedBy: "desktop", items: [] }],
+      scheduleReadError: () => HttpResponse.json({
+        checks: [check(busy ? { held: "busy", nextDueAt } : { nextDueAt })], candidates: [], timeZone: "Pacific/Auckland",
+      }),
+    });
+    render(<Capture client={m.client} projectId={P1} />);
+    const table = within(await screen.findByRole("table", { name: t.heading }));
+    await table.findByText(t.held.busy);
+    const queue = within(await screen.findByRole("region", { name: "Capture queue" }));
+    expect(queue.getByRole("progressbar").getAttribute("value")).toBe("0");
+
+    busy = false;
+    act(() => m.emit("capture.progress", { projectId: P1, queueId, done: 1, total: 1, finished: true,
+      report: { status: "completed", listComplete: true, created: 1, duplicates: 0, incomplete: 0, failed: 0, newlyUnavailable: 0, reappeared: 0, edited: 0 },
+    }));
+    expect((await queue.findByRole("status")).textContent).toBe("The profile capture finished.");
+    expect(await table.findByText("17 Dec")).toBeTruthy();
+    expect(table.queryByText(t.held.busy)).toBeNull();
+  });
+
   it("requires an explicit choice when the selected candidate disappears on refresh", async () => {
     const other = { ...candidate, url: "https://www.youtube.com/@other", title: "Other profile" };
     let candidates = [candidate, other];
