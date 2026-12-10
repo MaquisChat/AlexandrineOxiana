@@ -13,7 +13,8 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -66,6 +67,16 @@ class _Artifact:
     def __post_init__(self) -> None:
         if not isinstance(self.generation, str) or not _GENERATION.fullmatch(self.generation):
             raise ReceiptError("Invalid artifact generation.")
+
+
+class _CancellableReader:
+    def __init__(self, source: BinaryIO, check: Callable[[], None]):
+        self.source = source
+        self.check = check
+
+    def read(self, size: int = -1) -> bytes:
+        self.check()
+        return self.source.read(size)
 
 
 def _verified_copy(source: BinaryIO, pin: ArtifactPin, target: BinaryIO | None = None) -> None:
@@ -127,13 +138,22 @@ class ToolReceipts:
         return location, self.directory / f"{key}.json"
 
     @contextmanager
-    def _writer(self, path: Path) -> Iterator[None]:
+    def _writer(self, path: Path, check_cancelled: Callable[[], None] | None = None) -> Iterator[None]:
         import fcntl
 
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
         fd = os.open(path.with_suffix(".lock"), flags, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if check_cancelled is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    check_cancelled()
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.05)
             yield
         finally:
             os.close(fd)
@@ -157,21 +177,28 @@ class ToolReceipts:
         finally:
             Path(temporary).unlink(missing_ok=True)
 
-    def install(self, component: str, store: ArtifactStore, inputs: Mapping[ArtifactPin, BinaryIO]) -> None:
+    def install(self, component: str, store: ArtifactStore, inputs: Mapping[ArtifactPin, BinaryIO], *,
+                check_cancelled: Callable[[], None] | None = None) -> None:
         """Publish one receipt after all new generations have verified."""
         location, path = self._binding(store, component)
         inputs = dict(inputs)
         if not inputs or len({pin.name.casefold() for pin in inputs}) != len(inputs):
             raise ReceiptError("Tool receipts require distinct artifact names.")
         self._prepare_directory()
-        with self._writer(path):
+        with self._writer(path, check_cancelled):
             artifacts = []
             for pin, source in inputs.items():
+                if check_cancelled is not None:
+                    source = _CancellableReader(source, check_cancelled)
                 generation = store.store(source, size=pin.size, sha256=pin.sha256)
                 artifact = _Artifact(pin, generation)
                 with store.open_file(generation) as candidate:
+                    if check_cancelled is not None:
+                        candidate = _CancellableReader(candidate, check_cancelled)
                     _verified_copy(candidate, pin)
                 artifacts.append(asdict(artifact))
+            if check_cancelled is not None:
+                check_cancelled()
             self._publish(path, {"schema": 1, "location": location, "component": component, "artifacts": artifacts})
 
     def _read(self, path: Path, location: str, component: str) -> tuple[_Artifact, ...]:
