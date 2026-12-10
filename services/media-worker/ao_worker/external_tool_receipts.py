@@ -118,7 +118,7 @@ class ToolReceipts:
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ReceiptError("Tool receipts require a private local directory.")
 
-    def _prepare_directory(self) -> None:
+    def prepare_directory(self) -> None:
         parent = os.open(self.directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             try:
@@ -191,27 +191,64 @@ class ToolReceipts:
         inputs = dict(inputs)
         if not inputs or len({pin.name.casefold() for pin in inputs}) != len(inputs):
             raise ReceiptError("Tool receipts require distinct artifact names.")
-        self._prepare_directory()
+        self.prepare_directory()
         with self._writer(path, check_cancelled):
+            previous = self._owned_if_present(path, location, component)
+            known = {item.generation for item in previous}
             artifacts = []
             for pin, source in inputs.items():
                 if check_cancelled is not None:
                     source = _CancellableReader(source, check_cancelled)
                 generation = store.store(source, size=pin.size, sha256=pin.sha256)
                 artifact = _Artifact(pin, generation)
+                if generation in known:
+                    raise ReceiptError("Duplicate artifact generation.")
+                known.add(generation)
                 with store.open_file(generation) as candidate:
                     if check_cancelled is not None:
                         candidate = _CancellableReader(candidate, check_cancelled)
                     _verified_copy(candidate, pin)
                 artifacts.append(asdict(artifact))
             record = {"schema": 1, "location": location, "component": component, "artifacts": artifacts}
+            if previous:
+                record["retired"] = [asdict(item) for item in previous]
             if self._role == "models":
                 record["role"] = self._role
             if check_cancelled is not None:
                 check_cancelled()
             self._publish(path, record)
 
-    def _read(self, path: Path, location: str, component: str) -> tuple[_Artifact, ...]:
+    def remove(self, component: str, store, check_cancelled: Callable[[], None]) -> bool:
+        """Keep the receipt until all its verified generations have been removed."""
+        location, path = self._binding(store, component)
+        self.prepare_directory()
+        with self._writer(path, check_cancelled):
+            artifacts = self._owned_if_present(path, location, component)
+            if not artifacts:
+                return False
+            for artifact in artifacts:
+                check_cancelled()
+                with store.removing(artifact.generation) as source:
+                    if source is not None:
+                        _verified_copy(_CancellableReader(source, check_cancelled), artifact.pin)
+                        check_cancelled()
+            directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.unlink(path.name, dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return True
+
+    def _owned_if_present(self, path: Path, location: str, component: str) -> tuple[_Artifact, ...]:
+        try:
+            return self._read(path, location, component, include_retired=True)
+        except ReceiptError as error:
+            if isinstance(error.__cause__, FileNotFoundError):
+                return ()
+            raise
+
+    def _read(self, path: Path, location: str, component: str, *, include_retired: bool = False) -> tuple[_Artifact, ...]:
         try:
             self._check_directory()
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -227,6 +264,15 @@ class ToolReceipts:
             artifacts = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in record["artifacts"])
             if not artifacts or len({item.pin.name.casefold() for item in artifacts}) != len(artifacts):
                 raise ReceiptError("Tool receipt contains no artifacts or duplicate names.")
+            if include_retired:
+                # Earlier schema-1 receipts have only active generations.
+                retired = record.get("retired", [])
+                if not isinstance(retired, list):
+                    raise ReceiptError("Invalid retired artifacts.")
+                owned = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in retired) + artifacts
+                if len({item.generation for item in owned}) != len(owned):
+                    raise ReceiptError("Duplicate artifact generation.")
+                return owned
             return artifacts
         except ReceiptError:
             raise

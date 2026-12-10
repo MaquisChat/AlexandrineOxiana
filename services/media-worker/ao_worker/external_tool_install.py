@@ -5,10 +5,10 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from . import fetch, toolpins
 from .external_tool_receipts import ArtifactPin, ArtifactStore, ReceiptError, ToolReceipts
@@ -37,12 +37,14 @@ def static_plan(component: Component) -> tuple[tuple[Download, ArtifactPin], ...
                  for index, download in enumerate(downloads))
 
 
-def install_static(component: Component, store: InstallStore, receipts: ToolReceipts, private_temp: Path,
-                   progress: Progress, cancelled: Callable[[], bool]) -> None:
-    """Fetch into anonymous local files, then store and receipt the full verified archive set."""
-    if store.component != "tools":
-        raise ReceiptError("Tool receipts require a verified tools directory.")
-    plan = static_plan(component)
+@contextmanager
+def download_inputs(
+    component: Component, plan: tuple[tuple[Download, ArtifactPin], ...], store: InstallStore,
+    private_temp: Path, progress: Progress, cancelled: Callable[[], bool],
+) -> Iterator[tuple[dict[ArtifactPin, BinaryIO], Callable[[], None]]]:
+    """Fetch the admitted plan into anonymous files and close them together."""
+    if store.component != component.root:
+        raise ReceiptError("Tool receipts require a verified download directory.")
     info = private_temp.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ReceiptError("Tool archives require a private local directory.")
@@ -69,4 +71,12 @@ def install_static(component: Component, store: InstallStore, receipts: ToolRece
                            hosts=component.hosts, max_bytes=pin.size, progress=progress.add, cancelled=cancelled)
             archive.seek(0)
             inputs[pin] = archive
-        receipts.install(component.id, store, inputs, check_cancelled=check_cancelled)
+        check_cancelled()
+        yield inputs, check_cancelled
+
+
+def install_static(component: Component, store: InstallStore, receipts: ToolReceipts, private_temp: Path,
+                   progress: Progress, cancelled: Callable[[], bool]) -> None:
+    plan = static_plan(component)
+    with download_inputs(component, plan, store, private_temp, progress, cancelled) as (inputs, check):
+        receipts.install(component.id, store, inputs, check_cancelled=check)
