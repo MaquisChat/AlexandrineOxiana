@@ -4438,4 +4438,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 
 On exact development head `853170d3d2fc2aaa3ac6e2501bbb9c0a2d1535ff`, the `Run pnpm test` step in CI #477 passed at 08:51 UTC. The full unit suite includes Task 6's held-Stop move case, which requires hosted verification because of the local temporary-overlay residency policy. Scale and later checks are running. R1031 records the exact-head Chromium rehearsal and workspace typecheck. [CI #477 run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095) · [test job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095/job/149003882074)
 
-Next ruling R1033. Next list number FR-900.
+## R1033 — Exact-join hosted verification completes (09:39:28 UTC, 10 December 2026)
+
+(1) CI #477 completed successfully on exact development head `853170d3d2fc2aaa3ac6e2501bbb9c0a2d1535ff`. Every required test step passed. The workflow reported 14,730 unit tests passed and five skipped, 613 Python checks, nine extension end-to-end tests, and 247 app end-to-end tests passed in 40.2 minutes. The new Chromium scheduled-check rehearsal passed in 2.2 minutes. The planned WebKit skip was reported. Scale passed at 75,456 ms using 360 MB. [CI #477](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095)
+
+(2) Desktop-scope succeeded. Worker-bundle and Linux desktop steps were skipped by this run's scope. The verified Stage 1 development branch is held for a later Mac test build. Build 30 and the separate external-drive preview still await the owner's physical checks when able. [CI #477 test job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095/job/149003882074)
+
+Next ruling R1034. Next list number FR-900.
