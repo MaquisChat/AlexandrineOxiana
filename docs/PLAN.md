@@ -4,6 +4,8 @@
 
 For the full-spec rough finish range and proposal to run Web alongside Capture, see the dated planning note in the owner checklist. The timetable below remains canonical pending a priority decision.
 
+The [external-drive Mac check](review/test-external-download-location.md) is drafted for the separate development build.
+
 - **Written:** 2026-11-11, at commit `0ad6506` (35 of 37 Phase 1 tasks delivered).
 - **Status of this plan:** DRAFT, waiting for the owner's approval. Nothing in it has been started.
 - **Ledger check:** done on 2026-11-11 against `docs/handoff/LEDGER.md` at `0832c77` (branch `handoff/2026-11-11`). Section 12 lists what the check changed. `docs/handoff/LEDGER-INDEX.md` gives one line per ruling. Tasks marked **[ledger]** name the rulings that bind them; the brief for each must quote those rulings in full.
