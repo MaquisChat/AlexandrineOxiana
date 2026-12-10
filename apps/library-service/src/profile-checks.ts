@@ -35,6 +35,7 @@
  *
  * Every note is fixed text: no address, handle, project, title or engine reason (R775).
  */
+import { aborted } from "node:util";
 import {
   CaptureCancelledError,
   NotFoundError,
@@ -365,7 +366,7 @@ export class ProfileChecks {
     sch: ProfileSchedule,
     trigger: "scheduled" | "now",
   ): Promise<{ held: unknown } | { refused: unknown } | { runId: string; ended: Promise<DueRunEnd> }> {
-    let forgotten = false;
+    const lifetime = new AbortController();
     /** The session open when the end was told: a run continued after a library move ends in the moved library's. */
     let endedIn: Session | undefined;
     let told!: (end: RunEnd | "forgotten") => void;
@@ -375,7 +376,7 @@ export class ProfileChecks {
       scheduleId: sch.id,
       runId: undefined,
       forget: () => {
-        forgotten = true;
+        lifetime.abort();
         this.going.delete(g);
         told("forgotten");
       },
@@ -397,7 +398,7 @@ export class ProfileChecks {
     } catch (err) {
       done();
       const v = verdictOf(err);
-      if (v.held || forgotten) return { held: err };
+      if (v.held || lifetime.signal.aborted) return { held: err };
       await this.saveOutcome(state, s, projectId, sch.id, { ...v.outcome, at: at() }, { trigger });
       return { refused: err };
     }
@@ -405,9 +406,9 @@ export class ProfileChecks {
     const ended = (async (): Promise<DueRunEnd> => {
       try {
         // Right after the start: the attempt counts even if the app quits during the run.
-        const kept = forgotten ? false : await this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
+        const kept = lifetime.signal.aborted ? false : await this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
         const end = await told$;
-        if (end === "forgotten" || forgotten || end.cut) return { attempted: true, endedByLock: true };
+        if (end === "forgotten" || lifetime.signal.aborted || end.cut) return { attempted: true, endedByLock: true };
         // A schedule removed before its attempt could be recorded: nothing else is written.
         if (kept === "gone") return { attempted: true };
         // Left interrupted (a continuation after a move that did not begin again): it waits for "Resume downloads", as
@@ -420,8 +421,12 @@ export class ProfileChecks {
         const sourceId = end.report?.profileSourceId;
         if (outcome.kind === "completed" && sourceId && state.session === rs && !rs.closing.signal.aborted && !this.lockedNow(rs, projectId)) {
           // Only the flags leave the snapshot reader. The numeric result still stands if a source was removed or unreadable.
-          const flags = await this.deps.profileFieldsChanged(rs.repo, projectId, sourceId).catch(() => undefined);
-          if (forgotten) return { attempted: true, endedByLock: true };
+          const stop = AbortSignal.any([lifetime.signal, rs.closing.signal]);
+          const flags = await Promise.race([
+            this.deps.profileFieldsChanged(rs.repo, projectId, sourceId, stop).catch(() => undefined),
+            aborted(stop, g).then(() => undefined),
+          ]);
+          if (stop.aborted || state.session !== rs) return { attempted: true, endedByLock: true };
           if (flags && Object.keys(flags).length) outcome.profile = flags;
         }
         await this.saveOutcome(state, rs, projectId, sch.id, outcome);

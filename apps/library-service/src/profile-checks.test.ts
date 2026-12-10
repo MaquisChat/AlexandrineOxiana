@@ -458,7 +458,7 @@ describe("a started check", () => {
     const report = { ...failedReport("unused", "private report"), status: "completed" as const, profileSourceId: "private-source", created: 5 };
     doorCalls[0]!.end({ report });
     await advance(0);
-    expect(compare).toHaveBeenCalledWith(session.repo, "p1", "private-source");
+    expect(compare).toHaveBeenCalledWith(session.repo, "p1", "private-source", expect.any(AbortSignal));
     if (mode === "locked") {
       expect(outcomes()).toEqual([]);
       expect(state.publishState).not.toHaveBeenCalled();
@@ -468,6 +468,28 @@ describe("a started check", () => {
       expect(state.publishState).toHaveBeenCalledTimes(1);
     }
     expect(JSON.stringify(notes)).not.toContain("private");
+  });
+
+  it("a lock releases an unfinished profile comparison so another project's due check runs on the next tick", async () => {
+    projects.push("p2");
+    schedules.set("p2", [sch("s2")]);
+    let release!: (flags: { bio: true }) => void;
+    const compare = vi.fn(() => new Promise<{ bio: true }>((resolve) => { release = resolve; }));
+    holder = new ProfileChecks({ ...deps, profileFieldsChanged: compare });
+    begin();
+    await minutes(2);
+    expect(doorCalls.map((c) => c.projectId)).toEqual(["p1"]);
+    doorCalls[0]!.end({ report: { ...failedReport("unused", "private"), status: "completed", profileSourceId: "private-source" } });
+    await advance(0);
+    expect(compare).toHaveBeenCalledTimes(1);
+    locked.add("p1");
+    holder.forgetProject("p1");
+    await minutes(1);
+    const startedBeforeReadFinished = doorCalls.map((c) => c.projectId);
+    release({ bio: true });
+    await advance(0);
+    expect(startedBeforeReadFinished).toEqual(["p1", "p2"]);
+    expect(outcomes()).toEqual([]);
   });
 
   it("a run cut by a lock records nothing more", async () => {

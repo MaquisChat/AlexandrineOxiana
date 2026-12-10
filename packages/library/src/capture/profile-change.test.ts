@@ -1,6 +1,8 @@
-import { expect, it, onTestFinished } from "vitest";
-import { addSource, makeKit, makeProject, OPEN_GOV, scratchFile } from "../export/test-kit.js";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { addSource, makeKit, makeProject, OPEN_GOV, PASS, scratchFile } from "../export/test-kit.js";
 import { profileFieldsChanged, ProjectLockedError } from "../index.js";
+import * as io from "../repo/io.js";
+import * as assets from "../source-actions.js";
 import { profileSnapshot, type ProfileMeta } from "./profile-snapshot.js";
 
 async function setup(encrypted = false) {
@@ -10,8 +12,10 @@ async function setup(encrypted = false) {
   const projectId = project.id;
   const { source: { id: sourceId } } = await addSource(kit, project, { title: "Profile", type: "social-post" });
   return {
+    repo: kit.repo, projectId, sourceId,
     read: () => profileFieldsChanged(kit.repo, projectId, sourceId),
     lock: () => kit.repo.lockProject(projectId),
+    unlock: () => kit.repo.unlockProject(projectId, PASS),
     async snapshot(capturedAt: string, profile: Partial<ProfileMeta> | string) {
       const json = typeof profile === "string" ? profile : JSON.stringify(profileSnapshot("youtube", { links: [], ...profile }, capturedAt, []));
       const fromPath = await scratchFile(kit, "profile-snapshot.json", json);
@@ -64,4 +68,44 @@ it("rejects an unreadable snapshot without putting its text in the error", async
   await p.snapshot(first, { bio: "Previous summary" });
   await p.snapshot(second, "private profile content");
   await expect(p.read()).rejects.toThrow("Invalid profile snapshot");
+});
+
+it("a lock followed by an unlock during the first asset read prevents the second asset read", async () => {
+  const p = await setup(true);
+  await p.snapshot(first, { bio: "First" });
+  await p.snapshot(second, { bio: "Second" });
+  let enter!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => { enter = resolve; });
+  const stalled = new Promise<void>((resolve) => { release = resolve; });
+  const read = vi.spyOn(assets, "readAssetText").mockImplementationOnce(async () => {
+    enter();
+    await stalled;
+    return JSON.stringify({ bio: "Second" });
+  });
+  onTestFinished(() => read.mockRestore());
+  const comparing = expect(p.read()).rejects.toBeInstanceOf(ProjectLockedError);
+  await started;
+  await p.lock();
+  await p.unlock();
+  release();
+  await comparing;
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("an aborted asset read does not open the file after its source metadata arrives", async () => {
+  const p = await setup();
+  await p.snapshot(first, {});
+  const source = await p.repo.getSource(p.projectId, p.sourceId);
+  const asset = source.assets.find((a) => a.kind === "profile-snapshot")!;
+  let release!: () => void;
+  vi.spyOn(p.repo, "getSource").mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(source); }));
+  const read = vi.spyOn(io, "readMaybe");
+  onTestFinished(() => vi.restoreAllMocks());
+  const stop = new AbortController();
+  const result = assets.readAssetText(p.repo, p.projectId, p.sourceId, asset.id, stop.signal);
+  stop.abort(new ProjectLockedError(p.projectId));
+  release();
+  await expect(result).rejects.toBeInstanceOf(ProjectLockedError);
+  expect(read).not.toHaveBeenCalled();
 });

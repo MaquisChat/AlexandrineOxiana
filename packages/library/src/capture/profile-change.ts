@@ -1,5 +1,5 @@
+import { aborted } from "node:util";
 import type { ProfileFieldsChanged } from "@ao/shared";
-import { ProjectLockedError } from "../repo/errors.js";
 import type { Repo } from "../repo/repo.js";
 import { readAssetText } from "../source-actions.js";
 
@@ -24,10 +24,19 @@ function snapshotFields(text: string): SnapshotFields {
   return { displayName, bio, links: new Set(links) };
 }
 
+/** Release already-read snapshot fields even if the next filesystem operation takes time to stop. */
+function readWhileActive<T>(stop: AbortSignal, read: () => Promise<T>): Promise<T> {
+  stop.throwIfAborted();
+  const pending = read();
+  return Promise.race([pending, aborted(stop, pending).then((): never => { throw stop.reason; })]);
+}
+
 /** Compare the latest two dated profile snapshots using the repository's locked-project checks. */
-export async function profileFieldsChanged(repo: Repo, projectId: string, profileSourceId: string): Promise<ProfileFieldsChanged> {
-  const lockAsks = repo.lockAsksOf(projectId);
-  const { assets } = await repo.getSourceRecordWithAssets(projectId, profileSourceId);
+export async function profileFieldsChanged(repo: Repo, projectId: string, profileSourceId: string, signal?: AbortSignal): Promise<ProfileFieldsChanged> {
+  const locking = repo.lockStopOf(projectId);
+  const stop = signal ? AbortSignal.any([locking, signal]) : locking;
+  const { assets } = await readWhileActive(stop, () => repo.getSourceRecordWithAssets(projectId, profileSourceId));
+  stop.throwIfAborted();
   // Assets are appended. Prefer the most recently added snapshot when capture times tie.
   const [latest, previous] = assets.flatMap((asset) => {
     const at = asset.metadata?.capturedAt;
@@ -37,11 +46,14 @@ export async function profileFieldsChanged(repo: Repo, projectId: string, profil
   }).reverse().sort((a, b) => b.at - a.at);
   if (!latest || !previous) return {};
 
-  const latestText = await readAssetText(repo, projectId, profileSourceId, latest.id);
-  const previousText = await readAssetText(repo, projectId, profileSourceId, previous.id);
-  if (lockAsks !== repo.lockAsksOf(projectId)) throw new ProjectLockedError(projectId);
-  const current = snapshotFields(latestText);
-  const before = snapshotFields(previousText);
+  const readSnapshot = async (id: string) => {
+    const text = await readWhileActive(stop, () => readAssetText(repo, projectId, profileSourceId, id, stop));
+    stop.throwIfAborted();
+    return snapshotFields(text);
+  };
+  const current = await readSnapshot(latest.id);
+  const before = await readSnapshot(previous.id);
+  stop.throwIfAborted();
 
   const changed: ProfileFieldsChanged = {};
   if (current.displayName !== before.displayName) changed.name = true;

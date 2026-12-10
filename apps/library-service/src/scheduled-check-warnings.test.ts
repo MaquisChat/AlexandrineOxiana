@@ -95,3 +95,34 @@ it.each(["lock", "unlock", "close", "switch"] as const)("an in-flight warning re
   await state.idle();
   expect(frames.some((frame) => flags(frame, id).includes(warning))).toBe(false);
 });
+
+it.each(["publisher first", "request first"] as const)("publishes the newest completed warning read when a request overlaps a publisher: %s", async (order) => {
+  const id = await project(false);
+  const state = svc.state;
+  const s = state.requireSession();
+  const reads: Array<(kinds: string[]) => void> = [];
+  vi.spyOn(library, "projectWarnings").mockImplementation(() => new Promise<string[]>((done) => reads.push(done)));
+  const frames: string[][] = [];
+  state.events.subscribe((e) => { if (e.type === "library.state") frames.push([...flags(e.data, id)]); });
+
+  state.publishState();
+  // The independent read performed on opening an event stream or checking integrity.
+  const request = state.projectWarnings(s);
+  expect(reads).toHaveLength(2);
+  const failed = [warning, "permissions-not-set"];
+  const cleared = ["permissions-not-set"];
+  if (order === "publisher first") {
+    reads[0]!(failed);
+    await state.idle();
+    expect(frames).toEqual([failed]);
+    reads[1]!(failed);
+    expect((await request)[id]).toEqual(failed);
+  } else {
+    reads[1]!(cleared);
+    expect((await request)[id]).toEqual(cleared);
+    reads[0]!(failed);
+    await state.idle();
+    expect(frames).toEqual([cleared]);
+    expect(flags(state.libraryState(), id)).toEqual(cleared);
+  }
+});

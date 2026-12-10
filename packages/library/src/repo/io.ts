@@ -13,9 +13,9 @@ export function absPath(root: string, rel: string): string {
   return join(root, ...rel.split("/"));
 }
 
-export async function readMaybe(path: string): Promise<Buffer | null> {
+export async function readMaybe(path: string, signal?: AbortSignal): Promise<Buffer | null> {
   try {
-    return await fsp.readFile(path);
+    return await fsp.readFile(path, signal ? { signal } : undefined);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;

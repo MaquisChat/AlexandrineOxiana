@@ -2917,7 +2917,7 @@ export class ServiceState {
     // too); the key itself is wiped when the change being saved, if any, ends (R379): the answer does not wait.
     const locking = s.repo.lockProject(id).catch(() => {});
     if (s.repo.getProject(id).encryption.enabled && this.session === s) {
-      this.warningRead++;
+      this.warningLockEpoch++;
       const kinds = this.cachedProjectWarnings[id];
       if (kinds?.includes(SCHEDULED_CHECK_FAILED_WARNING)) {
         this.cachedProjectWarnings = { ...this.cachedProjectWarnings, [id]: kinds.filter((kind) => kind !== SCHEDULED_CHECK_FAILED_WARNING) };
@@ -3040,8 +3040,10 @@ export class ServiceState {
     }
   }
 
-  /** A newer state read or a lock supersedes warning data still being read asynchronously. */
+  /** A lock invalidates all earlier reads, however they finish. Within an epoch the newest completed read wins. */
+  private warningLockEpoch = 0;
   private warningRead = 0;
+  private committedWarningRead = 0;
   private cachedProjectWarnings: Record<string, string[]> = {};
   private cachedBackupFailures: Record<string, BackupFailure> = {};
   private cachedPendingRemovals: Record<string, PendingRemoval[]> = {};
@@ -3102,6 +3104,7 @@ export class ServiceState {
   /** The projects' standing warnings (backup failed, deletion records unreadable), by project id. */
   async projectWarnings(s: Session): Promise<Record<string, string[]>> {
     if (this.session !== s) return {};
+    const epoch = this.warningLockEpoch;
     const read = ++this.warningRead;
     const out: Record<string, string[]> = {};
     const failures: Record<string, BackupFailure> = {};
@@ -3118,7 +3121,8 @@ export class ServiceState {
       }
     }
     if (this.session !== s) return {};
-    if (read !== this.warningRead) return this.cachedProjectWarnings;
+    if (epoch !== this.warningLockEpoch || read < this.committedWarningRead) return this.cachedProjectWarnings;
+    this.committedWarningRead = read;
     this.cachedProjectWarnings = out;
     this.cachedBackupFailures = failures;
     this.cachedPendingRemovals = waiting;
