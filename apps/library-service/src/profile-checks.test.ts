@@ -699,6 +699,27 @@ describe("locks, memory and settling", () => {
     expect(writes).toEqual([]);
   });
 
+  it.each(["s1", "s2"])("Check now for s1 observes which schedule changed during its read (%s)", async (edited) => {
+    schedules.set("p1", [sch("s1"), sch("s2")]);
+    holder = new ProfileChecks({
+      ...deps,
+      listSchedules: async (r, pid) => {
+        const saved = await deps.listSchedules(r, pid);
+        holder.itemsChanged(pid, edited);
+        return saved;
+      },
+    });
+    begin();
+    const request = holder.checkNow(state, session, "p1", "s1");
+    if (edited === "s1") {
+      await expect(request).rejects.toMatchObject({ code: "CHECK_HELD", reason: "busy" });
+      expect(writes).toEqual([]);
+    } else {
+      await expect(request).resolves.toEqual({ runId: "run-1" });
+      expect(attempts()).toHaveLength(1);
+    }
+  });
+
   it("simultaneous Check now requests for different schedules of one project claim one start", async () => {
     schedules.set("p1", [sch("s1"), sch("s2")]);
     let release!: () => void;

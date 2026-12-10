@@ -583,6 +583,22 @@ describe("the registration of a check after preflight", () => {
     expect(svc.state.profileChecks.memory().going).toBe(0);
   });
 
+  it.each(["pause", "remove"] as const)("Check now keeps its claim when a different schedule in this project receives %s", async (change) => {
+    const { pid, sch, base, action, reached, release } = await setup();
+    const other = await schedule(pid, HANDLES[1]);
+    const pending = action("check-now");
+    await reached;
+    const changed = await call({ method: "POST", url: `${base}/${other.id}/${change}` });
+    const claimed = svc.state.profileChecks.running(pid, sch.id);
+    release(true);
+    const checked = await pending;
+    expect(changed.status).toBe(200);
+    expect(checked.status, checked.body).toBe(200);
+    expect(claimed).toBe(true);
+    expect(starts).toEqual([{ projectId: pid, url: sch.url, startedBy: "schedule" }]);
+    await afterEnds(1);
+  });
+
   it("Check now continues after another project's schedule changes during preflight", async () => {
     const { action, reached, release } = await setup();
     const other = await project({ name: "Other project" });

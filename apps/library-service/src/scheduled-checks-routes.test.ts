@@ -101,7 +101,7 @@ it("set, pause, resume and remove use the governed changes and return the curren
   expect(now).toHaveBeenCalledWith(svc.state, session(), id, check.id);
   expect((await action("remove")).json()).toEqual({ removed: true });
   expect((await call("GET", url)).json().checks).toEqual([]);
-  expect(changed).toHaveBeenCalledTimes(4);
+  expect(changed.mock.calls).toEqual(Array(4).fill([id, check.id]));
   expect((await audit(id)).filter((e) => e.entity?.type === "schedule").map((e) => e.details?.op)).toEqual(["schedule.set", "schedule.pause", "schedule.resume", "schedule.remove"]);
 });
 

@@ -179,8 +179,8 @@ function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; remove
 
 export class ProfileChecks {
   private core: DueCore<CheckItem> | undefined;
-  /** Edits since this library opened. A check in preflight for that project must let a completed edit take effect. */
-  private readonly edits = new Map<string, number>();
+  /** Each schedule has its own revision. A lock forgets the whole project. */
+  private readonly edits = new Map<string, Map<string, number>>();
   /**
    * The checks going (scheduled or "Check now"), in any project, whichever core started them: while one is going a pass
    * starts nothing (one unattended start at a time); "Check now" is held only by its own project's (Ruling R837 (7)).
@@ -201,6 +201,7 @@ export class ProfileChecks {
    * than 2 minutes from now. Read-write libraries only. Beside the Zotero scheduler's start (state.ts).
    */
   startScheduler(state: ServiceState, s: Session): void {
+    this.edits.clear();
     this.stateOf = state;
     if (s.lib.mode !== "read-write") return;
     const old = this.core;
@@ -238,9 +239,14 @@ export class ProfileChecks {
   }
 
   /** A schedule was set, paused, resumed or removed while a pass might be checking its holds. */
-  itemsChanged(projectId: string): void {
-    this.edits.set(projectId, (this.edits.get(projectId) ?? 0) + 1);
-    for (const g of this.going) if (g.projectId === projectId && g.preflight) g.forget();
+  itemsChanged(projectId: string, scheduleId: string): void {
+    let schedules = this.edits.get(projectId);
+    if (!schedules) {
+      schedules = new Map();
+      this.edits.set(projectId, schedules);
+    }
+    schedules.set(scheduleId, (schedules.get(scheduleId) ?? 0) + 1);
+    for (const g of this.going) if (g.projectId === projectId && g.scheduleId === scheduleId && g.preflight) g.forget();
     this.core?.itemsChanged();
   }
 
@@ -287,14 +293,14 @@ export class ProfileChecks {
     return false;
   }
 
-  private startGuard(state: ServiceState, s: Session, projectId: string, access = scheduleAccess(state, s, projectId)): () => ApiError | undefined {
+  private startGuard(state: ServiceState, s: Session, projectId: string, scheduleId: string, access = scheduleAccess(state, s, projectId)): () => ApiError | undefined {
     const core = this.core;
-    const edits = this.edits.get(projectId);
+    const revision = this.edits.get(projectId)?.get(scheduleId);
     return () => {
       const denied = access();
       if (denied) return denied;
       if (s.lib.mode !== "read-write" || state.startsHeld || state.shuttingDown || this.core !== core) return checkHeld("read-only");
-      if (edits !== this.edits.get(projectId) || state.downloads.heldIn(projectId)) return checkHeld("busy");
+      if (revision !== this.edits.get(projectId)?.get(scheduleId) || state.downloads.heldIn(projectId)) return checkHeld("busy");
       return undefined;
     };
   }
@@ -309,7 +315,7 @@ export class ProfileChecks {
     const denied = access();
     if (denied) throw denied;
     const core = this.core;
-    const guard = this.startGuard(state, s, projectId, access);
+    const guard = this.startGuard(state, s, projectId, scheduleId, access);
     const sch = (await this.deps.listSchedules(s.repo, projectId)).find((x) => x.id === scheduleId);
     if (!sch) throw new NotFoundError("Scheduled check", scheduleId);
     const hold = await this.hold(state, s, projectId);
@@ -383,7 +389,7 @@ export class ProfileChecks {
   /** A due check, in a pass: settles when it has ended (or was held, refused, failed, or its project locked). */
   private async runDue(state: ServiceState, s: Session, core: DueCore<CheckItem>, item: CheckItem): Promise<DueRunEnd> {
     if (this.core !== core || state.session !== s || this.lockedNow(s, item.group)) return { attempted: false };
-    const started = await this.begin(state, s, item.group, item.sch, "scheduled", this.startGuard(state, s, item.group));
+    const started = await this.begin(state, s, item.group, item.sch, "scheduled", this.startGuard(state, s, item.group, item.sch.id));
     if ("held" in started) return { attempted: false };
     if ("refused" in started) return { attempted: true };
     return started.ended;
