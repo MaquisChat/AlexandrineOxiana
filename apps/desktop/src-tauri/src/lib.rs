@@ -19,6 +19,7 @@
 
 pub mod closing;
 pub mod connection;
+mod download_location;
 pub mod grant;
 pub mod helper_env;
 pub mod library_window;
@@ -68,6 +69,7 @@ struct Shell {
     failed: AtomicBool,
     /// The watched-folder chooser: one at a time.
     picker: grant::Picker,
+    downloads: Mutex<Option<download_location::Locations>>,
     /// The sign-in window (Task F16): its ticket, its fetch, its store.
     library: Arc<library_window::Library>,
 }
@@ -146,6 +148,7 @@ fn launch(app: AppHandle, shell: Arc<Shell>, main_thread: std::thread::ThreadId)
     for d in [&config_dir, &tools_dir, &models_dir] {
         let _ = std::fs::create_dir_all(d);
     }
+    *shell.downloads.lock().unwrap_or_else(|p| p.into_inner()) = Some(download_location::Locations::open(data.clone()));
     // The sign-in window (Task F16): its inbox emptied and its store emptied unless kept, before
     // anything else runs (this also catches a forced quit, a crash or a power loss).
     shell.library.configure(library_window::Config {
@@ -272,6 +275,27 @@ async fn pick_watch_folder(app: AppHandle, window: tauri::WebviewWindow, title: 
     .await
     .ok()??;
     Some(picked.to_json())
+}
+
+#[tauri::command]
+async fn get_download_location(app: AppHandle, window: tauri::WebviewWindow) -> download_location::Reply {
+    if window.label() != "main" { return Err("DOWNLOAD_LOCATION_DENIED"); }
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = shell.downloads.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().ok_or("DOWNLOAD_LOCATION_SETTINGS")?.status()
+    }).await.map_err(|_| "DOWNLOAD_LOCATION_SETTINGS")?
+}
+
+#[tauri::command]
+async fn set_download_location(app: AppHandle, window: tauri::WebviewWindow, folder: serde_json::Value) -> download_location::Reply {
+    if window.label() != "main" { return Err("DOWNLOAD_LOCATION_DENIED"); }
+    if !folder.is_string() && !folder.is_null() { return Err("INVALID_DOWNLOAD_FOLDER"); }
+    let shell = app.state::<Arc<Shell>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = shell.downloads.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_mut().ok_or("DOWNLOAD_LOCATION_SETTINGS")?.select(folder.as_str())
+    }).await.map_err(|_| "DOWNLOAD_LOCATION_SETTINGS")?
 }
 
 /// The sign-in window's controller with the app as its host.
@@ -416,6 +440,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(move |app, _argv, _cwd| focus_main(app, &instance_shell)))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            get_download_location,
+            set_download_location,
             pick_watch_folder,
             open_library_window,
             library_window_take_pdf,

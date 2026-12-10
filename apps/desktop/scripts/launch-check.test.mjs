@@ -127,15 +127,16 @@ describe("what the page may ask of the shell (capabilities/main-window.json; Tas
     assert.equal(EXPECTED_IPC["watch.pick"], "allowed");
     assert.deepEqual(
       Object.keys(EXPECTED_IPC).filter((k) => !LIBRARY_SIX.includes(k)).sort(),
-      ["app.version", "dialog.message", "dialog.save", "event.emit", "event.listen", "fs.readFile", "path.resolveDirectory", "watch.pick", "webview.print", "window.close"],
+      ["app.version", "dialog.message", "dialog.save", "downloads.get", "downloads.set", "event.emit", "event.listen", "fs.readFile", "path.resolveDirectory", "watch.pick", "webview.print", "window.close"],
     );
     // The probe does not call it (it would open the chooser); the capability file is read instead.
     assert.equal(NOT_PROBED_IPC["watch.pick"], "allow-pick-watch-folder");
     const { files, capability, conf } = read();
     assert.deepEqual(capabilityProblems({ files, capability, conf }), []);
     assert.deepEqual(capability.permissions.slice(0, 4), ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open", "allow-pick-watch-folder"]);
+    assert.deepEqual(capability.permissions.slice(4, 6), ["allow-get-download-location", "allow-set-download-location"]);
     // Task F16: the library sign-in window's six commands, and nothing else.
-    assert.deepEqual(capability.permissions.slice(4), ["allow-open-library-window", "allow-library-window-take-pdf", "allow-close-library-window", "allow-sign-out-of-library", "allow-set-stay-signed-in", "allow-open-in-browser"]);
+    assert.deepEqual(capability.permissions.slice(6), ["allow-open-library-window", "allow-library-window-take-pdf", "allow-close-library-window", "allow-sign-out-of-library", "allow-set-stay-signed-in", "allow-open-in-browser"]);
 
     const probed = Object.fromEntries(Object.entries(EXPECTED_IPC).filter(([k]) => !(k in NOT_PROBED_IPC)));
     assert.deepEqual(probeProblems({ ...GOOD, ipc: probed }, { media: true }), []);
@@ -186,6 +187,8 @@ describe("the main window gains exactly six permissions (Task F19)", () => {
     for (const k of LIBRARY_SIX) assert.equal(EXPECTED_IPC[k], "allowed", k);
     assert.deepEqual(NOT_PROBED_IPC, {
       "watch.pick": "allow-pick-watch-folder",
+      "downloads.get": "allow-get-download-location",
+      "downloads.set": "allow-set-download-location",
       "library.open": "allow-open-library-window",
       "library.take": "allow-library-window-take-pdf",
       "library.close": "allow-close-library-window",
@@ -221,6 +224,8 @@ describe("the library window may call nothing (Task F19, R343 b)", () => {
       "dialog.message",
       "dialog.open",
       "dialog.save",
+      "downloads.get",
+      "downloads.set",
       "event.emit",
       "event.emitTo",
       "event.listen",

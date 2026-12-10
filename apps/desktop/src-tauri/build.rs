@@ -4,6 +4,8 @@ fn main() {
     // them here makes Tauri generate one `allow-<command>` permission for each and refuse the command
     // to any window not granted it (the sign-in window, `library`, is granted none).
     let attributes = tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+        "get_download_location",
+        "set_download_location",
         "pick_watch_folder",
         "open_library_window",
         "library_window_take_pdf",

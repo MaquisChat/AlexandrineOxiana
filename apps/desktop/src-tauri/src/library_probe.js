@@ -101,6 +101,8 @@
     await try_("library.signOut", "sign_out_of_library", {});
     await try_("library.stay", "set_stay_signed_in", { on: false });
     await try_("browser.open", "open_in_browser", { url: NOWHERE });
+    await try_("downloads.get", "get_download_location", {});
+    await try_("downloads.set", "set_download_location", { folder: false });
     // The watched-folder chooser.
     await try_("watch.pick", "pick_watch_folder", { title: "x" });
     // The event system: hear the main window's events, or send it one as if from the shell.
