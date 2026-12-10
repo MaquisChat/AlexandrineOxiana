@@ -18,12 +18,14 @@ def _snapshot(model: str) -> tuple[str, str, tuple[ArtifactPin, ...]]:
     if pin is None:
         raise ReceiptError("Invalid trusted artifact pin.")
     revision, files = pin
-    pins = tuple(ArtifactPin(name, size, sha256) for name, sha256, size in files)
-    return f"model-{model}-{revision}", revision, pins
+    # The component owns every generation across revisions. The pin names bind
+    # the active artifacts to the exact revision, even if its bytes did not change.
+    pins = tuple(ArtifactPin(f"{revision}-{name}", size, sha256) for name, sha256, size in files)
+    return f"model-{model}", revision, pins
 
 
 class ModelReceipts:
-    """Read and write revision-specific receipts under trusted local app settings."""
+    """Read and write per-model receipts under trusted local app settings."""
 
     def __init__(self, directory: Path) -> None:
         self._receipts = ToolReceipts(directory, role="models")
@@ -31,11 +33,12 @@ class ModelReceipts:
     def install(self, model: str, store: ArtifactStore, inputs: Mapping[str, BinaryIO], *,
                 check_cancelled: Callable[[], None] | None = None) -> None:
         """Publish only after all built-in pinned files have been stored and verified."""
-        component, _, pins = _snapshot(model)
+        component, revision, pins = _snapshot(model)
+        by_name = {pin.name.removeprefix(f"{revision}-"): pin for pin in pins}
         inputs = dict(inputs)
-        if inputs.keys() != {pin.name for pin in pins}:
+        if inputs.keys() != by_name.keys():
             raise ReceiptError("Tool receipt does not match the expected pins.")
-        self._receipts.install(component, store, {pin: inputs[pin.name] for pin in pins}, check_cancelled=check_cancelled)
+        self._receipts.install(component, store, {pin: inputs[name] for name, pin in by_name.items()}, check_cancelled=check_cancelled)
 
     def remove(self, model: str, store: ArtifactStore, check_cancelled: Callable[[], None]) -> bool:
         component, _, _ = _snapshot(model)
@@ -47,4 +50,5 @@ class ModelReceipts:
 
         component, revision, pins = _snapshot(model)
         binding, generations = self._receipts.pinned_generations(component, store, expected_pins=pins)
-        return ModelReceipt(binding, revision, MappingProxyType(generations))
+        files = {name.removeprefix(f"{revision}-"): generation for name, generation in generations.items()}
+        return ModelReceipt(binding, revision, MappingProxyType(files))
