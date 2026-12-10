@@ -91,6 +91,10 @@ export function macosTarget(arch) {
 export function stageResources({ nodeExe, serviceDir, workerBundle, stageDir }) {
   if (!existsSync(join(serviceDir, "service.mjs"))) throw new Error(`the service folder ${serviceDir} has no service.mjs; build it first`);
   if (!existsSync(join(workerBundle, "ao-worker"))) throw new Error(`there is no packaged worker at ${workerBundle} (build-sidecars.mjs)`);
+  const launcher = lstatSync(join(serviceDir, "ao-job-launcher"), { throwIfNoEntry: false });
+  if (!launcher?.isFile() || !(launcher.mode & 0o100)) {
+    throw new Error(`the service folder ${serviceDir} needs an executable ao-job-launcher; build it first`);
+  }
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(join(stageDir, "node"), { recursive: true });
   copyFileSync(nodeExe, join(stageDir, RESOURCE_LAYOUT.node));

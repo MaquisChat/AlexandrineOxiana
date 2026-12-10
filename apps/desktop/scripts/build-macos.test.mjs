@@ -200,6 +200,30 @@ describe("the resource layout", () => {
     assert.equal(readlinkSync(link), "pkg/.dylibs/libz.dylib");
   });
 
+  for (const kind of ["missing", "non-executable", "symlink", "directory"]) {
+    it(`preserves the previous stage when ao-job-launcher is ${kind}`, () => {
+      const src = mkdtempSync(join(root, "launcher-"));
+      const nodeExe = join(src, "node");
+      const serviceDir = join(src, "service");
+      const workerBundle = join(src, "worker");
+      const stageDir = join(src, "stage");
+      for (const dir of [serviceDir, workerBundle, stageDir]) mkdirSync(dir);
+      writeFileSync(nodeExe, "node", { mode: 0o755 });
+      writeFileSync(join(serviceDir, "service.mjs"), "//");
+      writeFileSync(join(workerBundle, "ao-worker"), "worker", { mode: 0o755 });
+      const sentinel = join(stageDir, "sentinel");
+      writeFileSync(sentinel, "previous stage");
+
+      const launcher = join(serviceDir, "ao-job-launcher");
+      if (kind === "non-executable") writeFileSync(launcher, "launcher", { mode: 0o644 });
+      if (kind === "symlink") symlinkSync(nodeExe, launcher);
+      if (kind === "directory") mkdirSync(launcher);
+
+      assert.throws(() => stageResources({ nodeExe, serviceDir, workerBundle, stageDir }), /ao-job-launcher/);
+      assert.equal(readFileSync(sentinel, "utf8"), "previous stage");
+    });
+  }
+
   it("refuses to stage without the service's entry point or the worker's program", () => {
     const src = mkdtempSync(join(root, "missing-"));
     writeFileSync(join(src, "node"), "n");
