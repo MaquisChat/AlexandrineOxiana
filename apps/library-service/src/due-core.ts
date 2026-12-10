@@ -92,7 +92,9 @@ export class DueCore<I extends DueItem> {
   private readonly future = new Map<string, { group: string; at: number; seen: Mark }>();
   /** Items held or not attempted in the pass in flight: not looked at again before the next tick. */
   private readonly tried = new Map<string, string>();
-  /** Counts the forgets, so that a pass that read items before one reads them again. */
+  /** Changes invalidate a selection without resetting attempts or the timer. */
+  private revision = 0;
+  /** A run held across a lock must not put its group back into memory. */
   private forgets = 0;
   /** R276 e: a pass could not read the items and said so; said again only after a pass that succeeded. */
   private failing = false;
@@ -137,9 +139,14 @@ export class DueCore<I extends DueItem> {
     this.groups.set(group, this.mark());
   }
 
+  itemsChanged(): void {
+    this.revision++;
+  }
+
   /** A lock: every mark of the group goes. */
   forget(group: string): void {
     this.forgets++;
+    this.itemsChanged();
     this.groups.delete(group);
     for (const m of [this.started, this.future] as Map<string, { group: string }>[]) {
       for (const [k, v] of m) if (v.group === group) m.delete(k);
@@ -207,14 +214,15 @@ export class DueCore<I extends DueItem> {
     try {
       for (;;) {
         const forgets = this.forgets;
+        const revision = this.revision;
         // The choice is made in a frame of its own, so that while the run goes on the pass holds the picked item only:
         // nothing else `items()` answered (a forgotten group's items among them) stays reachable from here (R30, R50).
-        const choice = await this.choose(forgets, told);
+        const choice = await this.choose(revision, told);
         if (choice === "stopped") {
           stoppedIt = true;
           return false;
         }
-        if (choice === "again") continue;
+        if (choice === "again" || revision !== this.revision) continue;
         if (choice === "none") return true;
         const picked = choice.picked;
         const end = await this.runOne(picked);
@@ -235,13 +243,13 @@ export class DueCore<I extends DueItem> {
   }
 
   /** Reads the items and picks the first due one that may start; nothing it read outlives it but the picked item. */
-  private async choose(forgets: number, told: { obstacleFailed: boolean }): Promise<{ picked: I } | "none" | "again" | "stopped"> {
+  private async choose(revision: number, told: { obstacleFailed: boolean }): Promise<{ picked: I } | "none" | "again" | "stopped"> {
     const answer = await this.orStop(this.o.items());
     if (!answer || this.stopped) return "stopped";
     const read = answer.value;
     if (!read) throw new Error("no items");
-    // A lock came while the items were read: read them again.
-    if (forgets !== this.forgets) return "again";
+    // A change or lock came while the items were read: read them again.
+    if (revision !== this.revision) return "again";
     const now = this.mark();
     const due = read
       .filter((i) => !this.tried.has(i.key))
@@ -260,7 +268,7 @@ export class DueCore<I extends DueItem> {
         ob = { kind: "held", why: "unknown" };
       }
       if (this.stopped) return "stopped";
-      if (forgets !== this.forgets) return "again";
+      if (revision !== this.revision) return "again";
       if (ob) {
         this.tried.set(i.key, i.group);
         continue;

@@ -87,8 +87,11 @@ interface SchedulesFile {
 const relOf = (core: RepoCore, st: ProjectState) => `${st.rel}/${core.encrypted(st) ? "schedules.json.enc" : "schedules.json"}`;
 
 /** A file that is not a schedules file: a fixed text, never the parser's (which can quote the file's content). */
-function unreadable(): Error {
-  return new Error("The scheduled checks of this project could not be read");
+export class SchedulesUnreadableError extends Error {
+  override name = "SchedulesUnreadableError";
+  constructor() {
+    super("The scheduled checks of this project could not be read");
+  }
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -98,26 +101,26 @@ function readBody(text: string): ProfileSchedule[] {
   try {
     body = JSON.parse(text);
   } catch {
-    throw unreadable();
+    throw new SchedulesUnreadableError();
   }
-  if (!isObj(body)) throw unreadable();
+  if (!isObj(body)) throw new SchedulesUnreadableError();
   const v = body.formatVersion;
   if (typeof v === "number" && Number.isInteger(v) && v > FORMAT_VERSION) throw new SchedulesNewerError();
-  if (v !== FORMAT_VERSION || !Array.isArray(body.schedules)) throw unreadable();
+  if (v !== FORMAT_VERSION || !Array.isArray(body.schedules)) throw new SchedulesUnreadableError();
   const ids = new Set<string>();
   const urls = new Set<string>();
   for (const s of body.schedules as unknown[]) {
-    if (!isObj(s) || typeof s.id !== "string" || typeof s.url !== "string" || !PLATFORMS.has(s.platform as string)) throw unreadable();
-    if (!(PROFILE_CHECK_EVERY as readonly unknown[]).includes(s.every) || typeof s.paused !== "boolean" || !isObj(s.options)) throw unreadable();
-    if (ids.has(s.id) || urls.has(s.url)) throw unreadable();
+    if (!isObj(s) || typeof s.id !== "string" || typeof s.url !== "string" || !PLATFORMS.has(s.platform as string)) throw new SchedulesUnreadableError();
+    if (!(PROFILE_CHECK_EVERY as readonly unknown[]).includes(s.every) || typeof s.paused !== "boolean" || !isObj(s.options)) throw new SchedulesUnreadableError();
+    if (ids.has(s.id) || urls.has(s.url)) throw new SchedulesUnreadableError();
     ids.add(s.id);
     urls.add(s.url);
-    if (!isInstant(s.setAt) || (s.resumedAt !== undefined && !isInstant(s.resumedAt))) throw unreadable();
-    if ((s.title !== undefined && typeof s.title !== "string") || (s.legalBasis !== undefined && typeof s.legalBasis !== "string")) throw unreadable();
+    if (!isInstant(s.setAt) || (s.resumedAt !== undefined && !isInstant(s.resumedAt))) throw new SchedulesUnreadableError();
+    if ((s.title !== undefined && typeof s.title !== "string") || (s.legalBasis !== undefined && typeof s.legalBasis !== "string")) throw new SchedulesUnreadableError();
     // The options, the last attempt and the last outcome: exactly what the changes below can write, nothing more.
-    if (!writtenAs(s.options, scheduledOptions)) throw unreadable();
-    if (s.lastAttempt !== undefined && !writtenAs(s.lastAttempt, attemptOf)) throw unreadable();
-    if (s.lastOutcome !== undefined && !writtenAs(s.lastOutcome, outcomeOf)) throw unreadable();
+    if (!writtenAs(s.options, scheduledOptions)) throw new SchedulesUnreadableError();
+    if (s.lastAttempt !== undefined && !writtenAs(s.lastAttempt, attemptOf)) throw new SchedulesUnreadableError();
+    if (s.lastOutcome !== undefined && !writtenAs(s.lastOutcome, outcomeOf)) throw new SchedulesUnreadableError();
   }
   return body.schedules as ProfileSchedule[];
 }
@@ -164,7 +167,7 @@ export function pausedSchedulesText(text: string): string | null {
 /** Reads the list (as `loadPseudonyms` reads): a locked encrypted project is refused before anything is read. */
 async function readList(core: RepoCore, st: ProjectState): Promise<ProfileSchedule[]> {
   core.assertUnlocked(st);
-  const raw = await readMaybe(core.abs(relOf(core, st)));
+  const raw = await readMaybe(core.abs(relOf(core, st))).catch(() => { throw new SchedulesUnreadableError(); });
   if (!raw) return [];
   if (!core.encrypted(st)) return readBody(raw.toString("utf8"));
   const { key, keyId } = core.key(st);
@@ -172,7 +175,7 @@ async function readList(core: RepoCore, st: ProjectState): Promise<ProfileSchedu
   try {
     plain = await decryptBytes((id) => (id === keyId ? key : undefined), raw);
   } catch {
-    throw unreadable();
+    throw new SchedulesUnreadableError();
   }
   return readBody(plain.toString("utf8"));
 }
@@ -212,7 +215,7 @@ function flag(v: unknown, what: string): true | undefined {
  * The options a check repeats, as given, keeping only the declared ones. `until` and `maxItems` are refused: a check
  * always reads the whole profile, and they are never stored.
  */
-function scheduledOptions(o: unknown): ScheduledCaptureOptions {
+export function scheduledOptions(o: unknown): ScheduledCaptureOptions {
   if (!isObj(o)) throw new TypeError("options must be an object");
   if (o.until !== undefined || o.maxItems !== undefined) throw new TypeError("A scheduled check reads the whole profile: until and maxItems are never kept");
   const out: ScheduledCaptureOptions = {};

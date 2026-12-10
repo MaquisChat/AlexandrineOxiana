@@ -186,6 +186,7 @@ export type { CaptureQueueRegistryOptions } from "./capture/queues.js";
 export { DOWNLOAD_GAP_MS, createDownloadRuns } from "./capture/download-run.js";
 export type { DownloadRuns, DownloadRunsDeps, RunControl, RunOptions } from "./capture/download-run.js";
 export { diskName, freeBytes } from "./capture/disk.js";
+export { profileCandidates } from "./capture/profile-candidates.js";
 export { estimateCapture } from "./capture/estimate.js";
 
 export * from "./extract/index.js";

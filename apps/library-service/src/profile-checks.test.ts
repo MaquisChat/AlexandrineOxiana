@@ -12,7 +12,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NotFoundError, PolicyDeniedError, SchedulesNewerError, WorkerUnavailableError, plainReason, type ProfileSchedule, type Repo } from "@ao/library";
-import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
+import { CAPTURE_RUNNING, CAPTURE_STOPPING, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type DownloadRunState, type DownloadRunSummary, type ScheduledCheckOutcome } from "@ao/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunEnd } from "./downloads.js";
 import { ApiError } from "./errors.js";
@@ -84,6 +84,7 @@ const repo = {
   listProjects: () => projects.map((id) => ({ id })),
   isUnlocked: (id: string) => !locked.has(id),
   lockPending: () => false,
+  lockAsksOf: () => 0,
   getProject: () => ({ automation: { transcribeNewMedia: transcribeSwitch } }),
 };
 
@@ -133,6 +134,7 @@ const deps: ProfileCheckDeps = {
       const err = doorError;
       throw err;
     }
+    how?.beforeStart?.();
     return { runId } as DownloadRunSummary;
   },
 };
@@ -691,10 +693,57 @@ describe("locks, memory and settling", () => {
       on();
       const err = await holder.checkNow(state, session, "p1", "s1").catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ApiError);
-      expect(err).toMatchObject({ status: 409, code: "CHECK_HELD", reason: hold });
+      expect(err).toMatchObject({ status: 409, code: "CHECK_HELD", reason: hold, message: SCHEDULED_CHECK_TEXT.held[hold] });
     }
     expect(doorCalls).toEqual([]);
     expect(writes).toEqual([]);
+  });
+
+  it.each(["s1", "s2"])("Check now for s1 observes which schedule changed during its read (%s)", async (edited) => {
+    schedules.set("p1", [sch("s1"), sch("s2")]);
+    holder = new ProfileChecks({
+      ...deps,
+      listSchedules: async (r, pid) => {
+        const saved = await deps.listSchedules(r, pid);
+        holder.itemsChanged(pid, edited);
+        return saved;
+      },
+    });
+    begin();
+    const request = holder.checkNow(state, session, "p1", "s1");
+    if (edited === "s1") {
+      await expect(request).rejects.toMatchObject({ code: "CHECK_HELD", reason: "busy" });
+      expect(writes).toEqual([]);
+    } else {
+      await expect(request).resolves.toEqual({ runId: "run-1" });
+      expect(attempts()).toHaveLength(1);
+    }
+  });
+
+  it("simultaneous Check now requests for different schedules of one project claim one start", async () => {
+    schedules.set("p1", [sch("s1"), sch("s2")]);
+    let release!: () => void;
+    const both = new Promise<void>((r) => (release = r));
+    let reads = 0;
+    holder = new ProfileChecks({
+      ...deps,
+      projectPolicy: async (r, pid) => {
+        if (++reads === 2) release();
+        await both;
+        return deps.projectPolicy(r, pid);
+      },
+    });
+    begin();
+    const one = holder.checkNow(state, session, "p1", "s1");
+    const two = holder.checkNow(state, session, "p1", "s2");
+    const answers = await Promise.allSettled([one, two]);
+    expect(answers.filter((a) => a.status === "fulfilled")).toHaveLength(1);
+    expect(answers.filter((a) => a.status === "rejected")).toMatchObject([{ reason: { code: "CHECK_HELD", reason: "busy" } }]);
+    expect(doorCalls).toHaveLength(1);
+    expect(attempts()).toHaveLength(1);
+    doorCalls[0]!.end();
+    await advance(0);
+    expect(holder.memory().going).toBe(0);
   });
 
   it("checkNow starts the check with trigger now, counts for the core, and refuses a second while it runs", async () => {

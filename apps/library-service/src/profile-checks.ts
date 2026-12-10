@@ -37,6 +37,7 @@
  */
 import {
   CaptureCancelledError,
+  LibraryClosedError,
   NotFoundError,
   PolicyDeniedError,
   ProjectLockedError,
@@ -49,26 +50,14 @@ import {
   type ProfileSchedule,
   type RunOptions,
 } from "@ao/library";
-import { CAPTURE_RUNNING, CAPTURE_STOPPING, PROFILE_CHECK_INTERVAL_MS, RUN_ALREADY_RUNNING, type DownloadRunState, type ScheduledCheckOutcome } from "@ao/shared";
+import { CAPTURE_RUNNING, CAPTURE_STOPPING, PROFILE_CHECK_INTERVAL_MS, RUN_ALREADY_RUNNING, SCHEDULED_CHECK_TEXT, type CheckHold, type DownloadRunState, type ScheduledCheckOutcome } from "@ao/shared";
 import type { RunEnd } from "./downloads.js";
 import { CHECK_FIRST_RUN_MS, CHECK_STEADY_FLOOR_MS, DueCore, type DueItem, type DueObstacle, type DueRunEnd } from "./due-core.js";
-import { ApiError, kindNote } from "./errors.js";
+import { ApiError, kindNote, toApiError } from "./errors.js";
 import { requireUnlocked, startProfileRun } from "./routes/capture.js";
 import type { ServiceState, Session } from "./state.js";
 
-/** Why a check waits (nothing is written): the library cannot be changed, a run waits for Resume, another run goes, the rules. */
-export type CheckHold = "read-only" | "run-waiting" | "busy" | "rules-unreadable";
-
-/**
- * The words of each hold, as "New sentences" S26, S24, S25 and S42 of the plan give them (Check now's 409 CHECK_HELD
- * carries them until the list's own texts, Task 4, replace this map).
- */
-const CHECK_HELD_TEXT: Record<CheckHold, string> = {
-  "read-only": "Waiting: the library cannot be changed right now.",
-  "run-waiting": "Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on.",
-  busy: "Waiting for another download of this project to finish.",
-  "rules-unreadable": "Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on.",
-};
+export type { CheckHold } from "@ao/shared";
 
 /** A run in one of these states waits for the researcher ("Resume downloads", or a stop): the project's checks wait too. */
 const RUN_WAITING: ReadonlySet<DownloadRunState> = new Set(["interrupted", "paused", "paused-rate-limited", "paused-disk", "paused-tool"]);
@@ -102,6 +91,7 @@ interface CheckItem extends DueItem {
 interface Going {
   projectId: string;
   scheduleId: string;
+  preflight: boolean;
   runId: string | undefined;
   /** Settles the check's wait at once (a lock): nothing more of it is recorded. */
   forget(): void;
@@ -159,6 +149,18 @@ function verdictOf(err: unknown): DoorVerdict {
   return { held: false, outcome: { kind: "failed", code: "CAPTURE_FAILED" } };
 }
 
+const checkHeld = (why: CheckHold) => new ApiError(409, "CHECK_HELD", SCHEDULED_CHECK_TEXT.held[why], why);
+
+/** A request stays in the same session and unlock, even if a later unlock restores access. */
+export function scheduleAccess(state: ServiceState, s: Session, projectId: string): () => ApiError | undefined {
+  const locks = s.repo.lockAsksOf(projectId);
+  return () => {
+    if (state.session !== s || s.closing.signal.aborted) return toApiError(new LibraryClosedError());
+    if (!s.repo.isUnlocked(projectId) || s.repo.lockPending(projectId) || s.repo.lockAsksOf(projectId) !== locks) return toApiError(new ProjectLockedError(projectId));
+    return undefined;
+  };
+}
+
 /** The outcome of a run that ended (not cut), from what the runner told. */
 function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; removed: number; back: number; edited: number; notSaved: number } | { kind: "paused" | "stopped" } | { kind: "refused"; reason: string } | { kind: "failed"; code: string } {
   const st = end.state;
@@ -177,6 +179,8 @@ function outcomeOfEnd(end: RunEnd): { kind: "completed"; created: number; remove
 
 export class ProfileChecks {
   private core: DueCore<CheckItem> | undefined;
+  /** Each schedule has its own revision. A lock forgets the whole project. */
+  private readonly edits = new Map<string, Map<string, number>>();
   /**
    * The checks going (scheduled or "Check now"), in any project, whichever core started them: while one is going a pass
    * starts nothing (one unattended start at a time); "Check now" is held only by its own project's (Ruling R837 (7)).
@@ -197,6 +201,7 @@ export class ProfileChecks {
    * than 2 minutes from now. Read-write libraries only. Beside the Zotero scheduler's start (state.ts).
    */
   startScheduler(state: ServiceState, s: Session): void {
+    this.edits.clear();
     this.stateOf = state;
     if (s.lib.mode !== "read-write") return;
     const old = this.core;
@@ -220,14 +225,29 @@ export class ProfileChecks {
   async stopScheduler(): Promise<void> {
     const core = this.core;
     this.core = undefined;
+    this.edits.clear();
+    for (const g of this.going) if (g.preflight) g.forget();
     await core?.stop();
   }
 
   /** A lock: nothing of the project stays here or in the core; its check's wait settles now and records nothing more. */
   forgetProject(projectId: string): void {
     this.core?.forget(projectId);
+    this.edits.delete(projectId);
     this.unreadable.delete(projectId);
     for (const g of [...this.going]) if (g.projectId === projectId) g.forget();
+  }
+
+  /** A schedule was set, paused, resumed or removed while a pass might be checking its holds. */
+  itemsChanged(projectId: string, scheduleId: string): void {
+    let schedules = this.edits.get(projectId);
+    if (!schedules) {
+      schedules = new Map();
+      this.edits.set(projectId, schedules);
+    }
+    schedules.set(scheduleId, (schedules.get(scheduleId) ?? 0) + 1);
+    for (const g of this.going) if (g.projectId === projectId && g.scheduleId === scheduleId && g.preflight) g.forget();
+    this.core?.itemsChanged();
   }
 
   /** An unlock: the project's first check no sooner than 2 minutes from now. */
@@ -273,20 +293,36 @@ export class ProfileChecks {
     return false;
   }
 
+  private startGuard(state: ServiceState, s: Session, projectId: string, scheduleId: string, access = scheduleAccess(state, s, projectId)): () => ApiError | undefined {
+    const core = this.core;
+    const revision = this.edits.get(projectId)?.get(scheduleId);
+    return () => {
+      const denied = access();
+      if (denied) return denied;
+      if (s.lib.mode !== "read-write" || state.startsHeld || state.shuttingDown || this.core !== core) return checkHeld("read-only");
+      if (revision !== this.edits.get(projectId)?.get(scheduleId) || state.downloads.heldIn(projectId)) return checkHeld("busy");
+      return undefined;
+    };
+  }
+
   /**
    * "Check now": the same steps outside a pass, with trigger "now"; counted for the core's own count once attempted.
    * A locked project answers 423 before anything; a hold answers 409 CHECK_HELD with the hold as its reason, and
    * nothing is written; a refusal or failure at the door is recorded and then answered as the door answered it.
    */
   async checkNow(state: ServiceState, s: Session, projectId: string, scheduleId: string): Promise<{ runId: string }> {
-    requireUnlocked(s, projectId);
+    const access = scheduleAccess(state, s, projectId);
+    const denied = access();
+    if (denied) throw denied;
+    const core = this.core;
+    const guard = this.startGuard(state, s, projectId, scheduleId, access);
     const sch = (await this.deps.listSchedules(s.repo, projectId)).find((x) => x.id === scheduleId);
     if (!sch) throw new NotFoundError("Scheduled check", scheduleId);
     const hold = await this.hold(state, s, projectId);
-    if (hold) throw new ApiError(409, "CHECK_HELD", CHECK_HELD_TEXT[hold], hold);
-    const started = await this.begin(state, s, projectId, sch, "now");
-    if ("held" in started) throw started.held instanceof ApiError && started.held.status === 423 ? started.held : new ApiError(409, "CHECK_HELD", CHECK_HELD_TEXT.busy, "busy");
-    if (!this.lockedNow(s, projectId)) this.core?.noteAttempt(itemOf(projectId, sch));
+    if (hold) throw checkHeld(hold);
+    const started = await this.begin(state, s, projectId, sch, "now", guard);
+    if ("held" in started) throw started.held;
+    if (core === this.core && !access()) core?.noteAttempt(itemOf(projectId, sch));
     if ("refused" in started) throw started.refused;
     void started.ended;
     return { runId: started.runId };
@@ -353,7 +389,7 @@ export class ProfileChecks {
   /** A due check, in a pass: settles when it has ended (or was held, refused, failed, or its project locked). */
   private async runDue(state: ServiceState, s: Session, core: DueCore<CheckItem>, item: CheckItem): Promise<DueRunEnd> {
     if (this.core !== core || state.session !== s || this.lockedNow(s, item.group)) return { attempted: false };
-    const started = await this.begin(state, s, item.group, item.sch, "scheduled");
+    const started = await this.begin(state, s, item.group, item.sch, "scheduled", this.startGuard(state, s, item.group, item.sch.id));
     if ("held" in started) return { attempted: false };
     if ("refused" in started) return { attempted: true };
     return started.ended;
@@ -369,7 +405,11 @@ export class ProfileChecks {
     projectId: string,
     sch: ProfileSchedule,
     trigger: "scheduled" | "now",
-  ): Promise<{ held: unknown } | { refused: unknown } | { runId: string; ended: Promise<DueRunEnd> }> {
+    guard: () => ApiError | undefined,
+  ): Promise<{ held: ApiError } | { refused: unknown } | { runId: string; ended: Promise<DueRunEnd> }> {
+    const blocked = guard();
+    if (blocked) return { held: blocked };
+    if (trigger === "scheduled" ? this.going.size > 0 : this.goingIn(projectId)) return { held: checkHeld("busy") };
     let forgotten = false;
     /** The session open when the end was told: a run continued after a library move ends in the moved library's. */
     let endedIn: Session | undefined;
@@ -378,6 +418,7 @@ export class ProfileChecks {
     const g: Going = {
       projectId,
       scheduleId: sch.id,
+      preflight: true,
       runId: undefined,
       forget: () => {
         forgotten = true;
@@ -393,6 +434,12 @@ export class ProfileChecks {
     try {
       const run = await this.deps.startProfileRun(state, s, projectId, sch.url, scheduledRunOptions(s, projectId, sch), {
         startedBy: "schedule",
+        beforeStart: () => {
+          const held = guard();
+          if (held) throw held;
+          if (forgotten || (trigger === "scheduled" && this.going.size > 1)) throw checkHeld("busy");
+          g.preflight = false;
+        },
         onEnd: (end) => {
           endedIn = state.session;
           told(end);
@@ -401,8 +448,12 @@ export class ProfileChecks {
       runId = run.runId;
     } catch (err) {
       done();
+      // A preflight can fail after a lock, close or edit too. The obsolete failure is never recorded.
+      const stale = g.preflight && guard();
+      if (stale) return { held: stale };
+      if (err instanceof ApiError && err.code === "CHECK_HELD") return { held: err };
       const v = verdictOf(err);
-      if (v.held || forgotten) return { held: err };
+      if (v.held || forgotten) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
       await this.record(state, s, projectId, () => this.deps.recordScheduleOutcome(s.repo, projectId, sch.id, { ...v.outcome, at: at() } as ScheduledCheckOutcome, { trigger }));
       return { refused: err };
     }

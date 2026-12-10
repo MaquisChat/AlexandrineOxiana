@@ -20,6 +20,7 @@ import { registerAppearance } from "./routes/appearance.js";
 import { registerAudit } from "./routes/audit.js";
 import { registerLibraryAudit } from "./routes/library-audit.js";
 import { registerCapture } from "./routes/capture.js";
+import { registerScheduledChecks } from "./routes/scheduled-checks.js";
 import { registerDownloads } from "./routes/downloads.js";
 import { readBackgroundSettings, registerTranscriptionList } from "./routes/transcription-list.js";
 import { registerCitations } from "./routes/citations.js";
@@ -404,6 +405,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
   registerSources(app, ctx);
   registerAnnotations(app, ctx);
   registerCapture(app, ctx);
+  registerScheduledChecks(app, ctx);
   registerDownloads(app, ctx);
   registerTranscriptionList(app, ctx);
   registerImport(app, ctx);
