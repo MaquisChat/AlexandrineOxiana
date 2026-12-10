@@ -1,11 +1,12 @@
 import { act, render, screen, within, waitFor } from "@testing-library/react";
+import { HttpResponse } from "msw";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeAll, describe, expect, it, vi, afterEach } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi, afterEach, onTestFinished } from "vitest";
 import { SCHEDULED_CHECK_TEXT as t, type ScheduledCheckView, type ScheduledChecksResponse, type ProfileCandidateView } from "@ao/shared";
 import { scheduledDate } from "../api/scheduledChecks";
 import { SERVICE_UNREACHABLE } from "../api/client";
 import { Capture } from "../screens/Capture";
-import { errorResponse, mockCapture, P1, P2, server, STRICT_RULES } from "../test/captureService";
+import { ANON_RULES, errorResponse, mockCapture, P1, P2, server, STRICT_RULES } from "../test/captureService";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
@@ -105,6 +106,115 @@ describe("Scheduled checks", () => {
     expect(rows).toHaveLength(2);
     expect(within(rows[1]!).getByText(t.frequency.daily)).toBeTruthy();
     expect(mock.bodies(`POST /projects/${P1}/capture-profile`)).toEqual([]);
+  });
+
+  it("Check now shows the still-listing scheduled capture before any progress event arrives", async () => {
+    const { mock, user } = setup([check()]);
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: new RegExp(t.actions.checkNow) }));
+    await screen.findByText(t.checkStarted);
+    const queue = within(screen.getByRole("region", { name: "Capture queue" }));
+    expect(queue.getByText(t.queueStarted)).toBeTruthy();
+    expect(queue.getByText("Listing the profile…")).toBeTruthy();
+    expect(queue.getByText(url)).toBeTruthy();
+    act(() => mock.emit("capture.progress", { projectId: P1, queueId: "run-1", done: 1, total: 2, finished: false }));
+    await waitFor(() => expect(queue.getByRole("progressbar").getAttribute("value")).toBe("1"));
+  });
+
+  it("a Check now response held across a confirmed lock and unlock adds neither queue nor success message", async () => {
+    let locked = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    onTestFinished(release);
+    const c = check();
+    const m = mockCapture({
+      scheduled: { [P1]: { checks: [c], candidates: [] } },
+      checkNowHold: gate,
+      scheduleReadError: () => locked ? errorResponse(423, "PROJECT_LOCKED", "Project locked.") : undefined,
+    });
+    render(<Capture client={m.client} projectId={P1} />);
+    await screen.findByRole("table");
+    await userEvent.click(screen.getByRole("button", { name: new RegExp(t.actions.checkNow) }));
+    const action = `POST /projects/${P1}/scheduled-checks/${c.id}/check-now`;
+    await waitFor(() => expect(m.bodies(action)).toHaveLength(1));
+    locked = true;
+    act(() => m.emit("library.state", { open: true }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: t.heading })).toBeNull());
+    locked = false;
+    act(() => m.emit("library.state", { open: true }));
+    await screen.findByRole("table");
+    release();
+    await waitFor(() => expect(m.settled(action)).toBe(1));
+    expect(screen.queryByText(t.checkStarted)).toBeNull();
+    expect(screen.queryByRole("region", { name: "Capture queue" })).toBeNull();
+  });
+
+  it("shows the next due date of a running row and the busy hold of the other row", async () => {
+    setup([check({ running: true, held: "busy" }), check({ id: "other", title: "Other profile", held: "busy" })]);
+    const table = await screen.findByRole("table");
+    const runningRow = within(within(table).getByText(title).closest("tr")!);
+    expect(runningRow.getByText("7 Dec 2027")).toBeTruthy();
+    expect(runningRow.queryByText(t.held.busy)).toBeNull();
+    expect(within(screen.getByText("Other profile").closest("tr")!).getByText(t.held.busy)).toBeTruthy();
+  });
+
+  it("requires an explicit choice when the selected candidate disappears on refresh", async () => {
+    const other = { ...candidate, url: "https://www.youtube.com/@other", title: "Other profile" };
+    let candidates = [candidate, other];
+    const m = mockCapture({
+      governance: { [P1]: STRICT_RULES },
+      scheduleReadError: () => HttpResponse.json({ checks: [], candidates }),
+    });
+    render(<Capture client={m.client} projectId={P1} />);
+    await screen.findByText(t.empty);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: t.actions.addProfile }));
+    const form = within(screen.getByRole("form", { name: t.actions.addProfile }));
+    await user.type(form.getByRole("textbox", { name: "Legal basis" }), "First profile only");
+    candidates = [other];
+    act(() => m.emit("library.state", { open: true }));
+    await waitFor(() => expect(form.queryByRole("option", { name: new RegExp("channel") })).toBeNull());
+    expect((form.getByLabelText(t.columns.profile) as HTMLSelectElement).value).toBe("");
+    await user.click(form.getByRole("button", { name: t.actions.add }));
+    expect(m.bodies(`POST /projects/${P1}/scheduled-checks`)).toEqual([]);
+    await user.selectOptions(form.getByLabelText(t.columns.profile), other.url);
+    expect((form.getByRole("textbox", { name: "Legal basis" }) as HTMLInputElement).value).toBe("");
+  });
+
+  it("changing candidate clears a manually entered basis and never sends a hidden basis", async () => {
+    const other = { ...candidate, url: "https://www.youtube.com/@other", title: "Other profile", options: {} };
+    const m = mockCapture({ governance: { [P1]: ANON_RULES }, scheduled: { [P1]: { checks: [], candidates: [candidate, other] } } });
+    render(<Capture client={m.client} projectId={P1} />);
+    await screen.findByText(t.empty);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: t.actions.addProfile }));
+    const form = within(screen.getByRole("form", { name: t.actions.addProfile }));
+    await user.type(form.getByRole("textbox", { name: "Legal basis" }), "First profile only");
+    const choice = form.getByLabelText(t.columns.profile);
+    await user.selectOptions(choice, other.url);
+    expect(form.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
+    await user.selectOptions(choice, candidate.url);
+    expect((form.getByRole("textbox", { name: "Legal basis" }) as HTMLInputElement).value).toBe("");
+    await user.type(form.getByRole("textbox", { name: "Legal basis" }), "Comments of first profile");
+    await user.selectOptions(choice, other.url);
+    await user.click(form.getByRole("button", { name: t.actions.add }));
+    await waitFor(() => expect(m.bodies(`POST /projects/${P1}/scheduled-checks`)).toHaveLength(1));
+    expect(m.bodies(`POST /projects/${P1}/scheduled-checks`)[0]).toEqual({ url: other.url, title: other.title, options: {}, every: "weekly" });
+  });
+
+  it("an invisible project default is not sent as a legal basis the person confirmed", async () => {
+    const rules = ANON_RULES + "consent:\n  defaultLegalBasis:\n    social-media: Project default\n";
+    const c = { ...candidate, options: {} };
+    const m = mockCapture({ governance: { [P1]: rules }, scheduled: { [P1]: { checks: [], candidates: [c] } } });
+    render(<Capture client={m.client} projectId={P1} />);
+    await screen.findByText(t.empty);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: t.actions.addProfile }));
+    const form = within(screen.getByRole("form", { name: t.actions.addProfile }));
+    expect(form.queryByRole("textbox", { name: "Legal basis" })).toBeNull();
+    await user.click(form.getByRole("button", { name: t.actions.add }));
+    await waitFor(() => expect(m.bodies(`POST /projects/${P1}/scheduled-checks`)).toHaveLength(1));
+    expect(m.bodies(`POST /projects/${P1}/scheduled-checks`)[0]).not.toHaveProperty("legalBasis");
   });
 
   it("refreshes the row after pause, resume, check now and remove, and announces their results", async () => {

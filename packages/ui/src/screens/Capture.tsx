@@ -36,6 +36,7 @@ import {
   PROFILE_CHECK_EVERY,
   SCHEDULED_CHECK_TEXT as scheduledText,
   type ProfileCheckEvery,
+  type ScheduledCheckView,
   type CaptureEstimate as Estimate,
   type CapturePlatform,
   type DownloadQuality,
@@ -146,6 +147,7 @@ const LISTED: readonly string[] = ["youtube", "instagram", "tiktok"] satisfies C
 /** An estimate on show: what it was asked for (sent again at Start), and the researcher's choices in it. */
 interface ShownEstimate {
   estimate: Estimate;
+  lockGeneration: number;
   url: string;
   options: ProfileCaptureOptions;
   /** The profile form it was asked for (R683 B). */
@@ -426,6 +428,12 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   /** The project this screen is for now: an estimate asked for another one is dropped. */
   const projectNow = useRef(projectId);
   projectNow.current = projectId;
+  const lockGeneration = useRef(0);
+  // A lock is a boundary even if the same project unlocks before this request answers.
+  const projectGuard = (generation = lockGeneration.current) => {
+    const asked = projectId;
+    return () => live.current && projectNow.current === asked && lockGeneration.current === generation;
+  };
   // Starting, queues and the acknowledgement.
   const [submitting, setSubmitting] = useState(false);
   const busy = useRef(false);
@@ -508,6 +516,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         // R602 (a): an answered read takes away its earlier give-up sentence.
         setUnanswered(({ project: _p, ...u }) => u);
         const p = list.find((x) => x.id === projectId) ?? null;
+        if (p?.unlocked === false) lockGeneration.current++;
         setProject(p);
         setAcknowledged(!!p?.acknowledgements?.includes("cookies"));
       },
@@ -745,17 +754,20 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
 
   /** A queue the service has started: its early events are applied now. */
   const addQueue = (q: CaptureQueueState) => {
-    startedHere.current.add(q.queueId);
+    const manual = q.startedBy !== "schedule";
+    if (manual) startedHere.current.add(q.queueId);
     if (known.current.has(q.queueId)) {
       // Already read from the service (an event of it came before this answer): not added twice.
       const seen = queuesNow.current.find((x) => x.queueId === q.queueId);
-      if (seen?.items.some((i) => i.errorCode === "LEGAL_BASIS_REQUIRED") || seen?.errorCode === "LEGAL_BASIS_REQUIRED") setLegalRefused(true);
+      if (manual && (seen?.items.some((i) => i.errorCode === "LEGAL_BASIS_REQUIRED") || seen?.errorCode === "LEGAL_BASIS_REQUIRED")) setLegalRefused(true);
       return;
     }
     known.current.add(q.queueId);
     const mine = early.current.filter((e) => e.queueId === q.queueId);
     early.current = early.current.filter((e) => e.queueId !== q.queueId);
-    for (const e of mine) noteRefusal(e);
+    if (manual) {
+      for (const e of mine) noteRefusal(e);
+    }
     // Started while the stream was down: its first events may already be lost.
     const start = connected.current ? q : markGap(q);
     setQueues((qs) => [...qs, mine.reduce(applyProgress, start)]);
@@ -792,6 +804,10 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
 
   /** A refusal of a start, in plain words; the service asking for the acknowledgement opens it. */
   const refused = (err: unknown, fallbackText: string, namesTool = false) => {
+    if (err instanceof ApiClientError && err.status === 423) {
+      schedules.confirmLock();
+      return;
+    }
     if (err instanceof ApiClientError && err.code === "ACKNOWLEDGEMENT_REQUIRED") {
       setAcknowledged(false);
       setAckError(null);
@@ -854,13 +870,14 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
       if (urls.length > MAX_LINKS) return setLinkError(`At most ${MAX_LINKS} links can be queued at once; this list has ${urls.length}.`);
       setLinkError(null);
       if (!checkLegal(false)) return;
+      const current = projectGuard();
       try {
         const { queueId } = await api.capture(projectId, urls, baseOptions());
-        if (!live.current) return;
+        if (!current()) return;
         addQueue(linkQueue(queueId, urls));
         setText("");
       } catch (err) {
-        if (live.current) refused(err, "The links could not be queued.");
+        if (current()) refused(err, "The links could not be queued.");
       }
     });
 
@@ -907,12 +924,13 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
       if (types.length) options.contentTypes = CONTENT_TYPES.map((t) => t.value).filter((t) => types.includes(t));
       if (metadataOnly) options.metadataOnly = true;
       if (comments) options.includeComments = true;
-      const asked = projectId;
+      const generation = lockGeneration.current;
+      const current = projectGuard(generation);
       const mine = { form: profileForm, ac: new AbortController() };
       estimateOf.current?.ac.abort();
       estimateOf.current = mine;
       // Only the estimate of the form as it still is, for this project, is shown.
-      const stillHere = () => live.current && projectNow.current === asked && estimateOf.current === mine;
+      const stillHere = () => current() && estimateOf.current === mine;
       const platform = previewLink(url).platform;
       const listed = LISTED.includes(platform) ? (platform as CapturePlatform) : undefined;
       setEstStatus(listed ? estimateText.listing(listed) : estimateText.listingAny);
@@ -942,7 +960,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         setEstStatus("");
         setListing(false);
         setQuality(initialQuality(estimate));
-        setShown({ estimate, url, options, form: mine.form });
+        setShown({ estimate, url, options, form: mine.form, lockGeneration: generation });
       } catch (err) {
         if (!stillHere()) return;
         estimateOf.current = null;
@@ -956,7 +974,8 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
   const startProfile = () =>
     startProfileWork(async () => {
       if (!shown) return;
-      const asked = projectId;
+      const current = projectGuard(shown.lockGeneration);
+      if (!current()) return;
       const { url, estimate } = shown;
       // By assignment to the shared request type, as baseOptions (R184).
       const options: ProfileCaptureOptions = { ...shown.options };
@@ -981,7 +1000,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
       setStartOut(true);
       try {
         const { queueId } = await api.captureProfile(projectId, url, options);
-        if (!live.current || projectNow.current !== asked) return;
+        if (!current()) return;
         addQueue(profileQueue(queueId, url));
         // An address typed since Start was pressed is not wiped.
         if (profileUrlNow.current.trim() === url) {
@@ -996,12 +1015,13 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         if (checkAgain !== "never") {
           try {
             const { check } = await schedules.api.set(scheduleFromCapture(url, estimate.title, checkAgain, options));
-            if (!live.current || projectNow.current !== asked) return;
+            if (!current()) return;
             const list = await schedules.refresh();
-            if (!live.current || projectNow.current !== asked) return;
+            if (!current()) return;
             if (check.nextDueAt) setNotice(scheduledText.captureScheduled(check.every, scheduledDate(check.nextDueAt, list?.timeZone ?? schedules.data?.timeZone)));
           } catch (err) {
-            if (live.current && projectNow.current === asked) {
+            if (current() && err instanceof ApiClientError && err.status === 423) schedules.confirmLock();
+            if (current()) {
               setNotice(scheduledText.captureScheduleFailed(scheduleWriteReason(err)));
               void schedules.refresh();
             }
@@ -1009,7 +1029,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
         }
       } catch (err) {
         // A missing tool is named as for a refused estimate; the estimate stays, so another quality can be chosen (R685).
-        if (live.current && projectNow.current === asked) refused(err, "The profile capture could not be started.", true);
+        if (current()) refused(err, "The profile capture could not be started.", true);
       } finally {
         if (live.current) setStartOut(false);
       }
@@ -1060,7 +1080,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
 
   const canReadSchedules = !!policy && !!project && project.unlocked !== false;
   const queueState = queues.filter(q => q.startedBy === "schedule").map(q => `${q.queueId}:${q.finished}`).join(",");
-  const schedules = useScheduledChecks(client, projectId, canReadSchedules, firstReadMs, queueState, feed.events);
+  const schedules = useScheduledChecks(client, projectId, canReadSchedules, firstReadMs, queueState, feed.events, lockGeneration);
   const locked = project?.unlocked === false || schedules.locked;
   const ready = canReadSchedules && !locked;
   useEffect(() => {
@@ -1072,8 +1092,16 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
     startedHere.current.clear();
     early.current = [];
     setQueues([]);
+    setCheckAgain("never");
+    dropEstimate();
+    setEstStatus("");
     setNotice(null);
   }, [locked]);
+  const checkNow = async (check: ScheduledCheckView) => {
+    const current = projectGuard();
+    const { runId } = await schedules.api.checkNow(check.id);
+    if (current()) addQueue({ ...profileQueue(runId, check.url), startedBy: "schedule" });
+  };
   const ids = {
     links: `${id}-links`,
     linksHint: `${id}-links-hint`,
@@ -1420,7 +1448,7 @@ export function Capture({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS
       </p>
       {!locked && <WorkLines client={client} projectId={projectId} events={feed.events} />}
       {!locked && <CaptureQueue queues={queues} />}
-      {ready && <ScheduledChecks key={projectId} schedules={schedules} policy={policy} />}
+      {ready && <ScheduledChecks key={projectId} schedules={schedules} policy={policy} checkNow={checkNow} />}
 
       <CaptureTools api={api} />
 

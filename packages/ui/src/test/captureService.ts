@@ -57,6 +57,8 @@ export interface CaptureSetup {
   scheduled?: Record<string, ScheduledChecksResponse>;
   scheduleReadError?: () => Response | undefined;
   scheduleWriteError?: () => Response | undefined;
+  /** Hold the Check now reply after the mock starts its run, for lock and project-change tests. */
+  checkNowHold?: Promise<void>;
   /** Projects that have acknowledged the browser session. */
   acknowledged?: string[];
   /** Answer of POST /projects/:id/capture (default: a new queue id). */
@@ -251,6 +253,7 @@ export function mockCapture(o: CaptureSetup = {}): CaptureMock {
         case "check-now":
           if (check.held) return errorResponse(409, "CHECK_HELD", SCHEDULED_CHECK_TEXT.held[check.held], check.held);
           check.running = true;
+          await o.checkNowHold;
           return HttpResponse.json({ runId: "run-1" });
         default:
           return errorResponse(404, "NOT_FOUND", SCHEDULED_CHECK_TEXT.saveFailed);

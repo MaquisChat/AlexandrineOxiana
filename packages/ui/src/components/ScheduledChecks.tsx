@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import {
   PROFILE_CHECK_EVERY, platformName, SCHEDULED_CHECK_TEXT as t,
   type ProfileCandidateView, type ProfileCheckEvery, type ScheduledChecksResponse, type ScheduledCheckView,
@@ -13,12 +13,19 @@ import { UserText, isolated } from "./UserText";
 import "./ScheduledChecks.css";
 
 /** A check refused before a download starts has no capture event. Refresh it while the screen stays open, too. */
-export function useScheduledChecks(client: ApiClient, projectId: string, enabled: boolean, firstReadMs: number, queueState: string, events: WorkLinesEvents) {
+export function useScheduledChecks(client: ApiClient, projectId: string, enabled: boolean, firstReadMs: number, queueState: string, events: WorkLinesEvents, lockGeneration: RefObject<number>) {
   const api = useMemo(() => scheduledChecksApi(client, projectId), [client, projectId]);
   const [data, setData] = useState<ScheduledChecksResponse>();
   const [error, setError] = useState<string>();
   const [locked, setLocked] = useState(false);
   const current = useRef<AbortController | undefined>(undefined);
+  const confirmLock = useCallback(() => {
+    lockGeneration.current++;
+    current.current?.abort();
+    setData(undefined);
+    setError(undefined);
+    setLocked(true);
+  }, [lockGeneration]);
   const refresh = useCallback(async () => {
     if (!enabled) return;
     current.current?.abort();
@@ -36,8 +43,7 @@ export function useScheduledChecks(client: ApiClient, projectId: string, enabled
       setData(undefined);
       const projectLocked = err instanceof ApiClientError && err.status === 423;
       if (projectLocked) {
-        setLocked(true);
-        setError(undefined);
+        confirmLock();
       } else if (err instanceof ApiClientError && err.code === "SCHEDULES_NEWER") {
         setError(t.newer);
       } else {
@@ -45,7 +51,7 @@ export function useScheduledChecks(client: ApiClient, projectId: string, enabled
         setError(err instanceof ApiClientError ? err.message : t.unreadable);
       }
     }
-  }, [api, enabled, firstReadMs]);
+  }, [api, enabled, firstReadMs, confirmLock]);
   useEffect(() => {
     if (!enabled) {
       setData(undefined);
@@ -64,7 +70,7 @@ export function useScheduledChecks(client: ApiClient, projectId: string, enabled
       window.removeEventListener("focus", refresh);
     };
   }, [enabled, refresh, queueState, events]);
-  return { api, data, error, locked, refresh };
+  return { api, data, error, locked, refresh, confirmLock, lockGeneration };
 }
 
 function lastCheck(check: ScheduledCheckView, timeZone?: string): string {
@@ -85,7 +91,7 @@ function lastCheck(check: ScheduledCheckView, timeZone?: string): string {
 
 function nextCheck(check: ScheduledCheckView, timeZone?: string): string {
   if (check.paused) return t.pausedNextCheck;
-  if (check.held) return t.held[check.held];
+  if (check.held && !(check.running && check.held === "busy")) return t.held[check.held];
   if (!check.nextDueAt) return t.pausedNextCheck;
   return Date.parse(check.nextDueAt) <= Date.now() ? t.dueNow : scheduledDate(check.nextDueAt, timeZone);
 }
@@ -143,7 +149,7 @@ function AddProfile({ candidates, checks, policy, busy, onAdd, onCancel }: {
 }) {
   const id = useId();
   const [url, setUrl] = useState(candidates[0]?.url);
-  const candidate = candidates.find(c => c.url === url) ?? candidates[0];
+  const candidate = candidates.find(c => c.url === url);
   const frequencyOf = (selected: string | undefined) => checks.find(c => c.url === selected)?.every ?? "weekly";
   const [every, setEvery] = useState<ProfileCheckEvery>(() => frequencyOf(candidate?.url));
   const [basis, setBasis] = useState(policy.defaultLegalBasis ?? "");
@@ -152,7 +158,21 @@ function AddProfile({ candidates, checks, policy, busy, onAdd, onCancel }: {
   const profile = useRef<HTMLSelectElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const needsBasis = policy.legalBasisRequired || !!candidate?.options.includeComments;
+  const selectCandidate = (value: string) => {
+    setUrl(value);
+    setEvery(frequencyOf(value));
+    setBasis(policy.defaultLegalBasis ?? "");
+    setBasisError(false);
+  };
   useEffect(() => { (profile.current ?? cancel.current)?.focus(); }, []);
+  useEffect(() => {
+    if (url && !candidate) {
+      setUrl(undefined);
+      setBasis("");
+      setBasisError(false);
+      (profile.current ?? cancel.current)?.focus();
+    }
+  }, [url, candidate]);
   return (
     <form aria-labelledby={`${id}-heading`} onSubmit={e => {
       e.preventDefault();
@@ -162,31 +182,34 @@ function AddProfile({ candidates, checks, policy, busy, onAdd, onCancel }: {
         legal.current?.focus();
         return;
       }
-      onAdd(candidate, every, basis.trim());
+      onAdd(candidate, every, needsBasis ? basis.trim() : "");
     }}>
       <h3 id={`${id}-heading`}>{t.actions.addProfile}</h3>
-      {candidate ? <>
+      {candidates.length > 0 ? <>
         <p id={`${id}-hint`}>{t.addProfileHint}</p>
         <label htmlFor={`${id}-profile`}>{t.columns.profile}</label>
-        <select ref={profile} id={`${id}-profile`} value={candidate.url} disabled={busy} aria-describedby={`${id}-hint`} onChange={e => { setUrl(e.target.value); setEvery(frequencyOf(e.target.value)); setBasisError(false); }}>
+        <select ref={profile} id={`${id}-profile`} value={candidate?.url ?? ""} disabled={busy} aria-describedby={`${id}-hint`} onChange={e => selectCandidate(e.target.value)}>
+          {!candidate && <option value="" disabled>{t.columns.profile}</option>}
           {candidates.map(c => <option key={c.url} value={c.url} dir="auto">{t.candidate(platformName(c.platform), isolated(c.title || c.url))}</option>)}
         </select>
         <label htmlFor={`${id}-every`}>{t.columns.frequency}</label>
         <select id={`${id}-every`} value={every} disabled={busy} onChange={e => setEvery(e.target.value as ProfileCheckEvery)}>
           {PROFILE_CHECK_EVERY.map(v => <option key={v} value={v}>{t.frequency[v]}</option>)}
         </select>
-        {needsBasis && <CaptureLegalBasis id={`${id}-basis`} inputRef={legal} value={basis} required error={basisError ? t.legalBasisHint : null}
+        {candidate && needsBasis && <CaptureLegalBasis id={`${id}-basis`} inputRef={legal} value={basis} required error={basisError ? t.legalBasisHint : null}
           onChange={value => { setBasis(value); setBasisError(false); }}>{t.legalBasisHint}</CaptureLegalBasis>}
       </> : <p>{t.noCandidates}</p>}
       <div className="ao-capture__actions">
-        {candidate && <button type="submit" disabled={busy}>{t.actions.add}</button>}
+        {candidates.length > 0 && <button type="submit" disabled={busy || !candidate}>{t.actions.add}</button>}
         <button type="button" ref={cancel} disabled={busy} onClick={onCancel}>{t.actions.cancel}</button>
       </div>
     </form>
   );
 }
 
-export function ScheduledChecks({ schedules, policy }: { schedules: Schedules; policy: CapturePolicy }) {
+export function ScheduledChecks({ schedules, policy, checkNow }: {
+  schedules: Schedules; policy: CapturePolicy; checkNow: (check: ScheduledCheckView) => Promise<void>;
+}) {
   const { api, data, error, refresh } = schedules;
   const id = useId();
   const [adding, setAdding] = useState(false);
@@ -205,6 +228,8 @@ export function ScheduledChecks({ schedules, policy }: { schedules: Schedules; p
   };
   const change = async (work: () => Promise<string | undefined>, after?: () => void) => {
     if (working.current) return;
+    const generation = schedules.lockGeneration.current;
+    const current = () => live.current && generation === schedules.lockGeneration.current;
     working.current = true;
     setBusy(true);
     setMessage("");
@@ -214,13 +239,15 @@ export function ScheduledChecks({ schedules, policy }: { schedules: Schedules; p
     try {
       said = await work();
     } catch (err) {
+      if (current() && err instanceof ApiClientError && err.status === 423) schedules.confirmLock();
       failed = scheduleWriteReason(err);
     }
     // Check now also records a refusal. Read again after either answer.
-    if (live.current) await refresh();
+    if (current()) await refresh();
     working.current = false;
     if (!live.current) return;
     setBusy(false);
+    if (!current()) return;
     if (failed) {
       setActionError(failed);
     } else {
@@ -232,7 +259,7 @@ export function ScheduledChecks({ schedules, policy }: { schedules: Schedules; p
   const action = (kind: Action, check: ScheduledCheckView) => change(async () => {
     switch (kind) {
       case "checkNow":
-        await api.checkNow(check.id);
+        await checkNow(check);
         return t.checkStarted;
       case "remove":
         await api.remove(check.id);
