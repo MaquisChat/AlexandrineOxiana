@@ -37,7 +37,7 @@ pub const PASSED_NAMES: &[(&str, &str)] = &[
 pub const PASSED_PREFIXES: &[&str] = &["LC_", "XDG_"];
 
 /// Never passed, whatever the lists above say: each can make Node load code from outside the
-/// service folder (R153), or is a secret that travels only on standard input (R98, R155).
+/// service folder (R153), is a secret travelling on standard input (R98, R155), or is supplied only by the shell.
 pub const NEVER_PASSED: &[&str] = &[
     "NODE_OPTIONS",
     "NODE_PATH",
@@ -45,6 +45,7 @@ pub const NEVER_PASSED: &[&str] = &[
     "AO_SERVICE_TOKEN",
     "AO_WORKER_TOKEN",
     "AO_PASSPHRASE",
+    "AO_EXTERNAL_DOWNLOAD_LOCATION",
 ];
 
 fn passes(name: &OsStr) -> bool {
@@ -66,6 +67,8 @@ pub struct ServiceConfig<'a> {
     pub tools_dir: &'a Path,
     /// The speech models folder (AO_MODELS_DIR).
     pub models_dir: &'a Path,
+    /// Immutable startup selection from the macOS shell; absent for normal private storage.
+    pub external_downloads: Option<&'a str>,
 }
 
 /// The service's whole environment: the allow-listed part of `parent`, then the shell's settings.
@@ -74,17 +77,21 @@ where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
     let mut out: Vec<(OsString, OsString)> = parent.into_iter().filter(|(k, _)| passes(k)).collect();
-    // The tools folder's bin comes first on PATH, so the worker finds ffmpeg and tesseract there.
-    let tools_bin = cfg.tools_dir.join("bin");
-    let path = match out.iter().position(|(k, _)| k == "PATH") {
+    let search_path = match out.iter().position(|(k, _)| k == "PATH") {
         Some(i) => out.remove(i).1,
         None => OsString::new(),
     };
-    let mut dirs = vec![tools_bin];
-    // An empty or relative entry would be looked up from the helper's working folder: dropped.
-    dirs.extend(std::env::split_paths(&path).filter(|p| p.is_absolute()));
-    let joined = std::env::join_paths(dirs).unwrap_or(path);
-    out.push(("PATH".into(), joined));
+    let path = if let Some(descriptor) = cfg.external_downloads {
+        // On macOS optional tools run only from verified private staging. Do not search an external
+        // volume, an inherited PATH, or the previous private tools installation for executables.
+        out.push(("AO_EXTERNAL_DOWNLOAD_LOCATION".into(), descriptor.into()));
+        OsString::from("/usr/bin:/bin:/usr/sbin:/sbin")
+    } else {
+        let mut dirs = vec![cfg.tools_dir.join("bin")];
+        dirs.extend(std::env::split_paths(&search_path).filter(|p| p.is_absolute()));
+        std::env::join_paths(dirs).unwrap_or(search_path)
+    };
+    out.push(("PATH".into(), path));
     out.push(("AO_SERVICE_PORT".into(), "0".into()));
     out.push(("AO_CONFIG_DIR".into(), cfg.config_dir.as_os_str().to_owned()));
     out.push(("AO_TOOLS_DIR".into(), cfg.tools_dir.as_os_str().to_owned()));
@@ -104,6 +111,8 @@ mod tests {
     fn parent() -> Vec<(OsString, OsString)> {
         [
             ("PATH", "/usr/bin:/bin"),
+            ("AO_EXTERNAL_DOWNLOAD_LOCATION", "ambient"),
+            ("ao_external_download_location", "other-spelling"),
             ("HOME", "/home/r"),
             ("LANG", "de_DE.UTF-8"),
             ("LC_TIME", "en_GB.UTF-8"),
@@ -139,7 +148,7 @@ mod tests {
         let models = PathBuf::from("/data/models");
         let worker = PathBuf::from("/app/ao-worker/ao-worker");
         let settings = PathBuf::from("/data/settings");
-        let env = service_env(parent(), &ServiceConfig { worker_bin: Some(&worker), config_dir: &settings, tools_dir: &tools, models_dir: &models });
+        let env = service_env(parent(), &ServiceConfig { worker_bin: Some(&worker), config_dir: &settings, tools_dir: &tools, models_dir: &models, external_downloads: None });
         let mut names: Vec<String> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(
@@ -157,9 +166,29 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_owned_descriptor_uses_only_system_search_paths_and_leaves_cache_roots_private() {
+        let private = Path::new("/private/tools");
+        let models = Path::new("/private/models");
+        let config = Path::new("/private/settings");
+        for selection in [r#"{"version":1,"mode":"unavailable"}"#, r#"{"version":1,"mode":"external"}"#] {
+            let cfg = ServiceConfig { worker_bin: None, config_dir: config, tools_dir: private, models_dir: models, external_downloads: Some(selection) };
+            let mut ambient = parent();
+            ambient.retain(|(key, _)| key != "PATH");
+            ambient.push(("PATH".into(), "/Volumes/Drive/bin:/usr/local/bin".into()));
+            let env = service_env(ambient, &cfg);
+            assert_eq!(get(&env, "AO_EXTERNAL_DOWNLOAD_LOCATION").unwrap(), selection);
+            assert!(get(&env, "ao_external_download_location").is_none());
+            assert_eq!(get(&env, "AO_TOOLS_DIR").unwrap(), private);
+            assert_eq!(get(&env, "AO_MODELS_DIR").unwrap(), models);
+            assert_eq!(get(&env, "AO_CONFIG_DIR").unwrap(), config);
+            assert_eq!(get(&env, "PATH").unwrap(), "/usr/bin:/bin:/usr/sbin:/sbin");
+        }
+    }
+
+    #[test]
     fn no_worker_means_ao_no_worker() {
         let tools = PathBuf::from("/t");
-        let env = service_env(parent(), &ServiceConfig { worker_bin: None, tools_dir: &tools, models_dir: &tools, config_dir: &tools });
+        let env = service_env(parent(), &ServiceConfig { worker_bin: None, tools_dir: &tools, models_dir: &tools, config_dir: &tools, external_downloads: None });
         assert_eq!(get(&env, "AO_NO_WORKER").unwrap(), "1");
         assert!(get(&env, "AO_WORKER_BIN").is_none());
     }
@@ -171,7 +200,7 @@ mod tests {
         }
         let parent = vec![(OsString::from("XDG_NODE_OPTIONS"), OsString::from("x")), (OsString::from("NODE_OPTIONS"), OsString::from("y"))];
         let t = PathBuf::from("/t");
-        let env = service_env(parent, &ServiceConfig { worker_bin: None, tools_dir: &t, models_dir: &t, config_dir: &t });
+        let env = service_env(parent, &ServiceConfig { worker_bin: None, tools_dir: &t, models_dir: &t, config_dir: &t, external_downloads: None });
         assert!(get(&env, "NODE_OPTIONS").is_none());
         // An XDG_ name is passed by prefix; it is not one of the redirecting names.
         assert!(get(&env, "XDG_NODE_OPTIONS").is_some());
@@ -180,11 +209,11 @@ mod tests {
     #[test]
     fn a_missing_path_still_gets_the_tools_folder() {
         let t = PathBuf::from("/t");
-        let env = service_env(Vec::new(), &ServiceConfig { worker_bin: None, tools_dir: &t, models_dir: &t, config_dir: &t });
+        let env = service_env(Vec::new(), &ServiceConfig { worker_bin: None, tools_dir: &t, models_dir: &t, config_dir: &t, external_downloads: None });
         let path: Vec<PathBuf> = std::env::split_paths(get(&env, "PATH").unwrap()).collect();
         assert_eq!(path, [PathBuf::from("/t/bin")]);
         // Empty and relative entries (the current folder, or one under it) are dropped.
-        let env = service_env(vec![(OsString::from("PATH"), OsString::from("/usr/bin::.:bin:./x:/bin:"))], &ServiceConfig { worker_bin: None, tools_dir: &t, models_dir: &t, config_dir: &t });
+        let env = service_env(vec![(OsString::from("PATH"), OsString::from("/usr/bin::.:bin:./x:/bin:"))], &ServiceConfig { worker_bin: None, tools_dir: &t, models_dir: &t, config_dir: &t, external_downloads: None });
         let path: Vec<PathBuf> = std::env::split_paths(get(&env, "PATH").unwrap()).collect();
         assert_eq!(path, [PathBuf::from("/t/bin"), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
     }

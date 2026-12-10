@@ -57,6 +57,8 @@ export interface ServiceOptions {
   logLevel?: string;
   /** The media worker; null: none (worker routes answer 503). Default: the real one. */
   worker?: WorkerProvider | null;
+  /** Explicit launch selection for the default long-lived worker. */
+  externalDownloadLocation?: string;
   /** Start the worker when a library opens (default true when a provider is given). */
   autoStartWorker?: boolean;
   now?: () => Date;
@@ -190,6 +192,7 @@ function downloadSeams(opts: ServiceOptions): { downloads?: { sleep?: ServiceOpt
 }
 
 export async function createService(opts: ServiceOptions): Promise<LibraryService> {
+  const { externalDownloadLocation } = opts;
   const deps = opts.deps ?? deviceDeps(appConfigDir());
   // A notice raised while this device's identity was read (Task 68) is written before the first state.
   await deviceNoticesIdle();
@@ -218,7 +221,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     // Open event streams must not keep a shutdown waiting.
     forceCloseConnections: true,
   });
-  const workerProvider = opts.worker === undefined ? defaultWorkerProvider() : opts.worker;
+  const workerProvider = opts.worker === undefined ? defaultWorkerProvider(undefined, externalDownloadLocation) : opts.worker;
   const state = new ServiceState({
     deps,
     worker: workerProvider,

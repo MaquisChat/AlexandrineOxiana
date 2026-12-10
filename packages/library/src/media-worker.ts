@@ -39,10 +39,20 @@ async function call<T>(handle: WorkerHandle, method: "GET" | "POST", path: strin
 }
 
 /** Starts the media worker (`AO_WORKER_BIN`, or the venv made by `pnpm setup:py`). */
-export async function startMediaWorker(opts: { repo?: Repo | undefined; index?: IndexHandle | undefined; onLog?: (line: string) => void; pollMs?: number } = {}): Promise<MediaWorker> {
+export async function startMediaWorker(opts: {
+  repo?: Repo | undefined;
+  index?: IndexHandle | undefined;
+  onLog?: (line: string) => void;
+  pollMs?: number;
+  /** Immutable descriptor from the macOS desktop service, for the long-lived worker only. */
+  externalDownloadLocation?: string;
+} = {}): Promise<MediaWorker> {
   let handle: WorkerHandle;
   try {
-    handle = await startWorker({ ...(opts.onLog ? { onLog: opts.onLog } : {}) });
+    handle = await startWorker({
+      ...(opts.onLog ? { onLog: opts.onLog } : {}),
+      ...(opts.externalDownloadLocation !== undefined ? { env: { AO_EXTERNAL_DOWNLOAD_LOCATION: opts.externalDownloadLocation } } : {}),
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new WorkerUnavailableError(/venv not found|ENOENT/.test(message) ? "The media helper is not set up yet. Run `pnpm setup:py` once, then try again." : `The media helper could not be started (${message}).`);

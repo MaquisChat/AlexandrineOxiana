@@ -55,6 +55,7 @@
 import { openLibrary, useSecretsFromEnv, useZoteroApiOriginFromEnv } from "@ao/library";
 import { listenOnRememberedPort } from "./port-memory.js";
 import { createService } from "./server.js";
+import { takeStartupDownloadLocation } from "./startup-download-location.js";
 import { downloadFreeBytesFromEnv } from "./downloads.js";
 import { endService, forceExitMsFromEnv } from "./end-process.js";
 import { FolderGrants } from "./folder-grants.js";
@@ -69,7 +70,10 @@ export const FORCE_EXIT_MS = 90_000;
 let knownToken: string | undefined;
 
 async function main(): Promise<void> {
-  const token = await readStartupToken({ input: process.stdin, env: process.env, argv: process.argv, execArgv: process.execArgv });
+  // Token validation must see the original environment even though the descriptor is removed before waiting for stdin.
+  const startupToken = readStartupToken({ input: process.stdin, env: { ...process.env }, argv: process.argv, execArgv: process.execArgv });
+  const externalDownloadLocation = takeStartupDownloadLocation(process.env, process.platform);
+  const token = await startupToken;
   knownToken = token;
   const rawPort = process.env.AO_SERVICE_PORT ?? "0";
   const port = Number(rawPort);
@@ -81,7 +85,13 @@ async function main(): Promise<void> {
   const downloadFreeBytes = downloadFreeBytesFromEnv(process.env);
   const forceExitMs = forceExitMsFromEnv(process.env, FORCE_EXIT_MS);
   const folderGrants = new FolderGrants();
-  const svc = await createService({ token, folderGrants, ...(downloadFreeBytes ? { downloadFreeBytes } : {}), ...(process.env.AO_NO_WORKER === "1" ? { worker: null } : {}) });
+  const svc = await createService({
+    token,
+    folderGrants,
+    ...(externalDownloadLocation !== undefined ? { externalDownloadLocation } : {}),
+    ...(downloadFreeBytes ? { downloadFreeBytes } : {}),
+    ...(process.env.AO_NO_WORKER === "1" ? { worker: null } : {}),
+  });
 
   let stopping = false;
   const stop = (signal: string) => {

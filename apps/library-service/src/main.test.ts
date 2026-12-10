@@ -120,6 +120,15 @@ describe("the access token on standard input (R98)", () => {
     expect(r.err()).not.toContain(TOKEN);
   });
 
+  it("validates the original launch environment even after consuming the private storage descriptor", async () => {
+    const descriptor = JSON.stringify({ marker: TOKEN });
+    const r = run({ env: baseEnv({ AO_NO_WORKER: "1", AO_EXTERNAL_DOWNLOAD_LOCATION: descriptor }), stdin: `${TOKEN}\n` });
+    expect((await r.exit).code).not.toBe(0);
+    expect(r.out()).not.toContain("AO_SERVICE_READY");
+    expect(r.err()).toMatch(/environment/i);
+    expect(r.err()).not.toContain(TOKEN);
+  });
+
   it("refuses to start when a command-line argument is given", async () => {
     const r = run({ args: ["--token", TOKEN], stdin: `${TOKEN}\n` });
     const { code } = await r.exit;

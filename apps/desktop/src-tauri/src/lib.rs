@@ -148,7 +148,9 @@ fn launch(app: AppHandle, shell: Arc<Shell>, main_thread: std::thread::ThreadId)
     for d in [&config_dir, &tools_dir, &models_dir] {
         let _ = std::fs::create_dir_all(d);
     }
-    *shell.downloads.lock().unwrap_or_else(|p| p.into_inner()) = Some(download_location::Locations::open(data.clone()));
+    let locations = download_location::Locations::open(data.clone());
+    let external_downloads = locations.worker_descriptor();
+    *shell.downloads.lock().unwrap_or_else(|p| p.into_inner()) = Some(locations);
     // The sign-in window (Task F16): its inbox emptied and its store emptied unless kept, before
     // anything else runs (this also catches a forced quit, a crash or a power loss).
     shell.library.configure(library_window::Config {
@@ -165,7 +167,13 @@ fn launch(app: AppHandle, shell: Arc<Shell>, main_thread: std::thread::ThreadId)
     };
     let env = helper_env::service_env(
         std::env::vars_os(),
-        &helper_env::ServiceConfig { worker_bin: helpers.worker_bin.as_deref(), config_dir: &config_dir, tools_dir: &tools_dir, models_dir: &models_dir },
+        &helper_env::ServiceConfig {
+            worker_bin: helpers.worker_bin.as_deref(),
+            config_dir: &config_dir,
+            tools_dir: &tools_dir,
+            models_dir: &models_dir,
+            external_downloads: external_downloads.as_deref(),
+        },
     );
     let launch = Launch { program: helpers.node.clone(), args: service::service_args(&helpers.service_dir), cwd: helpers.service_dir.clone(), env };
     let svc = match service::start(&launch, &token, READY_TIMEOUT, Arc::new(log_helper)) {

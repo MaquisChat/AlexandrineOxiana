@@ -39,6 +39,7 @@ import { LOCK_CANCEL_BOUND_MS, runSeams } from "../../../packages/library/src/wo
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 import { makeKit, makeProject } from "../../../packages/library/src/export/test-kit.js";
 import { LOCK_SETTLE_BOUND_MS, defaultWorkerProvider, workerClientFor } from "./state.js";
+import { takeStartupDownloadLocation } from "./startup-download-location.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -499,6 +500,55 @@ process.stdin.on("end", () => process.exit(0));
 }
 
 describe("FR-828 point 4, service: the default worker provider gives the job process launcher", () => {
+  it("the executable consumes its Mac startup option once and scrubs every spelling on every platform", () => {
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      const env = { AO_EXTERNAL_DOWNLOAD_LOCATION: "", ao_external_download_location: "alias", AO_CONFIG_DIR: "/private" };
+      // Even an empty explicit value must reach the consumer so it can fail closed.
+      expect(takeStartupDownloadLocation(env, platform)).toBe(platform === "darwin" ? "" : undefined);
+      expect(env).toEqual({ AO_CONFIG_DIR: "/private" });
+      expect(takeStartupDownloadLocation(env, platform)).toBeUndefined();
+    }
+  });
+
+  it.runIf(process.platform !== "win32")("createService ignores ambient download settings and preserves an explicit startup selection", async () => {
+    const key = "AO_EXTERNAL_DOWNLOAD_LOCATION";
+    const first = JSON.stringify({ version: 1, mode: "unavailable" });
+    const stub = join(tmp, "selection-worker");
+    await writeFile(stub, `#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(join(tmp, "selection"))}, process.env.${key} ?? "default"); console.log("AO_WORKER_READY port=1"); process.stdin.resume();\n`, { mode: 0o755 });
+    const oldBin = process.env.AO_WORKER_BIN;
+    const oldSelection = process.env[key];
+    try {
+      process.env.AO_WORKER_BIN = stub;
+      process.env[key] = "ambient value";
+      let genericMacProvider: WorkerProvider;
+      try {
+        vi.stubGlobal("process", { platform: "darwin", env: process.env });
+        genericMacProvider = defaultWorkerProvider();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      for (const options of [{}, { worker: genericMacProvider }, { externalDownloadLocation: first }]) {
+        process.env[key] = "ambient value";
+        const config = { token: TOKEN, deps, ...options };
+        const starting = createService(config);
+        config.externalDownloadLocation = "later caller value";
+        const service = await starting;
+        process.env[key] = "later ambient value";
+        try {
+          await service.state.ensureWorker();
+          expect(await readFile(join(tmp, "selection"), "utf8")).toBe(options.externalDownloadLocation ?? "default");
+        } finally {
+          await service.close();
+        }
+      }
+    } finally {
+      if (oldBin === undefined) delete process.env.AO_WORKER_BIN;
+      else process.env.AO_WORKER_BIN = oldBin;
+      if (oldSelection === undefined) delete process.env[key];
+      else process.env[key] = oldSelection;
+    }
+  });
+
   it.runIf(process.platform !== "win32")("K22 (service): with the default provider a transcription reaches the launcher; the worker's HTTP receives no audio.transcribe", async () => {
     const control = join(tmp, "control");
     await mkdir(control, { recursive: true });

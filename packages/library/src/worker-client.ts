@@ -1891,7 +1891,8 @@ const WORKER_ENV_PREFIXES = ["LC_", "XDG_", "AO_"];
 // Secrets of the app that the worker (and the tools it runs) must never see.
 // AO_SERVICE_TOKEN: the library service refuses to start with it set (it takes its token on standard
 // input, R98), so it cannot be here; denied anyway, in case another host process ever sets it.
-const WORKER_ENV_DENY = new Set(["AO_WORKER_TOKEN", "AO_PASSPHRASE", "AO_SERVICE_TOKEN"]);
+// The desktop selection is supplied explicitly by the macOS service. Never inherit a same-named CLI setting.
+const WORKER_ENV_DENY = new Set(["AO_WORKER_TOKEN", "AO_PASSPHRASE", "AO_SERVICE_TOKEN", "AO_EXTERNAL_DOWNLOAD_LOCATION"]);
 
 /** The allowlisted subset of `env` passed to the worker (names compared case-insensitively), plus
  * the four switches of `withTelemetryOff`, each set to 1 (FR-872, FR-875, FR-876). */

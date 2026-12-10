@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { withTelemetryOff } from "./job-process.js";
+import { jobProcessEnv, withTelemetryOff } from "./job-process.js";
 import { startWorker, workerEnv } from "./worker-client.js";
 
 // FR-872's switch and FR-875/FR-876's three: onnxruntime sends no usage reports, the speech library's hub stays offline
@@ -29,6 +29,13 @@ describe("withTelemetryOff", () => {
 });
 
 describe("workerEnv", () => {
+  it("neither worker mode inherits a desktop selection from its ambient environment", () => {
+    const ambient = { AO_EXTERNAL_DOWNLOAD_LOCATION: "parent", ao_external_download_location: "alias" };
+    for (const env of [workerEnv(ambient), jobProcessEnv(ambient, "/job/tmp")]) {
+      expect(Object.keys(env).filter((k) => k.toUpperCase() === "AO_EXTERNAL_DOWNLOAD_LOCATION")).toEqual([]);
+    }
+  });
+
   it("never passes the passphrase or the worker token, but keeps other AO_ settings", () => {
     const env = workerEnv({ PATH: "/bin", AO_PASSPHRASE: "secret", ao_passphrase: "secret2", AO_WORKER_TOKEN: "t", AO_TOOLS_DIR: "/t" });
     expect(Object.keys(env).map((k) => k.toUpperCase()).sort()).toEqual(["AO_TOOLS_DIR", ...SWITCHES, "PATH"].sort());

@@ -376,6 +376,21 @@ impl Locations {
         }
     }
 
+    /// Missing media retains its private expected identity so later operations can verify a reconnect.
+    /// A damaged private preference has no identity and explicitly disables both download roots.
+    pub(crate) fn worker_descriptor(&self) -> Option<String> {
+        let snapshot = match &self.active {
+            Ok(Value::Null) => return None,
+            Ok(active) => {
+                let id = &active["identity"];
+                json!({"version": 1, "mode": "external", "folder": active["folder"], "volume": id["volume"],
+                    "marker": id["marker"], "root": id["root"], "tools": id["tools"], "models": id["models"]})
+            }
+            Err(_) => json!({"version": 1, "mode": "unavailable"}),
+        };
+        Some(snapshot.to_string())
+    }
+
     pub(crate) fn status(&self) -> Reply {
         let Ok(prefs) = self.prefs.as_ref() else {
             // There is no trustworthy folder name to display. Keep the explicit reset control reachable.
