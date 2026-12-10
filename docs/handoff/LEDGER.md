@@ -4384,4 +4384,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Mac workflow #44 (`48460764151`) was dispatched on the held branch for development verification. Linux CI #472 (`48460669657`) is pending. At the latest read-only status check, the Mac plan job was queued and no Linux job rows were available. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Linux CI #472](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460669657)
 (3) These checks are for development only. There is no numbered build request, `main` change, website, or release. The external feature remains separate from Build 30.
 
-Next ruling R1025; next list number FR-900.
+## R1025 — Test-only ToolsSetup race fix is held for hosted and physical checks (03:05 UTC, 10 December 2026)
+
+(1) Held join `held/external-download-location-join` advanced by test-only fast-forward `bd4151fc881871a8b57e78262862ee2611208341` from `f0f541b2`. The joined ToolsSetup race at test line 100 now defers initial status until catalogue readiness and waits for the active custom control before focus. Coalescing and stale-read assertions remain. Coordinator exact joined-file run passed 58/58 and UI typecheck passed.
+(2) Final joined serial workspace typecheck passed. Desktop bridge passed 17, FR-828 passed 85 with one pre-existing environment-dependent skip, and launch inventory passed 66. Scoped Python groups passed 41/20/1/11/7/7/4.
+(3) This join is test-only and remains held. Mac #44 checks equivalent product code with only the test file differing. Linux CI #473 targets the exact new SHA. Both are development verification and were queued at the latest status read. Physical checks remain pending. Build 30 remains ready for its two owner checks. No release or main change.
+
+Next ruling R1026; next list number FR-900.
