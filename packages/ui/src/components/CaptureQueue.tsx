@@ -12,7 +12,7 @@
  * can be read again.
  */
 import { useId } from "react";
-import { editsNotCheckedText } from "@ao/shared";
+import { editsNotCheckedText, SCHEDULED_CHECK_TEXT } from "@ao/shared";
 import { itemExplanation, queueCounts, type CaptureQueueState, type ItemState, type ProfileReport } from "../api/capture";
 import { MissingToolNotice } from "./MissingToolNotice";
 import { UserText } from "./UserText";
@@ -98,6 +98,7 @@ function QueueView({ q }: { q: CaptureQueueState }) {
         )}
       </h3>
       {q.startedBy === "extension" && <p>Sent from the browser extension.</p>}
+      {q.startedBy === "schedule" && <p>{SCHEDULED_CHECK_TEXT.queueStarted}</p>}
       <label className="ao-capture-queue__progress">
         <span>{q.kind === "profile" ? "Posts captured" : "Links captured"}</span>
         <progress value={q.done} {...(q.total !== undefined ? { max: Math.max(q.total, 1) } : {})} />

@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { SCHEDULED_CHECK_TEXT as scheduled } from "@ao/shared";
 import { HELD_SECRET_NOTE } from "@ao/core/capture/platforms";
 import { applyProgress, linkQueue, markGap, profileQueue, UNKNOWN_OUTCOME_TEXT, type CaptureQueueState } from "../api/capture";
 import { CaptureQueue } from "./CaptureQueue";
@@ -305,4 +306,12 @@ describe("CaptureQueue", () => {
     const { container } = render(<CaptureQueue queues={[]} />);
     expect(container.textContent).toBe("");
   });
+});
+
+it("identifies a queue started by a scheduled check", () => {
+  const queue = profileQueue("s", "https://www.youtube.com/@channel");
+  const { rerender } = render(<CaptureQueue queues={[queue]} />);
+  expect(screen.queryByText(scheduled.queueStarted)).toBeNull();
+  rerender(<CaptureQueue queues={[{ ...queue, startedBy: "schedule" }]} />);
+  expect(screen.getByText(scheduled.queueStarted)).toBeTruthy();
 });

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { COOKIES_ACKNOWLEDGEMENT } from "../api/capture";
-import type { CaptureQueueDetail } from "@ao/shared";
+import { SCHEDULED_CHECK_TEXT as scheduled, type CaptureQueueDetail } from "@ao/shared";
 import { http } from "msw";
 import { ANON_RULES, BASE, errorResponse, exampleEstimate, mockCapture, P1, P2, server, STRICT_RULES, type CaptureSetup } from "../test/captureService";
 import { exampleRun, idleList, mockBackground } from "../test/backgroundService";
@@ -1570,5 +1570,109 @@ describe("Capture screen — what a lock cut (FR-370, FR-371; R464 b)", () => {
     await user.click(await screen.findByRole("button", { name: "Got it" }));
     expect(await screen.findByText(/The library service is busy/)).toBeTruthy();
     expect(screen.getByText(MANY)).toBeTruthy();
+  });
+});
+
+describe("Capture screen — Check again", () => {
+  const post = `POST /projects/${P1}/scheduled-checks`;
+  it("never sets a schedule when Check again is left at Never", async () => {
+    const { m, user } = await setup();
+    expect((screen.getByLabelText(scheduled.checkAgain) as HTMLSelectElement).value).toBe("never");
+    await screen.findByText(scheduled.empty);
+    const reads = m.bodies(`GET /projects/${P1}/scheduled-checks`).length;
+    await user.type(profileBox(), PROFILE);
+    await captureAndStart(user);
+    await screen.findByRole("region", { name: "Capture queue" });
+    expect(m.bodies(post)).toEqual([]);
+    expect(m.bodies(`GET /projects/${P1}/scheduled-checks`)).toHaveLength(reads);
+  });
+
+  it("Check again: every week after Capture profile posts the schedule without until and maxItems; S4 shown with a Posts from date", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    onTestFinished(release);
+    vi.setSystemTime(new Date("2026-12-09T10:00:00Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
+    const { m, user } = await setup({ profileHold: gate, scheduled: { [P1]: { checks: [], candidates: [], timeZone: "Pacific/Auckland" } } });
+    await user.type(profileBox(), PROFILE);
+    fireEvent.change(screen.getByLabelText("Posts from"), { target: { value: "2024-10-05" } });
+    fireEvent.change(screen.getByLabelText("Posts until"), { target: { value: "2026-01-06" } });
+    await user.type(screen.getByLabelText("Maximum number of items"), "3");
+    await user.type(screen.getByLabelText("Legal basis"), "Public task");
+    await user.selectOptions(screen.getByLabelText(scheduled.checkAgain), "weekly");
+    expect(screen.getByText(scheduled.sinceHint)).toBeTruthy();
+    await captureAndStart(user);
+    await waitFor(() => expect(m.bodies(`POST /projects/${P1}/capture-profile`)).toHaveLength(1));
+    expect(m.bodies(post)).toEqual([]);
+    release();
+    await screen.findByText(scheduled.captureScheduled("weekly", "7 Dec 2027"));
+    expect(m.bodies(post)).toEqual([{ url: PROFILE, every: "weekly", legalBasis: "Public task", title: "Example Channel", options: { since: "2024-10-05", quality: "720p", transcribeModel: "medium" } }]);
+  });
+
+  it("a Start answered after switching projects cannot schedule or report on the other project", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    onTestFinished(release);
+    const { m, user, view } = await setup({ profileHold: gate });
+    await user.type(profileBox(), PROFILE);
+    await user.selectOptions(screen.getByLabelText(scheduled.checkAgain), "daily");
+    await captureAndStart(user);
+    const start = `POST /projects/${P1}/capture-profile`;
+    await waitFor(() => expect(m.bodies(start)).toHaveLength(1));
+    view.rerender(<Capture key={P2} client={m.client} projectId={P2} />);
+    await screen.findByText(scheduled.empty);
+    release();
+    await waitFor(() => expect(m.settled(start)).toBe(1));
+    expect(m.bodies(post)).toEqual([]);
+    expect(m.bodies(`POST /projects/${P2}/scheduled-checks`)).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Capture queue" })).toBeNull();
+  });
+
+  it("a Start answered after a confirmed lock and unlock cannot re-create its queue or set a schedule", async () => {
+    let locked = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    onTestFinished(release);
+    const { m, user } = await setup({
+      profileHold: gate,
+      scheduleReadError: () => locked ? errorResponse(423, "PROJECT_LOCKED", "Project locked.") : undefined,
+    });
+    await user.type(profileBox(), PROFILE);
+    await user.selectOptions(screen.getByLabelText(scheduled.checkAgain), "weekly");
+    await captureAndStart(user);
+    const start = `POST /projects/${P1}/capture-profile`;
+    await waitFor(() => expect(m.bodies(start)).toHaveLength(1));
+    locked = true;
+    act(() => m.emit("library.state", { open: true }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: scheduled.heading })).toBeNull());
+    locked = false;
+    act(() => m.emit("library.state", { open: true }));
+    await screen.findByText(scheduled.empty);
+    release();
+    await waitFor(() => expect(m.settled(start)).toBe(1));
+    expect(m.bodies(post)).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Capture queue" })).toBeNull();
+    expect(screen.queryByText(scheduled.captureScheduled("weekly", "7 Dec 2027"))).toBeNull();
+  });
+
+  it("an unsuccessful Start never sets a schedule", async () => {
+    const { m, user } = await setup({ profileAnswer: () => errorResponse(403, "POLICY_DENIED", "Capture refused.", "Protocol expired.") });
+    await user.type(profileBox(), PROFILE);
+    await user.selectOptions(screen.getByLabelText(scheduled.checkAgain), "daily");
+    await captureAndStart(user);
+    await screen.findByText(/Protocol expired/);
+    expect(m.bodies(post)).toEqual([]);
+  });
+
+  it("keeps the capture when setting its schedule is refused, showing S6 with the rule's reason as text", async () => {
+    const why = "No capture of <b>profiles</b>.";
+    const { user } = await setup({ scheduleWriteError: () => errorResponse(403, "POLICY_DENIED", "Capture refused.", why) });
+    await user.type(profileBox(), PROFILE);
+    await user.selectOptions(screen.getByLabelText(scheduled.checkAgain), "daily");
+    await captureAndStart(user);
+    const message = await screen.findByText(scheduled.captureScheduleFailed(why));
+    expect(message.closest("[dir=auto]")).toBeTruthy();
+    expect(message.closest('[role="status"]')).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Capture queue" })).toBeTruthy();
   });
 });
