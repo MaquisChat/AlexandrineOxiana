@@ -1,6 +1,6 @@
 import { MAX_ADDRESS_LENGTH, timeZoneName } from "@ao/core";
 import {
-  LibraryClosedError, ProjectLockedError, SchedulesNewerError, SchedulesUnreadableError,
+  SchedulesNewerError, SchedulesUnreadableError,
   checkCaptureAllowed, listSchedules, pauseSchedule, plainReason, profileCandidates, removeSchedule, resumeSchedule,
   scheduledOptions, setSchedule, type ProfileSchedule, type ScheduleInput,
 } from "@ao/library";
@@ -10,6 +10,7 @@ import {
 } from "@ao/shared";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { ApiError, badRequest } from "../errors.js";
+import { scheduleAccess } from "../profile-checks.js";
 import type { Session } from "../state.js";
 import { bodyAs, optStr, paramsOf, str, type Ctx } from "./util.js";
 
@@ -38,10 +39,10 @@ export function registerScheduledChecks(app: FastifyInstance, { state }: Ctx): v
     if (req.caller !== "ui") throw new ApiError(403, "FORBIDDEN", "Only the desktop app can do this.");
     const s = state.requireSession();
     const id = paramsOf(req).id!;
-    const locks = s.repo.lockAsksOf(id);
+    const access = scheduleAccess(state, s, id);
     const guard = () => {
-      if (state.session !== s || s.closing.signal.aborted) throw new LibraryClosedError();
-      if (!s.repo.isUnlocked(id) || s.repo.lockPending(id) || s.repo.lockAsksOf(id) !== locks) throw new ProjectLockedError(id);
+      const denied = access();
+      if (denied) throw denied;
     };
     guard();
     try {
@@ -79,7 +80,7 @@ export function registerScheduledChecks(app: FastifyInstance, { state }: Ctx): v
 
   async function changed(sch: ProfileSchedule, s: Session, id: string, guard: () => void): Promise<ScheduledCheckResponse> {
     guard();
-    holder.itemsChanged();
+    holder.itemsChanged(id);
     const held = await holder.holdOf(s, id);
     guard();
     return { check: view(sch, id, held) };
@@ -102,7 +103,7 @@ export function registerScheduledChecks(app: FastifyInstance, { state }: Ctx): v
     state.requireWritable();
     await removeSchedule(s.repo, id, paramsOf(req).sid!);
     guard();
-    holder.itemsChanged();
+    holder.itemsChanged(id);
     return { removed: true };
   }));
   // Even on a read-only library, the holder answers a held attempt with CHECK_HELD and its reason.

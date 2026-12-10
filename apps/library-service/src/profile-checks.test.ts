@@ -84,6 +84,7 @@ const repo = {
   listProjects: () => projects.map((id) => ({ id })),
   isUnlocked: (id: string) => !locked.has(id),
   lockPending: () => false,
+  lockAsksOf: () => 0,
   getProject: () => ({ automation: { transcribeNewMedia: transcribeSwitch } }),
 };
 
@@ -133,6 +134,7 @@ const deps: ProfileCheckDeps = {
       const err = doorError;
       throw err;
     }
+    how?.beforeStart?.();
     return { runId } as DownloadRunSummary;
   },
 };
@@ -695,6 +697,32 @@ describe("locks, memory and settling", () => {
     }
     expect(doorCalls).toEqual([]);
     expect(writes).toEqual([]);
+  });
+
+  it("simultaneous Check now requests for different schedules of one project claim one start", async () => {
+    schedules.set("p1", [sch("s1"), sch("s2")]);
+    let release!: () => void;
+    const both = new Promise<void>((r) => (release = r));
+    let reads = 0;
+    holder = new ProfileChecks({
+      ...deps,
+      projectPolicy: async (r, pid) => {
+        if (++reads === 2) release();
+        await both;
+        return deps.projectPolicy(r, pid);
+      },
+    });
+    begin();
+    const one = holder.checkNow(state, session, "p1", "s1");
+    const two = holder.checkNow(state, session, "p1", "s2");
+    const answers = await Promise.allSettled([one, two]);
+    expect(answers.filter((a) => a.status === "fulfilled")).toHaveLength(1);
+    expect(answers.filter((a) => a.status === "rejected")).toMatchObject([{ reason: { code: "CHECK_HELD", reason: "busy" } }]);
+    expect(doorCalls).toHaveLength(1);
+    expect(attempts()).toHaveLength(1);
+    doorCalls[0]!.end();
+    await advance(0);
+    expect(holder.memory().going).toBe(0);
   });
 
   it("checkNow starts the check with trigger now, counts for the core, and refuses a second while it runs", async () => {

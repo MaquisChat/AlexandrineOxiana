@@ -511,6 +511,92 @@ describe("the door's order (Ruling R837 (6), M4)", () => {
   });
 });
 
+describe("the registration of a check after preflight", () => {
+  async function setup(encrypted = false) {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted });
+    const input = { url: urlOf(HANDLES[0]), every: "daily", options: { quality: "720p" } } as const;
+    const sch = await setSchedule(repo(), pid, input);
+    const base = `/projects/${pid}/scheduled-checks`;
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let release!: (installed: boolean) => void;
+    const tools = new Promise<boolean>((r) => (release = r));
+    vi.spyOn(svc.state.downloads, "videoToolsInstalled").mockImplementationOnce(() => {
+      reach();
+      return tools;
+    });
+    return { pid, input, sch, base, action: (verb: string) => call({ method: "POST", url: `${base}/${sch.id}/${verb}` }), reached, release };
+  }
+
+  it.each([
+    ["lock and unlock", 423, "PROJECT_LOCKED", undefined],
+    ["library switch", 409, "LIBRARY_CLOSED", undefined],
+    ["starts held", 409, "CHECK_HELD", "read-only"],
+    ["another download", 409, "CHECK_HELD", "busy"],
+  ] as const)("Check now after %s during Video tools preflight registers nothing", async (change, status, code, reason) => {
+    const { pid, sch, action, reached, release } = await setup(change === "lock and unlock");
+    const request = action("check-now");
+    await reached;
+    if (change === "lock and unlock") {
+      expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+      expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    } else if (change === "library switch") {
+      expect((await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Other"), name: "Other" } })).status).toBe(200);
+    } else if (change === "starts held") {
+      vi.spyOn(svc.state, "startsHeld", "get").mockReturnValue(true);
+    } else {
+      vi.spyOn(svc.state.downloads, "heldIn").mockImplementation((id) => id === pid);
+    }
+    const going = svc.state.profileChecks.memory().going;
+    release(true);
+    const r = await request;
+    if (change === "library switch" || change === "lock and unlock") expect(going).toBe(0);
+    expect(starts).toEqual([]);
+    expect(r.status).toBe(status);
+    expect(r.body).not.toContain(sch.url);
+    expect(r.json.error.code).toBe(code);
+    expect(r.json.error.reason).toBe(reason);
+    if (change === "library switch") {
+      expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+    }
+    expect(await listSchedules(repo(), pid)).toEqual([sch]);
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+  });
+
+  it.each(["pause", "remove", "set", "pause as tool fails"] as const)("a scheduled start after %s during Video tools preflight records nothing", async (change) => {
+    const { pid, input, base, action, reached, release } = await setup();
+    shift += 2 * DAY;
+    await reached;
+    const changed = change === "set"
+      ? await call({ method: "POST", url: base, body: { ...input, every: "weekly" } })
+      : await action(change === "pause as tool fails" ? "pause" : change);
+    expect(changed.status, changed.body).toBe(200);
+    const saved = await listSchedules(repo(), pid);
+    const going = svc.state.profileChecks.memory().going;
+    release(change !== "pause as tool fails");
+    await core()!.idle();
+    expect(starts).toEqual([]);
+    expect(going).toBe(0);
+    expect(await listSchedules(repo(), pid)).toEqual(saved);
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+  });
+
+  it("Check now continues after another project's schedule changes during preflight", async () => {
+    const { action, reached, release } = await setup();
+    const other = await project({ name: "Other project" });
+    const sch = await schedule(other, HANDLES[1]);
+    const pending = action("check-now");
+    await reached;
+    expect((await call({ method: "POST", url: `/projects/${other}/scheduled-checks/${sch.id}/pause` })).status).toBe(200);
+    release(true);
+    expect((await pending).status).toBe(200);
+    expect(starts).toHaveLength(1);
+    await afterEnds(1);
+  });
+});
+
 describe("a library move during a scheduled check (Ruling R837 (3))", () => {
   const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
   /** Moves the library; the download held at the move's stop is let go once the drain has asked the run to stop. */

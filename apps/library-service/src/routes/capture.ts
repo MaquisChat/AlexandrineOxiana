@@ -208,7 +208,7 @@ export async function startProfileRun(
   projectId: string,
   url: string,
   opts: RunOptions,
-  how?: { startedBy?: CaptureStartedBy; onEnd?: (end: RunEnd) => void },
+  how?: { startedBy?: CaptureStartedBy; beforeStart?: () => void; onEnd?: (end: RunEnd) => void },
 ): Promise<DownloadRunSummary> {
   requireUnlocked(s, projectId); // nothing about its captures before the lock and the rules (I1)
   // A link the runs refuse (a single post, another site) is refused here, before any capture queue or run exists (R687 C).
@@ -226,6 +226,7 @@ export async function startProfileRun(
   const ending = state.captureStopping(projectId);
   if (ending) throw new ApiError(409, "CONFLICT", stopping(ending), CAPTURE_STOPPING);
   if (state.captureQueues.runningConflict(projectId, [url])) throw new ApiError(409, "CONFLICT", PROFILE_RUNNING, CAPTURE_RUNNING);
+  how?.beforeStart?.();
   return state.downloads.start(s, projectId, url, opts, how);
 }
 
