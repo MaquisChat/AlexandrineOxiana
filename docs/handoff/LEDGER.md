@@ -4248,4 +4248,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) The launcher and packaging builders started from staging commit ca44d6bb. The native launcher closes extra POSIX handles before executing the worker, preserving its process ID and standard streams. The packaged library service ships the launcher with its other resources.
 (3) The work goes through independent review, fixes, a second look, and verification. The build request then goes to `claude/pdf-reader-highlights` and triggers its two GitHub workflows. FR-893 is held for the following build at `held/fr-893-index-swap` (26714875).
 
-Next ruling R1004; next list number FR-900.
+## R1004 — Worker-isolation full review is READY after the Mac launcher staging fix; coordinator checks pass; release request not yet made (00:31 UTC, 10 December 2026)
+
+(1) **Joined implementation:** source 528eecf6 and packaging 8a7d70f1 are joined at 73ffc805. Independent review P2 found a missing Mac launcher staging check and held the candidate. Fresh fix 00d41ea8 rejects a missing, nonexecutable, symlink, or directory launcher without clearing the prior stage. The second look is READY.
+(2) **Review evidence:** the reviewer verified that Linux `close_range` and the old-kernel fallback both close inherited descriptors 142 and 145 above a lowered limit. Planted faults showed that the tests catch wrong worker and parent PIDs and distinguish an exec failure from an ordinary worker exit with code 127.
+(3) **Coordinator checks:** using Node 22.23.5 and pnpm 10.28.0, the exact frozen root installer creates the helper; 73/73 own-process tests pass with actual source Python and fake-speech lifecycle; guarded relocated-service smoke passes; launch-check 66 and portable Mac staging 46 pass.
+(4) **Release preparation:** release merge 2d024c75 is prepared locally from published build 29 at 5e4887d. Compared with checked commit 00d41ea8, its only tree difference is the build-request JSON at 29. Pre-request branch checks are underway; Apple execution and signing await the hosted run. No build request has been made.
+
+Next ruling R1005; next list number FR-900.
