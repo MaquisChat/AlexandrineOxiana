@@ -4366,4 +4366,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) The generic long-lived model fallback and stable revision removal findings are closed. The Node lifecycle candidate passed initial checks. Its second look required quarantine after ambiguous preparation responses and recovery of owned caches after “Use this Mac.” The static and model repair patch also needs to hold the file it verified through removal. Narrow fixes are in progress.
 (3) The join remains held, not released. Build 30 CI #438 attempt 2 is still in App end-to-end Chromium/WebKit. GitHub was checked at 02:43 UTC. The prior Linux unit, scale, scripts/worker, and extension checks passed. Mac #43 is green. No further owner input is needed now because the earlier copy was approved. Once Build 30's CI and Mac checks pass, the owner will have its two checks to try. The external-drive test follows its separate gate.
 
-Next ruling R1022; next list number FR-900.
+## R1022 — External repair joins; Mac, lifecycle, and release gates remain (02:48 UTC, 10 December 2026)
+
+(1) The held external-download join is now `8a89e392`, adding integrated repair `0f2da149` after independent second look. Static and model Install and Update verify the private receipt and current bytes before fetching. Missing or corrupt content can be repaired. An unreadable receipt stops before network access. Remove pins the exact generation and takes atomic no-replace custody with recorded identity. Unknown or corrupt retirees remain untouched. The shared no-replace rename helper also serves offline model staging.
+(2) Coordinator final joined scoped files passed 40 control, 7 model receipt, 7 model preparation, 20 yt-dlp, 1 joined HTTP external test, and 4 HTTP guard checks. The separate model upgrade regression passed and is now joined at `e1196eca`. It covers real Install, Update, and Remove with identical bytes across different pinned revisions. Actual Mac ACL, rename, and drive behavior remain gated. Node lifecycle fixes and full review are pending. The join is held and unshipped.
+(3) CI #438 attempt 2 is still in App end-to-end Chromium/WebKit as of 02:48 UTC. Its earlier Linux unit, scale, scripts/worker, and extension checks passed. Mac #43 remains green. Full release checks remain gated. No behavior is released.
+
+Next ruling R1023; next list number FR-900.
