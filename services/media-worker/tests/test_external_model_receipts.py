@@ -8,6 +8,7 @@ import pytest
 
 from ao_worker import external_model_receipts, model_stage
 from ao_worker.external_tool_receipts import ArtifactPin, ReceiptError, ToolReceipts
+from ao_worker.jobs import JobError
 
 
 class Store:
@@ -30,6 +31,15 @@ class Store:
         self.reads += 1
         with io.BytesIO(self.artifacts[generation]) as stream:
             yield stream
+
+    @contextmanager
+    def removing(self, generation):
+        if generation not in self.artifacts:
+            yield None
+            return
+        with self.open_file(generation) as source:
+            yield source
+        del self.artifacts[generation]
 
 
 def streams(files):
@@ -118,8 +128,43 @@ def test_receipt_bound_to_current_drive_model_family_and_revision(tmp_path, pinn
         vault.read("tiny", store)
 
 
+def test_pin_revision_bump_keeps_old_generations_owned_for_explicit_removal(tmp_path, pinned_models, monkeypatch):
+    files, original_revision = pinned_models
+    directory = tmp_path / "receipts"
+    vault = external_model_receipts.ModelReceipts(directory)
+    store = Store()
+    vault.install("tiny", store, streams(files))
+    original = vault.read("tiny", store)
+    orphan = ".ao-artifact-" + "f" * 32
+    store.artifacts[orphan] = b"unreceipted"
+
+    # Revision changes alone invalidate the active receipt, even if all hashes match.
+    new_revision = "b" * 40
+    assert new_revision != original_revision
+    _, pins = external_model_receipts.MODEL_PINS["tiny"]
+    monkeypatch.setitem(external_model_receipts.MODEL_PINS, "tiny", (new_revision, pins))
+    with pytest.raises(ReceiptError):
+        vault.read("tiny", store)
+    root = tmp_path / "jobs"
+    root.mkdir(mode=0o700)
+    (root / "job").mkdir(mode=0o700)
+    with model_stage.open_job_stage(root, "job") as job:
+        with pytest.raises(JobError), model_stage.stage_model("tiny", original, store, job):
+            pytest.fail("a previous revision was staged")
+
+    vault.install("tiny", store, streams(files))
+    current = vault.read("tiny", store)
+    assert current.revision == new_revision
+    assert current.generations != original.generations
+    assert all(name in store.artifacts for name in original.generations.values())
+
+    assert vault.remove("tiny", store, lambda: None)
+    assert store.artifacts == {orphan: b"unreceipted"}
+    assert not list(directory.glob("models-*.json"))
+
+
 def test_tool_names_and_receipts_stay_disjoint(tmp_path, pinned_models):
-    files, revision = pinned_models
+    files, _ = pinned_models
     directory = tmp_path / "receipts"
     models = external_model_receipts.ModelReceipts(directory)
     tools = ToolReceipts(directory)
@@ -133,7 +178,7 @@ def test_tool_names_and_receipts_stay_disjoint(tmp_path, pinned_models):
     assert (directory / f"{expected_tool_key}.json").is_file()
     assert len(list(directory.glob("models-*.json"))) == 1
     with pytest.raises(ReceiptError):
-        tools.install(f"model-tiny-{revision}", tools_store, {pin: io.BytesIO(data)})
+        tools.install("model-tiny", tools_store, {pin: io.BytesIO(data)})
     with pytest.raises(ReceiptError):
         ToolReceipts(directory, role="models").install("ffmpeg", models_store, {pin: io.BytesIO(data)})
     with tools.stage("ffmpeg", tools_store) as stage:
