@@ -9,7 +9,9 @@ export type EntityType =
   | "participant"
   | "session"
   | "consent"
-  | "project";
+  | "project"
+  /** A scheduled profile check (Phase 2, stage 1): `<Project>/schedules.json`. */
+  | "schedule";
 
 export interface Change {
   /** UUIDv7; sortable by creation time. */

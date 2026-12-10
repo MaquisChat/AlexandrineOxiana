@@ -362,7 +362,7 @@ export function createProfileCapture(core: CaptureCore) {
     profileUrl: string,
     opts: ProfileCaptureOptions,
     onProgress?: (done: number, total: number, outcome: CaptureOutcome) => void,
-    control?: { cancelled?: () => boolean; signal?: AbortSignal; hooks?: RunHooks },
+    control?: { cancelled?: () => boolean; signal?: AbortSignal; hooks?: RunHooks; listStop?: AbortSignal },
   ): Promise<ProfileCaptureReport> {
     // FR-665: a run whose fetch failed says when its address held a secret the app does not keep.
     return noteHeldSecret(await captureProfileRun(projectId, profileUrl, opts, onProgress, control), opts.heldSecret === true || addressHeldSecret(profileUrl));
@@ -373,14 +373,14 @@ export function createProfileCapture(core: CaptureCore) {
     profileUrl: string,
     opts: ProfileCaptureOptions,
     onProgress?: (done: number, total: number, outcome: CaptureOutcome) => void,
-    control?: { cancelled?: () => boolean; signal?: AbortSignal; hooks?: RunHooks },
+    control?: { cancelled?: () => boolean; signal?: AbortSignal; hooks?: RunHooks; listStop?: AbortSignal },
   ): Promise<ProfileCaptureReport> {
     if (opts.cookiesFromBrowser && !core.acknowledged(projectId)) throw new AcknowledgementRequiredError(projectId);
     const c = classifyUrl(profileUrl);
     if ((c.kind !== "profile" && c.kind !== "playlist") || c.platform === "other") return failedReport("UNSUPPORTED_URL");
     if (invalidOptions(opts)) return failedReport("INVALID_OPTIONS");
     // R669 item 2: the platform's lane is taken per listing and per video inside the run, not for the run.
-    return run(projectId, c, opts, onProgress, control?.cancelled, control?.signal, control?.hooks);
+    return run(projectId, c, opts, onProgress, control?.cancelled, control?.signal, control?.hooks, control?.listStop);
   }
 
   /** One enumeration of a profile link (no waits, nothing stored): what a capture would take. */
@@ -421,6 +421,8 @@ export function createProfileCapture(core: CaptureCore) {
     isCancelled: () => boolean = () => false,
     signal?: AbortSignal,
     hooks?: RunHooks,
+    /** A download run's own Stop (Ruling R837 (4)): ends a listing at once, as a cut does at the worker; the run ends stopped. */
+    listStop?: AbortSignal,
   ): Promise<ProfileCaptureReport> {
     /** Ended from outside (Task 63 I3): nothing more is stored, the run ends here (its batch stays as an interrupted one). */
     const check = () => {
@@ -526,8 +528,14 @@ export function createProfileCapture(core: CaptureCore) {
     // 2. Enumerate each listing (tab).
     let results: ListingResult[] = [];
     let toolVersion = "unknown";
+    const listSignal = listStop ? (signal ? AbortSignal.any([signal, listStop]) : listStop) : signal;
     for (;;) {
-      const r = await core.inLane(platform, () => enumerate(projectId, c, opts, tool, signal));
+      const r = await core.inLane(platform, () => enumerate(projectId, c, opts, tool, listSignal));
+      // The run's own Stop asked while the list was read (not a cut): the run ends stopped, nothing stored (R837 (4)).
+      if (listStop?.aborted && !isCancelled()) {
+        endAs("stop");
+        return audited(projectId, platform, report);
+      }
       // Rate limited, even part-way through a list: wait and list again, or pause (not once ended, N7).
       // With hooks, a listing that lost its connection waits on the same schedule, from the first
       // failure (there is no video of its own to fail first, R674 C1).

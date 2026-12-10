@@ -30,3 +30,4 @@ export * from "./library-place.js";
 export * from "./interrupted-changes.js";
 export * from "./library-move.js";
 export * from "./background.js";
+export * from "./scheduled-checks.js";

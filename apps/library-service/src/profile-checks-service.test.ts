@@ -1,0 +1,666 @@
+/**
+ * Stage 1, Task 3: scheduled profile checks in the real service (as downloads-routes.test.ts: the library's in-process
+ * stand-in worker running the fake yt-dlp over synthetic TikTok profiles). The wall clock is the service's injected
+ * `now`, moved by hand; the core's tick is the service's test option `profileCheckTickMs` (1 s). The timing core counts
+ * the LONGER of the wall and the steady clock, so a wall clock moved forward makes a check due without waiting; a wall
+ * clock left still lets only real seconds pass, far from the 2 minutes. A test waits for passes of the core (its read
+ * of the schedules) and for a run's end, never for a time.
+ */
+import { writeFileSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { Writable } from "node:stream";
+import { WorkerClient, WorkerJobError, deviceDeps, listSchedules, plainReason, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
+import type { RunEnd } from "./downloads.js";
+import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
+
+const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
+const auth = { authorization: `Bearer ${TOKEN}` };
+const PASS = "correct horse battery staple";
+const GOV = `identifiability:
+  containsIdentifiable: false
+encryption:
+  atRest: optional
+consent:
+  requireLegalBasis: false
+processing:
+  metadata_lookup: []
+captureMethods: [manual_upload, downloader]
+`;
+const T0 = 1767312000;
+const MIN = 60_000;
+const DAY = 24 * 60 * MIN;
+const TICK_MS = 1000;
+
+const HANDLES = ["fake.dancer", "other.dancer", "third.dancer"] as const;
+const urlOf = (h: string) => `https://www.tiktok.com/@${h}`;
+const idOf = (h: number) => (n: number) => `7${h}00000000000000${String(n).padStart(2, "0")}`;
+const profile = (handle: string, id: (n: number) => string, n = 3) => ({
+  platform: "tiktok",
+  handle,
+  displayName: `Display ${handle}`,
+  bio: "Synthetic test profile. Nothing here is real.",
+  links: [],
+  avatar: "https://p16.example/avatar.jpeg",
+  followers: 1200,
+  following: 34,
+  items: Array.from({ length: n }, (_, i) => ({ id: id(n - i), caption: `Dance number ${n - i} at the market`, timestamp: T0 + (n - i) * 86400 })),
+});
+
+let tmp: string;
+let deps: Deps;
+let svc: LibraryService;
+let tw: ToolWorker;
+let profileFile: string;
+let profiles: Record<string, ReturnType<typeof profile>>;
+let holds: Array<{ pred: (j: SubmittedJob) => boolean; used: boolean; reach: () => void; gate: Promise<void> }>;
+const releases: Array<() => void> = [];
+const savedEnv = { PATH: process.env.PATH, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE };
+/** The service's wall clock: real time plus what a test moved it by. */
+let shift = 0;
+const now = () => new Date(Date.now() + shift);
+
+function hold(pred: (j: SubmittedJob) => boolean): { reached: Promise<void>; release(): void } {
+  let reach!: () => void;
+  const reached = new Promise<void>((r) => (reach = r));
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  releases.push(open);
+  holds.push({ pred, used: false, reach, gate });
+  return { reached, release: open };
+}
+
+async function beforeCapture(job: SubmittedJob): Promise<void> {
+  const handle = /@([\w.]+)/.exec(job.input)?.[1];
+  if (handle && profiles[handle]) writeFileSync(profileFile, JSON.stringify(profiles[handle]));
+  for (const h of holds) {
+    if (h.used || !h.pred(job)) continue;
+    h.used = true;
+    h.reach();
+    await h.gate;
+  }
+}
+
+function provider(): WorkerProvider {
+  return {
+    async start() {
+      return {
+        clientFor: (repo, index) => {
+          const client = new WorkerClient({ repo, worker: { baseUrl: tw.baseUrl, token: tw.token }, pollMs: 5, ...(index ? { index } : {}) });
+          const submit = client.submit.bind(client);
+          // A listing a test hangs never comes back until its signal aborts; then it ends as a cancelled job ends.
+          vi.spyOn(client, "submit").mockImplementation(async (projectId, job) => {
+            if (!job.params?.flatList || !hangListing?.(job.input)) return submit(projectId, job);
+            listingReached?.();
+            return new Promise<never>((_, reject) => {
+              const cancelled = () => reject(new WorkerJobError("CANCELLED", "the job was cancelled"));
+              if (job.signal?.aborted) return cancelled();
+              job.signal?.addEventListener("abort", cancelled, { once: true });
+            });
+          });
+          return client;
+        },
+        versions: async () => ({}),
+        updateTools: async () => ({ ytDlp: { old: null, new: null, managed: false }, galleryDl: { version: null, pinned: true } }),
+        stop: async () => {},
+      };
+    },
+  };
+}
+
+let serviceOpts: ServiceOptions;
+/** The service with the checks' test tick (a test option of the state, set before any library opens). */
+async function createWithTick(): Promise<void> {
+  svc = await createService(serviceOpts);
+  (svc.state.opts as { profileCheckTickMs?: number }).profileCheckTickMs = TICK_MS;
+  watch();
+}
+
+async function start(): Promise<void> {
+  serviceOpts = {
+    token: TOKEN,
+    deps,
+    worker: provider(),
+    autoStartWorker: false,
+    closeGraceMs: 2_000,
+    now,
+    logStream: new Writable({ write: (_c, _e, cb) => cb() }),
+    pairing: { confirmPerMinute: 100 },
+    downloadSleep: async () => {},
+    downloadFreeBytes: async () => null,
+  } as ServiceOptions;
+  await createWithTick();
+}
+
+async function call(r: { method?: "GET" | "POST"; url: string; body?: unknown }) {
+  const res = await svc.app.inject({
+    method: r.method ?? "GET",
+    url: r.url,
+    headers: { ...auth, ...(r.body !== undefined ? { "content-type": "application/json" } : {}) },
+    ...(r.body !== undefined ? { payload: JSON.stringify(r.body) } : {}),
+  });
+  let json: any;
+  try {
+    json = res.json();
+  } catch {
+    json = undefined;
+  }
+  return { status: res.statusCode, json, body: res.body };
+}
+
+async function openLibrary(): Promise<void> {
+  expect((await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Lib"), name: "Lib" } })).status).toBe(200);
+}
+
+async function project(opts: { encrypted?: boolean; name?: string } = {}): Promise<string> {
+  const r = await call({ method: "POST", url: "/projects", body: { name: opts.name ?? "Study", governanceYaml: GOV, encryption: opts.encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } } });
+  expect(r.status, r.body).toBe(200);
+  return r.json.project.id;
+}
+
+/** A quit and a relaunch over the same library (optionally while a download is held: the close cuts it, then it is let go). */
+async function restart(release?: () => void): Promise<void> {
+  if (release) {
+    const runner = svc.state.downloads;
+    const stop = runner.stopProject.bind(runner);
+    let cut!: () => void;
+    const wasCut = new Promise<void>((r) => (cut = r));
+    vi.spyOn(runner, "stopProject").mockImplementation((p, why) => {
+      stop(p, why);
+      if (why === "close") cut();
+    });
+    const closing = svc.close();
+    await wasCut;
+    release();
+    await closing;
+  } else await svc.close();
+  await createWithTick();
+  expect((await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } })).status).toBe(200);
+}
+
+const repo = () => svc.state.session!.repo;
+const schedule = (pid: string, handle: string) => setSchedule(repo(), pid, { url: urlOf(handle), every: "daily", options: {} });
+const runs = async (pid: string) => {
+  const r = await call({ url: `/projects/${pid}/downloads` });
+  expect(r.status, r.body).toBe(200);
+  return r.json.runs as Array<{ runId: string; state: string; url: string }>;
+};
+
+// ---- what the test watches: the core's passes, the runner's starts and their ends ----
+
+interface Core {
+  idle(): Promise<void>;
+}
+let passes = 0;
+let passWaiters: Array<{ at: number; go: () => void }> = [];
+let starts: Array<{ projectId: string; url: string; startedBy: string | undefined }> = [];
+let ends: RunEnd[] = [];
+let endWaiters: Array<{ at: number; go: () => void }> = [];
+let going = 0;
+let mostAtOnce = 0;
+let reads: string[] = [];
+/** Which listings hang (by the address listed), and who is told when one is reached. */
+let hangListing: ((input: string) => boolean) | undefined;
+let listingReached: (() => void) | undefined;
+/** Called as the runner's start is called (after the door let the run through), before the run itself begins. */
+let beforeStart: ((projectId: string) => void) | undefined;
+
+/** Watches the new service's holder and runner (each relaunch makes new ones). */
+function watch(): void {
+  const holder = svc.state.profileChecks as unknown as { items(...a: unknown[]): Promise<unknown>; deps: { listSchedules: typeof listSchedules } };
+  const items = holder.items.bind(holder);
+  vi.spyOn(holder, "items").mockImplementation(async (...a: unknown[]) => {
+    const out = await items(...a);
+    passes++;
+    for (const w of passWaiters.filter((x) => passes >= x.at)) w.go();
+    return out;
+  });
+  const read = holder.deps.listSchedules;
+  holder.deps = { ...holder.deps, listSchedules: (r, pid) => (reads.push(pid), read(r, pid)) };
+  const runner = svc.state.downloads;
+  const start0 = runner.start.bind(runner);
+  vi.spyOn(runner, "start").mockImplementation((s, projectId, url, opts, how) => {
+    starts.push({ projectId, url, startedBy: how?.startedBy });
+    beforeStart?.(projectId);
+    going++;
+    mostAtOnce = Math.max(mostAtOnce, going);
+    return start0(s, projectId, url, opts, {
+      ...how,
+      onEnd: (end) => {
+        going--;
+        ends.push(end);
+        for (const w of endWaiters.filter((x) => ends.length >= x.at)) w.go();
+        how?.onEnd?.(end);
+      },
+    });
+  });
+}
+
+/** Settles after `k` more passes of the core have read the schedules, and those passes have ended. */
+async function afterPasses(k: number): Promise<void> {
+  const at = passes + k;
+  await new Promise<void>((go) => (passes >= at ? go() : passWaiters.push({ at, go })));
+  await core()?.idle();
+}
+/** Settles once `n` runs have ended in all, and the pass that followed has ended (the outcome recorded). */
+async function afterEnds(n: number): Promise<void> {
+  await new Promise<void>((go) => (ends.length >= n ? go() : endWaiters.push({ at: n, go })));
+  await afterPasses(1);
+}
+const core = () => (svc.state.profileChecks as unknown as { core?: Core }).core;
+
+async function auditLines(pid: string): Promise<number> {
+  const s = svc.state.session!;
+  const dir = join(s.lib.root, s.repo.getProject(pid).folder, "audit");
+  let n = 0;
+  for (const f of await readdir(dir)) n += (await readFile(join(dir, f), "utf8")).split("\n").filter((l) => l.trim()).length;
+  return n;
+}
+
+beforeEach(async () => {
+  tmp = await mkdtemp(join(tmpdir(), "ao-profile-checks-"));
+  deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
+  profileFile = join(tmp, "profile.json");
+  profiles = Object.fromEntries(HANDLES.map((h, i) => [h, profile(h, idOf(i + 1))]));
+  writeFileSync(profileFile, JSON.stringify(profiles[HANDLES[0]]));
+  process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
+  process.env.FAKE_PROFILE_FILE = profileFile;
+  holds = [];
+  shift = 0;
+  passes = 0;
+  passWaiters = [];
+  starts = [];
+  ends = [];
+  endWaiters = [];
+  going = 0;
+  mostAtOnce = 0;
+  reads = [];
+  beforeStart = undefined;
+  hangListing = undefined;
+  listingReached = undefined;
+  tw = await startToolWorker({ beforeCapture });
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const r of releases.splice(0)) r();
+  await svc?.close();
+  await tw?.close();
+  process.env.PATH = savedEnv.PATH;
+  if (savedEnv.FAKE_PROFILE_FILE === undefined) delete process.env.FAKE_PROFILE_FILE;
+  else process.env.FAKE_PROFILE_FILE = savedEnv.FAKE_PROFILE_FILE;
+  await rm(tmp, { recursive: true, force: true });
+});
+
+describe("scheduled checks in the service", () => {
+  it("three overdue checks after opening run one after another, never two at once, the first no sooner than 2 minutes", async () => {
+    await start();
+    await openLibrary();
+    const pids: string[] = [];
+    for (const h of HANDLES) {
+      const pid = await project({ name: `Study ${h}` });
+      await schedule(pid, h);
+      pids.push(pid);
+    }
+    // Two days on, the app is opened again: all three are overdue.
+    shift += 2 * DAY;
+    await restart();
+    await afterPasses(3);
+    expect(starts).toEqual([]);
+    // Two minutes after the opening: one after another.
+    shift += 2 * MIN;
+    await afterEnds(3);
+    expect(mostAtOnce).toBe(1);
+    expect(starts.map((x) => x.startedBy)).toEqual(["schedule", "schedule", "schedule"]);
+    expect(new Set(starts.map((x) => x.projectId))).toEqual(new Set(pids));
+    for (const pid of pids) {
+      const [sch] = await listSchedules(repo(), pid);
+      expect(sch!.lastAttempt).toMatchObject({ trigger: "scheduled", runId: expect.any(String) });
+      expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 3, removed: 0, back: 0, edited: 0, notSaved: 0, runId: sch!.lastAttempt!.runId });
+      // The Capture screen's queue says a check started it.
+      const q = await call({ url: `/projects/${pid}/captures` });
+      expect(q.json.queues.map((x: { startedBy: string }) => x.startedBy)).toEqual(["schedule"]);
+    }
+    // Not again before their interval.
+    await afterPasses(2);
+    expect(starts).toHaveLength(3);
+  });
+
+  it("a quit during a check does not start it again after the restart (the run shows interrupted; the check is held run-waiting)", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold((j) => j.input.includes(`/video/${idOf(1)(2)}`));
+    shift += 2 * DAY;
+    await held.reached;
+    expect(starts).toHaveLength(1);
+    const [before] = await listSchedules(repo(), pid);
+    const runId = before!.lastAttempt!.runId!;
+    expect(before!.lastAttempt).toMatchObject({ trigger: "scheduled" });
+    expect(before!.lastOutcome).toBeUndefined();
+    await restart(held.release);
+    expect((await runs(pid)).find((r) => r.runId === runId)).toMatchObject({ state: "interrupted" });
+    // Days later, overdue again: held, nothing written, nothing started.
+    shift += 3 * DAY;
+    await afterPasses(3);
+    expect(starts).toHaveLength(1);
+    expect(await svc.state.profileChecks.holdOf(svc.state.session!, pid)).toBe("run-waiting");
+    const [after] = await listSchedules(repo(), pid);
+    expect(after).toEqual(before);
+  });
+
+  it("an encrypted project locked: no pass reads it; unlocked: its overdue check runs 2 minutes later", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    await schedule(pid, HANDLES[0]);
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    shift += 2 * DAY;
+    reads = [];
+    await afterPasses(3);
+    expect(reads).not.toContain(pid);
+    expect(starts).toEqual([]);
+    expect(svc.state.profileChecks.memory()).toEqual({ core: { groups: [], keys: [] }, going: 0, unreadable: 0 });
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    await afterPasses(3);
+    expect(reads).toContain(pid);
+    expect(starts).toEqual([]);
+    shift += 2 * MIN;
+    await afterEnds(1);
+    expect(starts.map((x) => x.projectId)).toEqual([pid]);
+    const [sch] = (await listSchedules(repo(), pid)) as ProfileSchedule[];
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 3 });
+  });
+
+  it("a lock during a check cuts it and records nothing more; the core and the holder forget the project", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    await schedule(pid, HANDLES[0]);
+    const held = hold((j) => j.input.includes(`/video/${idOf(1)(2)}`));
+    shift += 2 * DAY;
+    await held.reached;
+    const [before] = await listSchedules(repo(), pid);
+    expect(before!.lastAttempt).toBeDefined();
+    expect(svc.state.profileChecks.running(pid, before!.id)).toBe(true);
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    expect(svc.state.profileChecks.running(pid, before!.id)).toBe(false);
+    expect(svc.state.profileChecks.memory()).toEqual({ core: { groups: [], keys: [] }, going: 0, unreadable: 0 });
+    held.release();
+    await afterEnds(1);
+    expect(ends[0]!.cut).toBe(true);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    const [after] = await listSchedules(repo(), pid);
+    expect(after).toEqual(before);
+  });
+
+  it("held while the project's rules cannot be read; the door is not asked and the audit log gains nothing", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const s = svc.state.session!;
+    await writeFile(join(s.lib.root, s.repo.getProject(pid).folder, "governance.yaml"), "identifiability: [unclosed\n");
+    const lines = await auditLines(pid);
+    shift += 2 * DAY;
+    await afterPasses(3);
+    expect(starts).toEqual([]);
+    expect(await auditLines(pid)).toBe(lines);
+    expect(await svc.state.profileChecks.holdOf(s, pid)).toBe("rules-unreadable");
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toBeUndefined();
+  });
+
+  it("the manual capture-profile route answers as before: the desktop app's queue, never the schedule's", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const r = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: urlOf(HANDLES[0]) } });
+    expect(r.status, r.body).toBe(200);
+    expect(Object.keys(r.json)).toEqual(["queueId"]);
+    expect(starts).toEqual([{ projectId: pid, url: urlOf(HANDLES[0]), startedBy: undefined }]);
+    await new Promise<void>((go) => (ends.length >= 1 ? go() : endWaiters.push({ at: 1, go })));
+    const q = await call({ url: `/projects/${pid}/captures` });
+    expect(q.json.queues.map((x: { startedBy: string }) => x.startedBy)).toEqual(["desktop"]);
+  });
+});
+
+/** The project's rules file, rewritten as a researcher's change on the Governance screen would leave it. */
+function setRules(pid: string, yaml: string): void {
+  const s = svc.state.session!;
+  writeFileSync(join(s.lib.root, s.repo.getProject(pid).folder, "governance.yaml"), yaml);
+}
+const NO_DOWNLOADER = GOV.replace("captureMethods: [manual_upload, downloader]", "captureMethods: [manual_upload]");
+
+describe("a check refused by the rules after the door (Ruling R837, I1 and I2)", () => {
+  it("the run's own start refused by the rules (changed after the door let it through) is recorded refused with the engine's reason", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    // The door has allowed the check; the rules change before the run's own decision.
+    beforeStart = (p) => setRules(p, NO_DOWNLOADER);
+    shift += 2 * DAY;
+    await afterEnds(1);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "failed" });
+    const reason = (run as { reason?: string }).reason;
+    expect(reason).toEqual(expect.any(String));
+    expect(ends[0]).toMatchObject({ errorCode: "POLICY_DENIED", reason, cut: false });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason });
+  });
+
+  it("rules changed during a run (the engine's POLICY_CHANGED) are recorded refused with the report's own reason", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold((j) => j.input.includes(`/video/${idOf(1)(2)}`));
+    shift += 2 * DAY;
+    await held.reached;
+    setRules(pid, NO_DOWNLOADER);
+    held.release();
+    await afterEnds(1);
+    expect(ends[0]).toMatchObject({ state: "failed", errorCode: "POLICY_CHANGED" });
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "failed", reason: plainReason("POLICY_CHANGED_RUN") });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason: plainReason("POLICY_CHANGED_RUN") });
+  });
+});
+
+describe("the door's order (Ruling R837 (6), M4)", () => {
+  it("rules that refuse AND an acknowledgement missing: the door answers with the rules' refusal, by hand and for a check", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    // A check of the address with a browser sign-in, set while the rules allowed it; the acknowledgement was never given.
+    await setSchedule(repo(), pid, { url: urlOf(HANDLES[0]), every: "daily", options: { cookiesFromBrowser: "firefox" } });
+    setRules(pid, NO_DOWNLOADER);
+    const r = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: urlOf(HANDLES[0]), options: { cookiesFromBrowser: "firefox" } } });
+    expect(r.status, r.body).toBe(403);
+    expect(r.json.error.code).toBe("POLICY_DENIED");
+    const reason = r.json.error.reason as string;
+    expect(reason).toEqual(expect.any(String));
+    expect(reason).not.toContain("acknowledg");
+    // The scheduled check of that address and options: refused with the rules' reason, not the acknowledgement's.
+    shift += 2 * DAY;
+    await afterPasses(3);
+    const [after] = await listSchedules(repo(), pid);
+    expect(after!.lastOutcome).toEqual({ kind: "refused", at: expect.any(String), reason });
+    expect(starts).toEqual([]);
+  });
+
+  it("a lock landing between the door's two lock checks is refused with 423 and starts nothing", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    const workerClient = svc.state.workerClient.bind(svc.state);
+    vi.spyOn(svc.state, "workerClient").mockImplementation(async () => {
+      expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+      return workerClient();
+    });
+    const r = await call({ method: "POST", url: `/projects/${pid}/capture-profile`, body: { url: urlOf(HANDLES[0]) } });
+    expect(r.status, r.body).toBe(423);
+    expect(starts).toEqual([]);
+    expect(svc.state.downloads.memory()).toEqual([]);
+  });
+});
+
+describe("a library move during a scheduled check (Ruling R837 (3))", () => {
+  const video = (h: number, n: number) => (j: SubmittedJob) => j.input.includes(`/video/${idOf(h)(n)}`);
+  /** Moves the library; the download held at the move's stop is let go once the drain has asked the run to stop. */
+  async function moveWhileHeld(release: () => void, afterDrain?: () => Promise<void>): Promise<void> {
+    const drain = svc.state.drainWork.bind(svc.state);
+    let first = true;
+    vi.spyOn(svc.state, "drainWork").mockImplementation(async (ms, which) => {
+      const drained = drain(ms, which);
+      if (!first) return drained;
+      first = false;
+      release();
+      const ok = await drained;
+      await afterDrain?.();
+      return ok;
+    });
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
+  }
+  const holderGoing = () => svc.state.profileChecks.memory().going;
+
+  it("the check's outcome is the continuation's real end (completed), told once; never failed CAPTURE_FAILED", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ state: "finished", cut: false });
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state: "finished" });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "completed", runId: run!.runId });
+    expect(holderGoing()).toBe(0);
+    await afterPasses(2);
+    expect(ends).toHaveLength(1);
+  });
+
+  it("another project's due check does not start while the continuation runs; it starts after it ended", async () => {
+    await start();
+    await openLibrary();
+    const a = await project({ name: "A" });
+    const b = await project({ name: "B" });
+    // A's check is weekly (so it is not due again in the days below); B's daily one is set while A's runs.
+    await setSchedule(repo(), a, { url: urlOf(HANDLES[0]), every: "weekly", options: {} });
+    const held = hold(video(1, 2));
+    shift += 8 * DAY;
+    await held.reached;
+    // B's check is set now: due a day later, so A's is the one going.
+    await schedule(b, HANDLES[1]);
+    const next = hold(video(1, 1));
+    await moveWhileHeld(held.release);
+    await next.reached;
+    // Two days on, B's check is overdue and the first wait after the opening is over: it still waits for A's continuation.
+    shift += 2 * DAY + 2 * MIN;
+    // Three passes, or B's start, whichever comes first: a check of B started here would wait in the platform's lane
+    // behind A's held video, and no pass would follow it.
+    let bStarted!: () => void;
+    const bStart = new Promise<void>((go) => (bStarted = go));
+    beforeStart = (p) => (p === b ? bStarted() : undefined);
+    const at = passes + 3;
+    await Promise.race([bStart, new Promise<void>((go) => (passes >= at ? go() : passWaiters.push({ at, go })))]);
+    expect(starts.map((x) => x.projectId)).toEqual([a]);
+    expect(holderGoing()).toBe(1);
+    next.release();
+    await afterEnds(2);
+    expect(starts.map((x) => x.projectId)).toEqual([a, b]);
+    expect(mostAtOnce).toBe(1);
+    const [schA] = await listSchedules(repo(), a);
+    expect(schA!.lastOutcome).toMatchObject({ kind: "completed" });
+  });
+
+  it("a continuation that does not go on (the run stopped by the person meanwhile) is told with the run's state: stopped; the guard is freed", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const runId = (await runs(pid))[0]!.runId;
+    await moveWhileHeld(held.release, async () => {
+      expect(svc.state.downloads.held(runId)).toBe(false);
+      // Halted by the move, not ended: the check is still going.
+      expect(ends).toEqual([]);
+      expect(holderGoing()).toBe(1);
+      await svc.state.downloads.request(svc.state.session!, pid, runId, "stop");
+    });
+    await svc.state.idle();
+    expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(holderGoing()).toBe(0);
+  });
+
+  it("a continuation dropped because its project is locked after the move is told as cut: nothing is recorded; the guard is freed", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project({ encrypted: true });
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    const [before] = await listSchedules(repo(), pid);
+    await moveWhileHeld(held.release);
+    await svc.state.idle();
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.cut).toBe(true);
+    expect(holderGoing()).toBe(0);
+    expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
+    const [after] = await listSchedules(repo(), pid);
+    expect(after).toEqual(before);
+  });
+});
+
+describe("a Stop asked during a scheduled check's listing (Ruling R837 (4))", () => {
+  it("a listing that hangs: Stop from the downloads list (after a Pause) ends the run stopped, frees the guard, and the next project's check starts", async () => {
+    await start();
+    await openLibrary();
+    const a = await project({ name: "A" });
+    const b = await project({ name: "B" });
+    // A's check is weekly (not due again below); B's daily one is set later, so A's is the one that hangs.
+    await setSchedule(repo(), a, { url: urlOf(HANDLES[0]), every: "weekly", options: {} });
+    hangListing = (input) => input.includes(HANDLES[0]);
+    const reached = new Promise<void>((go) => (listingReached = go));
+    shift += 8 * DAY;
+    await reached;
+    await schedule(b, HANDLES[1]);
+    const runId = (await runs(a))[0]!.runId;
+    expect(svc.state.profileChecks.memory().going).toBe(1);
+    // A Pause during the listing is left as it was (the run goes on listing); a Stop that follows it ends the run.
+    expect((await call({ method: "POST", url: `/projects/${a}/downloads/${runId}/pause` })).status).toBe(200);
+    expect(ends).toEqual([]);
+    expect(svc.state.downloads.held(runId)).toBe(true);
+    const stopped = await call({ method: "POST", url: `/projects/${a}/downloads/${runId}/stop` });
+    expect(stopped.status, stopped.body).toBe(200);
+    await afterEnds(1);
+    expect(ends[0]).toMatchObject({ runId, state: "stopped", cut: false });
+    expect((await runs(a))[0]).toMatchObject({ runId, state: "stopped", total: 0 });
+    const [schA] = await listSchedules(repo(), a);
+    expect(schA!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(svc.state.profileChecks.memory().going).toBe(0);
+    // B's check, due a day later, starts at the next pass once it is due.
+    shift += 2 * DAY;
+    await afterEnds(2);
+    expect(starts.map((x) => x.projectId)).toEqual([a, b]);
+  });
+});

@@ -36,6 +36,8 @@ export const SERVICE_ERROR_CODES = [
   "OPEN_SUPERSEDED",
   "TOOL_NOT_INSTALLED",
   "TOOL_FAILED",
+  // A scheduled profile check that cannot start now ("Check now" while held; its reason is the hold).
+  "CHECK_HELD",
   "INTERNAL",
 ] as const;
 

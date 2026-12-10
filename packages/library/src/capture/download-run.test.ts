@@ -24,7 +24,7 @@ import { storeTranscript } from "../transcript-store.js";
 import { recordingOf } from "../transcription-jobs.js";
 import { InvalidInputError, PolicyDeniedError, type Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
-import { WorkerClient } from "../worker-client.js";
+import { WorkerClient, WorkerJobError } from "../worker-client.js";
 import { CaptureCancelledError, plainReason } from "./errors.js";
 import { DOWNLOAD_GAP_MS, createDownloadRuns, type DownloadRuns, type RunControl, type RunOptions } from "./download-run.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
@@ -133,6 +133,8 @@ const listings = () => worker.submitted.filter((j) => j.type === "capture.downlo
 /** A RunControl a test steers: `ask` is the researcher's Pause or Stop, `cancel` a lock, a close or a quit. */
 function control(over: Partial<RunControl> = {}) {
   const req = new AbortController();
+  /** Aborted by a Stop only (also one that follows a Pause), as the service's (Ruling R837 (4)). */
+  const stopReq = new AbortController();
   const cut = new AbortController();
   const stop = new AbortController();
   let asked: "pause" | "stop" | undefined;
@@ -142,6 +144,7 @@ function control(over: Partial<RunControl> = {}) {
   const ctl: RunControl = {
     requested: () => asked,
     requestedSignal: req.signal,
+    stopSignal: stopReq.signal,
     cancelled: () => cancelled,
     signal: cut.signal,
     halt: () => halted,
@@ -155,6 +158,7 @@ function control(over: Partial<RunControl> = {}) {
     ask(a: "pause" | "stop") {
       asked = a;
       req.abort();
+      if (a === "stop") stopReq.abort();
     },
     cancel() {
       cancelled = true;
@@ -980,5 +984,143 @@ describe("download runs", { timeout: 120_000 }, () => {
     const denials = (await auditEvents(denied.folder)).filter((x) => x.decision?.result === "deny");
     expect(denials).toHaveLength(1);
     expect(denials[0]).toMatchObject({ action: "capture", details: { op: "capture.profile.list" } });
+  });
+});
+
+describe("a Stop asked during the listing (Ruling R837 (4))", { timeout: 120_000 }, () => {
+  /** The listing never comes back until its signal aborts; then it ends as the worker client ends a cancelled job. */
+  function hangListing() {
+    let reach!: () => void;
+    const reached = new Promise<void>((r) => (reach = r));
+    let signal: AbortSignal | undefined;
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => {
+      if (!args[1].params?.flatList) return submit(...args);
+      signal = args[1].signal;
+      reach();
+      return new Promise<never>((_, reject) => {
+        const cancelled = () => reject(new WorkerJobError("CANCELLED", "the job was cancelled"));
+        if (!signal) return;
+        if (signal.aborted) return cancelled();
+        signal.addEventListener("abort", cancelled, { once: true });
+      });
+    });
+    return { reached, signal: () => signal };
+  }
+  const stopAudits = async (folder: string) => (await auditEvents(folder)).filter((e) => e.action === "capture.profile");
+
+  it("ends the listing at once and the run stopped: nothing stored, no video asked, the journal as a Stop leaves it", async () => {
+    const p = await project();
+    const c = control();
+    const listing = hangListing();
+    const id = newRunId();
+    const started = runs.start(p.id, id, TT_PROFILE, OPTS, c.ctl);
+    await listing.reached;
+    expect(listing.signal()!.aborted).toBe(false);
+    c.ask("stop");
+    expect(listing.signal()!.aborted).toBe(true);
+    const run = await started;
+    expect(run).toMatchObject({ state: "stopped", total: 0, done: 0, reason: plainReason("RUN_STOPPED") });
+    expect(c.states()).toEqual(["queued", "downloading", "stopped"]);
+    expect(await runs.get(p.id, id, () => false)).toMatchObject({ state: "stopped", reason: plainReason("RUN_STOPPED") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(itemDownloads()).toEqual([]);
+    expect(await readRunItems(repo, p.id, id)).toEqual([]);
+    expect((await stopAudits(p.folder)).map((e) => e.details?.status)).toEqual(["stopped"]);
+  });
+
+  it("a Stop that follows a Pause ends it too; the Pause alone leaves the listing as it was", async () => {
+    const p = await project();
+    const c = control();
+    const listing = hangListing();
+    const id = newRunId();
+    const started = runs.start(p.id, id, TT_PROFILE, OPTS, c.ctl);
+    await listing.reached;
+    c.ask("pause");
+    expect(listing.signal()!.aborted).toBe(false);
+    c.ask("stop");
+    expect(listing.signal()!.aborted).toBe(true);
+    expect(await started).toMatchObject({ state: "stopped", total: 0, done: 0 });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("a Stop asked after the run went downloading but before its listing began ends the listing as soon as it begins", { timeout: 20_000 }, async () => {
+    const p = await project();
+    let ask: (a: "pause" | "stop") => void = () => {};
+    let once = true;
+    const c = control({
+      onChange: (r) => {
+        if (r.state === "downloading" && once) {
+          once = false;
+          ask("stop");
+        }
+      },
+    });
+    ask = c.ask;
+    const listing = hangListing();
+    const started = runs.start(p.id, newRunId(), TT_PROFILE, OPTS, c.ctl);
+    await listing.reached;
+    expect(listing.signal()!.aborted).toBe(true);
+    expect(await started).toMatchObject({ state: "stopped", total: 0, done: 0 });
+  });
+
+  it("a control without its own Stop signal: the Stop is read from the Pause-or-Stop signal", async () => {
+    const p = await project();
+    const c = control();
+    delete (c.ctl as { stopSignal?: AbortSignal }).stopSignal;
+    const listing = hangListing();
+    const started = runs.start(p.id, newRunId(), TT_PROFILE, OPTS, c.ctl);
+    await listing.reached;
+    c.ask("stop");
+    expect(listing.signal()!.aborted).toBe(true);
+    expect(await started).toMatchObject({ state: "stopped", total: 0, done: 0 });
+  });
+
+  it("a cut (a lock) during the listing still ends as before: cut, nothing more written, interrupted when not held", async () => {
+    const p = await project();
+    const c = control();
+    const listing = hangListing();
+    const id = newRunId();
+    const started = runs.start(p.id, id, TT_PROFILE, OPTS, c.ctl);
+    await listing.reached;
+    c.cancel();
+    expect(listing.signal()!.aborted).toBe(true);
+    await expect(started).rejects.toBeInstanceOf(CaptureCancelledError);
+    expect(c.states()).toEqual(["queued", "downloading"]);
+    expect(await runs.get(p.id, id, () => false)).toMatchObject({ state: "interrupted", total: 0 });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(itemDownloads()).toEqual([]);
+  });
+
+  it("a cut and a Stop during the listing together: the cut wins, as before (its audit line as a cut's)", async () => {
+    const p = await project();
+    const c = control();
+    const listing = hangListing();
+    const started = runs.start(p.id, newRunId(), TT_PROFILE, OPTS, c.ctl);
+    await listing.reached;
+    c.cancel();
+    c.ask("stop");
+    await expect(started).rejects.toBeInstanceOf(CaptureCancelledError);
+    expect((await stopAudits(p.folder)).map((e) => [e.details?.status, e.details?.errorCode])).toEqual([["failed", "CANCELLED"]]);
+  });
+
+  it("a Stop during a video behaves as before: the video in hand is not cut, and the run stops before the next", async () => {
+    const prof = synthetic(3);
+    const p = await project();
+    const id = newRunId();
+    const c = control();
+    let itemSignal: AbortSignal | undefined;
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => {
+      if (args[1].input.includes(prof.items[1]!.id) && !args[1].params?.flatList) {
+        c.ask("stop");
+        itemSignal = args[1].signal;
+      }
+      return submit(...args);
+    });
+    const run = await runs.start(p.id, id, TT_PROFILE, OPTS, c.ctl);
+    expect(itemSignal?.aborted).not.toBe(true);
+    expect(run).toMatchObject({ state: "stopped", done: 2, notCompleted: 1, reason: plainReason("RUN_STOPPED") });
+    expect(itemDownloads()).toEqual([prof.items[0]!.id, prof.items[1]!.id]);
   });
 });
