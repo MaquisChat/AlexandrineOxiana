@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import download
+from .download_storage import check_private_volume
 from .external_tool_receipts import ArtifactIntegrityError, ArtifactPin, ArtifactStore, ReceiptError, ReceiptMissingError, ToolReceipts
 from .jobs import JobCancelled, JobError
 
@@ -31,6 +32,7 @@ def install_external_ytdlp(
     """Install or update on explicit request using the official tag/checksum pair."""
     if store.component != "tools":
         raise ReceiptError("Tool receipts require a verified tools directory.")
+    check_private_volume(private_temp)
     info = private_temp.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ReceiptError("Tool archives require a private local directory.")

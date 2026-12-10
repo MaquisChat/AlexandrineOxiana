@@ -237,3 +237,101 @@ def test_cancelled_replacement_preserves_ownership_without_adopting_orphans(exte
         unexpected = set(folder.iterdir()) - known
         assert receipts.remove("ffmpeg", store, lambda: None)
     assert set(folder.iterdir()) == unexpected
+
+
+@pytest.mark.parametrize("volume", ["external", "private"])
+def test_readonly_volume_refuses_mutations_before_network(external, monkeypatch, volume):
+    import os
+    location, _, receipts, _, requests, _ = external
+    action("ffmpeg", "install")
+    requests.clear()
+    folder = Path(location.folder_path) / "tools"
+    receipt, = receipts.directory.glob("*.json")
+    before = receipt.read_bytes()
+    names = set(folder.iterdir())
+    read_only = (folder if volume == "external" else receipts.directory).stat()
+    fstatvfs = os.fstatvfs
+
+    def mounted_readonly(fd):
+        usage = fstatvfs(fd)
+        if os.path.samestat(os.fstat(fd), read_only):
+            return SimpleNamespace(f_flag=usage.f_flag | os.ST_RDONLY, f_bavail=usage.f_bavail,
+                                   f_frsize=usage.f_frsize)
+        return usage
+
+    monkeypatch.setattr(os, "fstatvfs", mounted_readonly)
+    monkeypatch.setattr(download, "_official_ytdlp_tag", lambda *a: pytest.fail("network lookup"))
+    for mutation in (lambda: action("ffmpeg", "install"), lambda: action("ffmpeg", "remove"), download.update_tools):
+        with pytest.raises(tools.JobError) as error:
+            mutation()
+        assert error.value.code == "TOOL_UNAVAILABLE"
+    from ao_worker.external_tool_install import install_static
+    from ao_worker.external_ytdlp import install_external_ytdlp
+    import errno
+    with download_storage.open_storage(location, "tools") as store:
+        with pytest.raises(OSError) as denied:
+            install_static(toolpins.COMPONENTS["ffmpeg"], store, receipts, receipts.directory,
+                           tools.Progress(None, 1), lambda: False)
+        assert denied.value.errno == errno.EROFS
+        with pytest.raises(OSError) as denied:
+            install_external_ytdlp(store, receipts, receipts.directory, lambda _: None, lambda: False)
+        assert denied.value.errno == errno.EROFS
+    assert not requests and receipt.read_bytes() == before and set(folder.iterdir()) == names
+    if volume == "external":
+        with download_storage.open_storage(location, "tools") as store, receipts.stage("ffmpeg", store) as stage:
+            assert (stage / "archive-0").read_bytes() == b"zzzz"
+
+
+@pytest.mark.parametrize("role", ["external", "private"])
+@pytest.mark.parametrize("mode", [0o500, 0o600])
+def test_directory_denial_on_writable_volume_stops_mutation(external, monkeypatch, role, mode):
+    import os
+    location, _, receipts, _, requests, _ = external
+    action("ffmpeg", "install")
+    requests.clear()
+    folder = Path(location.folder_path) / "tools"
+    receipt, = receipts.directory.glob("*.json")
+    saved = receipt.read_bytes()
+    artifacts = set(folder.iterdir())
+    denied = folder if role == "external" else receipts.directory
+    assert not os.statvfs(denied).f_flag & os.ST_RDONLY
+    old_mode = denied.stat().st_mode & 0o777
+    denied.chmod(mode)
+    try:
+        if os.access(denied, os.W_OK | os.X_OK):
+            pytest.skip("test account can override directory permissions")
+        monkeypatch.setattr(download, "_official_ytdlp_tag", lambda *a: pytest.fail("network lookup"))
+        for mutation in (lambda: action("ffmpeg", "install"), download.update_tools,
+                         lambda: action("ffmpeg", "remove")):
+            with pytest.raises(tools.JobError) as failed:
+                mutation()
+            assert failed.value.code == "TOOL_UNAVAILABLE"
+        if role == "external" and mode == 0o500:
+            with download_storage.open_storage(location, "tools") as store, receipts.stage("ffmpeg", store) as stage:
+                assert (stage / "archive-0").read_bytes() == b"zzzz"
+    finally:
+        denied.chmod(old_mode)
+    assert not requests and receipt.read_bytes() == saved and set(folder.iterdir()) == artifacts
+
+
+@pytest.mark.parametrize("unsupported", [False, True], ids=["acl-denied", "unsupported"])
+def test_descriptor_access_denial_fails_closed(external, monkeypatch, unsupported):
+    import os
+    location, _, _, _, requests, _ = external
+    component = (Path(location.folder_path) / "tools").stat()
+    access = os.access
+    checked = []
+
+    def check(path, mode, *, dir_fd=None, **kwargs):
+        if dir_fd is not None and os.path.samestat(os.fstat(dir_fd), component):
+            checked.append((path, mode))
+            if unsupported:
+                raise NotImplementedError()
+            return False
+        return access(path, mode, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr(os, "access", check)
+    with pytest.raises(tools.JobError) as failed:
+        action("ffmpeg", "install")
+    assert failed.value.code == "TOOL_UNAVAILABLE"
+    assert checked == [(".", os.W_OK | os.X_OK)] and not requests
