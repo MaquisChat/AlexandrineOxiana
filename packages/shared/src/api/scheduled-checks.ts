@@ -1,7 +1,7 @@
 /**
  * Scheduled profile checks (Phase 2, stage 1): a captured YouTube channel, Instagram or TikTok profile captured again
  * by itself every day or every week while the app is open. These are the shapes the library keeps in the project's
- * schedules file and the service and the interface read; the routes' requests and responses come with the list.
+ * schedules file and the service and the interface read, along with the routes' requests and responses.
  */
 import type { DownloadQuality } from "./background.js";
 import type { CaptureBrowser, CaptureContentType } from "./capture.js";
@@ -42,3 +42,104 @@ export type ScheduledCheckOutcome =
   | { kind: "failed"; at: string; code: string }
   | { kind: "paused"; at: string; runId: string }
   | { kind: "stopped"; at: string; runId: string };
+
+/** Why a check waits before making an attempt. */
+export type CheckHold = "read-only" | "run-waiting" | "busy" | "rules-unreadable";
+
+/** The service adds a plain-language reason to failed outcomes for display. */
+export type ScheduledCheckOutcomeView =
+  | Exclude<ScheduledCheckOutcome, { kind: "failed" }>
+  | (Extract<ScheduledCheckOutcome, { kind: "failed" }> & { reason: string });
+
+export interface ScheduledCheckView {
+  id: string;
+  url: string;
+  platform: "youtube" | "instagram" | "tiktok";
+  title?: string;
+  every: ProfileCheckEvery;
+  paused: boolean;
+  since?: string;
+  lastAttemptAt?: string;
+  lastOutcome?: ScheduledCheckOutcomeView;
+  running: boolean;
+  nextDueAt?: string;
+  held?: CheckHold;
+}
+
+export interface ProfileCandidateView {
+  url: string;
+  platform: ScheduledCheckView["platform"];
+  title: string;
+  lastCapturedAt: string;
+  options: ScheduledCaptureOptions;
+}
+
+export interface ScheduledChecksResponse {
+  timeZone?: string;
+  checks: ScheduledCheckView[];
+  candidates: ProfileCandidateView[];
+}
+
+export interface ScheduledCheckSetRequest {
+  url: string;
+  every: ProfileCheckEvery;
+  options?: ScheduledCaptureOptions;
+  legalBasis?: string;
+  title?: string;
+}
+
+export interface ScheduledCheckResponse {
+  check: ScheduledCheckView;
+}
+
+const frequency = { never: "Never", daily: "Every day", weekly: "Every week" } as const;
+
+/** S14 */
+function scheduled(every: ProfileCheckEvery, date: string): string {
+  return `This profile is checked again ${frequency[every].toLowerCase()}; the next check is on ${date}.`;
+}
+
+/** The approved Scheduled checks copy (R935). Dates are formatted by the caller. */
+export const SCHEDULED_CHECK_TEXT = {
+  checkAgain: "Check again", // S1
+  frequency, // S2, S10
+  checkAgainHint:
+    "With every day or every week, the app captures this profile again by itself while it is open, and saves what is new as this capture does. A check always reads the whole profile: a “Posts until” date and a maximum number of items are not kept for it.", // S3
+  sinceHint: "Checks keep the “Posts from” date, so posts removed from the platform are not noticed for this profile.", // S4
+  captureScheduled: (every: ProfileCheckEvery, date: string): string => `The capture has started. ${scheduled(every, date)}`, // S5
+  captureScheduleFailed: (reason: string): string =>
+    `The capture has started, but its scheduled check could not be set: ${reason} Set it under “Scheduled checks” below.`, // S6
+  heading: "Scheduled checks", // S7
+  intro:
+    "These profiles are captured again by themselves while the app is open. A check that was due while the app was closed runs once, a few minutes after the library is opened.", // S8
+  empty: "No profile is checked by itself yet. Choose “Check again” when you capture a profile, or add one you captured earlier.", // S9
+  columns: { profile: "Profile", frequency: "How often", lastCheck: "Last check", nextCheck: "Next check" }, // S10, S29, S30
+  removed: "The scheduled check of this profile is removed. Nothing it captured is removed.", // S11
+  actions: { checkNow: "Check now", pause: "Pause", resume: "Resume", remove: "Remove", addProfile: "Add a profile", add: "Add", cancel: "Cancel" }, // S12
+  checkStarted: "The check has started. Its progress is shown in the capture queue.", // S13
+  scheduled, // S14
+  notChecked: "Not checked yet", // S15
+  refused: (date: string, reason: string): string => `${date} — could not run: ${reason}`, // S16
+  failed: (date: string, reason: string): string => `${date} — failed: ${reason}`, // S17
+  unfinished: (date: string): string => `${date} — did not finish. Press “Resume downloads” to go on, or stop that download.`, // S20
+  stopped: (date: string): string => `${date} — stopped by you`, // S21
+  checking: "Checking now", // S22
+  paused: "Paused", // S23
+  pausedNextCheck: "—", // S23
+  held: {
+    "run-waiting": "Waiting: a download of this project did not finish. Press “Resume downloads”, or stop it, and checks go on.", // S24
+    busy: "Waiting for another download of this project to finish.", // S25
+    "read-only": "Waiting: the library cannot be changed right now.", // S26
+    "rules-unreadable": "Waiting: this project's rules cannot be read. Repair them on the Governance screen, and checks go on.", // S42
+  } satisfies Record<CheckHold, string>,
+  dueNow: "Due now", // S27
+  queueStarted: "Started by a scheduled check.", // S28
+  candidate: (platformLabel: string, title: string): string => `${platformLabel} · ${title}`, // S29
+  addProfileHint: "The check repeats the options of this profile's last capture, with the legal basis you confirm here.", // S31
+  legalBasisHint:
+    "This project's rules need a legal basis for social-media data that can identify people. Confirm it here; each check records it with what it saves.", // S32
+  noCandidates: "There is no profile captured earlier in this project to add. Capture a profile above and choose “Check again”.", // S33
+  newer: "The scheduled checks of this project were saved by a newer version of the app, so they do not run here. Update the app to change them.", // S34
+  unreadable: "The scheduled checks of this project could not be read, so none of them runs. Nothing else in the project is affected.", // S35
+  saveFailed: "This could not be saved.", // S37
+} as const;
