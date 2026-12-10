@@ -249,6 +249,11 @@ class ToolReceipts:
         location, artifacts = self._pinned_artifacts(component, store, expected_pins)
         return location, {item.pin.name: item.generation for item in artifacts}
 
+    def pins(self, component: str, store: ArtifactStore) -> tuple[ArtifactPin, ...]:
+        """Read private receipt metadata without opening any external artifacts."""
+        _, artifacts = self._pinned_artifacts(component, store, None)
+        return tuple(item.pin for item in artifacts)
+
     @contextmanager
     def stage(
         self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin] | None = None,
