@@ -10,7 +10,7 @@ import secrets
 import stat
 import struct
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import BinaryIO, Iterator
 
@@ -187,6 +187,23 @@ class ArtifactDirectory:
             raise ValueError("invalid artifact generation name")
         with _regular_file(fd, name, os.fstat(fd).st_dev) as source:
             yield source
+
+    @contextmanager
+    def removing(self, name: str) -> Iterator[BinaryIO | None]:
+        """Unlink the inspected generation on successful verification by the caller."""
+        fd = self._descriptor()
+        with ExitStack() as stack:
+            try:
+                source = stack.enter_context(self.open_file(name))
+            except FileNotFoundError:
+                yield None
+            else:
+                yield source
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if entry.st_nlink != 1 or not os.path.samestat(entry, os.fstat(source.fileno())):
+                    raise OSError(errno.ESTALE, "artifact generation has changed")
+                os.unlink(name, dir_fd=fd)
+            os.fsync(fd)
 
     def store(self, source: BinaryIO, *, size: int, sha256: str) -> str:
         """Return a fresh generation name after verification. Only a private receipt activates it."""

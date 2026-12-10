@@ -1,7 +1,7 @@
 """Private receipts for complete external model snapshots."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, BinaryIO
@@ -28,13 +28,18 @@ class ModelReceipts:
     def __init__(self, directory: Path) -> None:
         self._receipts = ToolReceipts(directory, role="models")
 
-    def install(self, model: str, store: ArtifactStore, inputs: Mapping[str, BinaryIO]) -> None:
+    def install(self, model: str, store: ArtifactStore, inputs: Mapping[str, BinaryIO], *,
+                check_cancelled: Callable[[], None] | None = None) -> None:
         """Publish only after all built-in pinned files have been stored and verified."""
         component, _, pins = _snapshot(model)
         inputs = dict(inputs)
         if inputs.keys() != {pin.name for pin in pins}:
             raise ReceiptError("Tool receipt does not match the expected pins.")
-        self._receipts.install(component, store, {pin: inputs[pin.name] for pin in pins})
+        self._receipts.install(component, store, {pin: inputs[pin.name] for pin in pins}, check_cancelled=check_cancelled)
+
+    def remove(self, model: str, store: ArtifactStore, check_cancelled: Callable[[], None]) -> bool:
+        component, _, _ = _snapshot(model)
+        return self._receipts.remove(component, store, check_cancelled)
 
     def read(self, model: str, store: ArtifactStore) -> ModelReceipt:
         """Return the latest complete receipt. The job must still verify the external bytes."""

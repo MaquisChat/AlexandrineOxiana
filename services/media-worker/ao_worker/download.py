@@ -399,6 +399,11 @@ def gallerydl_version() -> str | None:
 
 def update_tools() -> dict:
     """`POST /tools/update`: updates the managed yt-dlp; others are reported unchanged."""
+    from . import download_config
+    config = download_config.current()
+    if config.mode != "internal":
+        from .external_control import update_legacy
+        return update_legacy(config)
     r = resolve_ytdlp(download=False)
     if r is None:
         _download_ytdlp(managed_ytdlp_path())

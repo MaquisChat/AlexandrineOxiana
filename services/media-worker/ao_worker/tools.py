@@ -593,6 +593,15 @@ def run(job: Job, ctx: JobContext) -> dict:
         raise JobError("UNKNOWN_TOOL", "there is no such tool")
     comps = [toolpins.COMPONENTS[cid] for cid in tool.components]
     log.info("tool job %s: %s %s", job.id, action, tool.id)
+    from . import download_config
+    config = download_config.current()
+    if config.mode != "internal":
+        from .external_control import run_external
+        try:
+            return run_external(config, tool, comps, action, ctx)
+        except JobError as error:
+            error.tool = tool.id
+            raise
     if action == "remove":
         removed = [c.id for c in comps if remove_component(c)]
         if not removed and any(component_status(c).installed for c in comps):
