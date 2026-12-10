@@ -4319,4 +4319,16 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) UI and native branches `external-download-location-ui` and `external-download-location-native` have started from build 30 retry 8bf98e77. An independent worker design spike is read-only. No product changes have been reviewed or accepted. Existing whole-library external drive movement remains available as described in R1012.
 (3) This work is separate from build 30. CI #438 attempt 2 is still running. Estimate one to two weeks including full review and Mac checks.
 
-Next ruling R1014; next list number FR-900.
+## R1014 — Isolated download-location UI accepted; native and storage work continues (02:03 UTC, 10 December 2026)
+
+(1) The UI piece passed independent review after a keyboard-focus fix and is held at `held/external-download-location-ui` (5c25f021). Coordinator verification passed 58 UI tests and 17 bridge tests. The builder's UI typecheck passed. The setting is not shipped.
+(2) Native work stages a logical volume UUID, opened folder, and marker. A clone remains indistinguishable at the volume layer, and executable authentication is separate. No hardware serial is used. A standalone cross-target compile is a check, but actual Mac/Tauri runtime behavior remains unverified. The SDK is absent.
+(3) Storage review found atomic hardlink publication is unsafe across crashes and unavailable without hardlink support. The selected approach uses an opaque generation filename, independently authenticated bytes, and an app-private trusted receipt published last. Storage and receipt branches were developing at this update. Build 30's Linux rerun was still in progress.
+
+## R1015 — Storage foundation accepted after review fix (02:04 UTC, 10 December 2026)
+
+(1) The storage foundation passed review after a fix and is held and pushed at `held/external-download-location-storage` (74f7eb2c). Coordinator verification passed 28 tests, including no-hardlink, crash-before-receipt, and unique-retry cases.
+(2) macOS UUID behavior and physical drive detachment remain unverified. Tool receipt and model staging worktrees are in development. Temporary model space is about 3.1 GB for large-v3 while running, with no persistent duplicate.
+(3) This setting remains separate from build 30, whose Linux rerun is in progress.
+
+Next ruling R1016; next list number FR-900.
