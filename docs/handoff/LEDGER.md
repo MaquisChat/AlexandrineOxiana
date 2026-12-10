@@ -4372,4 +4372,16 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Coordinator final joined scoped files passed 40 control, 7 model receipt, 7 model preparation, 20 yt-dlp, 1 joined HTTP external test, and 4 HTTP guard checks. The separate model upgrade regression passed and is now joined at `e1196eca`. It covers real Install, Update, and Remove with identical bytes across different pinned revisions. Actual Mac ACL, rename, and drive behavior remain gated. Node lifecycle fixes and full review are pending. The join is held and unshipped.
 (3) CI #438 attempt 2 is still in App end-to-end Chromium/WebKit as of 02:48 UTC. Its earlier Linux unit, scale, scripts/worker, and extension checks passed. Mac #43 remains green. Full release checks remain gated. No behavior is released.
 
-Next ruling R1023; next list number FR-900.
+## R1023 — Build 30 retry is green and ready for the owner's two checks (02:58:25 UTC, 10 December 2026)
+
+(1) Exact retry commit `8bf98e77` passed both GitHub runs. CI #438 attempt 2, run 48446744327, job 148826484896 completed successfully at 02:58:25 UTC. It reports 14,471 unit tests passed and five skipped, scale 55,441 ms and 347 MB, and 246 App end-to-end tests in 37.4 minutes. The older FR-899 test passed on this retry. No FR-899 fix was made.
+(2) Mac Desktop #43, run 48446744243, is green on the same commit. Its Apple Silicon disk image artifact 16354457573 and extension artifact 16354741959 are not expired. The test cards were rehearsed earlier on this same product code. Build 30 is READY FOR THE OWNER'S TWO CHECKS. [CI run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327) · [Linux job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327/job/148826484896) · [Mac run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744243) · [Apple Silicon disk image](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744243/artifacts/16354457573)
+(3) No move to `main` or further publication was made. FR-893 remains accepted and held for the next build. If changes interrupt all three rebuild passes, new changes can remain missing until reopening the library/app or running a manual rebuild (FR-898).
+
+## R1024 — External-download source join ready for hosted and physical checks (03:00 UTC, 10 December 2026)
+
+(1) Source join `f0f541b2` has a fresh review READY for hosted and physical checks. Node client `c1601208` passed its second look. The coordinator passed 85 FR-828 checks with one pre-existing virtual-environment-dependent skip. Both TypeScript typechecks passed in the implementer's run.
+(2) Mac workflow #44 (`48460764151`) was dispatched on the held branch for development verification. Linux CI #472 (`48460669657`) is pending. At the latest read-only status check, the Mac plan job was queued and no Linux job rows were available. [Mac #44](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460764151) · [Linux CI #472](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48460669657)
+(3) These checks are for development only. There is no numbered build request, `main` change, website, or release. The external feature remains separate from Build 30.
+
+Next ruling R1025; next list number FR-900.
