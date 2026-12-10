@@ -108,16 +108,26 @@ fn canonical_key(dir: &File) -> Check<String> {
     Ok(path.to_owned())
 }
 
-fn volume(dir: &File) -> Check<String> {
-    let fd = dir.as_raw_fd();
+fn writable_local(dir: &File) -> Check<()> {
     let mut stat = MaybeUninit::<libc::statfs>::uninit();
-    if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
-        return Err(INVALID);
-    }
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 { return Err(INVALID); }
     let flags = unsafe { stat.assume_init().f_flags };
-    if flags & libc::MNT_LOCAL as u32 == 0 || flags & libc::MNT_RDONLY as u32 != 0 {
-        return Err(INVALID);
-    }
+    if flags & libc::MNT_LOCAL as u32 == 0 || flags & libc::MNT_RDONLY as u32 != 0 { return Err(INVALID); }
+    Ok(())
+}
+
+fn local_settings(data: &Path) -> Check<()> {
+    let path = data.join("settings");
+    if !canonical_spelling(&path) { return Err(SETTINGS); }
+    let dir = OpenOptions::new().read(true).custom_flags(DIR).open(path).map_err(|_| SETTINGS)?;
+    let stat = dir.metadata().map_err(|_| SETTINGS)?;
+    if stat.uid() != unsafe { libc::geteuid() } || stat.mode() & 0o022 != 0 { return Err(SETTINGS); }
+    writable_local(&dir)
+}
+
+fn volume(dir: &File) -> Check<String> {
+    writable_local(dir)?;
+    let fd = dir.as_raw_fd();
     // XNU uses this descriptor's mount vnode when volume attributes are requested.
     let mut attrs = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -364,7 +374,7 @@ impl Locations {
         let active = prefs
             .as_ref()
             .map(|v| match v["selected"].as_str() {
-                Some(folder) => json!({"folder": folder, "identity": v["folders"][folder]}),
+                Some(folder) => json!({"folder": folder, "identity": v["folders"][folder], "localSettings": local_settings(&data).is_ok()}),
                 None => Value::Null,
             })
             .map_err(|_| SETTINGS);
@@ -381,12 +391,12 @@ impl Locations {
     pub(crate) fn worker_descriptor(&self) -> Option<String> {
         let snapshot = match &self.active {
             Ok(Value::Null) => return None,
-            Ok(active) => {
+            Ok(active) if active["localSettings"] == true => {
                 let id = &active["identity"];
                 json!({"version": 1, "mode": "external", "folder": active["folder"], "volume": id["volume"],
                     "marker": id["marker"], "root": id["root"], "tools": id["tools"], "models": id["models"]})
             }
-            Err(_) => json!({"version": 1, "mode": "unavailable"}),
+            _ => json!({"version": 1, "mode": "unavailable"}),
         };
         Some(snapshot.to_string())
     }
@@ -406,7 +416,7 @@ impl Locations {
                 json!({"folder": self.data, "available": true, "pending": pending, "custom": false}),
             ));
         };
-        let available = root(Path::new(folder), &self.data)
+        let available = local_settings(&self.data).and_then(|()| root(Path::new(folder), &self.data))
             .and_then(|dir| inspect(&dir, &prefs["folders"][folder]))
             .is_ok();
         Ok(Some(
@@ -459,6 +469,7 @@ impl Locations {
         (self.sync_directory)(&self.data).map_err(|_| SETTINGS)?;
         let mut selected = folder.map(str::to_owned);
         if let Some(folder) = folder {
+            local_settings(&self.data)?;
             let p = Path::new(folder);
             let dir = root(p, &self.data)?;
             // Case-insensitive filesystems can resolve several spellings to the same directory. A
@@ -500,7 +511,7 @@ mod enrollment_tests {
             .join(crate::token::new_token().unwrap());
         let data = tmp.join("private");
         let candidate = tmp.join("candidate");
-        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(data.join("settings")).unwrap();
         fs::create_dir(&candidate).unwrap();
         let mut locations = Locations::open(data);
         locations.sync_directory = |dir| {
@@ -525,7 +536,7 @@ mod enrollment_tests {
             .join(crate::token::new_token().unwrap());
         let data = tmp.join("private");
         let candidate = tmp.join("candidate");
-        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(data.join("settings")).unwrap();
         fs::create_dir(&candidate).unwrap();
         let dir = root(&candidate, &data).unwrap();
         let folder = candidate.to_str().unwrap();

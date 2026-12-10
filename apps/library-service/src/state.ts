@@ -142,11 +142,12 @@ export function workerClientFor(Client: typeof WorkerClient, worker: WorkerEndpo
 export const LOCK_SETTLE_BOUND_MS = 2_000;
 
 /** The default worker: `AO_WORKER_BIN`, or the venv made by `pnpm setup:py`. */
-export const defaultWorkerProvider = (onLog?: (line: string) => void, externalDownloadLocation?: string): WorkerProvider => ({
+export const defaultWorkerProvider = (onLog?: (line: string) => void, externalDownloadLocation?: string, configDir?: string): WorkerProvider => ({
   async start() {
     const mw = await startMediaWorker({
       ...(onLog ? { onLog } : {}),
       ...(externalDownloadLocation !== undefined ? { externalDownloadLocation } : {}),
+      ...(configDir === undefined ? {} : { configDir }),
     });
     const { WorkerClient, defaultJobProcessLauncher } = await import("@ao/library");
     // FR-828 point 4: each transcription runs in a process of its own, which the engine kills (never the HTTP path).

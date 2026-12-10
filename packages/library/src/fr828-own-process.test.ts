@@ -9,8 +9,8 @@
  * resolves by hand. Every process a test starts is ended by the test (afterEach), also when it fails.
  */
 import { spawn, spawnSync, type StdioOptions } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,7 @@ import { ProjectLockedError } from "./repo/errors.js";
 import { decryptBytes, encryptBytes } from "./repo/io.js";
 import { projectDataKey } from "./repo/repo.js";
 import { startMediaWorker } from "./media-worker.js";
+import { createModelJobStage, reconcileModelJobStages } from "./model-job-stage.js";
 import { mediaWorkerSourceDir } from "./resources.js";
 import { destroyRaw } from "./retention.js";
 import { heldTemp } from "./tmp-registry.js";
@@ -56,6 +57,7 @@ import {
   runSeams,
   type JobResult,
   type WorkerJob,
+  type WorkerEndpoint,
 } from "./worker-client.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -587,7 +589,7 @@ let kit: Kit;
 let files: string;
 /** Every request the long-lived worker's stand-in got (a client with a launcher must send it no transcription). */
 let httpRequests: string[];
-let endpoint: { baseUrl: string; token: string };
+let endpoint: WorkerEndpoint;
 
 const release = () => writeFile(join(control, "release"), "");
 const heldBy = (p: JobProcess) => existsSync(join(control, `held-${p.pid}`));
@@ -788,6 +790,273 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     for (const p of started.splice(0)) if (alive(p.pid)) process.kill(p.pid!, "SIGKILL");
     await kit.close();
   });
+
+  async function modelPrep(mode: "ok" | "hold" | "late" | "lost" | "http-error" | "symlink") {
+    const configDir = realpathSync(scratch);
+    const jobs = join(configDir, "external-model-jobs");
+    const seen: Array<{ model: string; job: string }> = [];
+    const authorization: Array<string | undefined> = [];
+    let cancelled = false;
+    let resume!: () => void;
+    const delayed = new Promise<void>((r) => { resume = r; });
+    const server = createServer(async (req, res) => {
+      authorization.push(req.headers.authorization);
+      const id = "prep-1";
+      let result: unknown;
+      if (req.url === "/model-preparations") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const prep = JSON.parse(body);
+        seen.push(prep);
+        const models = join(jobs, prep.job, "models");
+        if (mode === "lost" || mode === "http-error") {
+          const partial = join(jobs, prep.job, ".model-prepare");
+          await mkdir(partial, { mode: 0o700 });
+          await writeFile(join(partial, "partial"), "partial", { mode: 0o600 });
+          if (mode === "lost") return res.destroy();
+          res.writeHead(503, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ error: { code: "TOOL_UNAVAILABLE", message: "no" } }));
+        }
+        if (mode === "symlink") await symlink(configDir, models);
+        else await mkdir(models, { mode: 0o700 });
+        if (mode === "late") await delayed;
+        result = { id };
+      } else if (req.url === "/jobs/prep-1/cancel") {
+        if (mode === "hold" || mode === "late") await rm(join(jobs, seen[0]!.job, "models"), { recursive: true, force: true });
+        cancelled = true;
+        result = { id, type: "model.prepare", status: "cancelled" };
+      } else {
+        result = { id, type: "model.prepare", status: cancelled ? "cancelled" : mode === "hold" || mode === "late" ? "running" : "done", result: {} };
+      }
+      res.writeHead(req.method === "POST" ? 202 : 200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const exited = new AbortController();
+    cleanups.push(() => { exited.abort(); server.closeAllConnections(); return new Promise<void>((r) => server.close(() => r())); });
+    endpoint = { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "prep-token", modelPreparation: { configDir, workerPid: process.pid, workerExit: exited.signal } };
+    return { seen, authorization, jobs, resume, exited, cancelled: () => cancelled };
+  }
+
+  it("external model preparation: supplies only the prepared local cache to the real child", async () => {
+    const prep = await modelPrep("ok");
+    const { p, input } = await plain();
+    const launcher = standinLauncher("hold");
+    const { c } = newClient(launcher);
+    withEnv({ AO_MODELS_DIR: "/previous-models", ao_models_dir: "/previous-alias", AO_EXTERNAL_DOWNLOAD_LOCATION: "private-descriptor", AO_CONFIG_DIR: "/private-settings" });
+    const running = c.submit(p.id, tjob(input, false));
+    await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
+    expect(prep.seen).toEqual([{ model: "medium", job: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
+    expect(prep.authorization.every((v) => v === "Bearer prep-token")).toBe(true);
+    const env = report(launcher.procs[0]!.pid!).env;
+    expect(env.AO_MODELS_DIR).toBe(join(prep.jobs, prep.seen[0]!.job, "models"));
+    expect(env.ao_models_dir).toBeUndefined();
+    expect(env.AO_CONFIG_DIR).toBeUndefined();
+    expect(env.AO_EXTERNAL_DOWNLOAD_LOCATION).toBeUndefined();
+    expect(Object.values(env)).not.toContain("prep-token");
+    expect(existsSync(env.AO_MODELS_DIR!)).toBe(true);
+    await release();
+    await running;
+    expect(alive(launcher.procs[0]!.pid)).toBe(false);
+    expect(readdirSync(prep.jobs)).toEqual([]);
+  });
+
+  it("external model preparation: rejects a substituted cache without launching or erasing its target", async () => {
+    const prep = await modelPrep("symlink");
+    const { p, input } = await plain();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    await expect(c.submit(p.id, tjob(input, false))).rejects.toMatchObject({ code: "MODEL_UNAVAILABLE" });
+    expect(launcher.procs).toHaveLength(0);
+    expect(existsSync(scratch)).toBe(true);
+    expect(realpathSync(join(prep.jobs, prep.seen[0]!.job, "models"))).toBe(realpathSync(scratch));
+  });
+
+  it("external model preparation: lock cancels preparation before any child is started", async () => {
+    const prep = await modelPrep("hold");
+    const { p, input } = await encrypted();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    const run = track(c.submit(p.id, tjob(input, true)));
+    await until(() => prep.seen.length === 1);
+    void kit.repo.lockProject(p.id);
+    expect(await run.run).toBeInstanceOf(ProjectLockedError);
+    await until(() => prep.cancelled() && !existsSync(join(prep.jobs, prep.seen[0]!.job)));
+    expect(launcher.procs).toHaveLength(0);
+  });
+
+  it("external model preparation: a late POST is cancelled by its eventual id after the caller aborts", async () => {
+    const prep = await modelPrep("late");
+    const { p, input } = await plain();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    const stop = new AbortController();
+    const run = track(c.submit(p.id, tjob(input, false, { signal: stop.signal })));
+    await until(() => prep.seen.length === 1);
+    stop.abort();
+    expect(await run.run).toMatchObject({ code: "CANCELLED" });
+    expect(existsSync(join(prep.jobs, prep.seen[0]!.job))).toBe(true);
+    prep.resume();
+    await until(() => prep.cancelled() && !existsSync(join(prep.jobs, prep.seen[0]!.job)));
+    expect(launcher.procs).toHaveLength(0);
+  });
+
+  it("external model preparation: a cache replaced at the final launch check is kept and no process starts", async () => {
+    const prep = await modelPrep("ok");
+    const { p, input } = await plain();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    jobProcessSeams.beforeSpawn = async () => {
+      const models = join(prep.jobs, prep.seen[0]!.job, "models");
+      await rename(models, join(scratch, "original-models"));
+      await mkdir(models, { mode: 0o700 });
+      await writeFile(join(models, "keep"), "replacement");
+    };
+    await expect(c.submit(p.id, tjob(input, false))).rejects.toMatchObject({ code: "MODEL_UNAVAILABLE" });
+    expect(launcher.procs).toHaveLength(0);
+    expect(await readFile(join(prep.jobs, prep.seen[0]!.job, "models", "keep"), "utf8")).toBe("replacement");
+  });
+
+  it("external model preparation: the cache outlives a lock deadline until a late job process is reaped", async () => {
+    const prep = await modelPrep("ok");
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const run = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    const proc = launcher.procs[0]!;
+    const models = join(prep.jobs, prep.seen[0]!.job, "models");
+    try {
+      void kit.repo.lockProject(p.id);
+      expect(await run.run).toBeInstanceOf(ProjectLockedError);
+      expect(existsSync(models)).toBe(true);
+    } finally {
+      proc.exit();
+    }
+    await until(() => !existsSync(models));
+  });
+
+  it("external model preparation: a client without a one-job launcher never uses HTTP transcription", async () => {
+    await modelPrep("ok");
+    const { p, input } = await plain();
+    const { c } = newClient(undefined);
+    await expect(c.submit(p.id, tjob(input, false))).rejects.toMatchObject({ code: "MODEL_UNAVAILABLE" });
+    expect(httpRequests).toEqual([]);
+  });
+
+  it("external model preparation: 0755 settings support private 0700 scratch; writable settings and shared scratch are refused", async () => {
+    const dir = join(realpathSync(scratch), "settings");
+    await mkdir(dir, { mode: 0o755 });
+    await chmod(dir, 0o755);
+    const stage = createModelJobStage(dir, process.pid);
+    await stage.discard();
+    const root = join(dir, "external-model-jobs");
+    expect(readdirSync(root)).toEqual([]);
+    await chmod(root, 0o755);
+    expect(() => createModelJobStage(dir, process.pid)).toThrow();
+    await chmod(root, 0o700);
+    await chmod(dir, 0o777);
+    expect(() => createModelJobStage(dir, process.pid)).toThrow();
+  });
+
+  it("external model preparation: recovery reclaims a recorded partial stage only after all possible owners are gone", async () => {
+    const dir = realpathSync(scratch);
+    const jobs = join(dir, "external-model-jobs");
+    const live = createModelJobStage(dir, process.pid);
+    const lingering = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+    cleanups.push(() => { lingering.kill(); });
+    const source = resolve(HERE, "model-job-stage.ts");
+    // A real service process records its own and its worker's PID, leaves partial data, and exits.
+    const make = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { createModelJobStage } from ${JSON.stringify(source)};
+      import { mkdirSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      const dir = ${JSON.stringify(dir)};
+      const root = join(dir, "external-model-jobs");
+      const s = createModelJobStage(dir, process.pid);
+      const partial = join(root, s.job, ".model-prepare");
+      mkdirSync(partial, { mode: 0o700 });
+      writeFileSync(join(partial, "partial"), "partial", { mode: 0o600 });
+      const pending = createModelJobStage(dir, process.pid);
+      mkdirSync(join(root, pending.job, "models"), { mode: 0o700 });
+      pending.beforeSpawn();
+      const waiting = createModelJobStage(dir, ${lingering.pid});
+      console.log(JSON.stringify([s.job, pending.job, waiting.job]));
+    `], { cwd: REPO_ROOT, encoding: "utf8" });
+    expect(make.status, make.stderr).toBe(0);
+    const [dead, uncertain, waiting] = JSON.parse(make.stdout) as [string, string, string];
+    const unknown = join(jobs, "0".repeat(32));
+    await mkdir(unknown, { mode: 0o700 });
+    await reconcileModelJobStages(dir);
+    expect(existsSync(join(jobs, dead))).toBe(false);
+    expect(existsSync(join(jobs, live.job))).toBe(true);
+    expect(existsSync(join(jobs, uncertain))).toBe(true);
+    expect(existsSync(unknown)).toBe(true);
+    expect(existsSync(join(jobs, waiting))).toBe(true);
+    lingering.stdin.end();
+    await until(() => !existsSync(join(jobs, waiting)));
+    await live.discard();
+  });
+
+  it("external model preparation: a lost POST quarantines partial bytes until the preparer is reaped", async () => {
+    const prep = await modelPrep("lost");
+    const { p, input } = await plain();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    await expect(c.submit(p.id, tjob(input, false))).rejects.toBeInstanceOf(WorkerUnavailableError);
+    const job = join(prep.jobs, prep.seen[0]!.job);
+    expect(existsSync(join(job, ".model-prepare", "partial"))).toBe(true);
+    expect(launcher.procs).toHaveLength(0);
+    prep.exited.abort();
+    await until(() => !existsSync(job));
+  });
+
+  it("external model preparation: an ambiguous HTTP failure quarantines a writer until exit", async () => {
+    const prep = await modelPrep("http-error");
+    const { p, input } = await plain();
+    const launcher = standinLauncher("ok");
+    const { c } = newClient(launcher);
+    await expect(c.submit(p.id, tjob(input, false))).rejects.toMatchObject({ code: "MODEL_UNAVAILABLE" });
+    const job = join(prep.jobs, prep.seen[0]!.job);
+    const partial = join(job, ".model-prepare", "partial");
+    expect(await readFile(partial, "utf8")).toBe("partial");
+    await writeFile(partial, "writer still active");
+    expect(launcher.procs).toHaveLength(0);
+    prep.exited.abort();
+    await until(() => !existsSync(job));
+  });
+
+  it.each([undefined, '{"mode":"unavailable"}'])(
+    "external model preparation: startup recovers a confirmed stale cache with selection %s",
+    async (externalDownloadLocation) => {
+      const configDir = realpathSync(scratch);
+      const jobs = join(configDir, "external-model-jobs");
+      const source = resolve(HERE, "model-job-stage.ts");
+      const make = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+        import { createModelJobStage } from ${JSON.stringify(source)};
+        import { mkdirSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
+        const configDir = ${JSON.stringify(configDir)};
+        const stage = createModelJobStage(configDir, process.pid);
+        const models = join(configDir, "external-model-jobs", stage.job, "models");
+        mkdirSync(models, { mode: 0o700 });
+        writeFileSync(join(models, "snapshot"), "stale", { mode: 0o600 });
+        console.log(stage.job);
+      `], { cwd: REPO_ROOT, encoding: "utf8" });
+      expect(make.status, make.stderr).toBe(0);
+      const stale = join(jobs, make.stdout.trim());
+      const unknown = join(jobs, "0".repeat(32));
+      await mkdir(unknown, { mode: 0o700 });
+      expect(existsSync(stale)).toBe(true);
+      withEnv({ AO_WORKER_BIN: await recordingWorkerBin(scratch) });
+      const worker = await startMediaWorker({
+        configDir, ...(externalDownloadLocation === undefined ? {} : { externalDownloadLocation }),
+      });
+      cleanups.push(() => worker.stop());
+      expect(existsSync(stale)).toBe(false);
+      expect(existsSync(unknown)).toBe(true);
+    },
+  );
 
   it("K1: a lock kills the job's process and its end is awaited: the process is gone, nothing plain, cancelled-locked with its job kept, the name free", async () => {
     const { p, input } = await encrypted();

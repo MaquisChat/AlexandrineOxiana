@@ -68,12 +68,14 @@ export function withTelemetryOff(env: Record<string, string>): Record<string, st
  * the four switches of `withTelemetryOff` set to 1 (forced after the allow-list, which never copies the parent's value
  * of those names).
  */
-export function jobProcessEnv(env: NodeJS.ProcessEnv, tmpDir: string): Record<string, string> {
+export function jobProcessEnv(env: NodeJS.ProcessEnv, tmpDir: string, modelsDir?: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     const u = k.toUpperCase();
+    if (modelsDir !== undefined && u === "AO_MODELS_DIR") continue;
     if (v !== undefined && (JOB_ENV_NAMES.has(u) || u.startsWith("LC_"))) out[k] = v;
   }
+  if (modelsDir !== undefined) out.AO_MODELS_DIR = modelsDir;
   return withTelemetryOff({ ...out, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir, PYTHONUNBUFFERED: "1" });
 }
 
@@ -114,7 +116,7 @@ export interface JobProcessRequest {
 
 export interface JobProcessLauncher {
   /** Starts the process synchronously (its pid is known when this returns) and writes the request line. */
-  start(request: JobProcessRequest, opts: { tmpDir: string }): JobProcess;
+  start(request: JobProcessRequest, opts: { tmpDir: string; modelsDir?: string }): JobProcess;
 }
 
 /** A log line is cut to this many characters (a library may write megabytes on one line). */
@@ -235,7 +237,7 @@ export function defaultJobProcessLauncher(
   } = {},
 ): JobProcessLauncher {
   return {
-    start(request, { tmpDir }) {
+    start(request, { tmpDir, modelsDir }) {
       const { argv, cwd } = opts.command ? { argv: opts.command, cwd: opts.cwd } : workerArgv("one-job");
       const native = process.platform === "linux" || process.platform === "darwin";
       const startFailure: JobProcessExit = { code: null, signal: null, startFailed: true };
@@ -245,7 +247,7 @@ export function defaultJobProcessLauncher(
       }
       const child = spawn(native ? jobLauncherPath() : argv[0]!, native ? argv : argv.slice(1), {
         ...(cwd !== undefined ? { cwd } : {}),
-        env: jobProcessEnv(process.env, tmpDir),
+        env: jobProcessEnv(process.env, tmpDir, modelsDir),
         stdio: native ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });

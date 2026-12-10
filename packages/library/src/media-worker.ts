@@ -3,6 +3,8 @@
  * made by `pnpm setup:py`, with a WorkerClient bound to the open library, the tools' versions and
  * the yt-dlp update. Moved here from the CLI (Task 30) so both apps share it.
  */
+import { reconcileModelJobStages } from "./model-job-stage.js";
+import { appConfigDir } from "./app-settings.js";
 import type { IndexHandle } from "./index/db.js";
 import { defaultJobProcessLauncher } from "./job-process.js";
 import type { Repo } from "./repo/repo.js";
@@ -46,16 +48,38 @@ export async function startMediaWorker(opts: {
   pollMs?: number;
   /** Immutable descriptor from the macOS desktop service, for the long-lived worker only. */
   externalDownloadLocation?: string;
+  /** App-private settings directory for external receipts and per-job model caches. */
+  configDir?: string;
 } = {}): Promise<MediaWorker> {
   let handle: WorkerHandle;
+  const configDir = opts.configDir ?? appConfigDir();
+  const external = opts.externalDownloadLocation === undefined ? undefined : {
+    descriptor: opts.externalDownloadLocation,
+  };
   try {
     handle = await startWorker({
       ...(opts.onLog ? { onLog: opts.onLog } : {}),
-      ...(opts.externalDownloadLocation !== undefined ? { env: { AO_EXTERNAL_DOWNLOAD_LOCATION: opts.externalDownloadLocation } } : {}),
+      ...(external ? { env: { AO_EXTERNAL_DOWNLOAD_LOCATION: external.descriptor, AO_CONFIG_DIR: configDir } } : {}),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new WorkerUnavailableError(/venv not found|ENOENT/.test(message) ? "The media helper is not set up yet. Run `pnpm setup:py` once, then try again." : `The media helper could not be started (${message}).`);
+  }
+  // A previous selection may have left owned model caches on this Mac.
+  await reconcileModelJobStages(configDir);
+  if (external) {
+    const stopped = new AbortController();
+    handle.process.once("exit", () => stopped.abort());
+    if (handle.process.exitCode !== null || handle.process.signalCode !== null) stopped.abort();
+    // The Python consumer performs full descriptor validation. An explicitly unavailable selection
+    // never needs to create local scratch, including when the native local-settings check failed.
+    let usable = false;
+    try { usable = JSON.parse(external.descriptor)?.mode === "external"; } catch { /* unavailable */ }
+    if (usable && handle.process.pid !== undefined) {
+      handle.modelPreparation = { configDir, workerPid: handle.process.pid, workerExit: stopped.signal };
+    } else {
+      handle.modelPreparation = "unavailable";
+    }
   }
   const { repo, index } = opts;
   let client: WorkerClient | undefined;
