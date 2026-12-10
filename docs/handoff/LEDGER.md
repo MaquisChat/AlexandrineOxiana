@@ -4268,4 +4268,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (3) The two draft check cards are in `docs/review/test-build-30.md` for the owner's review. Their quoted controls come from the rehearsal or the approved build 29 setup.
 (4) The Linux desktop, Mac planning, and browser extension jobs passed. The full Linux test job and the Apple-silicon build are running. [CI #437](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248) · [Desktop (macOS) #42](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719246)
 
-Next ruling R1007; next list number FR-900.
+## R1007 — Desktop (macOS) #42 is green; CI #437's main unit step is still running (01:01 UTC, 10 December 2026)
+
+(1) **Desktop (macOS) #42** for build ce775e76 succeeded; all three jobs are green. Release/disk-image and debug launch-check passed. The nonexpired `alexandrine-oxiana-macos-apple-silicon` artifact is ID 16353046138; the extension artifact is ID 16351178241. [Run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719246) · [Apple Silicon job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719246/job/148791421829)
+(2) Verified Mac log results: `one-job:` maximum kill-to-exit 46 ms; child gone 31 ms after parent kill; worker still answered. `telemetry:` no request or file in 50 seconds, comparison wrote. `held-copy:` zeros read back; 2048 MB in 1197 ms with largest pause 10 ms; lock parts 11 ms (2048 MB and 20 files) and 35 ms (500 files). The held-copy probe is informative, not a release gate.
+(3) CI #437 Linux desktop passed; the main unit step remains in progress at this observation. No both-green or testable claim yet. The two owner checks remain gated on both hosted runs completing green. [CI #437](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248)
+
+Next ruling R1008; next list number FR-900.
