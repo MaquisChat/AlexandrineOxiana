@@ -4274,4 +4274,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Verified Mac log results: `one-job:` maximum kill-to-exit 46 ms; child gone 31 ms after parent kill; worker still answered. `telemetry:` no request or file in 50 seconds, comparison wrote. `held-copy:` zeros read back; 2048 MB in 1197 ms with largest pause 10 ms; lock parts 11 ms (2048 MB and 20 files) and 35 ms (500 files). The held-copy probe is informative, not a release gate.
 (3) CI #437 Linux desktop passed; the main unit step remains in progress at this observation. No both-green or testable claim yet. The two owner checks remain gated on both hosted runs completing green. [CI #437](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248)
 
-Next ruling R1008; next list number FR-900.
+## R1008 — CI #437 is red on two unit tests; all K12 variants pass and the Mac run remains green (01:11 UTC, 10 December 2026)
+
+(1) **CI #437** (run 48440719248, job 148791355233) finished red on exact build ce775e76 at about 01:09 UTC: 14,469 passed, two failed, five skipped. Every K12 variant passed, validating the worker leak repair on Linux. [Unit job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248/job/148791355233)
+(2) `src/repo/restore-sealed-purposes.test.ts:69` fails because the broad source scan treats the new executable `ao-job-launcher` as an encryption purpose. `src/citation/custom-styles.test.ts:475` (R89) expected a forced native render deadline, but the promise resolved with the bibliography; its cause is still under investigation. Two narrowly scoped agents are investigating in separate worktrees. No release is ready.
+(3) Desktop (macOS) #42 remains successful. Once both failures are proven test-only, the plan is to keep request 30's number, update its note and rerun both workflows, following R550. Build 30 is not testable while CI is red.
+
+Next ruling R1009; next list number FR-900.
