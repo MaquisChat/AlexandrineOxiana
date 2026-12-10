@@ -1,5 +1,5 @@
 /** `openRepo` and the `Repo` facade: one per open library. */
-import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND } from "@ao/shared";
+import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND, SCHEDULED_CHECK_FAILED_WARNING } from "@ao/shared";
 import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -1360,6 +1360,9 @@ export { DESTRUCTION_OLD_COPIES_PENDING_WARNING } from "@ao/shared";
 export async function projectWarnings(repo: Repo, projectId: string): Promise<string[]> {
   const core = cores.get(repo)!;
   const st = core.state(projectId);
+  const locks = repo.lockAsksOf(projectId);
+  const available = () => repo.isUnlocked(projectId) && !repo.lockPending(projectId) && repo.lockAsksOf(projectId) === locks;
+  const mayReadSchedules = available();
   const out = (await deletedRecordsWarning(core, st)) ? [DELETED_RECORDS_WARNING] : [];
   if (await recoveryCodeUnshown(core, st)) out.push(RECOVERY_CODE_UNSHOWN_WARNING);
   // Actions not undone whose audit event, or permissions, could not be written (Task 50).
@@ -1385,6 +1388,13 @@ export async function projectWarnings(repo: Repo, projectId: string): Promise<st
     }
   } catch {
     // an unreadable manifest is handled (and rebuilt) by the backups module
+  }
+  if (mayReadSchedules && available()) {
+    // The list itself explains an unreadable or newer file. Locking ends even a read that finished after an unlock.
+    const checks = await listSchedules(repo, projectId).catch(() => []);
+    if (available() && checks.some((c) => !c.paused && (c.lastOutcome?.kind === "failed" || c.lastOutcome?.kind === "refused"))) {
+      out.push(SCHEDULED_CHECK_FAILED_WARNING);
+    }
   }
   return out;
 }

@@ -81,6 +81,7 @@ export function registerScheduledChecks(app: FastifyInstance, { state }: Ctx): v
   async function changed(sch: ProfileSchedule, s: Session, id: string, guard: () => void): Promise<ScheduledCheckResponse> {
     guard();
     holder.itemsChanged(id, sch.id);
+    state.publishState();
     const held = await holder.holdOf(s, id);
     guard();
     return { check: view(sch, id, held) };
@@ -105,6 +106,7 @@ export function registerScheduledChecks(app: FastifyInstance, { state }: Ctx): v
     await removeSchedule(s.repo, id, scheduleId);
     guard();
     holder.itemsChanged(id, scheduleId);
+    state.publishState();
     return { removed: true };
   }));
   // Even on a read-only library, the holder answers a held attempt with CHECK_HELD and its reason.

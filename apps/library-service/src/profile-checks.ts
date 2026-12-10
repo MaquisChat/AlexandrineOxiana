@@ -35,6 +35,7 @@
  *
  * Every note is fixed text: no address, handle, project, title or engine reason (R775).
  */
+import { aborted } from "node:util";
 import {
   CaptureCancelledError,
   LibraryClosedError,
@@ -45,6 +46,7 @@ import {
   listSchedules,
   plainReason,
   projectPolicy,
+  profileFieldsChanged,
   recordScheduleAttempt,
   recordScheduleOutcome,
   type ProfileSchedule,
@@ -77,10 +79,11 @@ export interface ProfileCheckDeps {
   recordScheduleAttempt: typeof recordScheduleAttempt;
   recordScheduleOutcome: typeof recordScheduleOutcome;
   projectPolicy: typeof projectPolicy;
+  profileFieldsChanged: typeof profileFieldsChanged;
   startProfileRun: typeof startProfileRun;
 }
 
-const LIBRARY_DEPS: ProfileCheckDeps = { listSchedules, recordScheduleAttempt, recordScheduleOutcome, projectPolicy, startProfileRun };
+const LIBRARY_DEPS: ProfileCheckDeps = { listSchedules, recordScheduleAttempt, recordScheduleOutcome, projectPolicy, profileFieldsChanged, startProfileRun };
 
 /** A schedule as the core sees it: keyed by project and schedule, grouped by project. */
 interface CheckItem extends DueItem {
@@ -410,7 +413,7 @@ export class ProfileChecks {
     const blocked = guard();
     if (blocked) return { held: blocked };
     if (trigger === "scheduled" ? this.going.size > 0 : this.goingIn(projectId)) return { held: checkHeld("busy") };
-    let forgotten = false;
+    const lifetime = new AbortController();
     /** The session open when the end was told: a run continued after a library move ends in the moved library's. */
     let endedIn: Session | undefined;
     let told!: (end: RunEnd | "forgotten") => void;
@@ -421,7 +424,7 @@ export class ProfileChecks {
       preflight: true,
       runId: undefined,
       forget: () => {
-        forgotten = true;
+        lifetime.abort();
         this.going.delete(g);
         told("forgotten");
       },
@@ -437,7 +440,7 @@ export class ProfileChecks {
         beforeStart: () => {
           const held = guard();
           if (held) throw held;
-          if (forgotten || (trigger === "scheduled" && this.going.size > 1)) throw checkHeld("busy");
+          if (lifetime.signal.aborted || (trigger === "scheduled" && this.going.size > 1)) throw checkHeld("busy");
           g.preflight = false;
         },
         onEnd: (end) => {
@@ -453,17 +456,17 @@ export class ProfileChecks {
       if (stale) return { held: stale };
       if (err instanceof ApiError && err.code === "CHECK_HELD") return { held: err };
       const v = verdictOf(err);
-      if (v.held || forgotten) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
-      await this.record(state, s, projectId, () => this.deps.recordScheduleOutcome(s.repo, projectId, sch.id, { ...v.outcome, at: at() } as ScheduledCheckOutcome, { trigger }));
+      if (v.held || lifetime.signal.aborted) return { held: err instanceof ApiError && err.status === 423 ? err : checkHeld("busy") };
+      await this.saveOutcome(state, s, projectId, sch.id, { ...v.outcome, at: at() }, { trigger });
       return { refused: err };
     }
     g.runId = runId;
     const ended = (async (): Promise<DueRunEnd> => {
       try {
         // Right after the start: the attempt counts even if the app quits during the run.
-        const kept = forgotten ? false : await this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
+        const kept = lifetime.signal.aborted ? false : await this.record(state, s, projectId, () => this.deps.recordScheduleAttempt(s.repo, projectId, sch.id, { trigger, runId }));
         const end = await told$;
-        if (end === "forgotten" || forgotten || end.cut) return { attempted: true, endedByLock: true };
+        if (end === "forgotten" || lifetime.signal.aborted || end.cut) return { attempted: true, endedByLock: true };
         // A schedule removed before its attempt could be recorded: nothing else is written.
         if (kept === "gone") return { attempted: true };
         // Left interrupted (a continuation after a move that did not begin again): it waits for "Resume downloads", as
@@ -473,7 +476,18 @@ export class ProfileChecks {
         const rs = endedIn !== undefined && endedIn !== s && endedIn.lib.id === s.lib.id ? endedIn : s;
         const o = outcomeOfEnd(end);
         const outcome = (o.kind === "paused" || o.kind === "stopped" || o.kind === "completed" ? { ...o, at: at(), runId } : { ...o, at: at() }) as ScheduledCheckOutcome;
-        await this.record(state, rs, projectId, () => this.deps.recordScheduleOutcome(rs.repo, projectId, sch.id, outcome));
+        const sourceId = end.report?.profileSourceId;
+        if (outcome.kind === "completed" && sourceId && state.session === rs && !rs.closing.signal.aborted && !this.lockedNow(rs, projectId)) {
+          // Only the flags leave the snapshot reader. The numeric result still stands if a source was removed or unreadable.
+          const stop = AbortSignal.any([lifetime.signal, rs.closing.signal]);
+          const flags = await Promise.race([
+            this.deps.profileFieldsChanged(rs.repo, projectId, sourceId, stop).catch(() => undefined),
+            aborted(stop, g).then(() => undefined),
+          ]);
+          if (stop.aborted || state.session !== rs) return { attempted: true, endedByLock: true };
+          if (flags && Object.keys(flags).length) outcome.profile = flags;
+        }
+        await this.saveOutcome(state, rs, projectId, sch.id, outcome);
         return { attempted: true };
       } finally {
         done();
@@ -482,12 +496,17 @@ export class ProfileChecks {
     return { runId, ended };
   }
 
+  private async saveOutcome(state: ServiceState, s: Session, id: string, scheduleId: string, outcome: ScheduledCheckOutcome, attempt?: { trigger: "scheduled" | "now" }): Promise<void> {
+    const saved = await this.record(state, s, id, () => this.deps.recordScheduleOutcome(s.repo, id, scheduleId, outcome, attempt));
+    if (saved === "kept" && state.session === s && !s.closing.signal.aborted) state.publishState();
+  }
+
   /**
    * One record: nothing once the project is locked or the library closed. A refusal by the rules (they became unreadable)
    * is swallowed with a fixed note; a schedule removed meanwhile and a lock are swallowed silently ("gone" for the first).
    */
   private async record(state: ServiceState, s: Session, projectId: string, write: () => Promise<unknown>): Promise<"kept" | "gone" | false> {
-    if (state.session !== s || this.lockedNow(s, projectId)) return false;
+    if (state.session !== s || s.closing.signal.aborted || this.lockedNow(s, projectId)) return false;
     try {
       await write();
       return "kept";

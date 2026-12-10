@@ -119,18 +119,22 @@ async function confirmIdentifier(repo: Repo, projectId: string, sourceId: string
 export const ASSET_TEXT_MAX_BYTES = 8 * 1024 * 1024;
 
 /** The UTF-8 text of one of the source's derived text assets (decrypted in encrypted projects). */
-export async function readAssetText(repo: Repo, projectId: string, sourceId: string, assetId: string): Promise<string> {
+export async function readAssetText(repo: Repo, projectId: string, sourceId: string, assetId: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const sf = await repo.getSource(projectId, sourceId);
+  signal?.throwIfAborted();
   const asset = sf.assets.find((a) => a.id === assetId);
   if (!asset || asset.role !== "derived" || asset.status === "destroyed") throw new NotFoundError("Asset", assetId);
   if (asset.bytes > ASSET_TEXT_MAX_BYTES + 1024) throw new InvalidInputError("this file is too large to show as text");
-  let raw = await readMaybe(join(repoLibrary(repo).root, ...asset.path.split("/")));
+  let raw = await readMaybe(join(repoLibrary(repo).root, ...asset.path.split("/")), signal);
+  signal?.throwIfAborted();
   if (!raw) throw new NotFoundError("Asset", assetId);
   if (asset.encrypted) {
     const k = projectDataKey(repo, projectId);
     if (!k) throw new InvalidInputError("this file is encrypted but the project is not");
     raw = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
   }
+  signal?.throwIfAborted();
   return raw.toString("utf8");
 }
 

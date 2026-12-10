@@ -91,7 +91,7 @@ import {
   WATCH_REASONS,
 } from "@ao/library";
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
-import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, oldCopiesPendingText } from "@ao/shared";
+import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, SCHEDULED_CHECK_FAILED_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
@@ -1757,6 +1757,7 @@ export class ServiceState {
       return;
     }
     this.session = undefined;
+    this.cachedProjectWarnings = {};
     // FR-795 (R759): a closed state never says the folder is gone; said at once, if it was.
     this.publishLibraryFolder();
     // FR-795: a stop begun when the folder went ends first (the same steps, never two at once).
@@ -2582,7 +2583,10 @@ export class ServiceState {
       }
     }
     entry.kept = undefined;
-    const run: GoneReopen = { superseded: false, gone, state: this.libraryState(), carried, unlocked: new Set(), lockAsked: new Set() };
+    // A quiet close holds a public state frame while keys are carried. Keep schedule warnings out of that snapshot.
+    const publicWarnings = Object.fromEntries(Object.entries(this.cachedProjectWarnings).map(([id, kinds]) =>
+      [id, kinds.filter((kind) => kind !== SCHEDULED_CHECK_FAILED_WARNING)]));
+    const run: GoneReopen = { superseded: false, gone, state: { ...this.libraryState(), projectWarnings: publicWarnings }, carried, unlocked: new Set(), lockAsked: new Set() };
     this.goneReopen = run;
     if (keysUp && carried.size) run.keysTimer = this.everyKeysTick(keysUp, () => this.carriedTimeUp(run));
     this.folderGoneSeams().onKeysCarried?.([...carried.values()].map((c) => c.key));
@@ -2912,6 +2916,14 @@ export class ServiceState {
     // R386 b: the project counts as locked for every read and every new change from here on (the list says so
     // too); the key itself is wiped when the change being saved, if any, ends (R379): the answer does not wait.
     const locking = s.repo.lockProject(id).catch(() => {});
+    if (s.repo.getProject(id).encryption.enabled && this.session === s) {
+      this.warningLockEpoch++;
+      const kinds = this.cachedProjectWarnings[id];
+      if (kinds?.includes(SCHEDULED_CHECK_FAILED_WARNING)) {
+        this.cachedProjectWarnings = { ...this.cachedProjectWarnings, [id]: kinds.filter((kind) => kind !== SCHEDULED_CHECK_FAILED_WARNING) };
+        if (why === "lock") this.events.publish("library.state", this.libraryState());
+      }
+    }
     // FR-786: while the library's folder does not answer, a lock that waits on it is said (`lockWaiting`), and said
     // again once it has ended. Published directly, and only when it changes what the screens were told (Minor 8).
     if (why === "lock") {
@@ -3028,6 +3040,10 @@ export class ServiceState {
     }
   }
 
+  /** A lock invalidates all earlier reads, however they finish. Within an epoch the newest completed read wins. */
+  private warningLockEpoch = 0;
+  private warningRead = 0;
+  private committedWarningRead = 0;
   private cachedProjectWarnings: Record<string, string[]> = {};
   private cachedBackupFailures: Record<string, BackupFailure> = {};
   private cachedPendingRemovals: Record<string, PendingRemoval[]> = {};
@@ -3087,6 +3103,9 @@ export class ServiceState {
 
   /** The projects' standing warnings (backup failed, deletion records unreadable), by project id. */
   async projectWarnings(s: Session): Promise<Record<string, string[]>> {
+    if (this.session !== s) return {};
+    const epoch = this.warningLockEpoch;
+    const read = ++this.warningRead;
     const out: Record<string, string[]> = {};
     const failures: Record<string, BackupFailure> = {};
     const waiting: Record<string, PendingRemoval[]> = {};
@@ -3101,6 +3120,9 @@ export class ServiceState {
         copies[p.id] = await this.oldCopiesState(s, p.id);
       }
     }
+    if (this.session !== s) return {};
+    if (epoch !== this.warningLockEpoch || read < this.committedWarningRead) return this.cachedProjectWarnings;
+    this.committedWarningRead = read;
     this.cachedProjectWarnings = out;
     this.cachedBackupFailures = failures;
     this.cachedPendingRemovals = waiting;

@@ -180,6 +180,7 @@ export { stripSnapshot } from "./capture/snapshot.js";
 export { NoMediaError, createLinkCapture } from "./capture/link-capture.js";
 export type { BrowserName, CaptureControl, CaptureOptions, CaptureOutcome, CaptureStatus, LinkCapture, LinkCaptureDeps, TranscribeSourceResult } from "./capture/link-capture.js";
 export type { ProfileCaptureOptions, ProfileCaptureReport, ProfileContentType, ProfileRecord, ProfileRunStatus } from "./capture/profile-capture.js";
+export { profileFieldsChanged } from "./capture/profile-change.js";
 export { CaptureQueueRegistry, errorName, withStoredAddress } from "./capture/queues.js";
 export type { CaptureQueueRegistryOptions } from "./capture/queues.js";
 // Whole channels: download runs, the disk and the estimate (Task 4).
