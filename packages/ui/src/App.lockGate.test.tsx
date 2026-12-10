@@ -9,6 +9,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse, type JsonBodyType } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { SCHEDULED_CHECK_FAILED_WARNING, SCHEDULED_CHECK_TEXT } from "@ao/shared";
 import { App } from "./App";
 import { navigate } from "./navigation";
 import { READER_STATES } from "./screens/Reader";
@@ -82,6 +83,7 @@ function eventStreams(o: { firstState?: boolean } = {}) {
         }
       }
     },
+    active: () => open.size,
   };
 }
 
@@ -255,6 +257,59 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   window.history.replaceState(null, "", "/");
+});
+
+it("shows the scheduled-check warning on About, replaces it on live state, and shows it once on Library", async () => {
+  const name = "مقابلات <b>Fieldwork</b>";
+  let projects = { projects: [project(SEALED, name, true)] };
+  const events = eventStreams();
+  const withWarning = { ...OPEN_STATE, projectWarnings: { [SEALED]: [SCHEDULED_CHECK_FAILED_WARNING] } };
+  const banners = (projectName = name) => screen.queryAllByRole("status")
+    .filter(status => status.textContent === SCHEDULED_CHECK_TEXT.failureWarning(projectName));
+  server.use(
+    events.handler,
+    http.get(url("/projects"), () => HttpResponse.json(projects)),
+    ...appearance(),
+    ...libraryHandlers(),
+    http.get(url("/zotero/sync"), () => new HttpResponse(null, { status: 404 })),
+  );
+  window.history.replaceState(null, "", "/about");
+  render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
+  await screen.findByRole("heading", { name: /About/ });
+  await waitFor(() => expect(events.active()).toBe(1));
+
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners()).toHaveLength(1));
+  const notice = banners()[0]!;
+  expect(notice.querySelector('[dir="auto"]')?.textContent).toBe(name);
+  expect(notice.querySelector("b")).toBeNull();
+
+  act(() => events.emit("library.state", OPEN_STATE));
+  await waitFor(() => expect(banners()).toHaveLength(0));
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners()).toHaveLength(1));
+  act(() => events.emit("source.wait", frames["source.wait"].data));
+  await waitFor(() => expect(banners()).toHaveLength(0));
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners()).toHaveLength(1));
+  act(() => events.emit("library.state", { open: false }));
+  await waitFor(() => expect(banners()).toHaveLength(0));
+
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners()).toHaveLength(1));
+  const otherProject = "Second library’s project";
+  projects = { projects: [project(SEALED, otherProject, true)] };
+  act(() => events.emit("library.state", { ...withWarning, libraryId: "lib-2" }));
+  await waitFor(() => expect(banners(otherProject)).toHaveLength(1));
+  expect(banners()).toHaveLength(0);
+
+  projects = { projects: [project(SEALED, name, true)] };
+  act(() => navigate("/"));
+  await screen.findByRole("navigation", { name: "Projects" });
+  await waitFor(() => expect(events.active()).toBeGreaterThan(1));
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners()).toHaveLength(1));
+  expect(banners()[0]?.closest('[aria-label="Library status"]')).toBeTruthy();
 });
 
 describe.each(CASES)("FR-795: projectsLocked on $name", (c) => {
