@@ -221,7 +221,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     // Open event streams must not keep a shutdown waiting.
     forceCloseConnections: true,
   });
-  const workerProvider = opts.worker === undefined ? defaultWorkerProvider(undefined, externalDownloadLocation) : opts.worker;
+  const workerProvider = opts.worker === undefined ? defaultWorkerProvider(undefined, externalDownloadLocation, deps.appConfigDir) : opts.worker;
   const state = new ServiceState({
     deps,
     worker: workerProvider,

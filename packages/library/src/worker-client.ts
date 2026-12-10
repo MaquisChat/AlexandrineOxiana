@@ -38,6 +38,8 @@ import * as fsp from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
+import { DEFAULT_SPEECH_MODEL, isSpeechModel } from "@ao/shared";
+import { createModelJobStage, type ModelJobStage } from "./model-job-stage.js";
 import type { Asset, EntityType, PolicyDecision, ProcessingOp } from "@ao/core";
 import { decryptStream, encryptStream } from "./crypto/format.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic } from "./fs/atomic.js";
@@ -244,6 +246,8 @@ function workerError(e: { code: string; message: string; detail?: string | undef
 }
 
 export interface WorkerEndpoint {
+  /** Only the desktop's explicitly selected external download mode prepares private model caches. */
+  modelPreparation?: "unavailable" | { configDir: string; workerPid: number; workerExit: AbortSignal };
   baseUrl: string;
   token: string;
 }
@@ -856,6 +860,9 @@ export class WorkerClient {
       // FR-825 point 4: what is sent (never recorded): an encrypted project's transcription asks for its texts.
       const params = inMemory ? { ...(job.params ?? {}), returnText: true } : (job.params ?? {});
       let state: WorkerJobState;
+      if (this.worker.modelPreparation && OWN_PROCESS.has(job.type) && !this.jobProcess) {
+        throw new WorkerJobError("MODEL_UNAVAILABLE", "the job failed");
+      }
       if (this.jobProcess && OWN_PROCESS.has(job.type)) {
         // FR-828 point 4: the job runs in a process of its own; undefined: a lock or a destruction cut it.
         const own = await this.runOwnProcess(id, projectId, job, { type: "audio.transcribe", input, output: workerOutput, params }, tmp, stop, lockStop, cut, ownRef, endedBy);
@@ -1074,6 +1081,85 @@ export class WorkerClient {
     }
   }
 
+  private async prepareModel(params: Record<string, unknown>, stop: AbortSignal): Promise<ModelJobStage> {
+    const config = this.worker.modelPreparation;
+    if (!config || config === "unavailable") throw new WorkerJobError("MODEL_UNAVAILABLE", "the job failed");
+    const { configDir, workerExit, workerPid } = config;
+    const model = params.model === undefined ? DEFAULT_SPEECH_MODEL : params.model;
+    if (typeof model !== "string" || !isSpeechModel(model)) throw new WorkerJobError("INVALID_PARAMS", "the job failed");
+    const unavailable = () => new WorkerToolError("MODEL_UNAVAILABLE", "the job failed", `speech-${model}`);
+    if (workerExit.aborted || stop.aborted) throw unavailable();
+    let stage: ModelJobStage;
+    try {
+      stage = createModelJobStage(configDir, workerPid);
+    } catch {
+      throw unavailable();
+    }
+    let jobPath: string | undefined;
+    let ended = false;
+    let cancelSent = false;
+    const cancel = () => {
+      if (jobPath && !ended && !cancelSent && !workerExit.aborted) {
+        cancelSent = true;
+        void this.request("POST", jobPath + "/cancel", undefined, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)).catch(() => {});
+      }
+    };
+    // A lock can return before POST supplies its id. Keep ownership until the preparer has
+    // reported a terminal state or the long-lived worker has been reaped.
+    const run = async () => {
+      try {
+        const posted = await this.request<{ id: string }>("POST", "/model-preparations", { model, job: stage.job }, workerExit);
+        if (!posted || typeof posted.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(posted.id)) throw unavailable();
+        jobPath = "/jobs/" + encodeURIComponent(posted.id);
+        if (stop.aborted) cancel();
+        for (;;) {
+          const state = await this.request<WorkerJobState & { type: string }>("GET", jobPath, undefined, workerExit);
+          if (!state || state.id !== posted.id || state.type !== "model.prepare") throw unavailable();
+          if (TERMINAL.has(state.status)) {
+            ended = true;
+            if (state.status === "failed" && state.error?.code === "TOOL_WRITE_FAILED") {
+              throw new WorkerJobError("TOOL_WRITE_FAILED", "there is not enough space on the disk to install this tool");
+            }
+            if (state.status !== "done" || !state.result || typeof state.result !== "object" ||
+                Array.isArray(state.result) || Object.keys(state.result).length !== 0) throw unavailable();
+            stage.modelsDir();
+            if (stop.aborted || workerExit.aborted) throw unavailable();
+            return stage;
+          }
+          if (state.status !== "running" && state.status !== "queued") throw unavailable();
+          await sleepUnless(this.pollMs, workerExit);
+        }
+      } catch (error) {
+        cancel();
+        // A lost reply may leave a writer alive. Quarantine only this owned folder until reaping;
+        // never delete an unknown or active preparation because the service stopped waiting.
+        if (ended || workerExit.aborted) await stage.discard();
+        else workerExit.addEventListener("abort", () => { void stage.discard(); }, { once: true });
+        if (error instanceof WorkerUnavailableError) throw new WorkerUnavailableError("the media worker is not reachable");
+        if (ended && error instanceof WorkerJobError && error.code === "TOOL_WRITE_FAILED") {
+          throw new WorkerJobError("TOOL_WRITE_FAILED", "there is not enough space on the disk to install this tool");
+        }
+        throw unavailable();
+      }
+    };
+    let onStop!: () => void;
+    const stopped = new Promise<never>((_, reject) => {
+      onStop = () => { cancel(); reject(unavailable()); };
+      stop.addEventListener("abort", onStop, { once: true });
+    });
+    const prepared = run();
+    try {
+      return await Promise.race([prepared, stopped]);
+    } catch (error) {
+      // A stop can win on the same turn as a successful preparation. In that case the caller
+      // never took ownership of the stage.
+      void prepared.then((owned) => owned.discard(), () => {});
+      throw error;
+    } finally {
+      stop.removeEventListener("abort", onStop);
+    }
+  }
+
   /**
    * FR-828 point 4: runs a job in a process of its own (design FR-828 P4, D.1 steps 2 to 10). Waits for the slot (one
    * transcription at a time; the wait ends at a lock, a destruction, the caller's abort or the client's close), then in
@@ -1103,8 +1189,9 @@ export class WorkerClient {
     const tmpDir = join(tmp, "tmp"); // the process's own temporary folder (removed with the work folder)
     await privateDir(tmpDir);
     let release: () => void;
+    const preparationStop = AbortSignal.any([stop, this.ending.signal, ...(job.signal ? [job.signal] : [])]);
     try {
-      release = await acquireSlot(AbortSignal.any([stop, this.ending.signal, ...(job.signal ? [job.signal] : [])]));
+      release = await acquireSlot(preparationStop);
     } catch {
       if (stop.aborted) return undefined;
       callerStop();
@@ -1115,15 +1202,36 @@ export class WorkerClient {
     let boundTimer: ReturnType<typeof setTimeout> | undefined;
     let boundWon = false;
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    let stage: ModelJobStage | undefined;
+    let stagedProcess: JobProcess | undefined;
     try {
+      if (this.worker.modelPreparation) {
+        try {
+          stage = await this.prepareModel(request.params, preparationStop);
+        } catch (error) {
+          if (stop.aborted || endedBy()) return undefined;
+          callerStop();
+          if (this.closed) throw new WorkerUnavailableError(CLOSED);
+          throw error;
+        }
+      }
       if (jobProcessSeams.beforeSpawn && process.env.NODE_ENV === "test") await jobProcessSeams.beforeSpawn();
       // ONE synchronous step from here to the registration: no lock can come between the check and `ownRef.proc` (B14).
       if (stop.aborted || endedBy()) return undefined;
       callerStop();
       if (this.closed) throw new WorkerUnavailableError(CLOSED);
+      let modelsDir: string | undefined;
+      if (stage) {
+        const prep = this.worker.modelPreparation;
+        if (!prep || prep === "unavailable" || prep.workerExit.aborted) throw new WorkerUnavailableError(CLOSED);
+        try { modelsDir = stage.beforeSpawn(); }
+        catch { throw new WorkerJobError("MODEL_UNAVAILABLE", "the job failed"); }
+      }
       let proc: JobProcess;
       try {
-        proc = this.jobProcess!.start(request, { tmpDir });
+        proc = this.jobProcess!.start(request, { tmpDir, ...(modelsDir === undefined ? {} : { modelsDir }) });
+        stagedProcess = proc;
+        stage?.started(proc.pid);
       } catch {
         throw new WorkerUnavailableError("the media helper could not be started");
       }
@@ -1241,6 +1349,11 @@ export class WorkerClient {
       if (armBound) lockStop?.removeEventListener("abort", armBound);
       if (onCancel) job.signal?.removeEventListener("abort", onCancel);
       // One transcription at a time, always: a process the bound left alive keeps the slot until its exit (exit tail).
+      if (stage) {
+        const owned = stage;
+        if (stagedProcess && !cut.ended) void stagedProcess.exited.then(() => owned.discard());
+        else await owned.discard();
+      }
       if (boundWon) ownRef.release = release;
       else release();
     }

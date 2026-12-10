@@ -20,7 +20,7 @@ fn persistence_pending_replacement_absence_symlinks_and_reset() {
         .join(crate::token::new_token().unwrap());
     let data = tmp.join("app");
     let folder = tmp.join("downloads");
-    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(data.join("settings")).unwrap();
     std::fs::create_dir(&folder).unwrap();
     let mut locations = Locations::open(data.clone());
     assert_eq!(locations.status().unwrap().unwrap()["custom"], false);
@@ -32,6 +32,12 @@ fn persistence_pending_replacement_absence_symlinks_and_reset() {
     let original_descriptor = restarted.worker_descriptor();
     let descriptor: Value = serde_json::from_str(original_descriptor.as_ref().unwrap()).unwrap();
     assert_eq!(descriptor["mode"], "external");
+    std::fs::rename(data.join("settings"), data.join("saved-settings")).unwrap();
+    symlink(data.join("saved-settings"), data.join("settings")).unwrap();
+    let refused: Value = serde_json::from_str(&Locations::open(data.clone()).worker_descriptor().unwrap()).unwrap();
+    assert_eq!(refused, serde_json::json!({"mode":"unavailable","version":1}));
+    std::fs::remove_file(data.join("settings")).unwrap();
+    std::fs::rename(data.join("saved-settings"), data.join("settings")).unwrap();
     assert_eq!(descriptor["version"], 1);
     assert_eq!(descriptor["folder"], folder.to_str().unwrap());
     assert_eq!(descriptor["marker"].as_str().unwrap().len(), 64);
@@ -107,6 +113,7 @@ fn rejects_nonempty_library_and_app_private_directories_without_writing() {
     let library = tmp.join("library");
     let nested = library.join("folder");
     let occupied = tmp.join("occupied");
+    std::fs::create_dir_all(data.join("settings")).unwrap();
     for dir in [&private, &nested, &occupied] {
         std::fs::create_dir_all(dir).unwrap();
     }
