@@ -1,4 +1,4 @@
-"""App-private receipts for external tool artifacts.
+"""App-private receipts for external download artifacts.
 
 The caller supplies pins from the built-in release list or an authenticated
 upstream release lookup. The external store supplies bytes and opaque names only.
@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Literal, Protocol
 
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -93,8 +93,11 @@ class ToolReceipts:
     external generations remain available to readers that captured a receipt.
     """
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, role: Literal["tools", "models"] = "tools") -> None:
+        if role not in ("tools", "models"):
+            raise ReceiptError("Invalid tool receipt binding.")
         self.directory = directory
+        self._role = role
 
     def _check_directory(self, parent: int | None = None) -> None:
         if parent is None:
@@ -118,13 +121,17 @@ class ToolReceipts:
             os.close(parent)
 
     def _binding(self, store: ArtifactStore, component: str) -> tuple[str, Path]:
-        if store.component != "tools":
-            raise ReceiptError("Tool receipts require a verified tools directory.")
+        if store.component != self._role:
+            raise ReceiptError(f"Tool receipts require a verified {self._role} directory.")
         location = store.binding_id
-        if not _SHA256.fullmatch(location) or not _NAME.fullmatch(component):
+        if (not isinstance(location, str) or not _SHA256.fullmatch(location)
+                or not isinstance(component, str) or not _NAME.fullmatch(component)
+                or component.casefold().startswith("model-") != (self._role == "models")):
             raise ReceiptError("Invalid tool receipt binding.")
         key = hashlib.sha256(f"{location}\0{component}".encode()).hexdigest()
-        return location, self.directory / f"{key}.json"
+        # Retain existing tool paths. Models use a separate filename namespace.
+        filename = f"models-{key}.json" if self._role == "models" else f"{key}.json"
+        return location, self.directory / filename
 
     @contextmanager
     def _writer(self, path: Path) -> Iterator[None]:
@@ -172,7 +179,10 @@ class ToolReceipts:
                 with store.open_file(generation) as candidate:
                     _verified_copy(candidate, pin)
                 artifacts.append(asdict(artifact))
-            self._publish(path, {"schema": 1, "location": location, "component": component, "artifacts": artifacts})
+            record = {"schema": 1, "location": location, "component": component, "artifacts": artifacts}
+            if self._role == "models":
+                record["role"] = self._role
+            self._publish(path, record)
 
     def _read(self, path: Path, location: str, component: str) -> tuple[_Artifact, ...]:
         try:
@@ -184,7 +194,8 @@ class ToolReceipts:
                         or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
                     raise ReceiptError("Tool receipt is not a private file.")
                 record = json.load(file)
-            if record["schema"] != 1 or record["location"] != location or record["component"] != component:
+            if (record["schema"] != 1 or record["location"] != location or record["component"] != component
+                    or record.get("role", "tools") != self._role):
                 raise ReceiptError("Tool receipt does not match this location and component.")
             artifacts = tuple(_Artifact(ArtifactPin(**item["pin"]), item["generation"]) for item in record["artifacts"])
             if not artifacts or len({item.pin.name.casefold() for item in artifacts}) != len(artifacts):
@@ -195,15 +206,28 @@ class ToolReceipts:
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise ReceiptError("No readable trusted receipt exists for this tool.") from exc
 
+    def _pinned_artifacts(
+        self, component: str, store: ArtifactStore, expected_pins: Iterable[ArtifactPin] | None,
+    ) -> tuple[str, tuple[_Artifact, ...]]:
+        location, path = self._binding(store, component)
+        artifacts = self._read(path, location, component)
+        if expected_pins is not None and set(expected_pins) != {item.pin for item in artifacts}:
+            raise ReceiptError("Tool receipt does not match the expected pins.")
+        return location, artifacts
+
+    def pinned_generations(
+        self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin],
+    ) -> tuple[str, dict[str, str]]:
+        """Read opaque generation names from a single matching private receipt."""
+        location, artifacts = self._pinned_artifacts(component, store, expected_pins)
+        return location, {item.pin.name: item.generation for item in artifacts}
+
     @contextmanager
     def stage(
         self, component: str, store: ArtifactStore, *, expected_pins: Iterable[ArtifactPin] | None = None,
     ) -> Iterator[Path]:
         """Yield a private directory only after every byte matches the receipt."""
-        location, path = self._binding(store, component)
-        artifacts = self._read(path, location, component)
-        if expected_pins is not None and set(expected_pins) != {item.pin for item in artifacts}:
-            raise ReceiptError("Tool receipt does not match the expected pins.")
+        _, artifacts = self._pinned_artifacts(component, store, expected_pins)
         with tempfile.TemporaryDirectory(prefix=".stage-", dir=self.directory) as stage:
             directory = Path(stage)
             for item in artifacts:
