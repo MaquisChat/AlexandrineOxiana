@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 import stat
@@ -143,6 +144,170 @@ def test_cancelled_before_release_lookup_uses_no_network(setup):
     assert not storage.files
 
 
+def test_healthy_same_release_update_skips_checksum_and_binary_gets_and_publication(setup):
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    (receipt,) = vault.directory.glob("*.json")
+    before = receipt.stat()
+    release.calls.clear()
+    storage.opened.clear()
+    assert install(vault, storage, private_temp) == release.tag
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+    assert storage.opened == list(storage.files)
+    assert len(storage.files) == 1
+    assert receipt.stat().st_ino == before.st_ino
+    assert not list(private_temp.iterdir())
+
+
+def test_healthy_same_release_update_does_not_require_write_space(setup, monkeypatch):
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    monkeypatch.setattr(storage, "volume_space", lambda: (1, 0))
+    release.calls.clear()
+    assert install(vault, storage, private_temp) == release.tag
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+
+
+def test_corrupt_same_release_update_repairs_only_after_authenticated_download(setup):
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    (generation,) = storage.files
+    storage.files[generation] = b"!" * len(release.data)
+    release.calls.clear()
+    release.checksum_data = b"bad digest"
+    with pytest.raises(download.ToolError, match="published checksum"):
+        install(vault, storage, private_temp)
+    assert len(storage.files) == 1
+    with pytest.raises(ReceiptError, match="digest"), stage_external_ytdlp(storage, vault):
+        pytest.fail("a failed repair changed the staged bytes")
+
+    release.checksum_data = None
+    release.calls.clear()
+    assert install(vault, storage, private_temp) == release.tag
+    assert len(release.calls) == 3 and len(storage.files) == 2
+    with stage_external_ytdlp(storage, vault) as (path, tag):
+        assert path.read_bytes() == release.data
+        assert tag == release.tag
+
+
+def test_missing_same_release_artifact_can_be_repaired(setup, monkeypatch):
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    (first,) = storage.files
+    open_file = storage.open_file
+
+    def missing_initial_generation(name):
+        if name == first:
+            raise FileNotFoundError(errno.ENOENT, "artifact missing")
+        return open_file(name)
+
+    monkeypatch.setattr(storage, "open_file", missing_initial_generation)
+    release.calls.clear()
+    assert install(vault, storage, private_temp) == release.tag
+    assert len(release.calls) == 3 and len(storage.files) == 2
+    with stage_external_ytdlp(storage, vault) as (path, tag):
+        assert path.read_bytes() == release.data
+        assert tag == release.tag
+
+
+@pytest.mark.parametrize("cause", [errno.EACCES, errno.EIO])
+def test_unreadable_private_receipt_does_not_download_or_replace(setup, monkeypatch, cause):
+    from ao_worker import external_tool_receipts
+
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    (receipt,) = vault.directory.glob("*.json")
+    original = receipt.read_bytes()
+    open_file = external_tool_receipts.os.open
+
+    def refuse_open(path, flags, *args, **kwargs):
+        if path == receipt:
+            raise PermissionError(cause, "private receipt permission denied")
+        return open_file(path, flags, *args, **kwargs)
+
+    def refuse_read(*args, **kwargs):
+        raise OSError(cause, "private receipt I/O failed")
+
+    if cause == errno.EACCES:
+        monkeypatch.setattr(external_tool_receipts.os, "open", refuse_open)
+    else:
+        monkeypatch.setattr(external_tool_receipts.json, "load", refuse_read)
+    release.calls.clear()
+    with pytest.raises(ReceiptError) as refused:
+        install(vault, storage, private_temp)
+    assert refused.value.__cause__.errno == cause
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+    assert len(storage.files) == 1
+    assert receipt.read_bytes() == original
+
+
+def test_malformed_private_receipt_is_not_treated_as_a_missing_install(setup):
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    (receipt,) = vault.directory.glob("*.json")
+    receipt.write_bytes(b"{malformed")
+    release.calls.clear()
+    with pytest.raises(ReceiptError):
+        install(vault, storage, private_temp)
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+    assert len(storage.files) == 1
+    assert receipt.read_bytes() == b"{malformed"
+
+
+def test_missing_private_receipts_parent_is_not_an_empty_receipt_directory(setup):
+    vault, storage, release, private_temp = setup
+    vault = ToolReceipts(vault.directory.parent / "missing-settings" / "receipts")
+    with pytest.raises(ReceiptError) as refused:
+        install(vault, storage, private_temp)
+    assert refused.value.__cause__.errno == errno.ENOENT
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+    assert not storage.files and not vault.directory.parent.exists()
+
+
+def test_same_release_check_polls_cancellation_between_chunks(setup, monkeypatch):
+    from ao_worker import external_tool_receipts
+
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+    monkeypatch.setattr(external_tool_receipts, "_CHUNK", 2)
+    cancelled = False
+    reads = []
+
+    class StopAfterRead(io.BytesIO):
+        def read(self, size=-1):
+            nonlocal cancelled
+            reads.append(size)
+            cancelled = True
+            return super().read(size)
+
+    @contextmanager
+    def open_file(name):
+        yield StopAfterRead(storage.files[name])
+
+    monkeypatch.setattr(storage, "open_file", open_file)
+    release.calls.clear()
+    with pytest.raises(JobCancelled):
+        install(vault, storage, private_temp, lambda: cancelled)
+    assert reads == [2]
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+    assert len(storage.files) == 1
+
+
+def test_detach_during_same_release_verification_does_not_request_repair(setup, monkeypatch):
+    vault, storage, release, private_temp = setup
+    install(vault, storage, private_temp)
+
+    def detached(_generation):
+        raise OSError(errno.EIO, "drive detached")
+
+    monkeypatch.setattr(storage, "open_file", detached)
+    release.calls.clear()
+    with pytest.raises(OSError, match="drive detached"):
+        install(vault, storage, private_temp)
+    assert release.calls == [download.YTDLP_RELEASES + "latest/download/SHA2-256SUMS"]
+    assert len(storage.files) == 1
+
+
 def test_store_unavailable_before_release_lookup_has_no_network_or_fallback(setup, monkeypatch):
     vault, storage, release, private_temp = setup
 
@@ -191,6 +356,7 @@ def test_replacement_between_receipt_reads_cannot_pair_new_bytes_with_old_tag(se
 
     def replace_after_read(component, store):
         old = pins(component, store)
+        monkeypatch.setattr(vault, "pins", pins)
         release.tag = "2026.12.11"
         release.data = b"new program"
         install(vault, storage, private_temp)

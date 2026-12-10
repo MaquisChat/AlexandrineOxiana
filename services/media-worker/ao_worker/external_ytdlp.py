@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import download
-from .external_tool_receipts import ArtifactPin, ArtifactStore, ReceiptError, ToolReceipts
+from .external_tool_receipts import ArtifactIntegrityError, ArtifactPin, ArtifactStore, ReceiptError, ReceiptMissingError, ToolReceipts
 from .jobs import JobCancelled, JobError
 
 if TYPE_CHECKING:
@@ -47,10 +47,15 @@ def install_external_ytdlp(
             raise JobError("TOOL_WRITE_FAILED", "there is not enough space on the disk to install this tool")
 
     check_cancelled()
+    store.volume_space()  # Establish that the enrolled drive is available before the network lookup.
+    tag = download._official_ytdlp_tag(cancelled)
+    if _current_is_healthy(store, receipts, tag, check_cancelled):
+        return tag
     check_space()
+    check_cancelled()
     with tempfile.TemporaryDirectory(prefix=".yt-dlp-", dir=private_temp) as download_dir:
         directory = Path(download_dir)
-        release = download._ytdlp_release(cancelled, private_temp=directory)
+        release = download._ytdlp_release(cancelled, private_temp=directory, tag=tag)
         check_cancelled()
         artifact = directory / release.asset
         size = download._fetch_ytdlp_asset(release, artifact, progress, cancelled)
@@ -64,9 +69,22 @@ def install_external_ytdlp(
     return release.tag
 
 
-@contextmanager
-def stage_external_ytdlp(store: ArtifactStore, receipts: ToolReceipts) -> Iterator[tuple[Path, str]]:
-    """Yield only the current platform's verified local executable and its release tag."""
+def _current_is_healthy(
+    store: ArtifactStore, receipts: ToolReceipts, tag: str, check_cancelled: Callable[[], None],
+) -> bool:
+    check_cancelled()
+    try:
+        pin, installed_tag = ytdlp_receipt(store, receipts)
+        if installed_tag != tag:
+            return False
+        receipts.verify(_COMPONENT, store, expected_pins=(pin,), check_cancelled=check_cancelled)
+    except (ReceiptMissingError, ArtifactIntegrityError, FileNotFoundError):
+        return False
+    return True
+
+
+def ytdlp_receipt(store: ArtifactStore, receipts: ToolReceipts) -> tuple[ArtifactPin, str]:
+    """Read the current platform's release pin and tag from its local receipt."""
     pins = receipts.pins(_COMPONENT, store)
     asset_prefix = f"{download.ytdlp_asset_name()}-"
     if len(pins) != 1:
@@ -76,8 +94,15 @@ def stage_external_ytdlp(store: ArtifactStore, receipts: ToolReceipts) -> Iterat
     if not pin.name.startswith(asset_prefix) or not download._TAG_RE.fullmatch(tag) or not 0 < pin.size <= download.YTDLP_MAX_BYTES:
         raise ReceiptError("Invalid yt-dlp release receipt.")
 
+    return pin, tag
+
+
+@contextmanager
+def stage_external_ytdlp(store: ArtifactStore, receipts: ToolReceipts) -> Iterator[tuple[Path, str]]:
+    """Yield only the current platform's verified local executable and its release tag."""
+    pin, tag = ytdlp_receipt(store, receipts)
     # Require the same pins again so concurrent receipt replacement cannot switch the checked release.
-    with receipts.stage(_COMPONENT, store, expected_pins=pins) as directory:
+    with receipts.stage(_COMPONENT, store, expected_pins=(pin,)) as directory:
         executable = directory / pin.name
         executable.chmod(0o700)
         yield executable, tag
