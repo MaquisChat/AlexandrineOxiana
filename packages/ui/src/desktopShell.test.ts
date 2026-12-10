@@ -77,6 +77,23 @@ describe("desktopShell", () => {
     expect(await shell.pickFolder("x")).toBeNull();
   });
 
+  it("reads and sets the optional download folder, including the default and unsupported shells", async () => {
+    g.isTauri = true;
+    const shell = (await load()).desktopShell()!;
+    const status = { folder: "/Volumes/Archive", available: true, pending: true, custom: true };
+    invoke.mockResolvedValueOnce(status);
+    expect(await shell.getDownloadLocation!()).toEqual(status);
+    expect(invoke).toHaveBeenLastCalledWith("get_download_location");
+    invoke.mockResolvedValueOnce(status);
+    expect(await shell.setDownloadLocation!(status.folder)).toEqual(status);
+    expect(invoke).toHaveBeenLastCalledWith("set_download_location", { folder: status.folder });
+    invoke.mockResolvedValueOnce(null);
+    expect(await shell.setDownloadLocation!(null)).toBeNull();
+    expect(invoke).toHaveBeenLastCalledWith("set_download_location", { folder: null });
+    invoke.mockRejectedValueOnce("invalid folder");
+    await expect(shell.setDownloadLocation!("/bad")).rejects.toBe("invalid folder");
+  });
+
   it("opens the native file picker for one or several files", async () => {
     g.isTauri = true;
     const shell = (await load()).desktopShell()!;

@@ -7,6 +7,8 @@ import { backgroundApi } from "../api/background";
 import { mockBackground } from "../test/backgroundService";
 import { BASE, catalogue, catalogueWithoutHosts, makeApi, makeClient, onComputer, server, toolsService, url, useMsw, withoutHostsFor } from "../test/msw-tools";
 import { asksInTurn, hang, REFUSED_READ } from "../test/service";
+import * as bridge from "../desktopShell";
+import { fakeShell } from "../test/desktopShell";
 import { ToolsSetup } from "./ToolsSetup";
 
 useMsw();
@@ -26,6 +28,94 @@ async function shown(svc = toolsService(), props: Partial<Parameters<typeof Tool
   await screen.findByRole("region", { name: "Video downloader" });
   return { svc, user, view };
 }
+
+describe("Download location", () => {
+  const local = { folder: "/Users/r/Downloads/Tools", available: true, pending: false, custom: false };
+  const drive = { folder: "/Volumes/Archive/Tools", available: true, pending: false, custom: true };
+  const reopen = "Quit and reopen the app to use this folder. Existing downloads stay where they are.";
+  const button = (name: string) => screen.getByRole("button", { name });
+  function withShell() {
+    const shell = { ...fakeShell(), getDownloadLocation: vi.fn(async (): Promise<typeof local | null> => local), setDownloadLocation: vi.fn(async (_folder: string | null) => local) };
+    const spy = vi.spyOn(bridge, "desktopShell").mockReturnValue(shell);
+    onTestFinished(() => spy.mockRestore());
+    return shell;
+  }
+
+  it("previews the chosen folder, accepts explicitly, and can restore this Mac", async () => {
+    const shell = withShell();
+    const { user } = await shown();
+    expect(card("Download location").textContent).toContain(`Optional tools and speech models are stored in ${local.folder}.`);
+    await user.click(button("Choose folder…"));
+    expect(shell.pickFolder).toHaveBeenCalledWith("Choose folder…");
+    expect(screen.queryByRole("button", { name: "Use this folder" })).toBeNull();
+    shell.pickFolder.mockResolvedValueOnce(drive.folder);
+    await user.click(button("Choose folder…"));
+    expect(screen.getByText(drive.folder)).toBeTruthy();
+    expect(shell.setDownloadLocation).not.toHaveBeenCalled();
+    shell.setDownloadLocation.mockResolvedValueOnce({ ...drive, pending: true });
+    await user.click(button("Use this folder"));
+    expect(shell.setDownloadLocation).toHaveBeenLastCalledWith(drive.folder);
+    expect(screen.getByText(reopen)).toBeTruthy();
+    expect(document.activeElement).toBe(within(card("Download location")).getByRole("heading"));
+    expect(card("Download location").textContent).not.toContain("are stored in");
+    expect(button("Install Video downloader").hasAttribute("disabled")).toBe(false);
+    await user.click(button("Use this Mac"));
+    expect(shell.setDownloadLocation).toHaveBeenLastCalledWith(null);
+    expect(screen.getByText(local.folder)).toBeTruthy();
+    expect(document.activeElement).toBe(within(card("Download location")).getByRole("heading"));
+  });
+
+  it("reports an unavailable drive and a rejected replacement without losing the saved choice", async () => {
+    const shell = withShell();
+    shell.getDownloadLocation.mockResolvedValueOnce({ ...drive, available: false });
+    shell.pickFolder.mockResolvedValueOnce("/invalid");
+    shell.setDownloadLocation.mockRejectedValueOnce(new Error("native details"));
+    const { user } = await shown();
+    expect(screen.getByText("The download folder is unavailable. Reconnect the drive or choose another folder.")).toBeTruthy();
+    await user.click(button("Choose folder…"));
+    await user.click(button("Use this folder"));
+    expect(screen.getByRole("alert").textContent).toBe("Choose a folder on a local drive you can write to.");
+    expect(screen.queryByText(/native details/)).toBeNull();
+    expect(button("Use this Mac")).toBeTruthy();
+  });
+
+  it("refreshes a custom drive while the page stays open and when it regains focus", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const shell = withShell();
+    shell.getDownloadLocation.mockResolvedValueOnce(drive).mockResolvedValueOnce({ ...drive, available: false }).mockResolvedValueOnce(drive);
+    await shown();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByText("The download folder is unavailable. Reconnect the drive or choose another folder.")).toBeTruthy();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(card("Download location").textContent).toContain(`Optional tools and speech models are stored in ${drive.folder}.`);
+  });
+
+  it("coalesces outstanding refreshes and ignores a reply after restoring this Mac", async () => {
+    const shell = withShell();
+    let finish!: (value: typeof drive) => void;
+    shell.getDownloadLocation.mockResolvedValueOnce(drive).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const { user } = await shown();
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(shell.getDownloadLocation).toHaveBeenCalledTimes(2);
+    await user.click(button("Use this Mac"));
+    await act(async () => { finish({ ...drive, available: false }); });
+    expect(card("Download location").textContent).toContain(local.folder);
+    window.dispatchEvent(new Event("focus"));
+    expect(shell.getDownloadLocation).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["browser", "missing", "unsupported", "unregistered"])("keeps the catalogue usable with %s commands", async (state) => {
+    if (state === "missing") {
+      const spy = vi.spyOn(bridge, "desktopShell").mockReturnValue(fakeShell());
+      onTestFinished(() => spy.mockRestore());
+    } else if (state === "unsupported") withShell().getDownloadLocation.mockResolvedValueOnce(null);
+    else if (state === "unregistered") withShell().getDownloadLocation.mockRejectedValueOnce(new Error("unknown command"));
+    await shown();
+    expect(screen.queryByRole("region", { name: "Download location" })).toBeNull();
+    expect(button("Install Video downloader")).toBeTruthy();
+  });
+});
 
 describe("the optional tools screen", () => {
   it("lists every tool the app can use with its purpose, what stops without it, its size and whether it is installed", async () => {
