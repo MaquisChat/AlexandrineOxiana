@@ -4343,9 +4343,15 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Preparatory join `held/external-download-location-join` (6e8c5f64) is pushed and includes all five isolated pieces. It remains held pending real worker integration and Mac checks. It is not testable yet.
 (3) Parser, native wiring, static archive installation and runtime, and model receipts are separate work in progress. Build 30 remains separate. CI #438 attempt 2 is still running.
 
-## R1018 — Linux unit job passes; CI and owner test gate remain open (02:15 UTC, 10 December 2026)
+## R1018 — Linux units pass; overall CI is pending (02:15 UTC, 10 December 2026)
 
 (1) On build 30 retry 8bf98e77, CI #438 attempt 2 main Linux job 148826484896 completed `pnpm test` successfully and advanced to scale checks at about 02:13 UTC. The overall CI run remains in progress. Mac #43 remains green. Owner checks stay gated until the complete CI run is green. No FR-899 test change was made. The owner's optional fix was conditional on a failed retry.
 (2) Three legacy local external-drive adapter tests stopped during fixture setup because `/home/agent/.cache/ao-worker-test-models` is read-only. This was reported to the owner and no bypass was taken. Full regression remains pending.
 
-Next ruling R1019; next list number FR-900.
+## R1019 — Build 30 advances into App end-to-end checks; feature join remains held (02:22 UTC, 10 December 2026)
+
+(1) CI #438 attempt 2 on retry 8bf98e77 passed Linux unit, scale, scripts/worker, and browser-extension checks. It is now in App end-to-end Chromium/WebKit. Mac #43 remains green. CI is still running and owner checks remain gated. No FR-899 test edit was made.
+(2) External-download join `held/external-download-location-join` (3d3c15de) combines reviewed startup parser `a55b67cf` (44 scoped checks), private model receipts `4fb19a7d` (6), static installer `3614ffb7` (15), private runtime `8690a590` (8), dynamic yt-dlp `ae2cedc7` (10), native startup bridge `afe88250`, and model preparation `863749df` (7, including no-replace; physical Darwin remains unverified). The join retained the receipt's known role and pins and per-chunk cancellation, and its scoped tests passed.
+(3) This is held and unshipped. Live tool dispatch and resolution, authenticated private model preparation, full review, and Mac checks remain open. The planned handoff gives one-job only the temporary private model path after staging.
+
+Next ruling R1020; next list number FR-900.
