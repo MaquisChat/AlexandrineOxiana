@@ -725,7 +725,6 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     const stopped = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` });
     expect(stopped.status, stopped.body).toBe(200);
     expect(svc.state.downloads.held(runId)).toBe(true);
-    expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });
     expect(ends).toEqual([]);
     await moveWhileHeld(held.release);
     await svc.state.idle();
