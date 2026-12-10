@@ -2,6 +2,8 @@
 
 **Current status:** Read the newest update below and ledger ruling R1033. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
 
+The private **Build 30 Mac checks** checklist covers both owner checks. It saves answers in the browser so the owner can copy them to chat. The Apple Silicon download was verified on 10 December. [Build 30 instructions](review/test-build-30.md)
+
 For the full-spec rough finish range and proposal to run Web alongside Capture, see the dated planning note in the owner checklist. The timetable below remains canonical pending a priority decision.
 
 The [external-drive Mac check](review/test-external-download-location.md) is drafted for the separate development build.
