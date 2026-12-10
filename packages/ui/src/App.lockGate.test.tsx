@@ -312,6 +312,29 @@ it("shows the scheduled-check warning on About, replaces it on live state, and s
   expect(banners()[0]?.closest('[aria-label="Library status"]')).toBeTruthy();
 });
 
+it("retries the failed scheduled-check project name read on the next warning frame", async () => {
+  const name = "Fieldwork";
+  const events = eventStreams();
+  const withWarning = { ...OPEN_STATE, projectWarnings: { [SEALED]: [SCHEDULED_CHECK_FAILED_WARNING] } };
+  const readProjects = vi.fn((): Response => HttpResponse.json({ projects: [project(SEALED, name, true)] }))
+    .mockImplementationOnce(() => new HttpResponse(null, { status: 503 }));
+  const banners = (projectName: string) => screen.queryAllByRole("status")
+    .filter(status => status.textContent === SCHEDULED_CHECK_TEXT.failureWarning(projectName));
+  server.use(events.handler, http.get(url("/projects"), readProjects), ...appearance());
+  window.history.replaceState(null, "", "/about");
+  render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
+  await waitFor(() => expect(events.active()).toBe(1));
+
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners("a project")).toHaveLength(1));
+  expect(readProjects).toHaveBeenCalledTimes(1);
+
+  act(() => events.emit("library.state", withWarning));
+  await waitFor(() => expect(banners(name)).toHaveLength(1));
+  expect(banners("a project")).toHaveLength(0);
+  expect(readProjects).toHaveBeenCalledTimes(2);
+});
+
 describe.each(CASES)("FR-795: projectsLocked on $name", (c) => {
   it.each(["library.state", "source.wait"] as const)("an encrypted project: a projectsLocked frame in %s replaces the screen by the locked view, and nothing of it is left", async (kind) => {
     const { events, user, content } = await openOn(c, SEALED);

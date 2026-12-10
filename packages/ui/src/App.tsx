@@ -103,7 +103,11 @@ export function routeFor(loc: AppLocation, client: ApiClient, port?: number): Re
 }
 
 /** On screens without the Library banner area, resolve the names for the warnings the stream currently reports. */
-function ScheduledCheckWarnings({ client, projectIds }: { client: ApiClient; projectIds: string[] }) {
+function ScheduledCheckWarnings({ client, projectIds, onNameReadFailed }: {
+  client: ApiClient;
+  projectIds: string[];
+  onNameReadFailed: (projectIds: string[]) => void;
+}) {
   const [banners, setBanners] = useState<BannerVariant[]>([]);
   useEffect(() => {
     const ac = new AbortController();
@@ -120,22 +124,32 @@ function ScheduledCheckWarnings({ client, projectIds }: { client: ApiClient; pro
     };
     const { projects } = libraryApi(client);
     void readWithin(signal => projects.list({ signal }), FIRST_READ_TIMEOUT_MS, ac.signal)
-      .then(({ projects }) => show(projects), () => show([]));
+      .then(({ projects }) => show(projects), () => {
+        if (ac.signal.aborted) return;
+        show([]);
+        onNameReadFailed(projectIds);
+      });
     return () => ac.abort();
-  }, [client, projectIds]);
+  }, [client, projectIds, onNameReadFailed]);
   return banners.map((variant, i) => <StatusBanner key={i} variant={variant} />);
 }
 
 function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocation; back: boolean; screen: ReactElement }) {
   const [projectsLocked, setProjectsLocked] = useState(false);
-  const [scheduledWarnings, setScheduledWarnings] = useState<{ client: ApiClient; key: string; projectIds: string[] }>();
+  const [scheduledWarnings, setScheduledWarnings] = useState<{ client: ApiClient; key: string; projectIds: string[]; retryNames?: true }>();
+  const retryNamesOnNextFrame = useCallback((projectIds: string[]) => {
+    setScheduledWarnings(before => before?.projectIds === projectIds ? { ...before, retryNames: true } : before);
+  }, []);
   const noteScheduledWarnings = useCallback((state: LibraryState | undefined) => {
     const projectIds = state?.open ? Object.entries(state.projectWarnings ?? {})
       .filter(([, kinds]) => Array.isArray(kinds) && kinds.includes(SCHEDULED_CHECK_FAILED_WARNING))
       .map(([id]) => id).sort() : [];
     const key = JSON.stringify([state?.libraryId, projectIds]);
-    setScheduledWarnings(before => !projectIds.length ? undefined
-      : before?.client === client && before.key === key ? before : { client, key, projectIds });
+    setScheduledWarnings(before => {
+      if (!projectIds.length) return undefined;
+      if (before?.client === client && before.key === key && !before.retryNames) return before;
+      return { client, key, projectIds };
+    });
   }, [client]);
   const projectId = projectInQuery(loc.search);
   const path = normalisePath(loc.pathname);
@@ -151,7 +165,7 @@ function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocat
       {/* FR-783 (R735): saving waits on a file that has not answered: said at the top of every screen, above "Back to library". */}
       <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} onLibraryState={noteScheduledWarnings} />
       {!isLibraryPath(path) && scheduledWarnings?.client === client && (
-        <ScheduledCheckWarnings key={scheduledWarnings.key} client={client} projectIds={scheduledWarnings.projectIds} />
+        <ScheduledCheckWarnings key={scheduledWarnings.key} client={client} projectIds={scheduledWarnings.projectIds} onNameReadFailed={retryNamesOnNextFrame} />
       )}
       {back && <BackToLibrary projectId={projectId} />}
       {shut ? (
