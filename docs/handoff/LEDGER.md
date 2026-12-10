@@ -4434,4 +4434,8 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 
 (4) Hosted verification is running for the development join. Hands-on scheduler checks will use a Mac build when one includes these changes. Build 30 awaits the owner's two Mac checks. [Build 30 checks](../review/test-build-30.md)
 
-Next ruling R1032. Next list number FR-900.
+## R1032 — Exact-join hosted unit suite passes (08:51 UTC, 10 December 2026)
+
+On exact development head `853170d3d2fc2aaa3ac6e2501bbb9c0a2d1535ff`, the `Run pnpm test` step in CI #477 passed at 08:51 UTC. The full unit suite includes Task 6's held-Stop move case, which requires hosted verification because of the local temporary-overlay residency policy. Scale and later checks are running. R1031 records the exact-head Chromium rehearsal and workspace typecheck. [CI #477 run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095) · [test job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095/job/149003882074)
+
+Next ruling R1033. Next list number FR-900.
