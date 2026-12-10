@@ -213,6 +213,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/health":
                 return self._send(200, {"ok": True, "versions": versions()})
             if method == "POST" and path == "/jobs":
+                if (isinstance(body, dict) and body.get("type") == "audio.transcribe"
+                        and download_config.current().mode != "internal"):
+                    # External models are prepared separately for the private one-job entry.
+                    return self._error(503, "TOOL_UNAVAILABLE", download_resolver.UNAVAILABLE)
                 type_, input_, output, params = validate_job(body)
                 job = self.server.manager.submit(type_, input_, output, params)
                 return self._send(202, {"id": job.id})
