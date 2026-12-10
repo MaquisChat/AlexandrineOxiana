@@ -46,7 +46,7 @@ Signs: ✅ done · 🔄 in work now · ⬜ not started · ⏸ waits for the owne
 You approved every sentence and decision for these on 8 December, so nothing here waits for you except the hands-on checks of each build.
 
 - ✅ Scheduled profile checks: the engine (timing, schedules in the project, the run)
-- ⬜ Scheduled profile checks: the screens. About **Saturday 12 December**.
+- 🔄 Scheduled profile checks: weekly capture, the rules warning, pause, and removal passed a browser rehearsal with a fake channel. GitHub is checking the development branch for a later build. [R1031 status](../handoff/LEDGER.md) · [CI #477](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095)
 - 🔄 Saved pages and comments searchable: 2 of 8 tasks done. Rest about **Tuesday 15 December**.
 - 🔄 Paste a web address in the app: 1 of 8 tasks done (the safety core). Rest about **Saturday 19 December**.
 - ⬜ Instagram stories, and comments on picture posts: about **Tuesday 22 December**.
