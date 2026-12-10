@@ -4299,4 +4299,18 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) One rerun of failed jobs on the same CI #438 was started at about 01:44 UTC after the API accepted the request. Its result is not known yet. The owner was offered choices for a timing-test-only mend if the rerun fails; no authorization has been given.
 (3) Mac #43 remains green on the same commit and will not be rerun. No release or testable claim. The manual checks stay gated on a green CI rerun. [CI #438 run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327) · [attempt 1 unit job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327/job/148812264464) · [Mac #43](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744243)
 
-Next ruling R1012; next list number FR-900.
+## R1012 — The owner requests optional external/offline download storage for both the library and tools; architecture review and constraints are recorded, with wording and build pending (01:51 UTC, 10 December 2026)
+
+(1) The owner requested external storage and chose both the research library and optional downloads. The library can already move through Governance and records → Move library → Choose folder… → Check destination → Move library. Reconnect verifies the library's identity.
+(2) **Proposed optional feature, not implemented:** keep downloads in separate folders on the same drive, with one active selected download location. Apply changes on the next app launch. Do not relocate or delete existing downloads. If the drive is missing, the app still opens. Use only verified tools.
+(3) **Architecture review constraints:** persist exact drive and folder identity. Never write to or recover from a replacement mount. Do not fall back or download when unavailable. Keep arbitrary external directories off `PATH` and privately verify executable and runtime dependencies before use. Preserve the worker environment allowlist. Require the full process and a Mac check for unplug, wrong drive, and reconnect.
+(4) The estimate is one to two weeks, including the Mac checks and review. This work is separate from build 30. The owner has the following screen wording for approval. Implementation awaits that approval.
+
+- “Download location”
+- “Optional tools and speech models are stored in {folder}.”
+- “Choose folder…” · “Use this folder” · “Use this Mac”
+- “Quit and reopen the app to use this folder. Existing downloads stay where they are.”
+- “The download folder is unavailable. Reconnect the drive or choose another folder.”
+- “Choose a folder on a local drive you can write to.”
+
+Next ruling R1013; next list number FR-900.

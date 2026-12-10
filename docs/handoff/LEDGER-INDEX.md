@@ -934,3 +934,4 @@ R1008 (2026-12-10 UTC): CI #437 unit job is red with two failures (helper misrea
 R1009 (2026-12-10 UTC): build request 30 retried as 8bf98e77a39c6ff694cb10d15f2747a9af0b5332 with two test-only corrections; CI #438 and Mac #43 are queued; original Mac #42 results apply only to ce775e76; no retry result yet.
 R1010 (2026-12-10 UTC): Mac Desktop #43 succeeded on retry 8bf98e77 with artifacts; CI #438 desktop passed but unit job is still running; owner checks remain gated on both runs.
 R1011 (2026-12-10 UTC): CI #438 attempt 1 failed only on known FR-899 test race after 14,470 passes and five skips; K12/corrected tests pass; failed-job rerun started; Mac #43 remains green.
+R1012 (2026-12-10 UTC): owner chose external/offline storage for research libraries and optional downloads; existing whole-library move works; separate safe download folders are proposed, not built; wording pending approval and estimate is 1–2 weeks after probes.
