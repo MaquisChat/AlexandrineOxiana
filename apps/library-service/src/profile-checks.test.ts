@@ -112,6 +112,7 @@ const deps: ProfileCheckDeps = {
     s.lastOutcome = o;
     return structuredClone(s);
   },
+  profileFieldsChanged: async () => ({}),
   projectPolicy: async (_r: Repo, pid: string) => (rulesUnreadable.has(pid) ? null : ({} as never)),
   startProfileRun: async (_st, _s, projectId, url, opts, how) => {
     const runId = `run-${++runCount}`;
@@ -195,6 +196,7 @@ beforeEach(() => {
       },
     },
     captureStopping: () => undefined,
+    publishState: vi.fn(),
   } as unknown as ServiceState;
   holder = new ProfileChecks(deps);
 });
@@ -439,6 +441,33 @@ describe("a started check", () => {
       expect(outcomes(), JSON.stringify(end)).toEqual([{ ...want, at: expect.any(String) }]);
       await holder.stopScheduler();
     }
+  });
+
+  it.each(["changed", "unreadable", "locked"] as const)("records the completion counts and only available profile flags: %s", async (mode) => {
+    const compare = vi.fn(async () => {
+      if (mode === "locked") {
+        holder.forgetProject("p1");
+        return { bio: true as const };
+      }
+      if (mode === "unreadable") throw new Error("private snapshot text");
+      return { links: true as const };
+    });
+    holder = new ProfileChecks({ ...deps, profileFieldsChanged: compare });
+    begin();
+    await minutes(2);
+    const report = { ...failedReport("unused", "private report"), status: "completed" as const, profileSourceId: "private-source", created: 5 };
+    doorCalls[0]!.end({ report });
+    await advance(0);
+    expect(compare).toHaveBeenCalledWith(session.repo, "p1", "private-source");
+    if (mode === "locked") {
+      expect(outcomes()).toEqual([]);
+      expect(state.publishState).not.toHaveBeenCalled();
+    } else {
+      expect(outcomes()).toEqual([{ kind: "completed", at: expect.any(String), runId: "run-1", created: 5, removed: 0,
+        back: 0, edited: 0, notSaved: 0, ...(mode === "changed" ? { profile: { links: true } } : {}) }]);
+      expect(state.publishState).toHaveBeenCalledTimes(1);
+    }
+    expect(JSON.stringify(notes)).not.toContain("private");
   });
 
   it("a run cut by a lock records nothing more", async () => {
