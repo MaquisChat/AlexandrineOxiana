@@ -92,6 +92,26 @@ export interface ScheduledCheckResponse {
   check: ScheduledCheckView;
 }
 
+export const SCHEDULED_CHECK_FAILED_WARNING = "scheduled-check-failed";
+
+/** The changes from a completed check, in the order shown in the Scheduled checks list (S38–S41). */
+export function checkChangeLine(outcome: Extract<ScheduledCheckOutcome, { kind: "completed" }>, platform: ScheduledCheckView["platform"]): string {
+  const { created, removed, back, edited, notSaved, profile } = outcome;
+  const parts: string[] = [];
+  if (created > 0) {
+    const noun = platform === "youtube" ? "video" : "post";
+    parts.push(`${created} new ${noun}${created === 1 ? "" : "s"}`); // S38
+  }
+  if (removed > 0) parts.push(`${removed} removed`); // S39
+  if (back > 0) parts.push(`${back} back on the platform`); // S39
+  if (edited > 0) parts.push(`${edited} ${edited === 1 ? "caption" : "captions"} edited`); // S39
+  if (notSaved > 0) parts.push(`${notSaved} not saved`); // S39
+  if (profile?.name) parts.push("name changed"); // S40
+  if (profile?.bio) parts.push("bio changed"); // S40
+  if (profile?.links) parts.push("links changed"); // S40
+  return parts.length ? parts.join(", ") : "nothing new"; // S41
+}
+
 const frequency = { never: "Never", daily: "Every day", weekly: "Every week" } as const;
 
 /** S14 */
@@ -121,6 +141,7 @@ export const SCHEDULED_CHECK_TEXT = {
   notChecked: "Not checked yet", // S15
   refused: (date: string, reason: string): string => `${date} — could not run: ${reason}`, // S16
   failed: (date: string, reason: string): string => `${date} — failed: ${reason}`, // S17
+  completed: (date: string, changeLine: string): string => `${date} — ${changeLine}`, // S18
   unfinished: (date: string): string => `${date} — did not finish. Press “Resume downloads” to go on, or stop that download.`, // S20
   stopped: (date: string): string => `${date} — stopped by you`, // S21
   checking: "Checking now", // S22
@@ -141,5 +162,7 @@ export const SCHEDULED_CHECK_TEXT = {
   noCandidates: "There is no profile captured earlier in this project to add. Capture a profile above and choose “Check again”.", // S33
   newer: "The scheduled checks of this project were saved by a newer version of the app, so they do not run here. Update the app to change them.", // S34
   unreadable: "The scheduled checks of this project could not be read, so none of them runs. Nothing else in the project is affected.", // S35
+  failureWarning: (projectName: string): string =>
+    `The last scheduled check of a profile in ${projectName} could not run or failed. The reason is under “Scheduled checks” on the Capture screen; the check is tried again at its next time.`, // S36
   saveFailed: "This could not be saved.", // S37
 } as const;
