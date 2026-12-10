@@ -64,9 +64,8 @@ def install_external_ytdlp(
     return release.tag
 
 
-@contextmanager
-def stage_external_ytdlp(store: ArtifactStore, receipts: ToolReceipts) -> Iterator[tuple[Path, str]]:
-    """Yield only the current platform's verified local executable and its release tag."""
+def ytdlp_receipt(store: ArtifactStore, receipts: ToolReceipts) -> tuple[ArtifactPin, str]:
+    """Read the current platform's release pin and tag from its local receipt."""
     pins = receipts.pins(_COMPONENT, store)
     asset_prefix = f"{download.ytdlp_asset_name()}-"
     if len(pins) != 1:
@@ -76,8 +75,15 @@ def stage_external_ytdlp(store: ArtifactStore, receipts: ToolReceipts) -> Iterat
     if not pin.name.startswith(asset_prefix) or not download._TAG_RE.fullmatch(tag) or not 0 < pin.size <= download.YTDLP_MAX_BYTES:
         raise ReceiptError("Invalid yt-dlp release receipt.")
 
+    return pin, tag
+
+
+@contextmanager
+def stage_external_ytdlp(store: ArtifactStore, receipts: ToolReceipts) -> Iterator[tuple[Path, str]]:
+    """Yield only the current platform's verified local executable and its release tag."""
+    pin, tag = ytdlp_receipt(store, receipts)
     # Require the same pins again so concurrent receipt replacement cannot switch the checked release.
-    with receipts.stage(_COMPONENT, store, expected_pins=pins) as directory:
+    with receipts.stage(_COMPONENT, store, expected_pins=(pin,)) as directory:
         executable = directory / pin.name
         executable.chmod(0o700)
         yield executable, tag

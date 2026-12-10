@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import fetch, toolpins, unpack
+from . import download_config, download_resolver, fetch, toolpins, unpack
 from .jobs import Job, JobCancelled, JobContext, JobError, child_env
 from .toolpins import Component, Download, Unavailable
 
@@ -92,6 +92,9 @@ def not_installed(tool_id: str) -> JobError:
     """The error a job gives when the tool it needs is missing (the interface links to the tools
     dialogue). When it cannot be downloaded for this computer, the message says why instead."""
     tool = toolpins.TOOLS.get(tool_id)
+    if tool and download_config.current().mode != "internal":
+        if any(not download_resolver.store_available(toolpins.COMPONENTS[cid].root) for cid in tool.components):
+            return JobError("TOOL_NOT_INSTALLED", download_resolver.UNAVAILABLE, tool=tool_id)
     name = tool.name if tool else tool_id
     for cid in tool.components if tool else ():
         c = toolpins.COMPONENTS[cid]
@@ -116,6 +119,11 @@ def _managed(c: Component) -> Path | None:
 def which(program: str) -> str | None:
     """ffmpeg, ffprobe or tesseract: the app's own copy in the tools folder, else the system's."""
     comp = {"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "tesseract": "tesseract"}[program]
+    if download_config.current().mode != "internal":
+        root, _ = download_resolver.staged(comp)
+        if root is None:
+            return None
+        return str(root / ("bin/tesseract" if program == "tesseract" else program))
     m = _managed(toolpins.COMPONENTS[comp])
     if m is not None:
         p = m / ("bin/tesseract" if program == "tesseract" else program)
@@ -126,6 +134,9 @@ def which(program: str) -> str | None:
 
 def managed_tessdata() -> str | None:
     """TESSDATA_PREFIX for the app's own tesseract (None: a system tesseract uses its own data)."""
+    if download_config.current().mode != "internal":
+        root, _ = download_resolver.staged("tessdata")
+        return str(root) if root is not None else None
     t = _managed(toolpins.COMPONENTS["tesseract"])
     d = _managed(toolpins.COMPONENTS["tessdata"])
     return str(d) if t is not None and d is not None else None
@@ -133,6 +144,9 @@ def managed_tessdata() -> str | None:
 
 def deno_path() -> str | None:
     """The JavaScript runtime yt-dlp is told to use: the app's own deno, else one on PATH."""
+    if download_config.current().mode != "internal":
+        root, _ = download_resolver.staged("deno")
+        return str(root / "deno") if root is not None else None
     m = _managed(toolpins.COMPONENTS["deno"])
     if m is not None and (m / "deno").is_file():
         return str(m / "deno")
@@ -141,6 +155,9 @@ def deno_path() -> str | None:
 
 def gallerydl_lib() -> str | None:
     """The folder holding the app's own gallery-dl package (run as `python -m gallery_dl`)."""
+    if download_config.current().mode != "internal":
+        root, _ = download_resolver.staged("gallery-dl")
+        return str(root / "lib") if root is not None else None
     m = _managed(toolpins.COMPONENTS["gallery-dl"])
     if m is not None and (m / "lib" / "gallery_dl" / "__init__.py").is_file():
         return str(m / "lib")
@@ -217,6 +234,8 @@ def _version_word(line: str | None) -> str | None:
 
 def component_status(c: Component, base: Path | None = None) -> Status:
     """`base`: a staged folder to check instead of the installed one (the self-check before the swap)."""
+    if base is None and download_config.current().mode != "internal":
+        return download_resolver.component_status(c)
     managed = base if base is not None else _managed(c)
     if c.kind == "model":
         return _model_status(c, base)
@@ -343,6 +362,9 @@ def catalogue() -> dict:
     """GET /tools: every optional tool, with what it is for, what stops working without it, its size,
     version and whether it is installed and usable. Runs only quick local checks; no network."""
     plat = platform_key()
+    available_stores = {} if download_config.current().mode == "internal" else {
+        role: download_resolver.store_available(role) for role in ("tools", "models")
+    }
     out = []
     for t in toolpins.TOOLS.values():
         comps = [toolpins.COMPONENTS[cid] for cid in t.components]
@@ -351,9 +373,12 @@ def catalogue() -> dict:
         approx = False
         reasons = []
         for c in comps:
-            st = component_status(c)
+            storage_ok = available_stores.get(c.root, True)
+            st = component_status(c) if storage_ok else Status()
             s, a = _download_size(c)
             d = downloads_for(c) if c.kind != "ytdlp" else ()
+            if not storage_ok:
+                d = Unavailable(download_resolver.UNAVAILABLE)
             available = not isinstance(d, Unavailable)
             if not available:
                 reasons.append(d.reason)  # type: ignore[union-attr]
