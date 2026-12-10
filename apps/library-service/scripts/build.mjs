@@ -13,6 +13,7 @@
 //   service.mjs                    the entry point (scripts/launcher.mjs): refuses a redirecting
 //                                  environment or a mismatched Node/platform, then loads main.mjs
 //   main.mjs                       the service, bundled by esbuild (our code and every pure-JS dependency)
+//   ao-job-launcher                native process launcher (macOS and Linux)
 //   workers/                       worker-thread scripts: the citation style sandbox, the web page cleaner
 //   migrations/                    the index's SQL migrations
 //   csl/                           the citation styles and locales, with their CC BY-SA 3.0 licence and
@@ -198,6 +199,8 @@ async function main() {
 
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
+
+  execFileSync(process.execPath, [join(REPO, "scripts", "build-job-launcher.mjs"), out], { stdio: "inherit" });
 
   const libraryVersion = readJson(join(LIBRARY, "package.json")).version;
   const servicePkg = readJson(join(SERVICE, "package.json"));

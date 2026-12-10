@@ -77,7 +77,13 @@ describe("POST /projects/:id/lock while a change is being saved (R379)", () => {
     expect((await call({ url: `/projects/${pid}/review` })).status).toBe(200);
     // R386 b: the lock answers at once; the project is locked for every reader (the list says so) while the
     // change in progress still holds the key, which is wiped when that change ends.
-    const lock = await call({ method: "POST", url: `/projects/${pid}/lock` });
+    // Raced against 4 s (an answer that waited for the change would never come: the gate is opened then, so that the
+    // test ends by this assertion and not by a time-out).
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const answered = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), new Promise<"late">((r) => (late = setTimeout(() => (release(), r("late")), 4_000)))]);
+    clearTimeout(late);
+    expect(answered, "the lock answered within 4 s").not.toBe("late");
+    const lock = answered as Awaited<ReturnType<typeof call>>;
     expect(lock.status).toBe(200);
     expect(lock.json).toEqual({ unlocked: false });
     const list = await call({ url: "/projects" });
@@ -126,7 +132,12 @@ describe("R435 a: POST /projects/:id/unlock overtaken by a lock", () => {
     const startWork = vi.spyOn(state, "startWork");
     const unlock = call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } });
     while (!repo.isUnlocked(pid)) await new Promise((r) => setTimeout(r, 5));
-    const lock = await call({ method: "POST", url: `/projects/${pid}/lock` });
+    // Raced against 4 s, as above (the held change is let go then, so that the test ends by this assertion).
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const answered = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), new Promise<"late">((r) => (late = setTimeout(() => (release(), r("late")), 4_000)))]);
+    clearTimeout(late);
+    expect(answered, "the lock answered within 4 s").not.toBe("late");
+    const lock = answered as Awaited<ReturnType<typeof call>>;
     expect(lock.status).toBe(200);
     expect(repo.isUnlocked(pid)).toBe(false);
     expect((await call({ url: `/projects/${pid}/review` })).status).toBe(423);

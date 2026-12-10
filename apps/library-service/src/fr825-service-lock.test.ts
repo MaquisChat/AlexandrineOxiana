@@ -10,16 +10,35 @@
  * the held job is released.
  */
 import { createServer, type Server } from "node:http";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newId, type PendingProxy } from "@ao/core";
-import { WorkerClient, deviceDeps, ocrQueueFor, proxyQueueFor, type Deps } from "@ao/library";
+import {
+  WorkerClient,
+  deviceDeps,
+  ocrQueueFor,
+  proxyQueueFor,
+  watchLibraryFolder,
+  type Deps,
+  type FolderWatchClock,
+  type JobProcess,
+  type JobProcessExit,
+  type JobProcessLauncher,
+  type JobProcessRequest,
+  type OneJobEvent,
+} from "@ao/library";
 import { editPendingProxies } from "../../../packages/library/src/repo/repo.js";
+import { acquireSlot, resetSlotsForTest } from "../../../packages/library/src/job-process.js";
+import { heldTemp } from "../../../packages/library/src/tmp-registry.js";
+import { LOCK_CANCEL_BOUND_MS, runSeams } from "../../../packages/library/src/worker-client.js";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
-import { workerClientFor } from "./state.js";
+import { makeKit, makeProject } from "../../../packages/library/src/export/test-kit.js";
+import { LOCK_SETTLE_BOUND_MS, defaultWorkerProvider, workerClientFor } from "./state.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -126,10 +145,11 @@ async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWork
   };
 }
 
-function provider(w: HeldWorker): WorkerProvider {
+/** `launcher`: transcriptions run in job processes it starts (FR-828 point 4); without one, on the held worker's HTTP. */
+function provider(w: HeldWorker, launcher?: JobProcessLauncher): WorkerProvider {
   return {
     start: async () => ({
-      clientFor: (repo, index) => workerClientFor(WorkerClient, w.endpoint, repo, index),
+      clientFor: (repo, index) => workerClientFor(WorkerClient, w.endpoint, repo, index, launcher),
       versions: async () => ({}),
       updateTools: async () => ({ ytDlp: { old: null, new: null, managed: false }, galleryDl: { version: null, pinned: true } }),
       stop: async () => {},
@@ -209,17 +229,28 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   worker?.release();
+  // FR-828 point 4: every fake job process a test left running ends now (nothing holds the transcription slot).
+  for (const p of fakeProcs.splice(0)) p.exit();
+  runSeams.beforeEnd = undefined;
   await svc?.close();
   svc = undefined;
   await worker?.close();
   worker = undefined;
   await rm(tmp, { recursive: true, force: true });
+  // The one transcription slot is shared by every test of the file: a test that leaves it taken fails here, loudly,
+  // and the slot is freed so that the tests after it do not wait on it.
+  let free = await slotFree();
+  for (const end = Date.now() + 3_000; !free && Date.now() < end; free = await slotFree()) await new Promise((r) => setTimeout(r, 20));
+  if (!free) {
+    resetSlotsForTest();
+    throw new Error("the transcription slot was not free after the test (freed now for the tests after it)");
+  }
 });
 
 /** A service with an encrypted, unlocked project and the worker client in place. */
-async function encryptedService(opts: { slowCancel?: boolean } = {}): Promise<string> {
+async function encryptedService(opts: { slowCancel?: boolean; launcher?: JobProcessLauncher; over?: Partial<ServiceOptions> } = {}): Promise<string> {
   worker = await heldWorker(opts);
-  await start({ worker: provider(worker), autoStartWorker: true });
+  await start({ worker: provider(worker, opts.launcher), autoStartWorker: true, ...opts.over });
   expect((await call({ method: "POST", url: "/libraries", body: { path: libRoot(), name: "Lib" } })).status).toBe(200);
   const r = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } } });
   expect(r.status, r.body).toBe(200);
@@ -424,5 +455,703 @@ describe("FR-825, service: the lock route while the worker holds a job of an enc
     expect(seen.cancelAsks).toBe(1);
     expect(seen.later).toEqual([]);
     expect(seen.afterRelease).toEqual([]);
+  });
+});
+
+// ---------- FR-828 point 4 (round 29, stage 2): the service gives the job process launcher ----------
+
+const STANDIN = join(dirname(fileURLToPath(import.meta.url)), "../../../packages/library/tests/fixtures/job-process-standin.mjs");
+
+/**
+ * A stand-in for the packaged program named by AO_WORKER_BIN: with `--one-job` the line-protocol stand-in ("ok"), else a
+ * long-lived worker answering HTTP that records every request (and whether its body names a transcription).
+ */
+async function recordingWorkerBin(dir: string): Promise<string> {
+  const program = join(dir, "worker-standin.mjs");
+  await writeFile(
+    program,
+    `import { createServer } from "node:http";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+const control = process.env.AO_FAKE_SPEECH_CONTROL;
+let started = false;
+process.stdin.on("data", () => {
+  if (started) return;
+  started = true;
+  const s = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      appendFileSync(join(control, "http-requests"), req.method + " " + req.url + (body.includes("audio.transcribe") ? " audio.transcribe" : "") + "\\n");
+      const ok = req.url === "/health";
+      res.writeHead(ok ? 200 : 500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(ok ? { versions: {} } : { error: { code: "INTERNAL", message: "no" } }));
+    });
+  });
+  s.listen(0, "127.0.0.1", () => process.stdout.write("AO_WORKER_READY port=" + s.address().port + "\\n"));
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+  );
+  const bin = join(dir, "ao-worker");
+  await writeFile(bin, `#!/bin/sh\nif [ "$1" = "--one-job" ]; then exec ${JSON.stringify(process.execPath)} ${JSON.stringify(STANDIN)} ok; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(program)}\n`, { mode: 0o755 });
+  return bin;
+}
+
+describe("FR-828 point 4, service: the default worker provider gives the job process launcher", () => {
+  it.runIf(process.platform !== "win32")("K22 (service): with the default provider a transcription reaches the launcher; the worker's HTTP receives no audio.transcribe", async () => {
+    const control = join(tmp, "control");
+    await mkdir(control, { recursive: true });
+    const saved = { bin: process.env.AO_WORKER_BIN, control: process.env.AO_FAKE_SPEECH_CONTROL };
+    process.env.AO_WORKER_BIN = await recordingWorkerBin(tmp);
+    process.env.AO_FAKE_SPEECH_CONTROL = control;
+    const kit = await makeKit("ao-fr828-service-");
+    const w = await defaultWorkerProvider().start();
+    try {
+      const c = w.clientFor(kit.repo);
+      const p = await makeProject(kit);
+      const input = join(kit.lib.root, ".tmp", "test-files", "talk.m4a");
+      await mkdir(dirname(input), { recursive: true });
+      await writeFile(input, `audio bytes ${IN_MARK}`);
+      const output = join(kit.lib.root, ".tmp", "test-files", "out", "transcript");
+      const r = await c.submit(p.id, { type: "audio.transcribe", input, output, params: {}, finish: async () => {} });
+      expect(r.files.map((f) => basename(f)).sort()).toEqual(["segments.json", "transcript.vtt"]);
+      expect((await readdir(control)).filter((n) => n.startsWith("standin-"))).toHaveLength(1);
+      const http = await readFile(join(control, "http-requests"), "utf8").catch(() => "");
+      expect(http).not.toContain("audio.transcribe");
+      await c.close();
+    } finally {
+      await w.stop();
+      await kit.close();
+      if (saved.bin === undefined) delete process.env.AO_WORKER_BIN;
+      else process.env.AO_WORKER_BIN = saved.bin;
+      if (saved.control === undefined) delete process.env.AO_FAKE_SPEECH_CONTROL;
+      else process.env.AO_FAKE_SPEECH_CONTROL = saved.control;
+    }
+  });
+
+  it("K22 (service): workerClientFor gives the client the launcher it is handed (a client built without one keeps the HTTP path)", () => {
+    const seen: unknown[] = [];
+    const Fake = function (this: unknown, opts: unknown) {
+      seen.push(opts);
+    } as unknown as typeof WorkerClient;
+    const launcher = { start: () => { throw new Error("not started here"); } };
+    workerClientFor(Fake, { baseUrl: "http://127.0.0.1:1", token: "t" }, {} as never, undefined, launcher);
+    workerClientFor(Fake, { baseUrl: "http://127.0.0.1:1", token: "t" }, {} as never);
+    expect((seen[0] as { jobProcess?: unknown }).jobProcess).toBe(launcher);
+    expect((seen[1] as { jobProcess?: unknown }).jobProcess).toBeUndefined();
+  });
+});
+
+// ---------- FR-828 point 4 (round 29, stage 3): the lock route answers once the project's work has stopped ----------
+
+/** A fake job process the test drives (FR-828 point 4): its frames, its exit, the kills it got. */
+interface FakeProc extends JobProcess {
+  kills: number;
+  request: JobProcessRequest;
+  /** Date.now() at its exit (0 while it runs). */
+  exitedAt: number;
+  exit(e?: Partial<JobProcessExit>): void;
+  /** Its job done, as the helper ends one: the done frame (texts on the pipe when asked for), then exit code 0. */
+  finish(): void;
+}
+/** Every fake process of the running test (each ended in afterEach). */
+const fakeProcs: FakeProc[] = [];
+const TEXTS = {
+  "segments.json": JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]),
+  "transcript.vtt": `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`,
+};
+
+/**
+ * A launcher whose processes say `accepted` at once and write a mark in the clear into their output folder, as the
+ * helper does while it works; each exits `exitAfterKillMs` after a kill, or never by itself (undefined: a process the
+ * kernel does not let go) until the test ends it.
+ */
+function fakeLauncher(opts: { exitAfterKillMs?: number } = {}): JobProcessLauncher & { procs: FakeProc[] } {
+  const procs: FakeProc[] = [];
+  let pid = 4_100_000;
+  return {
+    procs,
+    start(request) {
+      const queue: Array<OneJobEvent | "eof"> = [];
+      const waiting: Array<(e: OneJobEvent | "eof") => void> = [];
+      const push = (e: OneJobEvent | "eof") => {
+        const w = waiting.shift();
+        if (w) w(e);
+        else queue.push(e);
+      };
+      let resolveExit!: (e: JobProcessExit) => void;
+      const exited = new Promise<JobProcessExit>((r) => (resolveExit = r));
+      const proc: FakeProc = {
+        pid: ++pid,
+        kills: 0,
+        request,
+        exitedAt: 0,
+        exited,
+        next: () => (queue.length ? Promise.resolve(queue.shift()!) : new Promise((r) => waiting.push(r))),
+        exit: (e = {}) => {
+          if (proc.exitedAt) return;
+          proc.exitedAt = Date.now();
+          push("eof");
+          resolveExit({ code: null, signal: "SIGKILL", startFailed: false, ...e });
+        },
+        kill: () => {
+          proc.kills++;
+          if (opts.exitAfterKillMs !== undefined) setTimeout(() => proc.exit(), opts.exitAfterKillMs);
+        },
+        finish: () => {
+          const meta = { model: "small", detectedLanguages: ["en"], flaggedCount: 0 };
+          if (request.params.returnText === true) push({ event: "done", result: { output: request.output, meta, texts: { ...TEXTS } } });
+          else {
+            for (const [name, text] of Object.entries(TEXTS)) writeFileSync(join(request.output, name), text);
+            push({ event: "done", result: { output: request.output, meta } });
+          }
+          proc.exit({ code: 0, signal: null });
+        },
+      };
+      mkdirSync(request.output, { recursive: true });
+      writeFileSync(join(request.output, "partial.txt"), OUT_MARK);
+      push({ event: "accepted", pid: proc.pid });
+      procs.push(proc);
+      fakeProcs.push(proc);
+      return proc;
+    },
+  };
+}
+
+/** Whether the one transcription slot is free now (taken and given back at once when it is; never left taken). */
+async function slotFree(ms = 20): Promise<boolean> {
+  const ac = new AbortController();
+  let late = false;
+  const got = acquireSlot(ac.signal).then(
+    (r) => {
+      if (late) r();
+      return r;
+    },
+    () => undefined,
+  );
+  const r = await Promise.race([got, new Promise<"late">((res) => setTimeout(() => res("late"), ms))]);
+  if (r === "late") {
+    late = true;
+    ac.abort(new Error("probe"));
+    return false;
+  }
+  r?.();
+  return r !== undefined;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** A lock through the route, timed from the request to its answer. */
+async function timedLock(pid: string): Promise<{ status: number; json: any; took: number; answeredAt: number }> {
+  const t0 = Date.now();
+  const r = await call({ method: "POST", url: `/projects/${pid}/lock` });
+  const answeredAt = Date.now();
+  return { status: r.status, json: r.json, took: answeredAt - t0, answeredAt };
+}
+
+/** A transcription of `sid` started through the route; resolves once its job process has been started. */
+async function transcribe(launcher: { procs: FakeProc[] }, pid: string, sid: string): Promise<FakeProc> {
+  const n = launcher.procs.length;
+  const r = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: { model: "small" } });
+  expect(r.status, r.body).toBe(202);
+  await until(() => launcher.procs.length > n);
+  const proc = launcher.procs[n]!;
+  // Its `running` line is written (the process said `accepted`): the work folder holds the plain copy and the mark.
+  await until(async () => (await plainFiles()).length >= 2);
+  return proc;
+}
+
+const workerDirsHeld = async () => (await workDirs()).filter((d) => heldTemp.has(d));
+
+describe("FR-828 point 4, service: the lock route answers once the project's work has stopped (at most LOCK_CANCEL_BOUND_MS)", () => {
+  it("the service's bound is the engine's", () => {
+    expect(LOCK_SETTLE_BOUND_MS).toBe(LOCK_CANCEL_BOUND_MS);
+  });
+
+  it("K21: the lock route answers after the transcription process has ended (it exits 300 ms after its kill); nothing plain then", async () => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    expect(await plainFiles()).toEqual([IN("talk.mp3"), ".tmp/worker-<id>/out/partial.txt"]);
+    const lock = await timedLock(pid);
+    const plainAtAnswer = await plainFiles();
+    console.log(`K21: the lock answered ${lock.took} ms after the request (the process exited ${proc.exitedAt ? lock.answeredAt - proc.exitedAt : "-"} ms before the answer)`);
+    expect(lock.status).toBe(200);
+    expect(lock.json).toEqual({ unlocked: false });
+    expect(proc.kills).toBe(1);
+    expect(proc.exitedAt, "the process had exited when the lock answered").toBeGreaterThan(0);
+    expect(lock.answeredAt).toBeGreaterThanOrEqual(proc.exitedAt);
+    expect(lock.took).toBeGreaterThanOrEqual(290);
+    expect(lock.took).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+    expect(plainAtAnswer).toEqual([]);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("K21b: a process that never exits: the lock answers at the bound (2.0 to 3.0 s), the state published before the wait, its job's place still held; its late exit frees the place and the slot", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    // The run's end is slow too (a journal write behind another): the bound is one deadline from the request, not
+    // counted again for the settle (counted again, the answer would come at about 4 s).
+    runSeams.beforeEnd = () => sleep(2_000);
+    // The order of the route's steps: the state is published before the wait begins.
+    const steps = vi.spyOn(svc!.state, "lockEncryptedNow");
+    const published = vi.spyOn(svc!.state, "publishState");
+    const settled = vi.spyOn(svc!.state, "lockSettled");
+    const t0 = Date.now();
+    const lock = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), sleep(6_000).then(() => "late" as const)]);
+    const took = Date.now() - t0;
+    console.log(`K21b: the lock answered ${took} ms after the request`);
+    expect(lock, "the lock answered within 6 s").not.toBe("late");
+    expect((lock as { status: number }).status).toBe(200);
+    expect((lock as { json: unknown }).json).toEqual({ unlocked: false });
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(settled).toHaveBeenCalledTimes(1);
+    const waitBegan = settled.mock.invocationCallOrder[0]!;
+    // The three calls follow one another: the lock's own steps, the state published, then the wait.
+    expect(published.mock.invocationCallOrder, "the call just before the wait is publishState").toContain(waitBegan - 1);
+    expect(steps.mock.invocationCallOrder, "the call just before publishState is the lock's own steps").toContain(waitBegan - 2);
+    expect(proc.kills).toBe(1);
+    expect(proc.exitedAt).toBe(0);
+    const held = await workerDirsHeld();
+    expect(held, "the job's place is still held").toHaveLength(1);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(false);
+    // The test ends its process: the place and the slot are given back at its exit.
+    runSeams.beforeEnd = undefined;
+    proc.exit();
+    await until(async () => (await workerDirsHeld()).length === 0, 5_000);
+    await until(() => slotFree(), 5_000);
+    expect(await workDirs()).toEqual([]);
+  });
+
+  it("K21c: the lock waits only for its own project: project B's process never exits; a lock of A answers as soon as A's own work has ended", async () => {
+    const launcher = fakeLauncher();
+    const a = await encryptedService({ launcher });
+    const b = await call({ method: "POST", url: "/projects", body: { name: "Plain study", governanceYaml: GOV, encryption: { enabled: false } } });
+    expect(b.status, b.body).toBe(200);
+    const bid = b.json.project.id as string;
+    const talk = await source(bid, "audio", "talk.mp3");
+    const procB = await transcribe(launcher, bid, talk.sid);
+    // A's own work: an OCR on the worker, which stops at the lock's cancel.
+    const scan = await source(a, "report", "scan.pdf", Buffer.from("%PDF-1.4\n"));
+    expect(await ocrQueueFor(svc!.state.session!.repo).enqueue(a, scan.sid)).toBe(1);
+    await until(() => worker!.jobs.some((j) => j.body.type === "pdf.ocr" && j.polls > 0));
+    const lock = await timedLock(a);
+    console.log(`K21c: the lock of A answered ${lock.took} ms after the request (B's process still running)`);
+    expect(lock.status).toBe(200);
+    expect(worker!.jobs.find((j) => j.body.type === "pdf.ocr")!.cancelAsks).toBe(1);
+    expect(lock.took).toBeLessThan(LOCK_CANCEL_BOUND_MS - 500);
+    expect(procB.kills).toBe(0);
+    expect(procB.exitedAt).toBe(0);
+    procB.finish();
+    await until(async () => ((await call({ url: `/projects/${bid}/sources/${talk.sid}/transcripts` })).json as { versions: unknown[] }).versions.length > 0);
+  });
+
+  it("K21d: the wait covers a job that is not a transcription: an OCR of the project that settles 300 ms after the lock; the answer comes after its settle", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const scan = await source(pid, "report", "scan.pdf", Buffer.from("%PDF-1.4\n"));
+    expect(await ocrQueueFor(svc!.state.session!.repo).enqueue(pid, scan.sid)).toBe(1);
+    await until(() => worker!.jobs.some((j) => j.body.type === "pdf.ocr" && j.polls > 0));
+    let settledAt = 0;
+    let lockAt = 0;
+    runSeams.beforeEnd = async () => {
+      await sleep(Math.max(0, lockAt + 300 - Date.now()));
+      settledAt = Date.now();
+    };
+    lockAt = Date.now();
+    const lock = await timedLock(pid);
+    console.log(`K21d: the lock answered ${lock.took} ms after the request (the OCR's run settled ${settledAt ? settledAt - lockAt : "-"} ms after it)`);
+    expect(lock.status).toBe(200);
+    expect(launcher.procs).toEqual([]); // not a transcription: the worker's HTTP path
+    expect(settledAt, "the OCR's run had settled when the lock answered").toBeGreaterThan(0);
+    expect(lock.answeredAt).toBeGreaterThanOrEqual(settledAt);
+    expect(lock.took).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("K21e: no worker client, or no job: the lock answers at once", async () => {
+    await start({ worker: null });
+    expect((await call({ method: "POST", url: "/libraries", body: { path: libRoot(), name: "Lib" } })).status).toBe(200);
+    const r = await call({ method: "POST", url: "/projects", body: { name: "Study", governanceYaml: GOV, encryption: { enabled: true, passphrase: PASS } } });
+    expect(r.status, r.body).toBe(200);
+    expect(svc!.state.session!.workerClient).toBeUndefined();
+    const none = await timedLock(r.json.project.id);
+    expect(none.status).toBe(200);
+    await svc!.close();
+    svc = undefined;
+    await rm(libRoot(), { recursive: true, force: true });
+
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    await source(pid, "audio", "talk.mp3");
+    const idle = await timedLock(pid);
+    console.log(`K21e: no worker client: ${none.took} ms; a worker client and no job: ${idle.took} ms`);
+    expect(idle.status).toBe(200);
+    expect(none.took).toBeLessThan(1_000);
+    expect(idle.took).toBeLessThan(1_000);
+  });
+
+  it("K21f: the folder-gone lock does not wait (no route answers after the lock's own steps there)", async () => {
+    const probe = { answer: "there" as "there" | "gone", intervals: new Map<number, () => void>(), deferred: [] as Array<() => void>, n: 0, now: 0 };
+    const clock: FolderWatchClock = {
+      setInterval(fn) {
+        probe.intervals.set(++probe.n, fn);
+        return probe.n;
+      },
+      clearInterval(h) {
+        probe.intervals.delete(h as number);
+      },
+      now: () => probe.now,
+      defer(fn) {
+        probe.deferred.push(fn);
+      },
+    };
+    const stat = (): Promise<unknown> => (probe.answer === "there" ? Promise.resolve({ isFile: () => true }) : Promise.reject(Object.assign(new Error("ENOENT: gone"), { code: "ENOENT" })));
+    const tick = async () => {
+      probe.now += 5_000;
+      for (const f of [...probe.intervals.values()]) f();
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      for (const d of probe.deferred.splice(0)) d();
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    };
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({
+      launcher,
+      // The going stops the session's work as a close does; its grace is short here (the process never exits).
+      over: { watchLibraryFolder: (root, onChange, o = {}) => watchLibraryFolder(root, onChange, { ...o, stat, clock }), folderGone: { keysClock: clock }, closeGraceMs: 200 },
+    });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    probe.answer = "gone";
+    await tick();
+    await tick();
+    expect(svc!.state.libraryFolderView()).toMatchObject({ gone: true });
+    await svc!.state.folderGoneSettled();
+    const settled = vi.spyOn(svc!.state, "lockSettled");
+    const lock = await timedLock(pid);
+    console.log(`K21f: the lock while the folder is gone answered ${lock.took} ms after the request`);
+    expect(lock.status, JSON.stringify(lock.json)).toBe(200);
+    expect(lock.json).toEqual({ unlocked: false });
+    expect(settled).not.toHaveBeenCalled();
+    expect(proc.exitedAt).toBe(0); // its process never exited: a wait for it would have taken the whole bound
+    expect(lock.took).toBeLessThan(1_000);
+    probe.answer = "there";
+  });
+
+  it("a second lock during the wait: both are answered, each after the process's exit and before the bound; the project stays locked", async () => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    const first = timedLock(pid);
+    await sleep(50);
+    const second = timedLock(pid);
+    const [one, two] = await Promise.all([first, second]);
+    console.log(`second lock: answered ${one.took} ms and ${two.took} ms after their requests`);
+    expect([one.status, two.status]).toEqual([200, 200]);
+    expect(proc.exitedAt).toBeGreaterThan(0);
+    expect(one.answeredAt).toBeGreaterThanOrEqual(proc.exitedAt);
+    expect(two.answeredAt).toBeGreaterThanOrEqual(proc.exitedAt);
+    expect(one.took).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+    expect(two.took).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+    expect((await call({ url: "/projects" })).json.projects.find((p: { id: string }) => p.id === pid).unlocked).toBe(false);
+    expect(launcher.procs).toHaveLength(1);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("an unlock during the wait: it works, both are answered, the project ends unlocked and its cut transcription is offered again once (D.6)", async () => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    const lock = timedLock(pid);
+    await sleep(50);
+    const unlock = call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } });
+    const [l, u] = await Promise.all([lock, unlock]);
+    console.log(`unlock during the wait: the lock answered ${l.took} ms after its request`);
+    expect(l.status).toBe(200);
+    expect(u.status, u.body).toBe(200);
+    expect(proc.kills).toBe(1);
+    expect(l.answeredAt).toBeGreaterThanOrEqual(proc.exitedAt);
+    expect((await call({ url: "/projects" })).json.projects.find((p: { id: string }) => p.id === pid).unlocked).toBe(true);
+    // Offered again once: one more process, which runs the transcription to its end.
+    await until(() => launcher.procs.length === 2);
+    launcher.procs[1]!.finish();
+    const versions = async () => ((await call({ url: `/projects/${pid}/sources/${sid}/transcripts` })).json as { versions: unknown[] }).versions.length;
+    await until(async () => (await versions()) > 0);
+    await svc!.state.idle();
+    await sleep(300);
+    expect(launcher.procs).toHaveLength(2);
+    expect(await versions()).toBe(2); // its WebVTT and its segments, once
+    expect(await workDirs()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("a close of the library during the wait: both are answered; the lock at the bound", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    const lock = timedLock(pid);
+    await sleep(50);
+    const close = call({ method: "POST", url: "/libraries/close" });
+    const answered = await Promise.race([lock, sleep(4_000).then(() => "late" as const)]);
+    expect(answered, "the lock answered within 4 s").not.toBe("late");
+    const l = answered as Awaited<typeof lock>;
+    const closed = await Promise.race([close, sleep(20_000).then(() => "late" as const)]);
+    expect(closed, "the close answered within 20 s").not.toBe("late");
+    const c = closed as Awaited<typeof close>;
+    console.log(`close during the wait: the lock answered ${l.took} ms after its request`);
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(c.status, c.body).toBe(200);
+    expect(l.took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(svc!.state.session).toBeUndefined();
+    proc.exit();
+  });
+
+  it("the service's shutdown during the wait: the lock is answered (at the bound) and the shutdown ends", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    const lock = timedLock(pid);
+    await sleep(50);
+    const t0 = Date.now();
+    const closing = svc!.close();
+    const answered = await Promise.race([lock, sleep(4_000).then(() => "late" as const)]);
+    expect(answered, "the lock answered within 4 s").not.toBe("late");
+    const l = answered as Awaited<typeof lock>;
+    await Promise.race([closing, sleep(20_000)]);
+    const tookClose = Date.now() - t0;
+    console.log(`shutdown during the wait: the lock answered ${l.took} ms after its request; the shutdown ended ${tookClose} ms after it began`);
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(l.took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+    expect(tookClose).toBeLessThan(20_000);
+    svc = undefined;
+    proc.exit();
+  });
+
+  /**
+   * The lock through the route while the machine's clock is set (`Date.now`, which the engine's waits and this test's
+   * fake process read too): `shift` is added to the real clock from `when` on, either `afterMs` after the request (the
+   * waits have begun) or "steps": right after the lock's own steps, between the route's reading of the time and the wait.
+   */
+  async function lockWithClockSet(pid: string, shift: number, when: number | "steps"): Promise<{ lock: Awaited<ReturnType<typeof call>> | "late"; t0: number; answeredAt: number }> {
+    const real = Date.now.bind(Date);
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + now);
+    const own = svc!.state.lockEncryptedNow.bind(svc!.state);
+    const steps =
+      when === "steps"
+        ? vi.spyOn(svc!.state, "lockEncryptedNow").mockImplementation((s, id, why) => {
+            const locking = own(s, id, why);
+            now = shift;
+            return locking;
+          })
+        : undefined;
+    const set = typeof when === "number" ? setTimeout(() => (now = shift), when) : undefined;
+    const t0 = real();
+    try {
+      const lock = await Promise.race([call({ method: "POST", url: `/projects/${pid}/lock` }), sleep(10_000).then(() => "late" as const)]);
+      return { lock, t0, answeredAt: real() };
+    } finally {
+      clearTimeout(set);
+      steps?.mockRestore();
+      clock.mockRestore();
+    }
+  }
+  const CLOCK_SET_AT: Array<[string, number | "steps"]> = [
+    ["150 ms into the wait", 150],
+    ["between the lock's own steps and the wait", "steps"],
+  ];
+
+  it.each(CLOCK_SET_AT)("the clock set BACK 60 s (%s): the answer still comes at the bound, not at a settle that comes later", async (_when, when) => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    // The run's settle comes late (about 6 s after the lock), long after the bound.
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    runSeams.beforeEnd = () => Promise.race([gate, sleep(6_000)]);
+    const { lock, t0, answeredAt } = await lockWithClockSet(pid, -60_000, when);
+    open();
+    const took = answeredAt - t0;
+    console.log(`clock set back (${_when}): the lock answered ${took} ms after the request`);
+    expect(lock, "the lock answered within 10 s").not.toBe("late");
+    const l = lock as Awaited<ReturnType<typeof call>>;
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(proc.exitedAt, "the process had exited when the lock answered").toBeGreaterThan(0);
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(took, "the answer came within the bound although the clock went back").toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+  });
+
+  it.each(CLOCK_SET_AT)("the clock set FORWARD 60 s (%s): the answer still comes only after the process's exit and the run's settle", async (_when, when) => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, pid, sid);
+    // The run settles 800 ms after its end begins (the process exits 300 ms after its kill): well inside the bound.
+    const real = Date.now.bind(Date);
+    let settledAt = 0;
+    runSeams.beforeEnd = async () => {
+      await sleep(800);
+      settledAt = real();
+    };
+    const { lock, t0, answeredAt } = await lockWithClockSet(pid, 60_000, when);
+    console.log(`clock set forward (${_when}): the lock answered ${answeredAt - t0} ms after the request; the run settled ${settledAt ? `${settledAt - t0} ms after it` : "not yet"}`);
+    expect(lock, "the lock answered within 10 s").not.toBe("late");
+    const l = lock as Awaited<ReturnType<typeof call>>;
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(proc.exitedAt, "the process had exited when the lock answered").toBeGreaterThan(0);
+    expect(settledAt, "the run had settled when the lock answered").toBeGreaterThan(0);
+    expect(answeredAt).toBeGreaterThanOrEqual(settledAt);
+    expect(answeredAt - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS);
+  });
+
+  it("a plain project's lock through the route does not wait: its transcription's process is not killed and the job runs on to its end", async () => {
+    const launcher = fakeLauncher();
+    await encryptedService({ launcher });
+    const b = await call({ method: "POST", url: "/projects", body: { name: "Plain study", governanceYaml: GOV, encryption: { enabled: false } } });
+    expect(b.status, b.body).toBe(200);
+    const bid = b.json.project.id as string;
+    const talk = await source(bid, "audio", "talk.mp3");
+    const proc = await transcribe(launcher, bid, talk.sid);
+    const lock = await timedLock(bid);
+    console.log(`plain project: the lock answered ${lock.took} ms after the request`);
+    expect(lock.status).toBe(200);
+    expect(lock.json).toEqual({ unlocked: false });
+    expect(lock.took).toBeLessThan(1_000);
+    expect(proc.kills).toBe(0);
+    expect(proc.exitedAt).toBe(0);
+    proc.finish();
+    await until(async () => ((await call({ url: `/projects/${bid}/sources/${talk.sid}/transcripts` })).json as { versions: unknown[] }).versions.length > 0);
+    expect(launcher.procs).toHaveLength(1);
+  });
+
+  it("lockSettled never rejects: for an id no project has it resolves, at once", async () => {
+    const launcher = fakeLauncher();
+    await encryptedService({ launcher });
+    const t0 = performance.now();
+    const outcome = await svc!.state.lockSettled(svc!.state.session!, "no-such-project", performance.now()).then(
+      () => "resolved",
+      (e: unknown) => `rejected: ${String(e)}`,
+    );
+    const took = performance.now() - t0;
+    expect(outcome).toBe("resolved");
+    expect(took).toBeLessThan(1_000);
+  });
+
+  it("the wait's timers are cleared: a lock whose work stops early (300 ms) leaves none of the timers set in lockSettled (its own and the engine's two waits') uncleared", async () => {
+    const launcher = fakeLauncher({ exitAfterKillMs: 300 });
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    await transcribe(launcher, pid, sid);
+    // Every timer created while lockSettled runs its synchronous part (its own, and the engine's two waits it starts).
+    const own = svc!.state.lockSettled.bind(svc!.state);
+    let inside = false;
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    const set: Array<{ handle: unknown; ms: number }> = [];
+    const cleared = new Set<unknown>();
+    const settled = vi.spyOn(svc!.state, "lockSettled").mockImplementation((s, id, at) => {
+      inside = true;
+      try {
+        return own(s, id, at);
+      } finally {
+        inside = false;
+      }
+    });
+    const setSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+      const handle = realSet(fn, ms, ...a);
+      if (inside) set.push({ handle, ms: ms ?? 0 });
+      return handle;
+    }) as unknown as typeof setTimeout);
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((h: Parameters<typeof clearTimeout>[0]) => {
+      cleared.add(h);
+      realClear(h);
+    }) as typeof clearTimeout);
+    let lock: Awaited<ReturnType<typeof timedLock>>;
+    let uncleared: number[];
+    try {
+      lock = await timedLock(pid);
+      uncleared = set.filter((t) => t.ms >= 1 && t.ms <= LOCK_SETTLE_BOUND_MS && !cleared.has(t.handle)).map((t) => t.ms);
+    } finally {
+      clearSpy.mockRestore();
+      setSpy.mockRestore();
+      settled.mockRestore();
+    }
+    const counted = set.filter((t) => t.ms >= 1 && t.ms <= LOCK_SETTLE_BOUND_MS).length;
+    console.log(`timers: the lock answered ${lock.took} ms after the request; ${counted} timer(s) of 1 ms to the bound set in lockSettled; uncleared ${JSON.stringify(uncleared)}`);
+    expect(lock.status).toBe(200);
+    expect(lock.took).toBeLessThan(LOCK_SETTLE_BOUND_MS - 500);
+    expect(counted, "timers of 1 ms to the bound were set in lockSettled (its own and the engine's two waits')").toBeGreaterThanOrEqual(1);
+    expect(uncleared, "every timer lockSettled set was cleared by the answer").toEqual([]);
+  });
+
+  /** Both engine waits of the session's worker client never resolve (the bound then rests on lockSettled's own timer). */
+  function engineWaitsNever(): () => void {
+    const wc = svc!.state.session!.workerClient!;
+    const a = vi.spyOn(wc, "processesEnded").mockImplementation(() => new Promise<void>(() => {}));
+    const b = vi.spyOn(wc, "settledFor").mockImplementation(() => new Promise<void>(() => {}));
+    return () => {
+      a.mockRestore();
+      b.mockRestore();
+    };
+  }
+
+  it("the wait's own timer holds the bound: both engine waits never resolve; the lock answers at the bound", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const { sid } = await source(pid, "audio", "talk.mp3");
+    await transcribe(launcher, pid, sid);
+    const restore = engineWaitsNever();
+    let lock: Awaited<ReturnType<typeof timedLock>> | "late";
+    try {
+      lock = await Promise.race([timedLock(pid), sleep(6_000).then(() => "late" as const)]);
+    } finally {
+      restore();
+    }
+    console.log(`own timer: the lock answered ${lock === "late" ? "late" : `${lock.took} ms`} after the request`);
+    expect(lock, "the lock answered within 6 s").not.toBe("late");
+    const l = lock as Awaited<ReturnType<typeof timedLock>>;
+    expect(l.status).toBe(200);
+    expect(l.json).toEqual({ unlocked: false });
+    expect(l.took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 10);
+    expect(l.took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+  });
+
+  it("the time left is never more than the bound: an `at` sixty seconds in the future, both engine waits never resolving, resolves within the bound", async () => {
+    const launcher = fakeLauncher();
+    const pid = await encryptedService({ launcher });
+    const restore = engineWaitsNever();
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const t0 = performance.now();
+    let outcome: string;
+    try {
+      outcome = await Promise.race([
+        svc!.state.lockSettled(svc!.state.session!, pid, performance.now() + 60_000).then(() => "resolved"),
+        new Promise<string>((r) => (late = setTimeout(() => r("late"), 4_000))),
+      ]);
+    } finally {
+      clearTimeout(late);
+      restore();
+    }
+    const took = performance.now() - t0;
+    console.log(`at in the future: lockSettled ${outcome} after ${Math.round(took)} ms`);
+    expect(outcome).toBe("resolved");
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
   });
 });

@@ -529,6 +529,9 @@ const HELPER_NAMES = new Set([
   "AO_WORKER_PORT", "PYTHONUNBUFFERED",
   // FR-872: forced by the service for the worker (withTelemetryOff, job-process.ts): onnxruntime sends no usage reports
   "ORT_DISABLE_TELEMETRY",
+  // FR-875/FR-876: forced the same way: the speech library's hub stays offline and sends no usage requests; deno
+  // checks for no update
+  "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK",
 ]);
 
 /** Problems with a helper's environment names and command line (a token, or a name off the allow-list). */
@@ -597,10 +600,11 @@ export function envEvidenceProblems(who, names, required) {
 
 /**
  * The names the service and the worker always have (helper_env.rs; worker-client.ts). FR-872: a worker started by the
- * app without ORT_DISABLE_TELEMETRY fails this check (the switch that stops onnxruntime's usage reports).
+ * app without ORT_DISABLE_TELEMETRY fails this check (the switch that stops onnxruntime's usage reports); FR-875/FR-876:
+ * so does one without HF_HUB_OFFLINE, HF_HUB_DISABLE_TELEMETRY or DENO_NO_UPDATE_CHECK.
  */
 export const SERVICE_MUST_HAVE = ["PATH", "AO_SERVICE_PORT", "AO_CONFIG_DIR"];
-export const WORKER_MUST_HAVE = ["AO_WORKER_PORT", "ORT_DISABLE_TELEMETRY"];
+export const WORKER_MUST_HAVE = ["AO_WORKER_PORT", "ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK"];
 
 /** Processes of any copy of the app: its program, and the helpers in its resources. */
 export function appProcesses(table, binary = "alexandrine-oxiana") {

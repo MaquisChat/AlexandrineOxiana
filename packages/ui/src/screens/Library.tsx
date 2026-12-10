@@ -374,8 +374,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [forgetDecrypted]);
   const markGoneLockedRef = useRef(markGoneLocked);
   markGoneLockedRef.current = markGoneLocked;
-  /** "Lock project" is on its way: a second press sends nothing. */
-  const locking = useRef(false);
   /** A failure: PROJECT_LOCKED returns to UnlockProject; anything else is shown in plain words. */
   const fail = useCallback(
     (err: unknown, fallback: string, show: (m: string) => void = setError) => {
@@ -415,7 +413,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   /**
    * R28 (finding 2, second rulings): each read of the running transcriptions takes a number; `applied` is the number of
    * the newest read whose answer was used, and an answer of a lower number is dropped. `lockEpoch` goes up each time
-   * "Lock project" succeeds, before the lock's own read is sent; an answer to a read sent before that is dropped too.
+   * "Lock project" is pressed (FR-828 point 4: at the press, before the answer); an answer to a read sent before that is
+   * dropped too.
    */
   const readSeq = useRef(0);
   const applied = useRef(0);
@@ -433,7 +432,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     const epoch = lockEpoch.current;
     api.runningTranscriptions().then(
       (list) => {
-        // a newer read's answer was used, or a lock succeeded since this read was sent: it neither seeds nor prunes
+        // a newer read's answer was used, or a lock was pressed since this read was sent: it neither seeds nor prunes
         if (n < applied.current || epoch !== lockEpoch.current) return;
         applied.current = n;
         const listed = new Map(list.map((t) => [`transcription:${t.jobId}`, t]));
@@ -933,17 +932,29 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
               type="button"
               disabled={!project}
               onClick={() => {
-                if (locking.current) return;
-                locking.current = true;
                 edit("Locking the project", async () => {
+                  // FR-828 point 4: the service counts the project locked at once but answers only once its work has
+                  // stopped (up to 2 s), so the screen counts it locked at the press (the button is gone then); an unlock
+                  // made while the answer is out is not undone when it comes, and every press locks. After a failed lock
+                  // the screen follows the service's list (below).
+                  markLocked(project.id);
+                  lockEpoch.current += 1;
+                  const pressed = lockEpoch.current;
                   try {
                     await api.projects.lock(project.id);
-                    markLocked(project.id);
-                    lockEpoch.current += 1;
-                    readTranscriptions();
-                  } finally {
-                    locking.current = false;
+                  } catch (err) {
+                    // A lock that failed: the screen shows what the service holds (the project list read again; its
+                    // answer is dropped when a lock was pressed since, and a failure of the read changes nothing). The
+                    // failure line follows, as before.
+                    api.projects.list().then(
+                      ({ projects: list }) => {
+                        if (pressed === lockEpoch.current && mounted.current) showProjects(list);
+                      },
+                      () => {},
+                    );
+                    throw err;
                   }
+                  readTranscriptions();
                 });
               }}
             >

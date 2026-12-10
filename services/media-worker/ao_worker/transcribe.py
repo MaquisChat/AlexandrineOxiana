@@ -110,11 +110,16 @@ def model_path(name: str) -> str:
             type(e).__name__,
             tool=f"speech-{name}",
         ) from e
-    if not (Path(path) / "model.bin").is_file():
-        log.warning("the %s speech model on disk has no model.bin; not downloading", name)
-        raise JobError("MODEL_UNAVAILABLE",
-                       f"the {name} model on disk is incomplete or damaged; install it again from the Optional tools screen",
-                       tool=f"speech-{name}")
+    # FR-875: every file the model's install writes must be there; without tokenizer.json the speech library would ask
+    # its hub for one. The list is the install's own (toolpins.MODEL_PINS), model.bin among them.
+    from .toolpins import MODEL_PINS
+
+    for file_name, _sha, _size in MODEL_PINS[name][1]:
+        if not (Path(path) / file_name).is_file():
+            log.warning("the %s speech model on disk has no %s; not downloading", name, file_name)
+            raise JobError("MODEL_UNAVAILABLE",
+                           f"the {name} model on disk is incomplete or damaged; install it again from the Optional tools screen",
+                           tool=f"speech-{name}")
     return path
 
 
@@ -133,6 +138,8 @@ def _load_model(name: str, compute_type: str):
             except ValueError as e:  # e.g. float16 on a CPU without support
                 raise JobError("INVALID_PARAMS", f"compute type {compute_type} is not supported on this device") from e
             except (OSError, RuntimeError) as e:  # damaged or incomplete model files
+                raise JobError("MODEL_UNAVAILABLE", f"the {name} model on disk could not be loaded; {_REINSTALL}", type(e).__name__) from e
+            except Exception as e:  # e.g. an empty or broken tokenizer.json (FR-875): the same failure, not INTERNAL
                 raise JobError("MODEL_UNAVAILABLE", f"the {name} model on disk could not be loaded; {_REINSTALL}", type(e).__name__) from e
         return _model_cache[key]
 

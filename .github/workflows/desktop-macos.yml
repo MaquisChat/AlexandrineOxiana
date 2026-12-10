@@ -305,6 +305,14 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$mnt/Alexandrine Oxiana.app"
           node apps/desktop/scripts/launch-check.mjs --release-app "$mnt/Alexandrine Oxiana.app"
 
+      # FR-887: asks the Mac's file system whether a file without a name can be overwritten (the lock's
+      # zeroing needs it), and prints one `held-copy:` line; it can never turn the run red.
+      - name: Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: node apps/desktop/scripts/held-copy-probe.mjs --size-mb 2048 --dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/held-copy.json"
+
       # Task MAC5: the system's crash reports (the launch checks print the app's own in the log; this
       # keeps every report whole, whatever crashed, also when a check failed; not after a
       # cancellation, like every step here).
@@ -331,6 +339,8 @@ jobs:
             grep -ho 'one-job: kill to exit[^"]*' apps/desktop/sidecars/*.smoke.json 2>/dev/null | sed 's/^/- /' || true
             # FR-872: the worker smoke test's `telemetry:` line (its own exit code is the gate, not this line).
             grep -ho 'telemetry: [^"]*' apps/desktop/sidecars/*.smoke.json 2>/dev/null | sed 's/^/- /' || true
+            # FR-887: the held-copy probe's `held-copy:` line (the probe never fails the run).
+            grep -ho 'held-copy: [^"]*' "$RUNNER_TEMP/held-copy.json" 2>/dev/null | sed 's/^/- /' || true
           } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Upload the worker's manifest and smoke results

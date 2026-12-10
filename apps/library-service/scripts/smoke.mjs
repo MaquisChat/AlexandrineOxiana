@@ -25,7 +25,7 @@
 //    planted module was loaded;
 // 7. starts it again with NODE_PATH set to the planted folder: it must refuse to start, in plain
 //    words, and load nothing planted.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -243,6 +243,13 @@ async function main() {
   let ok = false;
   try {
     cpSync(DIST, app, { recursive: true, dereference: true });
+    if (process.platform === "darwin" || process.platform === "linux") {
+      const probe = spawnSync(join(app, "ao-job-launcher"), [process.execPath, "-p", "process.pid"], {
+        cwd: app, env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"],
+      });
+      check(probe.status === 0, `the shipped job launcher failed: ${probe.error ?? probe.stderr}`);
+      check(probe.output[3] === "" && probe.stdout.trim() === String(probe.pid), "the shipped job launcher did not exec the probe");
+    }
     const naming = filesNaming(app, REPO);
     check(naming.length === 0, `files in the built folder name the repository's path: ${naming.slice(0, 10).join(", ")}`);
     step(`copied to ${app}`);

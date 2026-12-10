@@ -21,7 +21,8 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { folderStill, openForOverwrite, overwriteThrough, shredPath, type FileId } from "./fs/shred.js";
+import { folderStill, openForOverwrite, overwriteThrough, removeHeldFolder, shredPath, type FileId } from "./fs/shred.js";
+import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { activeTemp, heldTemp } from "./tmp-registry.js";
 
 /** What a job runs on: its library, its project, and its input (an asset by id, else a file path). */
@@ -50,6 +51,13 @@ interface RunningJob extends JobInputRef {
   aside?: string;
   /** FR-837: the identity of what was set aside, taken when it was set aside. */
   asideId?: FileId;
+  /**
+   * FR-828 Part 0 (judge F1): what the destruction's try is overwriting now (set before `shredPath`, cleared at that try's
+   * own end); `taken` once a lock has taken it.
+   */
+  shredding?: { path: string; id: FileId; inPlace: boolean; taken?: boolean };
+  /** FR-828 Part 0 (C.5.2): removes the lock listener of what is set aside (a no-op once removed or run). */
+  offAside?: () => void;
   /** Told how the destruction that ended it went. */
   after?: (destroyed: boolean) => Promise<void> | void;
   ended?: Destruction;
@@ -67,6 +75,11 @@ interface RunningJob extends JobInputRef {
 export interface Ends {
   /** The project's lock stop (an encrypted project's; a plain project's never aborts): at its abort the folder is removed at once. */
   lockStop?: AbortSignal;
+  /**
+   * FR-828 Part 0 (M-2): the project's lock stop as it is now (a lock drops the project's stop and an unlock makes a new
+   * one, so `lockStop`, captured at the destruction's start, can be a stale, aborted one).
+   */
+  lockStopNow?: () => AbortSignal | undefined;
   /** The library's close has begun. */
   closed: () => boolean;
   /** Registers the drain the library's close runs (once per library; later calls do nothing). */
@@ -156,6 +169,8 @@ export function enterJob(j: JobInputRef): JobHandle | null {
     setAside: (path) => {
       entry.aside = path;
       entry.asideId = idOf(path);
+      // Before the destruction is known (`ended` not set yet) nothing is armed here: `endJobsOn` arms it.
+      watchAside(entry);
     },
     onAfter: (fn) => {
       entry.after = fn;
@@ -207,11 +222,24 @@ function within(p: Promise<unknown>, ms: number): Promise<void> {
  */
 function destroyAside(j: RunningJob): Promise<void> {
   j.shred ??= (async () => {
+    try {
+      await shredAside(j);
+    } finally {
+      // The try has ended (or the owner has taken the folder, and its own listener covers it now).
+      unwatchAside(j);
+    }
+  })();
+  return j.shred;
+}
+
+async function shredAside(j: RunningJob): Promise<void> {
+  {
     const aside = j.aside;
     let id = j.asideId;
     j.aside = undefined;
     j.asideId = undefined;
     const finishJob = () => {
+      unwatchAside(j);
       j.markShredded();
       const folder = j.folder;
       if (folder !== undefined) {
@@ -238,16 +266,113 @@ function destroyAside(j: RunningJob): Promise<void> {
     id ??= idOf(aside);
     // Nothing there: nothing to overwrite (as a missing folder always was).
     if (id === undefined) return done();
+    j.shredding = { path: aside, id, inPlace };
     try {
       await shredPath(aside, id, { carryOn: true });
     } catch (err) {
-      leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
+      const taken = j.shredding?.taken === true;
+      j.shredding = undefined;
+      // A lock took the folder during this try (C.5.2, M-3). In place the try meets the lock's EMPTY FILE, not a missing
+      // name (at a folder check, or at a file's own check after its overwrite: ENOTDIR), and there the walk cannot tell
+      // the take from an earlier failure. So when the folder is really gone from its place (the lock's removal worked),
+      // the try ends quietly whatever the error was: the lock holds, or has counted in its log line, what was left. When
+      // the folder is still at its place (the lock's removal failed), the error goes to the owner and is thrown, as any
+      // failure is. For a set-aside name nothing changes: an earlier failure is thrown, otherwise the try resolves (a
+      // missing name ends a walk quietly), except when the name goes in the moment between shredPath's check of the
+      // folder and its reading of the names: that ENOENT is thrown, and the owner then finds nothing there.
+      if (taken && inPlace && !stillAt(aside, id)) return done();
+      leaveAside({ path: aside, id, inPlace, root: j.ended?.root ?? resolve(j.root), projectId: j.ended?.projectId ?? j.projectId, ends: j.ended?.ends, ...(inPlace ? { finish: finishJob } : {}), tries: 0, over: false, settled: false });
       if (!inPlace) finishJob();
       throw err;
     }
+    j.shredding = undefined;
     done();
-  })();
-  return j.shred;
+  }
+}
+
+// ---------- FR-828 Part 0 (C.5.2, judge F1 and F7): a lock while a folder is set aside ----------
+
+const noop = () => {};
+
+/**
+ * Where a folder is recorded as set aside: when the destruction's project has a lock stop, the lock takes the folder
+ * (`asideAtLock`). Armed once, whichever of `setAside` and `ended` comes first, on the project's CURRENT stop
+ * (`lockStopNow`; the stop captured at the destruction's start only when there is none): a lock and an unlock since the
+ * start leave the captured stop aborted and the next lock aborts a new one (M-2, pinned by its test). A current stop
+ * that is aborted (the project is locked, or its lock is pending, right now) arms nothing: the destruction overwrites the
+ * folder as before, and a failure goes to the owner, which ends at once through `endAtLock`. Never throws.
+ */
+function watchAside(j: RunningJob): void {
+  try {
+    if (j.offAside !== undefined || j.aside === undefined) return;
+    const ends = j.ended?.ends;
+    const stop = ends?.lockStopNow?.() ?? ends?.lockStop;
+    if (!stop || stop.aborted) return;
+    const onLock = () => asideAtLock(j);
+    stop.addEventListener("abort", onLock, { once: true });
+    j.offAside = () => stop.removeEventListener("abort", onLock);
+  } catch {
+    // without the listener the folder is dealt with as before
+  }
+}
+
+/** The listener is removed (the try has ended, or the owner has taken the folder); never armed again. */
+function unwatchAside(j: RunningJob): void {
+  const off = j.offAside;
+  j.offAside = noop;
+  try {
+    off?.();
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * The lock (inside `lockProject`, synchronously): what is set aside, or what the destruction's try is overwriting now,
+ * is taken if it is still the folder that was set aside: its files are opened, the names removed, and the files zeroed
+ * at the destruction's bound (the job may still write until then: P0-1, one timer). A folder left in place gets its
+ * empty file back and its name stays held; a set-aside name is let go (F7). A try in flight on a set-aside name then
+ * meets a missing name. A try in flight on a folder in place meets the lock's EMPTY FILE, not a missing name, and there
+ * the walk cannot tell the take from an earlier failure: it ends quietly when the folder is really gone from its place,
+ * and goes to the owner when the folder is still there (the removal here failed), as `shredAside` says (M-3). Never throws.
+ */
+function asideAtLock(j: RunningJob): void {
+  try {
+    j.offAside = noop;
+    let path: string;
+    let id: FileId | undefined;
+    let inPlace: boolean;
+    const fromAside = j.aside !== undefined;
+    if (j.aside !== undefined) {
+      path = j.aside;
+      id = j.asideId;
+      inPlace = heldTemp.has(basename(path));
+    } else if (j.shredding !== undefined && !j.shredding.taken) {
+      ({ path, id, inPlace } = j.shredding);
+    } else return;
+    if (id === undefined || !sameId(idOf(path), id)) return;
+    if (fromAside) {
+      // A `destroyAside` not yet begun finds nothing and only marks the job as done.
+      j.aside = undefined;
+      j.asideId = undefined;
+    } else j.shredding!.taken = true;
+    const root = j.ended?.root ?? resolve(j.root);
+    const ends = j.ended?.ends;
+    // FR-868 (M-1): no recursive removal of a held place's own path OUTSIDE a lock's synchronous step. This is that step:
+    // nothing of this process runs between the identity check above, this removal and the empty file put back below,
+    // and a link another program puts at the path is removed as a link (tests T6 and T7, in place and set aside).
+    holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
+      root,
+      projectId: j.ended?.projectId ?? j.projectId,
+      at: Date.now(),
+      boundMs: ends?.boundMs ?? 2_000,
+      watchClose: lockWatch(root, ends),
+    });
+    if (inPlace) placeHolder(path);
+    else activeTemp.delete(basename(path));
+  } catch {
+    // nothing more can be done here
+  }
 }
 
 // ---------- FR-837 (R892): the owner of a set-aside folder whose overwrite failed ----------
@@ -277,6 +402,8 @@ interface LeftAside {
   readonly id: FileId;
   inPlace: boolean;
   readonly root: string;
+  /** FR-828 Part 0 (P0-8): the project of the destruction that cut the job (the key of the lock's zeroing). */
+  readonly projectId: string;
   readonly ends?: Ends;
   /** The job's end step, deferred while the folder is in place (its place stays held until then). */
   finish?: () => void;
@@ -304,22 +431,41 @@ function idOf(path: string): FileId | undefined {
   }
 }
 
+/**
+ * Whether `lstat` (links not followed) still shows at `path` the folder `id` names. Nothing there, not a directory or
+ * another identity: false. An error of `lstat` other than a missing name: true (the folder is not known to be gone).
+ */
+function stillAt(path: string, id: FileId): boolean {
+  try {
+    const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return st !== undefined && st.isDirectory() && sameId({ dev: st.dev, ino: st.ino }, id);
+  } catch {
+    return true;
+  }
+}
+
 /** As shred.ts's identity check (Windows: the inode alone, Ruling R918 Q1). */
 function sameId(now: FileId | undefined, id: FileId): boolean {
   return now !== undefined && now.ino === id.ino && (process.platform === "win32" || now.dev === id.dev);
 }
 
-/** The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). */
+/**
+ * The folder whose overwrite failed goes to its owner (the first try's failure, in `destroyAside`). The owner reads the
+ * project's CURRENT stop (`lockStopNow`; the stop captured at the destruction's start only when there is none): after a
+ * lock and an unlock since the start it tries again by name, as for a project that was never locked, and the next lock
+ * ends it; while the project is locked, or its lock is pending, it ends at once through `endAtLock` (N-7, pinned by its
+ * tests).
+ */
 function leaveAside(e: LeftAside): void {
   // A folder in place is moved to a set-aside name at once if it can be now (a crash then leaves a name the sweep overwrites).
   if (e.inPlace) moveOut(e);
-  if (e.ends?.lockStop?.aborted) return endAtLock(e);
+  const stop = e.ends?.lockStopNow?.() ?? e.ends?.lockStop;
+  if (stop?.aborted) return endAtLock(e);
   if (e.ends?.closed()) {
     void endAtClose(e);
     return;
   }
   leftAside.set(e.path, e);
-  const stop = e.ends?.lockStop;
   if (stop) {
     const onLock = () => endAtLock(e);
     stop.addEventListener("abort", onLock, { once: true });
@@ -401,12 +547,19 @@ async function giveUp(e: LeftAside): Promise<void> {
   settle(e);
 }
 
-/** Removes the folder if it is still the one set aside, waiting at most the bound (a drive gone does not hold anything up). Never throws. */
+/**
+ * Removes the folder if it is still the one set aside, waiting at most the bound (a drive gone does not hold anything up). Never throws.
+ * FR-868 (M-1): what is inside, then the folder with `rmdir` (`removeHeldFolder`, given the identity checked here, which
+ * it checks again before each step): a lock that lands during this removal of a folder left in place puts its empty
+ * file there, and this removal leaves that file; a link put at the path is left, and nothing is removed through it (at
+ * most its names are read; test T5).
+ */
 async function removeBounded(e: LeftAside): Promise<void> {
   try {
     if (!sameId(idOf(e.path), e.id)) return;
-    const rm = process.env.NODE_ENV === "test" && retrySeams.rm ? retrySeams.rm : (p: string) => fsp.rm(p, { recursive: true, force: true });
-    await within(rm(e.path), e.ends?.boundMs ?? 2_000);
+    const bound = e.ends?.boundMs ?? 2_000;
+    const rm = process.env.NODE_ENV === "test" && retrySeams.rm ? retrySeams.rm : (p: string) => removeHeldFolder(p, e.id, Date.now() + bound);
+    await within(rm(e.path), bound);
   } catch {
     // left: its name is let go and the next opening's sweep overwrites it
   }
@@ -415,6 +568,10 @@ async function removeBounded(e: LeftAside): Promise<void> {
 /**
  * The project's lock (inside `lockProject`: its stop's abort runs this synchronously): the folder is removed now, also
  * when a close has already begun to end it (that close's wait and removal come later). Never throws.
+ * FR-828 Part 0 (C.5.1): its files are opened before the names go and are zeroed at the bound (`holdRemoveAndOwn`). The
+ * owner has no writer of its own (its first try ran after the job had ended); a try in flight writes its zeros by name
+ * into files that then have no name, which is harmless, and then meets a missing name (a set-aside name) or the lock's
+ * empty file (a folder in place); either way it ends quietly, as the owner is over.
  */
 function endAtLock(e: LeftAside): void {
   try {
@@ -425,7 +582,19 @@ function endAtLock(e: LeftAside): void {
     return;
   }
   try {
-    if (sameId(idOf(e.path), e.id)) rmSync(e.path, { recursive: true, force: true });
+    if (sameId(idOf(e.path), e.id)) {
+      const path = e.path;
+      // FR-868 (M-1): no recursive removal of a held place's own path OUTSIDE a lock's synchronous step. This is that
+      // step: nothing of this process runs between the identity check above, this removal and the empty file `settle`
+      // puts back, and a link another program puts at the path is removed as a link (tests T6 and T7, in place and set aside).
+      holdRemoveAndOwn(path, () => rmSync(path, { recursive: true, force: true }), {
+        root: e.root,
+        projectId: e.projectId,
+        at: Date.now(),
+        boundMs: e.ends?.boundMs ?? 2_000,
+        watchClose: lockWatch(e.root, e.ends),
+      });
+    }
   } catch {
     // (on Windows a file held open cannot be removed: the holdPlace limit)
   }
@@ -454,13 +623,32 @@ async function endAtClose(e: LeftAside): Promise<void> {
   }
 }
 
-/** The drain a library's close runs: every folder of that library its owner holds is ended. */
+/**
+ * The drain a library's close runs: every folder of that library its owner holds is ended, and the lock's zeroing of
+ * what was set aside there is drained (lock-overwrites.ts).
+ */
 function drainRoot(root: string): () => Promise<void> {
   return () =>
-    Promise.all([...leftAside.values()].filter((e) => e.root === root).map((e) => endAtClose(e))).then(
+    Promise.all([...[...leftAside.values()].filter((e) => e.root === root).map((e) => endAtClose(e)), lockDrains.get(root)?.()]).then(
       () => undefined,
       () => undefined,
     );
+}
+
+/** FR-828 Part 0: the lock's close drain of each library's root, for what this module's locks hold (see `lockWatch`). */
+const lockDrains = new Map<string, () => Promise<void>>();
+
+/**
+ * FR-828 Part 0: the close drain of the lock's zeroing goes through the owner's own drain of the library. `Ends.watchClose`
+ * keeps ONE drain per library (the first given); were the lock's drain given to it directly, a lock that came first would
+ * take that place and a later owner of the same library would never be ended at the close.
+ */
+function lockWatch(root: string, ends: Ends | undefined): ((drain: () => Promise<void>) => void) | undefined {
+  if (!ends) return undefined;
+  return (drain) => {
+    lockDrains.set(root, drain);
+    ends.watchClose(drainRoot(root));
+  };
 }
 
 /** The owner is done with the folder (once): its name is let go (a folder in place gets its empty file back) and the job's end step runs. */
@@ -503,6 +691,8 @@ export async function endJobsOn(d: Destruction, boundMs: number): Promise<void> 
         j.aside = setAsideAndHold(j.folder);
         if (j.aside !== undefined) j.asideId = idOf(j.aside);
       }
+      // FR-828 Part 0 (C.5.2): `ended` is set now, whether the folder was set aside before or just above.
+      watchAside(j);
       await within(j.done, boundMs);
       // R892 1: a worker job outside a step that reads its folder ends at its own deadline (the same bound, a moment
       // later): its end is waited for, at most one more bound IN ALL (the hits wait together, each from the same first

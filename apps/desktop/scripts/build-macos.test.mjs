@@ -176,6 +176,7 @@ describe("the resource layout", () => {
     const service = join(src, "service");
     mkdirSync(join(service, "node_modules", "x"), { recursive: true });
     writeFileSync(join(service, "service.mjs"), "//");
+    writeFileSync(join(service, "ao-job-launcher"), thin(ARM64, [[LC_BUILD_VERSION, "15.0"]]), { mode: 0o755 });
     writeFileSync(join(service, "node_modules", "x", "x.node"), "bin");
     const worker = join(src, "ao-worker-aarch64-apple-darwin");
     mkdirSync(join(worker, "_internal", "pkg", ".dylibs"), { recursive: true });
@@ -189,12 +190,39 @@ describe("the resource layout", () => {
     assert.ok(!existsSync(join(stage, "stale")), "an earlier staging is removed");
     assert.equal(statSync(join(stage, "node", "node")).mode & 0o777, 0o755);
     assert.ok(existsSync(join(stage, "library-service", "service.mjs")));
+    const launcher = join(stage, "library-service", "ao-job-launcher");
+    assert.ok(statSync(launcher).mode & 0o100);
+    assert.ok(machOFiles(stage).some((file) => file.path === launcher && file.signable));
     assert.ok(existsSync(join(stage, "library-service", "node_modules", "x", "x.node")));
     assert.ok(statSync(join(stage, "ao-worker", "ao-worker")).mode & 0o100);
     const link = join(stage, "ao-worker", "_internal", "libz.dylib");
     assert.ok(lstatSync(link).isSymbolicLink());
     assert.equal(readlinkSync(link), "pkg/.dylibs/libz.dylib");
   });
+
+  for (const kind of ["missing", "non-executable", "symlink", "directory"]) {
+    it(`preserves the previous stage when ao-job-launcher is ${kind}`, () => {
+      const src = mkdtempSync(join(root, "launcher-"));
+      const nodeExe = join(src, "node");
+      const serviceDir = join(src, "service");
+      const workerBundle = join(src, "worker");
+      const stageDir = join(src, "stage");
+      for (const dir of [serviceDir, workerBundle, stageDir]) mkdirSync(dir);
+      writeFileSync(nodeExe, "node", { mode: 0o755 });
+      writeFileSync(join(serviceDir, "service.mjs"), "//");
+      writeFileSync(join(workerBundle, "ao-worker"), "worker", { mode: 0o755 });
+      const sentinel = join(stageDir, "sentinel");
+      writeFileSync(sentinel, "previous stage");
+
+      const launcher = join(serviceDir, "ao-job-launcher");
+      if (kind === "non-executable") writeFileSync(launcher, "launcher", { mode: 0o644 });
+      if (kind === "symlink") symlinkSync(nodeExe, launcher);
+      if (kind === "directory") mkdirSync(launcher);
+
+      assert.throws(() => stageResources({ nodeExe, serviceDir, workerBundle, stageDir }), /ao-job-launcher/);
+      assert.equal(readFileSync(sentinel, "utf8"), "previous stage");
+    });
+  }
 
   it("refuses to stage without the service's entry point or the worker's program", () => {
     const src = mkdtempSync(join(root, "missing-"));
@@ -504,6 +532,53 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     assert.match(block, /if-no-files-found: ignore/);
     // Both launch checks run after a failed one (each needs only the build).
     for (const name of ["Launch check A-D", "Launch check R"]) assert.match(wf.slice(at(`name: ${name}`), wf.indexOf("run:", at(`name: ${name}`))), /if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}/, name);
+  });
+
+  it("holds no name that YAML cannot read as plain text (no colon and space, no space and #, no trailing colon)", () => {
+    const names = wf.split("\n").map((l) => /^\s*(?:- )?name: (.*)$/.exec(l)).filter(Boolean);
+    assert.ok(names.length > 20);
+    for (const [line, value] of names) {
+      if (value.startsWith('"') || value.startsWith("'")) continue;
+      assert.doesNotMatch(value, /: /, line);
+      assert.doesNotMatch(value, / #/, line);
+      assert.doesNotMatch(value, /:$/, line);
+    }
+  });
+
+  describe("the held-copy probe (FR-887)", () => {
+    const NAME = "Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)";
+    const steps = wf.split(/\n(?= {6}- name: )/);
+    const probeSteps = steps.filter((s) => s.includes("held-copy-probe.mjs"));
+    const stepNamed = (prefix) => steps.find((s) => s.startsWith(`      - name: ${prefix}`));
+    const summary = stepNamed("Sizes and checksums in the run summary");
+
+    it("has exactly one probe step, named for the question, run with the size, folder and output file", () => {
+      assert.equal(probeSteps.length, 1);
+      assert.equal(wf.split(`- name: ${NAME}`).length - 1, 1);
+      assert.ok(probeSteps[0].startsWith(`      - name: ${NAME}\n`));
+      assert.match(probeSteps[0], /^ {8}timeout-minutes: 10$/m);
+      assert.match(probeSteps[0], /^ {8}run: node apps\/desktop\/scripts\/held-copy-probe\.mjs --size-mb 2048 --dir "\$RUNNER_TEMP" --out "\$RUNNER_TEMP\/held-copy\.json"$/m);
+    });
+    it("can never turn the run red, and also runs after a failed step", () => {
+      assert.match(probeSteps[0], /^ {8}continue-on-error: true$/m);
+      assert.match(probeSteps[0], /^ {8}if: \$\{\{ !cancelled\(\) \}\}$/m);
+    });
+    it("comes after Launch check R and before the summary step", () => {
+      const at = (s) => wf.indexOf(s);
+      assert.ok(at(`name: ${NAME}`) > at("name: Launch check R"));
+      assert.ok(at(`name: ${NAME}`) < at("name: Sizes and checksums in the run summary"));
+      assert.ok(at(`name: ${NAME}`) < at("name: Upload the crash reports"), "directly after Launch check R");
+    });
+    it("is read into the summary from the same file the probe writes", () => {
+      assert.ok(summary, "no summary step");
+      assert.match(summary, /^ {12}grep -ho 'held-copy: \[\^"\]\*' "\$RUNNER_TEMP\/held-copy\.json" 2>\/dev\/null \| sed 's\/\^\/- \/' \|\| true$/m);
+    });
+    it("is the only step with continue-on-error", () => {
+      const withIt = steps.filter((s) => /^ {8}continue-on-error:/m.test(s));
+      assert.equal(withIt.length, 1);
+      assert.ok(withIt[0].includes("held-copy-probe.mjs"));
+      assert.equal(wf.split("continue-on-error").length - 1, 1);
+    });
   });
 
   it("saves the caches even when a later step failed", () => {

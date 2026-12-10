@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -33,12 +34,69 @@ def test_transcribes_speech_clip(worker, tmp_path, tiny_on_disk):
     assert job["result"]["output"] == str(out)
 
 
+def _fetch_env(env: dict) -> dict:
+    """The environment of the child that fetches the tiny model (FR-875 ruling 2): `env` without HF_HUB_OFFLINE (in
+    any spelling), with ORT_DISABLE_TELEMETRY=1 and HF_HUB_DISABLE_TELEMETRY=1."""
+    on = ("ORT_DISABLE_TELEMETRY", "HF_HUB_DISABLE_TELEMETRY")
+    out = {k: v for k, v in env.items() if k.upper() not in ("HF_HUB_OFFLINE", *on)}
+    out.update(dict.fromkeys(on, "1"))
+    return out
+
+
+# The child that fetches the tiny model: it does not import ao_worker (which would switch the hub offline).
+FETCH_CHILD = """
+import sys
+from faster_whisper.utils import download_model
+download_model("tiny", cache_dir=sys.argv[1])
+"""
+FETCH_LIMIT_S = 600
+
+
 @pytest.fixture
 def tiny_on_disk(worker_env):
-    """The tiny model in AO_MODELS_DIR (downloaded once if needed, before any network block)."""
+    """The tiny model in AO_MODELS_DIR. This process stays offline (it imported ao_worker): it looks on disk only. On a
+    miss, a child Python fetches the model once (FR-875 ruling 2), then this process looks on disk again."""
     from faster_whisper.utils import download_model
 
-    return download_model("tiny", cache_dir=str(worker_env["models"]))
+    models = str(worker_env["models"])
+
+    def on_disk():
+        try:
+            return download_model("tiny", cache_dir=models, local_files_only=True)
+        except Exception:  # noqa: BLE001 - not (wholly) on disk
+            return None
+
+    path = on_disk()
+    if path:
+        return path
+    try:
+        r = subprocess.run([sys.executable, "-c", FETCH_CHILD, models], env=_fetch_env(dict(os.environ)),
+                           capture_output=True, text=True, timeout=FETCH_LIMIT_S)
+        said = (r.stdout + r.stderr).strip().splitlines()[-10:]
+        if r.returncode != 0:
+            said.insert(0, f"(the child ended with exit code {r.returncode})")
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"") + (e.stderr or b"")
+        said = [f"(the child ran out of time after {FETCH_LIMIT_S} s)",
+                *(out.decode("utf-8", "replace") if isinstance(out, bytes) else out).strip().splitlines()[-10:]]
+    path = on_disk()
+    if not path:
+        raise RuntimeError("the tiny speech model could not be fetched for the tests; the last lines the child wrote:\n"
+                           + "\n".join(said))
+    return path
+
+
+@pytest.mark.parametrize("given", [
+    {},
+    {"HF_HUB_OFFLINE": "1", "hf_hub_offline": "1", "ORT_DISABLE_TELEMETRY": "0", "Ort_Disable_Telemetry": "0",
+     "HF_HUB_DISABLE_TELEMETRY": "0", "hf_hub_disable_telemetry": "0"},
+], ids=["empty", "offline-and-switches-off"])
+def test_fetch_child_is_online_with_both_reporting_switches_on(given):
+    env = _fetch_env({"PATH": "/bin", **given})
+    assert [k for k in env if k.upper() == "HF_HUB_OFFLINE"] == [], env
+    assert sorted((k, v) for k, v in env.items() if k.upper() in ("ORT_DISABLE_TELEMETRY", "HF_HUB_DISABLE_TELEMETRY")) \
+        == [("HF_HUB_DISABLE_TELEMETRY", "1"), ("ORT_DISABLE_TELEMETRY", "1")], env
+    assert env["PATH"] == "/bin"
 
 
 def test_model_on_disk_loads_without_any_network_contact(worker, tmp_path, tiny_on_disk, no_network):
@@ -223,3 +281,186 @@ def test_silence_yields_no_unflagged_segments(worker, tmp_path, tiny_on_disk):
 def test_rejects_unknown_model(worker, tmp_path):
     status, body = worker.request("POST", "/jobs", {"type": "audio.transcribe", "input": str(tmp_path / "a.wav"), "output": str(tmp_path), "params": {"model": "huge"}})
     assert status == 400
+
+
+# ---------- FR-875: an incomplete model folder is refused before the speech library sees it ----------
+# With `tokenizer.json` missing, the speech library would ask its hub for one; any file of the model's install that
+# is missing fails the job with the existing "incomplete or damaged" failure, and the loader is never called.
+
+
+def _incomplete(name: str) -> str:
+    return f"the {name} model on disk is incomplete or damaged; install it again from the Optional tools screen"
+
+
+def _plant_model(models, name: str):
+    """A model folder as the install writes it (every file of the model's pinned list, refs/main)."""
+    from ao_worker import toolpins
+
+    rev, files = toolpins.MODEL_PINS[name]
+    repo = models / toolpins.model_folder(name)
+    snap = repo / "snapshots" / rev
+    snap.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(rev)
+    for f, _, _ in files:
+        (snap / f).write_bytes(b"planted model file")
+    return snap
+
+
+class _LoaderSpy:
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append(args)
+        return ("loaded", args[0])
+
+
+@pytest.fixture
+def loader(tmp_path, monkeypatch):
+    """AO_MODELS_DIR in tmp_path, no model kept in memory, and the speech library's loader replaced by a spy."""
+    import faster_whisper
+
+    from ao_worker import transcribe
+
+    monkeypatch.setenv("AO_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    spy = _LoaderSpy()
+    monkeypatch.setattr(faster_whisper, "WhisperModel", spy)
+    return spy
+
+
+@pytest.mark.parametrize("name", ["tiny", "small", "medium", "large-v3"])
+def test_complete_model_folder_is_loaded_as_today(tmp_path, loader, name):
+    from pathlib import Path
+
+    from ao_worker import transcribe
+
+    snap = _plant_model(tmp_path / "models", name)
+    assert transcribe._load_model(name, "int8") == ("loaded", str(snap))
+    assert [Path(c[0]) for c in loader.calls] == [snap]
+
+
+MISSING = [
+    ("tiny", "tokenizer.json"), ("tiny", "vocabulary.txt"), ("tiny", "config.json"), ("tiny", "model.bin"),
+    ("small", "tokenizer.json"), ("medium", "vocabulary.txt"),
+    # large-v3's list is longer: these two files are its own
+    ("large-v3", "preprocessor_config.json"), ("large-v3", "vocabulary.json"), ("large-v3", "tokenizer.json"),
+]
+
+
+@pytest.mark.parametrize("how", ["removed", "a folder", "a dangling link"])
+@pytest.mark.parametrize(("name", "missing"), MISSING)
+def test_incomplete_model_folder_is_refused_and_never_loaded(tmp_path, loader, caplog, name, missing, how):
+    import logging
+
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    caplog.set_level(logging.INFO, logger="ao_worker.transcribe")
+    snap = _plant_model(tmp_path / "models", name)
+    (snap / missing).unlink()
+    if how == "a folder":
+        (snap / missing).mkdir()
+    elif how == "a dangling link":
+        (snap / missing).symlink_to(tmp_path / "nowhere")
+    err = None
+    try:
+        transcribe._load_model(name, "int8")
+    except JobError as e:
+        err = e
+    assert loader.calls == [], f"the speech library's loader was called on a folder without {missing} ({how})"
+    assert err is not None, f"a folder without {missing} ({how}) was not refused"
+    assert (err.code, err.message, err.tool) == ("MODEL_UNAVAILABLE", _incomplete(name), f"speech-{name}")
+    logged = [r.getMessage() for r in caplog.records if r.name == "ao_worker.transcribe"]
+    assert any(missing in m for m in logged), f"no log line names {missing}: {logged}"
+    assert not any(str(tmp_path) in m for m in logged), f"a log line holds a path: {logged}"
+
+
+def test_model_path_refuses_a_folder_without_tokenizer_json(tmp_path, loader):
+    """The check is model_path's own (every caller gets it, not only the loader)."""
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    snap = _plant_model(tmp_path / "models", "tiny")
+    (snap / "tokenizer.json").unlink()
+    err = None
+    try:
+        transcribe.model_path("tiny")
+    except JobError as e:
+        err = e
+    assert err is not None, "model_path returned a folder without tokenizer.json"
+    assert (err.code, err.message) == ("MODEL_UNAVAILABLE", _incomplete("tiny"))
+
+
+# ---------- FR-875 F1: any other failure of the speech library's loader is "could not be loaded" ----------
+# A tokenizer.json that is there but empty or not JSON passes the check above; the speech library then raises a plain
+# Exception, which must give the same readable failure as a damaged model.bin, not an INTERNAL one.
+
+COULD_NOT_LOAD_TINY = "the tiny model on disk could not be loaded; remove it and install it again from the Optional tools screen"
+
+
+@pytest.mark.parametrize(("raised", "code", "message"), [
+    (Exception("the tokenizer could not be read"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY),
+    (ValueError("float16 is not supported"), "INVALID_PARAMS", "compute type int8 is not supported on this device"),
+], ids=["plain-exception", "value-error-still-first"])
+def test_any_other_loader_failure_is_could_not_be_loaded(tmp_path, monkeypatch, raised, code, message):
+    import faster_whisper
+
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    def failing(*_a, **_k):
+        raise raised
+
+    monkeypatch.setattr(transcribe, "model_path", lambda name: str(tmp_path))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    monkeypatch.setattr(faster_whisper, "WhisperModel", failing)
+    err = None
+    try:
+        transcribe._load_model("tiny", "int8")
+    except Exception as e:  # noqa: BLE001 - whatever escapes is the answer under test
+        err = e
+    assert isinstance(err, JobError), f"{type(raised).__name__} from the loader was answered with {err!r}, not a JobError"
+    assert (err.code, err.message) == (code, message)
+    assert transcribe._model_cache == {}
+
+
+def _tiny_copy_with_tokenizer(tiny_path: str, dest, content: bytes) -> None:
+    """A copy of the models folder holding tiny, with the copy's tokenizer.json replaced by a plain file holding
+    `content`. The fixture's own folder is never written: the copy's link is removed, not written through."""
+    import shutil
+    from pathlib import Path
+
+    snapshot = Path(tiny_path)
+    cache = snapshot.parents[2]  # <cache>/models--Systran--faster-whisper-tiny/snapshots/<rev>
+    shutil.copytree(cache, dest, symlinks=True)
+    tok = dest / snapshot.relative_to(cache) / "tokenizer.json"
+    tok.unlink()
+    tok.write_bytes(content)
+
+
+@pytest.mark.parametrize("content", [b"", b"this is not json"], ids=["empty", "not-json"])
+def test_real_model_with_a_broken_tokenizer_is_could_not_be_loaded(worker_env, tmp_path, monkeypatch, tiny_on_disk,
+                                                                   content):
+    from conftest import NoNetwork
+
+    from ao_worker import transcribe
+    from ao_worker.jobs import JobError
+
+    before = (os.path.realpath(os.path.join(tiny_on_disk, "tokenizer.json")),
+              os.path.getsize(os.path.join(tiny_on_disk, "tokenizer.json")))
+    _tiny_copy_with_tokenizer(tiny_on_disk, tmp_path / "models", content)
+    monkeypatch.setenv("AO_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    nn = NoNetwork(monkeypatch)
+    err = None
+    try:
+        transcribe._load_model("tiny", "int8")
+    except Exception as e:  # noqa: BLE001 - whatever escapes is the answer under test
+        err = e
+    assert isinstance(err, JobError), f"a tiny model with a broken tokenizer.json was answered with {err!r}, not a JobError"
+    assert (err.code, err.message) == ("MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY)
+    assert nn.attempts == []
+    assert (os.path.realpath(os.path.join(tiny_on_disk, "tokenizer.json")),
+            os.path.getsize(os.path.join(tiny_on_disk, "tokenizer.json"))) == before

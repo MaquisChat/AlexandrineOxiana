@@ -6,7 +6,9 @@
  *  2. a quit in the middle: the downloads wait for one click ("Resume downloads"), the transcriptions carry on by themselves;
  *  3. a Pause stays paused across a restart, and a Stop keeps what was downloaded;
  *  4. a second channel started while one downloads waits its turn and begins by itself when the first has finished;
- *  5. a finished line is taken off the screen with "Remove from this list", and everything downloaded stays.
+ *  5. a finished line is taken off the screen with "Remove from this list", and everything downloaded stays;
+ *  6. a lock of an encrypted project during a held transcription: when the lock's answer has arrived, no transcription
+ *     process is alive (FR-828 point 4: the lock route waits, at most 2 seconds, for its project's work to stop).
  *
  * The fake channel "Fake Channel" has four videos of 60, 120, 180 and 180 seconds (9 minutes in all); the third is
  * private. Every sentence asserted is the product's own (@ao/shared api/background.ts: `runLines`,
@@ -151,8 +153,8 @@ async function openCapture(page: Page, library: string): Promise<void> {
 const LIBRARY = "Channel library";
 
 /** A library and project with capture allowed, `profile` given to the fake downloaders, the speech model installed, and the Capture screen open. */
-async function setUp(page: Page, app: AppHarness, profile: unknown): Promise<{ projectId: string; libraryPath: string }> {
-  const { projectId, libraryPath } = await libraryWithProject(app, page, { library: LIBRARY, project: "Market study" });
+async function setUp(page: Page, app: AppHarness, profile: unknown, passphrase?: string): Promise<{ projectId: string; libraryPath: string }> {
+  const { projectId, libraryPath } = await libraryWithProject(app, page, { library: LIBRARY, project: "Market study", ...(passphrase ? { passphrase } : {}) });
   await fakesOf(app).setProfile(profile);
   await fakesOf(app).installSpeechModel("medium");
   await allowCapture(page, LIBRARY);
@@ -347,6 +349,27 @@ test.describe("whole channels, downloaded and transcribed in the background (who
       await expect(listTitle(page)).toHaveText("Transcriptions finished: all 3 done.", { timeout: DONE_WAIT });
       expect((await auditLog(app, projectId)).filter((e) => isResume(e))).toHaveLength(1);
       expect(downloadsOf(app, chId(1)), "video 1 is not downloaded again").toHaveLength(1);
+    });
+  });
+
+  test("a lock during a held transcription (FR-828 point 4, design G.4): when the lock's answer has arrived, no transcription process is alive", async ({ page, app }) => {
+    test.setTimeout(480_000);
+    const { projectId } = await setUp(page, app, FAKE_CHANNEL, "e2e passphrase for the market study");
+    const fakes = fakesOf(app);
+
+    await test.step("the channel started with Transcribe in an encrypted project; video 1's transcription is held in the speech recognition", async () => {
+      await fakes.holdSpeech();
+      await captureChannel(page, projectId, { transcribe: true });
+      await expect.poll(() => fakes.heldSpeech(), { message: "video 1's transcription waits at the speech hold", timeout: DONE_WAIT }).toBe(1);
+    });
+
+    // This scenario passes also when the route does not wait (a killed helper is gone before the answer reaches the test); the guard for the wait is K21 in apps/library-service/src/fr825-service-lock.test.ts.
+    await test.step("the project is locked: when the lock's answer has arrived, the held transcription's process is gone (read at once, not polled)", async () => {
+      const lock = await app.api("POST", `/projects/${projectId}/lock`);
+      expect(lock.status).toBe(200);
+      // The marker's pid is the transcription's own process: a process killed and reaped is not counted.
+      expect(fakes.heldSpeech(), "no transcription process is alive when the lock has answered").toBe(0);
+      await fakes.releaseSpeech();
     });
   });
 

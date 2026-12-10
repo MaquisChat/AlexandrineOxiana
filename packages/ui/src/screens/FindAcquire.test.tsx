@@ -3565,20 +3565,29 @@ describe("FindAcquire: Get through my library (F18b; R340)", () => {
     it("handed-over: said, then the row follows the service — Needs your check with Check the file; a later close cancels nothing", async () => {
       const { e } = await pressed("handed");
       const h = heard();
-      await say({ ticket: TICKET, state: "handed-over" });
-      await waitFor(() => expect(note("handed")).toBe("The file was fetched and is being checked."));
-      becomes(later(current[0]!, { state: "needs-check", reason: { code: "file-looks-right" } }, "2026-11-13T12:00:00.000Z"));
-      events.push({ type: "find.progress", data: { projectId: PID, entryId: e.id, state: "needs-check" } });
-      await waitFor(() => expect(row("handed").querySelector(".ao-find__state")?.textContent).toBe("Needs your check"));
-      expect(within(row("handed")).getByRole("link", { name: `Check the file: ${T("handed")}` })).toBeTruthy();
-      expect(note("handed")).toBeUndefined();
-      await say({ ticket: null, state: "closed" });
-      await new Promise((r) => setTimeout(r, ACT_SAID_MS + 200));
-      expect(posts("/library/cancel")).toHaveLength(0);
-      expect(h.said.filter((s) => s.includes("The file was fetched and is being checked."))).toHaveLength(1);
-      expect(h.said.filter((s) => s.includes("Needs your check"))).toHaveLength(1);
-      expect(h.said.join(" ")).not.toContain("The sign-in window was closed.");
-      h.stop();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        act(() => fake.shell!.libraryWindow({ ticket: TICKET, state: "handed-over" }));
+        expect(note("handed")).toBe("The file was fetched and is being checked.");
+        becomes(later(current[0]!, { state: "needs-check", reason: { code: "file-looks-right" } }, "2026-11-13T12:00:00.000Z"));
+        events.push({ type: "find.progress", data: { projectId: PID, entryId: e.id, state: "needs-check" } });
+        for (let t = 0; t < ACT_SAID_MS / 2; t += 10) await vi.advanceTimersByTimeAsync(10);
+        expect(row("handed").querySelector(".ao-find__state")?.textContent).toBe("Needs your check");
+        expect(within(row("handed")).getByRole("link", { name: `Check the file: ${T("handed")}` })).toBeTruthy();
+        expect(note("handed")).toBeUndefined();
+        act(() => fake.shell!.libraryWindow({ ticket: null, state: "closed" }));
+        expect(h.said.filter((s) => s.includes("The file was fetched and is being checked."))).toHaveLength(1);
+        expect(h.said.some((s) => s.includes("Needs your check"))).toBe(false);
+        // The hold timer expires while the wall clock reads one millisecond before its deadline.
+        vi.setSystemTime(Date.now() - 1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(ACT_SAID_MS / 2 + 2); });
+        expect(posts("/library/cancel")).toHaveLength(0);
+        expect(h.said.filter((s) => s.includes("Needs your check"))).toHaveLength(1);
+        expect(h.said.join(" ")).not.toContain("The sign-in window was closed.");
+      } finally {
+        vi.useRealTimers();
+        h.stop();
+      }
     });
 
     it("handed-over, and the file was not kept: back at rest with the service's sentence for it, and Get through my library again", async () => {

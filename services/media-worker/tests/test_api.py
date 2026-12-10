@@ -356,10 +356,35 @@ def test_child_env_forces_the_voice_filter_library_s_reporting_off(monkeypatch, 
         assert [(k, v) for k, v in env.items() if k.upper() == "ORT_DISABLE_TELEMETRY"] == [("ORT_DISABLE_TELEMETRY", "1")]
 
 
+# FR-875/FR-876: the speech library's hub stays offline and sends no usage requests; deno checks for no update.
+OFF_SWITCHES = ("ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK")
+
+
+@pytest.mark.parametrize("outside", [None, "0", "false"], ids=["absent", "zero", "false"])
+def test_child_env_forces_every_switch_in_one_spelling(monkeypatch, outside):
+    # FR-875/FR-876: every tool the worker starts gets all four switches set to "1", whatever the worker's own
+    # environment holds, in any letter case.
+    from ao_worker import jobs
+
+    for name in OFF_SWITCHES:
+        for spelling in (name, name.lower(), name.title()):
+            monkeypatch.delenv(spelling, raising=False)
+            if outside is not None:
+                monkeypatch.setenv(spelling, outside)
+    # Even a name the allowlist lets through in another letter case is dropped.
+    extra = tuple(p for name in OFF_SWITCHES for p in {name.split("_")[0] + "_", name.split("_")[0].lower() + "_",
+                                                        name.split("_")[0].title() + "_"})
+    monkeypatch.setattr(jobs, "CHILD_ENV_PREFIXES", (*jobs.CHILD_ENV_PREFIXES, *extra))
+    for tmpdir in (None, "/somewhere/tmp"):
+        env = jobs.child_env(tmpdir)
+        assert sorted((k, v) for k, v in env.items() if k.upper() in OFF_SWITCHES) == sorted((k, "1") for k in OFF_SWITCHES)
+
+
 def test_child_tools_run_with_the_voice_filter_library_s_reporting_off(worker, tmp_path, monkeypatch):
     import json
 
-    monkeypatch.setenv("ORT_DISABLE_TELEMETRY", "0")
+    for name in OFF_SWITCHES:  # FR-875/FR-876: all four, as FR-872's one
+        monkeypatch.setenv(name, "0")
     monkeypatch.setenv("FAKE_YTDLP_MODE", "env")
     env_file = tmp_path / "env.json"
     monkeypatch.setenv("FAKE_ENV_FILE", str(env_file))
@@ -367,6 +392,7 @@ def test_child_tools_run_with_the_voice_filter_library_s_reporting_off(worker, t
     assert job["status"] == "done", job
     env = json.loads(env_file.read_text())
     assert env.get("ORT_DISABLE_TELEMETRY") == "1"
+    assert {k: env.get(k) for k in OFF_SWITCHES} == {k: "1" for k in OFF_SWITCHES}
 
 
 def test_bad_content_length_is_400(worker):

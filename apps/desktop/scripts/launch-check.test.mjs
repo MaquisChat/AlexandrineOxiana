@@ -339,14 +339,28 @@ describe("reading a helper's environment, failing closed", () => {
     assert.equal(p.length, 1);
     assert.match(p[0], /could not check: the worker's environment as read lacks AO_WORKER_PORT/);
   });
+  // FR-872's switch and FR-875/FR-876's three.
+  const FOUR_SWITCHES = ["ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DENO_NO_UPDATE_CHECK"];
   it("FR-872: the worker may carry the switch that stops onnxruntime's usage reports, and it MUST carry it", () => {
     // the service forces ORT_DISABLE_TELEMETRY=1 into the worker's environment (withTelemetryOff, job-process.ts)
     assert.deepEqual(helperProblems("the worker", ["PATH", "AO_WORKER_PORT", "PYTHONUNBUFFERED", "ORT_DISABLE_TELEMETRY"], "ao-worker"), []);
     assert.ok(WORKER_MUST_HAVE.includes("AO_WORKER_PORT") && WORKER_MUST_HAVE.includes("ORT_DISABLE_TELEMETRY"), "the worker's must-have names");
-    const lacking = envEvidenceProblems("the worker", ["PATH", "AO_WORKER_PORT"], WORKER_MUST_HAVE);
+    const lacking = envEvidenceProblems("the worker", ["PATH", "AO_WORKER_PORT", ...FOUR_SWITCHES.filter((n) => n !== "ORT_DISABLE_TELEMETRY")], WORKER_MUST_HAVE);
     assert.equal(lacking.length, 1);
     assert.match(lacking[0], /the worker's environment as read lacks ORT_DISABLE_TELEMETRY, which it must have/);
-    assert.deepEqual(envEvidenceProblems("the worker", ["PATH", "AO_WORKER_PORT", "ORT_DISABLE_TELEMETRY"], WORKER_MUST_HAVE), []);
+    assert.deepEqual(envEvidenceProblems("the worker", ["PATH", "AO_WORKER_PORT", ...FOUR_SWITCHES], WORKER_MUST_HAVE), []);
+  });
+  it("FR-875/FR-876: the worker may carry the hub's offline and no-usage switches and deno's no-update switch, and it MUST carry all four", () => {
+    // the service forces all four into the worker's environment (withTelemetryOff, job-process.ts)
+    const full = ["PATH", "AO_WORKER_PORT", "PYTHONUNBUFFERED", ...FOUR_SWITCHES];
+    assert.deepEqual(helperProblems("the worker", full, "ao-worker"), []);
+    assert.deepEqual(envEvidenceProblems("the worker", full, WORKER_MUST_HAVE), []);
+    for (const name of FOUR_SWITCHES) {
+      assert.ok(WORKER_MUST_HAVE.includes(name), `the worker's must-have names lack ${name}`);
+      const lacking = envEvidenceProblems("the worker", full.filter((n) => n !== name), WORKER_MUST_HAVE);
+      assert.equal(lacking.length, 1, name);
+      assert.equal(lacking[0], `could not check: the worker's environment as read lacks ${name}, which it must have`);
+    }
   });
 });
 
