@@ -935,3 +935,4 @@ R1009 (2026-12-10 UTC): build request 30 retried as 8bf98e77a39c6ff694cb10d15f27
 R1010 (2026-12-10 UTC): Mac Desktop #43 succeeded on retry 8bf98e77 with artifacts; CI #438 desktop passed but unit job is still running; owner checks remain gated on both runs.
 R1011 (2026-12-10 UTC): CI #438 attempt 1 failed only on known FR-899 test race after 14,470 passes and five skips; K12/corrected tests pass; failed-job rerun started; Mac #43 remains green.
 R1012 (2026-12-10 UTC): owner chose external/offline storage for research libraries and optional downloads; existing whole-library move works; separate safe download folders are proposed, not built; wording pending approval and estimate is 1–2 weeks after probes.
+R1013 (2026-12-10 UTC): owner approved all Optional tools wording and chose the external download setting; UI and native branches started from 8bf98e77, read-only worker design spike; no product changes reviewed or accepted; separate from build 30.

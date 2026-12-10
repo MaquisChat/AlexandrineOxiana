@@ -4313,4 +4313,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 - “The download folder is unavailable. Reconnect the drive or choose another folder.”
 - “Choose a folder on a local drive you can write to.”
 
-Next ruling R1013; next list number FR-900.
+## R1013 — The owner approves the Optional tools wording and chooses the external download location setting (01:57 UTC, 10 December 2026)
+
+(1) The owner approved all wording for the Optional tools screen and chose to build the setting. Preference is one selected download location applied after reopening the app. Existing downloaded files stay where they are. No additional copy is approved.
+(2) UI and native branches `external-download-location-ui` and `external-download-location-native` have started from build 30 retry 8bf98e77. An independent worker design spike is read-only. No product changes have been reviewed or accepted. Existing whole-library external drive movement remains available as described in R1012.
+(3) This work is separate from build 30. CI #438 attempt 2 is still running. Estimate one to two weeks including full review and Mac checks.
+
+Next ruling R1014; next list number FR-900.
