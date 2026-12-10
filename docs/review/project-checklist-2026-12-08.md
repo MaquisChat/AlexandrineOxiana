@@ -63,6 +63,18 @@ You approved every sentence and decision for these on 8 December, so nothing her
 - ⬜ Whole-site archive: 1 to 2 weeks, after one open question about replay. **March.**
 - ⬜ Official platform interfaces (YouTube, Meta, TikTok): 3 to 5 days each, only where you hold the approval.
 
+**Planning note — 9 December 2026, US Central.** This proposal does not change the existing order. The full specification is roughly September 2027 to February 2028 if scope and pace hold. Phase 6 is provisionally 2–4 months. The estimates below start after design approval.
+
+- I recommend running Web alongside Capture. Path A provides private, read-only, one-owner browsing and searching of opted-in captured pages, text, and transcripts, with the Mac as writer and local-only material excluded. Estimate 6–8 calendar weeks.
+
+- Path B adds permitted browser media playback. Estimate 8–12 weeks.
+
+- Path C adds true two-way browser edits and conflict handling. Estimate 3–4 months.
+
+- All paths need upfront decisions about hosting and key handling, data residency, and revocation and deletion.
+
+This proposal is pending your priority choice. The existing dates and order remain in force until then.
+
 ## 5. Later phases (no plan yet: guesses)
 
 - ⬜ Phase 3, annotation and coding (highlights beyond PDF, codebook, coding, memos, REFI-QDA exchange): 4 to 6 weeks.
