@@ -92,13 +92,20 @@ describe("Download location", () => {
 
   it("coalesces outstanding refreshes and ignores a reply after restoring this Mac", async () => {
     const shell = withShell();
+    let initial!: (value: typeof drive) => void;
     let finish!: (value: typeof drive) => void;
-    shell.getDownloadLocation.mockResolvedValueOnce(drive).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    shell.getDownloadLocation
+      .mockImplementationOnce(() => new Promise((resolve) => { initial = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const { user } = await shown();
+    // The catalogue and native location load independently. Start refreshing after the custom location is shown.
+    expect(screen.queryByRole("button", { name: "Use this Mac" })).toBeNull();
+    await act(async () => { initial(drive); });
+    const restore = button("Use this Mac");
     window.dispatchEvent(new Event("focus"));
     document.dispatchEvent(new Event("visibilitychange"));
     expect(shell.getDownloadLocation).toHaveBeenCalledTimes(2);
-    await user.click(button("Use this Mac"));
+    await user.click(restore);
     await act(async () => { finish({ ...drive, available: false }); });
     expect(card("Download location").textContent).toContain(local.folder);
     window.dispatchEvent(new Event("focus"));
