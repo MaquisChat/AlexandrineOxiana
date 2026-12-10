@@ -91,8 +91,8 @@ def open_job_stage(local_root: Path, job_name: str) -> Iterator[JobStage]:
 
 
 @contextmanager
-def _new_stage(job: JobStage) -> Iterator[tuple[Path, int]]:
-    name = "verified-model-" + secrets.token_hex(16)
+def _new_stage(job: JobStage, name: str | None = None) -> Iterator[tuple[Path, int]]:
+    name = name or "verified-model-" + secrets.token_hex(16)
     os.mkdir(name, mode=0o700, dir_fd=job._job)
     with _open_private_dir(name, job._job) as fd:
         try:
@@ -138,14 +138,14 @@ def _copy_pinned(
 
 
 @contextmanager
-def stage_model(
+def _verified_model(
     model: str,
     receipt: ModelReceipt,
     artifacts: ArtifactReader,
     job_stage: JobStage,
     *,
     cancelled: Callable[[], bool] | None = None,
-) -> Iterator[Path]:
+) -> Iterator[tuple[Path, int]]:
     """Yield only a fully verified snapshot; delete it when the consumer leaves.
 
     The receipt supplies the revision and maps pinned basenames to opaque external
@@ -198,4 +198,18 @@ def stage_model(
             raise _unavailable(model) from None
         except ValueError:
             raise _unavailable(model) from None
+        yield stage, stage_fd
+
+
+@contextmanager
+def stage_model(
+    model: str,
+    receipt: ModelReceipt,
+    artifacts: ArtifactReader,
+    job_stage: JobStage,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> Iterator[Path]:
+    """Yield a verified snapshot for the duration of this context."""
+    with _verified_model(model, receipt, artifacts, job_stage, cancelled=cancelled) as (stage, _):
         yield stage
