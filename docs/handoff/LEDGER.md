@@ -4280,4 +4280,11 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) `src/repo/restore-sealed-purposes.test.ts:69` fails because the broad source scan treats the new executable `ao-job-launcher` as an encryption purpose. `src/citation/custom-styles.test.ts:475` (R89) expected a forced native render deadline, but the promise resolved with the bibliography; its cause is still under investigation. Two narrowly scoped agents are investigating in separate worktrees. No release is ready.
 (3) Desktop (macOS) #42 remains successful. Once both failures are proven test-only, the plan is to keep request 30's number, update its note and rerun both workflows, following R550. Build 30 is not testable while CI is red.
 
-Next ruling R1009; next list number FR-900.
+## R1009 — Request 30 is retried with test-only corrections; CI #438 and Mac #43 are queued (01:15 UTC, 10 December 2026)
+
+(1) The retry keeps request number 30 and Apple Silicon. Commit 8bf98e77a39c6ff694cb10d15f2747a9af0b5332 is a non-force fast-forward on `claude/pdf-reader-highlights` from ce775e76, following R550. Only two test files changed in 21df74ad and the JSON note changed in 8bf98e77.
+(2) **Backup guard:** corrected the false positive using exact `BUNDLE_LAYOUT.jobLauncher` match and offset, supporting LF and CRLF. A duplicate same-file probe escaped the first narrowed guard; it was narrowed again, now passes both declaration tests, and the mutant is rejected. Another reviewer checked the correction.
+(3) **Citation timing test:** withhold only the render message while the real deadline runs, allow real retries, and leave the deadline unchanged. The controlled warm response matched the prior GitHub failure. All 33 citation tests passed locally plus three targeted repeats; the coordinator ran 33/33, both declaration guard tests, library typecheck, parsed both workflows, and validated the request target.
+(4) The other ten backup tests hit the existing unsupported cloud-overlay location before and after the change; CI #437 passed those ten unchanged tests. CI #438 is relied on for the full file. Both CI #438 and Mac #43 are queued: [CI #438](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327) · [Desktop (macOS) #43](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744243). The original Mac #42 result applies to ce775e76; no retry result or release is claimed.
+
+Next ruling R1010; next list number FR-900.
