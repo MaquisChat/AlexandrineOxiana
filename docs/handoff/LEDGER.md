@@ -4293,4 +4293,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (2) Mac log results: `one-job:` maximum kill-to-exit 115 ms; parent-killed child gone in 15 ms; worker answered; tiny load 452 ms. `telemetry:` no file or request in 57 seconds; positive control wrote. `held-copy:` no link, zeros read back; 2048 MB in 1075 ms, largest pause 15 ms; lock part 12 ms (2048 MB and 20 files) and 36 ms (500 files). This is informative, not a release gate. The previous Mac #42 evidence applies only to ce775e76.
 (3) CI #438 Linux desktop succeeded; unit job 148812264464 is still at `Run pnpm test`. The owner checks remain gated on both hosted runs being green; no testable claim yet. [CI #438](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327) · [unit job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327/job/148812264464)
 
-Next ruling R1011; next list number FR-900.
+## R1011 — CI #438 attempt 1 fails only on FR-899; a failed-job rerun has started (01:45 UTC, 10 December 2026)
+
+(1) CI #438 attempt 1 (unit job 148812264464) finished red at about 01:43:30 UTC, with 14,470 unit tests passed, five skipped, and one failure. The failure is the known FR-899 `runner.test.ts:1074` timing race, showing `{"by":"settings","code":"switched-off"}` on FR-796. K12 and both corrected tests passed. R1002 established that `settled()` can see either of two `record-complete` writes; the controlled unchanged-baseline probe reproduced the race. No product or test-code change has been made.
+(2) One rerun of failed jobs on the same CI #438 was started at about 01:44 UTC after the API accepted the request. Its result is not known yet. The owner was offered choices for a timing-test-only mend if the rerun fails; no authorization has been given.
+(3) Mac #43 remains green on the same commit and will not be rerun. No release or testable claim. The manual checks stay gated on a green CI rerun. [CI #438 run](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327) · [attempt 1 unit job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744327/job/148812264464) · [Mac #43](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48446744243)
+
+Next ruling R1012; next list number FR-900.
