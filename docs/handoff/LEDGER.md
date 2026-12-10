@@ -4255,4 +4255,10 @@ Report `docs/review/final-review/task-R29-S3-second-look.md` (52 minutes; 31 mut
 (3) **Coordinator checks:** using Node 22.23.5 and pnpm 10.28.0, the exact frozen root installer creates the helper; 73/73 own-process tests pass with actual source Python and fake-speech lifecycle; guarded relocated-service smoke passes; launch-check 66 and portable Mac staging 46 pass.
 (4) **Release preparation:** release merge 2d024c75 is prepared locally from published build 29 at 5e4887d. Compared with checked commit 00d41ea8, its only tree difference is the build-request JSON at 29. Pre-request branch checks are underway; Apple execution and signing await the hosted run. No build request has been made.
 
-Next ruling R1005; next list number FR-900.
+## R1005 — Build request 30 is pushed; CI #437 and Desktop (macOS) #42 are in progress (00:33 UTC, 10 December 2026)
+
+(1) Release merge 2d024c75 was made from published build 29 at 5e4887d. Checked tree 00d41ea8 matches the release except for the build-request JSON at request 29. Both workflows parsed; the pinned frozen install and serial workspace-wide typecheck passed.
+(2) Build request 30 was pushed non-force as ce775e76383e1ac701c55d04bf4f53b5e6524796 to `claude/pdf-reader-highlights` at 6:33 pm Central on 9 December (00:33 UTC, 10 December), Apple Silicon.
+(3) Both workflows started. The Linux tests are underway and the Apple-silicon job is queued. [CI #437](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719248) · [Desktop (macOS) #42](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48440719246)
+
+Next ruling R1006; next list number FR-900.
