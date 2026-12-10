@@ -176,6 +176,7 @@ describe("the resource layout", () => {
     const service = join(src, "service");
     mkdirSync(join(service, "node_modules", "x"), { recursive: true });
     writeFileSync(join(service, "service.mjs"), "//");
+    writeFileSync(join(service, "ao-job-launcher"), thin(ARM64, [[LC_BUILD_VERSION, "15.0"]]), { mode: 0o755 });
     writeFileSync(join(service, "node_modules", "x", "x.node"), "bin");
     const worker = join(src, "ao-worker-aarch64-apple-darwin");
     mkdirSync(join(worker, "_internal", "pkg", ".dylibs"), { recursive: true });
@@ -189,6 +190,9 @@ describe("the resource layout", () => {
     assert.ok(!existsSync(join(stage, "stale")), "an earlier staging is removed");
     assert.equal(statSync(join(stage, "node", "node")).mode & 0o777, 0o755);
     assert.ok(existsSync(join(stage, "library-service", "service.mjs")));
+    const launcher = join(stage, "library-service", "ao-job-launcher");
+    assert.ok(statSync(launcher).mode & 0o100);
+    assert.ok(machOFiles(stage).some((file) => file.path === launcher && file.signable));
     assert.ok(existsSync(join(stage, "library-service", "node_modules", "x", "x.node")));
     assert.ok(statSync(join(stage, "ao-worker", "ao-worker")).mode & 0o100);
     const link = join(stage, "ao-worker", "_internal", "libz.dylib");
