@@ -5,6 +5,7 @@ use super::*;
 fn unsupported_has_no_preference_or_override() {
     let mut locations = Locations::open(PathBuf::from("/unused"));
     assert_eq!(locations.status().unwrap(), None);
+    assert_eq!(locations.worker_descriptor(), None);
     assert_eq!(locations.select(Some("/unused")).unwrap(), None);
     assert_eq!(locations.select(None).unwrap(), None);
 }
@@ -26,12 +27,24 @@ fn persistence_pending_replacement_absence_symlinks_and_reset() {
     let status = locations.select(folder.to_str()).unwrap().unwrap();
     assert_eq!(status["available"], true);
     assert_eq!(status["pending"], true);
+    assert_eq!(locations.worker_descriptor(), None); // selection is pending until restart
     let mut restarted = Locations::open(data.clone());
+    let original_descriptor = restarted.worker_descriptor();
+    let descriptor: Value = serde_json::from_str(original_descriptor.as_ref().unwrap()).unwrap();
+    assert_eq!(descriptor["mode"], "external");
+    assert_eq!(descriptor["version"], 1);
+    assert_eq!(descriptor["folder"], folder.to_str().unwrap());
+    assert_eq!(descriptor["marker"].as_str().unwrap().len(), 64);
+    assert_eq!(descriptor["volume"].as_str().unwrap().len(), 32);
+    for key in ["root", "tools", "models"] {
+        for field in ["inode", "birthSec", "birthNsec"] { assert!(descriptor[key][field].is_string()); }
+    }
     assert_eq!(restarted.status().unwrap().unwrap()["pending"], false);
     let original = tmp.join("original");
     std::fs::rename(&folder, &original).unwrap();
     assert_eq!(restarted.status().unwrap().unwrap()["available"], false);
     assert!(!folder.exists());
+    assert_eq!(Locations::open(data.clone()).worker_descriptor(), original_descriptor);
     std::fs::create_dir(&folder).unwrap();
     assert_eq!(restarted.status().unwrap().unwrap()["available"], false);
     assert!(restarted.select(folder.to_str()).is_err());
@@ -67,9 +80,12 @@ fn persistence_pending_replacement_absence_symlinks_and_reset() {
     std::fs::write(&marker, original_marker).unwrap();
     assert_eq!(restarted.status().unwrap().unwrap()["available"], true);
     assert_eq!(restarted.select(None).unwrap().unwrap()["pending"], true);
+    assert_eq!(restarted.worker_descriptor(), original_descriptor);
+    assert_eq!(Locations::open(data.clone()).worker_descriptor(), None);
     assert_eq!(Locations::open(data.clone()).status().unwrap().unwrap()["custom"], false);
     std::fs::write(data.join(PREFS), b"{broken").unwrap();
     let mut damaged = Locations::open(data);
+    assert_eq!(serde_json::from_str::<Value>(&damaged.worker_descriptor().unwrap()).unwrap(), serde_json::json!({"version":1,"mode":"unavailable"}));
     assert_eq!(
         damaged.status().unwrap().unwrap(),
         serde_json::json!({"folder": "", "available": false, "custom": true, "pending": false})

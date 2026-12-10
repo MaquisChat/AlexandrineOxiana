@@ -19,6 +19,9 @@ impl Locations {
     pub(crate) fn open(_: PathBuf) -> Self {
         Self
     }
+    pub(crate) fn worker_descriptor(&self) -> Option<String> {
+        None
+    }
     pub(crate) fn status(&self) -> Reply {
         Ok(None)
     }

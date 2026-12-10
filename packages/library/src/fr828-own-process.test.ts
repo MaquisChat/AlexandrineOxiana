@@ -408,6 +408,7 @@ describe("FR-828 point 4: the job process launcher", () => {
       AO_SERVICE_TOKEN: "service-token",
       ao_worker_token: "secret-token-lower",
       AO_TOOLS_DIR: "/tools",
+      AO_EXTERNAL_DOWNLOAD_LOCATION: "private-location-descriptor",
       AO_GALLERYDL_LIB: "/gdl",
       HTTPS_PROXY: "http://proxy.invalid:1",
       https_proxy: "http://proxy.invalid:2",
@@ -423,7 +424,7 @@ describe("FR-828 point 4: the job process launcher", () => {
     const p = launcher.start(request(), { tmpDir });
     await p.exited;
     const r = report(p.pid!);
-    for (const k of ["AO_PASSPHRASE", "AO_WORKER_TOKEN", "AO_SERVICE_TOKEN", "ao_worker_token", "AO_TOOLS_DIR", "AO_GALLERYDL_LIB", "HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE"]) {
+    for (const k of ["AO_PASSPHRASE", "AO_WORKER_TOKEN", "AO_SERVICE_TOKEN", "ao_worker_token", "AO_TOOLS_DIR", "AO_EXTERNAL_DOWNLOAD_LOCATION", "AO_GALLERYDL_LIB", "HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE"]) {
       expect(r.env[k], k).toBeUndefined();
     }
     expect(Object.values(r.env).some((v) => v.includes("secret"))).toBe(false);
