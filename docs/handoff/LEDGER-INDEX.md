@@ -932,3 +932,4 @@ R1006 (2026-12-10 UTC): two Build 30 checks rehearsed with synthetic audio in Ch
 R1007 (2026-12-10 UTC): Desktop (macOS) #42 succeeded with all three jobs green and artifacts available; CI #437 desktop passed but its main unit step is still in progress; owner checks remain gated on both runs.
 R1008 (2026-12-10 UTC): CI #437 unit job is red with two failures (helper misread as encryption purpose; citation test render-deadline assertion); all K12 variants passed; Mac #42 remains green; investigate test-only causes before rerunning request 30.
 R1009 (2026-12-10 UTC): build request 30 retried as 8bf98e77a39c6ff694cb10d15f2747a9af0b5332 with two test-only corrections; CI #438 and Mac #43 are queued; original Mac #42 results apply only to ce775e76; no retry result yet.
+R1010 (2026-12-10 UTC): Mac Desktop #43 succeeded on retry 8bf98e77 with artifacts; CI #438 desktop passed but unit job is still running; owner checks remain gated on both runs.
