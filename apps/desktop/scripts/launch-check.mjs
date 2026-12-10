@@ -316,6 +316,8 @@ export const EXPECTED_IPC = {
   "app.version": "denied",
   "event.emit": "denied",
   "watch.pick": "allowed",
+  "downloads.get": "allowed",
+  "downloads.set": "allowed",
   // The sign-in window's six (Task F16; F19): granted to the main window, not probed (below).
   "library.open": "allowed",
   "library.take": "allowed",
@@ -334,6 +336,8 @@ export const EXPECTED_IPC = {
  */
 export const NOT_PROBED_IPC = {
   "watch.pick": "allow-pick-watch-folder",
+  "downloads.get": "allow-get-download-location",
+  "downloads.set": "allow-set-download-location",
   "library.open": "allow-open-library-window",
   "library.take": "allow-library-window-take-pdf",
   "library.close": "allow-close-library-window",
@@ -358,6 +362,8 @@ export const EXPECTED_LIBRARY_WINDOW_IPC = Object.fromEntries(
     "library.stay",
     "browser.open",
     "watch.pick",
+    "downloads.get",
+    "downloads.set",
     "event.listen",
     "event.unlisten",
     "event.emit",
@@ -432,6 +438,8 @@ export const MAIN_WINDOW_PERMISSIONS = [
   "core:event:allow-unlisten",
   "dialog:allow-open",
   "allow-pick-watch-folder",
+  "allow-get-download-location",
+  "allow-set-download-location",
   "allow-open-library-window",
   "allow-library-window-take-pdf",
   "allow-close-library-window",
