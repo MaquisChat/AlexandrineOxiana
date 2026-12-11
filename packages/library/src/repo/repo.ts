@@ -1,10 +1,11 @@
 /** `openRepo` and the `Repo` facade: one per open library. */
-import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND, SCHEDULED_CHECK_FAILED_WARNING } from "@ao/shared";
+import { DESTRUCTION_OLD_COPIES_PENDING_WARNING as DESTRUCTION_OLD_COPIES_PENDING_WARNING_KIND, SCHEDULED_CHECK_FAILED_WARNING, WEB_PAGE_BASIS_BORROWED_WARNING } from "@ao/shared";
 import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, likelyPairs, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import type { Annotation, Asset, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
+import { legalBasisFor } from "../capture/legal-basis.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
 import type { Library } from "../library.js";
@@ -1367,7 +1368,7 @@ export async function projectWarnings(repo: Repo, projectId: string): Promise<st
   const st = core.state(projectId);
   const locks = repo.lockAsksOf(projectId);
   const available = () => repo.isUnlocked(projectId) && !repo.lockPending(projectId) && repo.lockAsksOf(projectId) === locks;
-  const mayReadSchedules = available();
+  const mayReadPrivate = available();
   const out = (await deletedRecordsWarning(core, st)) ? [DELETED_RECORDS_WARNING] : [];
   if (await recoveryCodeUnshown(core, st)) out.push(RECOVERY_CODE_UNSHOWN_WARNING);
   // Actions not undone whose audit event, or permissions, could not be written (Task 50).
@@ -1394,11 +1395,18 @@ export async function projectWarnings(repo: Repo, projectId: string): Promise<st
   } catch {
     // an unreadable manifest is handled (and rebuilt) by the backups module
   }
-  if (mayReadSchedules && available()) {
-    // The list itself explains an unreadable or newer file. Locking ends even a read that finished after an unlock.
-    const checks = await listSchedules(repo, projectId).catch(() => []);
-    if (available() && checks.some((c) => !c.paused && (c.lastOutcome?.kind === "failed" || c.lastOutcome?.kind === "refused"))) {
+  if (mayReadPrivate && available()) {
+    // Locking ends both reads, even if the project has already been unlocked again.
+    const [checks, policy] = await Promise.all([
+      listSchedules(repo, projectId).catch(() => []),
+      st.recoveryPending || core.library.readOnlyReason === "offline" ? null : projectPolicy(repo, projectId),
+    ]);
+    if (!available()) return out;
+    if (checks.some((c) => !c.paused && (c.lastOutcome?.kind === "failed" || c.lastOutcome?.kind === "refused"))) {
       out.push(SCHEDULED_CHECK_FAILED_WARNING);
+    }
+    if (policy?.captureMethods.includes("browser_capture") && legalBasisFor(policy, "web-page").category === "social-media-borrowed") {
+      out.push(WEB_PAGE_BASIS_BORROWED_WARNING);
     }
   }
   return out;
