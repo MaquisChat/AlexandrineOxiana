@@ -18,6 +18,7 @@
  * the screen's reason on a locked project or a read-only library. On a locked project the section is not shown and nothing
  * is read for it (R686: a box drawn without its value could show a wrong one); unlocked, it appears and reads as usual.
  */
+import { nonBlank } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
@@ -63,6 +64,8 @@ import {
   CAPTURE_METHODS,
   WEB_CAPTURE_METHODS,
   WEB_LEGAL_CATEGORY,
+  PAGE_LEGAL_CATEGORY,
+  pageBasisBorrowed,
   captureNeeds,
   removeIn,
   type CaptureMethod,
@@ -816,7 +819,7 @@ function ControlCard({ title, controls, children, violations }: { title: string;
  * The project's capture methods (D11): every method the rules know, in plain words, written to
  * `captureMethods` through the same governed change as the other controls. Next to the methods that
  * capture from the web it says what else a capture needs before it will run (R41), and offers the
- * default legal basis those captures use when none is given with them.
+ * default legal bases those captures use when none is given with them.
  */
 function CaptureMethods({
   cfg,
@@ -841,8 +844,6 @@ function CaptureMethods({
   const id = useId();
   const on = new Set(cfg?.captureMethods ?? []);
   const needs = cfg ? captureNeeds(cfg, protocolToday(projectZone)) : [];
-  const basisPath = `consent.defaultLegalBasis.${WEB_LEGAL_CATEGORY}`;
-  const basis = cfg?.consent.defaultLegalBasis?.[WEB_LEGAL_CATEGORY] ?? "";
   const toggle = (m: CaptureMethod, checked: boolean) => {
     if (!cfg) return;
     const next = CAPTURE_METHODS.filter((x) => (x === m ? checked : on.has(x)));
@@ -874,24 +875,33 @@ function CaptureMethods({
             <p>Nothing else under these rules.</p>
           )}
         </div>
-        <CommitInput
-          reset={cancelled}
-          label="Default legal basis for captures from the web (recorded with each capture that gives none)"
-          hint="For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason."
-          disabled={disabled}
-          value={basis}
-          onCommit={(v) =>
-            v
-              ? onChange(
-                  basisPath,
-                  v,
-                  <>
-                    Setting the default legal basis for captures from the web to “<UserText>{v}</UserText>”
-                  </>,
-                )
-              : onClearDefault(basisPath)
-          }
-        />
+        {[WEB_LEGAL_CATEGORY, PAGE_LEGAL_CATEGORY].map((category) => {
+          const path = `consent.defaultLegalBasis.${category}`;
+          const page = category === PAGE_LEGAL_CATEGORY;
+          return (
+            <CommitInput
+              key={category}
+              reset={cancelled}
+              label={page
+                ? "Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)"
+                : "Default legal basis for social-media captures (recorded with each capture that gives none)"}
+              hint="For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason."
+              disabled={disabled}
+              value={cfg?.consent.defaultLegalBasis?.[category] ?? ""}
+              onCommit={(v) => {
+                if (!nonBlank(v)) return onClearDefault(path);
+                onChange(path, v, page
+                  ? <>Setting the default legal basis for web pages to “<UserText>{v}</UserText>”</>
+                  : <>Setting the default legal basis for social-media captures to “<UserText>{v}</UserText>”</>);
+              }}
+            />
+          );
+        })}
+        {cfg && pageBasisBorrowed(cfg) && (
+          <p role="alert" className="ao-warning">
+            Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.
+          </p>
+        )}
       </fieldset>
       <fieldset className="ao-fieldset" aria-describedby={whyId}>
         <legend>How sources may come in from files and other programs</legend>

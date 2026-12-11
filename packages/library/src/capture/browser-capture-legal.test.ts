@@ -4,7 +4,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
-import { OPEN_GOV, addSource, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
+import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
+import { seams } from "../repo/testing.js";
 import { setProjectTimeZone } from "../repo/repo.js";
 import type { LinkCapture } from "./link-capture.js";
 import { captureBrowserPage } from "./browser-capture.js";
@@ -14,10 +16,112 @@ beforeEach(async () => {
   kit = await makeKit("ao-browser-legal-");
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
+  delete seams.failAuditAppendFor;
   await kit.close();
 });
 
 const GOV = OPEN_GOV.replace("downloader]", "downloader, browser_capture]");
+const PAGE = "https://example.org/privatepage";
+const POST = "https://www.instagram.com/p/AbCdEf12345/";
+const screenshotPng = tinyPng().toString("base64");
+const NOTE = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
+const rules = (defaults: Record<string, string>) => GOV
+  .replace("containsIdentifiable: false", "containsIdentifiable: true")
+  .replace("requireLegalBasis: false", "requireLegalBasis: true\n  defaultLegalBasis: " + JSON.stringify(defaults));
+const social = { "social-media": "secretPost" };
+const both = { ...social, "web-page": "secretPage" };
+
+describe("the basis of a new browser source", () => {
+  it.each([
+    { url: PAGE, defaults: both, given: "\u200b", basis: "secretPage", category: "web-page" },
+    { url: PAGE, defaults: social, given: " ", basis: "secretPost", category: "social-media-borrowed" },
+    { url: PAGE, defaults: { ...social, "web-page": "\u200b" }, given: "\u0300", basis: "secretPost", category: "social-media-borrowed" },
+    { url: PAGE, defaults: social, given: " secretGiven ", basis: "secretGiven", category: "given" },
+    { url: POST, defaults: both, given: "", basis: "secretPost", category: "social-media" },
+    { url: POST, defaults: both, given: " secretGiven ", basis: "secretGiven", category: "given" },
+  ])("$url, $defaults, $given → $category, one governed change and no basis in its audit", async ({ url, defaults, given, basis, category }) => {
+    const p = await makeProject(kit, rules(defaults), true);
+    const before = await kit.repo.getGovernance(p.id);
+    const count = (await auditEvents(kit, p)).length;
+    // Neither the extracted platform nor injected audit details can choose the category.
+    const input = { url, screenshotPng, legalBasis: given, extracted: { platform: url === PAGE ? "instagram" : "other", caption: "secretTitle" }, legalCategory: "secretFake" };
+    const create = kit.repo.createSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "createSource").mockImplementation((id, draft, files, opts) => {
+      const forged = { ...opts, auditDetails: { txn: "secretFake", legalCategory: "secretFake" }, legalCategory: "given" };
+      return create(id, draft, files, forged);
+    });
+    const r = await captureBrowserPage(kit.repo, p.id, input);
+    expect(r).toEqual({ sourceId: expect.any(String), status: "created", ...(category === "social-media-borrowed" ? { legalNote: NOTE } : {}) });
+    const sf = await kit.repo.getSource(p.id, r.sourceId);
+    expect(sf.source.type).toBe(url === PAGE ? "webpage" : "social-post");
+    expect(sf.source.provenance.legal).toEqual({ status: "unknown", basis });
+    expect(sf.source.provenance.identifiable).toBe(true);
+    expect(await kit.repo.getGovernance(p.id)).toEqual(before);
+    const events = (await auditEvents(kit, p)).slice(count);
+    expect(JSON.stringify(events)).not.toMatch(/secret|privatepage|AbCdEf12345/);
+    const created = events.filter((e) => e.details?.op === "source.create");
+    expect(created.map((e) => e.action)).toEqual(["capture", "store"]);
+    expect(created.map((e) => e.details?.legalCategory)).toEqual([category, category]);
+    expect(created[0]!.details?.txn).toEqual(expect.any(String));
+    expect(created[1]!.details?.txn).toBe(created[0]!.details?.txn);
+  });
+
+  it.each([PAGE, POST])("no usable default for %s: one audited denial, no source", async (url) => {
+    const p = await makeProject(kit, rules(url === PAGE ? {} : { "web-page": "secretPage" }), true);
+    const count = (await auditEvents(kit, p)).length;
+    await expect(captureBrowserPage(kit.repo, p.id, { url, screenshotPng })).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+    const events = (await auditEvents(kit, p)).slice(count);
+    expect(events).toMatchObject([{ action: "store", decision: { result: "deny" }, details: { op: "source.create", legalCategory: "none" } }]);
+    expect(JSON.stringify(events)).not.toMatch(/secret|privatepage|AbCdEf12345/);
+  });
+
+  it("reads the default in force at store, even if it changed while the page was being prepared", async () => {
+    const p = await makeProject(kit, rules(social), true);
+    const { sha256 } = await kit.repo.getGovernance(p.id);
+    const create = kit.repo.createSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "createSource").mockImplementationOnce(async (...args) => {
+      await kit.repo.setGovernance(p.id, rules(both), { baseSha256: sha256, reason: "Set a page default" });
+      return create(...args);
+    });
+    const r = await captureBrowserPage(kit.repo, p.id, { url: PAGE, screenshotPng });
+    expect(r).not.toHaveProperty("legalNote");
+    expect((await kit.repo.getSource(p.id, r.sourceId)).source.provenance.legal.basis).toBe("secretPage");
+  });
+
+  it("a lock and unlock before the store still stop this capture", async () => {
+    const p = await makeProject(kit, rules(social), true);
+    const create = kit.repo.createSource.bind(kit.repo);
+    vi.spyOn(kit.repo, "createSource").mockImplementationOnce(async (...args) => {
+      await kit.repo.lockProject(p.id);
+      await kit.repo.unlockProject(p.id, PASS);
+      return create(...args);
+    });
+    await expect(captureBrowserPage(kit.repo, p.id, { url: PAGE, screenshotPng })).rejects.toBeInstanceOf(ProjectLockedError);
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("an audit append failure rolls the borrowed capture back", async () => {
+    const p = await makeProject(kit, rules(social), true);
+    const before = await auditEvents(kit, p);
+    seams.failAuditAppendFor = p.id;
+    await expect(captureBrowserPage(kit.repo, p.id, { url: PAGE, screenshotPng })).rejects.toThrow("simulated audit append failure");
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+    expect(await auditEvents(kit, p)).toEqual(before);
+  });
+
+  it("a merged post keeps its own provenance and the downloader never receives a page default", async () => {
+    const p = await makeProject(kit, rules(both), true);
+    const post = await addSource(kit, p, { type: "social-post", title: "Post", identifiable: true });
+    const captureUrl = vi.fn(async () => ({ status: "duplicate", sourceId: post.source.id }));
+    const r = await captureBrowserPage(kit.repo, p.id, { url: POST, screenshotPng }, { linkCapture: { captureUrl } as unknown as LinkCapture });
+    expect(captureUrl).toHaveBeenCalledWith(p.id, POST, { transcribe: "project-default" });
+    expect(r.status).toBe("merged");
+    expect(r).not.toHaveProperty("legalNote");
+    expect((await kit.repo.getSource(p.id, r.sourceId)).source.provenance).toEqual(post.source.provenance);
+  });
+});
 
 describe("browser capture: a blank legal basis is none (R415 d)", () => {
   it("a zero-width-space basis in the request is not stored", async () => {

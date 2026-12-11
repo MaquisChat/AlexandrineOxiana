@@ -26,7 +26,8 @@ import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, nonBlank, recheck
 import { extractHtmlString } from "../extract/html.js";
 import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
-import { addCapturedOriginal, projectDataKey, projectPolicy, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
+import { addCapturedOriginal, projectDataKey, repoClock, repoLibrary, updateSourceRechecked, type Repo } from "../repo/repo.js";
+import { browserCaptureDefaults } from "../repo/sources.js";
 import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import { PAGE_TEXT_KIND, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
@@ -68,6 +69,8 @@ export interface BrowserCaptureInput {
 
 export interface BrowserCaptureResult {
   sourceId: string;
+  /** Only when this new page borrowed the social-media basis. */
+  legalNote?: string;
   /** Why the page's HTML was not stored (its screenshot was), if so. */
   htmlNote?: string;
   /** "created": a browser-captured source; "merged": added to the source the downloader made. */
@@ -75,6 +78,8 @@ export interface BrowserCaptureResult {
   /** The downloader's outcome, when `alsoDownload` was asked for. */
   download?: CaptureOutcome;
 }
+
+const BORROWED_NOTE = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const text = (v: unknown, max: number = BROWSER_CAPTURE_LIMITS.fieldChars): string | undefined =>
@@ -195,6 +200,22 @@ export async function captureBrowserPage(
   opts: { linkCapture?: LinkCapture } = {},
 ): Promise<BrowserCaptureResult> {
   const v = validate(input);
+  const stop = repo.lockStopOf(projectId);
+  stop.throwIfAborted();
+  const result = await storeBrowserPage(repo, projectId, v, nonBlank(input.legalBasis)?.slice(0, 2000), opts.linkCapture, stop);
+  // A lock, even followed by an unlock during cleanup, ends this request's access to the result.
+  stop.throwIfAborted();
+  return result;
+}
+
+async function storeBrowserPage(
+  repo: Repo,
+  projectId: string,
+  v: ReturnType<typeof validate>,
+  legalBasis: string | undefined,
+  linkCapture: LinkCapture | undefined,
+  stop: AbortSignal,
+): Promise<BrowserCaptureResult> {
   const { url, png, ex } = v;
   let html: string | undefined;
   let htmlNote: string | undefined;
@@ -210,6 +231,7 @@ export async function captureBrowserPage(
   // FR-821 (R30, R50): in an encrypted project the page's files wait in the work folder sealed with the project's key, in
   // its one file format, as link capture's do; the store takes them as already sealed. A locked project throws
   // ProjectLockedError here, before anything is written.
+  stop.throwIfAborted();
   const key = projectDataKey(repo, projectId);
   const root = repoLibrary(repo).root;
   const name = `capture-${randomUUID()}`;
@@ -244,20 +266,24 @@ export async function captureBrowserPage(
     const evidence = pageEvidence(ex, at);
 
     let download: CaptureOutcome | undefined;
-    if (opts.linkCapture) {
-      download = await opts.linkCapture.captureUrl(projectId, url.href, { transcribe: "project-default", ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}) });
+    if (linkCapture) {
+      stop.throwIfAborted();
+      download = await linkCapture.captureUrl(projectId, url.href, { transcribe: "project-default", ...(legalBasis ? { legalBasis } : {}) });
+      stop.throwIfAborted();
       if (download.sourceId && download.status !== "failed") {
         const sourceId = download.sourceId;
         for (const f of files) {
           await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at)}`, ...(key ? { fromEncrypted: true } : {}) }, "browser_capture", {
             platform: classifyUrl(url.href).platform,
           });
+          stop.throwIfAborted();
         }
         if (evidence.length) {
           await updateSourceRechecked(repo, projectId, sourceId, {}, {
             fieldEvidence: (cur) => [...cur.fieldEvidence, ...evidence],
             verification: (next) => recheckSourceFile(next, {}).verification,
           });
+          stop.throwIfAborted();
         }
         if (html) startCaptureText(repo, projectId, sourceId, html, key !== null);
         return { sourceId, status: "merged", download, ...(htmlNote ? { htmlNote } : {}) };
@@ -266,10 +292,6 @@ export async function captureBrowserPage(
 
     // A source of its own, captured in the browser.
     const c = classifyUrl(url.href);
-    const policy = await projectPolicy(repo, projectId);
-    const identifiable = policy?.identifiability.containsIdentifiable ?? true;
-    // A blank basis (invisible characters only) is none: core's one `blank()` (R391 c, R415 d).
-    const legalBasis = nonBlank(input.legalBasis)?.slice(0, 2000) ?? nonBlank(policy?.consent.defaultLegalBasis?.["social-media"]);
     const social = c.platform !== "other";
     // Stage 2, Task 3 (R862): a web page's own declared details, only here, where its source is created (a merge above
     // changes none of the existing source's fields). A social post keeps what the extension read.
@@ -302,18 +324,21 @@ export async function captureBrowserPage(
       tool: { name: "ao-browser-extension", version: "1" },
       fileHashes: {},
       legal: { status: "unknown", ...(legalBasis ? { basis: legalBasis } : {}) },
-      identifiable,
+      identifiable: true, // resolved with the basis from the effective rules in the store's turn
       access: "signed-in-session",
     };
+    const browser: { stop: AbortSignal; borrowed?: boolean } = { stop };
     const sf: SourceFile = await repo.createSource(
       projectId,
       draft,
       files.map((f) => ({ path: f.path, role: "original" as const, handling: "copy" as const, kind: f.kind, ext: f.ext, mime: f.mime, ...(key ? { encrypted: true } : {}) })),
-      { provenance, fieldEvidence: declared ? [...evidence, ...declared.evidence] : evidence },
+      { provenance, fieldEvidence: declared ? [...evidence, ...declared.evidence] : evidence, [browserCaptureDefaults]: browser },
     );
+    stop.throwIfAborted();
     await repo.recheckSource(projectId, sf.source.id);
+    stop.throwIfAborted();
     if (html) startCaptureText(repo, projectId, sf.source.id, html, key !== null, sf);
-    return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}) };
+    return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}), ...(browser.borrowed ? { legalNote: BORROWED_NOTE } : {}) };
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     activeTemp.delete(name);
