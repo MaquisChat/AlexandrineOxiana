@@ -1,12 +1,87 @@
 """Descriptor-bound storage checks. Linux tests supply the two Darwin-only identity fields."""
+import ctypes
+import errno
 import hashlib
 import io
 import os
+import struct
+import sys
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from ao_worker import download_storage as storage
+
+
+def test_darwin_creation_identity_does_not_depend_on_python_birthtime_ns(monkeypatch):
+    inode, seconds, nanos = (1 << 63) + 7, 1_800_000_000, 123_456_789
+    attributes = struct.pack("=HHIIIII", 5, 0, 0x02000200, 0, 0, 0, 0)
+    payload = struct.pack("=IqqQ", 28, seconds, nanos, inode)
+
+    def fill(attrs, result, size):
+        assert attrs == attributes and size == len(payload)
+        result.raw = payload
+        return 0
+
+    def descriptor(fd, attrs, result, size, flags):
+        assert (fd, flags) == (12, 0)
+        return fill(attrs, result, size)
+
+    def entry(fd, name, attrs, result, size, flags):
+        assert (fd, name, flags) == (13, b"captured", 1)
+        return fill(attrs, result, size)
+
+    monkeypatch.setattr(storage, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(storage.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(
+        fgetattrlist=descriptor, getattrlistat=entry,
+    ))
+    monkeypatch.setattr(storage, "os", SimpleNamespace(
+        fstat=lambda fd: SimpleNamespace(st_ino=inode, st_birthtime=float(seconds)),
+        fsencode=os.fsencode, strerror=os.strerror,
+    ))
+    expected = storage.DirectoryIdentity(inode, seconds, nanos)
+    storage._check_identity(12, expected)
+    with pytest.raises(OSError) as mismatch:
+        storage._check_identity(12, replace(expected, birth_nsec=nanos + 1))
+    assert mismatch.value.errno == errno.ESTALE
+    assert storage._entry_identity(13, "captured") == expected
+    assert storage._removal_identity(expected) == f"{inode}:{seconds}{nanos:09d}".encode("ascii")
+
+    def fail(*args):
+        ctypes.set_errno(path_error)
+        return -1
+
+    monkeypatch.setattr(storage.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(getattrlistat=fail))
+    path_error = errno.ENOENT
+    assert storage._entry_identity(13, "captured") is None
+    path_error = errno.EACCES
+    with pytest.raises(PermissionError):
+        storage._entry_identity(13, "captured")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS filesystem attributes")
+def test_darwin_actual_creation_identity_and_removal(tmp_path):
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        (tmp_path / "regular").write_bytes(DATA)
+        (tmp_path / "link").symlink_to("regular")
+        with (tmp_path / "regular").open("rb") as file:
+            info = os.fstat(file.fileno())
+            assert not hasattr(info, "st_birthtime_ns")
+            expected = storage._descriptor_identity(file.fileno())
+            assert expected.inode == info.st_ino
+            assert expected.birth_sec == int(info.st_birthtime)
+            assert storage._entry_identity(parent, "regular") == expected
+            assert storage._entry_identity(parent, "link").inode == (tmp_path / "link").lstat().st_ino
+        assert storage._descriptor_identity(parent).inode == tmp_path.stat().st_ino
+        with storage._directory(os.dup(parent), "ab" * 32, "tools") as directory:
+            generation = put(directory)
+            with directory.removing(generation) as captured:
+                assert captured.read() == DATA
+            assert not (tmp_path / generation).exists()
+    finally:
+        os.close(parent)
 
 
 @pytest.fixture

@@ -83,10 +83,49 @@ def _birth_ns(info: os.stat_result) -> int:
         raise OSError(errno.ENOTSUP, "missing directory creation timestamp") from None
 
 
-def _check_identity(fd: int, expected: DirectoryIdentity) -> None:
-    info = os.fstat(fd)
+def _darwin_identity(fd: int, name: str | None = None) -> DirectoryIdentity:
+    # Darwin's CPython stat_result exposes creation time only as a float. The
+    # 64-bit Darwin attribute buffer packs each field at four-byte alignment.
+    attr_cmn_crtime = 0x00000200
+    attr_cmn_fileid = 0x02000000
+    attrs = struct.pack("=HHIIIII", 5, 0, attr_cmn_crtime | attr_cmn_fileid, 0, 0, 0, 0)
+    layout = struct.Struct("=IqqQ")  # length, timespec seconds/nanoseconds, unsigned file ID
+    result = ctypes.create_string_buffer(layout.size)
+    libc = ctypes.CDLL(None, use_errno=True)
+    arguments = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    if name is None:
+        getter = libc.fgetattrlist
+        getter.argtypes = (ctypes.c_int, *arguments)
+        getter.restype = ctypes.c_int
+        status = getter(fd, attrs, result, layout.size, 0)
+    else:
+        fsopt_nofollow = 0x00000001
+        getter = libc.getattrlistat
+        getter.argtypes = (ctypes.c_int, ctypes.c_char_p, *arguments)
+        getter.restype = ctypes.c_int
+        status = getter(fd, os.fsencode(name), attrs, result, layout.size, fsopt_nofollow)
+    if status == -1:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    length, sec, nsec, inode = layout.unpack(result.raw)
+    if length != layout.size or inode == 0 or not 0 <= nsec < 1_000_000_000:
+        raise OSError(errno.ENOTSUP, "invalid creation identity")
+    return DirectoryIdentity(inode, sec, nsec)
+
+
+def _stat_identity(info: os.stat_result) -> DirectoryIdentity:
     sec, nsec = divmod(_birth_ns(info), 1_000_000_000)
-    if DirectoryIdentity(info.st_ino, sec, nsec) != expected:
+    return DirectoryIdentity(info.st_ino, sec, nsec)
+
+
+def _descriptor_identity(fd: int) -> DirectoryIdentity:
+    if sys.platform == "darwin":
+        return _darwin_identity(fd)
+    return _stat_identity(os.fstat(fd))
+
+
+def _check_identity(fd: int, expected: DirectoryIdentity) -> None:
+    if _descriptor_identity(fd) != expected:
         raise OSError(errno.ESTALE, "selected download directory has changed")
 
 
@@ -163,11 +202,22 @@ def _entry(parent: int, name: str) -> os.stat_result | None:
         return None
 
 
-def _removal_identity(info: os.stat_result) -> bytes:
-    return f"{info.st_ino}:{_birth_ns(info)}".encode("ascii")
+def _entry_identity(parent: int, name: str) -> DirectoryIdentity | None:
+    if sys.platform == "darwin":
+        try:
+            return _darwin_identity(parent, name)
+        except FileNotFoundError:
+            return None
+    info = _entry(parent, name)
+    return _stat_identity(info) if info is not None else None
 
 
-def _removal_journal(quarantine: int, source: os.stat_result | None, device: int) -> bytes | None:
+def _removal_identity(identity: DirectoryIdentity) -> bytes:
+    birth_ns = identity.birth_sec * 1_000_000_000 + identity.birth_nsec
+    return f"{identity.inode}:{birth_ns}".encode("ascii")
+
+
+def _removal_journal(quarantine: int, source: DirectoryIdentity | None, device: int) -> bytes | None:
     """Publish the expected inode and birth time durably before moving any generation."""
     try:
         with _regular_file(quarantine, "identity", device) as marker:
@@ -282,14 +332,14 @@ class ArtifactDirectory:
         parent = self._descriptor()
         device = os.fstat(parent).st_dev
         slot = ".ao-remove-" + name.removeprefix(".ao-artifact-")
-        original = _entry(parent, name)
+        original = _entry_identity(parent, name)
         if _entry(parent, slot) is None:
             if original is None:
                 yield None
                 os.fsync(parent)
                 return
             with self.open_file(name) as existing:
-                original = os.fstat(existing.fileno())
+                original = _descriptor_identity(existing.fileno())
             os.mkdir(slot, 0o700, dir_fd=parent)
             os.fsync(parent)
 
@@ -310,14 +360,16 @@ class ArtifactDirectory:
             os.fsync(quarantine)
             os.fsync(parent)
 
-            claimed = os.stat("captured", dir_fd=quarantine, follow_symlinks=False)
+            claimed = _entry_identity(quarantine, "captured")
+            if claimed is None:
+                raise FileNotFoundError(errno.ENOENT, "captured generation is missing")
             matched = _removal_identity(claimed) == expected
             try:
                 if not matched:
                     raise OSError(errno.ESTALE, "artifact generation has changed")
                 with _regular_file(quarantine, "captured", device) as source:
                     snapshot = os.fstat(source.fileno())
-                    if _removal_identity(snapshot) != expected:
+                    if _removal_identity(_descriptor_identity(source.fileno())) != expected:
                         raise OSError(errno.ESTALE, "artifact generation has changed")
                     try:
                         yield source
