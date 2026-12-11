@@ -11,6 +11,9 @@ twice:
    `$AO_TOOLS_DIR/bin`, which is put first on PATH (what the tools manager will do), and the
    `tiny` speech model is in `$AO_MODELS_DIR`. Video proxy, OCR and transcription must work.
 
+On macOS a separate catalogue check uses the shell's external-folder descriptor format and
+identities read with Darwin's native APIs. It requires no installed model or download.
+
 Outputs are checked independently of what the worker reports about them: image proxies are
 decoded with Pillow (format, size, not blank), the video proxy is probed and fully decoded with
 the supplied ffprobe/ffmpeg, the transcript must contain words of the clip with valid timings.
@@ -1167,6 +1170,59 @@ def clean_env(root: Path, path: str, models: Path, tools: Path, proxy: str) -> d
     return env
 
 
+def run_darwin_external_catalogue(res: Results, exe: Path) -> None:
+    """Check the packaged worker against native identities, independent of its Python stat support."""
+    with tempfile.TemporaryDirectory(prefix="ao-worker-smoke-external-") as tmp:
+        root = Path(tmp).resolve()
+        folder = root / "downloads"
+        settings = root / "settings"
+        for directory in (settings, folder / "tools", folder / "models"):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        marker = os.urandom(32).hex()
+        (folder / ".ao-download-location").write_text(marker, encoding="ascii")
+        oracle = root / "directory-identity"
+        # The Mac build already uses Xcode. This program uses the host headers, not the bundle's implementation.
+        subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "clang", str(HERE / "darwin_directory_identity.c"),
+                        "-o", str(oracle)], check=True, capture_output=True, timeout=20)
+
+        descriptor = {"version": 1, "mode": "external", "folder": str(folder), "marker": marker}
+        for role, path in (("root", folder), ("tools", folder / "tools"), ("models", folder / "models")):
+            inode, sec, nsec, volume = subprocess.check_output([oracle, path], text=True, timeout=5).split()
+            if role == "root":
+                descriptor["volume"] = volume
+            if volume != descriptor["volume"] or volume == "0" * 32:
+                raise RuntimeError("external catalogue fixture did not get one native volume UUID")
+            descriptor[role] = {"inode": inode, "birthSec": sec, "birthNsec": nsec}
+
+        sentinel = Sentinel()
+        worker = None
+        try:
+            env = clean_env(root, "/usr/bin:/bin:/usr/sbin:/sbin", root / "private-models", root / "private-tools", sentinel.url)
+            env.update(AO_CONFIG_DIR=str(settings), AO_EXTERNAL_DOWNLOAD_LOCATION=json.dumps(descriptor))
+            worker = Worker(exe, env, cwd=root)
+
+            def check_catalogue(name: str, available: bool) -> None:
+                status, catalogue = worker.request("GET", "/tools")
+                tools = catalogue.get("tools", []) if isinstance(catalogue, dict) else []
+                tiny = next((tool for tool in tools if tool.get("id") == "speech-tiny"), {})
+                state = {"http": status, "available": tiny.get("available"), "installed": tiny.get("installed")}
+                res.check(name, status == 200 and state["available"] is available and state["installed"] is False, state)
+
+            check_catalogue("external catalogue offers an uninstalled speech model for the native folder", True)
+            folder.rename(root / "detached-downloads")
+            check_catalogue("external catalogue detects the missing folder without falling back to private storage", False)
+        finally:
+            try:
+                if worker is not None:
+                    worker.kill()
+                check_telemetry_files(res, "external catalogue", root / "home", root / "tmp")
+                net = sentinel.unexpected()
+                res.info.setdefault("telemetry", {}).setdefault("unexpected", []).extend(net)
+                res.check("external catalogue: no network request during the worker's life", not net, net or None)
+            finally:
+                sentinel.close()
+
+
 def sigterm_check(res: Results, w: Worker, label: str, job_id: str | None) -> None:
     if job_id:
         w.wait(job_id, 60, until=("running", "done", "failed", "cancelled"))
@@ -1437,6 +1493,8 @@ def main() -> int:
     res.check("the downloads trust the app's own certificate authorities, with the machine's default paths absent (R476)",
               bool(tls) and "tls" not in (sc.get("failed") or {}), tls or (sc.get("failed") or {}).get("tls") or "no tls item in the self-check")
     res.info["selfCheck"] = sc.get("versions")
+    if sys.platform == "darwin":
+        run_darwin_external_catalogue(res, exe)
     r = subprocess.run([str(exe), "-m", "gallery_dl", "--version"], capture_output=True, text=True, env={"PATH": os.devnull}, timeout=60)
     res.check("gallery-dl is not inside the bundle (GPL-2.0-only; a first-use download)", r.returncode != 0, r.stdout.strip() or r.stderr[-300:])
     name = "a downloaded gallery-dl runs with the bundle's Python (`ao-worker -m gallery_dl`, AO_GALLERYDL_LIB)"
