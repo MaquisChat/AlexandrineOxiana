@@ -23,6 +23,7 @@ import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { WEB_PAGE_BASIS_CAPTURE_NOTE } from "@ao/shared";
 import { extractHtmlString } from "../extract/html.js";
 import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
@@ -78,8 +79,6 @@ export interface BrowserCaptureResult {
   /** The downloader's outcome, when `alsoDownload` was asked for. */
   download?: CaptureOutcome;
 }
-
-const BORROWED_NOTE = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const text = (v: unknown, max: number = BROWSER_CAPTURE_LIMITS.fieldChars): string | undefined =>
@@ -348,7 +347,7 @@ async function storeBrowserPage(
     await repo.recheckSource(projectId, sf.source.id);
     stop.throwIfAborted();
     if (html) startCaptureText(repo, projectId, sf.source.id, html, key !== null, sf);
-    return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}), ...(browser.borrowed ? { legalNote: BORROWED_NOTE } : {}) };
+    return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}), ...(browser.borrowed ? { legalNote: WEB_PAGE_BASIS_CAPTURE_NOTE } : {}) };
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     activeTemp.delete(name);

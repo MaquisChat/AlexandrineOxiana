@@ -1,5 +1,13 @@
 import { readFile } from "node:fs/promises";
-import { WEB_PAGE_BASIS_BORROWED_TEXT } from "../packages/shared/src/api/governance.js";
+import { PAGE_DECLARED_EVIDENCE_NAME } from "../packages/core/src/verify/checks.js";
+import {
+  SOCIAL_MEDIA_BASIS_LABEL,
+  WEB_PAGE_BASIS_BORROWED_TEXT,
+  WEB_PAGE_BASIS_CAPTURE_NOTE,
+  WEB_PAGE_BASIS_GOVERNANCE_WARNING,
+  WEB_PAGE_BASIS_LABEL,
+  WEB_PAGE_BASIS_REASON_PREFIX,
+} from "../packages/shared/src/api/governance.js";
 import { EXTENSION_ORIGIN, OPEN_RULES, expect, libraryWithProject, pairExtension, test, type AppHarness } from "./fixtures.js";
 
 const TITLE = "Measuring the Spring Tide";
@@ -15,12 +23,6 @@ consent:
   defaultLegalBasis:
     social-media: ${SOCIAL_BASIS}
 `;
-
-const LEGAL_NOTE = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
-const GOVERNANCE_WARNING = "Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.";
-const WEB_BASIS_LABEL = "Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)";
-const SOCIAL_BASIS_LABEL = "Default legal basis for social-media captures (recorded with each capture that gives none)";
-const EVIDENCE_NAME = "the details the page declares";
 
 async function savePage(app: AppHarness, token: string, projectId: string, url: string, html: string) {
   const response = await fetch(`${app.baseUrl}/capture/browser`, {
@@ -49,11 +51,11 @@ test("a saved page is searchable and the borrowed-basis notices clear when its o
   const token = await pairExtension(app);
   const html = await readFile(new URL("../tests/fixtures/pages/article.html", import.meta.url), "utf8");
   const globalNotice = page.getByRole("status").getByText(WEB_PAGE_BASIS_BORROWED_TEXT, { exact: true });
-  const governanceWarning = page.getByText(GOVERNANCE_WARNING, { exact: true });
+  const governanceWarning = page.getByText(WEB_PAGE_BASIS_GOVERNANCE_WARNING, { exact: true });
 
   const sourceId = await test.step("saving from the paired extension reports the borrowed basis", async () => {
     const saved = await savePage(app, token, projectId, "https://estuary.example.invalid/spring-tide", html);
-    expect(saved.legalNote).toBe(LEGAL_NOTE);
+    expect(saved.legalNote).toBe(WEB_PAGE_BASIS_CAPTURE_NOTE);
     await expect(globalNotice).toBeVisible();
     return saved.sourceId;
   });
@@ -86,7 +88,7 @@ test("a saved page is searchable and the borrowed-basis notices clear when its o
       await details.getByRole("button", { name: `${field}: Single source`, exact: true }).click();
       const check = page.getByRole("dialog", { name: `${field}: evidence`, exact: true });
       const evidence = check.getByRole("list", { name: `Evidence for ${field}` }).getByRole("listitem");
-      await expect(evidence.getByText(EVIDENCE_NAME, { exact: true })).toBeVisible();
+      await expect(evidence.getByText(PAGE_DECLARED_EVIDENCE_NAME, { exact: true })).toBeVisible();
       await expect(evidence).toContainText(value);
       await check.getByRole("button", { name: "Close", exact: true }).click();
     }
@@ -97,13 +99,13 @@ test("a saved page is searchable and the borrowed-basis notices clear when its o
     await page.getByRole("link", { name: "Governance and records" }).click();
     await expect(governanceWarning).toBeVisible();
     const webSources = page.getByRole("group", { name: "How sources may come in from the web" });
-    await expect(webSources.getByRole("textbox", { name: SOCIAL_BASIS_LABEL, exact: true })).toHaveValue(SOCIAL_BASIS);
-    const basis = webSources.getByRole("textbox", { name: WEB_BASIS_LABEL, exact: true });
+    await expect(webSources.getByRole("textbox", { name: SOCIAL_MEDIA_BASIS_LABEL, exact: true })).toHaveValue(SOCIAL_BASIS);
+    const basis = webSources.getByRole("textbox", { name: WEB_PAGE_BASIS_LABEL, exact: true });
     await expect(basis).toHaveValue("");
     await basis.fill(WEB_BASIS);
     await basis.press("Tab");
     const reason = page.getByRole("dialog", { name: "Record a reason" });
-    await expect(reason).toContainText(`Setting the default legal basis for web pages to “${WEB_BASIS}”`);
+    await expect(reason).toContainText(`${WEB_PAGE_BASIS_REASON_PREFIX}${WEB_BASIS}”`);
     await reason.getByRole("textbox", { name: "Reason", exact: true }).fill("Document the approved basis for saving study sources");
     await reason.getByRole("textbox", { name: "Approved by", exact: true }).fill("Mira Vale");
     await reason.getByRole("button", { name: "Record reason" }).click();

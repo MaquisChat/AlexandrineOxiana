@@ -32,6 +32,11 @@ import {
   GOVERNANCE_UNMET,
   GOVERNANCE_UNMET_TEXT,
   GOVERNANCE_UNREADABLE_TEXT,
+  SOCIAL_MEDIA_BASIS_LABEL,
+  SOCIAL_MEDIA_BASIS_REASON_PREFIX,
+  WEB_PAGE_BASIS_GOVERNANCE_WARNING,
+  WEB_PAGE_BASIS_LABEL,
+  WEB_PAGE_BASIS_REASON_PREFIX,
   backupsReading,
   certificateReadingText,
   certificateStanding,
@@ -882,24 +887,22 @@ function CaptureMethods({
             <CommitInput
               key={category}
               reset={cancelled}
-              label={page
-                ? "Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)"
-                : "Default legal basis for social-media captures (recorded with each capture that gives none)"}
+              label={page ? WEB_PAGE_BASIS_LABEL : SOCIAL_MEDIA_BASIS_LABEL}
               hint="For example: Public task, GDPR Art. 6(1)(e). Setting or changing it loosens the rules, so it asks for a reason."
               disabled={disabled}
               value={cfg?.consent.defaultLegalBasis?.[category] ?? ""}
               onCommit={(v) => {
                 if (!nonBlank(v)) return onClearDefault(path);
                 onChange(path, v, page
-                  ? <>Setting the default legal basis for web pages to “<UserText>{v}</UserText>”</>
-                  : <>Setting the default legal basis for social-media captures to “<UserText>{v}</UserText>”</>);
+                  ? <>{WEB_PAGE_BASIS_REASON_PREFIX}<UserText>{v}</UserText>”</>
+                  : <>{SOCIAL_MEDIA_BASIS_REASON_PREFIX}<UserText>{v}</UserText>”</>);
               }}
             />
           );
         })}
         {cfg && pageBasisBorrowed(cfg) && (
           <p role="alert" className="ao-warning">
-            Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.
+            {WEB_PAGE_BASIS_GOVERNANCE_WARNING}
           </p>
         )}
       </fieldset>

@@ -263,6 +263,71 @@ const pageCode = "web-page-basis-borrowed";
 const pageSentence = "Web pages use this project's social-media legal basis until you set one for web pages.";
 const pageState = { ...OPEN_STATE, projectWarnings: { [SEALED]: [pageCode] } };
 
+it("Library names projects unlocked or added in another window without changing the selection", async () => {
+  const events = eventStreams();
+  const name = "Clinic interviews";
+  let projects = [project(PLAIN, "Thesis", false), { ...project(SEALED, name, true), unlocked: false }];
+  const list = vi.fn(() => HttpResponse.json({ projects }));
+  server.use(
+    events.handler, http.get(url("/projects"), list), ...appearance(), ...libraryHandlers(),
+    http.get(url("/zotero/sync"), () => new HttpResponse(null, { status: 404 })),
+  );
+  window.history.replaceState(null, "", "/");
+  render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
+  const nav = await screen.findByRole("navigation", { name: "Projects" });
+  await waitFor(() => expect(nav.querySelector('[aria-current="true"]')?.textContent).toBe("Thesis"));
+  await waitFor(() => expect(events.active()).toBeGreaterThan(1));
+
+  projects = [project(SEALED, name, true), project(STRANGER, "مقابلات <b>Harbour</b>", false), project(PLAIN, "Thesis", false)];
+  const both = { ...OPEN_STATE, projectWarnings: { [SEALED]: [pageCode, SCHEDULED_CHECK_FAILED_WARNING], [STRANGER]: [pageCode, pageCode] } };
+  act(() => events.emit("library.state", both));
+  const notices = () => screen.queryAllByText(pageSentence).map(node => node.closest('[role="status"]')!);
+  await waitFor(() => expect(notices().map(node => node.querySelector('[dir="auto"]')?.textContent)).toEqual([name, "مقابلات <b>Harbour</b>"]));
+  expect(notices()[1]!.querySelector("b")).toBeNull();
+  expect(screen.getAllByRole("status").filter(node => node.textContent === SCHEDULED_CHECK_TEXT.failureWarning(name))).toHaveLength(1);
+  expect(nav.querySelector('[aria-current="true"]')?.textContent).toBe("Thesis");
+  act(() => events.emit("library.state", { ...both, name: "Same library" }));
+  await screen.findByRole("heading", { name: "Same library" });
+  expect(notices()).toHaveLength(2);
+  expect(list).toHaveBeenCalledTimes(2);
+
+  act(() => events.emit("library.state", { ...both, libraryId: "lib-2" }));
+  await waitFor(() => expect(notices()).toHaveLength(0));
+  projects = [{ ...project(SEALED, name, true), unlocked: false }, project(PLAIN, "Thesis", false)];
+  act(() => events.emit("library.state", both));
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+  expect(notices()).toHaveLength(0);
+});
+
+it("Library drops a late notice list across library changes and hides the notice at the lock press", async () => {
+  const events = eventStreams();
+  const user = userEvent.setup();
+  let release!: () => void;
+  const held = new Promise<void>(done => { release = done; });
+  const list = vi.fn(async () => HttpResponse.json({ projects: [project(SEALED, "Current name", true)] }))
+    .mockImplementationOnce(async () => HttpResponse.json({ projects: [project(SEALED, "Clinic interviews", true)] }))
+    .mockImplementationOnce(async () => { await held; return HttpResponse.json({ projects: [project(SEALED, "Old name", true)] }); });
+  server.use(
+    events.handler, http.get(url("/projects"), list), ...appearance(), ...libraryHandlers(),
+    http.post(url("/projects/:id/lock"), () => HttpResponse.json({ unlocked: false })),
+    http.get(url("/zotero/sync"), () => new HttpResponse(null, { status: 404 })),
+  );
+  window.history.replaceState(null, "", "/");
+  render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
+  const lock = await screen.findByRole("button", { name: "Lock project" });
+  await waitFor(() => expect(events.active()).toBeGreaterThan(1));
+  act(() => events.emit("library.state", pageState));
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  act(() => events.emit("library.state", { ...pageState, libraryId: "lib-2", name: "Second library" }));
+  await screen.findByRole("heading", { name: "Second library" });
+  act(() => events.emit("library.state", pageState));
+  await screen.findByText("Current name");
+  await act(async () => release());
+  expect(screen.getByText(pageSentence).closest('[role="status"]')?.querySelector('[dir="auto"]')?.textContent).toBe("Current name");
+  await user.click(lock);
+  expect(screen.queryByText(pageSentence)).toBeNull();
+});
+
 it("shows the page notice once per accessible project on every screen and updates warning kinds for the same project", async () => {
   const name = "مقابلات <b>Fieldwork</b>";
   const events = eventStreams();
