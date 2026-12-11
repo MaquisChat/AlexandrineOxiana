@@ -11,8 +11,8 @@ twice:
    `$AO_TOOLS_DIR/bin`, which is put first on PATH (what the tools manager will do), and the
    `tiny` speech model is in `$AO_MODELS_DIR`. Video proxy, OCR and transcription must work.
 
-On macOS a separate catalogue check uses the shell's external-folder descriptor format and
-identities read with Darwin's native APIs. It requires no installed model or download.
+On macOS separate artifact removal and catalogue checks use the shell's external-folder descriptor
+format and identities read with Darwin's native APIs. They require no installed model or download.
 
 Outputs are checked independently of what the worker reports about them: image proxies are
 decoded with Pillow (format, size, not blank), the video proxy is probed and fully decoded with
@@ -79,6 +79,8 @@ downloaded gallery-dl on the bundle's Python. Exit code 0 when every required ch
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import math
 import os
@@ -1170,6 +1172,29 @@ def clean_env(root: Path, path: str, models: Path, tools: Path, proxy: str) -> d
     return env
 
 
+def check_darwin_external_removal(res: Results, descriptor: str, settings: Path, tools: Path) -> None:
+    # The build venv installs this checkout before packaging. Exercise the Darwin APIs directly.
+    from ao_worker.download_config import _decode
+    from ao_worker.download_storage import open_storage
+
+    name = "external storage captures, verifies and removes a native artifact generation"
+    location = _decode(descriptor, str(settings)).location
+    if location is None:
+        res.check(name, False, "the native descriptor was refused")
+        return
+    sample = b"external smoke fixture"
+    try:
+        with open_storage(location, "tools") as store:
+            generation = store.store(io.BytesIO(sample), size=len(sample), sha256=hashlib.sha256(sample).hexdigest())
+            with store.removing(generation) as captured:
+                if captured is None or captured.read() != sample:
+                    raise ValueError("the captured bytes did not match the fixture")
+    except (OSError, ValueError) as error:
+        res.check(name, False, error.strerror if isinstance(error, OSError) else str(error))
+    else:
+        res.check(name, not os.path.lexists(tools / generation))
+
+
 def run_darwin_external_catalogue(res: Results, exe: Path) -> None:
     """Check the packaged worker against native identities, independent of its Python stat support."""
     with tempfile.TemporaryDirectory(prefix="ao-worker-smoke-external-") as tmp:
@@ -1194,11 +1219,13 @@ def run_darwin_external_catalogue(res: Results, exe: Path) -> None:
                 raise RuntimeError("external catalogue fixture did not get one native volume UUID")
             descriptor[role] = {"inode": inode, "birthSec": sec, "birthNsec": nsec}
 
+        launch_descriptor = json.dumps(descriptor)
+        check_darwin_external_removal(res, launch_descriptor, settings, folder / "tools")
         sentinel = Sentinel()
         worker = None
         try:
             env = clean_env(root, "/usr/bin:/bin:/usr/sbin:/sbin", root / "private-models", root / "private-tools", sentinel.url)
-            env.update(AO_CONFIG_DIR=str(settings), AO_EXTERNAL_DOWNLOAD_LOCATION=json.dumps(descriptor))
+            env.update(AO_CONFIG_DIR=str(settings), AO_EXTERNAL_DOWNLOAD_LOCATION=launch_descriptor)
             worker = Worker(exe, env, cwd=root)
 
             def check_catalogue(name: str, available: bool) -> None:
@@ -1209,8 +1236,12 @@ def run_darwin_external_catalogue(res: Results, exe: Path) -> None:
                 res.check(name, status == 200 and state["available"] is available and state["installed"] is False, state)
 
             check_catalogue("external catalogue offers an uninstalled speech model for the native folder", True)
-            folder.rename(root / "detached-downloads")
-            check_catalogue("external catalogue detects the missing folder without falling back to private storage", False)
+            detached = folder.rename(root / "detached-downloads")
+            try:
+                check_catalogue("external catalogue detects the missing folder without falling back to private storage", False)
+            finally:
+                detached.rename(folder)
+            check_catalogue("external catalogue offers the speech model again when the native folder returns", True)
         finally:
             try:
                 if worker is not None:
@@ -1493,8 +1524,6 @@ def main() -> int:
     res.check("the downloads trust the app's own certificate authorities, with the machine's default paths absent (R476)",
               bool(tls) and "tls" not in (sc.get("failed") or {}), tls or (sc.get("failed") or {}).get("tls") or "no tls item in the self-check")
     res.info["selfCheck"] = sc.get("versions")
-    if sys.platform == "darwin":
-        run_darwin_external_catalogue(res, exe)
     r = subprocess.run([str(exe), "-m", "gallery_dl", "--version"], capture_output=True, text=True, env={"PATH": os.devnull}, timeout=60)
     res.check("gallery-dl is not inside the bundle (GPL-2.0-only; a first-use download)", r.returncode != 0, r.stdout.strip() or r.stderr[-300:])
     name = "a downloaded gallery-dl runs with the bundle's Python (`ao-worker -m gallery_dl`, AO_GALLERYDL_LIB)"
@@ -1521,6 +1550,9 @@ def main() -> int:
     have_model, how = ensure_model(args.models_dir, not args.no_model_download)
     res.info["model"] = how
     print(f"model: {how}", flush=True)
+    # Importing the installed ao_worker for the native check sets HF_HUB_OFFLINE in this process.
+    if sys.platform == "darwin":
+        run_darwin_external_catalogue(res, exe)
 
     with tempfile.TemporaryDirectory(prefix="ao-worker-smoke-") as tmp:
         root = Path(tmp)
