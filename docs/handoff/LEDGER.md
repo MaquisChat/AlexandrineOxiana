@@ -4448,4 +4448,8 @@ On exact development head `853170d3d2fc2aaa3ac6e2501bbb9c0a2d1535ff`, the `Run p
 
 Check A remains incomplete after a short transcript and a retry blocked by an unavailable medium model. Check B remains open. The isolated Build 30 probe reproduced FR-900. Whether it occurred during Check A remains unverified. A fix awaits the owner's choice under R1029. [Final review list](../review/final-review/final-review-list.md) [Owner report](../review/test-build-30.md#owner-report--10-december-2026)
 
-Next ruling R1035. Next list number FR-901.
+## R1035 — Persistent external-preview download-folder warning traced to Mac worker metadata access (02:14 UTC, 11 December 2026)
+
+The owner's second screenshot shows the external preview accepts the selected folder with no pending restart. The worker still reports the folder unavailable after the owner reopens Optional tools. Pinned CPython 3.13.17 exposes `st_birthtime_ns` only on Windows. The desktop shell reads the native Mac timestamp successfully. The approved repair reads that timestamp in the worker and keeps the exact folder and file identity checks. Packaged Mac verification is pending. **Use this Mac** followed by a full quit and reopen allows a transcription retry. The 48-second transcript cutoff remains open. [CPython 3.13.17 source](https://github.com/python/cpython/blob/v3.13.17/Modules/posixmodule.c#L2298-L2303)
+
+Next ruling R1036. Next list number FR-901.
