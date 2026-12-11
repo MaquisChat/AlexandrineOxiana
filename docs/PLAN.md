@@ -1,8 +1,8 @@
 # PLAN — finishing Phase 1
 
-**Current status:** Read the newest update below and ledger ruling R1040. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
+**Current status:** Read the newest update below and ledger ruling R1041. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
 
-**Stage 2 Task 1 is in verification (11 December 2026 UTC).** The first Chrome rehearsal saved a synthetic article through the paired API, found a body word in search, and checked the declared evidence. Setting the web-page basis with a reason cleared both notices. A second capture had no borrowing note. Final malformed-default recheck and integration are pending. R1040 records the Task 1 rulings and remaining Stage 2 decisions. [Stage 2 plan](superpowers/plans/2026-12-03-saved-pages-searchable.md)
+**Stage 2 Task 1 development checkpoint (11 December 2026 UTC).** Task 1, E(b), N7, and paired Chromium scenario steps 1.1 and 1.2 are integrated on `held/p2s2-next` at `b7dd718b`. Workspace typechecks, the Chromium scenario, 798 focused tests, and the service package smoke check passed locally. Hosted CI is running. R1040 records the remaining Stage 2 decisions, and the owner’s N9 wording choice is pending. [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
 
 The private **Build 30 Mac checks** checklist covers both owner checks. It saves answers in the browser so the owner can copy them to chat. The Apple Silicon download was verified on 10 December. [Build 30 instructions](review/test-build-30.md)
 

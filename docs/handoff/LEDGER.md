@@ -4482,4 +4482,16 @@ Mac #45 passed on application SHA `39a41016`, matching `84aefce3` except for the
 
 (4) For A(b), isolate post fields from threads, link text to its exact HTML parent, and fail closed on ambiguity. For B(b), preserve researcher edits on previously saved pages and record declared title, author, date, and site with evidence. Inference must never overwrite those values. The design is pending. N9 is inaccurate and revised wording requires owner approval before implementation. C(a) keeps commenter names out of search. D(b) requires an explicit press to bring in comments on previously saved videos. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
 
-Next ruling R1041. Next list number FR-901.
+## R1041 — Stage 2 Task 1 development join passes focused checks (11 December 2026 UTC)
+
+(1) Task 1, E(b), N7, and paired Chromium scenario steps 1.1 and 1.2 are integrated with reviewed page text and metadata on the Stage 1 base. Development branch `held/p2s2-next` is pushed at `b7dd718bbd0951b1cc8e277b65b74c7182b055a7`. Hosted verification is running. [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
+
+(2) Commit `696f96d8` rejects malformed defaults in link and profile capture as well as saved pages and Governance. Temporarily removing the guard in an isolated check caused six browser and two Governance failures as expected. The guard was restored. The cross-window stale notice test passed on second look.
+
+(3) On the pushed head, all workspace typechecks, the Chromium scenario, and 798 focused tests passed. That includes 618 page, policy, and UI checks, 72 link checks including the separately run Python-worker case, 69 profile checks, 35 library-gone checks, and four scrub checks. The service package smoke check passed, including the saved-page worker.
+
+(4) On integration precursor `69fbfb28`, 200 tests passed and one index restore test was blocked by the overlay storage policy. The earlier full server file on `ac656cf0` had 139 passes and 33 failures. Two citation cases passed after provisioning the pinned CSL bundle. Thirty-one move and backup cases remain unverified locally due to the overlay refusal and downstream failures.
+
+(5) The remaining work is recorded in R1040. The owner’s N9 wording choice has been requested and is pending. Implementation of revised copy awaits approval. Proposed wording A (recommended) is “The app makes the text of saved pages searchable. It also records any title, author, date and site the pages provide. Your edits are kept.” Proposed wording B is “The app adds saved pages to search and records their details without replacing your edits.” [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
+
+Next ruling R1042. Next list number FR-901.
