@@ -8,6 +8,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./blank": "./src/blank.ts",
     "./capture/acknowledgement": "./src/capture/acknowledgement.ts",
     "./annotations/match": "./src/annotations/match.ts",
     "./annotations/sortIndex": "./src/annotations/sortIndex.ts",

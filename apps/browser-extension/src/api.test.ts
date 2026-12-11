@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, createApi, type LocalStorageArea } from "./api.js";
+import { ApiError, captureMessage, createApi, type LocalStorageArea } from "./api.js";
 import { LIBRARY_FOLDER_GONE_TEXT } from "../../../packages/shared/src/index.js";
 
 const TOKEN = "tok_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789-_";
@@ -44,6 +44,22 @@ const service = (url: string) => {
 };
 
 const headerOf = (init: RequestInit, name: string): string | null => new Headers(init.headers).get(name);
+
+describe("capture result", () => {
+  it.each(["created", "merged"] as const)("keeps the %s outcome and earlier notices before the service's legal note", async (status) => {
+    const legalNote = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
+    const { fn } = fakeFetch((url) => url.endsWith("/capture/browser")
+      ? { status: 200, body: { sourceId: "s1", status, htmlNote: "HTML omitted.", legalNote } }
+      : service(url));
+    const api = createApi({ fetch: fn, storage: memoryStorage() });
+    await api.pair("48123", "123456");
+    const url = "https://example.org/article";
+    const result = await api.captureBrowser({ projectId: "p1", url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, alsoDownload: false });
+    const outcome = status === "merged" ? "Captured: added to the downloaded source." : "Captured: saved to your library.";
+    expect(captureMessage(result, ["Screenshot reduced."])).toBe(`${outcome} Screenshot reduced. HTML omitted. ${legalNote}`);
+    expect(captureMessage({ sourceId: "s1", status }, [])).toBe(outcome);
+  });
+});
 
 describe("pairing", () => {
   it("posts the code to the port the user typed, stores the token in storage.local, never in a URL", async () => {

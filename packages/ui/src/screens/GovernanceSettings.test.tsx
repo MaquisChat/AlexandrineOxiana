@@ -646,12 +646,12 @@ describe("capture methods (D11)", () => {
     expect(note.textContent).not.toMatch(/legal basis/);
   });
 
-  it("a default legal basis for captures from the web is set in the form (a governed loosening); the note then no longer asks for one", async () => {
+  it("a default legal basis for social-media captures is set in the form (a governed loosening); the note then no longer asks for one", async () => {
     const cap = serve({ yaml: "captureMethods: [manual_upload, browser_capture]\n" });
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await loaded();
     const user = userEvent.setup();
-    const field = methods().getByRole("textbox", { name: /Default legal basis for captures from the web/ });
+    const field = methods().getByRole("textbox", { name: /Default legal basis for social-media captures/ });
     await user.type(field, "Public task, GDPR Art. 6(1)(e)");
     expect(screen.queryByRole("dialog")).toBeNull(); // not one dialog per keystroke
     await user.tab();
@@ -665,6 +665,74 @@ describe("capture methods (D11)", () => {
     expect(parse(cap.puts[0]!.body.yaml).consent.defaultLegalBasis).toEqual({ "social-media": "Public task, GDPR Art. 6(1)(e)" });
   });
 
+  const pages = "Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)";
+  const posts = "Default legal basis for social-media captures (recorded with each capture that gives none)";
+  const borrowing = "Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.";
+  const basis = (name: string) => methods().getByRole("textbox", { name }) as HTMLInputElement;
+
+  it("edits the two defaults with separate reasons, reloads both and clears only the page basis", async () => {
+    const cap = serve({ yaml: `captureMethods: [browser_capture]
+consent:
+  defaultLegalBasis:
+    social-media: Original
+    reference-lookup: Research
+` });
+    const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    expect(basis(pages).value).toBe("");
+    expect(basis(posts).value).toBe("Original");
+    const user = userEvent.setup();
+    const change = async (name: string, value: string, description: string, reason: string) => {
+      const field = basis(name);
+      await user.clear(field);
+      await user.type(field, value);
+      await user.tab();
+      const dialog = screen.getByRole("dialog", { name: "Record a reason" });
+      expect(dialog.textContent).toContain(description);
+      expect(within(dialog).getByText(value).getAttribute("dir")).toBe("auto");
+      await user.type(within(dialog).getByRole("textbox", { name: "Reason" }), reason);
+      await user.type(within(dialog).getByRole("textbox", { name: "Approved by" }), "Ana");
+      await user.click(within(dialog).getByRole("button", { name: "Record reason" }));
+    };
+    await change(posts, "Social", "Setting the default legal basis for social-media captures to “Social”", "Public posts");
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    await change(pages, "مهمة عامة", "Setting the default legal basis for web pages to “مهمة عامة”", "Articles");
+    expect(methods().queryByText(borrowing)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    const { yaml, reason } = cap.puts[0]!.body;
+    expect(reason).toBe("Public posts (Ana); Articles (Ana)");
+    expect(parse(yaml).consent.defaultLegalBasis).toEqual({ "social-media": "Social", "web-page": "مهمة عامة", "reference-lookup": "Research" });
+    view.unmount();
+    const reloaded = serve({ yaml });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(basis(posts).value).toBe("Social");
+    expect(basis(pages).value).toBe("مهمة عامة");
+    expect(methods().queryByText(borrowing)).toBeNull();
+    await user.clear(basis(pages));
+    await user.tab();
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Saved.");
+    expect(parse(reloaded.puts[0]!.body.yaml).consent.defaultLegalBasis).toEqual({ "social-media": "Social", "reference-lookup": "Research" });
+  });
+
+  it("an invisible page basis does not stop borrowing or prompt for a loosening", async () => {
+    serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: '\u200b'}}\n" });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    const user = userEvent.setup();
+    await user.type(basis(pages), "\u2800");
+    await user.tab();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    await user.click(box(CAPTURE_LABEL.browser_capture));
+    expect(methods().queryByText(borrowing)).toBeNull();
+  });
+
   it("a locked or read-only project shows the methods but cannot change them, and says why", async () => {
     const cap = serve({ yaml: "captureMethods: [manual_upload, browser_capture]\n" });
     const why = "This project is locked, so its rules cannot be changed until it is unlocked.";
@@ -672,7 +740,9 @@ describe("capture methods (D11)", () => {
     await loaded();
     expect(box(CAPTURE_LABEL.browser_capture).checked).toBe(true);
     for (const b of methods().getAllByRole("checkbox") as HTMLInputElement[]) expect(b.disabled).toBe(true);
-    expect((methods().getByRole("textbox", { name: /Default legal basis/ }) as HTMLInputElement).disabled).toBe(true);
+    const bases = methods().getAllByRole("textbox", { name: /Default legal basis/ }) as HTMLInputElement[];
+    expect(bases).toHaveLength(2);
+    for (const basis of bases) expect(basis.disabled).toBe(true);
     const reason = screen.getByText(why);
     const group = methods().getByRole("group", { name: /from the web/ });
     expect(group.getAttribute("aria-describedby")?.split(" ")).toContain(reason.id);
@@ -791,10 +861,10 @@ describe("capture methods, smaller points (Task 64 review)", () => {
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await loaded();
     const user = userEvent.setup();
-    await user.type(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis/ }), "Public task");
+    await user.type(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for social-media captures/ }), "Public task");
     await user.tab();
     await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect((within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis/ }) as HTMLInputElement).value).toBe(""));
+    await waitFor(() => expect((within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for social-media captures/ }) as HTMLInputElement).value).toBe(""));
     expect((screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -804,11 +874,11 @@ describe("capture methods, smaller points (Task 64 review)", () => {
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await loaded();
     const user = userEvent.setup();
-    const field = within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for captures from the web/ }) as HTMLInputElement;
+    const field = within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for social-media captures/ }) as HTMLInputElement;
     await user.type(field, "Public task{Enter}");
     await user.click(within(screen.getByRole("dialog", { name: "Record a reason" })).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(field.value).toBe(""));
-    expect(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for captures from the web/ })).toBe(field);
+    expect(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for social-media captures/ })).toBe(field);
     expect(document.activeElement).toBe(field);
   });
 
@@ -875,7 +945,7 @@ describe("capture methods, smaller points (Task 64 review)", () => {
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await loaded();
     const user = userEvent.setup();
-    await user.type(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis/ }), "مهمة عامة");
+    await user.type(within(card("Capture methods")).getByRole("textbox", { name: /Default legal basis for social-media captures/ }), "مهمة عامة");
     await user.tab();
     const dialog = screen.getByRole("dialog", { name: "Record a reason" });
     expect(within(dialog).getByText("مهمة عامة").getAttribute("dir")).toBe("auto");

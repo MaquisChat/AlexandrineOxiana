@@ -9,7 +9,7 @@
  * It listens only to the extension's own popup, to its own content script, and to the port of its own tab script.
  */
 import browser, { type Runtime } from "webextension-polyfill";
-import { ApiError, createApi } from "./api.js";
+import { ApiError, captureMessage, createApi } from "./api.js";
 import { fitCaptureBody } from "./body-size.js";
 import type { ContentApi } from "./content/index.js";
 import { bytesToBase64, captureFullPage, createCaptureLimiter } from "./content/screenshot.js";
@@ -151,8 +151,7 @@ async function capturePage(tabId: number, projectId: string, alsoDownload: boole
     if (shot.truncated) notes.push("The page is very long: the screenshot stops after 30,000 pixels.");
     else if (shot.scaled) notes.push("The screenshot was made smaller to fit in memory.");
     const r = await api.captureBrowser(body);
-    if (r.htmlNote) notes.push(r.htmlNote);
-    return { ok: true, sourceId: r.sourceId, message: [`Captured: ${r.status === "merged" ? "added to the downloaded source" : "saved to your library"}.`, ...notes].join(" ") };
+    return { ok: true, sourceId: r.sourceId, message: captureMessage(r, notes) };
   } catch (e) {
     return { ok: false, message: errorText(e) };
   } finally {
