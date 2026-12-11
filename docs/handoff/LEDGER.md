@@ -4444,4 +4444,8 @@ On exact development head `853170d3d2fc2aaa3ac6e2501bbb9c0a2d1535ff`, the `Run p
 
 (2) Desktop-scope succeeded. Worker-bundle and Linux desktop steps were skipped by this run's scope. The verified Stage 1 development branch is held for a later Mac test build. Build 30 and the separate external-drive preview still await the owner's physical checks when able. [CI #477 test job](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095/job/149003882074)
 
-Next ruling R1034. Next list number FR-900.
+## R1034 — Build 30 owner report and transcript viewer finding (02:06 UTC, 11 December 2026)
+
+Check A remains incomplete after a short transcript and a retry blocked by an unavailable medium model. Check B remains open. The isolated Build 30 probe reproduced FR-900. Whether it occurred during Check A remains unverified. A fix awaits the owner's choice under R1029. [Final review list](../review/final-review/final-review-list.md) [Owner report](../review/test-build-30.md#owner-report--10-december-2026)
+
+Next ruling R1035. Next list number FR-901.

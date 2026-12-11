@@ -23,7 +23,7 @@ For each check, make a separate encrypted test project and use a recording you c
 
 ## Owner report — 10 December 2026
 
-**Check A remains open.** The owner said the lock looked fine, though it may have taken two clicks. After unlocking, the transcript was visible through about 48 seconds and was incomplete. Audible speech continued after 0:48. Two “Re-transcribe” attempts still yielded only a short section. The drive was connected and visible in Finder when “Re-transcribe” was pressed. The owner did not confirm that the Optional tools screenshot and Check A were from the same launch. The speech model, input duration and app/build versions are unknown.
+**Check A remains open.** The owner said the lock looked fine, though it may have taken two clicks. After unlocking, the transcript was visible through about 48 seconds and was incomplete. Audible speech continued after 0:48. Two “Re-transcribe” attempts still left only a short section visible. The drive was connected and visible in Finder when “Re-transcribe” was pressed. After the last attempt, the recording screen said “The speech model ‘medium’ is not installed on this computer. Install it from the Optional tools screen.” The owner did not confirm that the Optional tools screenshot and Check A were from the same launch. The speech model used before the retries, input duration and app/build versions are unknown.
 
 The Optional tools screenshot shows “Choose folder…” and “Use this Mac”, identifying the external-drive preview. The tiny and small models are marked unavailable with a download folder unavailable message. The screenshot's timing relative to the retry attempts is unknown and it does not establish which model was used for Check A. **Check B has no answer yet.**
 
