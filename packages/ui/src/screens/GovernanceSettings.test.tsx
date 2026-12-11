@@ -719,8 +719,8 @@ consent:
     expect(parse(reloaded.puts[0]!.body.yaml).consent.defaultLegalBasis).toEqual({ "social-media": "Social", "reference-lookup": "Research" });
   });
 
-  it("an invisible page basis does not stop borrowing or prompt for a loosening", async () => {
-    serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: '\u200b'}}\n" });
+  it.each(["\u200b", "\ud800"])("an invisible or malformed page basis %# does not stop borrowing or prompt for a loosening", async (value) => {
+    serve({ yaml: "captureMethods: [browser_capture]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: " + JSON.stringify(value) + "}}\n" });
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await loaded();
     expect(methods().getByText(borrowing)).toBeTruthy();

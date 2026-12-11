@@ -10,7 +10,8 @@ import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, type Kit 
 import { PolicyDeniedError, ProjectLockedError } from "../repo/errors.js";
 import { seams } from "../repo/testing.js";
 import { setProjectTimeZone } from "../repo/repo.js";
-import type { LinkCapture } from "./link-capture.js";
+import type { WorkerClient } from "../worker-client.js";
+import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import { captureBrowserPage } from "./browser-capture.js";
 
 let kit: Kit;
@@ -39,6 +40,7 @@ describe("the basis of a new browser source", () => {
     { url: PAGE, defaults: both, given: "\u200b", basis: "secretPage", category: "web-page" },
     { url: PAGE, defaults: social, given: " ", basis: "secretPost", category: "social-media-borrowed" },
     { url: PAGE, defaults: { ...social, "web-page": "\u200b" }, given: "\u0300", basis: "secretPost", category: "social-media-borrowed" },
+    { url: PAGE, defaults: { ...social, "web-page": "\ud800" }, given: " ", basis: "secretPost", category: "social-media-borrowed" },
     { url: PAGE, defaults: social, given: " secretGiven ", basis: "secretGiven", category: "given" },
     { url: POST, defaults: both, given: "", basis: "secretPost", category: "social-media" },
     { url: POST, defaults: both, given: " secretGiven ", basis: "secretGiven", category: "given" },
@@ -104,6 +106,16 @@ describe("the basis of a new browser source", () => {
     const events = (await auditEvents(kit, p)).slice(count);
     expect(events).toMatchObject([{ action: "capture", decision: { result: "deny", reason }, details: { op: "source.create", legalCategory: "given" } }]);
     expect(JSON.stringify(events)).not.toMatch(/secret|privatepage|governance\.yaml/iu);
+  });
+
+  it.each([PAGE, POST, "https://www.instagram.com/photographer/"])("malformed defaults authorize neither download nor browser storage of %s", async (url) => {
+    const p = await makeProject(kit, rules({ "web-page": "\ud800", "social-media": "secret\udfff" }), true);
+    const submit = vi.fn().mockRejectedValue(new Error("unexpected download"));
+    const linkCapture = createLinkCapture({ repo: kit.repo, worker: { submit } as unknown as WorkerClient });
+    await expect(captureBrowserPage(kit.repo, p.id, { url, screenshotPng }, { linkCapture })).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect(submit).not.toHaveBeenCalled();
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+    expect((await auditEvents(kit, p)).at(-1)).toMatchObject({ action: "store", decision: { result: "deny" }, details: { op: "source.create", legalCategory: "none" } });
   });
 
   it("reads the default in force at store, even if it changed while the page was being prepared", async () => {

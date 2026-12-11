@@ -34,7 +34,8 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
-import { applyVerification, eventStamp, nonBlank, verifyDraft, type Asset, type Provenance, type SourceFile } from "@ao/core";
+import { applyVerification, eventStamp, verifyDraft, type Asset, type Provenance, type SourceFile } from "@ao/core";
+import { captureBasis } from "@ao/core/blank";
 import type { IndexDb } from "../index/db.js";
 import { findSourceBy, getMeta } from "../index/db.js";
 import { activeTemp } from "../tmp-registry.js";
@@ -494,7 +495,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       );
       const policy = await projectPolicy(repo, projectId);
       identifiable = policy?.identifiability.containsIdentifiable ?? true;
-      legalBasis = nonBlank(opts.legalBasis) ?? nonBlank(policy?.consent.defaultLegalBasis?.[LEGAL_CATEGORY]); // R391 c: a blank one is none
+      legalBasis = captureBasis(opts.legalBasis) ?? captureBasis(policy?.consent.defaultLegalBasis?.[LEGAL_CATEGORY]);
       try {
         await authorizeProcessing(
           repo,

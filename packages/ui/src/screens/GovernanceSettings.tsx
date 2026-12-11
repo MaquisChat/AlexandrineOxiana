@@ -18,7 +18,7 @@
  * the screen's reason on a locked project or a read-only library. On a locked project the section is not shown and nothing
  * is read for it (R686: a box drawn without its value could show a wrong one); unlocked, it appears and reads as usual.
  */
-import { nonBlank } from "@ao/core/blank";
+import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
@@ -892,7 +892,7 @@ function CaptureMethods({
               disabled={disabled}
               value={cfg?.consent.defaultLegalBasis?.[category] ?? ""}
               onCommit={(v) => {
-                if (!nonBlank(v)) return onClearDefault(path);
+                if (!captureBasis(v)) return onClearDefault(path);
                 onChange(path, v, page
                   ? <>{WEB_PAGE_BASIS_REASON_PREFIX}<UserText>{v}</UserText>”</>
                   : <>{SOCIAL_MEDIA_BASIS_REASON_PREFIX}<UserText>{v}</UserText>”</>);
