@@ -14,7 +14,7 @@ export { AnchorsUnreadableError } from "./audit-store.js";
 export { AUDIT_SEGMENT_SIZE } from "./audit-store.js";
 export type { CreateProjectInput, ProjectKeyFile } from "./projects.js";
 export type { CreateSourceOptions, SourceInputFile, SourcePatch } from "./sources.js";
-export type { DerivedAssetInput, OriginalAssetInput } from "./assets.js";
+export type { DerivedAssetInput, DerivedTextInput, OriginalAssetInput } from "./assets.js";
 export type { AcknowledgementKind } from "./acknowledge.js";
 export type { ReviewCause, ReviewEntry, ReviewInput, ReviewItemRow } from "./review.js";
 export { reviewCauseOf } from "./review.js";
@@ -27,6 +27,7 @@ export {
   LibraryClosedError,
   CloseInsideChangeError,
   DestroyedParentError,
+  DerivedTextRefusedError,
   DestroyPlanStaleError,
   FieldworkInUseError,
   ReviewEntryDecidedError,

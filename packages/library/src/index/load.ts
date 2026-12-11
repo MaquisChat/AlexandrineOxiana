@@ -72,14 +72,14 @@ export function stripVtt(vtt: string): string {
 export type ExtractedText = { state: "read"; text: string } | { state: "none" } | { state: "unreadable" };
 
 /**
- * Text of the newest LIVE derived asset of kind `ocr-text` (plain text) and of kind `transcript` (.vtt is stripped to
- * its words), decrypted when needed. A destroyed asset is never text (R863 1): its record stays as evidence, but it is
+ * Text of the newest LIVE derived asset of kind `ocr-text` (plain text), of kind `transcript` (.vtt is stripped to
+ * its words) and of kind `page-text` (a saved page's text, plain), decrypted when needed. A destroyed asset is never text (R863 1): its record stays as evidence, but it is
  * not a candidate. Unreadable assets are skipped.
  */
 export async function readExtractedText(root: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<ExtractedText> {
   const parts: string[] = [];
   let live = false;
-  for (const kind of ["ocr-text", "transcript"]) {
+  for (const kind of ["ocr-text", "transcript", "page-text"]) {
     // A transcript's segments.json sits next to its .vtt with the same kind; only the text forms count.
     const cands = sf.assets.filter((a) => a.role === "derived" && a.kind === kind && a.mime !== "application/json" && a.status !== "destroyed");
     if (cands.length === 0) continue;

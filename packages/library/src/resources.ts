@@ -33,6 +33,7 @@ export const BUNDLE_LAYOUT = {
   jobLauncher: "ao-job-launcher",
   sandboxWorker: "workers/citation-sandbox-worker.mjs",
   htmlStripWorker: "workers/html-strip-worker.mjs",
+  pageTextWorker: "workers/page-text-worker.mjs",
   migrations: "migrations",
   csl: "csl",
 } as const;
@@ -56,6 +57,8 @@ export interface Resolver {
   sandboxWorkerUrl(): URL;
   /** The HTML snapshot cleaner's worker script (capture/browser-capture.ts). */
   htmlStripWorkerUrl(): URL;
+  /** The saved page's text worker script (capture/page-text.ts). */
+  pageTextWorkerUrl(): URL;
   /** The folder of the index's SQL migrations, as a URL ending in "/" (index/db.ts). */
   migrationsUrl(): URL;
   /** The folder holding styles.zip and locales/ (citation/custom-styles.ts); not checked here. */
@@ -77,6 +80,7 @@ export function sourceResolver(): Resolver {
     roots: () => ({ layout: "source", root: fileURLToPath(here("./")).replace(/[\\/]$/, "") }),
     sandboxWorkerUrl: () => here("./citation/sandbox-worker.mjs"),
     htmlStripWorkerUrl: () => here("./capture/html-strip-worker.mjs"),
+    pageTextWorkerUrl: () => here("./capture/page-text-worker.mjs"),
     migrationsUrl: () => here("./index/migrations/"),
     cslBundleDir: () => join(dirname(corePackageJson()), "csl"),
     citeprocRequireFrom: corePackageJson,
@@ -97,6 +101,7 @@ export function bundleResolver(root: string, info: { libraryVersion: string }): 
     roots: () => ({ layout: "bundle", root }),
     sandboxWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.sandboxWorker, "the citation style sandbox")),
     htmlStripWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.htmlStripWorker, "the web page cleaner")),
+    pageTextWorkerUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.pageTextWorker, "the saved page's text reader")),
     migrationsUrl: () => pathToFileURL(need(BUNDLE_LAYOUT.migrations, "the index database's set-up files") + "/"),
     cslBundleDir: () => join(root, BUNDLE_LAYOUT.csl),
     citeprocRequireFrom: () => {
@@ -133,6 +138,7 @@ export function useResolverForTests(r: Resolver | undefined): void {
 export const resourceRoots =(): ResourceRoots => resolver().roots();
 export const sandboxWorkerUrl = (): URL => resolver().sandboxWorkerUrl();
 export const htmlStripWorkerUrl = (): URL => resolver().htmlStripWorkerUrl();
+export const pageTextWorkerUrl = (): URL => resolver().pageTextWorkerUrl();
 export const migrationsUrl = (): URL => resolver().migrationsUrl();
 export const cslBundleDir = (): string => resolver().cslBundleDir();
 export const citeprocRequireFrom = (): string => resolver().citeprocRequireFrom();

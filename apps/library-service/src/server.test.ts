@@ -38,6 +38,8 @@ import { buildZoteroFixture } from "../../../packages/library/tests/fixtures/zot
 // Test seam of the library (same module instance as @ao/library's): makes overwriting a file fail.
 import { shredSeams } from "../../../packages/library/src/fs/shred.js";
 import { seams as repoSeams } from "../../../packages/library/src/repo/seams.js";
+import { PAGE_TEXT_TIMEOUT_MS, pageTextStats, pageTextTuning } from "../../../packages/library/src/capture/page-text.js";
+import { holdPageTextWorkers } from "../../../packages/library/src/capture/page-text-testing.js";
 import * as authModule from "./auth.js";
 import { ApiError } from "./errors.js";
 import { CREDENTIAL_QUERY_KEYS, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NOTE_LINES, IN_LIBRARY_TEXT, andMoreText } from "@ao/shared";
@@ -804,6 +806,52 @@ describe("browser extension pairing (R96)", () => {
     expect(denied.statusCode).toBe(403);
     expect(denied.json().error.code).toBe("POLICY_DENIED");
   });
+
+  it("Ruling R847 (1): a saved page's text in work holds neither the capture's answer, nor a move, nor the quit: its worker ends at each", async () => {
+    const held = await holdPageTextWorkers();
+    pageTextTuning.timeoutMs = 60_000;
+    let atCopy: number | undefined;
+    try {
+      await svc.close();
+      await start({ pairing: { confirmPerMinute: 100 }, beforeExecuteMove: async () => void (atCopy = pageTextStats().active) });
+      await openNewLibrary();
+      const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, browser_capture]\n`);
+      const token = await pair();
+      const capture = (tag: string) =>
+        svc.app.inject({
+          method: "POST",
+          url: "/capture/browser",
+          headers: { authorization: `Bearer ${token}`, origin: EXT, "content-type": "application/json" },
+          payload: JSON.stringify({ projectId: pid, url: `https://example.org/${tag}`, html: `<html><body><article><p>Tag${tag} ${"ordinary words ".repeat(60)}</p></article></body></html>` }),
+        });
+      // The answer, while the text's worker is held.
+      const r = await capture("moveq");
+      expect(r.statusCode, r.body).toBe(200);
+      expect(r.json().status).toBe("created");
+      await held.beating("moveq:article");
+      // A move: not refused for a change still being made; the worker is ended before the copy, not waited for.
+      const t = Date.now();
+      const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+      const done = JSON.parse(moved.body.trim().split("\n").at(-1)!);
+      expect(done.done, moved.body).toBe(true);
+      expect(Date.now() - t).toBeLessThan(30_000);
+      expect(atCopy).toBe(0); // nothing of it runs while the library is copied
+      expect(await held.quietAfter("moveq:article")).toBeLessThanOrEqual(1);
+      expect(pageTextStats().active).toBe(0);
+      // The quit, with another page's text held.
+      const r2 = await capture("quitq");
+      expect(r2.statusCode, r2.body).toBe(200);
+      await held.beating("quitq:article");
+      const t2 = Date.now();
+      await svc.close();
+      expect(Date.now() - t2).toBeLessThan(10_000);
+      expect(await held.quietAfter("quitq:article")).toBeLessThanOrEqual(1);
+      expect(pageTextStats().active).toBe(0);
+    } finally {
+      pageTextTuning.timeoutMs = PAGE_TEXT_TIMEOUT_MS;
+      await held.dispose();
+    }
+  }, 120_000);
 
   it("a pairing code is single use and invalidated after 5 wrong attempts", async () => {
     const p = await call({ method: "POST", url: "/extension/pair" });

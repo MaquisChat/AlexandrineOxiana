@@ -61,4 +61,12 @@ export interface RawExtract extends Omit<Extracted, "identifiers"> {
    * import never sees it.
    */
   rawTitles?: string[];
+  /** HTML only: the site's name (og:site_name, then citation_publisher, then dc.publisher). Read by the browser capture alone; the dispatcher drops it. */
+  site?: string;
+  /**
+   * HTML only: the meta values (or the `<title>`) as found, entities decoded and cleaned, behind `title`, `creators`,
+   * `issued` and `site`; only those that gave a value. The quotes of a saved page's `page-declared` evidence (stage 2,
+   * Task 3). The dispatcher drops it, so the import never sees it.
+   */
+  declared?: { title?: string; creators?: string[]; issued?: string; site?: string };
 }
