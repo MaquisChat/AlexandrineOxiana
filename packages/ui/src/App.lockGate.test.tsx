@@ -259,6 +259,71 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
+const pageCode = "web-page-basis-borrowed";
+const pageSentence = "Web pages use this project's social-media legal basis until you set one for web pages.";
+const pageState = { ...OPEN_STATE, projectWarnings: { [SEALED]: [pageCode] } };
+
+it("shows the page notice once per accessible project on every screen and updates warning kinds for the same project", async () => {
+  const name = "مقابلات <b>Fieldwork</b>";
+  const events = eventStreams();
+  const both = { ...OPEN_STATE, projectWarnings: { [SEALED]: [pageCode, SCHEDULED_CHECK_FAILED_WARNING] } };
+  const scheduled = () => screen.queryAllByRole("status").filter(status => status.textContent === SCHEDULED_CHECK_TEXT.failureWarning(name));
+  server.use(
+    events.handler,
+    http.get(url("/projects"), () => HttpResponse.json({ projects: [project(SEALED, name, true), project(PLAIN, "Thesis", false)] })),
+    ...appearance(), ...libraryHandlers(),
+    http.get(url("/zotero/sync"), () => new HttpResponse(null, { status: 404 })),
+  );
+  window.history.replaceState(null, "", "/about");
+  render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
+  await waitFor(() => expect(events.active()).toBe(1));
+  act(() => events.emit("library.state", both));
+  const notice = (await screen.findByText(pageSentence)).closest('[role="status"]')!;
+  expect(notice.querySelector('[dir="auto"]')?.textContent).toBe(name);
+  expect(notice.querySelector("b")).toBeNull();
+  expect(scheduled()).toHaveLength(1);
+  act(() => events.emit("library.state", { ...OPEN_STATE, projectWarnings: { [SEALED]: [SCHEDULED_CHECK_FAILED_WARNING] } }));
+  await waitFor(() => expect(screen.queryByText(pageSentence)).toBeNull());
+  await waitFor(() => expect(scheduled()).toHaveLength(1));
+  act(() => events.emit("library.state", { ...OPEN_STATE, projectWarnings: { [SEALED]: [pageCode], [PLAIN]: [pageCode] } }));
+  await waitFor(() => expect(screen.getAllByText(pageSentence)).toHaveLength(2));
+  expect(scheduled()).toHaveLength(0);
+  act(() => events.emit("source.wait", frames["source.wait"].data));
+  await waitFor(() => expect(screen.queryAllByText(pageSentence)).toHaveLength(0));
+
+  act(() => navigate("/"));
+  await screen.findByRole("navigation", { name: "Projects" });
+  await waitFor(() => expect(events.active()).toBeGreaterThan(1));
+  act(() => events.emit("library.state", both));
+  await waitFor(() => expect(screen.getAllByText(pageSentence)).toHaveLength(1));
+  expect(screen.getByText(pageSentence).closest('[aria-label="Library status"]')).toBeTruthy();
+  expect(scheduled()).toHaveLength(1);
+  act(() => events.emit("source.wait", frames["source.wait"].data));
+  await waitFor(() => expect(screen.queryByText(pageSentence)).toBeNull());
+});
+
+it("a late project list after a library change cannot restore a page notice or name an inaccessible project", async () => {
+  const events = eventStreams();
+  let release!: () => void;
+  const held = new Promise<void>(done => { release = done; });
+  const list = vi.fn(async () => HttpResponse.json({ projects: [{ ...project(SEALED, "Locked", true), unlocked: false }, project(PLAIN, "Public", false)] }))
+    .mockImplementationOnce(async () => { await held; return HttpResponse.json(LIST); });
+  server.use(events.handler, http.get(url("/projects"), list), ...appearance());
+  window.history.replaceState(null, "", "/about");
+  render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
+  await waitFor(() => expect(events.active()).toBe(1));
+  act(() => events.emit("library.state", pageState));
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+  act(() => events.emit("library.state", { ...OPEN_STATE, libraryId: "lib-2", projectWarnings: { [SEALED]: [pageCode], [STRANGER]: [pageCode], [PLAIN]: [pageCode] } }));
+  await screen.findByText("Public");
+  await act(async () => release());
+  expect(screen.getAllByText(pageSentence)).toHaveLength(1);
+  expect(screen.queryByText("Locked")).toBeNull();
+  expect(screen.queryByText("Clinic interviews")).toBeNull();
+  act(() => events.emit("library.state", { open: false }));
+  await waitFor(() => expect(screen.queryByText(pageSentence)).toBeNull());
+});
+
 it("shows the scheduled-check warning on About, replaces it on live state, and shows it once on Library", async () => {
   const name = "مقابلات <b>Fieldwork</b>";
   let projects = { projects: [project(SEALED, name, true)] };
