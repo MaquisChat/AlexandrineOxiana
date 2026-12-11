@@ -33,7 +33,7 @@ def _action(client, action):
     return client.wait(response["id"])
 
 
-def test_external_download_lifecycle_uses_only_verified_artifacts(setup, tmp_path, monkeypatch):
+def test_external_download_lifecycle_uses_only_verified_artifacts(setup, tmp_path, monkeypatch, synthetic_storage_birth):
     location, component, _, _, replies, requests = setup
     drive = Path(location.folder_path)
     config = tmp_path / "settings"
@@ -51,11 +51,7 @@ def test_external_download_lifecycle_uses_only_verified_artifacts(setup, tmp_pat
         "marker": location.marker, "root": identity(drive), "tools": identity(drive / "tools"),
         "models": identity(drive / "models"),
     }
-    def birth(info):
-        return 1_000_000_056
-
-    from ao_worker import download_storage
-    monkeypatch.setattr(download_storage, "_birth_ns", birth)
+    synthetic_storage_birth(1, 56)
     monkeypatch.setattr(download_config, "_config", None)
     monkeypatch.setenv("AO_CONFIG_DIR", str(config))
     monkeypatch.setenv("AO_MODELS_DIR", str(models))

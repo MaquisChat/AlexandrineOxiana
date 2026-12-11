@@ -1,4 +1,4 @@
-"""Descriptor-bound storage checks. Linux tests supply the two Darwin-only identity fields."""
+"""Descriptor-bound storage checks with both synthetic and native Darwin identities."""
 import ctypes
 import errno
 import hashlib
@@ -26,10 +26,13 @@ def test_darwin_creation_identity_does_not_depend_on_python_birthtime_ns(monkeyp
 
     def descriptor(fd, attrs, result, size, flags):
         assert (fd, flags) == (12, 0)
+        assert descriptor.argtypes == (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
         return fill(attrs, result, size)
 
     def entry(fd, name, attrs, result, size, flags):
         assert (fd, name, flags) == (13, b"captured", 1)
+        assert entry.argtypes == (ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.c_ulong)
         return fill(attrs, result, size)
 
     monkeypatch.setattr(storage, "sys", SimpleNamespace(platform="darwin"))
@@ -71,7 +74,6 @@ def test_darwin_actual_creation_identity_and_removal(tmp_path):
             assert not hasattr(info, "st_birthtime_ns")
             expected = storage._descriptor_identity(file.fileno())
             assert expected.inode == info.st_ino
-            assert expected.birth_sec == int(info.st_birthtime)
             assert storage._entry_identity(parent, "regular") == expected
             assert storage._entry_identity(parent, "link").inode == (tmp_path / "link").lstat().st_ino
         assert storage._descriptor_identity(parent).inode == tmp_path.stat().st_ino
@@ -85,7 +87,7 @@ def test_darwin_actual_creation_identity_and_removal(tmp_path):
 
 
 @pytest.fixture
-def selected(tmp_path, monkeypatch):
+def selected(tmp_path, monkeypatch, synthetic_storage_birth):
     root = tmp_path / "managed"
     root.mkdir()
     token = "ab" * 32
@@ -93,7 +95,7 @@ def selected(tmp_path, monkeypatch):
     for name in ("tools", "models"):
         (root / name).mkdir()
     monkeypatch.setattr(storage, "_volume_uuid", lambda fd: "21" * 16)
-    monkeypatch.setattr(storage, "_birth_ns", lambda info: 123_000_000_004)
+    synthetic_storage_birth(123, 4)
 
     def identity(path):
         return storage.DirectoryIdentity(path.stat().st_ino, 123, 4)

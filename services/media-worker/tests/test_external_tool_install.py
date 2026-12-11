@@ -19,7 +19,7 @@ from ao_worker.jobs import JobCancelled
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, synthetic_storage_birth):
     root = tmp_path / "external"
     root.mkdir()
     for component in ("tools", "models"):
@@ -27,7 +27,7 @@ def setup(tmp_path, monkeypatch):
     token = "13" * 32
     (root / ".ao-download-location").write_text(token)
     monkeypatch.setattr(storage, "_volume_uuid", lambda fd: "21" * 16)
-    monkeypatch.setattr(storage, "_birth_ns", lambda info: 56)
+    synthetic_storage_birth(0, 56)
     def ident(path):
         return storage.DirectoryIdentity(path.stat().st_ino, 0, 56)
     location = storage.DownloadLocation(str(root), "21" * 16, token, ident(root),

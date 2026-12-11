@@ -65,7 +65,7 @@ def _volume_uuid(fd: int) -> str:
     attrs = struct.pack("=HHIIIII", 5, 0, 0, 0x80000000 | 0x00040000, 0, 0, 0)
     result = ctypes.create_string_buffer(20)
     getter = ctypes.CDLL(None, use_errno=True).fgetattrlist
-    getter.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    getter.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
     getter.restype = ctypes.c_int
     if getter(fd, attrs, result, len(result), 0) == -1:
         error = ctypes.get_errno()
@@ -92,16 +92,16 @@ def _darwin_identity(fd: int, name: str | None = None) -> DirectoryIdentity:
     layout = struct.Struct("=IqqQ")  # length, timespec seconds/nanoseconds, unsigned file ID
     result = ctypes.create_string_buffer(layout.size)
     libc = ctypes.CDLL(None, use_errno=True)
-    arguments = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    arguments = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
     if name is None:
         getter = libc.fgetattrlist
-        getter.argtypes = (ctypes.c_int, *arguments)
+        getter.argtypes = (ctypes.c_int, *arguments, ctypes.c_uint)
         getter.restype = ctypes.c_int
         status = getter(fd, attrs, result, layout.size, 0)
     else:
         fsopt_nofollow = 0x00000001
         getter = libc.getattrlistat
-        getter.argtypes = (ctypes.c_int, ctypes.c_char_p, *arguments)
+        getter.argtypes = (ctypes.c_int, ctypes.c_char_p, *arguments, ctypes.c_ulong)
         getter.restype = ctypes.c_int
         status = getter(fd, os.fsencode(name), attrs, result, layout.size, fsopt_nofollow)
     if status == -1:

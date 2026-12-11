@@ -71,6 +71,22 @@ class Client:
 
 
 @pytest.fixture
+def synthetic_storage_birth(monkeypatch):
+    """Supply a fixture's birth time while keeping descriptor and no-follow inode reads real."""
+    from ao_worker import download_storage as storage
+
+    def select(seconds, nanoseconds):
+        def darwin_identity(fd, name=None):
+            info = os.fstat(fd) if name is None else os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return storage.DirectoryIdentity(info.st_ino, seconds, nanoseconds)
+
+        monkeypatch.setattr(storage, "_darwin_identity", darwin_identity)
+        monkeypatch.setattr(storage, "_birth_ns", lambda info: seconds * 1_000_000_000 + nanoseconds)
+
+    return select
+
+
+@pytest.fixture
 def worker_env(tmp_path, monkeypatch):
     """Env for a worker: per-test tools dir, shared models cache, fake tools first on PATH."""
     models = Path(os.environ.get("AO_MODELS_DIR") or (Path.home() / ".cache" / "ao-worker-test-models"))
