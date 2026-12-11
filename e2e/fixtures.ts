@@ -52,6 +52,9 @@ import { QUIET_SETTLE_MS, QUIET_WAIT_MS, stillOutMessage } from "./quiet.js";
 /** The desktop shell's origin (apps/library-service/src/auth.ts SHELL_ORIGINS): the page is served here. */
 export const APP_ORIGIN = "http://tauri.localhost";
 
+/** A synthetic Chromium extension origin for the service's real pairing and capture routes. */
+export const EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
 export interface ApiAnswer<T = unknown> {
   status: number;
   body: T;
@@ -95,6 +98,23 @@ export interface AppHarness {
   grantFolder(dir: string): Promise<string>;
   /** The stand-in for the shell's folder chooser: only in a test that sets `test.use({ shellStub: true })`, else undefined. */
   chooser: ShellChooser | undefined;
+}
+
+/** Issues a code as the app and exchanges it for a token as the paired extension. */
+export async function pairExtension(app: AppHarness): Promise<string> {
+  const issued = await app.api<{ code: string }>("POST", "/extension/pair");
+  expect(issued.status).toBe(200);
+  expect(issued.body.code).toMatch(/^\d{6}$/);
+  const confirmed = await fetch(`${app.baseUrl}/extension/pair/confirm`, {
+    method: "POST",
+    headers: { origin: EXTENSION_ORIGIN, "content-type": "application/json" },
+    body: JSON.stringify({ code: issued.body.code }),
+  });
+  expect(confirmed.status).toBe(200);
+  const { token } = (await confirmed.json()) as { token: string };
+  expect(typeof token).toBe("string");
+  expect(token.length).toBeGreaterThan(0);
+  return token;
 }
 
 /** The fake downloaders the worker runs. */

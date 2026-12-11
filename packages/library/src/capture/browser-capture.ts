@@ -202,7 +202,10 @@ export async function captureBrowserPage(
   const v = validate(input);
   const stop = repo.lockStopOf(projectId);
   stop.throwIfAborted();
-  const result = await storeBrowserPage(repo, projectId, v, nonBlank(input.legalBasis)?.slice(0, 2000), opts.linkCapture, stop);
+  const given = nonBlank(input.legalBasis);
+  // Check the exact text both paths receive. A cut may remove the only visible character.
+  const basis = given && !/\p{Cs}/u.test(given) ? nonBlank(cutUnits(given, 2000)) : undefined;
+  const result = await storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop);
   // A lock, even followed by an unlock during cleanup, ends this request's access to the result.
   stop.throwIfAborted();
   return result;
@@ -217,6 +220,14 @@ async function storeBrowserPage(
   stop: AbortSignal,
 ): Promise<BrowserCaptureResult> {
   const { url, png, ex } = v;
+  const c = classifyUrl(url.href);
+  // A DNS root dot does not change the browser's platform. Keep the original cleaned
+  // address for provenance, and leave the downloader's input and eligibility alone.
+  if (url.hostname.endsWith(".")) {
+    const normalized = new URL(url.href);
+    normalized.hostname = url.hostname.slice(0, -1);
+    c.platform = classifyUrl(normalized.href).platform;
+  }
   let html: string | undefined;
   let htmlNote: string | undefined;
   if (v.html !== undefined) {
@@ -274,7 +285,7 @@ async function storeBrowserPage(
         const sourceId = download.sourceId;
         for (const f of files) {
           await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at)}`, ...(key ? { fromEncrypted: true } : {}) }, "browser_capture", {
-            platform: classifyUrl(url.href).platform,
+            platform: c.platform,
           });
           stop.throwIfAborted();
         }
@@ -291,7 +302,6 @@ async function storeBrowserPage(
     }
 
     // A source of its own, captured in the browser.
-    const c = classifyUrl(url.href);
     const social = c.platform !== "other";
     // Stage 2, Task 3 (R862): a web page's own declared details, only here, where its source is created (a merge above
     // changes none of the existing source's fields). A social post keeps what the extension read.

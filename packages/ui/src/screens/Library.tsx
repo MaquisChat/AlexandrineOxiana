@@ -143,6 +143,9 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [index, setIndex] = useState<{ done: number; total: number } | undefined>();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[] | undefined>();
+  // Only a live state frame and a project list from this service can identify a project's page-basis notice.
+  const [warningSource, setWarningSource] = useState<LibraryApi>();
+  const [listSource, setListSource] = useState<LibraryApi>();
   const [profiles, setProfiles] = useState<Record<string, ProfileId[]>>({});
   const [projectId, setProjectId] = useState<string | undefined>();
   const [unlockedHere, setUnlockedHere] = useState<Set<string>>(new Set());
@@ -472,8 +475,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       };
       try {
         for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
+          if (ac.signal.aborted) return;
           feed.event(e);
-          if ((e.type === "library.state" || e.type === "source.wait") && libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked) markGoneLockedRef.current();
+          const folder = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder);
+          if (e.type === "library.state" || e.type === "source.wait") {
+            if (folder?.projectsLocked) markGoneLockedRef.current();
+            if (folder?.gone || folder?.projectsLocked) setWarningSource(undefined);
+          }
           // A stream after a drop is open once its first event (the fresh state) arrives: what was missed is asked for.
           if (first) {
             first = false;
@@ -481,6 +489,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
           }
           if (e.type === "library.state" && e.data && typeof e.data === "object") {
             const d = e.data as LibraryState;
+            setWarningSource(d.open && d.libraryId === current.libraryId && !folder?.gone && !folder?.projectsLocked ? api : undefined);
             if (d.open === false) {
               setLibraryOpen(false);
               noteUnknownCreates();
@@ -493,7 +502,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             }
             setLibraryOpen(true);
             // Each event is the whole state: a reason, lock holder or index state it no longer names is gone.
-            setState(({ readOnlyReason: _r, lockedBy: _l, index: _i, ...s }) => ({ ...s, ...d }));
+            setState(({ readOnlyReason: _r, lockedBy: _l, index: _i, projectWarnings: _w, ...s }) => ({ ...s, ...d }));
             setStateSeq((n) => n + 1);
           }
           const zotero = zoteroSyncEventOf(e);
@@ -523,21 +532,25 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       } catch {
         // the stream dropped, did not open in time (FR-756 C) or fell silent (R641 D2): listen again shortly (a fresh state arrives first)
       }
-      if (!ac.signal.aborted) retry = setTimeout(() => void listen(), STREAM_LISTEN_AGAIN_MS);
+      if (!ac.signal.aborted) {
+        setWarningSource(undefined);
+        retry = setTimeout(() => void listen(), STREAM_LISTEN_AGAIN_MS);
+      }
     };
     void listen();
     return () => {
       ac.abort();
       clearTimeout(retry);
     };
-  }, [api, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
+  }, [api, current.libraryId, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
 
   // ---- projects and their profile badges ----
   const showProjects = useCallback((list: ProjectSummary[]) => {
+    setListSource(api);
     setProjects(list);
     // The badges are the profiles the service reads from each project's rules (R118).
     setProfiles(Object.fromEntries(list.map((p) => [p.id, knownProfiles(p.profiles)])));
-  }, []);
+  }, [api]);
   useEffect(() => {
     const ac = new AbortController();
     out.current.add("projects");
@@ -915,7 +928,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   const projectNames = useMemo(() => Object.fromEntries((projects ?? []).map((p) => [p.id, p.name])), [projects]);
   libraryNameRef.current = state.name ?? current.name;
-  const banners = bannersFor(state, { projectNames, index, ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
+  const accessibleProjects = warningSource === api && listSource === api ? projects ?? [] : [];
+  const banners = bannersFor(state, { projectNames, accessibleProjects, index, ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
   // FR-795 (R776): while the library's folder is gone nothing waits to be attached, and a renamed folder is never "back"
   // by itself; the notice on every screen says the rest.
   const readOnlyReason = state.readOnlyReason === "offline" ? "Nothing can be attached until the library's folder is back." : "This library is read-only.";

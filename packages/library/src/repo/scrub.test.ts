@@ -114,7 +114,7 @@ describe("R2: error text the system produced never stores an absolute path", () 
     const id = (await repo.attentionMarks(p.id))[0]!.id;
     await expect(repo.setAsideMark(p.id, id, "why")).rejects.toBeInstanceOf(PolicyDeniedError);
     const last = (await events(p.folder)).at(-1)!;
-    expect(last.decision?.reason).toMatch(/^Policy could not be evaluated/);
+    expect(last.decision?.reason).toBe("Policy could not be evaluated");
     expect(JSON.stringify(last)).not.toContain(tmp);
   });
 });

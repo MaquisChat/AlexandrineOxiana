@@ -43,7 +43,6 @@ import { decryptStream, encryptStream } from "../crypto/format.js";
 import { copyFileAtomic, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
 import { currentSourceStop, withSourceWaitReport } from "../fs/source-stop.js";
-import { scrubPaths } from "../app-settings.js";
 
 const SMALL_FILE_BYTES = 256 * 1024;
 import type { AuditInput } from "./audit-store.js";
@@ -428,20 +427,17 @@ export async function decide(
   prepareBrowserCapture?: InternalMutateOptions["prepareBrowserCapture"],
 ): Promise<Array<{ req: PolicyRequest; d: PolicyDecision }>> {
   let cfg: ReturnType<typeof parseGovernance> | undefined;
-  let cfgError: string | undefined;
   try {
     cfg = await governanceOf(core, st);
-  } catch (e) {
-    // Error text from the file system can name absolute paths: scrubbed here, where it is captured,
-    // before it becomes a recorded reason (Task 50 N5; the researcher's own text is never touched).
-    cfgError = `Policy could not be evaluated: ${scrubPaths(e instanceof Error ? e.message : String(e), [core.root])}`;
-    if (fallback) cfg = fallback;
+  } catch {
+    // Diagnostics can contain paths or excerpts of the rules. Neither belongs in the audit or refusal.
+    cfg = fallback;
   }
   const legalCategory = prepareBrowserCapture?.(cfg);
   const allowed: Array<{ req: PolicyRequest; d: PolicyDecision }> = [];
   for (const r of Array.isArray(reqs) ? reqs : [reqs]) {
     const req: PolicyRequest = { ...r, projectId: st.project.id, actor: r.actor ?? core.actor, now: r.now ?? at, tz: r.tz ?? core.zoneOf(st.project) };
-    let d = enforceConditions(core, st, cfg ? evaluate(cfg, req) : denyOf(cfgError!), req.store?.locationUnread === true);
+    let d = enforceConditions(core, st, cfg ? evaluate(cfg, req) : denyOf("Policy could not be evaluated"), req.store?.locationUnread === true);
     const refused = runRefuse(refuse, d, req);
     if (refused) d = denyOf(refused, d.warnings);
     if (d.result === "deny") {

@@ -236,7 +236,7 @@ export function SourceWaitNotice({
         const folder = libraryFolderOf(d.libraryFolder);
         noteLibraryState(client, d);
         setFolder(folder);
-        onLibraryState?.(folder?.projectsLocked ? undefined : d);
+        onLibraryState?.(folder?.gone || folder?.projectsLocked ? undefined : d);
         setClosed(d.open === false);
         show(d.open === false ? undefined : sourceWaitOf(d.sourceWait));
         return;
@@ -247,7 +247,7 @@ export function SourceWaitNotice({
       if ("libraryFolder" in d) {
         const folder = libraryFolderOf(d.libraryFolder);
         setFolder(folder);
-        if (folder?.projectsLocked) onLibraryState?.(undefined);
+        if (folder?.gone || folder?.projectsLocked) onLibraryState?.(undefined);
       }
       if (!("wait" in d)) return;
       const next = sourceWaitOf(d.wait);

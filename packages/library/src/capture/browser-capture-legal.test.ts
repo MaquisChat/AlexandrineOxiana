@@ -2,6 +2,8 @@
  * R415 d (FR-A11 review 2 M3): browser capture tests its legal basis with core's one `blank()`, so an
  * invisible basis (a zero-width space) is none — neither the request's nor the project's default is stored.
  */
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, type Kit } from "../export/test-kit.js";
@@ -67,7 +69,7 @@ describe("the basis of a new browser source", () => {
     expect(created[1]!.details?.txn).toBe(created[0]!.details?.txn);
   });
 
-  it.each([PAGE, POST])("no usable default for %s: one audited denial, no source", async (url) => {
+  it.each([PAGE, POST, "https://www.instagram.com./p/AbCdEf12345/", "https://M.YOUTUBE.COM%2E/watch?v=AbCdEf12345", "https://vm.tiktok.com。/AbCdEf12345/"])("no usable default for %s: one audited denial, no source", async (url) => {
     const p = await makeProject(kit, rules(url === PAGE ? {} : { "web-page": "secretPage" }), true);
     const count = (await auditEvents(kit, p)).length;
     await expect(captureBrowserPage(kit.repo, p.id, { url, screenshotPng })).rejects.toBeInstanceOf(PolicyDeniedError);
@@ -75,6 +77,33 @@ describe("the basis of a new browser source", () => {
     const events = (await auditEvents(kit, p)).slice(count);
     expect(events).toMatchObject([{ action: "store", decision: { result: "deny" }, details: { op: "source.create", legalCategory: "none" } }]);
     expect(JSON.stringify(events)).not.toMatch(/secret|privatepage|AbCdEf12345/);
+  });
+
+  it.each([
+    { host: "www.instagram.com.", platform: "instagram", basis: "secretPost" },
+    { host: "www.instagram.com.example.org.", platform: "other", basis: "secretPage" },
+  ])("classifies $host for storage without rewriting the downloader input or provenance", async ({ host, platform, basis }) => {
+    const p = await makeProject(kit, rules(both), true);
+    const url = "https://" + host + "/p/AbCdEf12345/";
+    const captureUrl = vi.fn(async () => ({ status: "failed" }));
+    const r = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng }, { linkCapture: { captureUrl } as unknown as LinkCapture });
+    expect(captureUrl).toHaveBeenCalledExactlyOnceWith(p.id, url, { transcribe: "project-default" });
+    const { source } = await kit.repo.getSource(p.id, r.sourceId);
+    expect(source.identifiers.platform).toBe(platform);
+    expect(source.provenance.originalUrl).toBe(url);
+    expect(source.provenance.legal.basis).toBe(basis);
+  });
+
+  it.each(['consent:\n  defaultLegalBasis: { web-page: "privateSecret"\n', 'consent:\n  requireLegalBasis: "privateSecret"\n'])("invalid governance %# exposes no diagnostic in the refusal or audit", async (yaml) => {
+    const p = await makeProject(kit, rules(both), true);
+    await writeFile(join(kit.lib.root, p.folder, "governance.yaml"), yaml);
+    const count = (await auditEvents(kit, p)).length;
+    const reason = "Policy could not be evaluated";
+    await expect(captureBrowserPage(kit.repo, p.id, { url: PAGE, screenshotPng, legalBasis: "secretGiven" })).rejects.toMatchObject({ reason, action: "capture" });
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+    const events = (await auditEvents(kit, p)).slice(count);
+    expect(events).toMatchObject([{ action: "capture", decision: { result: "deny", reason }, details: { op: "source.create", legalCategory: "given" } }]);
+    expect(JSON.stringify(events)).not.toMatch(/secret|privatepage|governance\.yaml/iu);
   });
 
   it("reads the default in force at store, even if it changed while the page was being prepared", async () => {
@@ -124,6 +153,21 @@ describe("the basis of a new browser source", () => {
 });
 
 describe("browser capture: a blank legal basis is none (R415 d)", () => {
+  it.each(["\u200b".repeat(1999) + "\u{E0100}x", "\u200b".repeat(2000) + "x", "\ud800", "text\udfff"])("a blank after clipping or malformed basis %# reaches neither downloader nor store", async (legalBasis) => {
+    const p = await makeProject(kit, rules({}), true);
+    const captureUrl = vi.fn(async () => ({ status: "failed" }));
+    await expect(captureBrowserPage(kit.repo, p.id, { url: POST, screenshotPng, legalBasis }, { linkCapture: { captureUrl } as unknown as LinkCapture })).rejects.toBeInstanceOf(PolicyDeniedError);
+    expect(captureUrl).toHaveBeenCalledExactlyOnceWith(p.id, POST, { transcribe: "project-default" });
+    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("preserves a whole pair and drops a split pair at the legal basis limit", async () => {
+    const p = await makeProject(kit, rules({}), true);
+    const basis = "a".repeat(1997) + "🌍";
+    const r = await captureBrowserPage(kit.repo, p.id, { url: PAGE, screenshotPng, legalBasis: basis + "🌍" });
+    expect((await kit.repo.getSource(p.id, r.sourceId)).source.provenance.legal.basis).toBe(basis);
+  });
+
   it("a zero-width-space basis in the request is not stored", async () => {
     const open = await makeProject(kit, GOV);
     const r = await captureBrowserPage(kit.repo, open.id, { url: "https://example.org/a", screenshotPng: tinyPng().toString("base64"), legalBasis: "​" });
