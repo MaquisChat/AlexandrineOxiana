@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { WEB_PAGE_BASIS_BORROWED_TEXT } from "../packages/shared/src/api/governance.js";
 import { EXTENSION_ORIGIN, OPEN_RULES, expect, libraryWithProject, pairExtension, test, type AppHarness } from "./fixtures.js";
 
 const TITLE = "Measuring the Spring Tide";
@@ -16,7 +17,6 @@ consent:
 `;
 
 const LEGAL_NOTE = "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.";
-const GLOBAL_NOTICE = "Web pages use this project's social-media legal basis until you set one for web pages.";
 const GOVERNANCE_WARNING = "Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this.";
 const WEB_BASIS_LABEL = "Default legal basis for web pages saved with the browser extension (recorded with each page that gives none)";
 const SOCIAL_BASIS_LABEL = "Default legal basis for social-media captures (recorded with each capture that gives none)";
@@ -48,7 +48,7 @@ test("a saved page is searchable and the borrowed-basis notices clear when its o
   });
   const token = await pairExtension(app);
   const html = await readFile(new URL("../tests/fixtures/pages/article.html", import.meta.url), "utf8");
-  const globalNotice = page.getByRole("status").getByText(GLOBAL_NOTICE, { exact: true });
+  const globalNotice = page.getByRole("status").getByText(WEB_PAGE_BASIS_BORROWED_TEXT, { exact: true });
   const governanceWarning = page.getByText(GOVERNANCE_WARNING, { exact: true });
 
   const sourceId = await test.step("saving from the paired extension reports the borrowed basis", async () => {
@@ -75,9 +75,14 @@ test("a saved page is searchable and the borrowed-basis notices clear when its o
 
     const details = page.getByRole("region", { name: "Source details" });
     await expect(details.getByRole("heading", { name: TITLE, exact: true })).toBeVisible();
-    await expect(details.getByText(AUTHOR, { exact: true })).toBeVisible();
+    await expect(details.getByText("Vale, Mira", { exact: true })).toBeVisible();
     await expect(details.getByText(SITE, { exact: true })).toBeVisible();
-    for (const [field, value] of [["Title", TITLE], ["Creators", AUTHOR], ["Container (journal or site name)", SITE]]) {
+    const declaredFields = [
+      ["Title", TITLE],
+      ["Creators", AUTHOR],
+      ["Container (journal or site name)", SITE],
+    ] as const;
+    for (const [field, value] of declaredFields) {
       await details.getByRole("button", { name: `${field}: Single source`, exact: true }).click();
       const check = page.getByRole("dialog", { name: `${field}: evidence`, exact: true });
       const evidence = check.getByRole("list", { name: `Evidence for ${field}` }).getByRole("listitem");
