@@ -7,7 +7,7 @@
  * settings can be shown.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
-import { SCHEDULED_CHECK_FAILED_WARNING } from "@ao/shared";
+import { SCHEDULED_CHECK_FAILED_WARNING, WEB_PAGE_BASIS_BORROWED_WARNING } from "@ao/shared";
 import { createClient, type ApiClient } from "./api/client";
 import { FIRST_READ_TIMEOUT_MS, readWithin } from "./api/firstRead";
 import { libraryApi, type LibraryState, type ProjectSummary } from "./api/library";
@@ -102,53 +102,62 @@ export function routeFor(loc: AppLocation, client: ApiClient, port?: number): Re
   return <Shell client={client} loc={loc} back={route?.back !== false} screen={screen} />;
 }
 
+const GLOBAL_WARNINGS = [SCHEDULED_CHECK_FAILED_WARNING, WEB_PAGE_BASIS_BORROWED_WARNING];
+type ProjectWarnings = Record<string, string[]>;
+
 /** On screens without the Library banner area, resolve the names for the warnings the stream currently reports. */
-function ScheduledCheckWarnings({ client, projectIds, onNameReadFailed }: {
+function ProjectWarningBanners({ client, warnings, onNameReadFailed }: {
   client: ApiClient;
-  projectIds: string[];
-  onNameReadFailed: (projectIds: string[]) => void;
+  warnings: ProjectWarnings;
+  onNameReadFailed: (warnings: ProjectWarnings) => void;
 }) {
-  const [banners, setBanners] = useState<BannerVariant[]>([]);
+  const [result, setResult] = useState<{ warnings: ProjectWarnings; banners: BannerVariant[] }>();
   useEffect(() => {
     const ac = new AbortController();
     const show = (projects: ProjectSummary[]) => {
       if (ac.signal.aborted) return;
       const byId = new Map(projects.map(p => [p.id, p]));
-      const visible = projectIds.filter(id => {
+      const visible = Object.keys(warnings).filter(id => {
         const project = byId.get(id);
         return !project?.encrypted || project.unlocked;
       });
-      const projectWarnings = Object.fromEntries(visible.map(id => [id, [SCHEDULED_CHECK_FAILED_WARNING]]));
+      const projectWarnings = Object.fromEntries(visible.map(id => [id, warnings[id]!]));
       const projectNames = Object.fromEntries(projects.filter(p => visible.includes(p.id)).map(p => [p.id, p.name]));
-      setBanners(bannersFor({ projectWarnings }, { projectNames }));
+      setResult({ warnings, banners: bannersFor({ projectWarnings }, { projectNames, accessibleProjects: projects }) });
     };
     const { projects } = libraryApi(client);
     void readWithin(signal => projects.list({ signal }), FIRST_READ_TIMEOUT_MS, ac.signal)
       .then(({ projects }) => show(projects), () => {
         if (ac.signal.aborted) return;
         show([]);
-        onNameReadFailed(projectIds);
+        onNameReadFailed(warnings);
       });
     return () => ac.abort();
-  }, [client, projectIds, onNameReadFailed]);
-  return banners.map((variant, i) => <StatusBanner key={i} variant={variant} />);
+  }, [client, warnings, onNameReadFailed]);
+  return result?.warnings === warnings && result.banners.map((variant, i) => <StatusBanner key={i} variant={variant} />);
 }
 
 function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocation; back: boolean; screen: ReactElement }) {
   const [projectsLocked, setProjectsLocked] = useState(false);
-  const [scheduledWarnings, setScheduledWarnings] = useState<{ client: ApiClient; key: string; projectIds: string[]; retryNames?: true }>();
-  const retryNamesOnNextFrame = useCallback((projectIds: string[]) => {
-    setScheduledWarnings(before => before?.projectIds === projectIds ? { ...before, retryNames: true } : before);
+  const [globalWarnings, setGlobalWarnings] = useState<{ client: ApiClient; key: string; warnings: ProjectWarnings; retryNames?: true }>();
+  const retryNamesOnNextFrame = useCallback((warnings: ProjectWarnings) => {
+    setGlobalWarnings(before => before?.warnings === warnings ? { ...before, retryNames: true } : before);
   }, []);
-  const noteScheduledWarnings = useCallback((state: LibraryState | undefined) => {
-    const projectIds = state?.open ? Object.entries(state.projectWarnings ?? {})
-      .filter(([, kinds]) => Array.isArray(kinds) && kinds.includes(SCHEDULED_CHECK_FAILED_WARNING))
-      .map(([id]) => id).sort() : [];
-    const key = JSON.stringify([state?.libraryId, projectIds]);
-    setScheduledWarnings(before => {
-      if (!projectIds.length) return undefined;
+  const noteGlobalWarnings = useCallback((state: LibraryState | undefined) => {
+    const warnings: ProjectWarnings = {};
+    if (state?.open && state.libraryId) {
+      for (const id of Object.keys(state.projectWarnings ?? {}).sort()) {
+        const kinds = state.projectWarnings?.[id];
+        const visible = GLOBAL_WARNINGS.filter(kind => Array.isArray(kinds) && kinds.includes(kind));
+        if (visible.length) warnings[id] = visible;
+      }
+    }
+    // Changing just the kind of a warning (e.g. a Governance save) must also invalidate a pending list read.
+    const key = JSON.stringify([state?.libraryId, warnings]);
+    setGlobalWarnings(before => {
+      if (!Object.keys(warnings).length) return undefined;
       if (before?.client === client && before.key === key && !before.retryNames) return before;
-      return { client, key, projectIds };
+      return { client, key, warnings };
     });
   }, [client]);
   const projectId = projectInQuery(loc.search);
@@ -163,9 +172,9 @@ function Shell({ client, loc, back, screen }: { client: ApiClient; loc: AppLocat
   return (
     <>
       {/* FR-783 (R735): saving waits on a file that has not answered: said at the top of every screen, above "Back to library". */}
-      <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} onLibraryState={noteScheduledWarnings} />
-      {!isLibraryPath(path) && scheduledWarnings?.client === client && (
-        <ScheduledCheckWarnings key={scheduledWarnings.key} client={client} projectIds={scheduledWarnings.projectIds} onNameReadFailed={retryNamesOnNextFrame} />
+      <SourceWaitNotice client={client} loc={loc} onProjectsLocked={setProjectsLocked} onLibraryState={noteGlobalWarnings} />
+      {!isLibraryPath(path) && globalWarnings?.client === client && (
+        <ProjectWarningBanners client={client} warnings={globalWarnings.warnings} onNameReadFailed={retryNamesOnNextFrame} />
       )}
       {back && <BackToLibrary projectId={projectId} />}
       {shut ? (

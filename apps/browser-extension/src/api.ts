@@ -13,6 +13,11 @@
  */
 import type { BrowserCaptureBody, BrowserCaptureResult, ProjectChoice } from "./types.js";
 
+export function captureMessage(result: BrowserCaptureResult, notes: readonly string[]): string {
+  const outcome = result.status === "merged" ? "added to the downloaded source" : "saved to your library";
+  return [`Captured: ${outcome}.`, ...notes, result.htmlNote, result.legalNote].filter(Boolean).join(" ");
+}
+
 /** The part of storage.local this module uses (a stand-in in tests). */
 export interface LocalStorageArea {
   get(key: string): Promise<Record<string, unknown>>;

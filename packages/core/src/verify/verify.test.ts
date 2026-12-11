@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FieldEvidence, SourceDraft, SourceFile } from "../model/index.js";
+import { sourceName } from "./checks.js";
 import { TITLE_AGREE, normalizeTitle, titleNumbers, titleSimilarity, titlesAgree } from "./evidence.js";
 import type { LookupEvidence } from "./evidence.js";
 import { REQUIRED_FIELDS, applyVerification, recheckSourceFile, verifyDraft } from "./recheck.js";
@@ -311,6 +312,16 @@ describe("identifier integrity", () => {
 });
 
 describe("cross-source conflict", () => {
+  it("distinguishes a declared title from the extension's reading of the web page", () => {
+    const caption = ev("/title", "Birds of the Arctic", "page-dom", { provider: "browser-extension" });
+    const declared = ev("/title", "Rivers of Memory", "page-dom", { provider: "page-declared" });
+    const title = verifyDraft(draft(), [caption, declared], {}).fields["/title"]!;
+    expect(title.status).toBe("conflict");
+    expect(title.reason).toContain('"Birds of the Arctic" (from the web page)');
+    expect(title.reason).toContain('"Rivers of Memory" (from the details the page declares)');
+    expect(sourceName(ev("/title", "A", "page-dom"))).toBe("the web page");
+    expect(sourceName(ev("/title", "A", "lookup", { provider: "page-declared" }))).toBe("an online lookup (page-declared)");
+  });
   it("flags very different titles and lists both values and sources", () => {
     const evs = [ev("/title", "Rivers of Memory", "embedded"), ev("/title", "Quantum chromodynamics", "lookup", { provider: "crossref" })];
     const f = verifyDraft(draft(), evs, {}).fields["/title"]!;

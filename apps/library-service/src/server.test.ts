@@ -807,6 +807,38 @@ describe("browser extension pairing (R96)", () => {
     expect(denied.json().error.code).toBe("POLICY_DENIED");
   });
 
+  it("POST /capture/browser tells the extension only when a page borrowed the social basis", async () => {
+    await openNewLibrary();
+    const pid = await newProject(OPEN_GOV.replace("requireLegalBasis: false", "requireLegalBasis: false\n  defaultLegalBasis: { social-media: privateDefault }") + "captureMethods: [browser_capture]\n", true);
+    const token = await pair();
+    const events: unknown[] = [];
+    svc.state.events.subscribe((e) => { if (e.type === "capture.progress") events.push(e.data); });
+    const save = (url: string, legalBasis?: string) => svc.app.inject({
+      method: "POST",
+      url: "/capture/browser",
+      headers: { authorization: `Bearer ${token}`, origin: EXT, "content-type": "application/json" },
+      payload: JSON.stringify({ projectId: pid, url, legalBasis, screenshotPng: tinyPng().toString("base64"), legalNote: "privateForgery", auditDetails: { legalCategory: "privateForgery" } }),
+    });
+    const page = "https://example.org/a";
+    const borrowed = await save(page);
+    expect(borrowed.statusCode, borrowed.body).toBe(200);
+    expect(borrowed.json()).toEqual({
+      status: "created",
+      sourceId: expect.any(String),
+      legalNote: "This page was saved under the project's legal basis for social media, because none is set for web pages yet. Set one on the project's Governance screen in the app.",
+    });
+    const given = await save(page, "privateGiven");
+    const post = await save("https://www.instagram.com/p/AbCdEf12345/");
+    for (const r of [given, post]) expect(r.json()).toEqual({ status: "created", sourceId: expect.any(String) });
+    expect(events).toHaveLength(3);
+    expect(JSON.stringify(events)).not.toMatch(/legalNote|privateDefault|privateGiven|privateForgery/);
+    expect((await call({ method: "POST", url: `/projects/${pid}/lock` })).status).toBe(200);
+    const locked = await save(page);
+    expect(locked.statusCode).toBe(423);
+    expect(locked.json().error.code).toBe("PROJECT_LOCKED");
+    expect(locked.body + logs).not.toMatch(/legalNote|privateDefault|privateGiven|privateForgery/);
+  });
+
   it("Ruling R847 (1): a saved page's text in work holds neither the capture's answer, nor a move, nor the quit: its worker ends at each", async () => {
     const held = await holdPageTextWorkers();
     pageTextTuning.timeoutMs = 60_000;

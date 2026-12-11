@@ -1,3 +1,7 @@
+/** Standing project warning in library.state. The legal basis itself stays out of the frame. */
+export const WEB_PAGE_BASIS_BORROWED_WARNING = "web-page-basis-borrowed";
+export const WEB_PAGE_BASIS_BORROWED_TEXT = "Web pages use this project's social-media legal basis until you set one for web pages.";
+
 /**
  * Whether the policy engine can read a project's rules file (R379 FR-A18, R58). The policy engine
  * reads governance.yaml strictly: an unknown key, a wrong type or a bad value makes the file

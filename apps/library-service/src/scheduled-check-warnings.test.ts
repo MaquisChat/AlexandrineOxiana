@@ -27,13 +27,64 @@ afterEach(async () => {
   await svc.close();
   await rm(tmp, { recursive: true, force: true });
 });
-async function project(encrypted: boolean) {
-  const r = await post("/projects", { name: "Study", governanceYaml: OPEN_GOV, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } });
+async function project(encrypted: boolean, governanceYaml = OPEN_GOV) {
+  const r = await post("/projects", { name: "Study", governanceYaml, encryption: encrypted ? { enabled: true, passphrase: PASS } : { enabled: false } });
   expect(r.statusCode, r.body).toBe(200);
   await svc.state.idle();
   return r.json().project.id as string;
 }
 const flags = (frame: Record<string, unknown>, id: string) => (frame.projectWarnings as Record<string, string[]> | undefined)?.[id] ?? [];
+const pageWarning = "web-page-basis-borrowed";
+const rules = (social = "private-social-reason", page?: string, browser = true) => OPEN_GOV
+  .replace("  requireLegalBasis: false", `  requireLegalBasis: false\n  defaultLegalBasis: { social-media: "${social}"${page ? `, web-page: "${page}"` : ""} }`)
+  .replace("downloader]", browser ? "downloader, browser_capture]" : "downloader]");
+
+it("publishes only the borrowed-basis flag when Governance changes, including invisible defaults and browser capture being off", async () => {
+  const id = await project(false);
+  const url = `/projects/${id}/governance`;
+  const frames: Record<string, unknown>[] = [];
+  svc.state.events.subscribe((e) => { if (e.type === "library.state") frames.push(structuredClone(e.data)); });
+  const save = async (yaml: string, shown: boolean) => {
+    const read = await svc.app.inject({ method: "GET", url, headers });
+    frames.length = 0;
+    const response = await svc.app.inject({ method: "PUT", url, headers, payload: { yaml, baseSha256: read.json().sha256, reason: "Approved" } });
+    expect(response.statusCode, response.body).toBe(200);
+    await svc.state.idle();
+    expect(frames.length).toBeGreaterThan(0);
+    expect(flags(frames.at(-1)!, id).includes(pageWarning)).toBe(shown);
+    expect(JSON.stringify(frames)).not.toMatch(/private-(social|web)-reason/);
+  };
+  await save(rules(), true);
+  await save(rules(undefined, "private-web-reason"), false);
+  await save(rules(undefined, "\u200b"), true);
+  await save(rules("\u200b"), false);
+  await save(rules(undefined, undefined, false), false);
+});
+
+it("drops a borrowed-basis warning at lock and reads it again on unlock", async () => {
+  const id = await project(true, rules());
+  const state = svc.state;
+  expect(flags(state.libraryState(), id)).toContain(pageWarning);
+  const locked = state.lockEncryptedNow(state.requireSession(), id, "lock");
+  expect(flags(state.libraryState(), id)).not.toContain(pageWarning);
+  await locked;
+  expect((await state.projectWarnings(state.requireSession()))[id]).not.toContain(pageWarning);
+  expect((await post(`/projects/${id}/unlock`, { secret: PASS })).statusCode).toBe(200);
+  await state.idle();
+  expect(flags(state.libraryState(), id)).toContain(pageWarning);
+});
+
+it("does not carry a page warning while the library folder is gone, even for a plain project", async () => {
+  const id = await project(false, rules());
+  const state = svc.state;
+  const session = state.requireSession();
+  expect(flags(state.libraryState(), id)).toContain(pageWarning);
+  state.onFolderAnswer(session, { kind: "gone", code: "ENOENT" });
+  state.onFolderAnswer(session, { kind: "gone", code: "ENOENT" });
+  expect(flags(state.libraryState(), id)).not.toContain(pageWarning);
+  expect((await state.projectWarnings(session))[id]).not.toContain(pageWarning);
+  await state.folderGoneSettled();
+});
 
 it("publishes the latest failure notice on a recorded refusal and after set, pause, resume and remove", async () => {
   const id = await project(false);
@@ -63,13 +114,14 @@ it("publishes the latest failure notice on a recorded refusal and after set, pau
 });
 
 it.each(["lock", "unlock", "close", "switch"] as const)("an in-flight warning read cannot republish a private warning after %s", async (end) => {
-  const id = await project(true);
+  const id = await project(true, rules());
   const state = svc.state;
   const s = state.requireSession();
   const sch = await library.setSchedule(s.repo, id, input);
   await library.recordScheduleOutcome(s.repo, id, sch.id, { kind: "failed", at: sch.setAt, code: "FAILED" });
   await state.projectWarnings(s);
   expect(flags(state.libraryState(), id)).toContain(warning);
+  expect(flags(state.libraryState(), id)).toContain(pageWarning);
   let release!: (v: string[]) => void;
   vi.spyOn(library, "projectWarnings").mockImplementationOnce(() => new Promise<string[]>((done) => { release = done; }));
   const late = state.projectWarnings(s);
@@ -89,11 +141,15 @@ it.each(["lock", "unlock", "close", "switch"] as const)("an in-flight warning re
   } else {
     expect((await post("/libraries", { path: join(tmp, "other"), name: "Other" })).statusCode).toBe(200);
   }
-  release([warning]);
-  expect((await late)[id] ?? []).not.toContain(warning);
+  release([warning, pageWarning]);
+  const answer = (await late)[id] ?? [];
+  expect(answer).not.toContain(warning);
+  expect(answer).not.toContain(pageWarning);
   expect(flags(state.libraryState(), id)).not.toContain(warning);
+  expect(flags(state.libraryState(), id)).not.toContain(pageWarning);
   await state.idle();
   expect(frames.some((frame) => flags(frame, id).includes(warning))).toBe(false);
+  expect(frames.some((frame) => flags(frame, id).includes(pageWarning))).toBe(false);
 });
 
 it.each(["publisher first", "request first"] as const)("publishes the newest completed warning read when a request overlaps a publisher: %s", async (order) => {
@@ -109,7 +165,7 @@ it.each(["publisher first", "request first"] as const)("publishes the newest com
   // The independent read performed on opening an event stream or checking integrity.
   const request = state.projectWarnings(s);
   expect(reads).toHaveLength(2);
-  const failed = [warning, "permissions-not-set"];
+  const failed = [warning, pageWarning, "permissions-not-set"];
   const cleared = ["permissions-not-set"];
   if (order === "publisher first") {
     reads[0]!(failed);

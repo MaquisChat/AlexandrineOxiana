@@ -92,7 +92,7 @@ import {
   WATCH_REASONS,
 } from "@ao/library";
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
-import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, SCHEDULED_CHECK_FAILED_WARNING, oldCopiesPendingText } from "@ao/shared";
+import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, SCHEDULED_CHECK_FAILED_WARNING, WEB_PAGE_BASIS_BORROWED_WARNING, oldCopiesPendingText } from "@ao/shared";
 import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
@@ -103,6 +103,7 @@ import { ApiError, errorLogFields, eventError, kindNote } from "./errors.js";
 
 /** The watched folders' own warnings (`WATCH_REASONS`, and the set-aside choices' sentence of `watch-choices.ts`). */
 const WATCH_WARNINGS = [WATCH_REASONS.settingsUnreadable, "This computer's choices for its watched folders were damaged"];
+const privateProjectWarning = (kind: string) => kind === SCHEDULED_CHECK_FAILED_WARNING || kind === WEB_PAGE_BASIS_BORROWED_WARNING;
 import { heldBy, lookupHeldUntil } from "./look-up-holds.js";
 import { EventBus } from "./events.js";
 import { MediaTickets } from "./media.js";
@@ -2452,6 +2453,12 @@ export class ServiceState {
     if (!entry || entry.gone) return;
     const gone: NonNullable<LibraryFolderEntry["gone"]> = {};
     entry.gone = gone;
+    // Invalidate reads taken before the folder disappeared, including for plain projects and kept keys.
+    if (this.session === s) {
+      this.warningLockEpoch++;
+      this.cachedProjectWarnings = Object.fromEntries(Object.entries(this.cachedProjectWarnings).map(([id, kinds]) =>
+        [id, kinds.filter((kind) => kind !== WEB_PAGE_BASIS_BORROWED_WARNING)]));
+    }
     // 1. The handle is read-only (offline) at once, synchronously. Not awaited: `markOffline` waits for a heartbeat write
     //    already in progress (R21 T4 review M5), and nothing below waits for that write.
     void markOffline(s.lib).catch(() => {});
@@ -2586,9 +2593,9 @@ export class ServiceState {
       }
     }
     entry.kept = undefined;
-    // A quiet close holds a public state frame while keys are carried. Keep schedule warnings out of that snapshot.
+    // A quiet close holds a public state frame while keys are carried. Keep private warnings out of that snapshot.
     const publicWarnings = Object.fromEntries(Object.entries(this.cachedProjectWarnings).map(([id, kinds]) =>
-      [id, kinds.filter((kind) => kind !== SCHEDULED_CHECK_FAILED_WARNING)]));
+      [id, kinds.filter((kind) => !privateProjectWarning(kind))]));
     const run: GoneReopen = { superseded: false, gone, state: { ...this.libraryState(), projectWarnings: publicWarnings }, carried, unlocked: new Set(), lockAsked: new Set() };
     this.goneReopen = run;
     if (keysUp && carried.size) run.keysTimer = this.everyKeysTick(keysUp, () => this.carriedTimeUp(run));
@@ -2922,8 +2929,8 @@ export class ServiceState {
     if (s.repo.getProject(id).encryption.enabled && this.session === s) {
       this.warningLockEpoch++;
       const kinds = this.cachedProjectWarnings[id];
-      if (kinds?.includes(SCHEDULED_CHECK_FAILED_WARNING)) {
-        this.cachedProjectWarnings = { ...this.cachedProjectWarnings, [id]: kinds.filter((kind) => kind !== SCHEDULED_CHECK_FAILED_WARNING) };
+      if (kinds?.some(privateProjectWarning)) {
+        this.cachedProjectWarnings = { ...this.cachedProjectWarnings, [id]: kinds.filter((kind) => !privateProjectWarning(kind)) };
         if (why === "lock") this.events.publish("library.state", this.libraryState());
       }
     }

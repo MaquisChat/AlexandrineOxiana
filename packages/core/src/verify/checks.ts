@@ -395,6 +395,7 @@ export function checkCrossSource(field: string, c: CheckCtx): FieldVerification 
 
 export function sourceName(e: Pick<FieldEvidence, "source">): string {
   const k = e.source.kind;
+  if (k === "page-dom" && e.source.provider === "page-declared") return "the details the page declares";
   const base: Record<string, string> = {
     embedded: "the file's embedded data", lookup: "an online lookup", "platform-json": "the platform data",
     "page-dom": "the web page", filename: "the file name", ai: "AI", zotero: "Zotero", refman: "Reference Manager", ocr: "text recognition", user: "the researcher",

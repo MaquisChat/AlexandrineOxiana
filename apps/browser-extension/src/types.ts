@@ -37,6 +37,7 @@ export interface BrowserCaptureResult {
   sourceId: string;
   status: "created" | "merged";
   htmlNote?: string;
+  legalNote?: string;
 }
 
 /** Messages the popup and the page overlay send to the background. */

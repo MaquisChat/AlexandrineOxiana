@@ -10,13 +10,15 @@ import {
   INCOMPLETE_ROLLBACK_BANNER,
   SCHEDULED_CHECK_FAILED_WARNING,
   SCHEDULED_CHECK_TEXT,
+  WEB_PAGE_BASIS_BORROWED_TEXT,
+  WEB_PAGE_BASIS_BORROWED_WARNING,
   ZOTERO_SYNC_SENTENCES,
   isDeviceNoticeKind,
   oldCopiesPendingText,
   type DeviceNoticeKind,
   type IncompleteRollback,
 } from "@ao/shared";
-import { errorText, type IntegrityWarning, type LibraryState } from "../api/library";
+import { errorText, type IntegrityWarning, type LibraryState, type ProjectSummary } from "../api/library";
 import { inAppLink, PATHS } from "../navigation";
 import { UserText } from "./UserText";
 import "./library.css";
@@ -136,6 +138,7 @@ const WARNINGS: Record<string, (p: string, n: number) => string> = {
   "audit-append-failed-at-open": (p) => `A check made while opening ${p} could not be recorded in the audit log, so changes to ${p} are off until the library is opened again.`,
   "backup-failed": (p) => `The last automatic backup of ${p} failed. Your sources are unchanged; the backup is tried again tomorrow, or make one now with “Back up now” on the project's Governance screen.`,
   [SCHEDULED_CHECK_FAILED_WARNING]: SCHEDULED_CHECK_TEXT.failureWarning,
+  [WEB_PAGE_BASIS_BORROWED_WARNING]: () => WEB_PAGE_BASIS_BORROWED_TEXT,
   "deleted-records-unreadable": (p) =>
     `The record of deleted items in ${p} could not be read. It was set aside; deleting still works, but re-importing from Zotero is paused until the record is reset.`,
   "annotations-unreadable": (p) => `Some annotations in ${p} could not be read. The sources still open; the annotations that could not be read are not shown.`,
@@ -236,6 +239,9 @@ const PLACE_WARNINGS: Record<string, (n: number, place: string) => string> = {
  * `count`: how many warnings of this kind in this project the sentence stands for (R484 f).
  */
 function warningSentence(kind: string, project: string, count = 1, state?: IncompleteRollback, place?: string): ReactNode {
+  if (kind === WEB_PAGE_BASIS_BORROWED_WARNING) {
+    return <><UserText>{project}</UserText><br /><span>{WEB_PAGE_BASIS_BORROWED_TEXT}</span></>;
+  }
   const mark = "\u0000";
   const placeMark = "\u0001";
   return warningText(kind, mark, count, state, place === undefined ? undefined : placeMark)
@@ -419,6 +425,8 @@ export function volumeOf(path: string): string {
 
 export interface BannerContext {
   projectNames?: Record<string, string>;
+  /** A page-basis notice must be attributable to an accessible project in this library. */
+  accessibleProjects?: ProjectSummary[];
   index?: { done: number; total: number } | undefined;
   /** Read by nothing since FR-795 (no banner for "offline"); kept for callers that still pass it. */
   volume?: string;
@@ -473,6 +481,7 @@ export function bannersFor(state: Partial<Pick<LibraryState, "mode" | "readOnlyR
   }
   for (const [pid, list] of Object.entries(state.projectWarnings ?? {})) {
     for (const w of list) {
+      if (w === WEB_PAGE_BASIS_BORROWED_WARNING && !ctx.accessibleProjects?.some(p => p.id === pid && p.unlocked === true)) continue;
       const project = ctx.projectNames?.[pid] ?? "a project";
       // The old copies behind the warning (R409 d): every sentence that applies, and each known place,
       // also under "could not be checked" (R429 f).

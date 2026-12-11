@@ -5,11 +5,42 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeKit, makeProject, OPEN_GOV, type Kit } from "../export/test-kit.js";
 import { pauseSchedule, projectWarnings, recordScheduleOutcome, removeSchedule, resumeSchedule, setSchedule } from "./repo.js";
 import * as schedules from "./schedules.js";
+import * as io from "./io.js";
 
 let kit: Kit;
 beforeEach(async () => { kit = await makeKit(); });
 afterEach(async () => { vi.restoreAllMocks(); await kit.close(); });
 const input = { every: "daily", options: {}, url: "https://www.youtube.com/@study" } as const;
+
+it("shows the borrowed-basis warning only from accessible rules, dropping even a completed read overtaken by a lock", async () => {
+  const rules = OPEN_GOV.replace("downloader]", "downloader, browser_capture]").replace("consent:", "consent:\n  defaultLegalBasis: { social-media: approval }");
+  const { id, folder } = await makeProject(kit, rules, true);
+  const file = join(kit.lib.root, folder, "governance.yaml");
+  const flags = () => projectWarnings(kit.repo, id);
+  const code = "web-page-basis-borrowed";
+  expect(await flags()).toContain(code);
+  await writeFile(file, "invalid: [");
+  expect(await flags()).not.toContain(code);
+  await writeFile(file, rules);
+  const read = io.readMaybe;
+  let reads = 0;
+  vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
+    const bytes = await read(path, signal);
+    if (path === file) {
+      reads++;
+      await kit.repo.lockProject(id);
+    }
+    return bytes;
+  });
+  const pending = vi.spyOn(kit.repo, "lockPending").mockReturnValue(true);
+  expect(await flags()).not.toContain(code);
+  expect(reads).toBe(0);
+  pending.mockRestore();
+  expect(await flags()).not.toContain(code);
+  expect(reads).toBe(1);
+  expect(await flags()).not.toContain(code);
+  expect(reads).toBe(1);
+});
 
 it("projectWarnings has scheduled-check-failed after a refused check; not after a later completed one, a pause or a removal", async () => {
   const { id } = await makeProject(kit);

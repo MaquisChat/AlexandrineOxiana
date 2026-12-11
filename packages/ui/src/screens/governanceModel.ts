@@ -5,6 +5,7 @@
  * edits to the YAML text that keep its comments.
  */
 import { isMap, parseDocument, type Document } from "yaml";
+import { nonBlank } from "@ao/core/blank";
 import { ACQUIRE_METHODS, CAPTURE_METHODS } from "@ao/core/governance/schema";
 import type { Profile } from "../api/governance";
 
@@ -59,8 +60,13 @@ export const ACQUIRE_LABEL: Record<AcquireMethod, string> = {
 };
 /** The methods that capture from the web: what a capture also needs (R41) is said next to them. */
 export const WEB_CAPTURE_METHODS: readonly CaptureMethod[] = ["browser_capture", "downloader", "official_api"];
-/** The data category whose default legal basis captures from the web use (the library's LEGAL_CATEGORY). */
 export const WEB_LEGAL_CATEGORY = "social-media";
+export const PAGE_LEGAL_CATEGORY = "web-page";
+
+export function pageBasisBorrowed(cfg: Config): boolean {
+  const bases = cfg.consent.defaultLegalBasis;
+  return Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("browser_capture") && !!nonBlank(bases?.[WEB_LEGAL_CATEGORY]) && !nonBlank(bases?.[PAGE_LEGAL_CATEGORY]);
+}
 
 export const ENCRYPTION_LEVELS = ["required", "optional", "off"] as const;
 export const LOCATION_LEVELS = ["strip", "coarsen", "keep"] as const;
@@ -277,7 +283,8 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
  */
 export function captureNeeds(cfg: Config, today: string): string[] {
   const out: string[] = [];
-  const fallback = cfg.consent.defaultLegalBasis?.[WEB_LEGAL_CATEGORY]?.trim();
+  const bases = cfg.consent.defaultLegalBasis;
+  const fallback = nonBlank(bases?.[PAGE_LEGAL_CATEGORY]) ?? nonBlank(bases?.[WEB_LEGAL_CATEGORY]);
   if (cfg.identifiability.containsIdentifiable && cfg.consent.requireLegalBasis && !fallback) {
     out.push(
       "A legal basis, because this project holds identifiable data and its rules require one. The Capture screen asks for it with each capture; the browser extension cannot, so its captures are refused until a default legal basis is set below.",

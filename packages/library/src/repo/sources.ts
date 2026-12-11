@@ -10,6 +10,7 @@ import {
   Source,
   SourceDraft,
   SourceFile,
+  effectivePolicy,
   encName,
   eventDayForFolderName,
   newId,
@@ -29,7 +30,8 @@ import {
 import { GovernanceViolationError, ImmutableProvenanceError, NotFoundError } from "./errors.js";
 import { hashSource } from "../fs/atomic.js";
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
-import { runMutation, type RefuseHook, type MutateRequest, type Tx } from "./mutate.js";
+import { runMutation, type RefuseHook, type InternalMutateOptions, type MutateRequest, type Tx } from "./mutate.js";
+import { legalBasisFor, type LegalChoice } from "../capture/legal-basis.js";
 import { readFullData, writeProjectData } from "./projects.js";
 import { assignableWorkspaceTags, refuseUnknownTags } from "./collections.js";
 import { assignCodes, loadPseudonyms, participantNames, savePseudonyms } from "./pseudonyms.js";
@@ -59,7 +61,11 @@ export interface SourceInputFile {
   noFollow?: boolean;
 }
 
+/** Package-internal. Only captureBrowserPage asks to resolve defaults and needs the borrowing decision back. */
+export const browserCaptureDefaults = Symbol("browserCaptureDefaults");
+
 export interface CreateSourceOptions {
+  [browserCaptureDefaults]?: { stop: AbortSignal; borrowed?: boolean };
   provenance: Provenance;
   fieldEvidence?: FieldEvidence[];
   verification?: Record<string, FieldVerification>;
@@ -483,12 +489,32 @@ export async function createSource(
   core.assertWritable();
   const draft = SourceDraft.parse(draftIn);
   const provenance = Provenance.parse(opts.provenance);
+  const requests = createRequests(draft, provenance, opts, internal.captureAuthorized === true);
+  const mutation: InternalMutateOptions = { op: "source.create", ...(internal.refuse ? { refuse: internal.refuse } : {}) };
+  const browser = opts[browserCaptureDefaults];
+  if (browser && provenance.captureMethod === "browser_capture") {
+    // A rules edit may be ahead of this capture in the write queue. Resolve the basis and identifiability
+    // from the very policy that decides the store, and use the same values in the immutable provenance.
+    let legalCategory: LegalChoice["category"];
+    mutation.prepareBrowserCapture = (cfg) => {
+      browser.stop.throwIfAborted();
+      const policy = cfg && effectivePolicy(cfg).policy;
+      const choice = legalBasisFor(policy, draft.type === "webpage" ? "web-page" : "social-media", provenance.legal.basis);
+      provenance.identifiable = policy?.identifiability.containsIdentifiable ?? true;
+      provenance.legal = { status: "unknown", ...(choice.basis ? { basis: choice.basis } : {}) };
+      requests[requests.length - 1] = storeRequest(provenance, opts.hasLocation === true, opts.locationUnread === true);
+      browser.borrowed = choice.category === "social-media-borrowed";
+      legalCategory = choice.category;
+      return legalCategory;
+    };
+    mutation.auditDetails = () => ({ legalCategory });
+  }
   return runMutation(
     core,
     projectId,
-    createRequests(draft, provenance, opts, internal.captureAuthorized === true),
+    requests,
     (tx) => writeNewSource(core, tx, projectId, draft, provenance, files, opts, internal.inTx),
-    { op: "source.create", ...(internal.refuse ? { refuse: internal.refuse } : {}) },
+    mutation,
   );
 }
 
