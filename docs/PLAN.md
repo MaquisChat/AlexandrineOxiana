@@ -1,8 +1,8 @@
 # PLAN — finishing Phase 1
 
-**Current status:** Read the newest update below and ledger ruling R1039. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
+**Current status:** Read the newest update below and ledger ruling R1040. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
 
-**Stage 2 resumed on 11 December 2026 UTC.** The recorded owner choices A–E supersede the draft recommendations. The owner approved the global E(b) notice as a supplement to Governance N6. Stage 1 `held/p2s1-stage1-join` at `853170d3` passed hosted CI #477 and was integrated with accepted Stage 2 `held/p2s2-join` at `02c8eb35`, which includes reviewed web-page text and details plus destruction tests. The local `p2s2-next` join is `d075a478`. The only conflict was resolved by combining the packaging comments in `build.mjs`. Join verification is pending. Task 1 engine, Governance, extension, global notice, and N7 work are under development. [Stage 2 plan](superpowers/plans/2026-12-03-saved-pages-searchable.md)
+**Stage 2 Task 1 is in verification (11 December 2026 UTC).** The first Chrome rehearsal saved a synthetic article through the paired API, found a body word in search, and checked the declared evidence. Setting the web-page basis with a reason cleared both notices. A second capture had no borrowing note. Final malformed-default recheck and integration are pending. R1040 records the Task 1 rulings and remaining Stage 2 decisions. [Stage 2 plan](superpowers/plans/2026-12-03-saved-pages-searchable.md)
 
 The private **Build 30 Mac checks** checklist covers both owner checks. It saves answers in the browser so the owner can copy them to chat. The Apple Silicon download was verified on 10 December. [Build 30 instructions](review/test-build-30.md)
 

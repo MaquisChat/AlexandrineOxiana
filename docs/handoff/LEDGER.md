@@ -4472,4 +4472,14 @@ Mac #45 passed on application SHA `39a41016`, matching `84aefce3` except for the
 
 (3) Mac #45 remains available pending the physical external-drive check. The Linux product test job in CI #478 passed. Commit `84aefce3` corrected the stale Rust desktop assertion, and all desktop checks passed in CI #479. The Linux `pnpm test` step in #479 failed. GitHub blocked access to the log and report, so the cause remains open. [Mac #45](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697138123) · [CI #478](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697132498) · [CI #479](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697755152)
 
-Next ruling R1040. Next list number FR-901.
+## R1040 — Stage 2 Task 1 engineering rulings and verification (11 December 2026 UTC)
+
+(1) For a new browser source, select the legal basis at write time using the policy's effective rules. Use the supplied basis first, then the web-page default, then the borrowed social-media default. Social-media posts can use a supplied basis or their own default. Record only `legalCategory` in capture and store allow/deny records. Keep raw config diagnostics out of refusals. Attaching originals to an existing source preserves its provenance and produces no borrowing note.
+
+(2) Use the approved wording for N1–N7 and E(b). Clear the borrowing notice at lock, close, and library switch. Refresh affected names when another window unlocks or adds a project. Review found a config parse excerpt leak, clipped or malformed Unicode including escaped defaults, DNS root-dot misclassification, and a stale project list across windows. Fixes were tested and the second look passed the stale-list check. The final malformed-default recheck and integration are pending.
+
+(3) The first Chrome rehearsal saved a synthetic article through the paired API, found a word from its body in search, and checked the declared evidence. Setting the web-page basis with a reason cleared both notices. A second capture had no borrowing note. Verification is in progress ahead of a final integration head and release.
+
+(4) For A(b), isolate post fields from threads, link text to its exact HTML parent, and fail closed on ambiguity. For B(b), preserve researcher edits on previously saved pages and record declared title, author, date, and site with evidence. Inference must never overwrite those values. The design is pending. N9 is inaccurate and revised wording requires owner approval before implementation. C(a) keeps commenter names out of search. D(b) requires an explicit press to bring in comments on previously saved videos. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
+
+Next ruling R1041. Next list number FR-901.
