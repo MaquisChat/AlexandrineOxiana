@@ -393,9 +393,11 @@ export function checkCrossSource(field: string, c: CheckCtx): FieldVerification 
   return undefined;
 }
 
+export const PAGE_DECLARED_EVIDENCE_NAME = "the details the page declares";
+
 export function sourceName(e: Pick<FieldEvidence, "source">): string {
   const k = e.source.kind;
-  if (k === "page-dom" && e.source.provider === "page-declared") return "the details the page declares";
+  if (k === "page-dom" && e.source.provider === "page-declared") return PAGE_DECLARED_EVIDENCE_NAME;
   const base: Record<string, string> = {
     embedded: "the file's embedded data", lookup: "an online lookup", "platform-json": "the platform data",
     "page-dom": "the web page", filename: "the file name", ai: "AI", zotero: "Zotero", refman: "Reference Manager", ocr: "text recognition", user: "the researcher",
