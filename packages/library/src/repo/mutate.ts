@@ -56,6 +56,7 @@ import { AUDIT_REASONS_FILE, reasonMac, sealedReasonLine } from "./audit-reasons
 import { TxnLog, copyKeptOf, identityOf, markerPaths } from "./txn.js";
 import { incompleteDetail, stateOf } from "./pending-writes.js";
 import { pendingReason, type IndexSink, type ProjectState, type RepoCore } from "./state.js";
+import type { LegalChoice } from "../capture/legal-basis.js";
 
 /** A policy request without the fields the repository fills in (projectId; actor, now and tz by default). */
 export type MutateRequest = Omit<PolicyRequest, "projectId" | "actor" | "now" | "tz"> &
@@ -80,6 +81,8 @@ export type RefuseHook = (d: Readonly<PolicyDecision>, req: Readonly<PolicyReque
 /** Options of the package-internal write path; the public `Repo.mutate` takes only MutateOptions. */
 export interface InternalMutateOptions extends MutateOptions {
   refuse?: RefuseHook;
+  /** Finalize a new browser source's store request against this turn's governance, before either decision. */
+  prepareBrowserCapture?: (policy: GovernanceConfig | undefined) => LegalChoice["category"];
   /**
    * The entity each allow event is about, by request index (one change storing several sources,
    * Bulk Import): consulted when the events are written, after `fn` ran. Default: the change's entity.
@@ -422,6 +425,7 @@ export async function decide(
   refuse?: RefuseHook,
   unauditedDeny = false,
   fallback?: GovernanceConfig,
+  prepareBrowserCapture?: InternalMutateOptions["prepareBrowserCapture"],
 ): Promise<Array<{ req: PolicyRequest; d: PolicyDecision }>> {
   let cfg: ReturnType<typeof parseGovernance> | undefined;
   let cfgError: string | undefined;
@@ -433,6 +437,7 @@ export async function decide(
     cfgError = `Policy could not be evaluated: ${scrubPaths(e instanceof Error ? e.message : String(e), [core.root])}`;
     if (fallback) cfg = fallback;
   }
+  const legalCategory = prepareBrowserCapture?.(cfg);
   const allowed: Array<{ req: PolicyRequest; d: PolicyDecision }> = [];
   for (const r of Array.isArray(reqs) ? reqs : [reqs]) {
     const req: PolicyRequest = { ...r, projectId: st.project.id, actor: r.actor ?? core.actor, now: r.now ?? at, tz: r.tz ?? core.zoneOf(st.project) };
@@ -446,7 +451,7 @@ export async function decide(
         action: req.action,
         entity,
         decision: auditDecision(d),
-        details: { op, ...(d.warnings.length ? { warnings: d.warnings } : {}) },
+        details: { op, ...(legalCategory ? { legalCategory } : {}), ...(d.warnings.length ? { warnings: d.warnings } : {}) },
       });
       throw new PolicyDeniedError(d.reason, req.action);
     }
@@ -511,7 +516,7 @@ export async function runMutation<T>(
     const op = opts.op ?? "mutate";
 
     // 1. Policy (a deny is audited and thrown).
-    const allowed = await decide(core, st, reqs, at, op, opts.entity, opts.refuse, opts.unauditedDeny === true, opts.unreadablePolicyFallback);
+    const allowed = await decide(core, st, reqs, at, op, opts.entity, opts.refuse, opts.unauditedDeny === true, opts.unreadablePolicyFallback, opts.prepareBrowserCapture);
     const conditions: Condition[] = [];
     for (const { d } of allowed) {
       if (d.result !== "allow_with_conditions") continue;
