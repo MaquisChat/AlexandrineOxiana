@@ -480,8 +480,15 @@ export function bannersFor(state: Partial<Pick<LibraryState, "mode" | "readOnlyR
     }
   }
   for (const [pid, list] of Object.entries(state.projectWarnings ?? {})) {
+    let pageNotice = false;
     for (const w of list) {
-      if (w === WEB_PAGE_BASIS_BORROWED_WARNING && !ctx.accessibleProjects?.some(p => p.id === pid && p.unlocked === true)) continue;
+      if (w === WEB_PAGE_BASIS_BORROWED_WARNING) {
+        if (pageNotice) continue;
+        pageNotice = true;
+        const accessible = ctx.accessibleProjects?.find(p => p.id === pid && p.unlocked === true);
+        if (accessible) out.push({ kind: "warning", warning: w, project: accessible.name });
+        continue;
+      }
       const project = ctx.projectNames?.[pid] ?? "a project";
       // The old copies behind the warning (R409 d): every sentence that applies, and each known place,
       // also under "could not be checked" (R429 f).

@@ -28,7 +28,7 @@ import { PendingWritesDialog } from "../components/PendingWritesDialog";
 import { StatusBanner, bannersFor, useNoticeDismiss } from "../components/StatusBanner";
 import { TagList } from "../components/TagList";
 import { UserText } from "../components/UserText";
-import { ATTACH_CLOSED_TEXT } from "@ao/shared";
+import { ATTACH_CLOSED_TEXT, WEB_PAGE_BASIS_BORROWED_WARNING } from "@ao/shared";
 import { findHref } from "../api/find";
 import { libraryFolderOf } from "../api/sourceWait";
 import { zoteroSyncEventOf } from "../api/zoteroSync";
@@ -143,9 +143,23 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [index, setIndex] = useState<{ done: number; total: number } | undefined>();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[] | undefined>();
-  // Only a live state frame and a project list from this service can identify a project's page-basis notice.
-  const [warningSource, setWarningSource] = useState<LibraryApi>();
-  const [listSource, setListSource] = useState<LibraryApi>();
+  // A different window may have unlocked or created a project since navigation loaded. Resolve the
+  // names for this live set of page notices without changing the selection or loading project data.
+  const [pageNotices, setPageNotices] = useState<{
+    api: LibraryApi; libraryId: string; ids: string[]; projects?: ProjectSummary[];
+  }>();
+  useEffect(() => {
+    if (!pageNotices || pageNotices.projects || pageNotices.api !== api || pageNotices.libraryId !== current.libraryId) return;
+    const ac = new AbortController();
+    const resolve = (list: ProjectSummary[]) => {
+      if (ac.signal.aborted) return;
+      const projects = list.filter(p => pageNotices.ids.includes(p.id) && p.unlocked === true);
+      setPageNotices(before => before === pageNotices ? { ...before, projects } : before);
+    };
+    void readWithin(signal => api.projects.list({ signal }), firstReadMs, ac.signal)
+      .then(({ projects }) => resolve(projects), () => resolve([]));
+    return () => ac.abort();
+  }, [api, current.libraryId, firstReadMs, pageNotices]);
   const [profiles, setProfiles] = useState<Record<string, ProfileId[]>>({});
   const [projectId, setProjectId] = useState<string | undefined>();
   const [unlockedHere, setUnlockedHere] = useState<Set<string>>(new Set());
@@ -357,6 +371,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [staleMore]);
   const markLocked = useCallback(
     (id: string) => {
+      setPageNotices(before => {
+        if (!before?.ids.includes(id)) return before;
+        const ids = before.ids.filter(pid => pid !== id);
+        return ids.length ? { ...before, ids, ...(before.projects && { projects: before.projects.filter(p => p.id !== id) }) } : undefined;
+      });
       setUnlockedHere((s) => new Set([...s].filter((x) => x !== id)));
       // The service says it is locked, so it is an encrypted project, whatever the list said.
       setProjects((list) => list?.map((p) => (p.id === id ? { ...p, encrypted: true, unlocked: false } : p)));
@@ -480,7 +499,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
           const folder = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder);
           if (e.type === "library.state" || e.type === "source.wait") {
             if (folder?.projectsLocked) markGoneLockedRef.current();
-            if (folder?.gone || folder?.projectsLocked) setWarningSource(undefined);
+            if (folder?.gone || folder?.projectsLocked) setPageNotices(undefined);
           }
           // A stream after a drop is open once its first event (the fresh state) arrives: what was missed is asked for.
           if (first) {
@@ -489,7 +508,16 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
           }
           if (e.type === "library.state" && e.data && typeof e.data === "object") {
             const d = e.data as LibraryState;
-            setWarningSource(d.open && d.libraryId === current.libraryId && !folder?.gone && !folder?.projectsLocked ? api : undefined);
+            const ids = d.open && d.libraryId === current.libraryId && !folder?.gone && !folder?.projectsLocked
+              ? Object.keys(d.projectWarnings ?? {}).filter(id => d.projectWarnings?.[id]?.includes(WEB_PAGE_BASIS_BORROWED_WARNING)).sort()
+              : [];
+            setPageNotices(before => {
+              if (!ids.length) return undefined;
+              // Keep a pending or complete answer. Only a new frame retries missing or inaccessible names.
+              if (before?.api === api && before.libraryId === current.libraryId && before.ids.length === ids.length
+                && ids.every((id, i) => before.ids[i] === id) && (!before.projects || before.projects.length === ids.length)) return before;
+              return { api, libraryId: current.libraryId, ids };
+            });
             if (d.open === false) {
               setLibraryOpen(false);
               noteUnknownCreates();
@@ -533,7 +561,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
         // the stream dropped, did not open in time (FR-756 C) or fell silent (R641 D2): listen again shortly (a fresh state arrives first)
       }
       if (!ac.signal.aborted) {
-        setWarningSource(undefined);
+        setPageNotices(undefined);
         retry = setTimeout(() => void listen(), STREAM_LISTEN_AGAIN_MS);
       }
     };
@@ -541,16 +569,16 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     return () => {
       ac.abort();
       clearTimeout(retry);
+      setPageNotices(undefined);
     };
   }, [api, current.libraryId, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
 
   // ---- projects and their profile badges ----
   const showProjects = useCallback((list: ProjectSummary[]) => {
-    setListSource(api);
     setProjects(list);
     // The badges are the profiles the service reads from each project's rules (R118).
     setProfiles(Object.fromEntries(list.map((p) => [p.id, knownProfiles(p.profiles)])));
-  }, [api]);
+  }, []);
   useEffect(() => {
     const ac = new AbortController();
     out.current.add("projects");
@@ -928,7 +956,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   const projectNames = useMemo(() => Object.fromEntries((projects ?? []).map((p) => [p.id, p.name])), [projects]);
   libraryNameRef.current = state.name ?? current.name;
-  const accessibleProjects = warningSource === api && listSource === api ? projects ?? [] : [];
+  const accessibleProjects = pageNotices?.api === api && pageNotices.libraryId === current.libraryId ? pageNotices.projects ?? [] : [];
   const banners = bannersFor(state, { projectNames, accessibleProjects, index, ...(state.lockedBy ? { hostname: state.lockedBy } : {}) });
   // FR-795 (R776): while the library's folder is gone nothing waits to be attached, and a renamed folder is never "back"
   // by itself; the notice on every screen says the rest.
