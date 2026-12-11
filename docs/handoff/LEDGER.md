@@ -4464,4 +4464,12 @@ CI #478 ran the new-branch Rust desktop gate that CI #473 had skipped. It report
 
 Mac #45 passed on application SHA `39a41016`, matching `84aefce3` except for the Rust test. The packaged worker passed 60 checks, including exact native artifact removal and speech model availability with the folder connected, missing, and restored. The mounted release disk image and debug launch checks passed. Nonexpired artifacts are Apple Silicon disk image `16480533139` and worker report `16481910985`. The preview is ready for the owner's physical external-drive check. CI #478's original Rust expectation is corrected, but its product tests are still running. CI #479 exact follow-on is pending. The original short transcript cause remains open. [Mac #45](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697138123) · [CI #478](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697132498) · [CI #479](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697755152)
 
-Next ruling R1039. Next list number FR-901.
+## R1039 — Stage 2 resumed and global E(b) notice approved (11 December 2026 UTC)
+
+(1) The owner resumed further stages. The recorded owner choices A–E supersede the draft recommendations. On 11 December 2026 UTC the owner read and approved the global E(b) notice, “Web pages use this project's social-media legal basis until you set one for web pages.” It supplements the original Governance N6. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
+
+(2) Stage 1 `held/p2s1-stage1-join` at `853170d3` passed hosted CI #477 and was integrated with accepted Stage 2 `held/p2s2-join` at `02c8eb35`, which includes reviewed web-page text and details plus destruction tests. The local `p2s2-next` join is `d075a478`. The only conflict was resolved by combining the packaging comments in `build.mjs`. Join verification is pending. Task 1 engine, Governance, extension, global notice, and N7 work are under development. [CI #477](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48503633095)
+
+(3) Mac #45 remains available pending the physical external-drive check. The Linux product test job in CI #478 passed. Commit `84aefce3` corrected the stale Rust desktop assertion, and all desktop checks passed in CI #479. The Linux `pnpm test` step in #479 failed. GitHub blocked access to the log and report, so the cause remains open. [Mac #45](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697138123) · [CI #478](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697132498) · [CI #479](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48697755152)
+
+Next ruling R1040. Next list number FR-901.

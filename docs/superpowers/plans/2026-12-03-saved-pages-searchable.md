@@ -369,6 +369,9 @@ it("the three index notices read N26, N27 and N28", …)
 - N6 warning: "Web pages saved with the browser extension are recorded under the social-media basis above, because no basis for web pages is set. The extension says so with each page. Set a basis for web pages to stop this."
 - (Not new: the existing "A legal basis, because this project holds identifiable data …" need keeps its words and is shown only when neither default is set.)
 
+**Global notice**
+- E(b), supplement to N6 approved by the owner on 11 December 2026 UTC: "Web pages use this project's social-media legal basis until you set one for web pages."
+
 **Source details, field checks**
 - N7 evidence name: "the details the page declares" (read as "… (from the details the page declares)")
 
