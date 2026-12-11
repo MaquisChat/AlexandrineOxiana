@@ -807,6 +807,25 @@ describe("browser extension pairing (R96)", () => {
     expect(denied.json().error.code).toBe("POLICY_DENIED");
   });
 
+  it("POST /capture/browser keeps broken rules private at storage and download preflight", async () => {
+    await openNewLibrary();
+    const pid = await newProject(OPEN_GOV + "captureMethods: [browser_capture, downloader]\n", true);
+    const token = await pair();
+    const folder = ((await call({ url: "/projects" })).json.projects as Array<{ id: string; folder: string }>).find((p) => p.id === pid)!.folder;
+    await writeFile(join(tmp, "Lib", folder, "governance.yaml"), 'consent:\n  defaultLegalBasis: { web-page: "privateSecret"\n');
+    for (const alsoDownload of [false, true]) {
+      const r = await svc.app.inject({
+        method: "POST",
+        url: "/capture/browser",
+        headers: { authorization: "Bearer " + token, origin: EXT, "content-type": "application/json" },
+        payload: JSON.stringify({ projectId: pid, url: "https://example.org/a", alsoDownload, screenshotPng: tinyPng().toString("base64") }),
+      });
+      expect(r.statusCode).toBe(403);
+      expect.soft(r.json().error).toMatchObject({ code: "POLICY_DENIED", reason: "Policy could not be evaluated" });
+      expect.soft(r.body + logs).not.toContain("privateSecret");
+    }
+  });
+
   it("POST /capture/browser tells the extension only when a page borrowed the social basis", async () => {
     await openNewLibrary();
     const pid = await newProject(OPEN_GOV.replace("requireLegalBasis: false", "requireLegalBasis: false\n  defaultLegalBasis: { social-media: privateDefault }") + "captureMethods: [browser_capture]\n", true);
