@@ -18,8 +18,7 @@ it("pages prefer their own basis and only pages can borrow", () => {
   expect(legalBasisFor(policy({ "web-page": " Page " }), "social-media")).toEqual({ category: "none" });
 });
 
-it("core's invisible characters count as blank in every position", () => {
-  const blank = "\u200b\u0300\u2800";
+it.each(["\u200b\u0300\u2800", "\ud800", "text\udfff"])("invisible or malformed basis %# counts as blank in every position", (blank) => {
   expect(legalBasisFor(both, "web-page", blank)).toEqual({ basis: "Page", category: "web-page" });
   expect(legalBasisFor(policy({ "web-page": blank, "social-media": " Post " }), "web-page", blank)).toEqual({ basis: "Post", category: "social-media-borrowed" });
   for (const kind of ["web-page", "social-media"] as const) {

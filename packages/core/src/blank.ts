@@ -17,3 +17,9 @@ export function blank(v: string | null | undefined): boolean {
 export function nonBlank(v: string | null | undefined): string | undefined {
   return blank(v) ? undefined : (v as string).trim();
 }
+
+/** A capture basis must also be well formed. A lone surrogate can arrive through a JSON or YAML escape. */
+export function captureBasis(v: string | null | undefined): string | undefined {
+  const basis = nonBlank(v);
+  return basis && /\p{Cs}/u.test(basis) ? undefined : basis;
+}

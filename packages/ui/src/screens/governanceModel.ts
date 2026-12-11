@@ -5,7 +5,7 @@
  * edits to the YAML text that keep its comments.
  */
 import { isMap, parseDocument, type Document } from "yaml";
-import { nonBlank } from "@ao/core/blank";
+import { captureBasis } from "@ao/core/blank";
 import { ACQUIRE_METHODS, CAPTURE_METHODS } from "@ao/core/governance/schema";
 import type { Profile } from "../api/governance";
 
@@ -65,7 +65,7 @@ export const PAGE_LEGAL_CATEGORY = "web-page";
 
 export function pageBasisBorrowed(cfg: Config): boolean {
   const bases = cfg.consent.defaultLegalBasis;
-  return Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("browser_capture") && !!nonBlank(bases?.[WEB_LEGAL_CATEGORY]) && !nonBlank(bases?.[PAGE_LEGAL_CATEGORY]);
+  return Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("browser_capture") && !!captureBasis(bases?.[WEB_LEGAL_CATEGORY]) && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
 }
 
 export const ENCRYPTION_LEVELS = ["required", "optional", "off"] as const;
@@ -284,7 +284,7 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
 export function captureNeeds(cfg: Config, today: string): string[] {
   const out: string[] = [];
   const bases = cfg.consent.defaultLegalBasis;
-  const fallback = nonBlank(bases?.[PAGE_LEGAL_CATEGORY]) ?? nonBlank(bases?.[WEB_LEGAL_CATEGORY]);
+  const fallback = captureBasis(bases?.[PAGE_LEGAL_CATEGORY]) ?? captureBasis(bases?.[WEB_LEGAL_CATEGORY]);
   if (cfg.identifiability.containsIdentifiable && cfg.consent.requireLegalBasis && !fallback) {
     out.push(
       "A legal basis, because this project holds identifiable data and its rules require one. The Capture screen asks for it with each capture; the browser extension cannot, so its captures are refused until a default legal basis is set below.",

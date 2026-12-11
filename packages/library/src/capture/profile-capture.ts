@@ -57,7 +57,6 @@ import {
   datedFileName,
   encName,
   eventStamp,
-  nonBlank,
   newId,
   recheckSourceFile,
   sanitizeSegment,
@@ -69,6 +68,7 @@ import {
   type Provenance,
   type SourceDraft,
 } from "@ao/core";
+import { captureBasis } from "@ao/core/blank";
 import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { decryptBytes, foldName, namesIn, readMaybe, sealLine } from "../repo/io.js";
 import type { MutateRequest } from "../repo/mutate.js";
@@ -446,7 +446,7 @@ export function createProfileCapture(core: CaptureCore) {
     );
     const policy = await projectPolicy(repo, projectId);
     const identifiable = policy?.identifiability.containsIdentifiable ?? true;
-    const legalBasis = nonBlank(opts.legalBasis) ?? nonBlank(policy?.consent.defaultLegalBasis?.[LEGAL_CATEGORY]); // R391 c: a blank one is none
+    const legalBasis = captureBasis(opts.legalBasis) ?? captureBasis(policy?.consent.defaultLegalBasis?.[LEGAL_CATEGORY]);
     const storeCheck = async (ident: boolean, op: string): Promise<boolean> => {
       try {
         await authorizeProcessing(repo, projectId, { action: "store", store: { identifiable: ident, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) } }, { op });

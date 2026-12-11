@@ -22,7 +22,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
-import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, nonBlank, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { Creator, EdtfLite, MultiText, cleanAddress, eventDay, recheckSourceFile, type FieldEvidence, type Provenance, type SourceDraft, type SourceFile } from "@ao/core";
+import { captureBasis } from "@ao/core/blank";
 import { extractHtmlString } from "../extract/html.js";
 import { InvalidInputError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
 import { encryptBytes } from "../repo/io.js";
@@ -202,9 +203,9 @@ export async function captureBrowserPage(
   const v = validate(input);
   const stop = repo.lockStopOf(projectId);
   stop.throwIfAborted();
-  const given = nonBlank(input.legalBasis);
+  const given = captureBasis(input.legalBasis);
   // Check the exact text both paths receive. A cut may remove the only visible character.
-  const basis = given && !/\p{Cs}/u.test(given) ? nonBlank(cutUnits(given, 2000)) : undefined;
+  const basis = given ? captureBasis(cutUnits(given, 2000)) : undefined;
   const result = await storeBrowserPage(repo, projectId, v, basis, opts.linkCapture, stop);
   // A lock, even followed by an unlock during cleanup, ends this request's access to the result.
   stop.throwIfAborted();
