@@ -93,8 +93,8 @@ function pipe(input: Writable, output: Readable, finish: () => void): ConnectOve
 }
 
 /** The caller verifies found immediately before launch and owns the proxy and whole-run deadline. */
-export async function startOwnedBrowser({ found, workRoot, proxy, stop }: {
-  found: BrowserFound; workRoot: string; proxy: FetchProxy; stop: AbortSignal;
+export async function startOwnedBrowser({ found, workRoot, proxy, stop, onSpawn }: {
+  found: BrowserFound; workRoot: string; proxy: FetchProxy; stop: AbortSignal; onSpawn?: (pid: number) => void;
 }): Promise<OwnedBrowser> {
   let work: WorkFolder | undefined;
   let child: ChildProcess | undefined;
@@ -174,6 +174,8 @@ export async function startOwnedBrowser({ found, workRoot, proxy, stop }: {
     }
     if (!(input instanceof Writable) || !(output instanceof Readable)) throw Error();
     writeFileSync(join(work.path, "browser.pid"), String(pid), { flag: "wx", mode: 0o600 });
+    onSpawn?.(pid);
+    stop.throwIfAborted();
     transport = pipe(input, output, finish);
 
     const connect = async (pipe: ConnectOverCDPTransport, artifactsDir: string, exited: Promise<void>) => {

@@ -37,6 +37,8 @@ export interface FetchProxy {
   password: string;
   stats(): ProxyStats;
   isMainRefused(url: string): Refusal | undefined;
+  /** Consult on receipt of a plain HTTP 502, before any subresources load. */
+  isBadGateway?(url: string): boolean;
   close(): void;
 }
 
@@ -245,6 +247,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   const refused: Array<{ reason: Refusal; key: string | undefined }> = [];
   /** The most recent refusal of each address (at most `maxRequests` addresses). */
   const lastRefusal = new Map<string, Refusal>();
+  const badGateways = new Set<string>();
   const mainKeys = new Set<string>();
   const sockets = new Set<net.Socket>();
   const waits = new Set<() => void>();
@@ -475,6 +478,13 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   server.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
     const client = req.socket;
     const x = exchangeOf(client, res);
+    // Only admitted exchanges have a key. Distinguish our own fixed 502
+    // from a site's answer without trusting any header supplied by the site.
+    let key: string | undefined;
+    res.once("finish", () => {
+      if (key !== undefined && res.statusCode === 502 && !originAnswered) badGateways.add(key);
+    });
+    let originAnswered = false;
     shield(x.fail, () => {
       res.sendDate = false;
       req.on("error", () => {});
@@ -507,6 +517,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
             return;
           }
           const { url, target } = parsed!;
+          key = boundedKey(keyOfUrl(url));
           const up = openUpstream(a.ip, target.port, client);
           x.up = up;
           // An upstream that closes before any answer head was written ends the exchange at once (R865, M1): a failed
@@ -546,6 +557,8 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
                 return;
               }
               res.writeHead(status, phraseOf(status), withoutProxyAuthenticate(upRes.rawHeaders));
+              originAnswered = true;
+              if (key !== undefined) badGateways.delete(key);
               upRes.pipe(res);
             }));
             // The body is counted as it is passed on (a "data" listener before the pipe would drop it).
@@ -698,6 +711,10 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
       bytes,
       refused: refused.map((r) => ({ reason: r.reason, mainFrame: r.key !== undefined && mainKeys.has(r.key) })),
     }),
+    isBadGateway(address: string): boolean {
+      try { return badGateways.has(boundedKey(keyOfUrl(new URL(address)))); }
+      catch { return false; }
+    },
     /**
      * The most recent refusal recorded for this address (plain http: the exact address without its fragment;
      * https: the host and port of the CONNECT), or undefined when none was. CONTRACT for the caller (Task 4): ask
