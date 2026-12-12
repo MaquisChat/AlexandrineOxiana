@@ -4544,4 +4544,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (2) Under R1040 A(b), the next task is to isolate the post body from replies and authorize it against the exact saved HTML parent. The synthetic Instagram fixture supplies a candidate canonical URL and a permalink per article. Verification of the live layout remains open. A Stage 3 Paste an Address trial is planned after this work.
 
-Next ruling R1049. Next list number FR-902.
+## R1049 — Stage 2 hosted results and journal upgrade test repair (12 December 2026 UTC)
+
+(1) CI #483 and #484 passed, including Desktop. Desktop also passed in #485 and #486. Their `pnpm test` steps both failed on the same two upgrade cases at `src/job-journal.test.ts:324` because `comment_text` already existed. CI #485 reported 15,023 passes and five skips. CI #486 reported 15,026 passes and five skips. The legacy helper had marked a current database as version 2 while retaining the version 5 tables. Both failures reproduced locally before the repair. [CI #483](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48923214661) · [CI #484](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48926740542) · [CI #485](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927381407) · [CI #486](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927598738)
+
+(2) Test-only fix `dfc45ca0` on `held/p2s2-journal` builds a version 2 database using migrations `0001` and `0002`. The tests exercise the normal upgrade, including encrypted legacy jobs and the comment index's secure-delete setting. Independent review with a mutation check passed. The coordinator passed 28 journal tests and 12 comment-index tests. CI #487 is running on the pushed fix. [CI #487](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48964262258)
+
+(3) The isolated Instagram proof under R1040 A(b) and preparation for the Stage 3 Paste an Address trial started in parallel. No new release.
+
+Next ruling R1050. Next list number FR-902.
