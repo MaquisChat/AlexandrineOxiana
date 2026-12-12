@@ -1,6 +1,5 @@
 import http from "node:http";
 import net from "node:net";
-import os from "node:os";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   PROXY_CONNECT_TIMEOUT_MS,
@@ -188,26 +187,28 @@ const LIMITS = { maxBytes: 100 * 1024 * 1024, maxRequests: 2_000 };
 
 describe("the proxy's door", () => {
   it("listens on 127.0.0.1 only, on a port the system picks, with a random user name and password of at least 128 bits each", async () => {
-    const a = await proxyOf({ allowLoopback: false, ...LIMITS });
-    const b = await proxyOf({ allowLoopback: false, ...LIMITS });
+    // Check the live sockets directly. A firewall can silently drop probes to other interfaces.
+    const listen = vi.spyOn(net.Server.prototype, "listen");
+    let a: FetchProxy;
+    let b: FetchProxy;
+    try {
+      a = await proxyOf({ allowLoopback: false, ...LIMITS });
+      b = await proxyOf({ allowLoopback: false, ...LIMITS });
+      expect(listen).toHaveBeenCalledTimes(2);
+      for (const [i, proxy] of [a, b].entries()) {
+        expect(listen.mock.calls[i]![0]).toBe(0);
+        const server = listen.mock.results[i]!.value as net.Server;
+        expect(server.address()).toEqual({ address: "127.0.0.1", family: "IPv4", port: portOf(proxy) });
+      }
+    } finally {
+      listen.mockRestore();
+    }
     expect(a.server).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     expect(portOf(a)).toBeGreaterThan(0);
     expect(portOf(a)).not.toBe(portOf(b));
     for (const v of [a.username, a.password, b.username, b.password]) expect(v).toMatch(/^[0-9a-f]{32,}$/);
     expect(new Set([a.username, a.password, b.username, b.password]).size).toBe(4);
-    // Not reachable on any other address of this machine.
-    const others = ["::1", ...Object.values(os.networkInterfaces()).flatMap((l) => (l ?? []).filter((i) => !i.internal).map((i) => i.address))];
-    for (const host of others) {
-      const refused = await new Promise<boolean>((r) => {
-        const s = net.connect({ host, port: portOf(a) });
-        s.on("connect", () => {
-          s.destroy();
-          r(false);
-        });
-        s.on("error", () => r(true));
-      });
-      expect(refused, host).toBe(true);
-    }
+    expect(statusOf(await get(a, a.server, "", false))).toBe(407);
   });
 
   it("without the proxy credentials: 407, nothing resolved", async () => {
