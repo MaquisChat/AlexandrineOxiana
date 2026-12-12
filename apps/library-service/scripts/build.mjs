@@ -75,12 +75,13 @@ const NATIVE = ["better-sqlite3", "@napi-rs/keyring"];
  *   jsdom              the saved page's text worker (stage 2, R833): shipped as the unmodified package (MIT), with its
  *                      dependencies; it finds a file of its own by path (require.resolve of its synchronous-XHR worker)
  *   @mozilla/readability  the same worker's article finder, unmodified, with its LICENSE (Apache-2.0)
+ *   playwright-core     launches only our verified browser, using metadata and modules relative to its own folder
  * The build fails if a bundle still contains an import() or require() of a computed specifier.
  */
-const KEPT = ["pdfjs-dist", "exiftool-vendored", "citeproc", "file-type", "jsdom", "@mozilla/readability"];
+const KEPT = ["pdfjs-dist", "exiftool-vendored", "citeproc", "file-type", "jsdom", "@mozilla/readability", "playwright-core"];
 const EXTERNAL = [...NATIVE, ...KEPT];
 /** Where each kept package is a dependency (its version is that workspace package's). */
-const KEPT_FROM = { "better-sqlite3": LIBRARY, "@napi-rs/keyring": LIBRARY, "pdfjs-dist": LIBRARY, "exiftool-vendored": LIBRARY, "file-type": LIBRARY, jsdom: LIBRARY, "@mozilla/readability": LIBRARY, citeproc: CORE };
+const KEPT_FROM = { "better-sqlite3": LIBRARY, "@napi-rs/keyring": LIBRARY, "pdfjs-dist": LIBRARY, "exiftool-vendored": LIBRARY, "file-type": LIBRARY, jsdom: LIBRARY, "@mozilla/readability": LIBRARY, "playwright-core": LIBRARY, citeproc: CORE };
 /** Dependencies only needed to install a package, never at run time. */
 const INSTALL_ONLY = { "better-sqlite3": ["prebuild-install"] };
 /** What of a package to copy (default: everything but source maps and tests). */
@@ -181,6 +182,7 @@ function copyPackage(name, fromDir, out, copied, parentDest) {
     if (rel === "") return true;
     const parts = rel.split("/");
     if (parts.includes("node_modules")) return false;
+    if (name === "playwright-core") return true; // Keep the complete pinned distribution together.
     const base = parts[parts.length - 1];
     if (parts.length === 1 && LICENCE_FILE.test(base)) return true;
     // Source maps, type declarations and TypeScript sources, and documentation: not needed to run.
@@ -384,11 +386,23 @@ w.postMessage(${JSON.stringify(message)});`;
  * each gets a stub package in node_modules/ that throws MODULE_NOT_FOUND (what a missing module
  * does), so the caller behaves as it would without it and Node never searches outside the folder.
  */
+// References in the pinned Playwright distribution outside our local Chromium pipe transport.
+// Keep these exceptions specific to Playwright so a new dependency elsewhere fails the scan.
+const PLAYWRIGHT_STUBS = new Map([
+  ["playwright", "the recorder's generated sample code"],
+  ["enquirer", "example code in comments"],
+  ["ajv", "Ajv standalone code text"],
+  ["ajv-formats", "Ajv standalone code text"],
+  ["vite", "the development UI server"],
+  ["electron", "the Electron launcher"],
+  ["chromium-bidi", "the WebDriver BiDi transport"],
+  ["kerberos", "optional network authentication"],
+]);
 const STUBS = [
   { test: (n) => /^@napi-rs\/(canvas|keyring)-/.test(n), why: "the native binary of another platform or architecture (the napi-rs loader names every one)" },
   { test: (n) => n === "supports-color", why: "optional colour support of `debug` (it carries on without it)" },
   { test: (n) => n === "canvas", why: "jsdom's optional canvas (it carries on without it: no image is drawn; a saved page's text needs none)" },
-  { test: (n) => n === "bufferutil" || n === "utf-8-validate", why: "optional speed-ups of `ws`, jsdom's WebSocket (it carries on without them; no page script runs, so no socket opens)" },
+  { test: (n) => n === "bufferutil" || n === "utf-8-validate", why: "optional speed-ups of `ws` in jsdom and Playwright (both work without them)" },
   { test: (n) => n === "@noble/hashes", why: "an optional peer of `@exodus/bytes`, loaded only by its base58check, which jsdom never loads (it loads encoding.js)" },
 ];
 /**
@@ -403,6 +417,11 @@ const BUNDLE_TEXT_ONLY = {
 };
 /** Files that load a module by a computed name, and why each stays inside the folder. */
 const COMPUTED = {
+  "playwright-core/lib/package.js": "its package.json relative to __dirname",
+  "playwright-core/lib/serverRegistry.js": "its package.json relative to __dirname",
+  "playwright-core/lib/tools/cli-client/program.js": "CLI help.json in the package (CLI never invoked)",
+  "playwright-core/lib/utilsBundle.js": "a colour theme example in a log string",
+  "playwright-core/lib/coreBundle.js": "package.json and browsers.json relative to __dirname. The installer, CLI and MCP tools (linked installations, initPage, referenceDir and playwrightLib) never run",
   "@napi-rs/canvas/js-binding.js": "require(process.env.NAPI_RS_NATIVE_LIBRARY_PATH) only when that variable is set; service.mjs refuses to start if it is",
   "@napi-rs/keyring/index.js": "the same NAPI_RS_NATIVE_LIBRARY_PATH override; refused by service.mjs",
   "bindings/bindings.js": "requireFunc(n) of better_sqlite3.node under the calling package's own folder (build/Release)",
@@ -490,14 +509,17 @@ function closeTheFolder(out, copied, results) {
   }
   const stubs = [];
   for (const [name, files] of misses) {
-    const rule = STUBS.find((s) => s.test(name));
+    const playwright = PLAYWRIGHT_STUBS.has(name) && [...files].every((file) => file.startsWith("playwright-core/"));
+    const rule = playwright ? { why: PLAYWRIGHT_STUBS.get(name) } : STUBS.find((s) => s.test(name));
     if (!rule) {
       problems.push(`${[...files].slice(0, 3).join(", ")} load${files.size === 1 ? "s" : ""} ${name}, which is not in the folder (copy it, or add a stub with a reason)`);
       continue;
     }
     const dir = join(nm, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name, version: "0.0.0-not-included", private: true, main: "index.js", description: `Not part of this build: ${rule.why}.` }, null, 2)}\n`);
+    // Playwright also names subpaths (e.g. chromium-bidi/lib/...). Stop resolution at this stub.
+    const paths = playwright ? { exports: { ".": "./index.js", "./*": "./index.js" } } : {};
+    writeFileSync(join(dir, "package.json"), `${JSON.stringify({ name, version: "0.0.0-not-included", private: true, main: "index.js", ...paths, description: `Not part of this build: ${rule.why}.` }, null, 2)}\n`);
     writeFileSync(
       join(dir, "index.js"),
       `// Not part of the Alexandrine Oxiana library service build: ${rule.why}.\n// Fails the way a missing module does, without Node searching outside the folder (R153).\nconst e = new Error(${JSON.stringify(`Cannot find module '${name}' (not part of this build)`)});\ne.code = "MODULE_NOT_FOUND";\nthrow e;\n`,
@@ -547,6 +569,12 @@ function writeLicences(out) {
     const licence = typeof pkg.license === "string" ? pkg.license : (pkg.license?.type ?? (Array.isArray(pkg.licenses) ? pkg.licenses.map((l) => l.type).join(" OR ") : ""));
     const see = seeLicenceIn(licence);
     const files = licenceFilesIn(pdir);
+    // ThirdPartyNotices.txt points to these files beside Playwright's bundled dependencies.
+    if (pkg.name === "playwright-core") {
+      for (const file of readdirSync(join(pdir, "lib")).sort()) {
+        if (file.endsWith(".LICENSE")) files.push("lib/" + file);
+      }
+    }
     if (see && existsSync(join(pdir, see)) && !files.includes(see)) files.push(see);
     const components = sbomIn(pdir);
     const repo = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;

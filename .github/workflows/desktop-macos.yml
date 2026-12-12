@@ -305,6 +305,13 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$mnt/Alexandrine Oxiana.app"
           node apps/desktop/scripts/launch-check.mjs --release-app "$mnt/Alexandrine Oxiana.app"
 
+      # Temporary stage 3 trial. A failed download is recorded as skipped in the
+      # run summary. Verification, installation and browser failures fail the check.
+      - name: Page browser trial (packaged worker and service)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 8
+        run: node apps/library-service/scripts/page-trial.mjs --app "$APP_DEBUG"
+
       # FR-887: asks the Mac's file system whether a file without a name can be overwritten (the lock's
       # zeroing needs it), and prints one `held-copy:` line; it can never turn the run red.
       - name: Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)

@@ -545,6 +545,16 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     }
   });
 
+  it("runs the page browser trial from the packaged debug app after launch check R", () => {
+    const trial = wf.split(/\n(?= {6}- name: )/).filter(step => step.includes("page-trial.mjs"));
+    assert.equal(trial.length, 1);
+    assert.ok(wf.indexOf(trial[0]) > wf.indexOf("name: Launch check R"));
+    assert.match(trial[0], /^ {8}if: \$\{\{ !cancelled\(\) && steps\.build\.outcome == 'success' \}\}$/m);
+    assert.match(trial[0], /^ {8}timeout-minutes: 8$/m);
+    assert.match(trial[0], /^ {8}run: node apps\/library-service\/scripts\/page-trial\.mjs --app "\$APP_DEBUG"$/m);
+    assert.doesNotMatch(trial[0], /continue-on-error/);
+  });
+
   describe("the held-copy probe (FR-887)", () => {
     const NAME = "Held-copy probe (FR-887, can a file without a name be overwritten on this file system?)";
     const steps = wf.split(/\n(?= {6}- name: )/);
