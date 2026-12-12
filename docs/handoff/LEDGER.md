@@ -4614,4 +4614,14 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) `held/p2s3-trial-checks` is pushed at `6694ef1b`, based on the fixed-page trial at `6b91374d`. CI #493 was requested and its result is pending. Mac #46 still applies to `6b91374d`. Keep Task 2, the Task 4 proxy helper and Task 5 on their separate branches. The Task 4 service lifecycle is in progress under the full review process. Private cleanup on lock, stop, close and service death, real Chromium filtering, memory and capture limits, and full review remain ahead of Tasks 6–8. R915 requires full verification before a numbered build request. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999)
 
-Next ruling R1057. Next list number FR-902.
+## R1057 — Internal page capture service lifecycle integrated (12 December 2026, 15:31 UTC)
+
+(1) The Task 4 service lifecycle at `3eb3dd74` is integrated at `e3e3239b` on the pushed `held/p2s3-page-lifecycle`, based on `6694ef1b` with proxy authentication helper `573dbdcd` and Task 5 permission `cf601059`. There is one capture slot per service. Project lock, Stop for the exact capture ID, a move after acceptance, folder loss, quit and close cancel immediately. A late result is discarded when a replacement owns the slot.
+
+(2) Full adversarial review caught two mutations. The fix releases the slot and listeners after a synchronous throw or rejected promise, returns the existing generic error on a synchronous throw, and runs lock and close cancellation even if another listener stops signal propagation. The same reviewer passed all 13 service tests and seven probes on the second look. The coordinator passed the 13 tests three times and 47 other lock checks (15 + 30 + 2). The joined workspace typecheck and 546 tests across ten files passed, including real Chromium proxy authentication. Two mocked protocol document requests produced nonfatal warnings.
+
+(3) An extra move-finish suite gave 47 failures and two passes on this host. The same 47 test names failed on unchanged `573dbdcd`. The host storage policy treats the cloud folder as possible network storage, and the suite ran with that policy in force. CI #493 passed Desktop and full verification remains pending. CI #494 started on `e3e3239b` and its result is pending. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) · [CI #494](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48991858435)
+
+(4) The fixed-address trial remains separate, with Mac #46 on `6b91374d`. Task 2 stays at `fa2ee6a6` on `held/p2s3-browser-offer`. Browser ownership and rendering are under separate review. Private browser cleanup, real Chromium filtering, memory and capture limits, address entry and Tasks 6–8 remain open. Pasted-page capture and project storage are still pending. This is development verification under R915.
+
+Next ruling R1058. Next list number FR-902.
