@@ -10,7 +10,7 @@
  *
  * The tool's name comes from this file's fixed words, never from the error (the raw id is not shown).
  */
-import { isToolId, type ToolId } from "@ao/shared";
+import { isToolId, PAGE_TRIAL_ERRORS, type ToolId } from "@ao/shared";
 import { useEffect, useState, type ReactNode } from "react";
 import { ApiClientError } from "../api/client";
 import { speechSize, speechTool, type ToolsApi } from "../api/tools";
@@ -21,6 +21,7 @@ export const TOOL_NOT_INSTALLED = "TOOL_NOT_INSTALLED";
 
 /** Each tool in plain words, and what cannot be done until it is installed. */
 const TOOL_SENTENCE: Record<ToolId, string> = {
+  "page-browser": PAGE_TRIAL_ERRORS["not-installed"],
   "speech-tiny": "The speech model “tiny” is not installed on this computer, so nothing was transcribed with it.",
   "speech-small": "The speech model “small” is not installed on this computer, so nothing was transcribed with it.",
   "speech-medium": "The speech model “medium” is not installed on this computer, so nothing was transcribed with it.",
