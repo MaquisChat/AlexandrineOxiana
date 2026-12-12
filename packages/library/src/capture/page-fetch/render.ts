@@ -1,0 +1,188 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { CDPSession, Page } from "playwright-core";
+import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
+
+const PAGE_SCROLL_MS = 10_000;
+const PAGE_PICTURE_MAX_HEIGHT_PX = 16_384;
+const PAGE_PDF_MAX_PAGES = 100;
+const PAGE_PDF_MAX_BYTES = 50 * 1024 * 1024;
+
+export type RenderNote = "picture-cut" | "pdf-cut" | "looks-blocked" |
+  "picture-too-large" | "pdf-too-large" | "html-too-large";
+
+export interface RenderedPage {
+  title: string;
+  html?: string;
+  png?: Buffer;
+  pngSize?: { width: number; height: number };
+  pdf?: Buffer;
+  pdfPages?: number;
+  notes: RenderNote[];
+}
+
+// In an isolated world the site's scripts cannot replace scrollTo, DOM getters
+// or the serializer. Only numeric constants and our own offsets enter expressions.
+async function isolatedWorld(session: CDPSession, stop: AbortSignal) {
+  const { frameTree } = await session.send("Page.getFrameTree", {}, { signal: stop });
+  const { executionContextId } = await session.send("Page.createIsolatedWorld", {
+    frameId: frameTree.frame.id,
+  }, { signal: stop });
+  return async (expression: string) => {
+    const { result, exceptionDetails } = await session.send("Runtime.evaluate", {
+      expression, contextId: executionContextId, returnByValue: true,
+    }, { signal: stop });
+    if (exceptionDetails) throw new Error("page evaluation failed");
+    return result.value;
+  };
+}
+
+async function scroll(session: CDPSession, evaluate: (expression: string) => Promise<unknown>, stop: AbortSignal) {
+  const until = performance.now() + PAGE_SCROLL_MS;
+  const height = async () => (await session.send("Page.getLayoutMetrics", {}, { signal: stop })).cssContentSize.height;
+  const move = (top: number) => evaluate(`window.scrollTo({left:0, top:${top}, behavior:"instant"})`);
+  // The viewport is 800px tall. Overlap each visit and give observers a turn.
+  // Absolute targets bound the work even on pages that keep growing or snap back.
+  const end = PAGE_PICTURE_MAX_HEIGHT_PX - 800;
+  let top = 0;
+  while (top < end) {
+    const bottom = Math.ceil(await height()) - 800;
+    if (top >= bottom || performance.now() >= until) break;
+    top = Math.min(top + 640, bottom, end);
+    await move(top);
+    await delay(Math.min(120, Math.max(0, until - performance.now())), undefined, { signal: stop });
+  }
+  await move(0);
+}
+
+// page.pdf() buffers the entire result. Read Chromium's print stream in
+// bounded chunks instead. Use the same zero margins as Playwright's A4.
+async function print(session: CDPSession, pageRanges: string, stop: AbortSignal) {
+  const { stream } = await session.send("Page.printToPDF", {
+    paperWidth: 210 / 25.4, paperHeight: 297 / 25.4,
+    marginTop: 0, marginRight: 0, marginBottom: 0, marginLeft: 0,
+    printBackground: true, pageRanges, transferMode: "ReturnAsStream",
+  }, { signal: stop });
+  if (!stream) throw new Error("missing PDF stream");
+  return stream;
+}
+
+async function readPdf(session: CDPSession, stop: AbortSignal) {
+  const handle = await print(session, `1-${PAGE_PDF_MAX_PAGES}`, stop);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { data, base64Encoded, eof } = await session.send("IO.read", {
+        handle, size: 1024 * 1024,
+      }, { signal: stop });
+      const bytes = Buffer.from(data, base64Encoded ? "base64" : "utf8");
+      size += bytes.length;
+      if (size > PAGE_PDF_MAX_BYTES) return undefined;
+      chunks.push(bytes);
+      if (eof) return Buffer.concat(chunks, size);
+    }
+  } finally {
+    await session.send("IO.close", { handle }, { signal: stop });
+  }
+}
+
+async function countPages(pdf: Buffer) {
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = getDocument({ data: new Uint8Array(pdf), useWorkerFetch: false, disableFontFace: true, useWasm: false });
+  try {
+    const { numPages } = await task.promise;
+    if (!numPages || numPages > PAGE_PDF_MAX_PAGES) throw new Error("invalid PDF page count");
+    return numPages;
+  } finally {
+    await task.destroy();
+  }
+}
+
+// Chromium silently clamps the range to the document. At exactly 100
+// returned pages, request only page 101 to distinguish an exact fit.
+async function hasMorePages(session: CDPSession, stop: AbortSignal) {
+  let handle: string;
+  try {
+    handle = await print(session, String(PAGE_PDF_MAX_PAGES + 1), stop);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("Page range exceeds page count")) return false;
+    throw error;
+  }
+  await session.send("IO.close", { handle }, { signal: stop });
+  return true;
+}
+
+export async function renderPage(page: Page, stop: AbortSignal): Promise<RenderedPage> {
+  stop.throwIfAborted();
+  const session = await page.context().newCDPSession(page);
+  const result: RenderedPage = { title: "", notes: [] };
+  try {
+    await page.emulateMedia({ media: "screen" });
+    const evaluate = await isolatedWorld(session, stop);
+    await scroll(session, evaluate, stop);
+    // Freeze site handlers after lazy loading. A beforeprint or afterprint
+    // rewrite could otherwise change the page count or the archived DOM.
+    await session.send("Emulation.setScriptExecutionDisabled", { value: true }, { signal: stop });
+    // CSS animations and transitions can still change layout with scripts
+    // disabled. Hold the document timeline through both print calls.
+    await session.send("Animation.setPlaybackRate", { playbackRate: 0 }, { signal: stop });
+    const { cssContentSize: { height } } = await session.send("Page.getLayoutMetrics", {}, { signal: stop });
+    const clip = { x: 0, y: 0, width: 1280, height: Math.min(Math.ceil(height), PAGE_PICTURE_MAX_HEIGHT_PX) };
+    // Playwright waits for a body when measuring a full-page screenshot.
+    // SVG documents and pages that removed their body have none.
+    const hasBody = await evaluate('!!Reflect.get(Document.prototype, "body", document)');
+    const png = hasBody
+      ? await page.screenshot({ type: "png", fullPage: true, clip, signal: stop })
+      : Buffer.from((await session.send("Page.captureScreenshot", {
+          format: "png", captureBeyondViewport: true, clip: { ...clip, scale: 1 },
+        }, { signal: stop })).data, "base64");
+    stop.throwIfAborted();
+    if (png.length > BROWSER_CAPTURE_LIMITS.screenshotBytes) {
+      result.notes.push("picture-too-large");
+    } else {
+      if (!png.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("invalid PNG");
+      const width = png.readUInt32BE(16);
+      const pixels = png.readUInt32BE(20);
+      if (!width || width > 1280 || !pixels || pixels > PAGE_PICTURE_MAX_HEIGHT_PX) throw new Error("invalid PNG size");
+      result.png = png;
+      result.pngSize = { width, height: pixels };
+      if (height > PAGE_PICTURE_MAX_HEIGHT_PX) result.notes.push("picture-cut");
+    }
+
+    const pdf = await readPdf(session, stop);
+    stop.throwIfAborted();
+    if (pdf) {
+      result.pdf = pdf;
+      result.pdfPages = await countPages(pdf);
+      stop.throwIfAborted();
+      if (result.pdfPages === PAGE_PDF_MAX_PAGES && await hasMorePages(session, stop)) result.notes.push("pdf-cut");
+    } else {
+      result.notes.push("pdf-too-large");
+    }
+
+    // Match page.content()'s doctype + root, but check the serialized length
+    // before crossing the pipe. Avoid named elements shadowing Document fields.
+    const snapshot = await evaluate(`(() => {
+      const field = key => Reflect.get(Document.prototype, key, document);
+      const root = field("documentElement");
+      const doctype = field("doctype");
+      const prefix = doctype ? new XMLSerializer().serializeToString(doctype) : "";
+      const markup = root?.outerHTML ?? "";
+      const text = root instanceof HTMLElement && root.getClientRects().length ? root.innerText.trim() : "";
+      return {
+        title: field("title").slice(0, ${BROWSER_CAPTURE_LIMITS.fieldChars}),
+        blocked: text.length < 200,
+        html: prefix.length + markup.length > ${BROWSER_CAPTURE_LIMITS.htmlChars} ? null : prefix + markup
+      };
+    })()`);
+    stop.throwIfAborted();
+    result.title = snapshot.title;
+    if (snapshot.blocked) result.notes.push("looks-blocked");
+    if (snapshot.html === null) result.notes.push("html-too-large");
+    else result.html = snapshot.html;
+    return result;
+  } finally {
+    await session.detach().catch(() => {});
+    stop.throwIfAborted();
+  }
+}
