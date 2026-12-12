@@ -6,7 +6,8 @@
  */
 import { isMap, parseDocument, type Document } from "yaml";
 import { captureBasis } from "@ao/core/blank";
-import { ACQUIRE_METHODS, CAPTURE_METHODS } from "@ao/core/governance/schema";
+import { effectivePolicy } from "@ao/core/governance/merge";
+import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
 import type { Profile } from "../api/governance";
 
 export const PROFILES: Array<{ id: Profile; label: string }> = [
@@ -279,6 +280,19 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
   return String(doc);
 }
 
+/** Evaluate just the basis rule. Other fields in the raw editor may still be incomplete. */
+function pastedBasisRequired(cfg: Config): boolean {
+  if (cfg.consent.requireLegalBasis) return true;
+  const profiles = PartialGovernanceSchema.shape.profiles.safeParse(cfg.profiles);
+  const exceptions = PartialGovernanceSchema.shape.exceptions.safeParse(cfg.exceptions);
+  return effectivePolicy({
+    ...DEFAULT_GOVERNANCE,
+    profiles: profiles.data ?? [],
+    exceptions: exceptions.success ? cfg.exceptions : [],
+    consent: { ...DEFAULT_GOVERNANCE.consent, requireLegalBasis: false },
+  }).policy.consent.requireLegalBasis;
+}
+
 /**
  * What else a capture from the web needs before it will run under these rules (R41, and the
  * engine's capture rule), in plain sentences; empty when nothing else is needed. `today` is YYYY-MM-DD.
@@ -286,9 +300,9 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
 export function captureNeeds(cfg: Config, today: string): string[] {
   const out: string[] = [];
   const bases = cfg.consent.defaultLegalBasis;
-  const needsPageBasis = cfg.identifiability.containsIdentifiable && cfg.consent.requireLegalBasis && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
-  if (needsPageBasis && Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("page_fetch")) out.push(PASTED_PAGE_NEED);
-  if (needsPageBasis && !captureBasis(bases?.[WEB_LEGAL_CATEGORY])) {
+  const missingPageBasis = cfg.identifiability.containsIdentifiable && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
+  if (missingPageBasis && Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("page_fetch") && pastedBasisRequired(cfg)) out.push(PASTED_PAGE_NEED);
+  if (missingPageBasis && cfg.consent.requireLegalBasis && !captureBasis(bases?.[WEB_LEGAL_CATEGORY])) {
     out.push(
       "A legal basis, because this project holds identifiable data and its rules require one. The Capture screen asks for it with each capture; the browser extension cannot, so its captures are refused until a default legal basis is set below.",
     );

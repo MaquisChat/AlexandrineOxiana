@@ -698,6 +698,18 @@ describe("capture methods (D11)", () => {
     expect(parse(cap.puts[0]!.body.yaml).captureMethods).toEqual(["browser_capture", "page_fetch"]);
   });
 
+  it("shows the effective GDPR need without changing the saved checkbox or extension borrowing", async () => {
+    serve({ yaml: `profiles: [gdpr]
+captureMethods: [browser_capture, page_fetch]
+consent: {requireLegalBasis: false, defaultLegalBasis: {social-media: Public}}
+` });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    expect((screen.getByRole("checkbox", { name: /Every identifiable source records its legal basis/ }) as HTMLInputElement).checked).toBe(false);
+    expect(methods().getByText(borrowing)).toBeTruthy();
+    expect(methods().getByText(needsPage)).toBeTruthy();
+  });
+
   it("pasted addresses use the web default alone and never show extension borrowing on their own", async () => {
     serve({ yaml: "captureMethods: [page_fetch]\nconsent: {defaultLegalBasis: {social-media: Public, web-page: Articles}}\n" });
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
