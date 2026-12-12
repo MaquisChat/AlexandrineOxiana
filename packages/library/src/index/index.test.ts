@@ -134,16 +134,16 @@ afterEach(async () => {
 describe("schema", () => {
   it("uses WAL, records the latest schemaVersion and creates the required tables", () => {
     expect(handle.db.pragma("journal_mode", { simple: true })).toBe("wal");
-    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
     const names = (handle.db.prepare("SELECT name FROM sqlite_master").all() as Array<{ name: string }>).map((r) => r.name);
     for (const t of [
       "projects", "sources", "assets", "collections", "tags", "source_collections", "source_tags", "participants",
-      "sessions", "consents", "review_items", "jobs", "meta", "source_text", "source_hashes",
+      "sessions", "consents", "review_items", "jobs", "meta", "source_text", "source_hashes", "comment_text", "comment_chunks",
     ]) expect(names).toContain(t);
     expect(names).not.toContain("import_batches"); // never written; dropped by migration 0003
     // reopening does not re-run migrations
     handle.reopen();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
   });
 });
 
@@ -1174,7 +1174,7 @@ describe("annotation text (Task 58, R74)", () => {
     await setAnnotations(pid, sf.source.id, () => [ann(sf.source.id, { quote: "pangolinquote" })]);
     await oldIndex(sf, pid);
     handle.reopen();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
     // The old rows still answer, and the answer says the index is incomplete.
     const kept = search(handle.db, { text: "kept" });
     expect(kept.items.map((i) => i.id)).toEqual([sf.source.id]);

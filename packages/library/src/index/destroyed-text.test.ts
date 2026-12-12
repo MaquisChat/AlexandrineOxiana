@@ -13,7 +13,7 @@ import { addSource, makeKit, makeProject, scratchFile, type Kit } from "../expor
 import { destroyRaw } from "../retention.js";
 import { migrationsUrl } from "../resources.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
-import { INDEX_FILE, IndexHandle, getMeta, indexProject, indexSource, setMeta } from "./db.js";
+import { INDEX_FILE, IndexHandle, getMeta, indexProject, setMeta } from "./db.js";
 import { openIndexChecked, rebuildIndexIfNeeded, rebuildSeams } from "./rebuild.js";
 import { search } from "./search.js";
 import { createIndexSink, recordStamps } from "./sink.js";
@@ -228,8 +228,8 @@ describe("FR-833 (R863 4): nothing of the destroyed text in the index's bytes", 
     for (const w of [latin, cjk, "鬱蒼", "蒼霹", "霹靂"]) expect(raw.includes(bytesOf(w)), w).toBe(false);
   });
 
-  it("every on-disk full-text table of the index has FTS5's secure-delete option set (migration 0004)", () => {
-    for (const t of ["source_text", "annotation_text"]) {
+  it("every on-disk full-text table of the index has FTS5's secure-delete option set (migrations 0004 and 0005)", () => {
+    for (const t of ["source_text", "annotation_text", "comment_text"]) {
       expect(handle.db.prepare(`SELECT v FROM main.${t}_config WHERE k = 'secure-delete'`).get(), t).toEqual({ v: 1 });
     }
   });
@@ -249,6 +249,14 @@ function indexAtVersion(path: string, version: number): Database.Database {
   return db;
 }
 
+/** Reproduce a v3 record without using the current writer, which also needs the v5 comment tables. */
+function seedV3(db: Database.Database, sf: SourceFile, text: string): void {
+  const { id, projectIds, type, folder } = sf.source;
+  db.prepare("INSERT INTO sources (id, fts_rowid, project_id, type, folder) VALUES (?, 1, ?, ?, ?)").run(id, projectIds[0], type, folder);
+  db.prepare("INSERT INTO source_projects VALUES (?, ?)").run(id, projectIds[0]);
+  db.prepare("INSERT INTO source_text (rowid, source_id, project_id, extracted_text) VALUES (1, ?, ?, ?)").run(id, projectIds[0], text);
+}
+
 describe("FR-833 (R863 5): an index written by the old code is repaired once, at its first open", () => {
   it("an index at schema 3 holding a destroyed text's words: after the open (rebuild on the mark) not found, and in no byte", async () => {
     const p = await makeProject(kit, GOV(false));
@@ -266,7 +274,7 @@ describe("FR-833 (R863 5): an index written by the old code is repaired once, at
     for (const s of ["", "-wal", "-shm"]) await rm(join(kit.lib.root, INDEX_FILE + s), { force: true });
     const old = indexAtVersion(join(kit.lib.root, INDEX_FILE), 3);
     indexProject(old, { ...kit.repo.getProject(p.id) });
-    indexSource(old, after, `${word} ledger 鬱蒼${cjk}`);
+    seedV3(old, after, `${word} ledger 鬱蒼${cjk}`);
     await recordStamps(old, kit.lib.root, kit.ring);
     expect(old.prepare("SELECT source_id FROM source_text WHERE source_text MATCH ?").all(word)).toEqual([{ source_id: sf.source.id }]);
     expect(getMeta(old, "needsRebuild")).toBeUndefined();
@@ -280,7 +288,7 @@ describe("FR-833 (R863 5): an index written by the old code is repaired once, at
     const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: checked.needsRebuild !== undefined });
     expect(r?.errors).toEqual([]);
     expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("4");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
     expect(found(word)).toEqual([]);
     expect(found(cjk)).toEqual([]);
     expect(found("harbour")).toEqual([sf.source.id]);
@@ -300,7 +308,7 @@ describe("FR-833 (R863 5): an index written by the old code is repaired once, at
     handle.close();
     const path = join(kit.tmp, "v3.sqlite");
     const db = indexAtVersion(path, 3);
-    indexSource(db, await kit.repo.getSource(p.id, kit.repo.listSourceIds(p.id)[0]!), "x");
+    seedV3(db, await kit.repo.getSource(p.id, kit.repo.listSourceIds(p.id)[0]!), "x");
     db.close();
     const emptyPath = join(kit.tmp, "v3-empty.sqlite");
     indexAtVersion(emptyPath, 3).close();
