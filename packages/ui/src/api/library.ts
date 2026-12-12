@@ -16,6 +16,8 @@ import type {
   LibraryFolderRoomRequest,
   LibraryFolderRoomResponse,
   LibrarySuggestedFolderResponse,
+  PageTextResponse,
+  PageTextState,
   ProjectReviewPage,
 } from "@ao/shared";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
@@ -441,6 +443,8 @@ export function libraryApi(client: ApiClient) {
       removeWorkspace: (tid: string) => r<{ deleted: true }>("DELETE", `/workspace-tags/${seg(tid)}`),
     },
     sources: {
+      pageTextState: (pid: string, signal: AbortSignal) => r<PageTextState>("GET", `${proj(pid)}/page-text`, { signal }),
+      makePagesSearchable: (pid: string) => r<PageTextResponse>("POST", `${proj(pid)}/page-text`),
       search: (pid: string, q: SourceQuery = {}, opts: { signal?: AbortSignal } = {}) =>
         r<SourcePage>("GET", `${proj(pid)}/sources`, {
           query: { text: q.text || undefined, type: q.type, collection: q.collection, tag: q.tag, limit: q.limit, offset: q.offset },
