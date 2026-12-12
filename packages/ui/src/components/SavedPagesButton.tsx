@@ -49,20 +49,33 @@ type View = PageTextState & { starting?: boolean; result?: string; error?: strin
 
 function AvailablePages({ api, projectId, events, reload, stateSeq, reconnects, firstReadMs, onLocked, onFinished, onStop }: Props & { onStop: () => void }) {
   const [snapshot, setSnapshot] = useState<{ api: LibraryApi; view: View }>();
-  const actions = useRef<{ start(): void; read(): void } | undefined>(undefined);
+  const actions = useRef<{ start(): void; read(): void; scheduleRead(): void } | undefined>(undefined);
   useEffect(() => {
     let live = true;
     let current: View = { missing: 0, running: null };
     let request: AbortController | undefined;
     let ended: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let deferred = false;
+    const clearTimer = () => {
+      clearTimeout(timer);
+      timer = undefined;
+    };
     // A very short job can finish before the POST responds. Only its own events count.
     const early = new Map<string, PageTextProgressEvent>();
     const show = (next: View) => {
       current = next;
       setSnapshot({ api, view: next });
     };
-    const read = async () => {
-      if (!live || current.starting) return;
+    const read = async (checkStop = false) => {
+      if (!live) return;
+      clearTimer();
+      // A reconnect can be our only chance to recover a dropped end while the POST is pending.
+      if (current.starting) {
+        deferred = true;
+        return;
+      }
+      deferred = false;
       request?.abort();
       const ac = new AbortController();
       request = ac;
@@ -82,8 +95,16 @@ function AvailablePages({ api, projectId, events, reload, stateSeq, reconnects, 
         }
       } catch (err) {
         if (ac.signal.aborted) return;
-        if (isProjectLocked(err)) onLocked(projectId);
-        else show({ missing: 0, running: null });
+        if (isProjectLocked(err)) {
+          if (checkStop) onStop();
+          else onLocked(projectId);
+        } else {
+          const transient = err instanceof ApiClientError && (err.status === 0 || err.status >= 500)
+            && err.code !== "LIBRARY_CLOSED" && err.code !== "LIBRARY_OFFLINE";
+          show({ missing: 0, running: null, ...(transient && current.result && { result: current.result }) });
+        }
+      } finally {
+        if (request === ac) request = undefined;
       }
     };
     const apply = (d: PageTextProgressEvent) => {
@@ -94,6 +115,13 @@ function AvailablePages({ api, projectId, events, reload, stateSeq, reconnects, 
         return;
       }
       ended = d.jobId;
+      if (d.stopped === "locked" && !current.running && !current.starting) {
+        // A late stop may belong to the previous unlock. Hide counts immediately, but
+        // only forget the newly unlocked project's data if the service confirms the lock.
+        show({ missing: 0, running: null });
+        void read(true);
+        return;
+      }
       if (d.stopped) {
         live = false;
         show({ missing: 0, running: null, result: words.stopped });
@@ -112,6 +140,7 @@ function AvailablePages({ api, projectId, events, reload, stateSeq, reconnects, 
     const start = async () => {
       if (!live || !current.missing || current.starting || current.running) return;
       request?.abort();
+      clearTimer();
       show({ missing: current.missing, running: null, starting: true });
       try {
         const job = await api.sources.makePagesSearchable(projectId);
@@ -132,11 +161,22 @@ function AvailablePages({ api, projectId, events, reload, stateSeq, reconnects, 
         if (conflict) void read();
       } finally {
         early.clear();
+        if (deferred && current.running) void read();
       }
     };
-    actions.current = { start, read };
+    // Keep the first deadline in a burst. A slow scan must also get to finish.
+    const scheduleRead = () => {
+      if (!live || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (request && !request.signal.aborted) scheduleRead();
+        else void read();
+      }, 500);
+    };
+    actions.current = { start, read, scheduleRead };
     return () => {
       live = false;
+      clearTimer();
       request?.abort();
       unsubscribe();
     };
@@ -148,9 +188,8 @@ function AvailablePages({ api, projectId, events, reload, stateSeq, reconnects, 
   useEffect(() => {
     if (lastState.current === stateSeq) return;
     lastState.current = stateSeq;
-    const timer = setTimeout(() => actions.current?.read(), 500);
-    return () => clearTimeout(timer);
-  }, [stateSeq, reload, reconnects]);
+    actions.current?.scheduleRead();
+  }, [stateSeq]);
 
   if (snapshot?.api !== api) return null;
   const { running, starting, missing, result, error } = snapshot.view;
