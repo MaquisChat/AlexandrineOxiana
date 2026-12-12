@@ -19,9 +19,19 @@ async function sha256(path: string): Promise<string> {
   }
 }
 
-async function matchesManifest(found: BrowserFound): Promise<boolean> {
+// Chrome Headless Shell 158.0.8127.107. For each PAGE_BROWSER download, verify the ZIP
+// size and SHA-256 against toolpins.py, then run unpack.extract_zip under "browser"
+// and tools._browser_manifest. Hash files.json as written (sorted JSON, no newline).
+const manifestPins: Readonly<Record<string, string>> = {
+  "darwin-arm64": "7622fbd8f995ec66d9858817f4373706fc61581982cdad7a4aa90f4af7c23b80",
+  "linux-x64": "f1ff6d48d3c25b06e9606a5a1318c75fd29133309293624782624cba3b53bb25",
+};
+
+async function matchesManifest(found: BrowserFound, pin: string): Promise<boolean> {
   const { folder, executable } = found;
-  const manifest = JSON.parse(checkedText(join(folder, "files.json"), 4 * 1024 * 1024));
+  const text = checkedText(join(folder, "files.json"), 4 * 1024 * 1024);
+  if (createHash("sha256").update(text).digest("hex") !== pin) return false;
+  const manifest = JSON.parse(text);
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return false;
   const pending = new Map(Object.entries(manifest));
   const entries = readdirSync(folder);
@@ -51,12 +61,19 @@ async function matchesManifest(found: BrowserFound): Promise<boolean> {
 }
 
 export async function checkBrowserBeforeStart(toolsDir: string, env: NodeJS.ProcessEnv): Promise<BrowserCheck> {
+  return checkWithManifestPin(toolsDir, env, manifestPins[process.platform + "-" + process.arch]);
+}
+
+/** @internal Synthetic installs supply their own trusted digest here. */
+export async function checkWithManifestPin(
+  toolsDir: string, env: NodeJS.ProcessEnv, pin: string | undefined,
+): Promise<BrowserCheck> {
   try {
     const found = findBrowser(toolsDir, env);
     if (!found) return { ok: false, code: "not-installed" };
     if (found.source === "override") return { ok: true, found };
     if (found.version !== PAGE_BROWSER_VERSION) return { ok: false, code: "outdated" };
-    if (await matchesManifest(found)) return { ok: true, found };
+    if (pin && await matchesManifest(found, pin)) return { ok: true, found };
   } catch {
     // Invalid metadata, unsafe paths, unreadable entries and interrupted swaps all fail closed.
     if (env.AO_PAGE_BROWSER_BIN !== undefined) return { ok: false, code: "not-installed" };
