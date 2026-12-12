@@ -1,10 +1,10 @@
-import type { ToolsResponse } from "@ao/shared";
+import type { ToolInfo, ToolsResponse } from "@ao/shared";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ToolsApi } from "../api/tools";
 import { PATHS, useLocation } from "../navigation";
-import { ToolsSetupRoute } from "../screens/ToolsSetup";
+import { ToolsSetup, ToolsSetupRoute } from "../screens/ToolsSetup";
 import { catalogue, catalogueWithoutHosts, makeApi, makeClient, memoryStore, onComputer, server, toolsService, useMsw, withoutHostsFor } from "../test/msw-tools";
 import { FIRST_USE_QUESTION, FirstUseTools, recordToolsScreenSeen } from "./FirstUseTools";
 
@@ -342,5 +342,75 @@ describe("the video tools' words in the first-use dialogue (whole channels, Task
         "Transcribe interviews and other recordings with the app's default speech model. The video tools join the best picture and sound when videos are downloaded, and make viewing copies of videos, also copies that leave out a recorded location.",
       ),
     ).toBeTruthy();
+  });
+});
+
+describe("saving web pages from their address (P23)", () => {
+  const label = "Save web pages from their address";
+  const hint = "Paste a web address on the Capture screen and keep the page as a picture, a PDF and its text.";
+  const browser = (): ToolInfo => {
+    const sample = catalogue()[0]!;
+    return {
+      ...sample,
+      id: "page-browser",
+      name: "Browser for saving web pages",
+      group: "capture",
+      downloadSize: 105_000_000,
+      remainingSize: 105_000_000,
+      sizeApproximate: true,
+      components: [{ ...sample.components[0]!, id: "browser", hosts: ["browser.test"], downloadSize: 105_000_000 }],
+    };
+  };
+
+  it("selects the browser only on choosing the activity and installs on confirmation without starting a trial", async () => {
+    const tool = browser();
+    const { user, svc, view } = await opened(memoryStore(), toolsService({ tools: [tool] }));
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.getByText(hint)).toBeTruthy();
+    const pages = activity(/^Save web pages/) as HTMLInputElement;
+    expect(pages.checked).toBe(false);
+    expect(screen.queryByRole("group", { name: "Tools to download" })).toBeNull();
+    await user.click(pages);
+    expect((toolBox(tool.name) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByText("browser.test")).toBeTruthy();
+    expect(svc.state.requests).toEqual(["GET /tools"]);
+    await user.click(screen.getByRole("button", { name: "Download 1 tool (about 105 MB)" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(window.location.pathname).toBe(PATHS.tools);
+    expect(window.location.search).toBe("?tool=page-browser");
+    view.rerender(<ToolsSetup api={makeApi()} pollMs={20} focusTool="page-browser" />);
+    const heading = await screen.findByRole("heading", { name: tool.name });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    svc.finish("job-1");
+    await screen.findByRole("button", { name: `Remove ${tool.name}` });
+    expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/page-browser/install"]);
+  });
+
+  it("respects an unticked browser alongside another choice", async () => {
+    const tool = browser();
+    const { user, svc } = await opened(memoryStore(), toolsService({ tools: [...catalogue(), tool] }));
+    await user.click(activity(/^Save web pages/));
+    await user.click(toolBox(tool.name));
+    await user.click(activity(/save picture posts/i));
+    expect((toolBox(tool.name) as HTMLInputElement).checked).toBe(false);
+    await user.click(screen.getByRole("button", { name: /^Download 1 tool/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(svc.state.requests.filter((r) => r.startsWith("POST"))).toEqual(["POST /tools/image-downloader/install"]);
+  });
+
+  it("cannot select or install an unavailable browser", async () => {
+    const tool = { ...browser(), available: false };
+    const { user, svc } = await opened(memoryStore(), toolsService({ tools: [...catalogue(), tool] }));
+    await user.click(activity(/^Save web pages/));
+    const box = toolBox(tool.name) as HTMLInputElement;
+    expect(box.disabled).toBe(true);
+    expect(box.checked).toBe(false);
+    expect((screen.getByRole("button", { name: /^Download/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(svc.state.requests).toEqual(["GET /tools"]);
+  });
+
+  it("omits the activity when the catalogue has no browser", async () => {
+    await opened();
+    expect(screen.queryByText(label)).toBeNull();
   });
 });

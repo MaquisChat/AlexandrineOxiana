@@ -28,6 +28,18 @@ describe("missingToolOf", () => {
 });
 
 describe("MissingToolNotice", () => {
+  it("shows P22 and links directly to the browser on the Optional tools screen", async () => {
+    render(<MissingToolNotice from={missing("page-browser")} />);
+    const link = screen.getByRole("link", { name: "Install it from the Optional tools screen" });
+    expect(link.parentElement?.textContent).toBe(
+      "The browser for saving web pages is not installed on this computer, so pasted addresses cannot be saved. Install it from the Optional tools screen.",
+    );
+    expect(link.getAttribute("href")).toBe(`${PATHS.tools}?tool=page-browser`);
+    await userEvent.setup().click(link);
+    expect(window.location.pathname).toBe(PATHS.tools);
+    expect(window.location.search).toBe("?tool=page-browser");
+  });
+
   it("names the tool in a plain sentence and links to the tools screen", async () => {
     render(<MissingToolNotice from={missing("speech-small")} />);
     expect(screen.getByText(/speech model “small” is not installed/i)).toBeTruthy();
