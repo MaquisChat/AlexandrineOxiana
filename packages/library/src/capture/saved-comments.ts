@@ -172,7 +172,27 @@ function newest(assets: Asset[]) {
   return best;
 }
 
-type Result = { assetId: string; capturedAt: string; comments: SavedComment[] } | { unreadable: true } | undefined;
+// A later disclosure check retains only the stamps, paths and original lifetime, never decrypted data.
+function recheckOriginal(signal: AbortSignal, recordPath: string, record: BigIntStats, path: string, file: BigIntStats) {
+  return async function stillCurrent(): Promise<boolean> {
+    try {
+      signal.throwIfAborted();
+      const same = await abandonable(signal, "stat", recordPath, async () =>
+        unchanged(file, await lstat(path, { bigint: true })) && unchanged(record, await lstat(recordPath, { bigint: true })));
+      return same && !signal.aborted;
+    } catch {
+      return false;
+    }
+  };
+}
+
+type Result = {
+  assetId: string;
+  capturedAt: string;
+  comments: SavedComment[];
+  identifiable: boolean;
+  stillCurrent: () => Promise<boolean>;
+} | { unreadable: true } | undefined;
 
 /** Local originals only. Share the saved-page job lifetime so library close and move cut reads short. */
 export async function readSavedComments(repo: Repo, projectId: string, sourceId: string, stop?: AbortSignal): Promise<Result> {
@@ -199,13 +219,10 @@ export async function readSavedComments(repo: Repo, projectId: string, sourceId:
       if (!Array.isArray(file.data)) throw Error();
       const comments = parseSavedComments(file.data);
       // A changed record could now name a different newest original. Refuse stale results.
-      await abandonable(signal, "stat", record.path, async () => {
-        if (!unchanged(file.seen, await lstat(file.path, { bigint: true })) ||
-            !unchanged(record.seen, await lstat(record.path, { bigint: true }))) throw Error();
-      });
-      signal.throwIfAborted();
+      const stillCurrent = recheckOriginal(signal, record.path, record.seen, file.path, file.seen);
+      if (!(await stillCurrent())) throw Error();
       if (pageFolders(repo, projectId, sourceId)?.folder !== folder) return;
-      return { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments };
+      return { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments, identifiable: source.provenance.identifiable, stillCurrent };
     });
     lifetime.throwIfAborted();
     if (isClosed(repoLibrary(repo)) || !repo.isUnlocked(projectId)) throw Error();
