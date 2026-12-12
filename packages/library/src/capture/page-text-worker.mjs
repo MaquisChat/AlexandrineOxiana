@@ -5,18 +5,22 @@
 // The whole page's text is the ONE markupToText (extract/markup-text.mjs), cut at maxChars never inside a character.
 import { parentPort } from "node:worker_threads";
 import { markupToText } from "../extract/markup-text.mjs";
-import { articleText, cut } from "./page-text-dom.mjs";
+import { articleText, cut, socialPostText } from "./page-text-dom.mjs";
 
 parentPort.once("message", (m) => {
   let reply;
   try {
     const html = String(m.html);
-    const article = m.mode === "article" ? articleText(html, { minChars: m.minChars, maxChars: m.maxChars }) : null;
-    if (article !== null) reply = { ok: true, text: article, method: "readability" };
-    else {
-      const whole = cut(markupToText(html, m.maxChars), m.maxChars);
-      reply = { ok: true, text: whole || null, method: "whole-page" };
-    }
+    if (m.mode === "social-post") {
+      reply = { ok: true, text: socialPostText(html, m.postId, m.maxChars), method: "social-post" };
+    } else if (m.mode === "article" || m.mode === "whole") {
+      const article = m.mode === "article" ? articleText(html, { minChars: m.minChars, maxChars: m.maxChars }) : null;
+      if (article !== null) reply = { ok: true, text: article, method: "readability" };
+      else {
+        const whole = cut(markupToText(html, m.maxChars), m.maxChars);
+        reply = { ok: true, text: whole || null, method: "whole-page" };
+      }
+    } else reply = { ok: false };
   } catch {
     // Never the error itself: it may quote the page.
     reply = { ok: false };

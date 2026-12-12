@@ -47,7 +47,7 @@ export const pageTextTuning = { timeoutMs: PAGE_TEXT_TIMEOUT_MS, wholeTimeoutMs:
 
 export interface PageText {
   text: string;
-  method: "readability" | "whole-page";
+  method: "readability" | "whole-page" | "social-post";
 }
 
 let active = 0;
@@ -125,10 +125,10 @@ type Answer = { text: string | null; method: PageText["method"] };
 
 /**
  * One worker run: `mode` "article" (Readability, else the whole page's text in the same run) or "whole" (only the whole
- * page's text). Rejects when the worker fails, runs out of time or memory, answers nonsense, or `signal` is aborted: the
- * worker is then terminated at once.
+ * page's text) or "social-post" (only the isolated caption). Rejects when the worker fails, runs out of time or memory,
+ * answers nonsense, or `signal` is aborted: the worker is then terminated at once.
  */
-function inWorker(html: string, mode: "article" | "whole", timeoutMs: number, signal: AbortSignal): Promise<Answer> {
+function inWorker(html: string, mode: "article" | "whole" | "social-post", timeoutMs: number, signal: AbortSignal, postId?: string): Promise<Answer> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Stopped());
     const worker = new Worker(pageTextWorkerUrl(), {
@@ -156,15 +156,17 @@ function inWorker(html: string, mode: "article" | "whole", timeoutMs: number, si
       finish(() => {
         const method = m?.method;
         const text = m?.text;
-        const methodOk = method === "whole-page" || (method === "readability" && mode === "article");
-        const textOk = text === null ? method === "whole-page" : typeof text === "string" && text.length > 0 && text.length <= PAGE_TEXT_MAX_CHARS;
+        const methodOk = mode === "social-post"
+          ? method === "social-post"
+          : method === "whole-page" || (method === "readability" && mode === "article");
+        const textOk = text === null ? method !== "readability" : typeof text === "string" && text.length > 0 && text.length <= PAGE_TEXT_MAX_CHARS;
         if (m?.ok === true && methodOk && textOk) resolve({ text: text as string | null, method: method as PageText["method"] });
         else reject(new Error("failed"));
       }),
     );
     worker.once("error", () => finish(() => reject(new Error("failed"))));
     worker.once("exit", () => finish(() => reject(new Error("ended"))));
-    worker.postMessage({ html, mode, minChars: PAGE_TEXT_MIN_ARTICLE_CHARS, maxChars: PAGE_TEXT_MAX_CHARS });
+    worker.postMessage({ html, mode, postId, minChars: PAGE_TEXT_MIN_ARTICLE_CHARS, maxChars: PAGE_TEXT_MAX_CHARS });
   });
 }
 
@@ -174,6 +176,19 @@ function inWorker(html: string, mode: "article" | "whole", timeoutMs: number, si
  * aborted (the job's lock or close: its worker is ended at once, and a waiting job leaves the queue).
  */
 export async function pageTextOf(strippedHtml: string, signal: AbortSignal = NEVER): Promise<PageText | undefined> {
+  return runExtraction(strippedHtml, signal, { mode: "article" });
+}
+
+/** R1040 A(b): the matching post alone, never an article or whole-page fallback. */
+export function socialPostTextOf(html: string, postId: string, signal: AbortSignal): Promise<PageText | undefined> {
+  return runExtraction(html, signal, { mode: "social-post", postId });
+}
+
+async function runExtraction(
+  strippedHtml: string,
+  signal: AbortSignal,
+  request: { mode: "article" } | { mode: "social-post"; postId: string },
+): Promise<PageText | undefined> {
   let release: () => void;
   try {
     release = await slot(signal);
@@ -185,9 +200,10 @@ export async function pageTextOf(strippedHtml: string, signal: AbortSignal = NEV
   try {
     let answer: Answer;
     try {
-      answer = await inWorker(strippedHtml, "article", pageTextTuning.timeoutMs, signal);
+      answer = await inWorker(strippedHtml, request.mode, pageTextTuning.timeoutMs, signal,
+        request.mode === "social-post" ? request.postId : undefined);
     } catch {
-      if (signal.aborted) return undefined;
+      if (signal.aborted || request.mode === "social-post") return undefined;
       try {
         answer = await inWorker(strippedHtml, "whole", pageTextTuning.wholeTimeoutMs, signal);
       } catch {

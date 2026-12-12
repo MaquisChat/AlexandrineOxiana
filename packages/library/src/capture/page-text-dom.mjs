@@ -87,3 +87,66 @@ export function cut(s, max) {
   const code = s.charCodeAt(max - 1);
   return s.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
 }
+
+function only(root, selector) {
+  const nodes = root.querySelectorAll(selector);
+  return nodes.length === 1 ? nodes[0] : null;
+}
+
+// The fixture has no alternate content on the path to the heading. A sibling inside
+// the first item could be a reply author, even when the heading itself looks right.
+function soleContent(parent, child) {
+  return Array.from(parent.childNodes).every((n) => n === child || (n.nodeType === 3 && !n.data.trim()));
+}
+
+/** R1040 A(b): only the synthetic Instagram /p/ layout has evidence so far. Fail closed on drift. */
+export function socialPostText(html, postId, maxChars) {
+  if (typeof postId !== "string" || !/^[A-Za-z0-9_-]+$/.test(postId)) return null;
+  const path = `/p/${postId}`;
+  const matchesPath = (value) => value === path || value === path + "/";
+  const matchesUrl = (value) => {
+    const match = /^https:\/\/(?:www\.)?instagram\.com(\/.*)$/.exec(value);
+    return !!match && matchesPath(match[1]);
+  };
+  const dom = new JSDOM(html, { url: "about:blank", virtualConsole: new VirtualConsole() });
+  try {
+    const doc = dom.window.document;
+    const canonical = only(doc, 'link[rel~="canonical" i]');
+    if (!canonical || canonical.parentElement !== doc.head || !matchesUrl(canonical.getAttribute("href"))) return null;
+    if (doc.querySelector("base[href]")) return null;
+    for (const meta of doc.querySelectorAll('meta[property="og:url" i], meta[name="og:url" i]')) {
+      if (!matchesUrl(meta.getAttribute("content"))) return null;
+    }
+
+    const main = only(doc, "main");
+    const article = only(doc, "article");
+    if (!main || main.parentElement !== doc.body || !article || article.parentElement !== main) return null;
+    const time = only(article, "time");
+    if (!time?.getAttribute("datetime")?.trim() || only(article, ":scope > div > a[href]") !== time.parentElement) return null;
+    const href = time.parentElement.getAttribute("href");
+    if (!matchesPath(href) && !matchesUrl(href)) return null;
+
+    const list = only(article, "ul");
+    const heading = only(article, "h1");
+    if (!list?.matches("ul._a9z6") || list.parentElement !== article || !heading?.matches("h1._ap3a")) return null;
+    const first = list.firstElementChild;
+    const wrapper = heading.parentElement;
+    if (!first?.matches("li") || !wrapper.matches("div._a9zr") || wrapper.parentElement !== first) return null;
+    if (!soleContent(first, wrapper) || !soleContent(wrapper, heading)) return null;
+    const checked = new Set();
+    for (const node of [heading, time]) {
+      for (let el = node; el && !checked.has(el); el = el.parentElement) {
+        checked.add(el);
+        if (el.matches("[hidden], [inert], [aria-hidden], [style]")) return null;
+        const css = dom.window.getComputedStyle(el);
+        if (css.display === "none" || css.visibility === "hidden" || css.visibility === "collapse" || css.opacity === "0") return null;
+      }
+    }
+    for (const child of heading.childNodes) {
+      if (child.nodeType !== 3 && !(child.nodeName === "BR" && !child.attributes.length)) return null;
+    }
+    return cut(blockText(heading, maxChars), maxChars) || null;
+  } finally {
+    dom.window.close();
+  }
+}
