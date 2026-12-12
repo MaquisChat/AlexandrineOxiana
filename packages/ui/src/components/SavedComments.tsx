@@ -113,7 +113,8 @@ interface Props {
   projectId: string;
   sourceId: string;
   access: number | string;
-  openComments?: boolean;
+  initiallyOpen: boolean;
+  onDismiss: () => void;
   onLocked?: () => void;
 }
 
@@ -139,22 +140,26 @@ function ReadComments({ sources, projectId, sourceId, onLocked, onEmpty }: Props
 }
 
 export function SavedComments(props: Props) {
-  const [reading, setReading] = useState(props.openComments ? props.sources : null);
+  const [reading, setReading] = useState(props.initiallyOpen ? props.sources : null);
   const [empty, setEmpty] = useState<Props["access"]>();
   const id = useId();
   const open = reading === props.sources;
+  function dismiss() {
+    setReading(null);
+    props.onDismiss();
+  }
   if (props.access === empty) return null;
   return (
     <section aria-labelledby={id}>
       <h3 id={id} className="ao-pane-subtitle">{words.heading}</h3>
-      <button type="button" aria-expanded={open} aria-controls={id + "-body"} onClick={() => setReading(open ? null : props.sources)}>
+      <button type="button" aria-expanded={open} aria-controls={id + "-body"} onClick={() => open ? dismiss() : setReading(props.sources)}>
         {open ? words.hide : words.show}
       </button>
       <div id={id + "-body"}>
         {open && (
           <ReadComments key={props.access} {...props}
-            onEmpty={() => { setEmpty(props.access); setReading(null); }}
-            onLocked={() => { setReading(null); props.onLocked?.(); }}
+            onEmpty={() => { setEmpty(props.access); dismiss(); }}
+            onLocked={() => { dismiss(); props.onLocked?.(); }}
           />
         )}
       </div>

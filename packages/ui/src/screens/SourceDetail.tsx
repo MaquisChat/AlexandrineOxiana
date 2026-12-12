@@ -332,6 +332,12 @@ export function SourceDetail({ api, openComments, commentAccess = 0, projectId, 
   /** FR-853: a click on the title of the open source reads it again, but never while the form holds typed words. */
   const editingRef = useRef(editing);
   editingRef.current = editing;
+  // Hide belongs to this selection. The comments panel itself unmounts while
+  // the record refreshes or access is unknown, so it cannot remember dismissal.
+  const commentSelection = JSON.stringify([projectId, sourceId, readAgain, !!openComments]);
+  const [dismissedHit, setDismissedHit] = useState<string>();
+  if (dismissedHit !== undefined && dismissedHit !== commentSelection) setDismissedHit(undefined);
+
   const readAgainSeen = useRef(readAgain);
   useEffect(() => {
     if (readAgainSeen.current === readAgain) return;
@@ -901,14 +907,16 @@ export function SourceDetail({ api, openComments, commentAccess = 0, projectId, 
               </div>
             </>
           )}
-          {commentAccess !== null && confirmedRecord === requestedRecord && loadedFor === current && file.assets.some(a =>
+          {commentAccess !== null && (editing || readAgainSeen.current === readAgain) &&
+            confirmedRecord === requestedRecord && loadedFor === current && file.assets.some(a =>
             a.role === "original" && a.kind === "platform-comments" && a.status === undefined
           ) && (
             <SavedComments
-              key={JSON.stringify([projectId, sourceId, readAgain, recordVersion, openComments])}
+              key={commentSelection + recordVersion}
               access={commentAccess}
               sources={api.sources} projectId={projectId} sourceId={sourceId}
-              openComments={openComments} onLocked={onLocked}
+              initiallyOpen={!!openComments && dismissedHit !== commentSelection}
+              onDismiss={() => setDismissedHit(commentSelection)} onLocked={onLocked}
             />
           )}
           {jobs.length > 0 && (
