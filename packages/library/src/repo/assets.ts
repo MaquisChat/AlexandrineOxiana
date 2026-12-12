@@ -1,7 +1,7 @@
 /** Derived assets: new dated files under `derived/`, never overwriting (spec 4.2). */
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
-import { olderPageParent, pageTextNeeded, PAGE_TEXT_KIND } from "../capture/page-parent.js";
+import { olderPageParent, pageTextNeeded, PAGE_TEXT_KIND, socialIdentity } from "../capture/page-parent.js";
 import { queueUnlistedConflicts, resolveSettledCaptureEntries, type QueuedConflicts } from "./review.js";
 import { createHash } from "node:crypto";
 import {
@@ -113,8 +113,9 @@ export async function addDerivedAssets(core: RepoCore, projectId: string, source
   return deriveAssets(core, projectId, sourceId, inputs, {});
 }
 
-/** Only the press supplies this. No source fields can be patched through this path. */
+/** A press or an automatic post extraction supplies this. No source fields can be patched through this path. */
 export interface SavedPage {
+  social: ReturnType<typeof socialIdentity>;
   parent: Asset;
   folder: string;
   seen: BigIntStats;
@@ -177,7 +178,7 @@ async function deriveAssets(
       signal?.throwIfAborted();
       if (page) {
         const parent = olderPageParent(cur);
-        if (!parent || !deepEqual(parent, page.parent)) throw new PageGone();
+        if (!parent || !deepEqual(parent, page.parent) || !deepEqual(socialIdentity(cur), page.social)) throw new PageGone();
         if (tx.state !== st || st.sources.get(sourceId) !== page.folder || cur.source.folder !== page.folder ||
             cur.source.id !== sourceId || !cur.source.projectIds.includes(projectId) ||
             cur.source.provenance.fileHashes[parent.id] !== parent.sha256 || !deepEqual(cur.source.provenance, current.source.provenance)) throw new PageChanged();
@@ -197,7 +198,7 @@ async function deriveAssets(
       // A press may have won, or the researcher may have changed the source type during extraction.
       const single = inputs.length === 1 ? inputs[0] : undefined;
       if (!page && single && "text" in single && single.kind === PAGE_TEXT_KIND && single.derivation.triggeredBy === "capture" &&
-          cur.source.provenance.captureMethod === "browser_capture" && pageTextNeeded(cur)?.id !== single.derivation.parents[0]) throw new PageGone();
+          cur.source.provenance.captureMethod === "browser_capture" && (cur.source.type !== "webpage" || pageTextNeeded(cur)?.id !== single.derivation.parents[0])) throw new PageGone();
       if (internal.completesPendingProxy) {
         // Recorded once (R85 I2), and only if it satisfies the rule as it is now (R85 C1).
         if (!(cur.pendingProxies ?? []).some((j) => j.id === internal.completesPendingProxy && !j.failed)) throw new ProxyRecordRefusedError("ALREADY_RECORDED");
