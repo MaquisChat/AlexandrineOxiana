@@ -298,3 +298,44 @@ export const PAGE_TEXT_TEXT = {
   error: (error: string) => `The saved pages could not be made searchable. ${error}`,
   running: "The saved pages of this project are already being read.",
 } as const;
+
+export type CommentAuthor =
+  | { kind: "name"; text: string }
+  | { kind: "number"; n: number }
+  | { kind: "uploader" }
+  | { kind: "unknown" };
+
+export interface SavedCommentView {
+  /** IDs link replies only within this answer. */
+  id: string;
+  parentId?: string;
+  author: CommentAuthor;
+  text: string;
+  at?: string;
+}
+
+/** GET /projects/:id/sources/:sid/comments. Counts include comments beyond the display limit. */
+export interface SavedCommentsResponse {
+  capturedAt: string;
+  timeZone?: string;
+  total: number;
+  replies: number;
+  pseudonymized: boolean;
+  comments: SavedCommentView[];
+}
+
+export const COMMENTS_TEXT = {
+  heading: "Saved comments",
+  notice: (date: string) => `Comments are other people's words and names. They were saved with this post on ${date} and are shown as they were saved.`,
+  show: "Show the comments",
+  hide: "Hide the comments",
+  count: (n: number, r: number) => n === 1 ? "1 comment" : r ? `${n} comments, ${r} of them replies` : `${n} comments`,
+  replyTo: (author: string) => `In reply to ${author}`,
+  partial: (n: number) => `The first 2,000 of ${n} comments are shown.`,
+  commenter: (n: number) => `Commenter ${n}`,
+  uploader: "The account that posted",
+  unknown: "Unknown commenter",
+  pseudonymized: "This project's rules pseudonymize names, so commenters are shown by number.",
+  unreadable: "The saved comments could not be read. The file is kept as it was.",
+  loading: "Reading the saved comments…",
+} as const;
