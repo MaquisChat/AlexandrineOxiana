@@ -413,6 +413,9 @@ export type { SegmentEdit, TranscriptRead, TranscriptSegment, VttCue } from "./t
 export { OCR_ATTEMPTS, OcrQueue, disposeOcrQueue, ocrQueueFor } from "./import/ocr.js";
 export type { OcrFailure, OcrQueueOptions, OcrResult } from "./import/ocr.js";
 export { BROWSER_CAPTURE_LIMITS, HtmlSnapshotRefusedError, captureBrowserPage, htmlStripStats } from "./capture/browser-capture.js";
+export { pageWorkRoot, sweepPageWork } from "./capture/page-fetch/work.js";
+export { checkBrowserBeforeStart } from "./capture/page-fetch/verify.js";
+export { TrialError, runTrial } from "./capture/page-fetch/browser.js";
 export { disposePageText, pageTextIdle } from "./capture/page-text.js";
 export { addPageText, pagesWithoutText, type BackfillOne } from "./capture/page-text-backfill.js";
 export { parseSavedComments, readSavedComments, COMMENT_MAX_CHARS, COMMENTS_MAX_SHOWN, type SavedComment } from "./capture/saved-comments.js";

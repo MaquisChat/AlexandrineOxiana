@@ -10,7 +10,7 @@
  * `application/pdf`, streamed to a file — that type is parsed by that route only).
  */
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
-import { appConfigDir, deviceDeps, deviceNoticesIdle, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
+import { appConfigDir, deviceDeps, deviceNoticesIdle, pageWorkRoot, sweepPageWork, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
 import { Pairing, SHELL_ORIGINS, bearerOf, hostAllowed, isExtensionOrigin, queryCarriesToken, sameSecret, type PairingOptions } from "./auth.js";
 import { ApiError, errorBody, errorLogFields, toApiError } from "./errors.js";
 import { FolderGrants } from "./folder-grants.js";
@@ -196,6 +196,12 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
   await deviceNoticesIdle();
   // Task F20a (R348 f iv): what a browser's PDF left in its inbox (a crash, a kill) goes at the start.
   await emptyBrowserInbox(deps.appConfigDir);
+  // An unsafe or inaccessible work folder must not prevent the desktop app opening.
+  try {
+    await sweepPageWork(pageWorkRoot(deps.appConfigDir));
+  } catch {
+    // makeWorkFolder checks the directory again before use.
+  }
   const app = Fastify({
     bodyLimit: BODY_LIMIT,
     // Never echo request bodies or query strings into the log.
@@ -417,7 +423,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
   registerCitations(app, ctx);
   registerAppearance(app, ctx);
   registerJobs(app, ctx);
-  registerTools(app, ctx);
+  const stopTrial = registerTools(app, ctx);
   registerMedia(app, ctx);
   registerDocuments(app, ctx);
   registerWatchedFolders(app, ctx);
@@ -444,6 +450,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     close() {
       closingNow = true;
       state.shuttingDown = true;
+      stopTrial();
       // Every media ticket ends as the service stops (R135 2), and with them their streams.
       state.media.revokeAll();
       // So do the folder choices not yet used (R207): their paths are forgotten.
