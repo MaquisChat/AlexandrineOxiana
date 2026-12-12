@@ -1,8 +1,13 @@
+import type { LookupAddress } from "node:dns";
+import dns from "node:dns/promises";
+import https from "node:https";
+import { isIP } from "node:net";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
 import { launchArgs, runTrial, TRIAL_PAGE_URL, type BrowserFound } from "./browser.js";
 import { makeWorkFolder, pageWorkRoot } from "./work.js";
 
@@ -15,6 +20,8 @@ beforeEach(async () => {
   found = { executable: process.env.AO_PAGE_BROWSER_BIN ?? join(dir, "shell"), version: "1", folder: dir, source: "override" };
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   await rm(dir, { recursive: true, force: true });
 });
@@ -90,7 +97,48 @@ async function fixture(handler: RequestListener, signal?: AbortSignal) {
   }
 }
 
+describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN)("real browser with synthetic DNS and no outbound transport", () => {
+  function intercept(addresses: string[]) {
+    vi.stubEnv("AO_TEST_PAGE_LOOPBACK", "0");
+    const unchecked = vi.fn().mockRejectedValue(Error());
+    vi.stubGlobal("fetch", unchecked);
+    const resolver: { lookup(host: string, opts: { all: true }): Promise<LookupAddress[]> } = dns;
+    const lookup = vi.spyOn(resolver, "lookup").mockResolvedValue([{ address: "127.0.0.1", family: 4 }])
+      .mockResolvedValueOnce(addresses.map(address => ({ address, family: isIP(address) })));
+    const get = vi.spyOn(https, "get").mockImplementation(() => { throw Error(); });
+    return { lookup, get, unchecked };
+  }
+
+  it.each([
+    ["127.0.0.1"], ["10.1.2.3"], ["169.254.169.254"], ["::ffff:192.168.1.1"],
+    ["fd00::1"], ["2001:db8::1"], ["192.0.2.1"], ["240.0.0.1"], ["invalid"], [undefined],
+  ])("refuses the entire answer before connecting (%s)", async bad => {
+    const { lookup, get, unchecked } = intercept(bad ? ["8.8.8.8", bad] : []);
+    await expect(runTrial(found, root)).rejects.toMatchObject({ code: "page-not-loaded" });
+    expect(lookup).toHaveBeenCalledWith("example.com", { all: true });
+    expect(get).not.toHaveBeenCalled();
+    expect(unchecked).not.toHaveBeenCalled();
+  });
+
+  it("pins the checked address, preserving the fixed path, Host and TLS name", async () => {
+    const { lookup, get, unchecked } = intercept(["8.8.8.8"]);
+    await expect(runTrial(found, root)).rejects.toMatchObject({ code: "page-not-loaded" });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls[0]![0]).toMatchObject({
+      hostname: "8.8.8.8", port: 443, path: "/", agent: false, servername: "example.com",
+      rejectUnauthorized: true, headers: { Host: "example.com" }, signal: expect.any(AbortSignal),
+    });
+    expect(unchecked).not.toHaveBeenCalled();
+  });
+});
+
 describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN)("real browser on loopback", () => {
+  it("refuses a document over the byte limit", async () => {
+    await expect(fixture((_req, res) => res.end(Buffer.alloc(BROWSER_CAPTURE_LIMITS.htmlChars + 1))))
+      .rejects.toMatchObject({ code: "page-not-loaded" });
+  });
+
   it("renders one PDF page and a PNG, without loading any other resources", async () => {
     const requests: string[] = [];
     const result = await fixture((req, res) => {
