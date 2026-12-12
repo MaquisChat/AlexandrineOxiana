@@ -4538,4 +4538,10 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (2) The coordinator passed 123 focused UI tests (25 LibraryParts, 81 Library, 4 Library.titleClick, 11 SavedComments and 2 SearchBox), plus style and colour checks. Three Chromium scenarios passed on the integrated tree with the real app and service. They used the paired capture API and a synthetic YouTube channel, with comments in an encrypted project. A mixed title and comment query produced a comment hit that opened the selected thread. Workspace typecheck passed. CI #486 is pending, and the owner's Task 8 checks remain open. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md) · [CI #486](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927598738)
 
-Next ruling R1048. Next list number FR-902.
+## R1048 — Stage 2 Task 8 local scenarios and internal checks draft (12 December 2026 UTC)
+
+(1) All three Chromium scenarios passed on `d242f85b`. CI #486 is pending. The owner's checks are written as an internal draft and included with this documentation checkpoint. Hold publication until the actual rehearsal under R898. This checkpoint is internal. The owner's physical checks and the separate wording for previously saved comments opt-in remain outstanding. [Internal checks draft](../review/stage2-checks-draft.md) · [CI #486](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927598738)
+
+(2) Under R1040 A(b), the next task is to isolate the post body from replies and authorize it against the exact saved HTML parent. The synthetic Instagram fixture supplies a candidate canonical URL and a permalink per article. Verification of the live layout remains open. A Stage 3 Paste an Address trial is planned after this work.
+
+Next ruling R1049. Next list number FR-902.

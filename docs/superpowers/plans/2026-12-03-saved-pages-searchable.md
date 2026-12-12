@@ -360,12 +360,12 @@ it("the three index notices read N26, N27 and N28", …)
 
 ### Task 8: A browser scenario and the owner's checks
 
-**Status (12 December 2026 UTC).** All three Chromium scenarios passed with the real app and service on the Task 7 integration (R1047). Steps 1.1 and 1.2 use the paired capture API (R1041). For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). Step 1.4 used a synthetic YouTube channel with comments in an encrypted project and opened the selected thread from a mixed title and comment hit. The owner's checks remain pending. The owner has been sent choices for the D(b) opt-in label and revised N19 wording.
+**Local acceptance (12 December 2026 UTC).** All three Chromium scenarios passed with the real app and service on `d242f85b` (R1047). CI #486 is pending. Steps 1.1 and 1.2 use the paired capture API (R1041). For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). Step 1.4 used a synthetic YouTube channel with comments in an encrypted project and opened the selected thread from a mixed title and comment hit. The internal checks draft is included in this documentation checkpoint (R1048). Publication awaits rehearsal under R898. The owner's physical checks and wording for the separate D(b) opt-in and revised N19 remain outstanding. [Internal checks draft](../../review/stage2-checks-draft.md) · [CI #486](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927598738)
 
 **Process:** routine (R825): a test and a list.
 
 **Files:**
-- Create: `e2e/saved-pages.spec.ts`, `tests/fixtures/pages/article.html` (an article with a menu, `citation_*` and `og:site_name`, one rare word in the body); Modify: `e2e/fixtures.ts` (`pairExtension(app): Promise<string>` through `/extension/pair` and `/extension/pair/confirm`), `docs/owner-checklist.md` ("Saved pages and comments (stage 2)")
+- Scenarios: `e2e/saved-pages.spec.ts` and `e2e/saved-comments.spec.ts`. Fixtures: `tests/fixtures/pages/article.html` and `e2e/fixtures.ts`. Internal checks draft: `docs/review/stage2-checks-draft.md`.
 
 - [x] **Step 1: Write the scenario** (Chromium only; sentences imported from `@ao/shared`, never retyped):
   1. a project whose rules require a basis, with only a social-media default; post `article.html` to `/capture/browser` with the extension token → the answer carries N1; searching the rare word finds the page; its details show the declared title, author and site with N7 in the check;
@@ -373,8 +373,8 @@ it("the three index notices read N26, N27 and N28", …)
   3. a page planted as an earlier build stored it (no page-text, via the library's own `captureBrowserPage` with text-making off through a test seam, service stopped) → the Library screen shows N8, the press ends with N11, the rare word is found;
   4. capture a video with comments from a synthetic YouTube channel in an encrypted project. Search for terms from the title and a comment, check N24, and open the hit to see the selected thread.
 - [x] **Step 2: Run the Chromium scenarios.** All three passed on the Task 7 integration.
-- [ ] **Step 3: Write the owner's checks:** three real articles saved with the extension (a news site, a blog, a page behind a consent banner), a word of each found; N1 in the extension under a borrowed basis; the press on a library with pages from earlier builds; an encrypted project locked, a page's word no longer found; a real YouTube video's comments, numbered in a pseudonymizing project.
-- [ ] **Step 4: Commit** `test(e2e): saved pages and comments searchable; owner's Mac checks (stage 2, T8)`; push.
+- [x] **Step 3: Write the internal draft of the owner's checks.**
+- [x] **Step 4: Include the draft in the documentation checkpoint.** Publication awaits rehearsal under R898.
 
 ---
 
