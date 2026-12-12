@@ -230,8 +230,6 @@ test("the Library makes an older saved page searchable and records its declarati
     await search.fill(OLDER_WORD);
     await expect(page.getByText("0 sources", { exact: true })).toBeVisible();
     await expect(result).toHaveCount(0);
-    await search.fill("");
-    await expect(result).toHaveCount(1);
   });
 
   await test.step("one press makes the word searchable and leaves one source", async () => {
@@ -239,7 +237,7 @@ test("the Library makes an older saved page searchable and records its declarati
     await expect(page.getByText(PAGE_TEXT_TEXT.finished(1), { exact: true })).toBeVisible();
     await expect(missing).toBeHidden();
     await expect(button).toBeHidden();
-    await search.fill(OLDER_WORD);
+    await expect(search).toHaveValue(OLDER_WORD);
     await expect(result).toHaveCount(1);
     await expect(page.getByText("1 source", { exact: true })).toBeVisible();
   });
