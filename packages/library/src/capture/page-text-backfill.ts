@@ -7,11 +7,11 @@ import type { Asset } from "@ao/core";
 import { CHUNK_SIZE, HEADER_LEN, TAG_LEN } from "../crypto/format.js";
 import { abandonable } from "../fs/source-stop.js";
 import { isLockedRefusal, NotFoundError } from "../repo/errors.js";
-import { absPath, decryptBytes } from "../repo/io.js";
+import { absPath, decryptBytes, deepEqual } from "../repo/io.js";
 import { pageFolders, projectDataKey, projectEncrypted, repoClock, repoLibrary, storePageText, type Repo } from "../repo/repo.js";
 import { BROWSER_CAPTURE_LIMITS, pageDeclared, pageTextInput } from "./browser-capture.js";
-import { olderPageParent } from "./page-parent.js";
-import { pageTextOf, runPageTextJob } from "./page-text.js";
+import { olderPageParent, socialIdentity } from "./page-parent.js";
+import { pageTextOf, runPageTextJob, socialPostTextOf } from "./page-text.js";
 
 export type BackfillOne = "added" | "no-text" | "unreadable" | "gone";
 
@@ -46,7 +46,7 @@ async function candidate(repo: Repo, projectId: string, id: string, signal: Abor
     if (sf.source.id !== id || !sf.source.projectIds.includes(projectId) || sf.source.folder !== folder ||
         parent.sourceId !== id || parent.encrypted !== encrypted || posix.dirname(parent.path) !== folder + "/original" ||
         sf.source.provenance.fileHashes[parent.id] !== parent.sha256) return "unreadable";
-    return { folder, parent };
+    return { folder, parent, social: socialIdentity(sf) };
   }).catch((err: unknown) => {
     signal.throwIfAborted();
     if (isLockedRefusal(err)) throw err;
@@ -108,24 +108,33 @@ async function readPage(repo: Repo, projectId: string, parent: Asset, signal: Ab
 }
 
 export function addPageText(repo: Repo, projectId: string, sourceId: string, stop?: AbortSignal): Promise<BackfillOne> {
-  return runPageTextJob<BackfillOne>(repo, stopFor(repo, projectId, stop), async (signal) => {
-    const found = await candidate(repo, projectId, sourceId, signal);
+  return runPageTextJob(repo, stopFor(repo, projectId, stop), (signal) => deriveSavedPage(repo, projectId, sourceId, signal));
+}
+
+/** Background post captures bind the job to the original returned by createSource, before any later edits. */
+export async function deriveSavedPage(
+  repo: Repo, projectId: string, sourceId: string, signal: AbortSignal,
+  captured?: { parent: Asset; social: NonNullable<ReturnType<typeof socialIdentity>> },
+): Promise<BackfillOne> {
+  const found = await candidate(repo, projectId, sourceId, signal);
+  signal.throwIfAborted();
+  if (typeof found === "string") return found;
+  if (captured && (!deepEqual(captured.parent, found.parent) || !deepEqual(captured.social, found.social))) return "gone";
+  const page = await readPage(repo, projectId, found.parent, signal);
+  signal.throwIfAborted();
+  if (!page) return "unreadable";
+  const made = found.social
+    ? await socialPostTextOf(page.html, found.social.postId, signal)
+    : await pageTextOf(page.html, signal);
+  signal.throwIfAborted();
+  if (!made) return "no-text";
+  const at = repoClock(repo)().toISOString();
+  const evidence = found.social ? [] : pageDeclared(page.html, at).evidence;
+  try {
+    return await storePageText(repo, projectId, sourceId, { ...found, seen: page.seen, input: pageTextInput(found.parent, made, at, captured ? "capture" : "researcher"), evidence, signal });
+  } catch (err) {
     signal.throwIfAborted();
-    if (typeof found === "string") return found;
-    const page = await readPage(repo, projectId, found.parent, signal);
-    signal.throwIfAborted();
-    if (!page) return "unreadable";
-    const made = await pageTextOf(page.html, signal);
-    signal.throwIfAborted();
-    if (!made) return "no-text";
-    const at = repoClock(repo)().toISOString();
-    const { evidence } = pageDeclared(page.html, at);
-    try {
-      return await storePageText(repo, projectId, sourceId, { ...found, seen: page.seen, input: pageTextInput(found.parent, made, at, "researcher"), evidence, signal });
-    } catch (err) {
-      signal.throwIfAborted();
-      if (err instanceof NotFoundError) return "gone";
-      throw err;
-    }
-  });
+    if (err instanceof NotFoundError) return "gone";
+    throw err;
+  }
 }

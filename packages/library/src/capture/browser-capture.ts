@@ -34,6 +34,7 @@ import { htmlStripWorkerUrl } from "../resources.js";
 import { activeTemp } from "../tmp-registry.js";
 import type { DerivedTextInput } from "../repo/assets.js";
 import { PAGE_TEXT_KIND, type PageText, pageTextJob, pageTextNeeded, pageTextOf } from "./page-text.js";
+import { instagramPermalink, socialAddress, socialIdentity } from "./page-parent.js";
 import { classifyUrl } from "./platforms.js";
 import { stripSnapshot } from "./snapshot.js";
 import type { CaptureOutcome, LinkCapture } from "./link-capture.js";
@@ -87,10 +88,13 @@ const text = (v: unknown, max: number = BROWSER_CAPTURE_LIMITS.fieldChars): stri
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
 
 /** Validates the request; TypeError with a plain message when something is wrong. */
-function validate(input: BrowserCaptureInput): { url: URL; png?: Buffer; html?: string; ex: ExtractedPage } {
+function validate(input: BrowserCaptureInput): { url: URL; permalink: string | undefined; png?: Buffer; html?: string; ex: ExtractedPage } {
   let url: URL;
+  let permalink: string | undefined;
   try {
-    url = new URL(String(input.url));
+    const raw = String(input.url);
+    permalink = instagramPermalink(raw);
+    url = new URL(raw);
   } catch {
     throw new InvalidInputError("url must be a web address");
   }
@@ -111,7 +115,7 @@ function validate(input: BrowserCaptureInput): { url: URL; png?: Buffer; html?: 
     const v = text(e[k]);
     if (v) ex[k] = v;
   }
-  return { url, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), ex };
+  return { url, permalink, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), ex };
 }
 
 const DAY = /^(\d{4}-\d{2}-\d{2})/;
@@ -229,6 +233,10 @@ async function storeBrowserPage(
     normalized.hostname = url.hostname.slice(0, -1);
     c.platform = classifyUrl(normalized.href).platform;
   }
+  // Extension identity can veto generic extraction, never authorize a post or
+  // change the platform used for governance. Persist only the veto for backfill.
+  const conflict = c.platform === "other" && (!!ex.postId || socialAddress(ex.canonicalUrl) ||
+    /^(instagram|tiktok|youtube)$/i.test(ex.platform ?? "") || /^(post|reel|carousel|story-highlight)$/i.test(ex.kind ?? ""));
   let html: string | undefined;
   let htmlNote: string | undefined;
   if (v.html !== undefined) {
@@ -284,10 +292,12 @@ async function storeBrowserPage(
       stop.throwIfAborted();
       if (download.sourceId && download.status !== "failed") {
         const sourceId = download.sourceId;
+        let attached: Asset | undefined;
         for (const f of files) {
-          await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at)}`, ...(key ? { fromEncrypted: true } : {}) }, "browser_capture", {
+          const asset = await addCapturedOriginal(repo, projectId, sourceId, { fromPath: f.path, kind: f.kind, ext: f.ext, mime: f.mime, label: `${f.label} ${eventDay(at)}`, ...(key ? { fromEncrypted: true } : {}) }, "browser_capture", {
             platform: c.platform,
           });
+          if (f.kind === "html-snapshot") attached = asset;
           stop.throwIfAborted();
         }
         if (evidence.length) {
@@ -297,7 +307,8 @@ async function storeBrowserPage(
           });
           stop.throwIfAborted();
         }
-        if (html) startCaptureText(repo, projectId, sourceId, html, key !== null);
+        // Later attachments have no standalone provenance hash. Never authorize post text from them.
+        if (html && attached && c.platform === "other" && !conflict) startCaptureText(repo, projectId, sourceId, html, stop, { attached });
         return { sourceId, status: "merged", download, ...(htmlNote ? { htmlNote } : {}) };
       }
     }
@@ -332,6 +343,10 @@ async function storeBrowserPage(
       capturedAt: at,
       // Never the address as given (R391 f).
       originalUrl: c.canonicalUrl || cleanAddress(url.href),
+      ...(conflict ? { platformSnapshot: { genericPageText: false } } : {}),
+      // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
+      ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId
+        ? { platformSnapshot: { instagramPermalink: false } } : {}),
       tool: { name: "ao-browser-extension", version: "1" },
       fileHashes: {},
       legal: { status: "unknown", ...(legalBasis ? { basis: legalBasis } : {}) },
@@ -348,7 +363,7 @@ async function storeBrowserPage(
     stop.throwIfAborted();
     await repo.recheckSource(projectId, sf.source.id);
     stop.throwIfAborted();
-    if (html) startCaptureText(repo, projectId, sf.source.id, html, key !== null, sf);
+    if (html) startCaptureText(repo, projectId, sf.source.id, html, stop, { created: sf });
     return { sourceId: sf.source.id, status: "created", ...(download ? { download } : {}), ...(htmlNote ? { htmlNote } : {}), ...(browser.borrowed ? { legalNote: WEB_PAGE_BASIS_CAPTURE_NOTE } : {}) };
   } finally {
     await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
@@ -368,16 +383,25 @@ async function storeBrowserPage(
  * source stays without its text and the later press finds it by `pageTextNeeded`. Nothing of the page or of an error is
  * logged. `created` (the source as just created) lets the job take its place in the queue at once.
  */
-function startCaptureText(repo: Repo, projectId: string, sourceId: string, strippedHtml: string, encrypted: boolean, created?: SourceFile): void {
-  let lockStop: AbortSignal | undefined;
-  try {
-    lockStop = encrypted ? repo.lockStopOf(projectId) : undefined;
-  } catch {
-    return; // the project is gone: no text
-  }
-  pageTextJob(repo, lockStop, async (signal) => {
-    const parent = pageTextNeeded(created ?? (await repo.getSource(projectId, sourceId)));
+function startCaptureText(
+  repo: Repo, projectId: string, sourceId: string, strippedHtml: string, stop: AbortSignal,
+  origin: { created: SourceFile } | { attached: Asset },
+): void {
+  pageTextJob(repo, stop, async (signal) => {
+    const sf = "created" in origin ? origin.created : await repo.getSource(projectId, sourceId);
+    const parent = pageTextNeeded(sf);
     if (!parent) return;
+    if (sf.source.type === "social-post") {
+      const social = socialIdentity(sf);
+      if ("created" in origin && social && createHash("sha256").update(strippedHtml).digest("hex") === parent.sha256) {
+        const { deriveSavedPage } = await import("./page-text-backfill.js");
+        await deriveSavedPage(repo, projectId, sourceId, signal, { parent, social });
+      }
+      return;
+    }
+    // Never lend the newly attached HTML to an older snapshot missing its own child.
+    if ("attached" in origin && (parent.id !== origin.attached.id || parent.sha256 !== origin.attached.sha256 ||
+        parent.path !== origin.attached.path || createHash("sha256").update(strippedHtml).digest("hex") !== parent.sha256)) return;
     const made = await pageTextOf(strippedHtml, signal);
     if (!made || signal.aborted) return;
     await repo.addDerivedText(projectId, sourceId, pageTextInput(parent, made, repoClock(repo)().toISOString(), "capture"), signal);
@@ -389,7 +413,7 @@ export function pageTextInput(parent: Asset, made: PageText, at: string, trigger
   return {
     text: made.text,
     kind: PAGE_TEXT_KIND,
-    tool: made.method,
+    tool: made.method === "social-post" ? PAGE_TEXT_KIND : made.method,
     derivation: { parents: [parent.id], operation: "page-text", provider: "ao-library", ranAt: "local", params: { method: made.method }, at, triggeredBy },
   };
 }
