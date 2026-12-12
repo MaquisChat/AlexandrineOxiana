@@ -67,6 +67,11 @@ it("stops immediately on abort, even when shutdown repeats or detach fails", asy
   const dispose = await install();
   session.detach.mockRejectedValueOnce(new Error("gone"));
   abort.abort();
+  challenge();
+  expect(session.eventNames()).toEqual([]);
+  expect(session.detach).toHaveBeenCalledTimes(1);
+  expect(session.send).toHaveBeenCalledTimes(1);
+
   dispose();
   challenge();
   expect(session.eventNames()).toEqual([]);
@@ -83,6 +88,23 @@ it("does not attach after abort or enable a session returned after abort", async
   expect(attach).toHaveBeenCalledTimes(1);
   expect(session.detach).toHaveBeenCalledTimes(1);
   expect(session.send).not.toHaveBeenCalled();
+});
+
+it("rejects installation if aborted during Fetch.enable even when the command succeeds", async () => {
+  const { install, abort, session, challenge } = fixture();
+  session.send.mockImplementationOnce(async () => {
+    abort.abort(new Error("synthetic protocol details"));
+    return {};
+  });
+
+  const pending = install();
+  await expect(pending).rejects.toThrow(/^proxy-auth$/);
+  await expect(pending).rejects.not.toHaveProperty("cause");
+  expect(session.detach).toHaveBeenCalledOnce();
+  expect(session.eventNames()).toEqual([]);
+  challenge();
+  expect(session.send).toHaveBeenCalledOnce();
+  expect(session.send).toHaveBeenCalledWith("Fetch.enable", { handleAuthRequests: true });
 });
 
 it("rejects failed installation without returning protocol details", async () => {
