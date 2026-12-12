@@ -189,6 +189,15 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const limit = intParam(q.limit, "limit", 1, 500, 50);
     const offset = intParam(q.offset, "offset", 0, 10_000_000, 0);
     if (q.type !== undefined && !SourceType.safeParse(q.type).success) throw badRequest(`"${q.type}" is not a source type.`);
+    // A request begun while locked may still list the manifest. An unlocked
+    // request belongs to its original lock signal, even across an immediate unlock.
+    const lock = s.repo.lockStopOf(projectId);
+    const startedLocked = lock.aborted;
+    function check() {
+      if (state.session !== s || s.closing.signal.aborted || isClosed(s.lib)) throw new LibraryClosedError();
+      if (!startedLocked && (lock.aborted || !s.repo.isUnlocked(projectId))) throw new ProjectLockedError(projectId);
+    }
+    check();
     // While the index is rebuilt (or cannot be written), the list says so (D8).
     const index = s.indexStatus ? { index: s.indexStatus } : {};
     // FR-835: while a rebuilt index is put in place its handle is closed for a moment: answered as during a rebuild.
@@ -196,6 +205,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     if (s.index) {
       const found = search(s.index.db, {
         projectId,
+        manifestOnly: startedLocked,
         ...(q.text ? { text: q.text.slice(0, 500) } : {}),
         ...(q.type ? { types: [q.type as SourceType] } : {}),
         ...(q.collection ? { collectionId: q.collection } : {}),
@@ -203,10 +213,15 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
         limit,
         offset,
       });
+      if (startedLocked) {
+        if (found.items.some((i) => !i.locked)) throw new ProjectLockedError(projectId);
+        return { ...found, ...index };
+      }
       const waiting = waitingForReview(s.index.db, projectId, found.items.map((i) => i.id));
       // A locked project's queue cannot be read (review/pending.jsonl is encrypted): its rows claim
       // nothing (false, as the index stores for locked rows); they show "Locked" instead.
       const avail = await availabilityOf(s.repo, projectId, found.items);
+      check();
       return {
         ...found,
         items: found.items.map((i) => {
@@ -218,10 +233,12 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     }
     // A read-only library has no index we may write: list from the files (titles only when unlocked).
     // Its review queue is not read here, so no row claims needsReview (Task 46b M4).
+    if (startedLocked) return { total: 0, items: [], limited: true, ...index };
     const items = [];
     for (const id of s.repo.listSourceIds(projectId)) {
       // Only the record's own fields are needed: the light read (R186).
       const rec = await s.repo.getSourceRecordWithAssets(projectId, id).catch(() => undefined);
+      check();
       if (!rec) continue;
       const src = rec.source;
       const title = src.title.variants[0]?.value ?? "";
