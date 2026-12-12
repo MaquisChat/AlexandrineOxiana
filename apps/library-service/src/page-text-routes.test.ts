@@ -273,3 +273,50 @@ it("drops the result of a scan if another library opened while it was reading", 
   expect(response.body).not.toMatch(/missing|private-id/);
   expect(progress).toEqual([]);
 });
+
+it("a count requested after completion does not join a stale scan", async () => {
+  await project();
+  const page = hold(), pending = hold(), fresh = hold();
+  engine.pagesWithoutText.mockResolvedValueOnce(["a"]).mockImplementationOnce(async () => {
+    await pending.waiting;
+    return ["a"];
+  }).mockImplementation(async () => { await fresh.waiting; return []; });
+  engine.addPageText.mockImplementationOnce(async () => { await page.waiting; return "added"; });
+  expect((await call("POST")).statusCode).toBe(200);
+  const during = call("GET");
+  await vi.waitFor(() => expect(engine.pagesWithoutText).toHaveBeenCalledTimes(2));
+  page.release();
+  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true, added: 1 }));
+  const after = call("GET");
+  await vi.waitFor(() => expect(engine.pagesWithoutText).toHaveBeenCalledTimes(3));
+  pending.release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  fresh.release();
+  for (const res of await Promise.all([after, during])) {
+    expect(res.json()).toEqual({ missing: 0, running: null });
+  }
+  expect(engine.pagesWithoutText).toHaveBeenCalledTimes(3);
+});
+
+it("a new count after progress sees the remaining pages while the job runs", async () => {
+  await project();
+  const first = hold(), second = hold(), pending = hold();
+  engine.pagesWithoutText.mockResolvedValueOnce(["a", "b"]).mockImplementationOnce(async () => {
+    await pending.waiting;
+    return ["a", "b"];
+  }).mockResolvedValue(["b"]);
+  engine.addPageText.mockImplementationOnce(async () => { await first.waiting; return "added"; })
+    .mockImplementationOnce(async () => { await second.waiting; return "added"; });
+  const { jobId } = (await call("POST")).json();
+  const before = call("GET");
+  await vi.waitFor(() => expect(engine.pagesWithoutText).toHaveBeenCalledTimes(2));
+  first.release();
+  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ done: 1, finished: false }));
+  const after = call("GET");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  pending.release();
+  await before;
+  expect((await after).json()).toEqual({ missing: 1, running: { jobId, total: 2, done: 1 } });
+  second.release();
+  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true, added: 2 }));
+});

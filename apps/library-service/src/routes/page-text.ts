@@ -31,25 +31,34 @@ export function registerPageText(app: FastifyInstance, ctx: Ctx): void {
   }
 
   // Concurrent screens share only an in-flight read. A press always takes a fresh list.
-  const reads = new WeakMap<AbortSignal, Promise<string[]>>();
+  const reads = new WeakMap<AbortSignal, { scan?: Promise<string[]> }>();
   app.get("/projects/:id/page-text", async (req): Promise<PageTextState> => {
     const projectId = projectParam(ctx, req);
     const s = state.requireSession();
     const lock = s.repo.lockStopOf(projectId);
     check(s, projectId, lock);
-    let scan = reads.get(lock);
-    if (!scan) {
-      scan = pagesWithoutText(s.repo, projectId, s.closing.signal).finally(() => reads.delete(lock));
-      reads.set(lock, scan);
+    for (;;) {
+      let revision = reads.get(lock);
+      if (!revision) {
+        revision = {};
+        reads.set(lock, revision);
+      }
+      revision.scan ??= pagesWithoutText(s.repo, projectId, s.closing.signal);
+      const scan = revision.scan;
+      let ids: string[];
+      try {
+        ids = await scan;
+      } finally {
+        if (revision.scan === scan) delete revision.scan;
+        check(s, projectId, lock);
+      }
+      const job = registry(s).get(projectId);
+      const running = job?.lock === lock ? job.running : null;
+      // Progress takes precedence while busy. Only retry an outdated count when
+      // idle, so a long scan doesn't restart for every page the job processes.
+      if (!running && reads.get(lock) !== revision) continue;
+      return { missing: ids.length, running: running ? { ...running } : null };
     }
-    let ids: string[];
-    try {
-      ids = await scan;
-    } finally {
-      check(s, projectId, lock);
-    }
-    const job = registry(s).get(projectId);
-    return { missing: ids.length, running: job?.lock === lock && job.running ? { ...job.running } : null };
   });
 
   app.post("/projects/:id/page-text", async (req): Promise<PageTextResponse> => {
@@ -100,6 +109,7 @@ export function registerPageText(app: FastifyInstance, ctx: Ctx): void {
             }
             check(current, projectId, currentLock);
             entry.done++;
+            reads.delete(currentLock);
             state.events.publish("job.progress", { ...base, total, done: entry.done, finished: false } satisfies PageTextProgressEvent);
           }
           state.events.publish("job.progress", { ...base, total, done: entry.done, added, failed, finished: true } satisfies PageTextProgressEvent);
@@ -110,6 +120,7 @@ export function registerPageText(app: FastifyInstance, ctx: Ctx): void {
             state.events.publish("job.progress", { ...base, done: 0, total: 0, finished: true, stopped } satisfies PageTextProgressEvent);
           }
         } finally {
+          reads.delete(currentLock);
           active.delete(projectId);
         }
       });
