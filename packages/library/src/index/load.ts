@@ -1,7 +1,7 @@
 /** Reading sources (and their extracted text) from the library's files for indexing. */
 import { join } from "node:path";
 import { Annotation, SourceFile } from "@ao/core";
-import { readCommentOriginal } from "../capture/comment-original.js";
+import { readCommentText } from "../capture/comment-original.js";
 import { decryptBytes, readMaybe, readSourceRecord } from "../repo/io.js";
 
 export type ProjectKey = { key: Uint8Array; keyId: string };
@@ -133,10 +133,10 @@ export async function readIndexTexts(
   const extracted = replacement ?? textToIndex(await readExtractedText(root, sf, k));
   if (k !== undefined && location && sf.assets.some((a) => a.commentsSearchable && a.status !== "destroyed")) {
     try {
-      const original = await readCommentOriginal({
+      const comments = await readCommentText({
         root, ...location, sourceId: sf.source.id, key: k, signal: location.signal ?? AbortSignal.timeout(15_000),
       }, sf);
-      if (original) return { extracted, comments: original.comments.map((row) => row.text).join("\n") };
+      if (comments !== undefined) return { extracted, comments };
     } catch {
       // Never keep a previous thread, fall back to older bytes or expose a file error.
     }
