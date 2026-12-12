@@ -9,6 +9,10 @@
 import { Readability } from "@mozilla/readability";
 import { JSDOM, VirtualConsole } from "jsdom";
 
+function savedPageDom(html) {
+  return new JSDOM(html, { url: "about:blank", virtualConsole: new VirtualConsole() });
+}
+
 /** Elements whose content is never text of the page. */
 const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "TITLE", "SVG", "MATH", "IFRAME", "OBJECT", "EMBED"]);
 /** Elements that stand on lines of their own: paragraphs, headings, list items, table rows, blocks. */
@@ -70,7 +74,7 @@ function clean(s) {
  * then takes the whole page's text). At most `maxChars` characters, never cut inside a character.
  */
 export function articleText(html, { minChars, maxChars }) {
-  const dom = new JSDOM(html, { url: "about:blank", virtualConsole: new VirtualConsole() });
+  const dom = savedPageDom(html);
   try {
     const article = new Readability(dom.window.document, { charThreshold: minChars, serializer: (el) => el }).parse();
     if (!article || !article.content || typeof article.content !== "object") return null;
@@ -108,7 +112,7 @@ export function socialPostText(html, postId, maxChars) {
     const match = /^https:\/\/(?:www\.)?instagram\.com(\/.*)$/.exec(value);
     return !!match && matchesPath(match[1]);
   };
-  const dom = new JSDOM(html, { url: "about:blank", virtualConsole: new VirtualConsole() });
+  const dom = savedPageDom(html);
   try {
     const doc = dom.window.document;
     const canonical = only(doc, 'link[rel~="canonical" i]');
