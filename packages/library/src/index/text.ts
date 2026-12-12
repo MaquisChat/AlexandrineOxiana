@@ -12,7 +12,7 @@ export { cjkBigrams, hasCjk };
  * table, `annotation_bigrams` in the annotations' one). Returns undefined when nothing searchable
  * remains (the caller then runs a filter-only query).
  */
-export function buildMatchQuery(text: string, bigramColumn: "cjk_bigrams" | "annotation_bigrams" = "cjk_bigrams"): string | undefined {
+export function buildMatchQuery(text: string, bigramColumn: "cjk_bigrams" | "annotation_bigrams" | "comment_bigrams" = "cjk_bigrams"): string | undefined {
   const parts = matchTerms(text, bigramColumn);
   return parts.length > 0 ? parts.join(" AND ") : undefined;
 }
@@ -20,9 +20,9 @@ export function buildMatchQuery(text: string, bigramColumn: "cjk_bigrams" | "ann
 /**
  * The MATCH expression of each term of `text` (see buildMatchQuery): a Latin word as a prefix, a
  * CJK run as one phrase of bigrams. A query is matched term by term across a source's record and
- * its annotations (N1).
+ * its annotations and comments (N1).
  */
-export function matchTerms(text: string, bigramColumn: "cjk_bigrams" | "annotation_bigrams" = "cjk_bigrams"): string[] {
+export function matchTerms(text: string, bigramColumn: "cjk_bigrams" | "annotation_bigrams" | "comment_bigrams" = "cjk_bigrams"): string[] {
   const parts: string[] = [];
   const cjk = bigramColumn;
   for (const run of cjkRuns(text)) {
@@ -146,4 +146,19 @@ export function annotationChunks(
     }
   }
   return done(false);
+}
+
+/** Keep the first 2 MiB of comment text. Repeating boundary text for phrase searches does
+ * not consume that budget. Each FTS row, including the overlap, fits in 64 KiB. */
+export function commentChunks(text: string): { chunks: string[]; partial: boolean } {
+  const limit = endUtf8(text, 0, ANNOTATION_INDEX_BYTES);
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < limit) {
+    const end = Math.min(limit, endUtf8(text, start, ANNOTATION_CHUNK_BYTES));
+    chunks.push(text.slice(start, end));
+    if (end === limit) break;
+    start = tailStart(text, end, ANNOTATION_CHUNK_OVERLAP);
+  }
+  return { chunks, partial: limit < text.length };
 }
