@@ -169,3 +169,45 @@ it("an empty capture removes the section without claiming damage", async () => {
   await waitFor(() => expect(screen.queryByText(words.heading)).toBeNull());
   expect(screen.queryByText(words.unreadable)).toBeNull();
 });
+
+it("keeps a dismissed hit closed through record refreshes until the title is clicked again", async () => {
+  const p = props();
+  const read = vi.spyOn(p.api.sources, "comments");
+  const { rerender } = render(<SourceDetail {...p} openComments refreshKey={1} />);
+  await screen.findByText(markup);
+  fireEvent.click(screen.getByRole("button", { name: words.hide }));
+  rerender(<SourceDetail {...p} openComments refreshKey={2} />);
+  await screen.findByRole("region", { name: words.heading });
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: words.show })).toBeTruthy();
+  expect(screen.queryByText(markup)).toBeNull();
+
+  rerender(<SourceDetail {...p} openComments refreshKey={2} readAgain={1} />);
+  await screen.findByText(markup);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("does not read a dismissed hit on reconnect, but allows Show and a new search hit", async () => {
+  const p = props();
+  const read = vi.spyOn(p.api.sources, "comments");
+  const { rerender } = render(<SourceDetail {...p} openComments commentAccess={1} />);
+  await screen.findByText(markup);
+  fireEvent.click(screen.getByRole("button", { name: words.hide }));
+  rerender(<SourceDetail {...p} openComments commentAccess={null} />);
+  expect(screen.queryByText(words.heading)).toBeNull();
+  rerender(<SourceDetail {...p} openComments commentAccess={2} />);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(markup)).toBeNull();
+
+  fireEvent.click(await show());
+  await screen.findByText(markup);
+  fireEvent.click(screen.getByRole("button", { name: words.hide }));
+  rerender(<SourceDetail {...p} openComments={false} commentAccess={2} />);
+  await show();
+  rerender(<SourceDetail {...p} openComments commentAccess={2} />);
+  await screen.findByText(markup);
+  expect(read).toHaveBeenCalledTimes(3);
+  rerender(<SourceDetail {...p} openComments={false} commentAccess={2} />);
+  expect(screen.queryByText(markup)).toBeNull();
+  await show();
+});
