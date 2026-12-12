@@ -1,12 +1,16 @@
 # PLAN — finishing Phase 1
 
+**Stage 3 Task 4 capture driver (12 December 2026, 15:52 UTC).** The internal `fetchPage` driver `fb804b0b` is integrated at `86699a88` on the pushed `held/p2s3-page-fetch`, based on `19666e1c` (R1061). It uses the real renderer, proxy and browser owner with a 90-second total budget, 30-second load and five-second settle windows, and a 1.5 GiB process-tree RSS limit sampled each second. The proxy limits traffic to 100 MiB and 2,000 admissions. The browser request monitor closes existing tunnels on request 2,001. In-flight requests on a multiplexed tunnel can reach the origin before closure.
+
+Full review and second looks passed. Pinned Linux Chromium boundary probes made zero connections to the forbidden fixture. Actual service captures stopped on project lock, quit, close and Stop in under one second, with immediate work-folder and process checks. The coordinator passed 118 focused checks and 109 checks in joined runs, plus workspace typecheck. Desktop passed in CI #493–496, and CI #493 passed `Run pnpm test` after both repairs. CI #497 started and full CI #493–497 results are pending. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) · [CI #497](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48993882989)
+
+Task 6 storage is next, followed by Tasks 7 and 8. Address entry and project storage are pending. Task 2 stays separate at `fa2ee6a6`. Mac #46 applies to the fixed-page trial at `6b91374d`, and the new path awaits Mac verification. R915 requires full verification before a numbered build request.
+
 **Stage 3 owner decisions (12 December 2026, 15:46 UTC).** For an incomplete capture, show only the parts actually saved using “Picture saved.” “PDF saved.” “Page HTML saved.” If none could be kept, show “The page was not saved. No part of it could be kept.” The owner chose “Beside the running job and in Governance” for the encrypted-project temporary copy notice, clarifying decision 38 (R1060). Storage and screen work remain pending. [Approved wording and location](review/owner-answers-2026-12-08.md#d-supplement--12-december-2026-1546-utc)
 
 **Stage 3 Task 4 rendering and browser crash checks (12 December 2026, 15:38 UTC).** Renderer `2311bfd2` and crash regression `8f37196f` are integrated at `19666e1c` on the pushed `held/p2s3-page-render`, based on `8c65f64a` (R1059). The renderer scrolls to load lazy content, clips the picture at 16,384 pixels, prints up to 100 A4 pages using screen styles and probes for page 101. It checks HTML size in Chromium and omits individual oversized parts. Full review corrected animated overflow and missing-body handling. The renderer holds scripts and animation timelines before taking the picture and printing.
 
 The pinned Linux crash fixture verified that the browser exited within five seconds of simulated service death and that a keyless sweep removed only the marked work folder. Full service restart and actual Mac checks remain open. The coordinator passed the 20 renderer tests three times and the join passed 34 tests, including the opt-in large PNG case, plus library typecheck. Desktop passed in CI #493–496. The full results are pending. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322)
-
-The capture driver is in full review. The latest published head is `19666e1c`. Address entry, project storage and acceptance remain open. Task 2 stays separate at `fa2ee6a6`, and Mac #46 still applies to the fixed-page trial at `6b91374d`. R915 requires full verification before a numbered build request.
 
 **Stage 3 Task 4 browser ownership (12 December 2026, 15:33 UTC).** The private Chromium helper at `2d49cb97` is integrated at `8c65f64a` on the pushed `held/p2s3-browser-ownership`, based on `e3e3239b` (R1058). An asynchronous `launchPersistentContext` can recreate private folders after cancellation and exposes no immediate child process. The new helper takes ownership of the detached Chromium process before awaiting Playwright's public `connectOverCDP` over private pipe descriptors 3 and 4. One synchronous cleanup covers the process group, pipes and identity-checked work folder. A failed cleanup means discard the capture.
 
@@ -607,10 +611,11 @@ Update after every task; commit and push.
 
 | Task | Status | Commit | Notes |
 |---|---|---|---|
+| Stage 3 Task 4 capture driver | Integrated, hosted result pending | `86699a88` | R1061. Full review, 118 focused checks, 109 checks in joined runs and workspace typecheck passed. [CI #497](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48993882989) |
 | Stage 3 Task 4 rendering and crash checks | Desktop passed, full CI pending | `19666e1c` | R1059. Second looks, 34 joined tests and library typecheck passed. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322) |
 | Stage 3 Task 4 browser ownership | Desktop passed, full CI pending | `8c65f64a` | R1058. Second look, 47 focused checks, 29 joined tests and library typecheck passed. [CI #495](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992107636) |
 | Stage 3 Task 4 service lifecycle | Desktop passed, full CI pending | `e3e3239b` | R1057. Full review, 546 joined tests and workspace typecheck passed. [CI #494](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48991858435) |
-| Stage 3 trial test repairs | Desktop passed, full CI pending | `6694ef1b` | R1056. Both test repairs passed independent review, 286 focused checks and the joined workspace typecheck. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) |
+| Stage 3 trial test repairs | Desktop and `pnpm test` passed, full CI pending | `6694ef1b` | R1056. Both test repairs passed independent review, 286 focused checks and the joined workspace typecheck. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) |
 | 38 Fix the red build | done | 8500d33 | confirmed by the green run on GitHub at 27d7c6c |
 | 39 Handoff docs in and corrected | done | 1597ad7, 8747f80 | |
 | 40 Record decisions | done | 0526848 + licence commit | R120–R128; CPAL-1.0 needs no attribution display (section 14 c), notice on the About screen anyway |

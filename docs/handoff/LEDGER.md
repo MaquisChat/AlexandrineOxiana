@@ -4648,4 +4648,14 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) The capture driver is in full review. The latest published head is `19666e1c` on `held/p2s3-page-render`. Desktop passed in CI #493–496 and the full results are pending. [CI #496](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48992597322)
 
-Next ruling R1061. Next list number FR-902.
+## R1061 — Internal single-page fetch driver integrated (12 December 2026, 15:52 UTC)
+
+(1) `fetchPage` at `fb804b0b` uses the real renderer, proxy and browser owner. It limits a run to 90 seconds, with a 30-second load window and five-second settle window. It samples process-tree RSS once per second against 1.5 GiB. The proxy enforces a 100 MiB budget and a strict 2,000-admission limit. The browser context monitor closes tunnels when it observes request 2,001. In-flight multiplexed requests can reach the origin before closure. The R855 plain HTTP 407 stays suppressed.
+
+(2) Full adversarial reviews with planted mutations and the same reviewers' second looks passed. The reviewed driver permits hash-only changes, rejects second documents and keeps child attachments and port 25 blocked. Review also corrected a blind spot for queued TCP connections in the test probe. Pinned Linux Chromium loopback runs used the test-only sandbox exception. The forbidden fixture saw zero browser connections during redirect, frame, image, script and WebSocket cases. Real service captures stopped on project lock, quit, close and Stop in under one second, with immediate work-folder and process checks. An earlier driver snapshot timed out cleanly at 90.028 seconds in a separate wall-clock check. The RSS check used synthetic `ps` data.
+
+(3) The coordinator passed 118 focused checks and 109 checks in joined runs, plus workspace typecheck. The 24 fetch, 13 ending, seven boundary and four service integration checks each ran three times across verification. The 47 host-policy move failures in R1057 remain unchanged. The driver is integrated at `86699a88` on the pushed `held/p2s3-page-fetch`, based on `19666e1c`. Desktop passed in CI #493–496 and `Run pnpm test` in CI #493 passed after both test repairs. CI #497 started and full CI #493–497 results are pending. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999) · [CI #497](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48993882989)
+
+(4) Task 6 storage is next, followed by Tasks 7 and 8. The driver remains internal and address entry and project storage are pending. Mac #46 applies to the separate fixed-page trial at `6b91374d`. The new driver awaits Mac verification and the Task 2 offer remains separate at `fa2ee6a6`. R915 requires full verification before a numbered build request.
+
+Next ruling R1062. Next list number FR-902.
