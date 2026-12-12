@@ -106,16 +106,16 @@ function storedSize(bytes: number, encrypted: boolean) {
   return bytes + (encrypted ? HEADER_LEN + TAG_LEN * Math.max(1, Math.ceil(bytes / CHUNK_SIZE)) : 0);
 }
 
-async function verifyLocalParents(root: string, rel: string, signal: AbortSignal) {
-  signal.throwIfAborted();
+async function verifyLocalParents(root: string, rel: string, check: () => void) {
+  check();
   let dir = root;
   if (!(await lstat(dir)).isDirectory()) throw Error();
   for (const part of posix.dirname(rel).split("/")) {
-    signal.throwIfAborted();
+    check();
     dir = join(dir, part);
     if (!(await lstat(dir)).isDirectory()) throw Error();
   }
-  signal.throwIfAborted();
+  check();
 }
 
 interface CommentLocation {
@@ -126,24 +126,28 @@ interface CommentLocation {
   sourceId: string;
   key: { keyId: string; key: Uint8Array } | null;
   signal: AbortSignal;
+  canRead?: () => boolean;
 }
 
-async function readLocal({ root, key, signal }: CommentLocation, rel: string, asset?: Asset) {
+async function readLocal({ root, key, signal }: CommentLocation, rel: string, check: () => void, asset?: Asset) {
   const path = absPath(root, rel);
   const encrypted = key !== null;
+  check();
   return abandonable(signal, asset ? "open" : "metadata", path, async () => {
-    await verifyLocalParents(root, rel, signal);
+    await verifyLocalParents(root, rel, check);
+    check();
     const seen = await lstat(path, { bigint: true });
     if (!seen.isFile() || seen.nlink !== 1n || seen.size > storedSize(MAX_BYTES, encrypted) ||
         (asset && seen.size !== BigInt(storedSize(asset.bytes, encrypted)))) throw Error();
-    signal.throwIfAborted();
+    check();
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let bytes: Buffer;
     try {
+      check();
       if (!unchanged(seen, await file.stat({ bigint: true }))) throw Error();
       bytes = Buffer.alloc(Number(seen.size));
       for (let offset = 0; offset < bytes.length;) {
-        signal.throwIfAborted();
+        check();
         const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
         if (!bytesRead) throw Error();
         offset += bytesRead;
@@ -151,11 +155,11 @@ async function readLocal({ root, key, signal }: CommentLocation, rel: string, as
     } finally {
       await file.close();
     }
-    signal.throwIfAborted();
+    check();
     if (key) {
       bytes = await decryptBytes((id) => id === key.keyId ? key.key : undefined, bytes);
     }
-    signal.throwIfAborted();
+    check();
     if (bytes.length > MAX_BYTES || (asset && (asset.bytes !== bytes.length ||
         createHash("sha256").update(bytes).digest("hex") !== asset.sha256))) throw Error();
     return { seen, path, data: decode(bytes, asset ? 500_000 : 20_000) };
@@ -182,17 +186,20 @@ function newest(assets: Asset[]) {
 
 // A later disclosure check retains only the stamps, paths and original lifetime, never decrypted data.
 function recheckOriginal(
-  signal: AbortSignal, root: string, recordPath: string, record: BigIntStats, rel: string, file: BigIntStats,
+  signal: AbortSignal, check: () => void, root: string, recordPath: string, record: BigIntStats, rel: string, file: BigIntStats,
 ) {
   const path = absPath(root, rel);
   return async function stillCurrent(): Promise<boolean> {
     try {
-      signal.throwIfAborted();
+      check();
       const same = await abandonable(signal, "stat", recordPath, async () => {
         // The original's parents include the record's folder. A moved directory linked
         // back into the library would leave both file stamps unchanged.
-        await verifyLocalParents(root, rel, signal);
-        return unchanged(file, await lstat(path, { bigint: true })) && unchanged(record, await lstat(recordPath, { bigint: true }));
+        await verifyLocalParents(root, rel, check);
+        check();
+        if (!unchanged(file, await lstat(path, { bigint: true }))) return false;
+        check();
+        return unchanged(record, await lstat(recordPath, { bigint: true }));
       });
       return same && !signal.aborted;
     } catch {
@@ -203,11 +210,15 @@ function recheckOriginal(
 
 /** Verified local comments. Display can include legacy captures. Search needs explicit eligibility. */
 async function readOriginal<T>(location: CommentLocation, parse: (rows: unknown[]) => T, indexInput?: SourceFile) {
-  const { folder, project, projectId, sourceId, signal } = location;
+  const { folder, project, projectId, sourceId, signal, canRead } = location;
+  const check = () => {
+    signal.throwIfAborted();
+    if (canRead && !canRead()) throw Error();
+  };
   if (posix.dirname(folder) !== project + "/Sources") throw Error();
   const encrypted = location.key !== null;
-  const record = await readLocal(location, folder + (encrypted ? "/source.json.enc" : "/source.json"));
-  signal.throwIfAborted();
+  const record = await readLocal(location, folder + (encrypted ? "/source.json.enc" : "/source.json"), check);
+  check();
   const { source, assets } = SourceFile.parse(record.data);
   if (source.id !== sourceId || source.folder !== folder || !source.projectIds.includes(projectId)) throw Error();
   const asset = newest(assets);
@@ -224,12 +235,12 @@ async function readOriginal<T>(location: CommentLocation, parse: (rows: unknown[
         indexInput.source.folder !== folder || indexInput.source.projectIds[0] !== projectId ||
         source.projectIds[0] !== projectId || source.provenance.captureMethod !== "downloader") return;
   }
-  const file = await readLocal(location, asset.path, asset);
-  signal.throwIfAborted();
+  const file = await readLocal(location, asset.path, check, asset);
+  check();
   if (!Array.isArray(file.data)) throw Error();
   const comments = parse(file.data);
   // A changed record could now name a different newest original. Refuse stale results.
-  const stillCurrent = recheckOriginal(signal, location.root, record.path, record.seen, asset.path, file.seen);
+  const stillCurrent = recheckOriginal(signal, check, location.root, record.path, record.seen, asset.path, file.seen);
   if (!(await stillCurrent())) throw Error();
   return { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments, identifiable: source.provenance.identifiable, stillCurrent };
 }
