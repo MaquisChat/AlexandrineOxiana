@@ -151,3 +151,10 @@ it("maps installation failures to P8–P11", async () => {
     expect(status.json().job.error).toEqual({ code, message: PAGE_TRIAL_ERRORS[key] });
   }
 });
+
+it.each(["GET", "POST"] as const)("rejects a __proto__ query key on %s", async (method) => {
+  const path = url + "?__proto__=placeholder";
+  const res = method === "POST" ? await post(path) : await svc.app.inject({ url: path, headers: auth });
+  expect(res.statusCode).toBe(400);
+  expect(checkBrowserBeforeStart).not.toHaveBeenCalled();
+});

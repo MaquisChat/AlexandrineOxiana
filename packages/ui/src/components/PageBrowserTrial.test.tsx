@@ -196,3 +196,23 @@ it("never carries a pending launch across a client change", async () => {
   await waitFor(() => expect((screen.getByText(again) as HTMLButtonElement).disabled).toBe(false));
   expect(starts).not.toHaveBeenCalled();
 });
+
+it.each([true, false])("requires a fresh press after a lost install poll (catalogue unavailable: %s)", async (offline) => {
+  const { svc, api, starts } = setup();
+  const button = await screen.findByText(download);
+  const launch = vi.spyOn(api, "startTrial");
+  const poll = vi.spyOn(api, "job").mockRejectedValueOnce(new Error("disconnected"));
+  if (offline) {
+    server.use(http.get(url("/tools"), () => HttpResponse.json({ error: { code: "UNAVAILABLE", message: "Offline" } }, { status: 503 }), { once: true }));
+  }
+  fireEvent.click(button);
+  if (offline) await screen.findByRole("alert");
+  else await waitFor(() => expect(poll).toHaveBeenCalled());
+  svc.finish("job-1");
+  await screen.findByText(again);
+  await waitFor(() => expect((screen.getByText(again) as HTMLButtonElement).disabled).toBe(false));
+  expect(launch).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText(again));
+  await screen.findByRole("img");
+  expect(starts).toHaveBeenCalledOnce();
+});

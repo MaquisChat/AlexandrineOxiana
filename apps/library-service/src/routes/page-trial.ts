@@ -5,7 +5,7 @@ import { TrialError, checkBrowserBeforeStart, pageWorkRoot, runTrial } from "@ao
 import { PAGE_TRIAL_ERRORS, type PageTrialStart, type PageTrialStatus } from "@ao/shared";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { ApiError, badRequest } from "../errors.js";
-import { bodyOf, queryOf, type Ctx } from "./util.js";
+import { bodyOf, type Ctx } from "./util.js";
 
 const route = "/tools/page-browser/trial";
 export const toolConflict = () => new ApiError(409, "CONFLICT", "This tool is being changed already. Wait until that has finished.");
@@ -51,7 +51,7 @@ export function registerPageTrial(app: FastifyInstance, { state }: Ctx, requireS
 
   function validate(req: FastifyRequest): void {
     requireShell(req);
-    if (Object.keys(queryOf(req)).length) throw badRequest("That address is not valid.");
+    if (Object.keys(req.query ?? {}).length) throw badRequest("That address is not valid.");
   }
 
   app.get(route, async (req, reply): Promise<PageTrialStatus> => {

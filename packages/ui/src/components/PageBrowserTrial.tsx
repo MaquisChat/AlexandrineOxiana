@@ -13,6 +13,7 @@ export interface TrialControls {
 interface Props {
   api: ToolsApi;
   tool: ToolInfo;
+  connectionVersion: number;
   pollMs: number;
   busy: boolean;
   install(): Promise<ToolJob | undefined>;
@@ -52,10 +53,10 @@ function success(r: TrialResult) {
 }
 
 /** No trial is resumed from the catalogue. Only this mount's button can give an install a continuation. */
-export function PageBrowserTrial({ api, tool, pollMs, busy, install, card }: Props) {
+export function PageBrowserTrial({ api, tool, connectionVersion, pollMs, busy, install, card }: Props) {
   const id = useId();
   const intent = useRef<AbortController | null>(null);
-  const [download, setDownload] = useState<string>();
+  const [download, setDownload] = useState<{ jobId: string; connectionVersion: number }>();
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<TrialResult>();
   const [error, setError] = useState("");
@@ -112,7 +113,7 @@ export function PageBrowserTrial({ api, tool, pollMs, busy, install, card }: Pro
     if (tool.installed) return launch(ac);
     const job = await install();
     if (ac.signal.aborted) return;
-    if (job?.toolId === tool.id && job.action === "install") setDownload(job.jobId);
+    if (job?.toolId === tool.id && job.action === "install") setDownload({ jobId: job.jobId, connectionVersion });
     else clear();
   };
 
@@ -120,11 +121,11 @@ export function PageBrowserTrial({ api, tool, pollMs, busy, install, card }: Pro
     const ac = intent.current;
     if (!ac || ac.signal.aborted || !download) return;
     const job = tool.job;
-    if (job?.jobId !== download || job.action !== "install" || job.cancelRequested) return clear();
+    if (download.connectionVersion !== connectionVersion || job?.jobId !== download.jobId || job.action !== "install" || job.cancelRequested) return clear();
     if (job.status === "running" || busy) return;
     if (job.status !== "done" || !tool.usable || !tool.installed || tool.updateAvailable) return clear();
     void launch(ac);
-  }, [tool, download, busy, clear, launch]);
+  }, [tool, download, connectionVersion, busy, clear, launch]);
 
   const outdated = tool.installed && tool.updateAvailable;
   const available = tool.installed ? tool.usable && !outdated : tool.available;

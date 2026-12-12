@@ -231,6 +231,7 @@ export function ToolsSetup({
 }) {
   const ids = useId();
   const [tools, setTools] = useState<ToolInfo[] | null>(null);
+  const [connectionVersion, setConnectionVersion] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [reqErrors, setReqErrors] = useState<Partial<Record<ToolId, RequestError>>>({});
@@ -279,6 +280,7 @@ export function ToolsSetup({
       setLoadError(null);
     } catch (err) {
       if (!alive.current || my !== loadSeq.current) return;
+      setConnectionVersion((version) => version + 1);
       // Given up at the limit: its own sentence alone, not run together with "could not be reached" (R586 M5).
       setLoadError(isNoAnswerInTime(err) ? (err as Error).message : toolsErrorText(err, "The list of optional tools could not be read."));
     } finally {
@@ -297,6 +299,8 @@ export function ToolsSetup({
   };
 
   // Progress of the running jobs: read every `pollMs`, one round at a time; a finished job reloads the catalogue.
+  const browserJob = tools?.find((t) => t.id === "page-browser")?.job;
+  const installId = browserJob?.action === "install" && browserJob.status === "running" ? browserJob.jobId : undefined;
   const runningKey = (tools ?? [])
     .filter((t) => t.job?.status === "running")
     .map((t) => t.job!.jobId)
@@ -314,6 +318,10 @@ export function ToolsSetup({
         const got = await Promise.all(jobIds.map((id) => api.job(id, ac.signal).then((j) => ({ id, j }), () => ({ id, j: undefined as ToolJob | undefined }))));
         if (stopped || !alive.current) return;
         const fresh = got.filter((g): g is { id: string; j: ToolJob } => !!g.j && g.j.jobId === g.id);
+        // A later catalogue can recover progress, but cannot restore permission to launch.
+        if (installId && !fresh.some(({ id, j }) => id === installId && j.toolId === "page-browser" && j.action === "install")) {
+          setConnectionVersion((version) => version + 1);
+        }
         if (fresh.length) {
           setTools((ts) =>
             ts &&
@@ -342,7 +350,7 @@ export function ToolsSetup({
       clearInterval(t);
       ac.abort();
     };
-  }, [runningKey, pollMs, api, load]);
+  }, [runningKey, installId, pollMs, api, load]);
 
   // The live region: the start, half way and the end of each job, never every step; every change
   // seen in one reading is said (not only the last).
@@ -719,6 +727,7 @@ export function ToolsSetup({
         <PageBrowserTrial
           api={api}
           tool={browser}
+          connectionVersion={connectionVersion}
           pollMs={pollMs}
           busy={busy.has("page-browser:act") || checking.has(browser.id)}
           install={() => act(browser, "install")}
