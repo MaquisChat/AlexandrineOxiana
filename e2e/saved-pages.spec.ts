@@ -249,7 +249,7 @@ test("the Library makes an older saved page searchable and records its declarati
     const details = page.getByRole("region", { name: "Source details" });
     await expect(details.getByRole("heading", { name: EDITED_TITLE, exact: true })).toBeVisible();
     await expect(details.getByText("Reed, Avery", { exact: true })).toBeVisible();
-    for (const [field, quote] of [["Title", TITLE], ["Container (journal or site name)", SITE]]) {
+    for (const [field, quote] of [["Title", TITLE], ["Container (journal or site name)", SITE]] as const) {
       await details.getByRole("button", { name: `${field}:` }).click();
       const check = page.getByRole("dialog", { name: `${field}: evidence`, exact: true });
       const evidence = check.getByRole("list", { name: `Evidence for ${field}` }).getByRole("listitem");
