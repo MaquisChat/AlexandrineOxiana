@@ -7,7 +7,7 @@ import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor
 import {
   getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
-import { readExtractedText, readSource, textToIndex, withAnnotations } from "./load.js";
+import { readIndexTexts, readSource, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js";
 import { isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder } from "../repo/io.js";
@@ -31,7 +31,7 @@ export async function indexUnlockedProject(
   const k = projectKey(entry.data, keyRing);
   if (!k) return out;
   // The project can be locked while we await file reads: check the key before every insert.
-  const still = () => keyRing.has(k.keyId);
+  const still = () => keyRing.get(k.keyId) === k.key;
   purgeProject(db, projectId);
   indexProject(db, { ...entry.data.project, folder: entry.rel });
   if (still()) indexProjectEntities(db, entry.data, true);
@@ -49,9 +49,9 @@ export async function indexUnlockedProject(
       await hooks.afterRead?.();
       if (!sf) continue;
       // The project's rows were purged above: nothing is kept, whatever the answer.
-      const text = textToIndex(await readExtractedText(root, sf, k));
+      const texts = await readIndexTexts(root, sf, k, { project: entry.rel, projectId, folder });
       if (!still()) break; // locked meanwhile: insert nothing more
-      indexSource(db, sf, text, { protected: true });
+      indexSource(db, sf, texts.extracted, { protected: true, commentText: texts.comments });
       out.indexed++;
     } catch (err) {
       if (isLockedRefusal(err)) break; // locked meanwhile (R404): see below
@@ -176,15 +176,16 @@ export function createIndexSink(
     indexSource(sf, extractedText) {
       return counted(async () => {
         const i = await info(sf.source.projectIds[0] ?? "");
-        // R863 2: no live text file clears the indexed text; only a live one that cannot be read now keeps it.
-        const text = extractedText ?? (ctx ? textToIndex(await readExtractedText(ctx.root, sf, i.k)) : undefined);
         // A source passed without its annotations loaded (source.json lists only their count): they
         // are read from the folder, as written by the change that just committed.
         const full = ctx ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
+        // A destruction supplies its own R863 replacement, but still needs the live comments rechecked.
+        const location = i.rel && i.data ? { project: i.rel, projectId: i.data.project.id, folder: sf.source.folder } : undefined;
+        const texts = ctx ? await readIndexTexts(ctx.root, sf, i.k, location, extractedText) : { extracted: extractedText };
         await handle.withLiveDb((db) => {
           // A lock may have removed the key during the file reads or the wait for the swap.
-          const locked = ctx && i.data?.project.encryption.enabled && (!i.k || !ctx.keyRing.has(i.k.keyId));
-          indexSource(db, full, text, { protected: i.prot, withTemp: !locked });
+          const locked = ctx && i.data?.project.encryption.enabled && (!i.k || ctx.keyRing.get(i.k.keyId) !== i.k.key);
+          indexSource(db, full, texts.extracted, { protected: i.prot, withTemp: !locked, commentText: texts.comments });
         });
         await stamp(i);
       });

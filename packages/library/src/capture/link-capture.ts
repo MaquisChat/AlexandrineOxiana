@@ -43,7 +43,7 @@ import { dropStoredCopies } from "../stored-copies.js";
 import { decryptBytes, encryptBytes } from "../repo/io.js";
 import { authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, type Repo } from "../repo/repo.js";
 import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
-import type { SourceInputFile } from "../repo/sources.js";
+import { freshComments, type SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
 import { AcknowledgementRequiredError, CaptureCancelledError, incompleteReason, noteHeldSecret, plainReason, toolMissingReason, transcriptToolMissingNote } from "./errors.js";
@@ -593,7 +593,10 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         const list = await readAny(f, result.encrypted, projectId);
         if (!Array.isArray(list)) continue;
         const path = await writeSnapshot(work, `comments-${i}.platform-comments.json`, stripSnapshot(list, { localPrefixes: [root] }), projectId, result.encrypted);
-        inputs.push({ path, role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt: at }, ...enc });
+        inputs.push({
+          path, role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt: at }, ...enc,
+          ...(item?.includeComments === true && toolFor(c) === "yt-dlp" && toolName === "yt-dlp" ? { [freshComments]: true } : {}),
+        });
       }
       // FR-848: the raw comment lists (their stripped forms are written) and the downloaded files nothing stores leave
       // before the source exists. A path that is also an input or a caption is never handed in.

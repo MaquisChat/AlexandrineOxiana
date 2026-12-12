@@ -15,7 +15,7 @@ import {
   INDEX_FILE, IndexHandle, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
 } from "./db.js";
-import { readExtractedText, readSource, textToIndex } from "./load.js";
+import { readIndexTexts, readSource } from "./load.js";
 import { JOBS_FILE, markLegacyJobs, readJobJournal, upgradeLegacyJobs, upsertJobRow, type JobRecord } from "../job-journal.js";
 import { indexUnlockedProject } from "./sink.js";
 
@@ -640,7 +640,10 @@ async function populate(
           const sf = await readSource(join(root, folder), k, { annotations: !prot });
           if (!sf) return; // not a source folder
           if (prot) indexSource(db, sf, undefined, { protected: true, withTemp: false });
-          else indexSource(db, sf, textToIndex(await readExtractedText(root, sf, null))); // a new file: nothing to keep
+          else {
+            const texts = await readIndexTexts(root, sf, null, { project: e.rel, projectId: project.id, folder, signal });
+            indexSource(db, sf, texts.extracted, { commentText: texts.comments });
+          }
           result.indexed++;
         } catch (err) {
           if (isLockedRefusal(err)) throw err;

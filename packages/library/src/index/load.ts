@@ -1,6 +1,7 @@
 /** Reading sources (and their extracted text) from the library's files for indexing. */
 import { join } from "node:path";
 import { Annotation, SourceFile } from "@ao/core";
+import { readCommentOriginal } from "../capture/comment-original.js";
 import { decryptBytes, readMaybe, readSourceRecord } from "../repo/io.js";
 
 export type ProjectKey = { key: Uint8Array; keyId: string };
@@ -115,4 +116,30 @@ export function textToIndex(r: ExtractedText): string | undefined {
 /** The text a destruction's re-index passes on (R863 3): what can be read of the live text files, else the empty text; never "keep". */
 export function textAtDestruction(r: ExtractedText): string {
   return r.state === "read" ? r.text : "";
+}
+
+/** The project and physical source folder being indexed, independently of source.json. */
+interface Location {
+  projectId: string;
+  project: string;
+  folder: string;
+  signal?: AbortSignal;
+}
+
+/** Comments fail closed independently of the R863 keep/clear decision for extracted text. */
+export async function readIndexTexts(
+  root: string, sf: SourceFile, k: ProjectKey | null | undefined, location: Location | undefined, replacement?: string,
+): Promise<{ extracted?: string; comments?: string }> {
+  const extracted = replacement ?? textToIndex(await readExtractedText(root, sf, k));
+  if (k !== undefined && location && sf.assets.some((a) => a.commentsSearchable && a.status !== "destroyed")) {
+    try {
+      const original = await readCommentOriginal({
+        root, ...location, sourceId: sf.source.id, key: k, signal: location.signal ?? AbortSignal.timeout(15_000),
+      }, sf);
+      if (original) return { extracted, comments: original.comments.map((row) => row.text).join("\n") };
+    } catch {
+      // Never keep a previous thread, fall back to older bytes or expose a file error.
+    }
+  }
+  return { extracted };
 }

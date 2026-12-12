@@ -44,7 +44,11 @@ import { isClosed } from "../library.js";
 import { SOURCE_CHANGE_UNFINISHED, SOURCE_CHANGE_UNFINISHED_READ_ONLY } from "@ao/shared";
 
 
+/** Only link capture sets this. A JSON file or an import's metadata cannot opt a thread in. */
+export const freshComments = Symbol("freshComments");
+
 export interface SourceInputFile {
+  [freshComments]?: true;
   path: string;
   role: "original";
   handling: "copy" | "link";
@@ -663,6 +667,8 @@ async function writeNewSource(
       mime: f.mime ?? mimeFor(ext),
       ...(linked ? { linked } : {}),
       ...(f.metadata ? { metadata: f.metadata } : {}),
+      ...(f[freshComments] && f.kind === "platform-comments" && !linked && provenance.captureMethod === "downloader"
+        ? { commentsSearchable: true } : {}),
     };
     assets.push(asset);
     hashes[assetId] = content.sha256;

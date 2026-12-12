@@ -12,6 +12,7 @@ import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
+import { search } from "../index/search.js";
 import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { decryptBytes } from "../repo/io.js";
@@ -579,6 +580,8 @@ describe("captureProfile", { timeout: 120_000 }, () => {
       const c = sf.assets.filter((a) => a.kind === "platform-comments");
       expect(c).toHaveLength(1);
       expect(c[0]!.role).toBe("original");
+      expect(c[0]!.commentsSearchable).toBe(true);
+      expect(search(handle.db, { text: "Lovely" }).items).toContainEqual(expect.objectContaining({ id: sf.source.id, matchedIn: "comment" }));
       const text = await readFile(join(lib.root, c[0]!.path), "utf8");
       expect(JSON.parse(text)).toHaveLength(2);
       expect(text).toContain("Lovely!");
