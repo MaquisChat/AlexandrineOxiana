@@ -5,7 +5,7 @@ import { DEID_GOV, PASS, auditEvents, makeKit, makeProject, plainOf, scratchFile
 import { sourceTest } from "../fs/source-stop.js";
 import { createIndexSink, IndexHandle, search } from "../index/index.js";
 import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
-import { captureBrowserPage } from "./browser-capture.js";
+import { captureBrowserPage, stripHtmlSnapshot } from "./browser-capture.js";
 import type { LinkCapture } from "./link-capture.js";
 import { addPageText, pagesWithoutText } from "./page-text-backfill.js";
 import { PAGE_TEXT_TIMEOUT_MS, pageTextIdle, pageTextOf, pageTextTuning } from "./page-text.js";
@@ -13,6 +13,7 @@ import { PAGE_TEXT_TIMEOUT_MS, pageTextIdle, pageTextOf, pageTextTuning } from "
 const GOV = DEID_GOV.replace("downloader]", "downloader, browser_capture]");
 const url = "https://www.instagram.com/p/C0FAKEPOST1/";
 const html = await readFile(new URL("../../../../tests/fixtures/pages/instagram-post.html", import.meta.url), "utf8");
+const snapshotHtml = await stripHtmlSnapshot(html);
 const identifiers = { url, platform: "instagram" as const, platformPostId: "C0FAKEPOST1" };
 const input = { url, html, legalBasis: "research" };
 let kit: Kit;
@@ -29,8 +30,8 @@ afterEach(async () => {
   await kit.close();
 });
 
-async function older(projectId: string, originalUrl: string | null = url) {
-  const path = await scratchFile(kit, "snapshot.html", html);
+async function older(projectId: string, originalUrl: string | null = url, snapshot = snapshotHtml) {
+  const path = await scratchFile(kit, "snapshot.html", snapshot);
   return kit.repo.createSource(projectId, {
     projectIds: [projectId], type: "social-post", title: { variants: [{ lang: "und", kind: "original", value: "Edited" }] },
     creators: [], identifiers, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
@@ -65,6 +66,12 @@ it.each([false, true])("indexes only the standalone caption at capture and on a 
   expect(search(handle.db, { projectId: p.id, text: "estuary" }).total).toBe(2);
   expect(search(handle.db, { projectId: p.id, text: "colours" }).total).toBe(0);
   expect((await auditEvents(kit, p)).filter((e) => e.details?.op === "asset.derive")).toHaveLength(2);
+});
+
+it("refuses to extract a caption from unstripped HTML saved as a snapshot", async () => {
+  const p = await makeProject(kit, GOV);
+  const post = await older(p.id, url, html);
+  expect(await addPageText(kit.repo, p.id, post.source.id)).toBe("no-text");
 });
 
 it("rejects non-permalinks even after URL cleaning, unsupported posts and mixed identities", async () => {
@@ -103,7 +110,7 @@ it("rechecks the snapshot during the write and the post identity after reading",
   pauseBetweenSourceFilesForTests(async () => { await writeFile(path, "changed"); });
   expect(await add()).toBe("unreadable");
   pauseBetweenSourceFilesForTests(undefined);
-  await writeFile(path, html);
+  await writeFile(path, snapshotHtml);
   let edited = false;
   sourceTest.before = async (_, file) => {
     if (file !== path || edited) return;
@@ -166,7 +173,7 @@ it("refuses an older attachment lacking a provenance digest and a second live sn
   }
   await writeFile(path, JSON.stringify(sf));
   await kit.repo.addOriginalAsset(p.id, source.id, {
-    label: "Second", fromPath: await scratchFile(kit, "second.html", html), kind: "html-snapshot", ext: "html",
+    label: "Second", fromPath: await scratchFile(kit, "second.html", snapshotHtml), kind: "html-snapshot", ext: "html",
   });
   expect(await addPageText(kit.repo, p.id, source.id)).toBe("gone");
 });
