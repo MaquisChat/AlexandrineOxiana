@@ -326,6 +326,7 @@ export interface SavedCommentsResponse {
 
 export const COMMENTS_TEXT = {
   heading: "Saved comments",
+  shortNotice: "Comments are other people's words and names.",
   notice: (date: string) => `Comments are other people's words and names. They were saved with this post on ${date} and are shown as they were saved.`,
   show: "Show the comments",
   hide: "Hide the comments",
