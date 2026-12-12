@@ -4580,4 +4580,14 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) Task 5 legal basis and capture method work has started separately on Linux under full review. Mac #46 remains in progress for the trial. No release. [Mac #46](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48966036722)
 
-Next ruling R1053. Next list number FR-902.
+## R1053 — Stage 3 pasted-page permission and legal basis (12 December 2026 UTC)
+
+(1) Task 5 is held at `cf601059` on `held/p2s3-page-permission`, based on the Tasks 1 and 3 trial head `6b91374d`. `page_fetch` requires explicit opt-in, a reason for loosening the rule and an unlocked project. When the rules require a legal basis, it uses the supplied basis or the web-page default, with social-media defaults excluded. The same policy read used for the preflight store decision rechecks permission and catches revocation between the two preflight checks. Task 6 must reauthorize before publishing to catch changes during fetching. Refusal logs one privacy-safe deny. An allowed preflight adds no audit entry. Review verified existing extension behavior.
+
+(2) The first review caught both mutations and found suppression of P29 when GDPR rules tightened the raw rule. The fix passed a second look across 180 valid cases, including waivers. The coordinator passed 401 focused checks across two runs of 271 and 130, plus three Chromium scenarios using synthetic data. They covered canceled opt-in, the reason and approver, persistence, and web-page and social warnings. Core, shared, library and UI typechecks passed. CI #491 was requested. [CI #491](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48966893839)
+
+(3) The initial R865 scratch run passed on pinned Chromium under Linux with a test-only sandbox exemption and a temporary local certificate. It used a single main page with local HTTP-first and HTTPS-first cases, redirects and Basic 401 challenges, including a matching realm. Across 20 dummy-origin requests, the origin received neither `Authorization` nor `Proxy-Authorization`. Keep credentials out of the Playwright proxy option. The Chrome DevTools Protocol challenge handler supplies credentials only when the proxy source, origin, scheme and realm match exactly.
+
+(4) Keep the Task 2 first-use branch and Task 5 branch separate from the Mac #46 trial. Broader verification is pending. The address box, paste and storage wiring are still open. Full Task 4 implementation and review remain ahead of Task 6 storage, Task 7 controls and Task 8.
+
+Next ruling R1054. Next list number FR-902.
