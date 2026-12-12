@@ -75,6 +75,13 @@ interface Processes {
   kill(pid: number): void;
 }
 
+// Darwin ps joins arguments with spaces. Preserve spaces in both paths while
+// recognizing the trailing about:blank of a persistent Playwright context.
+export function darwinBrowserArgs(executable: string, command: string): string[] {
+  if (!command.startsWith(executable + " ")) return [];
+  return [executable, ...command.slice(executable.length + 1).split(/ (?=--|about:blank$)/)];
+}
+
 const systemProcesses: Processes = {
   alive(pid) {
     try {
@@ -93,15 +100,10 @@ const systemProcesses: Processes = {
       return argv;
     }
     if (process.platform !== "darwin") return [];
-    // Darwin ps joins arguments with spaces. Playwright flags start with --,
-    // while the executable and profile may both contain ordinary spaces.
     const ps = (field: string) => execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", field + "="],
       { encoding: "utf8" }).trim();
     if (ps("uid") !== String(process.getuid?.())) return [];
-    const executable = ps("comm");
-    const command = ps("command");
-    if (!command.startsWith(executable + " ")) return [];
-    return [executable, ...command.slice(executable.length + 1).split(/ (?=--)/)];
+    return darwinBrowserArgs(ps("comm"), ps("command"));
   },
   kill(pid) { process.kill(pid, "SIGKILL"); },
 };
@@ -118,8 +120,10 @@ function stopOrphan(path: string, processes: Processes): boolean {
     const profile = join(path, "profile");
     privateDir(profile);
     const [exe, ...args] = processes.command(pid);
-    const profiles = args.filter((arg) => arg.startsWith("--user-data-dir="));
-    if (!exe || basename(exe) !== "chrome-headless-shell" || !args.includes("--remote-debugging-pipe") ||
+    const profiles = args.filter((arg) => arg.startsWith("--user-data-dir"));
+    const pipes = args.filter((arg) => arg.startsWith("--remote-debugging-pipe"));
+    if (!exe || basename(exe) !== "chrome-headless-shell" ||
+        pipes.length !== 1 || pipes[0] !== "--remote-debugging-pipe" ||
         profiles.length !== 1 || profiles[0] !== "--user-data-dir=" + profile) return false;
     processes.kill(pid);
     return true;

@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync,
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { makeWorkFolder, pageWorkRoot, sweepPageWork } from "./work.js";
+import { darwinBrowserArgs, makeWorkFolder, pageWorkRoot, sweepPageWork } from "./work.js";
 
 let config: string;
 let root: string;
@@ -61,4 +61,12 @@ it("sweeps marked dead runs only and requires the exact browser profile and pipe
   expect(processes.kill.mock.calls).toEqual([[browser]]);
   expect(existsSync(current.path)).toBe(true);
   expect(existsSync(unrelated)).toBe(true);
+});
+
+it("recognizes the persistent browser's final pipe flag in Darwin ps output while preserving path spaces", () => {
+  const exe = join(config, "Application Support", "chrome-headless-shell");
+  const profile = "--user-data-dir=" + join(root, "a run", "profile");
+  const line = [exe, profile, "--remote-debugging-pipe", "about:blank"].join(" ");
+  expect(darwinBrowserArgs(exe, line)).toEqual([exe, profile, "--remote-debugging-pipe", "about:blank"]);
+  expect(darwinBrowserArgs(exe, "other " + line)).toEqual([]);
 });
