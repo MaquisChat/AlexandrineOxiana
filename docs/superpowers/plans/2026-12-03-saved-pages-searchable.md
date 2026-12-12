@@ -283,38 +283,51 @@ it("the section shows N15–N18 with the capture date in the project's zone, rep
 
 ### Task 6: Saved comments in the search index
 
+**Status (12 December 2026 UTC).** Task 6 is pushed to `held/p2s2-t6` at `ffdbdfe0` (R1046). The listing fix cleared full review. Across the integrated checks, 239 distinct tests passed and one backup-restore test stopped when the backup policy reported an unknown host storage type. Workspace typecheck passed. The service package included migration `0005` and passed its smoke run outside the repository, including saved-page text and PDF search. CI #485 is pending, and Task 7 awaits acceptance. [CI #485](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927381407)
+
 **Process:** FULL (R825): a migration of the index and the encrypted projects' in-memory index (R30).
 
 **Files:**
-- Create: `packages/library/src/index/migrations/0004.sql`
+- Create: `packages/library/src/index/migrations/0005.sql` (`0004` is reserved for FR-833)
 - Modify: `packages/library/src/index/db.ts` (TEMP tables, `putComments`, `clearComments`, `purgeProject`, `IndexSourceOptions.commentText`, `SourceRow.matchedIn`, `commentsPartial`), `index/load.ts` (`readCommentText`, `readIndexTexts`), `index/sink.ts:51, 155-161`, `index/rebuild.ts` (same reader), `index/search.ts`
-- Test: `packages/library/src/index/comments-index.test.ts`
+- Test: `packages/library/src/index/comments-index.test.ts`, `packages/library/src/index/comments-load.test.ts`, `apps/library-service/src/comment-search-lock.test.ts`
 
 **Interfaces:**
 - Consumes: Task 5 `parseSavedComments`.
 - Produces:
 ```ts
-export async function readIndexTexts(root: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<{ extracted?: string; comments?: string }>;
-  // comments: the texts only, in order, joined "\n"; never an author
+interface Location {
+  projectId: string;
+  project: string;
+  folder: string;
+  signal?: AbortSignal;
+  canRead?: () => boolean;
+}
+export async function readIndexTexts(
+  root: string, sf: SourceFile, k: ProjectKey | null | undefined,
+  location: Location | undefined, replacement?: string,
+): Promise<{ extracted?: string; comments?: string }>;
 // SourceRow: matchedIn?: "annotation" | "comment"; commentsPartial?: true
 ```
-Decisions: `0004.sql` creates `comment_text` (`source_id UNINDEXED, project_id UNINDEXED, comments, comment_bigrams`), `comment_chunks` and `sources.comments_partial`, with the annotations' caps (2 MB per source, 64 KB chunks, hashes so only changed chunks are rewritten), and sets `needsRebuild` to `comments` only `WHERE EXISTS (SELECT 1 FROM assets WHERE kind = 'platform-comments')`; encrypted projects' comments come in at their next unlock. Search: tier 0 the record, tier 1 the record and annotations (as today), tier 2 the record, annotations and comments → `matchedIn: "comment"`; the per-term bound counts the comment tables too. All three readers (sink, `indexUnlockedProject`, rebuild) go through `readIndexTexts`.
+Migration `0005` creates empty comment-search tables and preserves existing rebuild flags. An explicit yt-dlp `includeComments` request on a new capture records eligibility on the comments asset. Previously saved comments stay out of search through edit, restart, rebuild and restore. D(b) opt-in is pending, along with approval of its label and revised N19 wording. C(a) limits the comments index to text. Search supports mixed terms and ranks record matches first, then annotation matches, then comment matches. The index uses the first 2 MiB of UTF-8 comment text per source in 64 KiB chunks, independently of the display clip. Encrypted projects keep this index in memory. Review fixes cover stale replacements, chunk boundaries, lock or reload during edits, and ordering so the latest edit wins.
 
-- [ ] **Step 1: Write the failing tests**
+Additional tests cover a lock before or during a comment read, an edit during rebuild or unlock, and locked listings after failed in-memory cleanup. A lock discards pending route results across quick unlock or library switch. Locked listings use approved manifest details. Filters return no private results, including beyond the last page. R32 and R646 allow short titles in folder names.
+
+- [x] **Step 1: Write the failing tests**
 
 ```ts
 it("a word only in a saved comment finds the post with matchedIn comment, after a title or annotation hit", …)
 it("no commenter's name is in the index, in any project", …)  // search for the author's handle finds nothing; raw db bytes lack it
 it("a locked project's comment text is in no index file and gone from TEMP", …)
-it("an index of the previous schema with a comments file is marked needsRebuild comments; one without is not; the rebuild indexes them", …)
-it("comments beyond 2 MB: the first 2 MB indexed, commentsPartial set; a second write rewrites only changed chunks", …)
+it("migration preserves rebuild flags and previously saved comments stay out of search across edit, restart, rebuild and restore", …)
+it("comments beyond 2 MiB: the first 2 MiB indexed, commentsPartial set; a second write rewrites only changed chunks", …)
 it("a source refreshed with a newer comments file is indexed from the newest", …)
 ```
 
-- [ ] **Step 2: Run to verify they fail** — `pnpm --filter @ao/library exec vitest run src/index/comments-index.test.ts` → FAIL.
-- [ ] **Step 3: Implement** as declared.
-- [ ] **Step 4: Run** it with `src/index/index.test.ts src/index/annotations-cap.test.ts src/index/rebuild-interrupted.test.ts` → PASS; `pnpm -r typecheck`.
-- [ ] **Step 5: Commit** `feat(library): saved comments searchable, apart from the post's own text (stage 2, T6)`; push.
+- [x] **Step 2: Verify the tests detect faults.** Independent review included additional tests and mutations.
+- [x] **Step 3: Implement comment search and the locked-listing fix.**
+- [x] **Step 4: Run local verification.** Workspace typecheck, service package smoke and 239 distinct tests passed. One backup-restore test stopped at the host storage policy.
+- [x] **Step 5: Integrate and push Task 6.** `held/p2s2-t6` at `ffdbdfe0`.
 
 ---
 

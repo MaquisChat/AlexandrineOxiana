@@ -4522,4 +4522,14 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) Tasks 6 and 7 are in progress. C(a) and D(b) still govern search, and the opt-in label and revised N19 wording await the owner's reply. A(b) social-post isolation remains open separately under R1040. No new build or change to `main`. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
 
-Next ruling R1046. Next list number FR-902.
+## R1046 — Stage 2 Task 6 comment-search integration checkpoint (12 December 2026 UTC)
+
+(1) Migration `0005` creates empty comment-search tables and preserves existing rebuild flags. `0004` is reserved for FR-833. An explicit yt-dlp `includeComments` request on a new capture records search eligibility on the comments asset. Previously saved comments remain out of search through edit, restart, rebuild and restore. D(b) requires an explicit opt-in for those captures. Its label and revised N19 wording await the owner.
+
+(2) Under C(a), the index takes comment text only. Search supports mixed terms and ranks record matches first, then annotation matches, then comment matches. Indexing takes the first 2 MiB of UTF-8 text per source in 64 KiB chunks, independently of the viewer limit. Encrypted projects keep comment search in memory. Review fixes cover stale replacements, chunk boundaries, locking or reloading during edits, and ordering changes so the latest edit wins.
+
+(3) The review of `500bbd20` identified two timing issues before it stopped. The database reviewer independently verified fix `5612c9b8` with added tests and mutations. The listing fix at `ffdbdfe0` passed full review. Lock discards pending results even across a quick unlock or library switch. Locked listings use only approved manifest details, and filters return no private results even when in-memory cleanup fails. Under R32 and R646, folder names can contain short titles.
+
+(4) Integrated head `05de44b7` passed 204 tests across nine files, including 60 of 61 index tests. On `ffdbdfe0`, another 35 service tests across five files passed, and the 12 comment-index tests passed again. The total is 239 distinct passes. One backup-restore test stopped when the backup policy reported an unknown host storage type. Workspace typecheck passed. The service package included migration `0005` and passed its smoke run outside the repository, including saved-page text and PDF search. `ffdbdfe0` is pushed to `held/p2s2-t6`. CI #485 is pending, and Task 7 awaits acceptance. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md) · [CI #485](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927381407)
+
+Next ruling R1047. Next list number FR-902.
