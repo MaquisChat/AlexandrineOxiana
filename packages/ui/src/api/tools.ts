@@ -9,7 +9,7 @@
  * Downloads are made by the media helper into the app's own folders; nothing about a project or the
  * researcher is sent (R7, R126).
  */
-import type { ToolAction, ToolId, ToolInfo, ToolJob, ToolJobResponse, ToolsResponse } from "@ao/shared";
+import type { PageTrialStart, PageTrialStatus, ToolAction, ToolId, ToolInfo, ToolJob, ToolJobResponse, ToolsResponse } from "@ao/shared";
 import { ApiClientError, type ApiClient } from "./client";
 import { errorText } from "./library";
 import { DEFAULT_SPEECH_MODEL, isSpeechModel, speechToolId } from "@ao/shared";
@@ -38,7 +38,11 @@ export function toolsErrorText(err: unknown, fallback: string): string {
 
 export type { ToolAction, ToolId, ToolInfo, ToolJob } from "@ao/shared";
 
+const trialPath = "/tools/page-browser/trial";
+
 export interface ToolsApi {
+  startTrial(signal: AbortSignal): Promise<PageTrialStart>;
+  trialStatus(signal: AbortSignal): Promise<PageTrialStatus>;
   catalogue(signal?: AbortSignal): Promise<ToolsResponse>;
   start(toolId: ToolId, action: ToolAction, signal?: AbortSignal): Promise<ToolJob>;
   job(jobId: string, signal?: AbortSignal): Promise<ToolJob>;
@@ -50,6 +54,8 @@ const withSignal = (signal?: AbortSignal) => (signal ? { signal } : {});
 
 export function toolsApi(client: ApiClient): ToolsApi {
   return {
+    startTrial: (signal) => client.request<PageTrialStart>("POST", trialPath, { body: {}, signal }),
+    trialStatus: (signal) => client.request<PageTrialStatus>("GET", trialPath, { signal }),
     catalogue: (signal) => client.request<ToolsResponse>("GET", "/tools", withSignal(signal)),
     start: async (toolId, action, signal) => (await client.request<ToolJobResponse>("POST", `/tools/${seg(toolId)}/${seg(action)}`, withSignal(signal))).job,
     job: async (jobId, signal) => (await client.request<ToolJobResponse>("GET", `/tools/jobs/${seg(jobId)}`, withSignal(signal))).job,

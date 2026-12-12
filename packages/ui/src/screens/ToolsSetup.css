@@ -79,3 +79,10 @@
 .ao-first-use__option input {
   margin-top: 0.3em;
 }
+
+.ao-tools__picture {
+  display: block;
+  max-width: 100%;
+  margin-block: var(--space-2);
+  border: 1px solid var(--line-control);
+}
