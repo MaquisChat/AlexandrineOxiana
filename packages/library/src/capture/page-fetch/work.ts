@@ -47,6 +47,10 @@ function sameRun(path: string, original: Stats): boolean {
 }
 
 export async function makeWorkFolder(root: string): Promise<WorkFolder> {
+  return makeWorkFolderSync(root);
+}
+
+export function makeWorkFolderSync(root: string): WorkFolder {
   checkRoot(root, true);
   const path = join(root, process.pid + "-" + randomUUID());
   mkdirSync(path, { mode: 0o700 });

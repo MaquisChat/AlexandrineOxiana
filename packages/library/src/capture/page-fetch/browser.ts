@@ -53,7 +53,7 @@ export function launchArgs(work: WorkFolder, proxy?: { server: string; username:
   };
 }
 
-async function checkMac(executable: string, signal: AbortSignal) {
+export async function checkMac(executable: string, signal: AbortSignal) {
   if (process.platform !== "darwin") return "not checked";
   const run = promisify(execFile);
   const options = { signal, timeout: 3_000, encoding: "utf8" as const };
