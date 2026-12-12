@@ -70,6 +70,7 @@ import {
   WEB_CAPTURE_METHODS,
   WEB_LEGAL_CATEGORY,
   PAGE_LEGAL_CATEGORY,
+  PASTED_PAGE_NEED,
   pageBasisBorrowed,
   captureNeeds,
   removeIn,
@@ -848,7 +849,11 @@ function CaptureMethods({
 }) {
   const id = useId();
   const on = new Set(cfg?.captureMethods ?? []);
-  const needs = cfg ? captureNeeds(cfg, protocolToday(projectZone)) : [];
+  const allNeeds = cfg ? captureNeeds(cfg, protocolToday(projectZone)) : [];
+  // The extension guidance points down to the defaults. Pasted addresses point back up to them.
+  const needs = allNeeds.filter((need) => need !== PASTED_PAGE_NEED);
+  const needsPage = allNeeds.includes(PASTED_PAGE_NEED);
+  const showGeneral = needs.length > 0 || !needsPage;
   const toggle = (m: CaptureMethod, checked: boolean) => {
     if (!cfg) return;
     const next = CAPTURE_METHODS.filter((x) => (x === m ? checked : on.has(x)));
@@ -867,19 +872,26 @@ function CaptureMethods({
       <p className="ao-hint">How sources may come into this project. A method that is not ticked is refused, whoever asks: the Capture screen, the browser extension or an import.</p>
       <fieldset className="ao-fieldset" aria-describedby={whyId}>
         <legend>How sources may come in from the web</legend>
-        {WEB_CAPTURE_METHODS.map((m) => box(m, `${id}-needs`))}
-        <div id={`${id}-needs`} role="note" aria-labelledby={`${id}-needs-h`} className="ao-hint">
-          <p id={`${id}-needs-h`}>What a capture from the web also needs before it will run:</p>
-          {needs.length ? (
-            <ul className="ao-list">
-              {needs.map((n) => (
-                <li key={n}>{n}</li>
-              ))}
-            </ul>
-          ) : (
-            <p>Nothing else under these rules.</p>
-          )}
-        </div>
+        {WEB_CAPTURE_METHODS.map((m) => {
+          const descriptions = [];
+          if (showGeneral) descriptions.push(`${id}-needs`);
+          if (needsPage && m === "page_fetch") descriptions.push(`${id}-page-need`);
+          return box(m, descriptions.join(" ") || undefined);
+        })}
+        {showGeneral && (
+          <div id={`${id}-needs`} role="note" aria-labelledby={`${id}-needs-h`} className="ao-hint">
+            <p id={`${id}-needs-h`}>What a capture from the web also needs before it will run:</p>
+            {needs.length ? (
+              <ul className="ao-list">
+                {needs.map((n) => (
+                  <li key={n}>{n}</li>
+                ))}
+              </ul>
+            ) : (
+              <p>Nothing else under these rules.</p>
+            )}
+          </div>
+        )}
         {[WEB_LEGAL_CATEGORY, PAGE_LEGAL_CATEGORY].map((category) => {
           const path = `consent.defaultLegalBasis.${category}`;
           const page = category === PAGE_LEGAL_CATEGORY;
@@ -900,6 +912,7 @@ function CaptureMethods({
             />
           );
         })}
+        {needsPage && <p id={`${id}-page-need`} role="alert" className="ao-warning">{PASTED_PAGE_NEED}</p>}
         {cfg && pageBasisBorrowed(cfg) && (
           <p role="alert" className="ao-warning">
             {WEB_PAGE_BASIS_GOVERNANCE_WARNING}
