@@ -4572,4 +4572,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (4) CI #489 and Mac #46 are running. Mac #46 was dispatched on the held branch for development verification as in R1024. No numbered build request or release was made. R915 requires full automated verification before a numbered build request. Mac, live download and production sandbox behavior remain unverified. Check the Mac trial summary for an actual pass because `TOOL_DOWNLOAD_FAILED`, including an HTTP error, can record a skip under R851. The D(b) opt-in label and revised N19 await the owner. [CI #489](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48965857231) · [Mac #46](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48966036722)
 
-Next ruling R1052. Next list number FR-902.
+## R1052 — Stage 3 first-use browser offer held separately (12 December 2026 UTC)
+
+(1) Task 2 is held at `fa2ee6a6` on `held/p2s3-browser-offer`. The P23 activity starts off. Explicit selection preselects the page browser and still requires a Download press. The trial requires its own action. First-use hides activities whose tools are all absent, including in partial catalogues. An absent browser is omitted and an unavailable browser is disabled. P22 directs the user to Optional tools. P24 is deferred to the capture flow.
+
+(2) Independent review and probes passed. UI typecheck and 104 focused UI tests passed across runs, covering absent and unavailable tools and user choice. One abort-on-leave check failed and passed on an unchanged isolated repeat. The broad UI run is pending. CI #490 was requested. Keep this branch separate from the trial and general builds until address entry exists. [CI #490](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48966265710)
+
+(3) Task 5 legal basis and capture method work has started separately on Linux under full review. Mac #46 remains in progress for the trial. No release. [Mac #46](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48966036722)
+
+Next ruling R1053. Next list number FR-902.
