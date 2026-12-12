@@ -32,7 +32,7 @@ describe("capture methods", () => {
   it("are derived from the Provenance enum", () => {
     expect([...CAPTURE_METHODS]).toEqual([
       "official_api", "browser_capture", "downloader", "manual_upload",
-      "zotero_import", "device_import", "refman_import", "calibre_import",
+      "zotero_import", "device_import", "refman_import", "calibre_import", "page_fetch",
     ]);
   });
 });

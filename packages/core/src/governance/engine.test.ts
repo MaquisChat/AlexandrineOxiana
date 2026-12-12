@@ -19,6 +19,16 @@ describe("capture", () => {
   it("denies a method that is not enabled", () => {
     expect(denyReason(evaluate(cfg(), cap("downloader")))).toBe("Capture method downloader is not enabled for this project");
   });
+  it("only an explicit page_fetch permission allows pasted addresses, independently of extension capture", () => {
+    const page = cap("page_fetch", "other");
+    const old = cfg("captureMethods: [official_api, browser_capture, downloader, manual_upload, zotero_import, device_import, refman_import, calibre_import]");
+    for (const policy of [cfg(), old, cfg("captureMethods: []")]) {
+      expect(denyReason(evaluate(policy, page))).toBe("Capture method page_fetch is not enabled for this project");
+    }
+    const enabled = cfg("captureMethods: [page_fetch]");
+    expect(evaluate(enabled, page).result).toBe("allow");
+    expect(evaluate(enabled, cap("browser_capture", "other")).result).toBe("deny");
+  });
   it("allows an enabled method", () => {
     expect(evaluate(cfg(), cap("manual_upload"))).toEqual({ result: "allow", warnings: [] });
   });

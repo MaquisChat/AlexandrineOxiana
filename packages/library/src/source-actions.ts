@@ -9,11 +9,12 @@
  *  - readAssetText: the text of a derived text asset (transcript, OCR), decrypted when needed.
  */
 import { join } from "node:path";
-import { recheckSourceFile, type Asset, type Provenance, type Source, type SourceFile } from "@ao/core";
+import { effectivePolicy, type PolicyRequest, recheckSourceFile, type Asset, type Provenance, type Source, type SourceFile } from "@ao/core";
+import { pastedPageBasis, type LegalChoice } from "./capture/legal-basis.js";
 import { classifyUrl } from "./capture/platforms.js";
 import { decryptBytes, readMaybe } from "./repo/io.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, updateSourceRechecked, type Repo } from "./repo/repo.js";
-import { InvalidInputError, NotFoundError } from "./repo/errors.js";
+import { InvalidInputError, NotFoundError, ProjectLockedError } from "./repo/errors.js";
 
 /**
  * Evaluates (and on deny, audits and throws) the `capture` decision for each platform the links are on,
@@ -29,6 +30,34 @@ export async function checkCaptureAllowed(repo: Repo, projectId: string, urls: s
       await authorizeProcessing(repo, projectId, { action: "capture", capture: { method, platform } }, { op: "capture.preflight" });
     }
   }
+}
+
+/** After the caller has rejected platform links, check both decisions before it starts the browser. */
+export async function preflightPastedPage(repo: Repo, projectId: string, url: string, given?: string): Promise<LegalChoice> {
+  const locks = repo.lockAsksOf(projectId);
+  const requireUnlocked = () => {
+    if (!repo.isUnlocked(projectId) || repo.lockPending(projectId) || repo.lockAsksOf(projectId) !== locks) throw new ProjectLockedError(projectId);
+  };
+  requireUnlocked();
+  await checkCaptureAllowed(repo, projectId, [url], ["page_fetch"]);
+  requireUnlocked();
+
+  let choice: LegalChoice = { category: "none" };
+  const store: NonNullable<PolicyRequest["store"]> = { identifiable: true, hasLocation: false };
+  await authorizeProcessing(repo, projectId, { action: "store", store }, {
+    op: "capture.preflight",
+    recheckCapture: { method: "page_fetch", platform: classifyUrl(url).platform },
+    prepareBrowserCapture(cfg) {
+      requireUnlocked();
+      const policy = cfg && effectivePolicy(cfg).policy;
+      choice = pastedPageBasis(policy, given);
+      store.identifiable = policy?.identifiability.containsIdentifiable ?? true;
+      if (choice.basis) store.legalBasis = choice.basis;
+      return choice.category;
+    },
+  });
+  requireUnlocked();
+  return choice;
 }
 
 /**

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { captureNeeds, pageBasisBorrowed, readConfig, setManyIn } from "./governanceModel";
+import { PASTED_PAGE_NEED, captureNeeds, pageBasisBorrowed, readConfig, setManyIn } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -17,6 +17,23 @@ describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () =>
 describe("default legal bases for captures", () => {
   it("a captureMethods key awaiting a value in the raw editor does not enable borrowing", () => {
     expect(pageBasisBorrowed(readConfig("captureMethods:\nconsent: {defaultLegalBasis: {social-media: Public}}"))).toBe(false);
+  });
+
+  const waiver = { control: "consent.requireLegalBasis", value: false, reason: "Approved study", by: "Ana", at: "2026-11-01T00:00:00Z" };
+  it.each([
+    ["no exception", [], true, true],
+    ["approved exception", [waiver], true, false],
+    ["blank approver", [{ ...waiver, by: "\u200b" }], true, true],
+    ["blank reason", [{ ...waiver, reason: " " }], true, true],
+    ["different value", [{ ...waiver, value: true }], true, true],
+    ["no identifiable data", [], false, false],
+  ] as const)("pasted addresses follow GDPR with %s while preserving the written setting", (_, exceptions, containsIdentifiable, needed) => {
+    const cfg = readConfig(JSON.stringify({
+      profiles: ["gdpr"], captureMethods: ["page_fetch"], consent: { requireLegalBasis: false },
+      exceptions, identifiability: { containsIdentifiable },
+    }));
+    expect(captureNeeds(cfg, "2026-11-01").includes(PASTED_PAGE_NEED)).toBe(needed);
+    expect(cfg.consent.requireLegalBasis).toBe(false);
   });
 
   it.each([

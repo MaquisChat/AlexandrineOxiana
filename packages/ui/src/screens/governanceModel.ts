@@ -6,7 +6,8 @@
  */
 import { isMap, parseDocument, type Document } from "yaml";
 import { captureBasis } from "@ao/core/blank";
-import { ACQUIRE_METHODS, CAPTURE_METHODS } from "@ao/core/governance/schema";
+import { effectivePolicy } from "@ao/core/governance/merge";
+import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
 import type { Profile } from "../api/governance";
 
 export const PROFILES: Array<{ id: Profile; label: string }> = [
@@ -42,6 +43,7 @@ export type CaptureMethod = (typeof CAPTURE_METHODS)[number];
 /** Each capture method in plain words (D11). */
 export const CAPTURE_LABEL: Record<CaptureMethod, string> = {
   browser_capture: "Browser capture: pages and posts saved with the browser extension",
+  page_fetch: "Pasted addresses: web pages the app opens and saves in its own browser",
   downloader: "Downloader: videos and posts saved from their links on the Capture screen",
   official_api: "A platform's official interface (API)",
   manual_upload: "Files you add yourself: dropped, added by path, or imported from a folder or ZIP archive",
@@ -59,9 +61,10 @@ export const ACQUIRE_LABEL: Record<AcquireMethod, string> = {
   library_access: "Through your library's sign-in",
 };
 /** The methods that capture from the web: what a capture also needs (R41) is said next to them. */
-export const WEB_CAPTURE_METHODS: readonly CaptureMethod[] = ["browser_capture", "downloader", "official_api"];
+export const WEB_CAPTURE_METHODS: readonly CaptureMethod[] = ["browser_capture", "page_fetch", "downloader", "official_api"];
 export const WEB_LEGAL_CATEGORY = "social-media";
 export const PAGE_LEGAL_CATEGORY = "web-page";
+export const PASTED_PAGE_NEED = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
 
 export function pageBasisBorrowed(cfg: Config): boolean {
   const bases = cfg.consent.defaultLegalBasis;
@@ -277,6 +280,19 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
   return String(doc);
 }
 
+/** Evaluate just the basis rule. Other fields in the raw editor may still be incomplete. */
+function pastedBasisRequired(cfg: Config): boolean {
+  if (cfg.consent.requireLegalBasis) return true;
+  const profiles = PartialGovernanceSchema.shape.profiles.safeParse(cfg.profiles);
+  const exceptions = PartialGovernanceSchema.shape.exceptions.safeParse(cfg.exceptions);
+  return effectivePolicy({
+    ...DEFAULT_GOVERNANCE,
+    profiles: profiles.data ?? [],
+    exceptions: exceptions.success ? cfg.exceptions : [],
+    consent: { ...DEFAULT_GOVERNANCE.consent, requireLegalBasis: false },
+  }).policy.consent.requireLegalBasis;
+}
+
 /**
  * What else a capture from the web needs before it will run under these rules (R41, and the
  * engine's capture rule), in plain sentences; empty when nothing else is needed. `today` is YYYY-MM-DD.
@@ -284,8 +300,9 @@ export function setManyIn(text: string, entries: Array<[string, unknown]>): stri
 export function captureNeeds(cfg: Config, today: string): string[] {
   const out: string[] = [];
   const bases = cfg.consent.defaultLegalBasis;
-  const fallback = captureBasis(bases?.[PAGE_LEGAL_CATEGORY]) ?? captureBasis(bases?.[WEB_LEGAL_CATEGORY]);
-  if (cfg.identifiability.containsIdentifiable && cfg.consent.requireLegalBasis && !fallback) {
+  const missingPageBasis = cfg.identifiability.containsIdentifiable && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
+  if (missingPageBasis && Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("page_fetch") && pastedBasisRequired(cfg)) out.push(PASTED_PAGE_NEED);
+  if (missingPageBasis && cfg.consent.requireLegalBasis && !captureBasis(bases?.[WEB_LEGAL_CATEGORY])) {
     out.push(
       "A legal basis, because this project holds identifiable data and its rules require one. The Capture screen asks for it with each capture; the browser extension cannot, so its captures are refused until a default legal basis is set below.",
     );
