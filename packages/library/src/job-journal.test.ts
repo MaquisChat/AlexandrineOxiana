@@ -2,6 +2,7 @@
  * Task 51 (R31): worker job records live in each project's job journal; the `jobs` table of
  * library.sqlite is a cache that a rebuild fills from the journals.
  */
+import Database from "better-sqlite3";
 import { readdirSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -312,16 +313,35 @@ describe("job journal", () => {
 });
 
 describe("upgrade of a library made before the journal", () => {
-  /** Turns the database back into a schema-2 one (before the journal) holding job rows (as an older version wrote them). */
+  const tables = (db: Database.Database) =>
+    (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name);
+
+  /** Creates a schema-2 database holding job rows as an older version wrote them. */
   async function legacyIndex(rows: Array<[string, string, string, string, string]>): Promise<void> {
-    const db = handle.db;
-    db.exec("CREATE TABLE IF NOT EXISTS import_batches (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, number INTEGER NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, payload_json TEXT NOT NULL)");
-    db.prepare("DELETE FROM meta WHERE key = 'jobsLegacy'").run();
-    for (const [id, pid, kind, status, payload] of rows) {
-      db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, pid, kind, status, payload, `2026-01-01T00:00:0${rows.findIndex((r) => r[0] === id)}.000Z`);
+    handle.close();
+    const path = join(lib.root, INDEX_FILE);
+    for (const suffix of ["", "-wal", "-shm"]) await rm(path + suffix, { force: true });
+    const db = new Database(path);
+    try {
+      db.pragma("journal_mode = WAL");
+      db.pragma("secure_delete = ON");
+      const dir = migrationsUrl();
+      db.exec(await readFile(new URL("0001.sql", dir), "utf8"));
+      setMeta(db, "schemaVersion", "1");
+      db.exec(await readFile(new URL("0002.sql", dir), "utf8"));
+      setMeta(db, "schemaVersion", "2");
+      const insert = db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)");
+      for (const [i, [id, pid, kind, status, payload]] of rows.entries()) {
+        insert.run(id, pid, kind, status, payload, `2026-01-01T00:00:0${i}.000Z`);
+      }
+      expect(getMeta(db, "schemaVersion")).toBe("2");
+      expect(tables(db)).toEqual(expect.arrayContaining(["import_batches", "annotation_text"]));
+      expect(tables(db)).not.toContain("comment_text");
+      expect(getMeta(db, "jobsLegacy")).toBeUndefined();
+    } finally {
+      db.close();
     }
-    setMeta(db, "schemaVersion", "2");
-    handle.reopen(); // migration 0003 runs
+    handle.reopen();
   }
 
   it("migration 0003 drops import_batches and marks existing job rows; a new database is not marked", async () => {
@@ -329,13 +349,13 @@ describe("upgrade of a library made before the journal", () => {
     const newest = Math.max(...readdirSync(migrationsUrl()).filter((f) => /^\d{4}\.sql$/.test(f)).map((f) => Number(f.slice(0, 4))));
     expect(newest).toBeGreaterThanOrEqual(3);
     expect(getMeta(handle.db, "schemaVersion")).toBe(String(newest));
-    const tables = () => (handle.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name);
-    expect(tables()).not.toContain("import_batches");
+    expect(tables(handle.db)).not.toContain("import_batches");
     expect(getMeta(handle.db, "jobsLegacy")).toBeUndefined();
     await legacyIndex([["old", "p", "pdf.ocr", "done", "{}"]]);
     expect(getMeta(handle.db, "schemaVersion")).toBe(String(newest)); // from 2, 0003 and every later one ran
-    expect(tables()).not.toContain("import_batches");
+    expect(tables(handle.db)).not.toContain("import_batches");
     expect(getMeta(handle.db, "jobsLegacy")).toBe("1");
+    expect(handle.db.prepare("SELECT v FROM main.comment_text_config WHERE k = 'secure-delete'").get()).toEqual({ v: 1 });
   });
 
   it("writes legacy rows into the journals once (plain now, encrypted when unlocked), then survives deleting library.sqlite", async () => {
