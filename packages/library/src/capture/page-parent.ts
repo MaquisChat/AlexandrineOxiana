@@ -1,30 +1,60 @@
-import type { Asset, SourceFile } from "@ao/core";
+import { classifyUrl, type Asset, type SourceFile } from "@ao/core";
 
 export const PAGE_TEXT_KIND = "page-text";
 type PageRecord = Pick<SourceFile, "source" | "assets">;
 
-/**
- * Which sources get a page text: Open point A, answer (a) — a web page (type `webpage`) saved with the browser
- * extension (`browser_capture`). A social post saved with the extension gets none. Answer (b) would be a change of this
- * function alone (and its test).
- */
-export function pageTextApplies(sf: PageRecord): boolean {
-  return sf.source.type === "webpage" && sf.source.provenance.captureMethod === "browser_capture";
+/** Validate before URL parsing or classification can turn a different route into a post. */
+export function instagramPermalink(url: string | undefined): string | undefined {
+  return url?.match(/^https:\/\/(?:www\.)?instagram\.com\/p\/([A-Za-z0-9_-]+)\/?$/)?.[1];
 }
 
-/** The webpage's browser_capture `html-snapshot` original that has no `page-text` child yet; undefined when none. */
+/** Old browser captures kept only the cleaned original address. The worker must independently
+ * confirm both the page canonical and the one article's permalink in this exact snapshot. */
+export function socialIdentity({ source }: PageRecord) {
+  const { originalUrl, platformSnapshot, captureMethod } = source.provenance;
+  if (captureMethod !== "browser_capture" || source.type !== "social-post") return;
+  if (platformSnapshot && typeof platformSnapshot === "object" && "instagramPermalink" in platformSnapshot &&
+      platformSnapshot.instagramPermalink === false) return;
+  const postId = instagramPermalink(originalUrl);
+  const ids = source.identifiers;
+  if (postId && ids?.platform === "instagram" && ids.platformPostId === postId && instagramPermalink(ids.url) === postId) {
+    return { postId, originalUrl, url: ids.url };
+  }
+}
+
+function socialAddress(url: string | undefined): boolean {
+  if (!url || !URL.canParse(url)) return false;
+  const address = new URL(url);
+  address.hostname = address.hostname.replace(/\.$/, "");
+  return classifyUrl(address.href).platform !== "other";
+}
+
+/** Retyping a post or clearing its editable identifiers cannot authorize whole-page extraction. */
+export function pageTextApplies(sf: PageRecord): boolean {
+  const { type, provenance, identifiers } = sf.source;
+  if (type === "social-post") return !!socialIdentity(sf);
+  return type === "webpage" && provenance.captureMethod === "browser_capture" &&
+    !identifiers?.platformPostId && (!identifiers?.platform || identifiers.platform === "other") &&
+    !socialAddress(provenance.originalUrl) && !socialAddress(identifiers?.url);
+}
+
+/** A browser original without a live text child. A post must have one unambiguous managed original. */
 export function pageTextNeeded(sf: PageRecord): Asset | undefined {
   if (!pageTextApplies(sf)) return undefined;
   const live = sf.assets.filter((a) => a.status !== "destroyed");
-  return live.find((a) => a.role === "original" && a.kind === "html-snapshot" && !live.some((c) => c.kind === PAGE_TEXT_KIND && (c.derivation?.parents ?? []).includes(a.id)));
+  const parent = live.find((a) => a.role === "original" && a.kind === "html-snapshot" && !live.some((c) => c.kind === PAGE_TEXT_KIND && (c.derivation?.parents ?? []).includes(a.id)));
+  if (parent && sf.source.type === "social-post" &&
+      (!uniqueSnapshot(sf, parent) || sf.source.provenance.fileHashes[parent.id] !== parent.sha256)) return;
+  return parent;
+}
+
+function uniqueSnapshot(sf: PageRecord, parent: Asset): boolean {
+  return !parent.linked && !sf.assets.some((a) => a !== parent &&
+    (a.id === parent.id || (a.status !== "destroyed" && a.kind === "html-snapshot" && a.role === "original")));
 }
 
 /** An older source has no way to attribute declarations to one of several snapshots. */
 export function olderPageParent(sf: PageRecord): Asset | undefined {
   const parent = pageTextNeeded(sf);
-  if (!parent || parent.linked) return undefined;
-  const { platform, platformPostId } = sf.source.identifiers;
-  if (platformPostId || (platform && platform !== "other")) return undefined;
-  if (sf.assets.some((a) => a !== parent && (a.id === parent.id || (a.status !== "destroyed" && a.kind === "html-snapshot" && a.role === "original")))) return undefined;
-  return parent;
+  return parent && uniqueSnapshot(sf, parent) ? parent : undefined;
 }
