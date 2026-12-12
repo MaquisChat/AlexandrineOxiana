@@ -4606,4 +4606,12 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (3) All 3,524 UI tests across 150 files and the CSS and colour checks passed locally on Task 2 `fa2ee6a6`. Workspace typechecks passed separately on Task 2, Task 5 `cf601059`, the Task 4 helper `573dbdcd` and the earlier trial `6b91374d`. Task 2 first lacked `playwright-core` and passed after refreshing the frozen offline install. CI #487 passed `pnpm test` after the journal repair, with later checks pending. Desktop passed in #488–492. `test (3.13)` remains pending, including #489, with #492 running.
 
-Next ruling R1056. Next list number FR-902.
+## R1056 — Fixed-page trial test repairs (12 December 2026, 15:21 UTC)
+
+(1) CI #487 and #488 passed. Desktop passed in #489–492, and `test (3.13)` failed at `pnpm test` in all four runs. The FR-331 test needed a temporary `appConfigDir` before trial route registration. The undefined cleanup path was a secondary error. `fe56b5dd` provides an isolated fixture before registration, guards teardown and adds four checks for the trial's desktop-only GET and POST routes.
+
+(2) CI #491 and #492 also failed the R222 Reader retry test. A delayed scheduler confirmed that the test could read the callback count and retry status before React effects ran. `985f080a` waits for both effects and asserts exactly one callback through retry. Both test repairs passed independent review and preserve production behavior, wording and timeouts. The coordinator passed 286 checks across six files (144 + 11 + 19 + 25 + 3 + 84) and the joined workspace typecheck.
+
+(3) `held/p2s3-trial-checks` is pushed at `6694ef1b`, based on the fixed-page trial at `6b91374d`. CI #493 was requested and its result is pending. Mac #46 still applies to `6b91374d`. Keep Task 2, the Task 4 proxy helper and Task 5 on their separate branches. The Task 4 service lifecycle is in progress under the full review process. Private cleanup on lock, stop, close and service death, real Chromium filtering, memory and capture limits, and full review remain ahead of Tasks 6–8. R915 requires full verification before a numbered build request. [CI #493](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48990737999)
+
+Next ruling R1057. Next list number FR-902.
