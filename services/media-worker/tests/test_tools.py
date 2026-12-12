@@ -172,7 +172,7 @@ def test_catalogue_lists_every_optional_tool_with_its_facts(worker, no_network):
     assert status == 200, body
     assert body["platform"] in toolpins.PLATFORMS
     ids = [t["id"] for t in body["tools"]]
-    assert ids == ["speech-tiny", "speech-small", "speech-medium", "speech-large-v3", "video-downloader", "image-downloader", "ffmpeg", "ocr"]
+    assert ids == ["speech-tiny", "speech-small", "speech-medium", "speech-large-v3", "video-downloader", "image-downloader", "page-browser", "ffmpeg", "ocr"]
     for t in body["tools"]:
         for key in ("name", "purpose", "without", "version", "installed", "usable", "available", "downloadSize", "components"):
             assert key in t, (t["id"], key)

@@ -18,11 +18,15 @@ arrived. yt-dlp keeps ADR 0009's place, `<tools>/yt-dlp`, and its own update pat
 """
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import logging
 import os
 import platform as _platform
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -215,9 +219,65 @@ def _version_word(line: str | None) -> str | None:
     return parts[0]
 
 
+def _unusable(c: Component, code: str = "TOOL_UNUSABLE") -> JobError:
+    return _err(code, f"{c.name} was downloaded and verified but does not run on this computer, so it was not installed")
+
+
+def _browser_version(c: Component, exe: Path) -> str | None:
+    """Run only the freshly verified, staged copy. The service checks installed files before launch."""
+    try:
+        result = subprocess.run([str(exe), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", timeout=CHECK_TIMEOUT_SEC, env=child_env(),
+                                stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        if exc.errno in (86, errno.ENOEXEC):  # macOS EBADARCH
+            raise _unusable(c, "BROWSER_WRONG_ARCH") from exc
+        if exc.errno == errno.EACCES:
+            raise _unusable(c, "BROWSER_NOT_EXECUTABLE") from exc
+        return None
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode == -signal.SIGKILL:
+        raise _unusable(c, "BROWSER_KILLED")
+    versions = re.findall(r"\d+\.\d+\.\d+\.\d+", result.stdout)
+    return versions[-1] if result.returncode == 0 and versions else None
+
+
+def _browser_status(c: Component, managed: Path | None, staged: bool) -> Status:
+    override = os.environ.get("AO_PAGE_BROWSER_BIN")
+    if override and not staged:
+        return Status(True, Path(override).is_file() and os.access(override, os.X_OK), "override")
+    if managed is None:
+        return Status()
+    downloads = downloads_for(c)
+    if isinstance(downloads, Unavailable):
+        return Status(True, False, "managed")
+    exe = managed / downloads[0].executables[0]
+    if staged:
+        version = _browser_version(c, exe)
+    else:
+        # A catalogue lookup must never start a program from a potentially changed tools drive.
+        try:
+            path = managed / MARKER
+            if managed.is_symlink() or path.is_symlink() or path.stat().st_size > 1024:
+                return Status(True, False, "managed")
+            marker = json.loads(path.read_text(encoding="utf-8"))
+            version = marker.get("version") if isinstance(marker, dict) and marker.get("component") == c.id else None
+        except (OSError, ValueError):
+            version = None
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+            return Status(True, False, "managed")
+    manifest = managed / "files.json"
+    usable = (version == c.version and exe.is_file() and not exe.is_symlink() and os.access(exe, os.X_OK)
+              and manifest.is_file() and not manifest.is_symlink())
+    return Status(True, usable, "managed", version, version is not None and version != c.version)
+
+
 def component_status(c: Component, base: Path | None = None) -> Status:
     """`base`: a staged folder to check instead of the installed one (the self-check before the swap)."""
     managed = base if base is not None else _managed(c)
+    if c.id == "page-browser":
+        return _browser_status(c, managed, base is not None)
     if c.kind == "model":
         return _model_status(c, base)
     if c.id == "yt-dlp":
@@ -443,6 +503,29 @@ def _strip_quarantine(path: Path) -> None:
         pass
 
 
+def _is_quarantined(path: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    # macOS getxattr with a null buffer returns the size, including zero for an empty attribute.
+    return libc.getxattr(os.fsencode(path), b"com.apple.quarantine", None, 0, 0, 0x0001) >= 0
+
+
+def _browser_manifest(files: Path, paths: list[Path], cancelled: Callable[[], bool]) -> None:
+    manifest = {}
+    for path in paths:
+        if cancelled():
+            raise JobCancelled()
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        manifest[path.relative_to(files).as_posix()] = {"sha256": digest, "size": path.stat().st_size}
+    target = files / "files.json"
+    target.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    target.chmod(0o644)
+
+
 class Progress:
     """Overall progress of a job over the bytes it downloads."""
 
@@ -507,7 +590,14 @@ def install_component(c: Component, progress: Progress, cancelled: Callable[[], 
                 elif d.extract:
                     unpack.extract_zip(archive, files, members=dict(d.extract), max_bytes=d.unpacked)
                 else:
-                    unpack.extract_zip(archive, files, under=d.extract_all_under, max_bytes=d.unpacked)
+                    paths = unpack.extract_zip(archive, files, under=d.extract_all_under, max_bytes=d.unpacked)
+                    if c.id == "page-browser":
+                        _browser_manifest(files, paths, cancelled)
+                for rel in d.executables:
+                    exe = files / unpack.safe_relative(rel)
+                    if not exe.is_file():
+                        raise unpack._unsafe("an expected file is missing from it")
+                    exe.chmod(0o755)
                 archive.unlink(missing_ok=True)
             for rel, text in c.write:
                 target = files / Path(*unpack.safe_relative(rel).parts)
@@ -520,12 +610,18 @@ def install_component(c: Component, progress: Progress, cancelled: Callable[[], 
             for p in files.rglob("*"):
                 if p.is_file():
                     _strip_quarantine(p)
+                    if c.id == "page-browser" and _is_quarantined(p):
+                        raise _unusable(c, "BROWSER_QUARANTINED")
+                elif c.id == "page-browser" and p.is_dir():
+                    p.chmod(0o755)
             (files / MARKER).write_text(json.dumps({"component": c.id, "version": c.version}), encoding="utf-8")
+            if c.id == "page-browser":
+                (files / MARKER).chmod(0o644)
             if cancelled():
                 raise JobCancelled()
             st = component_status(c, base=files)
             if not (st.installed and st.usable):
-                raise _err("TOOL_UNUSABLE", f"{c.name} was downloaded and verified but does not run on this computer, so it was not installed")
+                raise _unusable(c)
             _swap(root, c.folder, files, tag)
         except OSError as e:
             raise fetch._write_error(e) from e
