@@ -2931,7 +2931,6 @@ export class ServiceState {
       const kinds = this.cachedProjectWarnings[id];
       if (kinds?.some(privateProjectWarning)) {
         this.cachedProjectWarnings = { ...this.cachedProjectWarnings, [id]: kinds.filter((kind) => !privateProjectWarning(kind)) };
-        if (why === "lock") this.events.publish("library.state", this.libraryState());
       }
     }
     // FR-786: while the library's folder does not answer, a lock that waits on it is said (`lockWaiting`), and said
@@ -2958,6 +2957,8 @@ export class ServiceState {
       this.transcriptionList.stopProject(id);
       this.updateKeepAwake();
     }
+    // Every window must drop private content before the lock route waits for jobs.
+    if (why === "lock" && this.session === s) this.publishState(s.repo.getProject(id).encryption.enabled ? s : undefined);
     return locking;
   }
 
@@ -3176,9 +3177,11 @@ export class ServiceState {
     }
   }
 
-  /** Recomputes the project warnings, then sends `library.state`. */
-  publishState(): void {
+  /** On an access change, invalidate every window synchronously, even if the warnings
+   * or notices read stalls. Only send a follow-up if the refreshed state differs. */
+  publishState(accessChanged?: Session): void {
     const s = this.session;
+    if (accessChanged && (s !== accessChanged || accessChanged.closing.signal.aborted || isClosed(accessChanged.lib))) return;
     this.publishedWarnings = s ? this.warningsMark(s) : "";
     if (!s) {
       this.cachedProjectWarnings = {};
@@ -3188,9 +3191,13 @@ export class ServiceState {
       this.events.publish("library.state", this.libraryState());
       return;
     }
+    const immediate = accessChanged ? this.libraryState() : undefined;
+    if (immediate) this.events.publish("library.state", immediate);
     this.track(
       Promise.all([this.projectWarnings(s), this.refreshNotices()]).then(() => {
-        if (this.session === s) this.events.publish("library.state", this.libraryState());
+        if (this.session !== s || (immediate && (s.closing.signal.aborted || isClosed(s.lib)))) return;
+        const current = this.libraryState();
+        if (!immediate || !isDeepStrictEqual(immediate, current)) this.events.publish("library.state", current);
       }),
       "library state",
     );

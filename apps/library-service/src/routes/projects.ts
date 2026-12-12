@@ -189,8 +189,6 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
     // The lock's own steps (R386 b, R379, R135 2, R30, R50; FR-786's lockWaiting), factored so that the library's folder
     // going locks through them too (FR-795).
     void state.lockEncryptedNow(s, id, "lock");
-    // Every screen reads "locked" at once; only this answer waits (below).
-    state.publishState();
     // FR-828 point 4 (stage 3; the owner's decision of 8 December 2026): the answer comes once the project's job processes
     // have exited and its jobs (any kind) have settled, at most LOCK_SETTLE_BOUND_MS after `at`; at once for a project
     // that is not encrypted. Never fails.

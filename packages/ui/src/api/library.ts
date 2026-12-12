@@ -18,6 +18,7 @@ import type {
   LibrarySuggestedFolderResponse,
   PageTextResponse,
   PageTextState,
+  SavedCommentsResponse,
   ProjectReviewPage,
 } from "@ao/shared";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
@@ -443,6 +444,7 @@ export function libraryApi(client: ApiClient) {
       removeWorkspace: (tid: string) => r<{ deleted: true }>("DELETE", `/workspace-tags/${seg(tid)}`),
     },
     sources: {
+      comments: (pid: string, sid: string, signal: AbortSignal) => r<SavedCommentsResponse>("GET", `${proj(pid)}/sources/${seg(sid)}/comments`, { signal }),
       pageTextState: (pid: string, signal: AbortSignal) => r<PageTextState>("GET", `${proj(pid)}/page-text`, { signal }),
       makePagesSearchable: (pid: string) => r<PageTextResponse>("POST", `${proj(pid)}/page-text`),
       search: (pid: string, q: SourceQuery = {}, opts: { signal?: AbortSignal } = {}) =>

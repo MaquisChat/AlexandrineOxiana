@@ -29,6 +29,7 @@ import { AvailabilityMark, availabilityText } from "../components/AvailabilityMa
 import { CitePanel } from "../components/CitePanel";
 import { SourceToolNotice } from "../components/MissingToolNotice";
 import { typeLabel } from "../components/SourceTable";
+import { SavedComments } from "../components/SavedComments";
 import { ReaderLink } from "../components/ReaderLink";
 import { WatchOrigin } from "../components/WatchOrigin";
 import { TranscriptLink } from "../components/TranscriptLink";
@@ -52,6 +53,9 @@ export interface SourceDetailProps {
   onLocked?: () => void;
   /** Changing it reads the source again (a project-wide recheck finished, R99). */
   refreshKey?: number;
+  openComments?: boolean;
+  /** Changes on each library state frame. Null while the host cannot attest access. */
+  commentAccess?: string | number | null;
   /** FR-853: changing it (the person clicked this source's title again) reads the source again, unless "Edit details" is open. */
   readAgain?: number;
   /** How long to wait between reads of the record after "Try again" (tests shorten it). */
@@ -301,7 +305,7 @@ type RetryState = { state: "idle"; error?: string } | { state: "running" } | { s
 /** Reads of the record after "Try again" before the screen stops following the work. */
 const RETRY_READS = 60;
 
-export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
+export function SourceDetail({ api, openComments, commentAccess = 0, projectId, sourceId, readOnly, onClose, onChanged, onLocked, refreshKey = 0, readAgain = 0, retryPollMs = 2000, firstReadMs = FIRST_READ_TIMEOUT_MS }: SourceDetailProps) {
   const [file, setFile] = useState<VerifiedSource | undefined>();
   const [error, setError] = useState<string | undefined>();
   /** FR-756: the record's last read got no answer (none in time, or none at all): its sentence, with "Try again". */
@@ -319,10 +323,21 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   const [retry, setRetry] = useState<RetryState>({ state: "idle" });
   /** Bumped when a file was added to this source from its watched folder: the record is read again (R239 a). */
   const [reloads, setReloads] = useState(0);
+  // During a refresh the old record can still be on screen. Its comments must be
+  // gone immediately, even if the next record never arrives.
+  const requestedRecord = useMemo(() => ({}), [projectId, sourceId, refreshKey, reloads, tries, firstReadMs]);
+  const [confirmedRecord, setConfirmedRecord] = useState<object>();
+  const [recordVersion, setRecordVersion] = useState(0);
   const id = useId();
   /** FR-853: a click on the title of the open source reads it again, but never while the form holds typed words. */
   const editingRef = useRef(editing);
   editingRef.current = editing;
+  // Hide belongs to this selection. The comments panel itself unmounts while
+  // the record refreshes or access is unknown, so it cannot remember dismissal.
+  const commentSelection = JSON.stringify([projectId, sourceId, readAgain, !!openComments]);
+  const [dismissedHit, setDismissedHit] = useState<string>();
+  if (dismissedHit !== undefined && dismissedHit !== commentSelection) setDismissedHit(undefined);
+
   const readAgainSeen = useRef(readAgain);
   useEffect(() => {
     if (readAgainSeen.current === readAgain) return;
@@ -334,7 +349,10 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   const apiRef = useRef(api);
   apiRef.current = api;
   const lockedRef = useRef(onLocked);
-  lockedRef.current = onLocked;
+  lockedRef.current = () => {
+    setConfirmedRecord(undefined);
+    onLocked?.();
+  };
   const changedRef = useRef(onChanged);
   changedRef.current = onChanged;
 
@@ -346,6 +364,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
   const showFile = (f: VerifiedSource) => {
     fileFor.current = shown.current;
     setFile(f);
+    setRecordVersion(n => n + 1);
     // R29-H M1: every path that shows a record passes here.
     menuFollowsRecord(f);
   };
@@ -390,6 +409,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
         if (!live || g !== gen.current) return;
         recordOut.current = false;
         setUnanswered(undefined);
+        setConfirmedRecord(requestedRecord);
         showFile(f as VerifiedSource);
       })
       .catch((err: unknown) => {
@@ -410,7 +430,7 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
       recordOut.current = false;
       ac.abort();
     };
-  }, [projectId, sourceId, refreshKey, reloads, failed, firstReadMs, tries]);
+  }, [requestedRecord, failed]);
   // R605 I2: inside a page that says one sentence (the library screen), the panel yields its own.
   const { yields, retryAll, handFocus } = usePageRead("source", {
     sentence: unanswered,
@@ -886,6 +906,18 @@ export function SourceDetail({ api, projectId, sourceId, readOnly, onClose, onCh
                 })}
               </div>
             </>
+          )}
+          {commentAccess !== null && (editing || readAgainSeen.current === readAgain) &&
+            confirmedRecord === requestedRecord && loadedFor === current && file.assets.some(a =>
+            a.role === "original" && a.kind === "platform-comments" && a.status === undefined
+          ) && (
+            <SavedComments
+              key={commentSelection + recordVersion}
+              access={commentAccess}
+              sources={api.sources} projectId={projectId} sourceId={sourceId}
+              initiallyOpen={!!openComments && dismissedHit !== commentSelection}
+              onDismiss={() => setDismissedHit(commentSelection)} onLocked={onLocked}
+            />
           )}
           {jobs.length > 0 && (
             <section aria-label="Viewing copies and text recognition">

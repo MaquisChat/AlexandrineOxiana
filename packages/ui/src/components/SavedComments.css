@@ -1,0 +1,21 @@
+.ao-saved-comments {
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.ao-saved-comments > li {
+  border-top: 1px solid var(--line);
+  padding-block: var(--space-2);
+}
+
+.ao-saved-comments__reply {
+  margin-inline-start: var(--space-3);
+  padding-inline-start: var(--space-2);
+  border-inline-start: 1px solid var(--line);
+}
+
+.ao-saved-comments__body {
+  margin: var(--space-1) 0 0;
+  white-space: pre-wrap;
+}
