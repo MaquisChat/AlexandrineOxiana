@@ -111,6 +111,7 @@ import { ZoteroSyncHolder } from "./routes/zotero-sync.js";
 import { ProfileChecks } from "./profile-checks.js";
 import { readFindScreen } from "./find-screen.js";
 import { Transcriptions } from "./transcriptions.js";
+import { PageCaptures } from "./page-captures.js";
 import { DownloadRunner, type DownloadSeams } from "./downloads.js";
 import { KeepAwake } from "./keep-awake.js";
 import { SpeedMeter, TranscriptionListRunner } from "./transcription-list.js";
@@ -487,6 +488,7 @@ export class ServiceState {
   readonly zoteroSync = new ZoteroSyncHolder();
   /** Scheduled profile checks (stage 1, T3): started and stopped beside the Zotero scheduler; a lock forgets the project. */
   readonly profileChecks = new ProfileChecks();
+  readonly pageCaptures = new PageCaptures(this);
   private downloadRunner: DownloadRunner | undefined;
   /** The download runs this service holds (whole channels, R668, R669). */
   get downloads(): DownloadRunner {
@@ -1596,6 +1598,7 @@ export class ServiceState {
    * writes to the library while it is copied. Returns the batches to resume afterwards.
    */
   async quiesce(s: Session): Promise<Array<{ projectId: string; batchId: string }>> {
+    if (this.session === s) this.pageCaptures.endAll("close");
     // A ticket never outlives the library where it was issued (R135 2): ended as the move starts.
     this.media.revokeAll();
     // An index rebuild stops between sources (the library at its new place checks its index again).
@@ -1736,6 +1739,7 @@ export class ServiceState {
     // R801 (keys review I1): the FIRST step, before anything is waited for: the keys kept while the library's folder is
     // gone are locked through the lock's own steps (R379, R386 b), so that no close held on that folder keeps them.
     this.lockKeptKeys(this.session);
+    this.pageCaptures.endAll(this.shuttingDown ? "quit" : "close");
     this.supersedeReopen();
     // FR-795 (T6): a close, a switch or another library's opening during the reopen of a library whose folder is back
     // supersedes it (nothing is adopted afterwards); the reopen's own quiet close, if under way, is this close's work.
@@ -2146,6 +2150,7 @@ export class ServiceState {
    * lookup client is stopped: it sends nothing more, for any caller (Bulk Import, Find, whatever holds it). Idempotent.
    */
   async beginClosing(s: Session): Promise<void> {
+    if (this.shuttingDown) this.pageCaptures.endAll("quit");
     s.closing.abort();
     await this.endFind(s);
     s.http.stop();
