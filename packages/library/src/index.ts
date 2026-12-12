@@ -415,6 +415,7 @@ export type { OcrFailure, OcrQueueOptions, OcrResult } from "./import/ocr.js";
 export { BROWSER_CAPTURE_LIMITS, HtmlSnapshotRefusedError, captureBrowserPage, htmlStripStats } from "./capture/browser-capture.js";
 export { disposePageText, pageTextIdle } from "./capture/page-text.js";
 export { addPageText, pagesWithoutText, type BackfillOne } from "./capture/page-text-backfill.js";
+export { parseSavedComments, readSavedComments, COMMENT_MAX_CHARS, COMMENTS_MAX_SHOWN, type SavedComment } from "./capture/saved-comments.js";
 export type { BrowserCaptureInput, BrowserCaptureResult, ExtractedPage } from "./capture/browser-capture.js";
 export { startMediaWorker } from "./media-worker.js";
 export type { MediaWorker, ToolsUpdate } from "./media-worker.js";
