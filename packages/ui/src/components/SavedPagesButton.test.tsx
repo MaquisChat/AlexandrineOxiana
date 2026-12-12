@@ -1,10 +1,10 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { PAGE_TEXT_TEXT as words } from "@ao/shared";
 import { Library } from "../screens/Library";
-import { CURRENT_RW, libraryHandlers, server, serviceError, testApi, url, useMockService } from "../test/service";
+import { CURRENT_RW, PROJECTS, libraryHandlers, server, serviceError, testApi, url, useMockService } from "../test/service";
 
 useMockService();
 
@@ -27,6 +27,7 @@ function show() {
   render(<Library api={testApi()} current={current} />);
   return {
     send,
+    close: () => stream.close(),
     progress: (data: object) => send("job.progress", { kind: "page-text", ...job, projectId: "p1", done: 2, finished: false, ...data }),
   };
 }
@@ -181,4 +182,96 @@ it("a failed start uses the approved failure text and allows a retry", async () 
   const failure = await screen.findByText(/The saved pages could not be made searchable\..*مثال/);
   expect(failure.dir).toBe("auto");
   expect((await button()).disabled).toBe(false);
+});
+
+const encrypted = () => http.get(url("/projects"), () =>
+  HttpResponse.json({ projects: [{ ...PROJECTS.projects[0], encrypted: true, unlocked: true }] }));
+
+it("a late stop from before an unlock cannot lock the fresh selection", async () => {
+  let running: (typeof job & { done: number }) | null = { ...job, done: 1 };
+  server.use(
+    encrypted(),
+    http.get(path, () => HttpResponse.json({ missing: 4, running })),
+    http.post(url("/projects/:id/lock"), () => HttpResponse.json({ unlocked: false })),
+    http.post(url("/projects/:id/unlock"), () => HttpResponse.json({ unlocked: true })),
+    ...libraryHandlers(),
+  );
+  const { progress } = show();
+  await screen.findByRole("progressbar", { name: words.progress });
+  await userEvent.click(await screen.findByRole("button", { name: "Lock project" }));
+  running = null;
+  await userEvent.type(await screen.findByLabelText(/Passphrase/), "fake{Enter}");
+  await screen.findByText(words.missing(4));
+  await act(async () => progress({ stopped: "locked", total: 0, done: 0, finished: true }));
+  expect(screen.queryByLabelText(/Passphrase/)).toBeNull();
+  expect((await button()).disabled).toBe(false);
+});
+
+it("checks a lock in another window while library state changes keep arriving", async () => {
+  let locked = false;
+  server.use(
+    encrypted(),
+    http.get(path, () => locked ? serviceError(423, "PROJECT_LOCKED", "private") : HttpResponse.json({ missing: 4, running: null })),
+    ...libraryHandlers(),
+  );
+  const { send } = show();
+  await screen.findByText(words.missing(4));
+  locked = true;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    for (let i = 0; i < 7; i++) {
+      await act(async () => send("library.state", state));
+      await act(async () => vi.advanceTimersByTimeAsync(210));
+    }
+    expect(screen.queryByText(words.missing(4))).toBeNull();
+    expect(screen.getByLabelText(/Passphrase/)).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("checks for a missed end when the stream reconnected before the start reply", async () => {
+  let answer!: () => void;
+  const held = new Promise<void>(resolve => { answer = resolve; });
+  let missing = 3;
+  server.use(
+    http.get(path, () => HttpResponse.json({ missing, running: null })),
+    http.post(path, async () => { await held; return HttpResponse.json(job); }),
+    ...libraryHandlers(),
+  );
+  const { close } = show();
+  await userEvent.click(await button());
+  missing = 1;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await act(async () => close());
+    await act(async () => vi.advanceTimersByTimeAsync(2800));
+  } finally {
+    vi.useRealTimers();
+    answer();
+  }
+  await screen.findByText(words.missing(1));
+  expect((await button()).disabled).toBe(false);
+});
+
+it("keeps the completion report after a transient recount failure and clears it on close", async () => {
+  let failures = 0;
+  let fail = false;
+  server.use(
+    http.get(path, () => {
+      if (!fail) return HttpResponse.json({ missing: 3, running: null });
+      failures++;
+      return serviceError(500, "INTERNAL", "oops");
+    }),
+    http.post(path, () => HttpResponse.json(job)),
+    ...libraryHandlers(),
+  );
+  const { progress, send } = show();
+  await userEvent.click(await button());
+  fail = true;
+  await act(async () => progress({ finished: true, added: 2, failed: 1, done: 3 }));
+  expect(failures).toBeGreaterThan(0);
+  expect(screen.queryByText(words.finished(2, 1))).toBeTruthy();
+  await act(async () => send("library.state", { open: false }));
+  expect(screen.queryByText(words.finished(2, 1))).toBeNull();
 });
