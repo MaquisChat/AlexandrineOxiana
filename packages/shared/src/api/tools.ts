@@ -14,7 +14,7 @@
  * reason: <ToolId> } }`; a capture outcome carries `errorCode: "TOOL_NOT_INSTALLED"`.
  */
 
-export const TOOL_IDS = ["speech-tiny", "speech-small", "speech-medium", "speech-large-v3", "video-downloader", "image-downloader", "ffmpeg", "ocr"] as const;
+export const TOOL_IDS = ["speech-tiny", "speech-small", "speech-medium", "speech-large-v3", "video-downloader", "image-downloader", "ffmpeg", "ocr", "page-browser"] as const;
 export type ToolId = (typeof TOOL_IDS)[number];
 
 export function isToolId(v: string): v is ToolId {
@@ -105,6 +105,10 @@ export interface ToolInfo {
 
 /** Codes a failed tool job carries in `error.code`. */
 export type ToolErrorCode =
+  | "BROWSER_QUARANTINED"
+  | "BROWSER_KILLED"
+  | "BROWSER_WRONG_ARCH"
+  | "BROWSER_NOT_EXECUTABLE"
   | "TOOL_DOWNLOAD_FAILED"
   | "TOOL_DOWNLOAD_UNTRUSTED"
   | "TOOL_CHECKSUM_MISMATCH"
@@ -148,3 +152,42 @@ export interface ToolsResponse {
 export interface ToolJobResponse {
   job: ToolJob;
 }
+
+/** Temporary desktop trial. POST /tools/page-browser/trial {} starts it, GET reads its status. */
+export interface TrialResult {
+  version: string;
+  pdfBytes: number;
+  pdfPages: number;
+  pictureWidth: number;
+  pictureHeight: number;
+  pictureBase64: string;
+  seconds: number;
+  signature: string;
+  quarantined: boolean;
+}
+
+export interface PageTrialStart {
+  trialId: string;
+}
+
+export interface PageTrialStatus {
+  trialId?: string;
+  running: boolean;
+  result?: TrialResult;
+  error?: { code: string; message: string };
+}
+
+export const PAGE_TRIAL_ERRORS = {
+  quarantined: "macOS marked the downloaded browser as quarantined and the app could not clear the mark, so it was not started. Nothing was installed.",
+  killed: "macOS stopped the browser as soon as it started, which usually means it did not accept the browser's signature. The browser cannot be used on this Mac yet.",
+  "wrong-arch": "The downloaded browser is not made for this kind of Mac, so it could not start.",
+  "not-executable": "The browser could not be started, because the app's tools folder does not allow programs to run.",
+  "no-answer": "The browser started but did not answer within 30 seconds, so it was stopped.",
+  "page-not-loaded": "The browser started but could not open the test page within 30 seconds. Check the internet connection, then try again.",
+  "no-pdf": "The browser opened the test page but could not make a PDF of it.",
+  "no-picture": "The browser made the PDF but could not make the picture of the page.",
+  crashed: "The browser stopped unexpectedly during the trial.",
+  "not-installed": "The browser for saving web pages is not installed on this computer, so pasted addresses cannot be saved.",
+  outdated: "This version of the app needs a newer browser for saving web pages, because the one on this computer may have known security faults. Update it on the Optional tools screen (about {size}).",
+  changed: "The browser for saving web pages on this computer is not the one the app downloaded (one of its files has changed), so it was not started. Remove it on the Optional tools screen and download it again.",
+} as const;
