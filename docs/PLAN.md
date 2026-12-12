@@ -2,7 +2,15 @@
 
 **Current status:** Read the newest update below and ledger ruling R1041. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
 
-**Stage 2 Task 1 development checkpoint (11 December 2026 UTC).** Task 1, E(b), N7, and paired Chromium scenario steps 1.1 and 1.2 are integrated on `held/p2s2-next` at `b7dd718b`. Workspace typechecks, the Chromium scenario, 798 focused tests, and the service package smoke check passed locally. Hosted CI is running. R1040 records the remaining Stage 2 decisions, and the owner’s N9 wording choice is pending. [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
+**Stage 2 Task 1 hosted verification (12 December 2026 UTC).** CI #480 completed on `held/p2s2-next` at `b7dd718b`. Desktop passed. Main test (3.13) failed at `pnpm test` with 14,899 passed, 3 failed, and 5 skipped. Follow-up is pending on three failures. [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
+
+- `@ao/library-service` `src/pairing-status.test.ts` (FR-718) reported `ENOTEMPTY` during config cleanup.
+- `@ao/library` `src/find/runner.test.ts:1074` (FR-796) still showed the switched-off reason.
+- `@ao/library` `src/repo/restore-sealed-purposes.test.ts:76` flagged `ao-library` and `ao-page-text-held-` in `browser-capture.ts` and `page-text-testing.ts`.
+
+FR-718 and FR-796 each passed on an isolated local rerun without code changes. The third failure reproduced in isolation because the scan mistakes the page-text provider name `ao-library` and temporary test-directory prefix `ao-page-text-held-` for sealed line purposes, and a fix is pending.
+
+Task 1, E(b), N7, and paired Chromium scenario steps 1.1 and 1.2 are integrated. At the 11 December checkpoint, workspace typechecks, the Chromium scenario, 798 focused tests, and the service package smoke check passed locally. R1040 records the remaining Stage 2 decisions. The owner’s N9 wording choice is pending. No new build was produced.
 
 The private **Build 30 Mac checks** checklist covers both owner checks. It saves answers in the browser so the owner can copy them to chat. The Apple Silicon download was verified on 10 December. [Build 30 instructions](review/test-build-30.md)
 
