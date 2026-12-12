@@ -333,44 +333,46 @@ it("a source refreshed with a newer comments file is indexed from the newest", �
 
 ### Task 7: The search screen's changes
 
+**Status (12 December 2026 UTC).** Task 7 is pushed to `held/p2s2-t7` at `d242f85b` (R1047). The search screen uses N24–N28. Deliberately opening a fresh comment hit opens the selected thread. Escape or changed text suppresses thread opening from stale hits. Restoring the original query before the timer fires makes its displayed hits current again, so a deliberate click opens the thread. The independent routine reviewer found the issue and the coordinator verified the fix. Workspace typecheck, 123 focused UI tests, style and colour checks, and three Chromium scenarios passed. CI #486 is pending. [CI #486](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927598738)
+
 **Process:** lighter (R825): words and one prop on reads already governed.
 
 **Files:**
 - Modify: `packages/ui/src/components/SourceTable.tsx:63-124`, `packages/ui/src/api/library.ts:237`, `packages/ui/src/screens/Library.tsx` (a comment hit opens the source with `openComments`), `packages/ui/src/test/` stand-ins
-- Test: `packages/ui/src/components/SourceTable.test.tsx`, `screens/Library.test.tsx`
+- Test: LibraryParts, Library, Library.titleClick, SavedComments and SearchBox.
 
 **Interfaces:**
 - Consumes: Task 6 `matchedIn: "comment"`, `commentsPartial`; Task 5 `openComments`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write tests for the approved notices and comment-hit navigation.**
 
 ```ts
 it("a comment hit says N24 and opening it shows the comments open", …)
-it("commentsPartial says N25", …)
+it("commentsPartial shows the N25 search limit", …)
 it("the three index notices read N26, N27 and N28", …)
 ```
-- [ ] **Step 2: Run to verify they fail** — `pnpm --filter @ao/ui exec vitest run src/components/SourceTable.test.tsx src/screens/Library.test.tsx` → FAIL.
-- [ ] **Step 3: Implement** as declared.
-- [ ] **Step 4: Run** the same → PASS; `pnpm lint:css && pnpm lint:colours`; `pnpm -r typecheck`.
-- [ ] **Step 5: Commit** `feat(ui): search hits in saved comments, and the index notices name them (stage 2, T7)`; push.
+- [x] **Step 2: Reproduce the stale-hit issue identified in routine review.**
+- [x] **Step 3: Implement the notices and guard comment opening against stale results.**
+- [x] **Step 4: Run local verification.** Workspace typecheck, 123 focused UI tests, style and colour checks, and three Chromium scenarios passed.
+- [x] **Step 5: Integrate and push Task 7.** `held/p2s2-t7` at `d242f85b`.
 
 ---
 
 ### Task 8: A browser scenario and the owner's checks
 
-**Status (12 December 2026 UTC).** Both saved-page Chromium scenarios passed. Steps 1.1 and 1.2 were accepted in R1041. For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). The Task 5 viewer rehearsal used Chromium and the real service with two synthetic YouTube videos in an encrypted project. It confirmed the section starts closed, Show and Hide work, numbers replace handles, and switching videos closes the section (R1045). The comment-search part of step 1.4 and the owner's checks remain pending. The owner has been sent choices for the D(b) opt-in label and revised N19 wording.
+**Status (12 December 2026 UTC).** All three Chromium scenarios passed with the real app and service on the Task 7 integration (R1047). Steps 1.1 and 1.2 use the paired capture API (R1041). For step 1.3, the test planted an older page while the service was stopped and reopened the library before the press. The active search count rose from 0 to 1, N11 appeared, and the stored record held the researcher edits and all four field declarations (R1044). Step 1.4 used a synthetic YouTube channel with comments in an encrypted project and opened the selected thread from a mixed title and comment hit. The owner's checks remain pending. The owner has been sent choices for the D(b) opt-in label and revised N19 wording.
 
 **Process:** routine (R825): a test and a list.
 
 **Files:**
 - Create: `e2e/saved-pages.spec.ts`, `tests/fixtures/pages/article.html` (an article with a menu, `citation_*` and `og:site_name`, one rare word in the body); Modify: `e2e/fixtures.ts` (`pairExtension(app): Promise<string>` through `/extension/pair` and `/extension/pair/confirm`), `docs/owner-checklist.md` ("Saved pages and comments (stage 2)")
 
-- [ ] **Step 1: Write the scenario** (Chromium only; sentences imported from `@ao/shared`, never retyped):
+- [x] **Step 1: Write the scenario** (Chromium only; sentences imported from `@ao/shared`, never retyped):
   1. a project whose rules require a basis, with only a social-media default; post `article.html` to `/capture/browser` with the extension token → the answer carries N1; searching the rare word finds the page; its details show the declared title, author and site with N7 in the check;
   2. the Governance screen shows N6; setting the web-page basis removes it; a second capture has no `legalNote`;
   3. a page planted as an earlier build stored it (no page-text, via the library's own `captureBrowserPage` with text-making off through a test seam, service stopped) → the Library screen shows N8, the press ends with N11, the rare word is found;
-  4. a video captured from the fake channel with comments → its details show "Saved comments"; a word from a comment is found with N24.
-- [ ] **Step 2: Run** `pnpm e2e -- --project=chromium e2e/saved-pages.spec.ts` → PASS (a product defect: the failing test stays and is reported, R289 d).
+  4. capture a video with comments from a synthetic YouTube channel in an encrypted project. Search for terms from the title and a comment, check N24, and open the hit to see the selected thread.
+- [x] **Step 2: Run the Chromium scenarios.** All three passed on the Task 7 integration.
 - [ ] **Step 3: Write the owner's checks:** three real articles saved with the extension (a news site, a blog, a page behind a consent banner), a word of each found; N1 in the extension under a borrowed basis; the press on a library with pages from earlier builds; an encrypted project locked, a page's word no longer found; a real YouTube video's comments, numbered in a pseudonymizing project.
 - [ ] **Step 4: Commit** `test(e2e): saved pages and comments searchable; owner's Mac checks (stage 2, T8)`; push.
 

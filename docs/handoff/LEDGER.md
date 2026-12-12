@@ -4532,4 +4532,10 @@ The owner chose option A for N9. “The app makes the text of saved pages search
 
 (4) Integrated head `05de44b7` passed 204 tests across nine files, including 60 of 61 index tests. On `ffdbdfe0`, another 35 service tests across five files passed, and the 12 comment-index tests passed again. The total is 239 distinct passes. One backup-restore test stopped when the backup policy reported an unknown host storage type. Workspace typecheck passed. The service package included migration `0005` and passed its smoke run outside the repository, including saved-page text and PDF search. `ffdbdfe0` is pushed to `held/p2s2-t6`. CI #485 is pending, and Task 7 awaits acceptance. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md) · [CI #485](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927381407)
 
-Next ruling R1047. Next list number FR-902.
+## R1047 — Stage 2 Task 7 search-screen integration checkpoint (12 December 2026 UTC)
+
+(1) Task 7 is pushed to `held/p2s2-t7` at `d242f85b`. The search screen uses N24–N28 for comment hits, search limits and index notices. The selected thread opens only when the researcher deliberately activates a fresh comment hit. Escape or a changed query suppresses thread opening from stale hits. Returning to the original query before the search timer fires makes its displayed hits current again, so a deliberate click opens the thread. The independent routine reviewer found the issue and the coordinator verified the fix.
+
+(2) The coordinator passed 123 focused UI tests (25 LibraryParts, 81 Library, 4 Library.titleClick, 11 SavedComments and 2 SearchBox), plus style and colour checks. Three Chromium scenarios passed on the integrated tree with the real app and service. They used the paired capture API and a synthetic YouTube channel, with comments in an encrypted project. A mixed title and comment query produced a comment hit that opened the selected thread. Workspace typecheck passed. CI #486 is pending, and the owner's Task 8 checks remain open. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md) · [CI #486](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48927598738)
+
+Next ruling R1048. Next list number FR-902.
