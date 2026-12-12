@@ -4498,4 +4498,10 @@ Mac #45 passed on application SHA `39a41016`, matching `84aefce3` except for the
 
 The owner chose option A for N9. “The app makes the text of saved pages searchable. It also records any title, author, date and site the pages provide. Your edits are kept.” B(b) and R1040 supersede the old text-only Task 4 draft for previously saved pages. The press is to record declared details with evidence and preserve researcher edits. Inference must never overwrite those values. Task 4 remains unbuilt, and the CI #480 findings recorded in the current plan remain open. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md) · [Current plan](../PLAN.md)
 
-Next ruling R1043. Next list number FR-901.
+## R1043 — FR-899 test fix held and Stage 2 Task 4 field handling ruled (12 December 2026 UTC)
+
+(1) CI #481 on `54e62226` cleared the sealed-purpose scanner. Test (3.13) reported 14,902 passed, 5 skipped, and only the first and third FR-796 cases failing at `runner.test.ts:1074`. Optional copy records the final switched-off settings reason after the runner has already written the same completed state. Forcing the final write to be visible reproduced three failures. Test-only commit `14a88ef01ecaa4d035d976eeff6e0a328cf2b89b` on `held/p2s2-next` waits for the exact final reason and checks it with the state in one read. Keep the lookup and source assertions. The builder and coordinator each passed all 33 focused tests, and independent review cleared the change. CI #482 is in progress. The fix made no product change and produced no new build. [CI #481](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48915676440) · [CI #482](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48921998406)
+
+(2) Stage 2 Task 4 for ordinary previously saved pages is in progress and awaits acceptance. Preserve existing metadata fields, including empty fields, and record page declarations as evidence for the corresponding fields. Otherwise the press could undo a researcher's choice to clear a field. Retain existing social handling. This round introduced no new screen wording. [Stage 2 plan](../superpowers/plans/2026-12-03-saved-pages-searchable.md)
+
+Next ruling R1044. Next list number FR-901.
