@@ -1,14 +1,16 @@
 # PLAN — finishing Phase 1
 
-**Current status:** The owner approved replacement N9 wording for previously saved pages on 12 December 2026 UTC (R1042). Stage 2 Task 4 remains unbuilt. The CI #480 failures below remain open. The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
+**Current status (12 December 2026 UTC).** Test-only commit `54e62226`, pushed to `held/p2s2-next`, fixes the CI #480 scanner false positive. All four focused scanner checks passed, including Windows-style strings on Linux. The library typecheck and independent mutation probes also passed, confirming the scanner still catches undeclared uses. The two other CI #480 failures remain unexplained after passing in isolation. CI #481 is in progress. This update made no product change and produced no new build. [CI #481](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48915676440)
 
-**Stage 2 Task 1 hosted verification (12 December 2026 UTC).** CI #480 completed on `held/p2s2-next` at `b7dd718b`. Desktop passed. Main test (3.13) failed at `pnpm test` with 14,899 passed, 3 failed, and 5 skipped. Follow-up is pending on three failures. [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
+Stage 2 Task 4 for previously saved pages remains next and unbuilt. The owner approved replacement N9 wording on 12 December 2026 UTC (R1042). The November 11 table and task notes preserve the historical draft. [Project checklist](review/project-checklist-2026-12-08.md)
+
+**Stage 2 Task 1 hosted verification baseline (12 December 2026 UTC).** CI #480 completed on `held/p2s2-next` at `b7dd718b`. Desktop passed. Main test (3.13) failed at `pnpm test` with 14,899 passed, 3 failed, and 5 skipped. [CI #480](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/48895768518)
 
 - `@ao/library-service` `src/pairing-status.test.ts` (FR-718) reported `ENOTEMPTY` during config cleanup.
 - `@ao/library` `src/find/runner.test.ts:1074` (FR-796) still showed the switched-off reason.
 - `@ao/library` `src/repo/restore-sealed-purposes.test.ts:76` flagged `ao-library` and `ao-page-text-held-` in `browser-capture.ts` and `page-text-testing.ts`.
 
-FR-718 and FR-796 each passed on an isolated local rerun without code changes. The third failure reproduced in isolation because the scan mistakes the page-text provider name `ao-library` and temporary test-directory prefix `ao-page-text-held-` for sealed line purposes, and a fix is pending.
+FR-718 and FR-796 each passed on an isolated local rerun without code changes. The third failure reproduced in isolation because the scan mistook the page-text provider name `ao-library` and temporary test-directory prefix `ao-page-text-held-` for sealed line purposes.
 
 Task 1, E(b), N7, and paired Chromium scenario steps 1.1 and 1.2 are integrated. At the 11 December checkpoint, workspace typechecks, the Chromium scenario, 798 focused tests, and the service package smoke check passed locally. R1040 records the remaining Stage 2 decisions. The approved N9 wording follows B(b), which supersedes the text-only Task 4 draft for previously saved pages. No new build was produced. [Stage 2 plan](superpowers/plans/2026-12-03-saved-pages-searchable.md)
 
