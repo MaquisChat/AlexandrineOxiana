@@ -260,3 +260,41 @@ export const GONE_KEYS_KEPT_MINUTES = 10;
  * the library while its folder is gone. The interface says it in these words alone.
  */
 export const LIBRARY_FOLDER_GONE_TEXT = "The library's folder cannot be found, so this could not be done. The library opens again by itself when its folder is back.";
+
+/** POST /projects/:id/page-text */
+export interface PageTextResponse {
+  jobId: string;
+  total: number;
+}
+
+/** GET /projects/:id/page-text */
+export interface PageTextState {
+  missing: number;
+  running: (PageTextResponse & { done: number }) | null;
+}
+
+/** job.progress carries counts only, even when reading a page fails. */
+export interface PageTextProgressEvent extends PageTextResponse {
+  kind: "page-text";
+  projectId: string;
+  done: number;
+  finished: boolean;
+  added?: number;
+  failed?: number;
+  stopped?: "locked" | "closed";
+}
+
+export const PAGE_TEXT_TEXT = {
+  missing: (n: number) => n === 1
+    ? "1 page saved with the browser extension is not searchable yet."
+    : `${n} pages saved with the browser extension are not searchable yet.`,
+  description: "The app makes the text of saved pages searchable. It also records any title, author, date and site the pages provide. Your edits are kept.",
+  button: "Make saved pages searchable",
+  progress: "Saved pages progress",
+  reading: "Reading the saved pages' text.",
+  finished: (added: number, failed = 0) =>
+    `Finished: ${added} ${added === 1 ? "page" : "pages"} made searchable${failed ? `, ${failed} could not be read.` : "."}`,
+  stopped: "Stopped before the end, because the project was locked or the library closed. Press “Make saved pages searchable” again to go on with the pages left.",
+  error: (error: string) => `The saved pages could not be made searchable. ${error}`,
+  running: "The saved pages of this project are already being read.",
+} as const;
