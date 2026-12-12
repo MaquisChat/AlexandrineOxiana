@@ -378,8 +378,8 @@ export class Repo {
   }
 
   /** A derived text made in memory (a saved page's text), in one governed, audited change; sealed in an encrypted project. */
-  addDerivedText(projectId: string, sourceId: string, input: DerivedTextInput): Promise<Asset> {
-    return addDerivedText(this.core, projectId, sourceId, input);
+  addDerivedText(projectId: string, sourceId: string, input: DerivedTextInput, signal?: AbortSignal): Promise<Asset> {
+    return addDerivedText(this.core, projectId, sourceId, input, signal);
   }
   /** Adds a further original (e.g. a refreshed, dated platform-metadata snapshot); originals are never replaced. */
   addOriginalAsset(projectId: string, sourceId: string, input: OriginalAssetInput): Promise<Asset> {

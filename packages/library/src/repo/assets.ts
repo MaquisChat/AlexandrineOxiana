@@ -1,7 +1,7 @@
 /** Derived assets: new dated files under `derived/`, never overwriting (spec 4.2). */
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
-import { olderPageParent, pageTextApplies, pageTextNeeded, PAGE_TEXT_KIND } from "../capture/page-parent.js";
+import { olderPageParent, pageTextNeeded, PAGE_TEXT_KIND } from "../capture/page-parent.js";
 import { queueUnlistedConflicts, resolveSettledCaptureEntries, type QueuedConflicts } from "./review.js";
 import { createHash } from "node:crypto";
 import {
@@ -95,11 +95,11 @@ export async function addDerivedAsset(
  * checks, file name, mode, audit entry and index work; the bytes are written inside the change, sealed with the project's
  * key in an encrypted project, and the recorded hash is that of the plain UTF-8 bytes.
  */
-export async function addDerivedText(core: RepoCore, projectId: string, sourceId: string, input: DerivedTextInput): Promise<Asset> {
+export async function addDerivedText(core: RepoCore, projectId: string, sourceId: string, input: DerivedTextInput, signal?: AbortSignal): Promise<Asset> {
   // Ruling R847 (5): refused before the change begins — nothing written, no audit entry; a long text is not cut here.
   if (input.text.length === 0) throw new DerivedTextRefusedError("EMPTY");
   if (input.text.length > DERIVED_TEXT_MAX_CHARS) throw new DerivedTextRefusedError("TOO_LONG");
-  return (await deriveAssets(core, projectId, sourceId, [{ ...input, ext: "txt" }], {}))[0]!;
+  return (await deriveAssets(core, projectId, sourceId, [{ ...input, ext: "txt" }], { signal }))[0]!;
 }
 
 /**
@@ -126,6 +126,14 @@ export interface SavedPage {
 class PageGone extends Error {}
 class PageChanged extends Error {}
 
+async function checkPageOriginal(core: RepoCore, page: SavedPage): Promise<void> {
+  page.signal.throwIfAborted();
+  const now = await lstat(core.abs(page.parent.path), { bigint: true }).catch(() => undefined);
+  page.signal.throwIfAborted();
+  if (!now?.isFile() || now.nlink !== 1n || now.dev !== page.seen.dev || now.ino !== page.seen.ino ||
+      now.ctimeNs !== page.seen.ctimeNs || now.size !== page.seen.size) throw new PageChanged();
+}
+
 export async function addSavedPage(core: RepoCore, projectId: string, sourceId: string, page: SavedPage): Promise<"added" | "gone" | "unreadable"> {
   const { text } = page.input;
   if (!text || text.length > DERIVED_TEXT_MAX_CHARS) return "unreadable";
@@ -147,14 +155,16 @@ async function deriveAssets(
   projectId: string,
   sourceId: string,
   inputs: DeriveInput[],
-  internal: { completesPendingProxy?: string; location?: LocationMode; completesPendingOcr?: string; page?: SavedPage },
+  internal: { completesPendingProxy?: string; location?: LocationMode; completesPendingOcr?: string; page?: SavedPage; signal?: AbortSignal },
 ): Promise<Asset[]> {
   core.assertWritable();
   const st = core.state(projectId);
   core.assertUnlocked(st);
-  const current = await readSourceFile(core, st, sourceId);
   const page = internal.page;
-  page?.signal.throwIfAborted();
+  const signal = page?.signal ?? internal.signal;
+  signal?.throwIfAborted();
+  const current = await readSourceFile(core, st, sourceId);
+  signal?.throwIfAborted();
   const made: Asset[] = [];
   let queued: QueuedConflicts[] = [];
   let resolved: string[] = [];
@@ -164,17 +174,14 @@ async function deriveAssets(
     storeRequest(current.source.provenance),
     async (tx) => {
       const cur = await readSourceFile(core, st, sourceId);
+      signal?.throwIfAborted();
       if (page) {
-        page.signal.throwIfAborted();
         const parent = olderPageParent(cur);
         if (!parent || !deepEqual(parent, page.parent)) throw new PageGone();
         if (tx.state !== st || st.sources.get(sourceId) !== page.folder || cur.source.folder !== page.folder ||
             cur.source.id !== sourceId || !cur.source.projectIds.includes(projectId) ||
             cur.source.provenance.fileHashes[parent.id] !== parent.sha256 || !deepEqual(cur.source.provenance, current.source.provenance)) throw new PageChanged();
-        const now = await lstat(core.abs(parent.path), { bigint: true }).catch(() => undefined);
-        if (!now?.isFile() || now.nlink !== 1n || now.dev !== page.seen.dev || now.ino !== page.seen.ino ||
-            now.ctimeNs !== page.seen.ctimeNs || now.size !== page.seen.size) throw new PageChanged();
-        page.signal.throwIfAborted();
+        await checkPageOriginal(core, page);
       }
       // A derived asset's parents must still exist (e.g. not removed by an import's undo, R85 I1).
       for (const input of inputs) {
@@ -187,10 +194,10 @@ async function deriveAssets(
           }
         }
       }
-      // A manual press may already have committed while the background capture was extracting.
+      // A press may have won, or the researcher may have changed the source type during extraction.
       const single = inputs.length === 1 ? inputs[0] : undefined;
       if (!page && single && "text" in single && single.kind === PAGE_TEXT_KIND && single.derivation.triggeredBy === "capture" &&
-          pageTextApplies(cur) && pageTextNeeded(cur)?.id !== single.derivation.parents[0]) throw new PageGone();
+          cur.source.provenance.captureMethod === "browser_capture" && pageTextNeeded(cur)?.id !== single.derivation.parents[0]) throw new PageGone();
       if (internal.completesPendingProxy) {
         // Recorded once (R85 I2), and only if it satisfies the rule as it is now (R85 C1).
         if (!(cur.pendingProxies ?? []).some((j) => j.id === internal.completesPendingProxy && !j.failed)) throw new ProxyRecordRefusedError("ALREADY_RECORDED");
@@ -278,7 +285,10 @@ async function deriveAssets(
         queued = await queueUnlistedConflicts(core, tx, sf);
         resolved = await resolveSettledCaptureEntries(core, tx, sf, "recheck");
       }
-      page?.signal.throwIfAborted();
+      // The original can be replaced while writing the text, source record or review entries.
+      // Fail inside this turn so all of those writes roll back together.
+      if (page) await checkPageOriginal(core, page);
+      signal?.throwIfAborted();
       for (const asset of made) tx.record("asset", asset.id, null, asset);
       tx.index((sink) => sink.indexSource(sf));
       return made;

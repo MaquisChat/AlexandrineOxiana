@@ -380,7 +380,7 @@ function startCaptureText(repo: Repo, projectId: string, sourceId: string, strip
     if (!parent) return;
     const made = await pageTextOf(strippedHtml, signal);
     if (!made || signal.aborted) return;
-    await repo.addDerivedText(projectId, sourceId, pageTextInput(parent, made, repoClock(repo)().toISOString(), "capture"));
+    await repo.addDerivedText(projectId, sourceId, pageTextInput(parent, made, repoClock(repo)().toISOString(), "capture"), signal);
   });
 }
 
