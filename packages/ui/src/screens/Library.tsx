@@ -40,6 +40,7 @@ import { clearPendingFind, guardPendingFind, setPendingFind } from "../reader/re
 import { readerHref } from "../routes/reader";
 import { listInWords, madeSince, NewProject, SameNamedProjects, stillToFillIn, type UnresolvedCreate } from "./NewProject";
 import { NewRecoveryCode } from "./NewRecoveryCode";
+import { useCommentAccess } from "../components/SavedComments";
 import { SourceDetail } from "./SourceDetail";
 import { UnlockProject } from "./UnlockProject";
 import { LibraryZotero, type ZoteroEvents } from "./LibraryZotero";
@@ -257,6 +258,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [stateSeq, setStateSeq] = useState(0);
   /** What the Zotero sync's events said (Task Z12: the lines under the header read again after a finished one), and whether the library is still open. */
   const [zoteroEvents, setZoteroEvents] = useState<ZoteroEvents>({ n: 0, finished: 0 });
+  const comments = useCommentAccess();
   const [libraryOpen, setLibraryOpen] = useState(true);
   const [folderGone, setFolderGone] = useState(false);
   /**
@@ -497,6 +499,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       try {
         for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           if (ac.signal.aborted) return;
+          comments.frame(e);
           feed.event(e);
           const folder = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder);
           if (e.type === "library.state" || e.type === "source.wait") {
@@ -565,6 +568,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
         // the stream dropped, did not open in time (FR-756 C) or fell silent (R641 D2): listen again shortly (a fresh state arrives first)
       }
       if (!ac.signal.aborted) {
+        comments.frame();
         setPageNotices(undefined);
         retry = setTimeout(() => void listen(), STREAM_LISTEN_AGAIN_MS);
       }
@@ -1450,7 +1454,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             )}
             {openSource && (
               <div className="ao-library__detail">
-                <SourceDetail api={api} projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={titleClicks} firstReadMs={firstReadMs} />
+                <SourceDetail api={api}
+                  commentAccess={comments.access !== null && libraryOpen && !closedUnder && !folderGone && state.libraryId === current.libraryId
+                    ? JSON.stringify([current.libraryId, comments.access, reload]) : null}
+                  projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={titleClicks} firstReadMs={firstReadMs} />
               </div>
             )}
           </>

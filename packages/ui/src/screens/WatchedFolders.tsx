@@ -39,6 +39,7 @@ import { UserText } from "../components/UserText";
 import "../components/library.css";
 import { desktopShell } from "../desktopShell";
 import { projectInQuery, type AppLocation } from "../navigation";
+import { useCommentAccess } from "../components/SavedComments";
 import { SourceDetail } from "./SourceDetail";
 import { UnlockProject } from "./UnlockProject";
 import "./GovernanceScreens.css";
@@ -238,6 +239,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
   const relisting = useRef<{ again: boolean; done: Promise<void>; drops: number; ac: AbortController } | null>(null);
   /** FR-750: the list has been read once (or since the library changed), and the times the event stream failed or dropped. */
   const listedOk = useRef(false);
+  const comments = useCommentAccess();
   const streamDrops = useRef(0);
   const foldersHeading = useRef<HTMLHeadingElement>(null);
   const sourceRef = useRef<HTMLElement>(null);
@@ -436,6 +438,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
         };
         for await (const ev of client.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           if (!alive.current) return;
+          comments.frame(ev);
           // FR-795 (second fix round, point 1): `projectsLocked` (the keys kept while the library's folder was gone are
           // wiped) is a lock, by the same path as a 423, unless the project is known not to be encrypted.
           if ((ev.type === "library.state" || ev.type === "source.wait") && libraryFolderOf((ev.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked && projectRef.current?.encrypted !== false) markLockedRef.current();
@@ -469,6 +472,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
         // the stream dropped: listen again shortly
       }
       if (!ac.signal.aborted) {
+        comments.frame();
         streamDrops.current++;
         retry = setTimeout(() => void listen(), RECONNECT_MS);
       }
@@ -876,6 +880,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
       {openSource && (
         <section ref={sourceRef} tabIndex={-1} aria-label="Source" className="ao-watch__source" data-folder-id={openSource.folderId}>
           <SourceDetail
+            commentAccess={comments.access}
             api={lib}
             projectId={projectId}
             sourceId={openSource.sourceId}
