@@ -343,6 +343,21 @@ describe("SourceTable", () => {
     expect(screen.getByRole("link", { name: "Needs review: Gone post" })).toBeTruthy();
   });
 
+  it("describes only unlocked comment hits and marks partial comments independently of the hit", () => {
+    const base = { projectId: "p1", type: "post", creatorsText: "", folder: "f", needsReview: false, locked: false };
+    render(
+      <SourceTable items={[
+        { ...base, id: "a", title: "First", matchedIn: "comment" },
+        { ...base, id: "b", title: "Second", commentsPartial: true },
+        { ...base, id: "c", title: "", matchedIn: "comment", commentsPartial: true, locked: true },
+      ]} total={3} onOpen={vi.fn()} onShowInReader={vi.fn()} />,
+    );
+    expect.soft(screen.queryByRole("button", { name: "First", description: "Found in a saved comment" })).toBeTruthy();
+    expect.soft(screen.queryByRole("button", { name: "Second", description: "(Only part of its saved comments is searchable)" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Show in the reader/ })).toBeNull();
+    expect(screen.getByText("Locked source").closest("tr")!.textContent).not.toContain("comment");
+  });
+
   it("says when only part of a source's annotations is searchable, when the index is incomplete, and when search covers titles only (R161)", () => {
     const base = { projectId: "p1", type: "book", creatorsText: "", folder: "f", needsReview: false, locked: false };
     const { rerender } = render(
@@ -355,13 +370,13 @@ describe("SourceTable", () => {
     rerender(<SourceTable items={[]} total={0} onOpen={vi.fn()} incomplete />);
     // N3: a state and its remedy, not a rebuild that is not running.
     const note = screen.getByRole("note").textContent;
-    expect(note).toMatch(/Annotations are not searchable yet: this library's search index needs rebuilding/);
+    expect.soft(note).toBe("Annotations and saved comments are not searchable yet: this library's search index needs rebuilding. To rebuild it now, close the library here and run the command-line tool's rebuild-index command on it; other searches work meanwhile.");
     expect(note).toMatch(/rebuild-index/);
     expect(note).not.toMatch(/being/);
     rerender(<SourceTable items={[]} total={0} onOpen={vi.fn()} incomplete rebuilding />);
-    expect(screen.getByRole("note").textContent).toMatch(/The search index is being rebuilt: annotations become searchable when it finishes/);
+    expect.soft(screen.getByRole("note").textContent).toBe("The search index is being rebuilt: annotations and saved comments become searchable when it finishes.");
     rerender(<SourceTable items={[]} total={0} onOpen={vi.fn()} limited />);
-    expect(screen.getByRole("note").textContent).toMatch(/only titles are searched/i);
+    expect(screen.getByRole("note").textContent).toBe("This library is open read-only, so only titles are searched: not the full text, not annotations and not saved comments.");
   });
 });
 

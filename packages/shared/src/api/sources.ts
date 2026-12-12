@@ -339,4 +339,6 @@ export const COMMENTS_TEXT = {
   pseudonymized: "This project's rules pseudonymize names, so commenters are shown by number.",
   unreadable: "The saved comments could not be read. The file is kept as it was.",
   loading: "Reading the saved comments…",
+  hit: "Found in a saved comment",
+  searchPartial: "(Only part of its saved comments is searchable)",
 } as const;

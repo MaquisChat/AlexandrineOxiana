@@ -169,15 +169,9 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const [tags, setTags] = useState<{ tags: Tag[]; workspaceTags: Tag[] }>({ tags: [], workspaceTags: [] });
   const [filter, setFilter] = useState<{ text: string; collection?: string | undefined; tag?: string | undefined }>({ text: "" });
   const [sources, setSources] = useState<SourcePage | undefined>();
-  const [openSource, setOpenSource] = useState<string | undefined>();
-  /** FR-853: bumped when the title of the source whose panel is open is clicked again: the panel reads it again. */
-  const [titleClicks, setTitleClicks] = useState(0);
-  const openSourceRef = useRef(openSource);
-  openSourceRef.current = openSource;
-  const openFromTable = useCallback((id: string) => {
-    if (id === openSourceRef.current) setTitleClicks((n) => n + 1);
-    else setOpenSource(id);
-  }, []);
+  // Keep the reason for opening with that selection. A later search cannot open the thread.
+  const [selection, setSelection] = useState<{ id: string; openComments: boolean; titleClicks: number }>();
+  const openSource = selection?.id;
   const [outcomes, setOutcomes] = useState<AttachOutcome[] | undefined>();
   /** "Resolve…" (R27) is open; focus goes back to the button that opened it. */
   const [resolving, setResolving] = useState<{ from: HTMLElement | null } | null>(null);
@@ -370,7 +364,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     setCollections([]);
     setTags({ tags: [], workspaceTags: [] });
     setSources(undefined);
-    setOpenSource(undefined);
+    setSelection(undefined);
     setOutcomes(undefined);
   }, [staleMore]);
   const markLocked = useCallback(
@@ -723,6 +717,17 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, projectId, locked, filter, reload, firstReadMs, tries.sources]);
 
+  function openFromTable(id: string) {
+    const row = sources?.items.find(item => item.id === id);
+    if (!row || row.locked) return;
+    const openComments = listCurrent && row.matchedIn === "comment";
+    // FR-853: another click on this title requests a fresh read, including the opening intent.
+    setSelection(before => ({
+      id, openComments,
+      titleClicks: before?.id === id ? before.titleClicks + 1 : before?.titleClicks ?? 0,
+    }));
+  }
+
   // ---- Task R12: "Show in the reader" for a hit in an annotation (no request per row: a row does not say whether it has a PDF) ----
   /** The text of the search whose answer is shown (what the reader is handed). */
   const [searched, setSearched] = useState("");
@@ -822,7 +827,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       setCollections([]);
       setTags({ tags: [], workspaceTags: [] });
       setSources(undefined);
-      setOpenSource(undefined);
+      setSelection(undefined);
       setOutcomes(undefined);
       setFilter((f) => ({ text: f.text }));
     },
@@ -1452,12 +1457,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                 )}
               </>
             )}
-            {openSource && (
+            {selection && (
               <div className="ao-library__detail">
                 <SourceDetail api={api}
                   commentAccess={comments.access !== null && libraryOpen && !closedUnder && !folderGone && state.libraryId === current.libraryId
                     ? JSON.stringify([current.libraryId, comments.access, reload]) : null}
-                  projectId={project.id} sourceId={openSource} readOnly={readOnly} onClose={() => setOpenSource(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={titleClicks} firstReadMs={firstReadMs} />
+                  openComments={selection.openComments}
+                  projectId={project.id} sourceId={selection.id} readOnly={readOnly} onClose={() => setSelection(undefined)} onChanged={refresh} onLocked={() => markLocked(project.id)} refreshKey={badgesVersion} readAgain={selection.titleClicks} firstReadMs={firstReadMs} />
               </div>
             )}
           </>
