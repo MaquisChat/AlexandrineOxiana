@@ -130,3 +130,48 @@ it.each([undefined, "destroyed-text", "annotations"])("upgrades v4 without optin
   expect(search(db, {}).items).toMatchObject([{ id: "a", title: "Saved" }]);
   expect(db.prepare("SELECT * FROM comment_text").all()).toEqual([]);
 });
+
+it("atomically drops private content when a plain source reuses its id", async () => {
+  indexSource(db, video("a", "SecretTitle", "SecretNote", "private"), "SecretBody", {
+    protected: true, commentText: "SecretReply",
+  });
+  const replace = () => indexSource(db, video("a", "Ordinary", "", "public"), undefined, { commentText: "NewReply" });
+  db.exec("CREATE TRIGGER fail_write BEFORE INSERT ON comment_chunks BEGIN SELECT RAISE(ABORT, 'write failed'); END");
+  expect(replace).toThrow("write failed");
+  expect(search(db, { text: "SecretReply", projectId: "private" }).items).toMatchObject([{ title: "SecretTitle" }]);
+  db.exec("DROP TRIGGER fail_write");
+  replace();
+  expect(search(db, { text: "Secret", projectId: "public" }).items).toEqual([]);
+  expect(search(db, { text: "NewReply", projectId: "public" }).items).toMatchObject([{ title: "Ordinary", matchedIn: "comment" }]);
+  for (const table of ["sources", "source_text", "annotation_text", "annotation_chunks", "comment_text", "comment_chunks"]) {
+    expect(db.prepare(`SELECT * FROM temp.t_${table}`).all()).toEqual([]);
+  }
+  expect((await indexBytes()).includes("Secret")).toBe(false);
+  purgeProject(db, "private");
+  expect(search(db, { text: "NewReply" }).total).toBe(1);
+});
+
+it("does not turn a UTF-8 word suffix at the overlap into a searchable prefix", () => {
+  const commentText = " ".repeat(64508) + "birdhouse " + " ".repeat(1012) + "家庭料理";
+  indexSource(db, video("a"), undefined, { commentText });
+  expect(search(db, { text: "birdhouse 家庭料理" }).total).toBe(1);
+  expect(search(db, { text: "house" }).total).toBe(0);
+});
+
+it("keeps a long token bounded without indexing its continuations as new words", () => {
+  const commentText = "é".repeat(32256) + "house" + "a".repeat(2097152 - 64512 - 5 - 8) + " lantern";
+  expect(Buffer.byteLength(commentText)).toBe(2097152);
+  indexSource(db, video("a"), undefined, { commentText });
+  expect(search(db, { text: "lantern" }).items[0]).not.toHaveProperty("commentsPartial");
+  expect(db.prepare("SELECT COUNT(*) AS n FROM comment_text").get()).toEqual({ n: 33 });
+  expect(search(db, { text: "house" }).total).toBe(0);
+  expect(search(db, { text: "aaa" }).total).toBe(0);
+});
+
+it("finds a Latin prefix next to CJK without joining separate bigram runs", () => {
+  const commentText = " ".repeat(65530) + "家庭café料理";
+  indexSource(db, video("a"), undefined, { protected: true, commentText });
+  expect(search(db, { text: "家庭café" }).items).toMatchObject([{ matchedIn: "comment" }]);
+  expect(search(db, { text: "家庭料理" }).total).toBe(0);
+  expect(search(db, { text: "庭 cafe 料理" }).total).toBe(1);
+});

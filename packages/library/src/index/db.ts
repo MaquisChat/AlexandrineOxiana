@@ -16,7 +16,7 @@ import { primary, type ConsentRecord, type Collection, type Participant, type Pr
 import type { ReviewItemRow } from "../repo/review.js";
 import { openForOverwriteSync, overwriteDetachedSync } from "../fs/shred.js";
 import { migrationsUrl } from "../resources.js";
-import { annotationChunks, cjkBigrams, commentChunks } from "./text.js";
+import { annotationChunks, cjkBigrams, commentChunks, commentWords } from "./text.js";
 
 export type IndexDb = Database.Database;
 
@@ -600,7 +600,8 @@ function putChunks(
     const prev = old[seq];
     if (prev && prev.sha256 === sha) return;
     if (prev) drop.run(prev.fts_rowid);
-    const rowid = Number(insert.run(sourceId, projectId, text, cjkBigrams(text)).lastInsertRowid);
+    const words = kind === "comment" ? commentWords(text) : text;
+    const rowid = Number(insert.run(sourceId, projectId, words, cjkBigrams(text)).lastInsertRowid);
     record.run(sourceId, seq, rowid, sha);
   });
   for (const prev of old.slice(chunks.length)) drop.run(prev.fts_rowid);
@@ -681,6 +682,10 @@ export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string,
         replaceMembership(db, s.id, s.projectIds, null);
         return;
       }
+    } else if (db.prepare("SELECT 1 FROM temp.t_sources WHERE id = ?").get(s.id)) {
+      // v_sources and the search tiers join by id. A plain replacement must not
+      // inherit an unlocked project's content, even if the project changes.
+      deleteSourceFrom(db, TEMP, s.id);
     }
     putSource(db, S, detail, fts, extractedText);
     putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));

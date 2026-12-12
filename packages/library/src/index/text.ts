@@ -148,6 +148,16 @@ export function annotationChunks(
   return done(false);
 }
 
+/** Match the query's word boundaries even in mixed runs like 家庭café. The
+ * separate bigram column always uses the original CJK runs. */
+export function commentWords(text: string): string {
+  return hasCjk(text) ? latinWords(text).join(" ") : text;
+}
+
+function isWordChar(char: string): boolean {
+  return /[\p{L}\p{N}\p{M}]/u.test(char) && !hasCjk(char);
+}
+
 /** Keep the first 2 MiB of comment text. Repeating boundary text for phrase searches does
  * not consume that budget. Each FTS row, including the overlap, fits in 64 KiB. */
 export function commentChunks(text: string): { chunks: string[]; partial: boolean } {
@@ -156,7 +166,18 @@ export function commentChunks(text: string): { chunks: string[]; partial: boolea
   let start = 0;
   while (start < limit) {
     const end = Math.min(limit, endUtf8(text, start, ANNOTATION_CHUNK_BYTES));
-    chunks.push(text.slice(start, end));
+    // A suffix at the start of the overlap is not a new prefix. Skip only
+    // the continued word within this chunk, keeping CJK phrase overlap and
+    // advancing on the original byte boundaries even for a 2 MiB word.
+    let first = start;
+    const previous = [...text.slice(Math.max(0, start - 2), start)].at(-1);
+    if (previous && isWordChar(previous)) {
+      for (const char of text.slice(start, end)) {
+        if (!isWordChar(char)) break;
+        first += char.length;
+      }
+    }
+    chunks.push(text.slice(first, end));
     if (end === limit) break;
     start = tailStart(text, end, ANNOTATION_CHUNK_OVERLAP);
   }
